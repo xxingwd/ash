@@ -157,6 +157,7 @@ impl BlockStore {
 }
 
 pub struct TerminalUi {
+    title: crate::terminal_title::TerminalTitle,
     surface: InlineScreen,
 }
 
@@ -171,6 +172,7 @@ impl TerminalUi {
     pub fn enter() -> io::Result<Self> {
         Ok(Self {
             surface: InlineScreen::enter()?,
+            title: crate::terminal_title::TerminalTitle::default(),
         })
     }
 }
@@ -251,7 +253,21 @@ impl AppState {
 }
 
 impl TerminalUi {
+    pub(crate) fn refresh_title(&mut self, state: &AppState) -> io::Result<()> {
+        let project = state
+            .working_dir
+            .file_name()
+            .unwrap_or(state.working_dir.as_os_str())
+            .to_string_lossy();
+        self.title.update(
+            state.session_title.as_deref(),
+            &project,
+            state.operation.shows_activity() || state.title_pending,
+        )
+    }
+
     pub(crate) fn apply_plan(&mut self, state: &mut AppState, plan: RenderPlan) -> io::Result<()> {
+        self.refresh_title(state)?;
         if plan == RenderPlan::None {
             return Ok(());
         }

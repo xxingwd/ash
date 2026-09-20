@@ -28,6 +28,11 @@ impl Runtime {
     }
 
     #[must_use]
+    pub fn session_directory(&self) -> PathBuf {
+        self.session_store.directory().to_path_buf()
+    }
+
+    #[must_use]
     pub fn start(&self, agent: &Agent) -> Session {
         Session::spawn(SessionActorState::new(agent.clone(), self.clone()))
     }
@@ -40,6 +45,36 @@ impl Runtime {
             self.clone(),
             parent,
         ))
+    }
+
+    pub fn start_at(&self, agent: &Agent, identity: SessionIdentity) -> Session {
+        Session::spawn(SessionActorState::with_identity(
+            agent.clone(),
+            self.clone(),
+            identity,
+        ))
+    }
+
+    pub async fn receipt_recorded(
+        &self,
+        session: SessionId,
+        message_id: &str,
+    ) -> Result<bool, ash_core::AshError> {
+        self.session_store
+            .receipt_recorded(session, message_id)
+            .await
+    }
+
+    pub async fn restore_child(
+        &self,
+        agent: &Agent,
+        identity: SessionIdentity,
+    ) -> Result<Option<Session>, ash_core::AshError> {
+        let mut state = SessionActorState::with_identity(agent.clone(), self.clone(), identity);
+        if !state.resume_child().await? {
+            return Ok(None);
+        }
+        Ok(Some(Session::spawn(state)))
     }
 
     /// Resume an existing session by id.
@@ -105,6 +140,17 @@ impl Runtime {
 
     pub(crate) fn model(&self) -> &dyn ModelClient {
         self.model.as_ref()
+    }
+
+    /// Generate a short name using the configured provider, without running tools
+    /// or adding the naming exchange to a session's history. Dropping the future
+    /// cancels the request; a stalled provider is bounded by a 30-second timeout.
+    pub async fn generate_title(
+        &self,
+        agent: &Agent,
+        prompt: &str,
+    ) -> Result<String, ash_core::AshError> {
+        crate::title::generate(self.model(), agent.model().clone(), prompt).await
     }
 
     pub(crate) fn model_handle(&self) -> Arc<dyn ModelClient> {

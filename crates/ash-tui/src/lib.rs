@@ -10,6 +10,7 @@ mod input;
 mod live_block;
 mod markdown;
 mod menu;
+mod notification;
 mod operation;
 mod picker;
 mod scrollback;
@@ -24,3 +25,5 @@ mod wrap;
 
 pub use app::{App, UiCommand, UiError, UiEvent};
 pub use subagent::{SubagentUpdate, SubagentUpdateKind, SubagentView, SubagentViewState};
+
+mod terminal_title;

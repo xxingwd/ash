@@ -2,7 +2,7 @@
 
 ## 项目结构与模块组织
 
-Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责会话、提示词、技能与 MCP；`ash-collab` 实现子代理协调；`ash-workflow` 实现 JavaScript 工作流与子任务生命周期；`ash-tui` 实现内联 UI；`ash-cli` 构建可执行二进制。测试与被测模块放在一起，序列化契约的回归测试主要位于 `ash-core` 与持久化模块中。架构约束记录在 `DESIGN.md` 中。
+Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责会话、提示词、技能与 MCP；`ash-collab` 实现子代理协调与结果接收；`ash-tui` 实现内联 UI；`ash-cli` 构建可执行二进制。测试与被测模块放在一起，序列化契约的回归测试主要位于 `ash-core` 与持久化模块中。架构约束记录在 `DESIGN.md` 中。
 
 ## 构建、测试与开发命令
 

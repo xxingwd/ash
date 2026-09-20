@@ -1,10 +1,10 @@
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 
-use crate::input_history::InputHistory;
+use crate::{input_history::InputHistory, titles::TitleJobs};
 use anyhow::{Context, Result};
 use ash_agent::{
-    build_system_prompt, skill_tool, Agent, Runtime, Session, Skill, TurnHandle,
-    DEFAULT_MAX_CONTEXT_TOKENS,
+    install_skills, Agent, Profile, PromptContext, Runtime, Session, Skill, TurnHandle,
+    BASE_INSTRUCTIONS, DEFAULT_MAX_CONTEXT_TOKENS,
 };
 use ash_collab::{SubagentEvent, SubagentEventKind, SubagentState};
 use ash_core::{Conversation, ModelId, SessionEvent, SessionId, TurnId, TurnResult};
@@ -17,9 +17,8 @@ use tokio::io::AsyncBufReadExt;
 
 use crate::{Cli, Command};
 
-const COLLABORATION_INSTRUCTIONS: &str = "You are the main agent. Delegate only concrete, bounded work that benefits from independent execution. Reuse existing agents for related follow-ups, wait for their results, and review those results before using them. Child agents share the workspace and cannot delegate further.";
-
 struct InteractiveController {
+    control: ash_collab::AgentControl,
     session: Session,
     agent: Agent,
     runtime: Runtime,
@@ -57,6 +56,7 @@ impl TurnState {
 }
 
 struct AgentSetup {
+    control: ash_collab::AgentControl,
     agent: Agent,
     runtime: Runtime,
     protocol: String,
@@ -85,16 +85,8 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
     let working_dir = std::env::current_dir()?;
     let skills = Skill::discover(&working_dir)?;
     let active_skill = resolve_active_skill(cli, &skills)?;
-    let system_prompt = build_system_prompt(&working_dir, &skills, active_skill.as_ref())?;
-    let mut tools = ash_tools::tools(
-        working_dir.clone(),
-        active_skill
-            .as_ref()
-            .and_then(|skill| skill.tools.as_deref()),
-    )?;
-    if !skills.is_empty() {
-        tools.push(skill_tool(skills)?);
-    }
+    let profile = Profile::builtin(&cli.profile)?;
+    let tools = ash_tools::tools(working_dir.clone(), None)?;
 
     let provider = ProviderConfig {
         protocol: protocol.clone(),
@@ -102,33 +94,47 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
         base_url,
         model_config: load_model_config()?,
     };
-    let mut agent = Agent::new(ModelId::new(model), tools)
-        .with_system_prompt(system_prompt)
+    let mut base = Agent::new(ModelId::new(model), tools)
+        .with_system_prompt(BASE_INSTRUCTIONS)
+        .with_prompt_context(PromptContext::load(&working_dir)?)
         .with_max_context_tokens(max_context_tokens);
-    if let Some(skill) = active_skill {
-        agent = skill.apply_overrides(agent);
+    if let Some(skill) = &active_skill {
+        base = skill.apply_overrides(base);
     }
+    let definitions = build_profile_agents(&base, &skills, active_skill.as_ref())?;
+    let agent = definitions
+        .iter()
+        .find(|agent| agent.profile() == Some(&profile))
+        .cloned()
+        .context("selected profile is missing from the built-in catalog")?;
     let protocol = protocol.as_cli_name().to_string();
     let runtime = Runtime::new(create_adapter(provider));
-    let (agent, control) = ash_collab::install_collaboration(agent, runtime.clone())?;
-    let system_prompt = [
-        agent.system_prompt().unwrap_or_default(),
-        COLLABORATION_INSTRUCTIONS,
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n\n");
-    let agent = agent.with_system_prompt(system_prompt);
+    let control = ash_collab::AgentControl::new(runtime.clone(), definitions)?;
+    let agent = control.install_root(agent)?;
     let subagent_events = control.events();
 
     Ok(AgentSetup {
+        control,
         agent,
         runtime,
         protocol,
         working_dir,
         subagent_events,
     })
+}
+
+fn build_profile_agents(
+    base: &Agent,
+    skills: &[Skill],
+    active_skill: Option<&Skill>,
+) -> Result<Vec<Agent>> {
+    Profile::builtins()?
+        .into_iter()
+        .map(|profile| {
+            let agent = base.clone().with_profile(profile)?;
+            Ok(install_skills(agent, skills.to_vec(), active_skill)?)
+        })
+        .collect()
 }
 
 fn subagent_update(event: SubagentEvent) -> SubagentUpdate {
@@ -230,8 +236,7 @@ async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
     };
     let session = setup.runtime.start(&setup.agent);
     let mut events = session.events();
-    let turn = session.submit(input).await?;
-    let mut completion = Box::pin(turn.wait());
+    let mut completion = Box::pin(session.submit(input).await?.wait());
     let mut stdout = std::io::stdout();
     let mut printed_steps = 0;
 
@@ -248,11 +253,23 @@ async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
                 write_turn(&completed, &mut stdout, &mut printed_steps)?;
                 println!();
                 print_usage(&completed);
-                return Ok(());
+                return finish_print(&setup.control, session.identity()).await;
             }
         }
     }
     println!();
+    finish_print(&setup.control, session.identity()).await
+}
+
+async fn finish_print(
+    control: &ash_collab::AgentControl,
+    identity: ash_core::SessionIdentity,
+) -> Result<()> {
+    let pending = control.pending(identity).await;
+    control.close(identity.id()).await;
+    if let Some(notice) = ash_collab::pending_notice(&pending?) {
+        anyhow::bail!("Root turn ended before collaboration was collected.\nSnapshot at turn completion:\n{notice}\nAny running descendants were cancelled during shutdown.");
+    }
     Ok(())
 }
 
@@ -279,8 +296,19 @@ fn print_event(
             write_step(&step, output)?;
             *printed_steps += 1;
         }
-        SessionEvent::ToolStarted { name, .. } => {
-            eprintln!("{}", format!("[tool: {name}]").cyan());
+        SessionEvent::ToolStarted {
+            name, arguments, ..
+        } => {
+            let target = if name == "receive" {
+                arguments
+                    .get("agent")
+                    .and_then(|value| value.as_str())
+                    .map(|name| format!(" waiting for agent={name}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            eprintln!("{}", format!("[tool: {name}]{target}").cyan());
         }
         SessionEvent::ToolFinished {
             result: Err(error), ..
@@ -323,6 +351,7 @@ fn write_turn(
 
 async fn run_interactive(setup: AgentSetup) -> Result<()> {
     let AgentSetup {
+        control,
         agent,
         runtime,
         protocol,
@@ -346,6 +375,7 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
     let session = runtime.start(&agent);
 
     InteractiveController {
+        control,
         session,
         agent,
         runtime,
@@ -373,10 +403,17 @@ impl InteractiveController {
             .await;
         let mut events = self.session.events();
         let mut turns = TurnState::default();
+        let mut titles = TitleJobs::default();
         loop {
             tokio::select! {
+                title = titles.next(), if !titles.is_empty() => {
+                    if let Some(event) = title {
+                        self.send_ui_event(event).await;
+                    }
+                }
                 event = events.next() => match event {
                     Some(Ok(event)) => {
+                        let finished = matches!(&event, SessionEvent::Finished { .. });
                         match &event {
                             SessionEvent::Finished { turn, .. } => turns.finish(turn.id),
                             SessionEvent::Discarded { turn_id, .. } => turns.finish(*turn_id),
@@ -391,6 +428,16 @@ impl InteractiveController {
                             | SessionEvent::StepCommitted { .. } => {}
                         }
                         let _ = self.event_tx.send(UiEvent::Session(event)).await;
+                        if finished {
+                            match self.control.pending(self.session.identity()).await {
+                                Ok(pending) => {
+                                    if let Some(notice) = ash_collab::pending_notice(&pending) {
+                                        self.send_ui_event(UiEvent::Warning(notice)).await;
+                                    }
+                                }
+                                Err(error) => self.send_ui_event(UiEvent::Warning(format!("Cannot inspect collaboration: {error}"))).await,
+                            }
+                        }
                     }
                     Some(Err(error)) => tracing::warn!(%error, "session event receiver lagged"),
                     None => break,
@@ -404,6 +451,7 @@ impl InteractiveController {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "subagent event receiver lagged");
+                        self.refresh_subagents().await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
@@ -415,6 +463,13 @@ impl InteractiveController {
                                 Ok(turn) => {
                                     let turn_id = turn.id();
                                     turns.track(turn);
+                                    if titles.start(&self.session, &self.runtime, &self.agent, &input) {
+                                        self.send_ui_event(UiEvent::TitleChanged {
+                                            session_id: self.session.id(),
+                                            title: Some(input.clone()),
+                                            pending: true,
+                                        }).await;
+                                    }
                                     self.record_input(&input).await;
                                     Ok(turn_id)
                                 }
@@ -433,6 +488,7 @@ impl InteractiveController {
                         }
                         UiCommand::Compact => self.compact_session().await,
                         UiCommand::NewSession => {
+                            self.control.close(self.session.id()).await;
                             self.session = self.runtime.start(&self.agent);
                             let _ = self
                                 .event_tx
@@ -458,9 +514,15 @@ impl InteractiveController {
                         }
                         UiCommand::Exit => {
                             turns.cancel_active();
+                            self.control.close(self.session.id()).await;
                             break;
                         }
                     }
+                    self.send_ui_event(UiEvent::TitleChanged {
+                        session_id: self.session.id(),
+                        title: self.session.name(),
+                        pending: titles.contains(self.session.id()),
+                    }).await;
                 }
             }
         }
@@ -469,6 +531,24 @@ impl InteractiveController {
     async fn record_input(&self, input: &str) {
         if let Err(error) = self.history_store.append(input).await {
             tracing::warn!(%error, "failed to persist input history");
+        }
+    }
+
+    async fn refresh_subagents(&self) {
+        match self.control.snapshots(self.session.id()).await {
+            Ok(events) => {
+                self.send_ui_event(UiEvent::SubagentsChanged {
+                    root_id: self.session.id(),
+                    agents: events.into_iter().map(subagent_update).collect(),
+                })
+                .await
+            }
+            Err(error) => {
+                self.send_ui_event(UiEvent::CommandFailed(format!(
+                    "Cannot refresh collaboration: {error}"
+                )))
+                .await
+            }
         }
     }
 
@@ -490,6 +570,7 @@ impl InteractiveController {
                     }
                 };
                 let session_id = forked.session.id();
+                self.control.close(self.session.id()).await;
                 self.session = forked.session;
                 UiEvent::ConversationChanged {
                     session_id,
@@ -540,6 +621,14 @@ impl InteractiveController {
         let event = match self.runtime.resume(&self.agent, session_id).await {
             Ok(Some(session)) => match session.conversation().await {
                 Ok(conversation) => {
+                    if let Err(error) = self.control.restore(session.identity()).await {
+                        self.send_ui_event(UiEvent::CommandFailed(format!(
+                            "Failed to restore collaboration: {error}"
+                        )))
+                        .await;
+                        return;
+                    }
+                    self.control.close(self.session.id()).await;
                     let session_id = session.id();
                     self.session = session;
                     UiEvent::ConversationChanged {
@@ -564,6 +653,7 @@ impl InteractiveController {
                 let session = forked.session;
                 match session.conversation().await {
                     Ok(conversation) => {
+                        self.control.close(self.session.id()).await;
                         let session_id = session.id();
                         self.session = session;
                         UiEvent::ConversationChanged {
@@ -591,6 +681,182 @@ impl InteractiveController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn print_test_control(
+        running: bool,
+    ) -> (
+        tempfile::TempDir,
+        ash_collab::AgentControl,
+        ash_core::SessionIdentity,
+    ) {
+        struct Model(bool);
+        impl ash_core::ModelClient for Model {
+            fn stream(
+                &self,
+                _: ash_core::ModelRequest,
+            ) -> Result<ash_core::ModelStream, ash_core::ProtocolError> {
+                if self.0 {
+                    Ok(Box::pin(futures::stream::pending()))
+                } else {
+                    Ok(Box::pin(futures::stream::iter([
+                        Ok(ash_core::ModelEvent::Text("child finished".into())),
+                        Ok(ash_core::ModelEvent::Stop(ash_core::StopReason::EndTurn)),
+                    ])))
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(std::sync::Arc::new(Model(running)))
+            .with_session_directory(directory.path());
+        let definition = Agent::new(ModelId::new("test"), Vec::new())
+            .with_profile(Profile::builtin("default").unwrap())
+            .unwrap();
+        let control = ash_collab::AgentControl::new(runtime, vec![definition]).unwrap();
+        (
+            directory,
+            control,
+            ash_core::SessionIdentity::root(SessionId::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn print_exit_requires_receipt_and_always_closes_running_descendants() {
+        for state in ["running", "unread", "received"] {
+            let (_directory, control, root) = print_test_control(state == "running");
+            let context = ash_core::ToolContext {
+                identity: root,
+                cancellation: ash_core::CancellationToken::new(),
+                deadline: None,
+            };
+            let created: serde_json::Value = serde_json::from_str(
+                &control
+                    .create(
+                        context.clone(),
+                        ash_collab::AgentArgs {
+                            profile: "default".into(),
+                            prompt: Some("do work".into()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let child = serde_json::from_value(created["agent_id"].clone()).unwrap();
+            let args = ash_collab::WaitArgs { agent_id: child };
+            if state != "running" {
+                control.wait(context.clone(), args.clone()).await.unwrap();
+            }
+            if state == "received" {
+                let parent = control
+                    .install_root(Agent::new(ModelId::new("test"), Vec::new()))
+                    .unwrap();
+                let wait = parent
+                    .tools()
+                    .iter()
+                    .find(|tool| tool.name() == "receive")
+                    .unwrap();
+                let args = serde_json::json!({"agent":created["name"]});
+                let output = wait.execute(context.clone(), args.clone()).await.unwrap();
+                wait.committed(context, &args, &output).await.unwrap();
+            }
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                finish_print(&control, root),
+            )
+            .await
+            .unwrap();
+            if state == "received" {
+                assert!(result.is_ok());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&child.to_string()));
+                assert!(error.contains(state));
+                assert!(error.contains("before collaboration was collected"));
+            }
+            assert!(control
+                .pending(root)
+                .await
+                .unwrap()
+                .iter()
+                .all(|work| work.state != ash_collab::PendingState::Running));
+        }
+    }
+
+    #[tokio::test]
+    async fn print_exit_without_delegation_does_not_require_wait() {
+        let (_directory, control, root) = print_test_control(false);
+        assert!(finish_print(&control, root).await.is_ok());
+    }
+
+    #[test]
+    fn builtin_profiles_select_tools_without_inheriting_management() {
+        let directory = tempfile::tempdir().unwrap();
+        let tools = ash_tools::tools(directory.path().to_path_buf(), None).unwrap();
+        let base = Agent::new(ash_core::ModelId::new("model"), tools);
+        let agents = build_profile_agents(&base, &[], None).unwrap();
+        for agent in agents {
+            let profile = agent.profile().unwrap();
+            let names = agent
+                .tools()
+                .iter()
+                .map(|tool| tool.name())
+                .collect::<Vec<_>>();
+            assert_eq!(names.contains(&"write"), profile.name() == "default");
+            assert_eq!(names.contains(&"edit"), profile.name() == "default");
+            assert!(names.contains(&"bash"));
+            assert!(!names.contains(&"agent"));
+            assert!(agent
+                .system_prompt()
+                .unwrap()
+                .starts_with(profile.instructions()));
+            assert!(agent
+                .system_prompt()
+                .unwrap()
+                .contains("Shell scripts are not automatically analyzed"));
+        }
+    }
+
+    #[test]
+    fn startup_skill_adds_tools_to_profiles_without_removing_existing_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill_dir = directory.path().join(".agents/skills/ash-test-extension");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"),
+            "---\nname: ash-test-extension\ndescription: Test extension\ntools: [write, read]\n---\nextension rules").unwrap();
+        let skill = Skill::discover(directory.path())
+            .unwrap()
+            .into_iter()
+            .find(|skill| skill.name == "ash-test-extension")
+            .unwrap();
+        let base = Agent::new(
+            ash_core::ModelId::new("model"),
+            ash_tools::tools(directory.path().to_path_buf(), None).unwrap(),
+        );
+        let agents =
+            build_profile_agents(&base, std::slice::from_ref(&skill), Some(&skill)).unwrap();
+        for agent in agents {
+            let names = agent
+                .tools()
+                .iter()
+                .map(|tool| tool.name())
+                .collect::<Vec<_>>();
+            assert!(names.contains(&"write"));
+            assert!(names.contains(&"bash"));
+            assert!(names.contains(&"skill"));
+            assert_eq!(names.iter().filter(|name| **name == "read").count(), 1);
+            let prompt = agent.system_prompt().unwrap();
+            assert_eq!(prompt.matches("extension rules").count(), 1);
+            assert!(!agent
+                .without_tools(&["skill"])
+                .system_prompt()
+                .unwrap()
+                .contains("extension rules"));
+        }
+        let mut invalid = skill.clone();
+        invalid.tools = Some(vec!["unknown".into()]);
+        assert!(build_profile_agents(&base, &[], Some(&invalid)).is_err());
+        assert_eq!(base.tools().len(), 7);
+    }
 
     #[test]
     fn print_output_ignores_retry_previews_and_recovers_missed_steps_once() {

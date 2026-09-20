@@ -2,7 +2,7 @@ use std::io::{self, Stdout, Write};
 
 use crossterm::{
     cursor::{MoveTo, Show},
-    event::{DisableBracketedPaste, EnableBracketedPaste},
+    event::{DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange},
     execute, queue,
     style::{Attribute, ResetColor, SetAttribute},
     terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
@@ -80,7 +80,7 @@ impl InlineScreen {
     pub(crate) fn enter() -> io::Result<Self> {
         let guard = TerminalGuard::enter()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnableBracketedPaste, Show)?;
+        execute!(stdout, EnableBracketedPaste, EnableFocusChange, Show)?;
 
         let (width, height) = terminal::size()?;
         if width == 0 || height == 0 {
@@ -388,6 +388,7 @@ impl TerminalGuard {
         let screen_result = execute!(
             stdout,
             DisableBracketedPaste,
+            DisableFocusChange,
             ResetColor,
             SetAttribute(Attribute::Reset),
             Show

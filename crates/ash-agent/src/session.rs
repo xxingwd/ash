@@ -4,7 +4,7 @@ use ash_core::{
     AshError, CancellationToken, Conversation, Input, SessionError, SessionEvent, SessionId,
     SessionIdentity, Step, Turn, TurnId, TurnResult,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::{
@@ -19,6 +19,7 @@ const MAX_PENDING_TURNS: usize = 64;
 
 #[derive(Clone)]
 pub struct Session {
+    name: watch::Receiver<Option<String>>,
     identity: SessionIdentity,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
@@ -26,6 +27,7 @@ pub struct Session {
 }
 
 pub struct TurnHandle {
+    started: Option<oneshot::Receiver<()>>,
     session_id: SessionId,
     id: TurnId,
     cancellation: CancellationToken,
@@ -38,6 +40,7 @@ pub struct ForkedSession {
 }
 
 struct QueuedTurn {
+    started: oneshot::Sender<()>,
     id: TurnId,
     input: Input,
     cancellation: CancellationToken,
@@ -46,6 +49,10 @@ struct QueuedTurn {
 }
 
 enum Command {
+    NameIfUnnamed {
+        name: String,
+        reply: oneshot::Sender<Result<(), AshError>>,
+    },
     Submit(QueuedTurn),
     View(oneshot::Sender<Result<Conversation, AshError>>),
     Undo(oneshot::Sender<Result<Option<ForkedSession>, AshError>>),
@@ -62,6 +69,7 @@ enum Command {
 impl Session {
     pub(crate) fn spawn(state: SessionActorState) -> Self {
         let identity = state.identity;
+        let name = state.name.subscribe();
         let (commands, command_rx) = mpsc::channel(64);
         let (events, _) = broadcast::channel(256);
         let actor_events = events.clone();
@@ -82,6 +90,7 @@ impl Session {
             actor_capacity.close();
         });
         Self {
+            name,
             identity,
             commands,
             events,
@@ -102,6 +111,19 @@ impl Session {
     #[must_use]
     pub fn events(&self) -> BroadcastStream<SessionEvent> {
         BroadcastStream::new(self.events.subscribe())
+    }
+
+    /// The generated name, absent until naming succeeds. The input preview is
+    /// kept separately in the store as the fallback for unnamed sessions.
+    #[must_use]
+    pub fn name(&self) -> Option<String> {
+        self.name.borrow().clone()
+    }
+
+    /// Apply automatic metadata only while the session remains unnamed.
+    pub async fn name_if_unnamed(&self, name: String) -> Result<(), AshError> {
+        self.ask(|reply| Command::NameIfUnnamed { name, reply })
+            .await
     }
 
     pub async fn submit(&self, input: impl Into<Input>) -> Result<TurnHandle, AshError> {
@@ -184,8 +206,10 @@ impl Session {
         let id = TurnId::new();
         let cancellation = CancellationToken::new();
         let (completion_tx, completion) = oneshot::channel();
+        let (started_tx, started) = oneshot::channel();
         (
             Command::Submit(QueuedTurn {
+                started: started_tx,
                 id,
                 input,
                 cancellation: cancellation.clone(),
@@ -193,6 +217,7 @@ impl Session {
                 _permit: permit,
             }),
             TurnHandle {
+                started: Some(started),
                 session_id: self.id(),
                 id,
                 cancellation,
@@ -203,6 +228,12 @@ impl Session {
 }
 
 impl TurnHandle {
+    pub async fn wait_started(&mut self) -> Result<(), AshError> {
+        if let Some(started) = self.started.take() {
+            started.await.map_err(|_| closed())?;
+        }
+        Ok(())
+    }
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
         self.session_id
@@ -249,12 +280,14 @@ async fn run_queued_turn(
     events: &broadcast::Sender<SessionEvent>,
 ) {
     let QueuedTurn {
+        started,
         id,
         input,
         cancellation,
         completion,
         _permit,
     } = queued;
+    let _ = started.send(());
     publish(events, SessionEvent::Started(id));
     let (live_tx, mut live_rx) = mpsc::channel(64);
     let (committer, mut commits) = StepCommitter::channel();
@@ -324,7 +357,7 @@ async fn run_queued_turn(
                     cancellation.cancel();
                     continue;
                 };
-                dispatch_active(command, queue);
+                dispatch_active(command, state, queue).await;
             }
         }
     };
@@ -332,7 +365,7 @@ async fn run_queued_turn(
         publish(events, event);
     }
     while let Ok(command) = commands.try_recv() {
-        dispatch_active(command, queue);
+        dispatch_active(command, state, queue).await;
     }
 
     let discard = matches!(outcome.turn.result, TurnResult::Cancelled)
@@ -396,8 +429,15 @@ async fn commit_outcome(
     }
 }
 
-fn dispatch_active(command: Command, queue: &mut VecDeque<QueuedTurn>) {
+async fn dispatch_active(
+    command: Command,
+    state: &mut SessionActorState,
+    queue: &mut VecDeque<QueuedTurn>,
+) {
     match command {
+        Command::NameIfUnnamed { name, reply } => {
+            let _ = reply.send(state.name_if_unnamed(name).await);
+        }
         Command::Submit(turn) => queue.push_back(turn),
         Command::View(reply) => reject_busy(reply),
         Command::Undo(reply) => reject_busy(reply),
@@ -412,6 +452,9 @@ async fn dispatch_idle(
     queue: &mut VecDeque<QueuedTurn>,
 ) {
     match command {
+        Command::NameIfUnnamed { name, reply } => {
+            let _ = reply.send(state.name_if_unnamed(name).await);
+        }
         Command::Submit(turn) => queue.push_back(turn),
         Command::View(reply) => {
             let _ = reply.send(Ok(state.conversation.clone()));
@@ -529,6 +572,7 @@ fn turn_result_label(result: &TurnResult) -> &'static str {
 }
 
 pub(crate) struct SessionActorState {
+    name: watch::Sender<Option<String>>,
     identity: SessionIdentity,
     agent: Agent,
     runtime: Runtime,
@@ -546,13 +590,14 @@ impl SessionActorState {
         Self::with_identity(agent, runtime, parent.child())
     }
 
-    fn with_identity(agent: Agent, runtime: Runtime, identity: SessionIdentity) -> Self {
+    pub(crate) fn with_identity(agent: Agent, runtime: Runtime, identity: SessionIdentity) -> Self {
         let store = runtime.session_store_handle();
         Self {
             identity,
             agent,
             runtime,
             conversation: Conversation::new(),
+            name: watch::channel(None).0,
             store,
             writer: None,
         }
@@ -565,14 +610,34 @@ impl SessionActorState {
         if !opened.session.identity.is_root() {
             return Err(SessionError::ChildSession.into());
         }
-        self.restore(opened);
+        self.restore(opened)?;
         Ok(true)
     }
 
-    fn restore(&mut self, opened: OpenedSession) {
+    fn restore(&mut self, opened: OpenedSession) -> Result<(), AshError> {
+        if let Some(snapshot) = &opened.session.definition {
+            self.agent = self.agent.restore(snapshot)?;
+        }
+        self.name.send_replace(opened.session.name);
         self.identity = opened.session.identity;
         self.conversation = opened.session.conversation;
         self.writer = Some(opened.writer);
+        self.writer
+            .as_mut()
+            .ok_or_else(closed)?
+            .set_definition(self.agent.snapshot());
+        Ok(())
+    }
+
+    pub(crate) async fn resume_child(&mut self) -> Result<bool, AshError> {
+        let Some(opened) = self.store.open(self.identity.id()).await? else {
+            return Ok(false);
+        };
+        if opened.session.identity != self.identity {
+            return Err(AshError::Config("child identity mismatch".into()));
+        }
+        self.restore(opened)?;
+        Ok(true)
     }
 
     async fn commit_turn(
@@ -602,7 +667,15 @@ impl SessionActorState {
         start: Option<TurnStart>,
         step: Arc<Step>,
     ) -> Result<(), AshError> {
-        self.writer().await?.commit_step(start, step).await
+        let mut candidate = self.agent.clone();
+        candidate
+            .apply_step(&step)
+            .map_err(|error| AshError::Config(error.to_string()))?;
+        let snapshot = candidate.snapshot();
+        self.writer().await?.set_definition(snapshot);
+        self.writer().await?.commit_step(start, step).await?;
+        self.agent = candidate;
+        Ok(())
     }
 
     async fn compact(&mut self, cancellation: &CancellationToken) -> Result<bool, AshError> {
@@ -611,7 +684,7 @@ impl SessionActorState {
         }
         let tools = self.agent.tool_definitions();
         let before = estimate_request_tokens(
-            self.agent.system_prompt(),
+            self.agent.system_prompt().as_deref(),
             &self.conversation.context(),
             &tools,
         );
@@ -626,7 +699,7 @@ impl SessionActorState {
             return Ok(false);
         };
         let after = estimate_request_tokens(
-            self.agent.system_prompt(),
+            self.agent.system_prompt().as_deref(),
             &self.conversation.context_with_summary(&summary),
             &tools,
         );
@@ -658,6 +731,7 @@ impl SessionActorState {
         let mut state = Self::new(self.agent.clone(), self.runtime.clone());
         if conversation.summary().is_some() || !conversation.turns().is_empty() {
             let mut writer = state.store.open_new(state.identity).await?;
+            writer.set_definition(state.agent.snapshot());
             writer.seed(&conversation, &input).await?;
             state.writer = Some(writer);
         }
@@ -665,9 +739,25 @@ impl SessionActorState {
         Ok(Some((state, input)))
     }
 
+    async fn name_if_unnamed(&mut self, name: String) -> Result<(), AshError> {
+        if self.name.borrow().is_some() {
+            return Ok(());
+        }
+        let name = crate::title::normalize_title(&name)
+            .ok_or_else(|| AshError::Config("session name cannot be empty".into()))?;
+        self.writer().await?.set_name(name.clone()).await?;
+        self.name.send_replace(Some(name));
+        Ok(())
+    }
+
     async fn writer(&mut self) -> Result<&mut SessionWriter, AshError> {
         if self.writer.is_none() {
             self.writer = Some(self.store.open_new(self.identity).await?);
+            let snapshot = self.agent.snapshot();
+            self.writer
+                .as_mut()
+                .ok_or_else(closed)?
+                .set_definition(snapshot);
         }
         self.writer.as_mut().ok_or_else(closed)
     }
@@ -710,6 +800,154 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn capability_commit_is_session_local_and_restores_the_original_profile() {
+        struct InspectModel {
+            requests: StdMutex<Vec<ModelRequest>>,
+        }
+        impl ash_core::ModelClient for InspectModel {
+            fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                let index = self.requests.lock().unwrap().len();
+                self.requests.lock().unwrap().push(request);
+                let call = |id: &str, name: &str| ModelEvent::ToolCall {
+                    id: ash_core::ToolCallId::from_provider(id),
+                    name: name.into(),
+                    arguments: serde_json::json!({}),
+                };
+                let events = match index {
+                    0 => vec![
+                        call("activate", "activate"),
+                        call("too-soon", "write"),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ],
+                    1 => vec![
+                        call("allowed", "write"),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ],
+                    _ => vec![
+                        ModelEvent::Text("done".into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ],
+                };
+                Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+            }
+        }
+        let directory = TempDir::new().unwrap();
+        let model = Arc::new(InspectModel {
+            requests: StdMutex::new(Vec::new()),
+        });
+        let runtime = Runtime::new(model.clone()).with_session_directory(directory.path());
+        let activate = define_tool(
+            "activate",
+            "activate extra tools",
+            |_, _: serde_json::Value| async {
+                Ok(ash_core::ToolOutput {
+                    text: "activated".into(),
+                    installed_tools: vec!["write".into()],
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        let write = define_tool("write", "write", |_, _: serde_json::Value| async {
+            Ok("written")
+        })
+        .unwrap();
+        let profile = crate::Profile::parse(
+            "test",
+            "---\ndescription: old role\ntools: activate\n---\noriginal role instructions",
+        )
+        .unwrap();
+        let base = Agent::new(ModelId::new("model"), vec![activate, write])
+            .with_profile(profile)
+            .unwrap();
+        let session = runtime.start(&base);
+        let id = session.id();
+        let turn = session
+            .submit("activate")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let calls = turn.tool_calls().collect::<Vec<_>>();
+        assert!(calls[0].result.is_ok());
+        assert!(calls[1].result.is_err());
+        assert!(calls[2].result.is_ok());
+        assert!(!model.requests.lock().unwrap()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write"));
+        assert!(model.requests.lock().unwrap()[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write"));
+        let second = runtime.start(&base);
+        second
+            .submit("independent")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(!model.requests.lock().unwrap()[3]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write"));
+        drop(session);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let changed = base
+            .with_profile(
+                crate::Profile::parse(
+                    "test",
+                    "---\ndescription: new role\n---\nreplacement role instructions",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let restored = runtime.resume(&changed, id).await.unwrap().unwrap();
+        restored
+            .submit("resume")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let requests = model.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert!(last
+            .system
+            .as_ref()
+            .unwrap()
+            .contains("original role instructions"));
+        assert!(!last
+            .system
+            .as_ref()
+            .unwrap()
+            .contains("replacement role instructions"));
+        assert!(last.tools.iter().any(|tool| tool.name == "write"));
+    }
+
+    #[tokio::test]
+    async fn names_can_arrive_during_turns_without_overwriting_existing_names() {
+        let directory = TempDir::new().unwrap();
+        let runtime = runtime(Arc::new(PendingModel), &directory);
+        let session = runtime.start(&agent());
+        let mut turn = session.submit("original input").await.unwrap();
+        turn.wait_started().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.name_if_unnamed("修复会话标题".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        session.name_if_unnamed("late result".into()).await.unwrap();
+        assert_eq!(session.name().as_deref(), Some("修复会话标题"));
+        turn.cancellation_token().cancel();
+        assert!(turn.wait().await.is_err());
+    }
 
     struct MockModel {
         responses: StdMutex<VecDeque<Vec<ModelEvent>>>,

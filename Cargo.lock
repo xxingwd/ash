@@ -161,6 +161,8 @@ version = "0.1.0"
 dependencies = [
  "ash-agent",
  "ash-core",
+ "async-trait",
+ "fake",
  "futures",
  "schemars",
  "serde",
@@ -213,6 +215,7 @@ name = "ash-tools"
 version = "0.1.0"
 dependencies = [
  "ash-core",
+ "async-trait",
  "htmd",
  "ignore",
  "image",
@@ -683,6 +686,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deunicode"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
+
+[[package]]
 name = "directories"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -772,6 +781,17 @@ dependencies = [
  "futures-core",
  "nom 7.1.3",
  "pin-project-lite",
+]
+
+[[package]]
+name = "fake"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea6be833b323a56361118a747470a45a1bcd5c52a2ec9b1e40c83dafe687e453"
+dependencies = [
+ "deunicode",
+ "either",
+ "rand",
 ]
 
 [[package]]

@@ -70,8 +70,17 @@ pub enum UiCommand {
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
+    TitleChanged {
+        session_id: SessionId,
+        title: Option<String>,
+        pending: bool,
+    },
     Session(SessionEvent),
     Subagent(SubagentUpdate),
+    SubagentsChanged {
+        root_id: SessionId,
+        agents: Vec<SubagentUpdate>,
+    },
     ConversationChanged {
         session_id: SessionId,
         conversation: Conversation,
@@ -85,6 +94,7 @@ pub enum UiEvent {
         sessions: Vec<SessionSummary>,
     },
     CommandFailed(String),
+    Warning(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +104,9 @@ pub(crate) struct ContextUsage {
 }
 
 pub(crate) struct AppState {
+    terminal_focused: bool,
+    pub(crate) session_title: Option<String>,
+    pub(crate) title_pending: bool,
     submission: Option<PendingSubmission>,
     pub(crate) protocol: String,
     pub(crate) model: String,
@@ -183,6 +196,9 @@ impl AppState {
         working_dir: PathBuf,
     ) -> Self {
         Self {
+            terminal_focused: true,
+            session_title: None,
+            title_pending: false,
             submission: None,
             protocol,
             model,
@@ -210,6 +226,10 @@ impl AppState {
 
     fn select_session(&mut self, session_id: SessionId, conversation: Conversation) -> bool {
         let changed = self.session_id != Some(session_id);
+        if changed {
+            self.session_title = conversation.turns().first().map(|turn| turn.input.text());
+            self.title_pending = false;
+        }
         self.session_id = Some(session_id);
         self.conversation = conversation;
         self.inputs.clear();
@@ -229,8 +249,6 @@ impl AppState {
         }
 
         let position = self.subagents.iter().position(identity).unwrap_or_else(|| {
-            self.subagents
-                .retain(|agent| agent.root_id != update.root_id || agent.name != update.name);
             self.subagents.push(SubagentView {
                 root_id: update.root_id,
                 session_id: update.session_id,
@@ -243,7 +261,10 @@ impl AppState {
         });
         let agent = &mut self.subagents[position];
         match update.kind {
-            SubagentUpdateKind::StateChanged(state) => agent.state = state,
+            SubagentUpdateKind::StateChanged(state) => {
+                agent.state = state;
+                agent.name = update.name;
+            }
             SubagentUpdateKind::Session(event) => update_subagent_session(agent, event),
             SubagentUpdateKind::Removed => {}
         }
@@ -266,6 +287,22 @@ impl AppState {
 
     fn finish_turn(&mut self, turn_id: TurnId) -> Option<String> {
         self.inputs.remove(&turn_id)
+    }
+
+    fn should_notify_completion(&self, event: &SessionEvent) -> bool {
+        let SessionEvent::Finished { turn, .. } = event else {
+            return false;
+        };
+        !self.terminal_focused
+            && self.submission.is_none()
+            && self.operation.accepts_live_output()
+            && matches!(
+                turn.result,
+                ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn)
+            )
+            && (self.current_turn_id() == Some(turn.id)
+                || (self.current_turn_id().is_none() && self.inputs.contains_key(&turn.id)))
+            && self.inputs.keys().all(|id| *id == turn.id)
     }
 
     fn finish_command_failure(&mut self) {
@@ -377,6 +414,8 @@ impl App {
             self.working_dir,
         );
         let mut keys = EventStream::new();
+        let mut title_tick = tokio::time::interval(Duration::from_millis(100));
+        title_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut status_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + STATUS_INTERVAL,
             STATUS_INTERVAL,
@@ -403,6 +442,9 @@ impl App {
                         LoopAction::ResetTimers => status_tick.reset(),
                         LoopAction::Exit => break,
                     }
+                }
+                _ = title_tick.tick() => {
+                    terminal.refresh_title(&state)?;
                 }
                 _ = status_tick.tick() => {
                     let mut effect = RenderPlan::None;
@@ -435,15 +477,42 @@ fn handle_ui_event(
     event: UiEvent,
 ) -> anyhow::Result<LoopAction> {
     match event {
+        UiEvent::TitleChanged {
+            session_id,
+            title,
+            pending,
+        } => {
+            if state.session_id == Some(session_id) {
+                if title.is_some() {
+                    state.session_title = title;
+                }
+                state.title_pending = pending;
+                terminal.refresh_title(state)?;
+            }
+            Ok(LoopAction::Continue)
+        }
         UiEvent::Session(event) => handle_session_event(state, terminal, event),
         UiEvent::Subagent(update) => {
             state.update_subagent(update);
             state.apply(terminal, RenderPlan::Redraw)?;
             Ok(LoopAction::Continue)
         }
+        UiEvent::SubagentsChanged { root_id, agents } => {
+            state.subagents.retain(|agent| agent.root_id != root_id);
+            for agent in agents {
+                state.update_subagent(agent);
+            }
+            state.apply(terminal, RenderPlan::Redraw)?;
+            Ok(LoopAction::Continue)
+        }
         UiEvent::CommandFailed(error) => {
             state.finish_command_failure();
             let plan = state.error(&error).merge(RenderPlan::Redraw);
+            state.apply(terminal, plan)?;
+            Ok(LoopAction::Continue)
+        }
+        UiEvent::Warning(message) => {
+            let plan = state.error(&message).merge(RenderPlan::Redraw);
             state.apply(terminal, plan)?;
             Ok(LoopAction::Continue)
         }
@@ -502,8 +571,12 @@ fn handle_session_event(
     terminal: &mut TerminalUi,
     event: SessionEvent,
 ) -> anyhow::Result<LoopAction> {
+    let notify = state.should_notify_completion(&event);
     let (plan, action) = update_session(state, event);
     state.apply(terminal, plan)?;
+    if notify {
+        crate::notification::completed(state.session_title.as_deref());
+    }
     Ok(action)
 }
 
@@ -659,6 +732,14 @@ async fn handle_terminal_event(
     event: CrosstermEvent,
 ) -> anyhow::Result<LoopAction> {
     match event {
+        CrosstermEvent::FocusGained => {
+            state.terminal_focused = true;
+            Ok(LoopAction::Continue)
+        }
+        CrosstermEvent::FocusLost => {
+            state.terminal_focused = false;
+            Ok(LoopAction::Continue)
+        }
         CrosstermEvent::Resize(width, height) => {
             state.resize(terminal, width, height)?;
             Ok(LoopAction::Continue)
@@ -1247,6 +1328,42 @@ mod tests {
     }
 
     #[test]
+    fn same_named_subagents_keep_independent_rows_and_states() {
+        let root_id = SessionId::new();
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let mut state = test_state();
+        let update = |session_id, kind| SubagentUpdate {
+            root_id,
+            session_id,
+            name: "review Alice".into(),
+            kind,
+        };
+        for session_id in [first, second] {
+            state.update_subagent(update(
+                session_id,
+                SubagentUpdateKind::StateChanged(SubagentViewState::Running),
+            ));
+        }
+        state.update_subagent(update(
+            first,
+            SubagentUpdateKind::StateChanged(SubagentViewState::Idle),
+        ));
+        assert_eq!(state.subagents.len(), 2);
+        assert!(state
+            .subagents
+            .iter()
+            .any(|agent| agent.session_id == first && agent.state == SubagentViewState::Idle));
+        assert!(state
+            .subagents
+            .iter()
+            .any(|agent| agent.session_id == second && agent.state == SubagentViewState::Running));
+        state.update_subagent(update(first, SubagentUpdateKind::Removed));
+        assert_eq!(state.subagents.len(), 1);
+        assert_eq!(state.subagents[0].session_id, second);
+    }
+
+    #[test]
     fn child_session_events_project_live_stats_and_tool_count() {
         let root_id = SessionId::new();
         let session_id = SessionId::new();
@@ -1304,6 +1421,61 @@ mod tests {
             result: ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
             stats: ash_core::TurnStats::default(),
         })
+    }
+
+    #[test]
+    fn completion_notification_requires_an_unfocused_idle_queue_and_live_success() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        let event = SessionEvent::Finished {
+            turn: settled_turn(id, "task"),
+            summary: None,
+        };
+        state.queue_input(id, "task".into());
+        state.track_turn(id);
+        state.operation.start_turn();
+        assert!(!state.should_notify_completion(&event));
+        state.terminal_focused = false;
+        assert!(state.should_notify_completion(&event));
+
+        let next = TurnId::new();
+        state.queue_input(next, "follow up".into());
+        assert!(!state.should_notify_completion(&event));
+        state.finish_turn(next);
+
+        let (commands, _receiver) = tokio::sync::mpsc::channel(1);
+        state.submission = Some(
+            PendingSubmission::send(&commands, "follow up".into(), SubmissionPolicy::Queue)
+                .unwrap(),
+        );
+        assert!(!state.should_notify_completion(&event));
+        state.submission = None;
+
+        for result in [
+            ash_core::TurnResult::Cancelled,
+            ash_core::TurnResult::Failed("failed".into()),
+            ash_core::TurnResult::Truncated,
+            ash_core::TurnResult::Stopped(ash_core::StopReason::MaxTokens),
+        ] {
+            let mut turn = (*settled_turn(id, "task")).clone();
+            turn.result = result;
+            assert!(!state.should_notify_completion(&SessionEvent::Finished {
+                turn: Arc::new(turn),
+                summary: None,
+            }));
+        }
+        state.operation.begin_cancellation();
+        assert!(!state.should_notify_completion(&event));
+        state.operation.start_turn();
+        assert!(!state.should_notify_completion(&SessionEvent::Finished {
+            turn: settled_turn(next, "stale"),
+            summary: None,
+        }));
+
+        assert!(state.should_notify_completion(&event));
+        update_session(&mut state, event.clone());
+        // Duplicate completion or restored history cannot notify again.
+        assert!(!state.should_notify_completion(&event));
     }
 
     #[test]

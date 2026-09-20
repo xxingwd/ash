@@ -12,8 +12,7 @@ provider, persistence, and presentation details at their boundaries.
 | `ash-protocol` | Translation between provider wire formats and `ash-core::ModelContext` |
 | `ash-tools` | Filesystem, search, shell, editing, and web tools |
 | `ash-agent` | Agent definition, turn execution, sessions, compaction, and JSONL persistence |
-| `ash-collab` | Optional named child-agent communication |
-| `ash-workflow` | JavaScript workflows and child-task lifecycles |
+| `ash-collab` | Direct-child delegation, durable receipts, and recovery |
 | `ash-tui` | Inline terminal state, rendering, and interaction |
 | `ash-cli` | Provider, prompt, tool, collaboration, and UI assembly |
 
@@ -57,14 +56,55 @@ apply this explicit configuration rather than reading process-global environment
 
 ## Runtime and session
 
-`Agent` is immutable behavior shared by sessions: model ID, system prompt, tools, context limit, and
-tool timeout. `Runtime` owns the model client and the concrete JSONL store. It exposes three creation
-paths:
+### Profiles and prompt composition
+
+`ash-agent` embeds `agents/default.md`, `agents/explore.md`, and `agents/review.md`. Markdown
+frontmatter has a description and optional comma-separated `tools`; the body is role instructions.
+Omitted tools select the regular catalog, an empty string selects none, and invalid metadata or tool
+names fail creation. Profiles do not select models. A session's resolved profile is fixed at creation,
+including across resume.
+
+`Agent::system_prompt()` composes explicit instructions, role, environment, installed tool instructions,
+and repository rules. `Tool::instructions` makes the installed tool name the stable contribution key.
+Module installers own their text; CLI only chooses definitions and installers. The composer has no
+profile-specific branches or general plugin lifecycle. Creation tools render the actual profile catalog.
+
+`PromptContext` loads the initial project-root-to-cwd `AGENTS.md` chain. Typed `RepositoryInstruction`
+values retain file path, directory scope, and content. File tools discover deeper applicable rules
+before execution; unseen rules return a deferred result without performing the operation. A subsequent
+request may retry. Same-batch calls use the old observed snapshot and cannot bypass the check. Rules
+are upserted by path, so changed files replace old versions rather than accumulating contradictory
+System blocks. Sibling directory rules are not loaded. Bounds and IO failures remain explicit.
+Shell instructions require checking applicable rules; arbitrary shell scripts are not path-analyzed
+or sandboxed by this mechanism.
+
+The immutable Agent definition retains a registered tool catalog separately from its selected tools.
+A Session owns its current definition snapshot. Skills add registered tools rather than intersecting
+profile tools. `ToolOutput` carries typed installed-tool and observed-rule effects; these fields are
+not sent as extra provider content. The engine validates all effects against a candidate definition,
+commits the step and resulting snapshot together, and only then publishes the next request's tools.
+Same-response tool calls use the previous snapshot. Invalid additions do not partially install;
+other sessions remain unchanged. Runtime skill reads do not change models. Startup skills retain
+existing explicit model overrides. Child definitions remove collab tools from both
+the installed set and the registered catalog; a skill cannot reinstall forbidden creation tools.
+
+`AgentSnapshot` stores resolved profile, explicit prompt, environment, tool names, tool-owned instructions,
+and observed repository rules. Restore resolves names against registered implementations and fails
+on missing tools instead of silently changing capabilities. Providers and API credentials remain
+runtime configuration, not definition fields. Stored environment text is historical context; physical
+file/shell working directory still belongs to the current runtime, so resume should use the same cwd.
+
+### Execution
+
+`Agent` is an immutable template copied into each session: model ID, system prompt, tools, context limit, and
+tool timeout. `Runtime` owns the model client and the concrete JSONL store. Its root creation paths are:
 
 ```text
 start(agent)                    -> new root session
 start_child(agent, parent)      -> new child session
 resume(agent, session_id)       -> existing root session
+start_at(agent, identity)       -> caller-owned identity
+restore_child(agent, identity)  -> existing child, or explicit missing record
 ```
 
 `Session` is an actor and the sole writer for its conversation. It serializes a bounded FIFO of
@@ -75,29 +115,40 @@ queue. Each queued turn owns one semaphore permit until it finishes. `submit` wa
 `try_submit` reports `QueueFull` without blocking.
 
 `SessionIdentity` contains `id`, `root_id`, and `parent_id`, and validates those relationships during
-construction and deserialization. Collaboration names are transient routing keys, not identity.
+construction and deserialization. Collaboration uses instance IDs internally. Model-facing tools resolve stable
+agent names within the root session, then apply direct-parent checks.
+Agent names follow an index into the `fake` English first-name dictionary; exhausted or occupied names receive
+numeric suffixes. Names are persisted on nodes,
+while events, execution state and storage paths retain IDs. Only structured identity metadata
+is projected to names; message bodies and history cursor IDs are left intact.
 
 ## Persistence
 
 The only durable records are:
 
 ```text
-Init { identity, created_at, title }
+Init { identity, created_at, title, definition }
+Title { title }
 TurnStart { id, input }
-TurnStep { step }
+TurnStep { step, definition }
 TurnEnd { result, stats, summary }
 Checkpoint { summary }
+Definition { definition }
 ```
 
 Each record occupies one JSONL line. `Init` never embeds history. A turn is one `TurnStart`, zero or
-more ordered `TurnStep` records, then one `TurnEnd`. Every completed step is flushed and synced before
+more ordered `TurnStep` records, then one `TurnEnd`. Definition includes the selected profile and
+installed capabilities, never the provider client. Initial metadata is bounded at 1 MiB, and oversize
+creation is rejected before writing. Every completed step is flushed and synced before
 the runner accepts it into the next model request. Final provider statistics belong to `TurnEnd`.
 `TurnEnd.summary`, when present, summarizes all turns before that record; a standalone
 `Checkpoint` summarizes every turn before its position.
 
 Replay first validates complete records and finds the latest compaction boundary, then reconstructs
 the conversation from that boundary. Covered turns are not retained. A trailing open turn is not a
-settled business result and is truncated from its `TurnStart` when the session reopens. Nested starts, orphan steps or
+settled business result and is truncated from its `TurnStart` when the session reopens. The latest
+committed ability snapshot is retained in a standalone `Definition` record, even when that incomplete
+turn is removed, so repeated resume cannot lose previously committed tools. Nested starts, orphan steps or
 ends, duplicate turn IDs, and checkpoints inside an open turn are corruption.
 
 The writer lazily creates and exclusively locks `<session-id>.jsonl`. A successful append flushes and
@@ -106,10 +157,14 @@ treated as an interrupted append and truncated when the session is reopened. Any
 record, invalid identity, or misplaced `Init` is corruption.
 
 There is deliberately no format version, alternate legacy parser, or dual write. Additive fields may
-use a Serde default only when the storage boundary can restore their exact value from canonical turn
-content; other layout changes require old data to be removed.
+use a Serde default for optional absent facts; there is no promised migration for obsolete collaboration
+records.
 
-Root listing reads only `Init`. Child sessions use the same store but cannot be resumed through the
+Root listing reads `Init` and projects the latest `Title` record without replaying conversation bodies.
+The first input remains the fallback title. Interactive root sessions generate a short name in a
+separate, bounded, tool-free model request; the session actor remains the only metadata writer.
+Names arriving during an interrupted turn are retained when that turn is truncated on reopen.
+Terminal titles and their activity spinner are owned exclusively by the TUI. Child sessions use the same store but cannot be resumed through the
 root path. Tree listing and deletion use `root_id` to include durable descendants.
 
 ## Fork and undo
@@ -205,18 +260,55 @@ disables it.
 
 ## Collaboration
 
-`ash-collab` owns named child-session routing, pending counts, and unread completions. It does not own
-a scheduler, turn state machine, conversation copy, usage accumulator, or cancellation registry.
-Children run the base `Agent`, so they keep independent durable conversations without recursively
-inheriting collaboration tools.
+`ash-collab::AgentControl` owns four tools: `agent`, `message`, `receive`, and `list`.
+The root creates independent direct children using a profile and optional initial prompt. Definitions
+are ordinary Agents. Children have no collaboration tools in either their installed set or registered
+catalog; skills cannot restore those capabilities. Profile catalogs and coordination instructions belong
+to the root's installed tools. Dynamic task input carries identity and sender facts, not authority.
 
-Submitting work is synchronous with the controller lock and uses the session's bounded `try_submit`.
-A short-lived task waits for each `TurnHandle`, publishes its settled result, and wakes waiters. Waiting
-consumes available completions but does not cancel child work.
+Creation validates before preparing a Session, atomically saves the child, publishes its state, then
+starts the optional task. Unpublished creation failures remove the new node. A failure after state
+replacement retains the node and pauses submissions until restore saves successfully. Failure to start
+a published child returns created=true and start_error with a receivable diagnostic; callers must reuse it.
 
-`AgentControl` subscribes once to each child session and wraps activity events with root ID, child
-session ID, and name. A controller broadcast carries those facts to embedding applications. Pending
-counts remain the authority for running/idle state; there is no child status query or watch snapshot.
+Each Node owns one execution line, at most one accepted replacement, and a last result/unread flag.
+The controller lock orders acceptance, replacement, completion and persistence. Execution IDs reject
+late callbacks. Accepted commands finish in owned tasks even if the caller drops its tool future;
+cancellation before acceptance rejects them. Different child Sessions run concurrently.
+
+message addresses a direct child. It starts idle received work or cancels the current turn and starts
+the accepted replacement after it settles. A second replacement while settling is rejected. Cancellation
+does not roll back edits. Children report results or ask for help through their final replies.
+
+receive follows the child's execution through replacement until it stops, returning its last text or
+runtime diagnostic. Never-started children return null; stopping does not imply success. Multiple receive
+calls join in batches of at most eight before the next model request. Cancelling receive does not cancel
+the target. list inspects child states and pending work without receiving results.
+
+The receipt boundary is:
+
+```text
+receive selects stopped result
+  -> root TurnStep + ability snapshot fsync
+  -> Tool::committed checks selected message ID
+  -> collab unread=false state fsync
+  -> next root model request
+```
+
+Stopped unread children reject new messages. Same-response receive/message cannot bypass this boundary;
+old receipts cannot clear newer results. Cancellation of remaining waits can still commit successful
+outputs in the batch. On restore, uncertain delivery redelivers; only a completed personal turn proves
+a durable receipt when an unfinished turn could be truncated.
+
+State is atomically saved at collab/<root>/state.json: identities, names, fixed definitions and execution
+lines. Restore validates that every child belongs directly to the root and restores fixed capabilities.
+Interrupted work becomes a diagnostic without replaying messages or shell commands. Missing completed
+Session records fail explicitly. Old multi-level collaboration state is rejected. Root close cancels and
+drains all children. Fork/undo copies personal history, not collaboration state. External effects are not
+exactly-once, and agents share the filesystem.
+
+Noninteractive CLI snapshots pending before closing children and reports unresolved work as an error.
+Interactive mode warns without automatically dispatching or cancelling. Neither path adds a continuation loop.
 
 ## Events and TUI
 
@@ -231,6 +323,11 @@ consumer can apply the same memory boundary.
 consumers do not mistake storage failure for cancellation. A resumed session replays the current
 summary and loaded turns through the same block conversion as a live finish.
 
+Collaboration events carry root, instance, and direct parent IDs. Every child Session has its own row
+labelled with its profile and stable name. Execution generation checks discard stale streams. Restore
+and lagged subscriptions replace rows from the same node snapshots used by list/receive. Parallel
+receive tool rows retain aggregated titles.
+
 The TUI has one business-state owner, `AppState`. Events mutate it directly and produce a small
 `RenderPlan` describing terminal IO. `TerminalUi` owns only the terminal surface. Rendering borrows
 state and never stores a second conversation, operation, menu, stats, or transcript copy. Each
@@ -244,12 +341,3 @@ Submission acknowledgements are pending UI state, polled by the main loop before
 The UI continues draining events while waiting for acceptance, so a full event channel cannot
 deadlock submission. The controller uses non-blocking `try_submit` to keep cancellation responsive
 when the session reaches capacity. Context tokens and their limit are stored as one optional value.
-
-## Workflow lifecycle
-
-A workflow accepts one script run; repeated and concurrent runs are rejected. `spawn_agent` names
-the Rust operation that creates and submits child work. The JavaScript function remains `agent`.
-Cancellation persists on the workflow, reaches all children, prevents new submissions, and interrupts
-both pending promises and synchronous JavaScript loops. The VM runs off the async worker threads.
-Dropping an in-flight script cancels the workflow. Each child watcher retains its session until the
-turn settles, publishes the terminal snapshot, and then resolves waiters from a shared result.
