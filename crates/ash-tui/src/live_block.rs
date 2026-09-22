@@ -42,7 +42,12 @@ struct RenderCache {
 
 #[derive(Clone, Debug)]
 enum LiveBlockKind {
-    Welcome(PathBuf),
+    Welcome {
+        working_dir: PathBuf,
+        model: String,
+        provider: String,
+        protocol: String,
+    },
     History(HistoryBlock),
     Assistant {
         source: String,
@@ -72,8 +77,18 @@ enum ToolState {
 }
 
 impl LiveBlock {
-    pub(crate) const fn welcome(working_dir: PathBuf) -> Self {
-        Self::new(LiveBlockKind::Welcome(working_dir))
+    pub(crate) const fn welcome(
+        working_dir: PathBuf,
+        model: String,
+        provider: String,
+        protocol: String,
+    ) -> Self {
+        Self::new(LiveBlockKind::Welcome {
+            working_dir,
+            model,
+            provider,
+            protocol,
+        })
     }
 
     pub(crate) const fn history(block: HistoryBlock) -> Self {
@@ -394,7 +409,12 @@ impl LiveBlock {
         working_dir: Option<&std::path::Path>,
     ) -> Buffer {
         match &self.kind {
-            LiveBlockKind::Welcome(working_dir) => render_welcome(width, working_dir),
+            LiveBlockKind::Welcome {
+                working_dir,
+                model,
+                provider,
+                protocol,
+            } => render_welcome(width, working_dir, model, provider, protocol),
             LiveBlockKind::History(block) => block.render(width),
             LiveBlockKind::Assistant { source, .. } => {
                 render_markdown_block(source, Style::default(), width)
@@ -552,8 +572,14 @@ fn render_thought(source: &str, elapsed_seconds: u64, width: u16, expanded: bool
     buffer
 }
 
-fn render_welcome(width: u16, working_dir: &std::path::Path) -> Buffer {
-    let lines = welcome_card(width, working_dir);
+fn render_welcome(
+    width: u16,
+    working_dir: &std::path::Path,
+    model: &str,
+    provider: &str,
+    protocol: &str,
+) -> Buffer {
+    let lines = welcome_card(width, working_dir, model, provider, protocol);
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).max(1);
     let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height));
     for (index, line) in lines.iter().take(usize::from(height)).enumerate() {
@@ -569,25 +595,47 @@ fn styled_welcome_line(line: &WelcomeLine) -> Line<'static> {
     let frame_style = Style::default().fg(Color::Cyan);
     let content_style = match line.style {
         WelcomeStyle::Frame => frame_style,
-        WelcomeStyle::Subtitle => Style::default().add_modifier(Modifier::DIM),
-        WelcomeStyle::Logo | WelcomeStyle::Title => Style::default()
+        WelcomeStyle::Detail => Style::default(),
+        WelcomeStyle::Title => Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     };
 
-    let Some(content) = line
+    let framed_content = line
         .text
         .strip_prefix('│')
-        .and_then(|content| content.strip_suffix('│'))
-    else {
-        return Line::styled(line.text.clone(), content_style);
-    };
-
-    Line::from(vec![
-        Span::styled("│", frame_style),
-        Span::styled(content.to_string(), content_style),
-        Span::styled("│", frame_style),
-    ])
+        .and_then(|content| content.strip_suffix('│'));
+    let content = framed_content.unwrap_or(&line.text);
+    let mut spans = Vec::new();
+    if framed_content.is_some() {
+        spans.push(Span::styled("│", frame_style));
+    }
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    if line.style == WelcomeStyle::Detail {
+        if let Some((label, value)) = content.split_once(':') {
+            spans.push(Span::styled(format!("{label}:"), dim));
+            if let Some((value, hint)) = value.split_once("  /model to change") {
+                spans.push(Span::raw(value.to_string()));
+                spans.push(Span::styled(format!("  /model to change{hint}"), dim));
+            } else {
+                spans.push(Span::raw(value.to_string()));
+            }
+        } else {
+            spans.push(Span::raw(content.to_string()));
+        }
+    } else if let Some((title, version)) = content
+        .split_once(" (")
+        .filter(|_| line.style == WelcomeStyle::Title)
+    {
+        spans.push(Span::styled(title.to_string(), content_style));
+        spans.push(Span::styled(format!(" ({version}"), dim));
+    } else {
+        spans.push(Span::styled(content.to_string(), content_style));
+    }
+    if framed_content.is_some() {
+        spans.push(Span::styled("│", frame_style));
+    }
+    Line::from(spans)
 }
 
 fn render_markdown_block(source: &str, style: Style, width: u16) -> Buffer {
@@ -1703,14 +1751,20 @@ mod tests {
 
     #[test]
     fn welcome_frame_stays_cyan_around_dim_content() {
-        let buffer = render_welcome(40, std::path::Path::new("/workspace/ash"));
+        let buffer = render_welcome(
+            40,
+            std::path::Path::new("/workspace/ash"),
+            "gpt-6",
+            "openai",
+            "responses",
+        );
         let subtitle_row = (0..buffer.area.height)
             .find(|&row| {
                 (0..buffer.area.width)
                     .filter_map(|column| buffer.cell((column, row)))
                     .map(ratatui::buffer::Cell::symbol)
                     .collect::<String>()
-                    .contains("TERMINAL CODING AGENT")
+                    .contains("directory:")
             })
             .expect("subtitle row");
 

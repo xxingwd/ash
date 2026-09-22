@@ -77,6 +77,7 @@ pub enum UiEvent {
     },
     ModelChanged {
         model: String,
+        provider: String,
         protocol: String,
         context_window: usize,
     },
@@ -125,6 +126,7 @@ pub(crate) struct AppState {
     submission: Option<PendingSubmission>,
     pub(crate) protocol: String,
     pub(crate) model: String,
+    pub(crate) provider: String,
     pub(crate) working_dir: PathBuf,
     pub(crate) input: InputState,
     pub(crate) operation: OperationState,
@@ -219,6 +221,7 @@ impl AppState {
             submission: None,
             protocol,
             model,
+            provider: String::new(),
             working_dir,
             input: InputState::with_history(input_history),
             operation: OperationState::default(),
@@ -402,6 +405,7 @@ fn update_subagent_session(agent: &mut SubagentView, event: SessionEvent) {
 pub struct App {
     protocol: String,
     model: String,
+    provider: String,
     working_dir: PathBuf,
     input_history: Vec<String>,
 }
@@ -412,9 +416,16 @@ impl App {
         Self {
             protocol,
             model,
+            provider: String::new(),
             working_dir,
             input_history: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_provider(mut self, provider: String) -> Self {
+        self.provider = provider;
+        self
     }
 
     #[must_use]
@@ -442,6 +453,7 @@ impl App {
             self.model,
             self.working_dir,
         );
+        state.provider = self.provider;
         let mut keys = EventStream::new();
         let mut title_tick = tokio::time::interval(Duration::from_millis(100));
         title_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -518,6 +530,7 @@ fn handle_ui_event(
         }
         UiEvent::ModelChanged {
             model,
+            provider,
             protocol,
             context_window,
         } => {
@@ -525,6 +538,7 @@ fn handle_ui_event(
                 .operation
                 .finish_background(BackgroundAction::SelectModel);
             state.model = model;
+            state.provider = provider;
             state.protocol = protocol;
             if let Some(context) = &mut state.context {
                 context.limit = context_window as u64;
@@ -1275,6 +1289,32 @@ mod tests {
             "mock".to_string(),
             PathBuf::from("/tmp/ash"),
         )
+    }
+
+    #[test]
+    fn welcome_and_footer_show_model_name_and_provider_separately() {
+        let mut state = test_state();
+        state.model = "Coding Display".into();
+        state.provider = "gateway".into();
+        state.welcome();
+        let frame = crate::viewport::render(&state, 100, 20);
+        let rows = (0..frame.buffer.area.height)
+            .map(|y| {
+                (0..frame.buffer.area.width)
+                    .map(|x| frame.buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("model:     Coding Display")));
+        assert!(rows.iter().any(|row| row.contains("provider:  gateway")));
+        assert!(rows
+            .iter()
+            .any(|row| { row.contains("Coding Display") && row.contains("gateway · openai") }));
+        assert!(!rows
+            .iter()
+            .any(|row| row.contains("gateway/Coding Display")));
     }
 
     #[test]

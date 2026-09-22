@@ -100,7 +100,13 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
     };
     let status_header = sanitize_single_line(status_header);
     let model = sanitize_single_line(&state.model);
-    let protocol = sanitize_single_line(&state.protocol);
+    let protocol = sanitize_single_line(
+        &[state.provider.as_str(), state.protocol.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+    );
     let prompt = state.input.view(composer_text_width(width));
     let subagents = state
         .subagents

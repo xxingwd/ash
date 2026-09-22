@@ -330,7 +330,9 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
             Vec::new()
         }
     };
-    let app = ash_tui::App::new(protocol, model, working_dir).with_input_history(input_history);
+    let app = ash_tui::App::new(protocol, models.display_name(&model)?, working_dir)
+        .with_provider(models.provider_name(&model)?)
+        .with_input_history(input_history);
     let app_handle = tokio::spawn(async move { app.run(event_rx, command_tx).await });
     let session = runtime.start(&agent);
 
@@ -482,6 +484,8 @@ impl InteractiveController {
             self.models.prepare(&id)?;
             let context_window = self.models.context_window(&id)?;
             let protocol = self.models.protocol(&id)?;
+            let model = self.models.display_name(&id)?;
+            let provider = self.models.provider_name(&id)?;
             self.session
                 .set_model(ModelId::new(id.clone()), context_window)
                 .await?;
@@ -491,7 +495,8 @@ impl InteractiveController {
                 .with_model(ModelId::new(id.clone()))
                 .with_max_context_tokens(context_window);
             self.send_ui_event(UiEvent::ModelChanged {
-                model: id.clone(),
+                model,
+                provider,
                 protocol,
                 context_window,
             })

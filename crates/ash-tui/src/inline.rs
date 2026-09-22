@@ -161,7 +161,12 @@ impl AppState {
     }
 
     fn enqueue_welcome(&mut self) {
-        self.push_block(LiveBlock::welcome(self.working_dir.clone()));
+        self.push_block(LiveBlock::welcome(
+            self.working_dir.clone(),
+            self.model.clone(),
+            self.provider.clone(),
+            self.protocol.clone(),
+        ));
     }
 
     pub fn command_output(&mut self, message: &str) -> RenderPlan {
@@ -173,8 +178,9 @@ impl AppState {
 
     pub fn show_session_status(&mut self) -> RenderPlan {
         let status = format!(
-            "Model: {}\nProtocol: {}\nDirectory: {}",
+            "Model: {}\nProvider: {}\nProtocol: {}\nDirectory: {}",
             self.model,
+            self.provider,
             self.protocol,
             self.working_dir.display()
         );

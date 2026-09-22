@@ -1,32 +1,19 @@
 use std::path::Path;
 
-use unicode_width::UnicodeWidthStr;
+use crate::{
+    scrollback::sanitize_single_line,
+    status_line::compact_path,
+    text_width::{cell_width, truncate_end, truncate_start},
+};
 
-use crate::{status_line::compact_path, text_width::truncate_start};
-
-const FULL_WORDMARK_MIN_WIDTH: u16 = 34;
-const COMPACT_WORDMARK_MIN_WIDTH: u16 = 14;
-const MIN_CARD_WIDTH: u16 = 10;
-const FRAME_BORDER_COLUMNS: u16 = 2;
-const SUBTITLE: &str = "── TERMINAL CODING AGENT ──";
-
-const FULL_WORDMARK: [&str; 6] = [
-    " █████╗ ███████╗██╗  ██╗ ",
-    "██╔══██╗██╔════╝██║  ██║",
-    "███████║███████╗███████║",
-    "██╔══██║╚════██║██╔══██║",
-    "██║  ██║███████║██║  ██║",
-    "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝",
-];
-
-const COMPACT_WORDMARK: [&str; 2] = ["▄▀█  █▀  █ █", "█▀█  ▄█  █▀█"];
+const MIN_CARD_WIDTH: u16 = 20;
+const MODEL_HINT: &str = "  /model to change";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WelcomeStyle {
     Frame,
-    Logo,
     Title,
-    Subtitle,
+    Detail,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -35,91 +22,85 @@ pub struct WelcomeLine {
     pub(crate) style: WelcomeStyle,
 }
 
-pub fn welcome_card(available_width: u16, working_dir: &Path) -> Vec<WelcomeLine> {
-    let outer_width = available_width;
-    let inner_width = outer_width.saturating_sub(FRAME_BORDER_COLUMNS);
-    if outer_width < MIN_CARD_WIDTH {
-        return vec![centered(available_width, "ASH", WelcomeStyle::Title)];
+pub fn welcome_card(
+    available_width: u16,
+    working_dir: &Path,
+    model: &str,
+    provider: &str,
+    protocol: &str,
+) -> Vec<WelcomeLine> {
+    let title = format!(">_ Ash (v{})", env!("CARGO_PKG_VERSION"));
+    let model = sanitize_single_line(model);
+    let provider = sanitize_single_line(provider);
+    let directory = sanitize_single_line(&compact_path(working_dir));
+    let protocol = sanitize_single_line(protocol);
+    if available_width < MIN_CARD_WIDTH {
+        return vec![WelcomeLine {
+            text: truncate_end(&title, usize::from(available_width)),
+            style: WelcomeStyle::Title,
+        }];
     }
 
-    let mut lines = vec![framed_top(outer_width)];
-    let wordmark: &[&str] = if inner_width >= FULL_WORDMARK_MIN_WIDTH {
-        &FULL_WORDMARK
-    } else if inner_width >= COMPACT_WORDMARK_MIN_WIDTH {
-        &COMPACT_WORDMARK
+    let preferred_width = [
+        cell_width(&title),
+        11 + cell_width(&model) + cell_width(MODEL_HINT),
+        11 + cell_width(&directory),
+        11 + cell_width(&provider),
+        11 + cell_width(&protocol),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or_default()
+    .saturating_add(4)
+    .clamp(54, 80);
+    let width = usize::from(available_width).min(preferred_width);
+    let content_width = width - 4;
+    let value_width = content_width.saturating_sub(11);
+    let model = if cell_width(&model) + cell_width(MODEL_HINT) <= value_width {
+        format!("{model}{MODEL_HINT}")
     } else {
-        &[]
+        truncate_end(&model, value_width)
     };
 
-    if wordmark.is_empty() {
-        lines.push(framed_row(inner_width, "ASH", WelcomeStyle::Title));
-    } else {
-        lines.push(framed_row(inner_width, "", WelcomeStyle::Frame));
-        lines.extend(
-            wordmark
-                .iter()
-                .map(|line| framed_row(inner_width, line, WelcomeStyle::Logo)),
-        );
-        lines.push(framed_row(inner_width, "", WelcomeStyle::Frame));
-    }
-
-    if usize::from(inner_width) >= UnicodeWidthStr::width(SUBTITLE) {
-        lines.push(framed_row(inner_width, SUBTITLE, WelcomeStyle::Subtitle));
-    }
-    lines.push(framed_row(
-        inner_width,
-        &truncate_start(&compact_path(working_dir), usize::from(inner_width)),
-        WelcomeStyle::Subtitle,
-    ));
-    lines.push(framed_row(inner_width, "", WelcomeStyle::Frame));
-    lines.push(framed_bottom(outer_width));
-    lines
+    vec![
+        border(width, '╭', '╮'),
+        framed_row(content_width, &title, WelcomeStyle::Title),
+        framed_row(content_width, "", WelcomeStyle::Frame),
+        framed_row(
+            content_width,
+            &format!("model:     {model}"),
+            WelcomeStyle::Detail,
+        ),
+        framed_row(
+            content_width,
+            &format!("provider:  {provider}"),
+            WelcomeStyle::Detail,
+        ),
+        framed_row(
+            content_width,
+            &format!("protocol:  {protocol}"),
+            WelcomeStyle::Detail,
+        ),
+        framed_row(
+            content_width,
+            &format!("directory: {}", truncate_start(&directory, value_width)),
+            WelcomeStyle::Detail,
+        ),
+        border(width, '╰', '╯'),
+    ]
 }
 
-fn framed_top(outer_width: u16) -> WelcomeLine {
-    let prefix = "╭─ ASH ";
-    let fill_width = usize::from(outer_width)
-        .saturating_sub(UnicodeWidthStr::width(prefix))
-        .saturating_sub(1);
+fn border(width: usize, left: char, right: char) -> WelcomeLine {
     WelcomeLine {
-        text: format!("{prefix}{}╮", "─".repeat(fill_width)),
+        text: format!("{left}{}{right}", "─".repeat(width - 2)),
         style: WelcomeStyle::Frame,
     }
 }
 
-fn framed_bottom(outer_width: u16) -> WelcomeLine {
+fn framed_row(width: usize, content: &str, style: WelcomeStyle) -> WelcomeLine {
+    let content = truncate_end(content, width);
     WelcomeLine {
-        text: format!(
-            "╰{}╯",
-            "─".repeat(usize::from(
-                outer_width.saturating_sub(FRAME_BORDER_COLUMNS),
-            ))
-        ),
-        style: WelcomeStyle::Frame,
-    }
-}
-
-fn framed_row(inner_width: u16, content: &str, style: WelcomeStyle) -> WelcomeLine {
-    let content_width = UnicodeWidthStr::width(content);
-    let padding = usize::from(inner_width).saturating_sub(content_width);
-    let left_padding = padding / 2;
-    let right_padding = padding.saturating_sub(left_padding);
-    WelcomeLine {
-        text: format!(
-            "│{}{}{}│",
-            " ".repeat(left_padding),
-            content,
-            " ".repeat(right_padding)
-        ),
-        style,
-    }
-}
-
-fn centered(terminal_width: u16, content: &str, style: WelcomeStyle) -> WelcomeLine {
-    let content_width = UnicodeWidthStr::width(content);
-    let left = usize::from(terminal_width).saturating_sub(content_width) / 2;
-    WelcomeLine {
-        text: format!("{}{content}", " ".repeat(left)),
+        text: format!("│ {content}{} │", " ".repeat(width - cell_width(&content))),
         style,
     }
 }
@@ -129,48 +110,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_a_claude_style_card_with_the_full_wordmark() {
-        let lines = welcome_card(80, Path::new("/home/example/workspace/ash"));
+    fn renders_compact_session_details() {
+        let lines = welcome_card(
+            120,
+            Path::new("/workspace/ash"),
+            "gpt-6",
+            "openai",
+            "responses",
+        );
+        assert_eq!(lines.len(), 8);
+        assert!(lines[1].text.starts_with("│ >_ Ash (v"));
+        assert!(lines[3].text.contains("model:     gpt-6  /model to change"));
+        assert!(lines[4].text.contains("provider:  openai"));
+        assert!(lines[6].text.contains("directory: /workspace/ash"));
+        assert!(lines[5].text.contains("protocol:  responses"));
+        assert!(lines.iter().all(|line| cell_width(&line.text) == 54));
+    }
+
+    #[test]
+    fn fits_narrow_terminals_and_unicode_values() {
+        for width in 0..100 {
+            let lines = welcome_card(
+                width,
+                Path::new("/very/long/工作目录/项目/ash"),
+                "模型👩‍💻-with-a-long-name",
+                "供应商-with-a-long-name",
+                "openai-responses",
+            );
+            assert!(lines
+                .iter()
+                .all(|line| cell_width(&line.text) <= usize::from(width)));
+            if width >= MIN_CARD_WIDTH {
+                assert!(lines[6].text.contains("ash"));
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_details_on_one_line() {
+        let lines = welcome_card(
+            80,
+            Path::new("/workspace/\nash"),
+            "model\nname",
+            "provider\nname",
+            "test\tprotocol",
+        );
         assert!(lines
             .iter()
-            .all(|line| UnicodeWidthStr::width(line.text.as_str()) <= 80));
-        assert!(lines
-            .first()
-            .is_some_and(|line| line.text.starts_with("╭─ ASH ")));
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.style == WelcomeStyle::Logo)
-                .count(),
-            FULL_WORDMARK.len()
-        );
-        assert!(lines.iter().any(|line| line.text.contains(SUBTITLE)));
-        assert!(lines.iter().any(|line| line.text.contains("/home/example")));
-    }
-
-    #[test]
-    fn uses_a_compact_wordmark_when_the_card_is_narrow() {
-        let lines = welcome_card(24, Path::new("/project"));
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.style == WelcomeStyle::Logo)
-                .count(),
-            COMPACT_WORDMARK.len()
-        );
-        assert!(lines
-            .iter()
-            .all(|line| UnicodeWidthStr::width(line.text.as_str()) <= 24));
-    }
-
-    #[test]
-    fn falls_back_to_plain_text_in_tiny_terminals() {
-        let lines = welcome_card(8, Path::new("/project"));
-        assert_eq!(lines, vec![centered(8, "ASH", WelcomeStyle::Title)]);
-    }
-
-    #[test]
-    fn truncates_the_start_of_long_workspace_paths() {
-        assert_eq!(truncate_start("~/very/long/workspace", 12), "…g/workspace");
+            .all(|line| !line.text.chars().any(char::is_control)));
     }
 }

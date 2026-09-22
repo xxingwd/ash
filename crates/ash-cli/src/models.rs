@@ -128,6 +128,18 @@ impl Models {
         Ok(self.entry(id)?.context_window)
     }
 
+    pub fn display_name(&self, id: &str) -> Result<String> {
+        Ok(self.entry(id)?.name.clone())
+    }
+
+    pub fn provider_name(&self, id: &str) -> Result<String> {
+        self.entry(id)?;
+        Ok(id
+            .split_once('/')
+            .map_or("", |(provider, _)| provider)
+            .to_string())
+    }
+
     pub fn protocol(&self, id: &str) -> Result<String> {
         Ok(self.entry(id)?.provider.protocol.to_string())
     }
@@ -376,6 +388,11 @@ providers:
         let entry = models.entry("gateway/coding").unwrap();
         assert_eq!(entry.model_id.as_str(), "coding");
         assert_eq!(entry.name, "Coding Display");
+        assert_eq!(
+            models.display_name("gateway/coding").unwrap(),
+            "Coding Display"
+        );
+        assert_eq!(models.provider_name("gateway/coding").unwrap(), "gateway");
         assert_eq!(entry.context_window, 32000);
         assert_eq!(entry.provider.protocol, Protocol::Responses);
         assert_eq!(
@@ -436,6 +453,11 @@ providers:
         let entry = models.entry("p/vendor/model").unwrap();
         assert_eq!(entry.model_id.as_str(), "vendor/model");
         assert_eq!(entry.name, "vendor/model");
+        assert_eq!(
+            models.display_name("p/vendor/model").unwrap(),
+            "vendor/model"
+        );
+        assert_eq!(models.provider_name("p/vendor/model").unwrap(), "p");
         assert_eq!(
             models.choices("p/vendor/model", &[])[0].name,
             "vendor/model"
