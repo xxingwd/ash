@@ -10,7 +10,6 @@ mod prompt;
 mod runtime;
 mod session;
 mod skill;
-mod title;
 
 pub use agent::{Agent, AgentSnapshot, DEFAULT_MAX_CONTEXT_TOKENS};
 pub use ash_core::{Input, SessionEvent};

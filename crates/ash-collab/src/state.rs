@@ -25,8 +25,67 @@ pub(crate) struct Node {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Line {
     pub execution: Option<Execution>,
-    pub result: Option<Completion>,
-    pub unread: bool,
+    #[serde(flatten)]
+    pub result: LastResult,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(try_from = "StoredResult")]
+pub(crate) enum LastResult {
+    #[default]
+    None,
+    Unread(Completion),
+    Read(Completion),
+}
+
+// Keep the existing state.json shape while rejecting impossible result states.
+#[derive(Serialize, Deserialize)]
+struct StoredResult<T = Completion> {
+    result: Option<T>,
+    unread: bool,
+}
+
+impl TryFrom<StoredResult> for LastResult {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredResult) -> Result<Self, Self::Error> {
+        match (stored.result, stored.unread) {
+            (None, false) => Ok(Self::None),
+            (Some(result), true) => Ok(Self::Unread(result)),
+            (Some(result), false) => Ok(Self::Read(result)),
+            (None, true) => Err("unread persisted line has no result"),
+        }
+    }
+}
+
+impl Serialize for LastResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredResult {
+            result: self.get(),
+            unread: self.is_unread(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl LastResult {
+    pub fn get(&self) -> Option<&Completion> {
+        match self {
+            Self::None => None,
+            Self::Unread(result) | Self::Read(result) => Some(result),
+        }
+    }
+
+    pub fn is_unread(&self) -> bool {
+        matches!(self, Self::Unread(_))
+    }
+
+    pub fn mark_read(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::Unread(result) => Self::Read(result),
+            other => other,
+        };
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -184,5 +243,37 @@ impl Tree {
 
     pub fn line_mut(&mut self, target: &SessionId) -> &mut Line {
         &mut self.nodes.get_mut(target).expect("validated target").line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_states_preserve_the_existing_disk_format() {
+        let completion = Completion::diagnostic(SessionId::new(), ExecutionStatus::Stopped, "done");
+        for (result, unread) in [
+            (None, false),
+            (Some(completion.clone()), true),
+            (Some(completion), false),
+        ] {
+            let stored =
+                serde_json::json!({ "execution": null, "result": result, "unread": unread });
+            let mut line: Line = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&line).unwrap(), stored);
+            assert_eq!(line.result.is_unread(), unread);
+            line.result.mark_read();
+            line.result.mark_read();
+            assert!(!line.result.is_unread());
+            assert_eq!(
+                serde_json::to_value(line).unwrap()["result"],
+                stored["result"]
+            );
+        }
+        assert!(serde_json::from_value::<Line>(serde_json::json!({
+            "execution": null, "result": null, "unread": true,
+        }))
+        .is_err());
     }
 }

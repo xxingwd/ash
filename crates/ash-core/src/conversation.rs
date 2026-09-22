@@ -118,6 +118,47 @@ impl TurnStats {
     }
 }
 
+/// Totals of settled turns, including history removed from model context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub turns: u64,
+    pub usage: TurnStats,
+    pub completed_tool_calls: u64,
+}
+
+impl SessionStats {
+    pub const ZERO: Self = Self {
+        turns: 0,
+        usage: TurnStats {
+            input_tokens: 0,
+            output_tokens: 0,
+            generation_ms: 0,
+        },
+        completed_tool_calls: 0,
+    };
+
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            turns: self.turns.saturating_add(other.turns),
+            usage: self.usage.saturating_add(other.usage),
+            completed_tool_calls: self
+                .completed_tool_calls
+                .saturating_add(other.completed_tool_calls),
+        }
+    }
+}
+
+impl From<&Turn> for SessionStats {
+    fn from(turn: &Turn) -> Self {
+        Self {
+            turns: 1,
+            usage: turn.stats,
+            completed_tool_calls: turn.completed_tool_calls(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnResult {
     Stopped(StopReason),
@@ -177,15 +218,35 @@ struct Checkpoint {
 pub struct Conversation {
     turns: Vec<Arc<Turn>>,
     checkpoint: Option<Checkpoint>,
+    archived_stats: SessionStats,
+    stats: SessionStats,
 }
 
 impl Conversation {
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_archived_stats(SessionStats::ZERO)
+    }
+
+    /// Initialize a replay or fork with the aggregate preceding its loaded turns.
+    #[must_use]
+    pub const fn with_archived_stats(stats: SessionStats) -> Self {
         Self {
             turns: Vec::new(),
             checkpoint: None,
+            archived_stats: stats,
+            stats,
         }
+    }
+
+    #[must_use]
+    pub const fn stats(&self) -> SessionStats {
+        self.stats
+    }
+
+    #[must_use]
+    pub const fn archived_stats(&self) -> SessionStats {
+        self.archived_stats
     }
 
     #[must_use]
@@ -220,13 +281,14 @@ impl Conversation {
 
     pub fn push(&mut self, turn: Arc<Turn>, summary: Option<String>) {
         if let Some(summary) = summary {
-            self.turns = Vec::new();
-            self.checkpoint = Some(Checkpoint { summary });
+            self.compact(summary);
         }
+        self.stats = self.stats.saturating_add(SessionStats::from(turn.as_ref()));
         self.turns.push(turn);
     }
 
     pub fn compact(&mut self, summary: String) {
+        self.archived_stats = self.stats();
         self.turns = Vec::new();
         self.checkpoint = Some(Checkpoint { summary });
     }
@@ -283,13 +345,12 @@ impl Conversation {
     #[must_use]
     pub fn before(&self, turn_id: TurnId) -> Option<(Self, Input)> {
         let index = self.turns.iter().position(|turn| turn.id == turn_id)?;
-        Some((
-            Self {
-                turns: self.turns[..index].to_vec(),
-                checkpoint: self.checkpoint.clone(),
-            },
-            self.turns[index].input.clone(),
-        ))
+        let mut prefix = Self::with_archived_stats(self.archived_stats);
+        prefix.checkpoint = self.checkpoint.clone();
+        for turn in &self.turns[..index] {
+            prefix.push(Arc::clone(turn), None);
+        }
+        Some((prefix, self.turns[index].input.clone()))
     }
 }
 
@@ -387,6 +448,40 @@ mod tests {
 
         assert_eq!(restored.stats.input_tokens, 12);
         assert_eq!(restored.completed_tool_calls(), 1, "steps are canonical");
+    }
+
+    #[test]
+    fn cached_totals_preserve_compaction_and_fork_prefixes_after_saturation() {
+        let archived = SessionStats {
+            turns: 2,
+            usage: TurnStats {
+                input_tokens: u64::MAX - 10,
+                output_tokens: 20,
+                generation_ms: 30,
+            },
+            completed_tool_calls: 3,
+        };
+        let mut conversation = Conversation::with_archived_stats(archived);
+        conversation.compact("archived history".into());
+        let mut first = turn(1, "first");
+        Arc::make_mut(&mut first).stats.input_tokens = 5;
+        conversation.push(first, None);
+        let before_overflow = conversation.stats();
+        let mut second = turn(2, "second");
+        Arc::make_mut(&mut second).stats.input_tokens = 20;
+        conversation.push(second, None);
+        assert_eq!(conversation.stats().usage.input_tokens, u64::MAX);
+        let (mut fork, _) = conversation.before(TurnId::from_u128(2)).unwrap();
+        assert_eq!(fork.stats(), before_overflow);
+        assert_eq!(fork.archived_stats(), archived);
+        fork.compact("prefix summary".into());
+        assert_eq!(fork.stats(), before_overflow);
+        assert_eq!(fork.archived_stats(), before_overflow);
+        assert!(fork.turns().is_empty());
+        fork.push(turn(3, "next"), Some("automatic summary".into()));
+        assert_eq!(fork.stats().turns, before_overflow.turns + 1);
+        assert_eq!(fork.stats().usage, before_overflow.usage);
+        assert_eq!(conversation.stats().turns, 4);
     }
 
     #[test]

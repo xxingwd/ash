@@ -13,7 +13,11 @@ pub struct SubagentEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentEventKind {
-    StateChanged(SubagentState),
+    Snapshot {
+        state: SubagentState,
+        stats: ash_core::SessionStats,
+        last_turn: Option<ash_core::TurnId>,
+    },
     Session(SessionEvent),
     Removed,
 }

@@ -5,8 +5,8 @@ use std::{
 };
 
 use ash_core::{
-    ash_data_dir, Conversation, Input, SessionId, SessionIdentity, SessionSummary, Step,
-    StorageError, Turn, TurnId, TurnResult, TurnStats,
+    ash_data_dir, Conversation, Input, SessionId, SessionIdentity, SessionStats, SessionSummary,
+    Step, StorageError, Turn, TurnId, TurnResult, TurnStats,
 };
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ enum Record {
     },
     Checkpoint {
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived_stats: Option<SessionStats>,
     },
     Definition {
         definition: crate::AgentSnapshot,
@@ -71,7 +73,7 @@ pub(crate) struct TurnStart {
 
 #[derive(Debug)]
 pub(crate) struct SessionWriter {
-    pending_name: Option<String>,
+    initial_title: Option<String>,
     initial_definition: Option<crate::AgentSnapshot>,
     definition: Option<crate::AgentSnapshot>,
     path: PathBuf,
@@ -83,7 +85,7 @@ pub(crate) struct SessionWriter {
 impl SessionWriter {
     fn new(directory: &Path, identity: SessionIdentity) -> Self {
         Self {
-            pending_name: None,
+            initial_title: None,
             initial_definition: None,
             definition: None,
             path: directory.join(session_filename(identity.id())),
@@ -95,7 +97,7 @@ impl SessionWriter {
 
     fn existing(path: PathBuf, identity: SessionIdentity, file: tokio::fs::File) -> Self {
         Self {
-            pending_name: None,
+            initial_title: None,
             initial_definition: None,
             definition: None,
             path,
@@ -105,12 +107,8 @@ impl SessionWriter {
         }
     }
 
-    pub(crate) async fn set_name(&mut self, title: String) -> Result<(), ash_core::AshError> {
-        if self.file.is_none() {
-            self.pending_name = Some(title);
-            return Ok(());
-        }
-        self.append(vec![Record::Title { title }]).await
+    pub(crate) fn set_initial_title(&mut self, title: Option<String>) {
+        self.initial_title = title;
     }
 
     #[cfg(test)]
@@ -159,7 +157,11 @@ impl SessionWriter {
     }
 
     pub(crate) async fn checkpoint(&mut self, summary: String) -> Result<(), ash_core::AshError> {
-        self.append(vec![Record::Checkpoint { summary }]).await
+        self.append(vec![Record::Checkpoint {
+            summary,
+            archived_stats: None,
+        }])
+        .await
     }
 
     pub(crate) async fn seed(
@@ -171,6 +173,7 @@ impl SessionWriter {
             .summary()
             .map(|summary| Record::Checkpoint {
                 summary: summary.to_string(),
+                archived_stats: Some(conversation.archived_stats()),
             })
             .into_iter()
             .chain(
@@ -253,23 +256,16 @@ impl SessionWriter {
                     definition: self.initial_definition.clone(),
                     identity: self.identity,
                     created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                    title: input_title(first_input),
+                    title: self
+                        .initial_title
+                        .clone()
+                        .unwrap_or_else(|| input_title(first_input)),
                 },
             )?;
             if data.len() > MAX_INIT_RECORD_BYTES {
                 return Err(corrupt(
                     "initial session definition exceeds the 1 MiB metadata limit",
                 ));
-            }
-        }
-        if is_new {
-            if let Some(title) = &self.pending_name {
-                encode(
-                    &mut data,
-                    &Record::Title {
-                        title: title.clone(),
-                    },
-                )?;
             }
         }
         for record in records {
@@ -356,16 +352,17 @@ impl JsonlSessionStore {
         session: SessionId,
         message_id: &str,
     ) -> Result<bool, ash_core::AshError> {
-        let file = match tokio::fs::File::open(self.directory.join(session_filename(session))).await
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(StorageError::from(error).into()),
-        };
-        let mut lines = BufReader::new(file).lines();
+        let mut file =
+            match tokio::fs::File::open(self.directory.join(session_filename(session))).await {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(StorageError::from(error).into()),
+            };
+        let mut reader = BufReader::new(&mut file);
+        let mut line = Vec::new();
         let mut matched = false;
-        while let Some(line) = lines.next_line().await.map_err(StorageError::from)? {
-            let record = match serde_json::from_str::<Record>(&line) {
+        while read_complete_line(&mut reader, &mut line).await?.is_some() {
+            let record = match serde_json::from_slice::<Record>(&line) {
                 Ok(record) => record,
                 Err(_) => return Ok(false),
             };
@@ -373,17 +370,12 @@ impl JsonlSessionStore {
                 Record::TurnStart { .. } => matched = false,
                 Record::TurnStep { step, .. } => {
                     matched |= step.tool_calls().any(|call| {
-                        call.name == "receive"
-                            && call
-                                .result
-                                .as_ref()
-                                .ok()
-                                .and_then(|output| {
-                                    serde_json::from_str::<serde_json::Value>(&output.text).ok()
-                                })
-                                .is_some_and(|value| {
-                                    value["result"]["message_id"].as_str() == Some(message_id)
-                                })
+                        call.result.as_ref().ok().is_some_and(|output| {
+                            output.receipt.as_ref().map_or_else(
+                                || legacy_receipt_matches(call, message_id),
+                                |receipt| receipt.id == message_id,
+                            )
+                        })
                     });
                 }
                 Record::TurnEnd { .. } if matched => return Ok(true),
@@ -430,14 +422,6 @@ impl JsonlSessionStore {
                     &mut data,
                     &Record::Definition {
                         definition: definition.clone(),
-                    },
-                )?;
-            }
-            if let Some(title) = &replay.session.name {
-                encode(
-                    &mut data,
-                    &Record::Title {
-                        title: title.clone(),
                     },
                 )?;
             }
@@ -539,10 +523,10 @@ impl JsonlSessionStore {
     ) -> Result<Vec<SessionSummary>, ash_core::AshError> {
         let mut summaries = Vec::new();
         for path in self.session_paths().await? {
-            match read_init(&path).await {
-                Ok(init) if includes(init.identity) => summaries.push(SessionSummary {
+            match open_metadata(&path).await {
+                Ok((init, _reader)) if includes(init.identity) => summaries.push(SessionSummary {
                     session_id: init.identity.id(),
-                    title: read_name(&path).await?.unwrap_or(init.title),
+                    title: init.title,
                     created_at: display_created_at(&init.created_at),
                 }),
                 Ok(_) => {}
@@ -575,6 +559,18 @@ impl JsonlSessionStore {
     }
 }
 
+// Compatibility for records written before ToolOutput carried receipt metadata.
+// New writes and live acknowledgement never inspect display text.
+fn legacy_receipt_matches(call: &ash_core::ToolCall, message_id: &str) -> bool {
+    call.name == "receive"
+        && call
+            .result
+            .as_ref()
+            .ok()
+            .and_then(|output| serde_json::from_str::<serde_json::Value>(&output.text).ok())
+            .is_some_and(|value| value["result"]["message_id"].as_str() == Some(message_id))
+}
+
 struct Init {
     definition: Option<crate::AgentSnapshot>,
     identity: SessionIdentity,
@@ -599,6 +595,7 @@ struct SessionScan {
     init: Init,
     valid_len: u64,
     replay_offset: u64,
+    archived_stats: SessionStats,
 }
 
 #[derive(Default)]
@@ -655,7 +652,7 @@ impl RecordValidator {
                 validate_summary(summary.as_deref(), path)?;
                 Ok(summary.is_some().then_some(start))
             }
-            Record::Checkpoint { summary } => {
+            Record::Checkpoint { summary, .. } => {
                 if self.open.is_some() {
                     return Err(corrupt_at(
                         path,
@@ -684,7 +681,7 @@ async fn replay_file(
         .map_err(StorageError::from)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    let mut conversation = Conversation::new();
+    let mut conversation = Conversation::with_archived_stats(scan.archived_stats);
     let mut open = None;
     loop {
         let Some(_) = read_complete_line(&mut reader, &mut line).await? else {
@@ -734,7 +731,7 @@ async fn replay_file(
                     summary,
                 );
             }
-            Record::Checkpoint { summary } => {
+            Record::Checkpoint { summary, .. } => {
                 conversation.compact(summary);
             }
         }
@@ -760,20 +757,20 @@ async fn scan_file(
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut valid_len = 0_u64;
-    let first = loop {
-        let Some(read) = read_complete_line(&mut reader, &mut line).await? else {
-            return Err(corrupt_at(path, "missing Init record", None));
-        };
-        valid_len = valid_len.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+    let init = loop {
+        let read = read_init_line(&mut reader, &mut line, path).await?;
+        valid_len += read as u64;
         if !line.is_empty() {
-            break decode(&line, path)?;
+            break init_from_record(decode(&line, path)?, path)?;
         }
     };
-    let init = init_from_record(first, path)?;
     let mut definition = init.definition.clone();
-    let mut name = None;
+    let name = Some(init.title.clone());
     let mut validator = RecordValidator::default();
     let mut replay_offset = valid_len;
+    let mut totals = SessionStats::default();
+    let mut archived_stats = totals;
+    let mut tool_calls = 0u64;
     loop {
         let offset = valid_len;
         let Some(read) = read_complete_line(&mut reader, &mut line).await? else {
@@ -786,14 +783,35 @@ async fn scan_file(
         let record = decode(&line, path)?;
         if let Some(boundary) = validator.validate(&record, offset, path)? {
             replay_offset = boundary;
+            archived_stats = totals;
         }
         match record {
-            Record::Title { title } => name = Some(title),
+            Record::Title { .. } => {}
+            Record::TurnStart { .. } => tool_calls = 0,
             Record::TurnStep {
-                definition: Some(snapshot),
-                ..
+                step,
+                definition: snapshot,
+            } => {
+                tool_calls = tool_calls.saturating_add(step.tool_calls().count() as u64);
+                if let Some(snapshot) = snapshot {
+                    definition = Some(snapshot);
+                }
             }
-            | Record::Definition {
+            Record::TurnEnd { stats, .. } => {
+                totals = totals.saturating_add(SessionStats {
+                    turns: 1,
+                    usage: stats,
+                    completed_tool_calls: tool_calls,
+                });
+            }
+            Record::Checkpoint {
+                archived_stats: Some(stats),
+                ..
+            } => {
+                totals = stats;
+                archived_stats = stats;
+            }
+            Record::Definition {
                 definition: snapshot,
             } => definition = Some(snapshot),
             _ => {}
@@ -806,11 +824,12 @@ async fn scan_file(
         init,
         valid_len,
         replay_offset,
+        archived_stats,
     })
 }
 
 async fn read_complete_line(
-    reader: &mut BufReader<&mut tokio::fs::File>,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
 ) -> Result<Option<usize>, ash_core::AshError> {
     line.clear();
@@ -826,17 +845,31 @@ async fn read_complete_line(
 }
 
 async fn read_init(path: &Path) -> Result<Init, ash_core::AshError> {
+    open_metadata(path).await.map(|(init, _)| init)
+}
+
+async fn open_metadata(
+    path: &Path,
+) -> Result<(Init, BufReader<tokio::fs::File>), ash_core::AshError> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(StorageError::from)?;
-    let mut reader = tokio::io::BufReader::new(file).take(
-        u64::try_from(MAX_INIT_RECORD_BYTES)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1),
-    );
+    let mut reader = BufReader::new(file);
     let mut line = Vec::new();
+    read_init_line(&mut reader, &mut line, path).await?;
+    let init = init_from_record(decode(&line, path)?, path)?;
+    Ok((init, reader))
+}
+
+async fn read_init_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    path: &Path,
+) -> Result<usize, ash_core::AshError> {
+    line.clear();
     let bytes = reader
-        .read_until(b'\n', &mut line)
+        .take(MAX_INIT_RECORD_BYTES as u64 + 1)
+        .read_until(b'\n', line)
         .await
         .map_err(StorageError::from)?;
     if bytes > MAX_INIT_RECORD_BYTES {
@@ -846,35 +879,7 @@ async fn read_init(path: &Path) -> Result<Init, ash_core::AshError> {
         return Err(corrupt_at(path, "missing complete Init record", None));
     }
     line.pop();
-    init_from_record(decode(&line, path)?, path)
-}
-
-// Listing only decodes the name projection; tool outputs and conversation bodies
-// are skipped without constructing a full Record. Ignore interrupted final lines.
-async fn read_name(path: &Path) -> Result<Option<String>, ash_core::AshError> {
-    #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum Metadata {
-        Title {
-            title: String,
-        },
-        #[serde(other)]
-        Other,
-    }
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(StorageError::from)?;
-    let mut reader = BufReader::new(&mut file);
-    let mut line = Vec::new();
-    let mut name = None;
-    while read_complete_line(&mut reader, &mut line).await?.is_some() {
-        if let Ok(Metadata::Title { title }) = serde_json::from_slice(&line) {
-            if !title.trim().is_empty() {
-                name = Some(title);
-            }
-        }
-    }
-    Ok(name)
+    Ok(bytes)
 }
 
 fn init_from_record(record: Record, path: &Path) -> Result<Init, ash_core::AshError> {
@@ -1019,7 +1024,7 @@ fn canonical_session_id(path: &Path) -> Option<SessionId> {
     path.file_stem()?.to_str()?.parse().ok()
 }
 
-fn input_title(input: &Input) -> String {
+pub(crate) fn input_title(input: &Input) -> String {
     shorten_title(input.title().unwrap_or(UNTITLED_CHAT))
 }
 
@@ -1066,12 +1071,68 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn generated_names_survive_compaction_and_interrupted_turn_recovery() {
+    async fn receipts_require_a_complete_turn_and_support_legacy_records() {
+        for legacy in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let store = JsonlSessionStore::new(directory.path());
+            let id = SessionId::new();
+            let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+            let output = ToolOutput {
+                // Typed receipts do not depend on the name or even JSON display text.
+                text: if legacy {
+                    r#"{"result":{"message_id":"receipt"}}"#.into()
+                } else {
+                    "plain display text".into()
+                },
+                receipt: (!legacy).then(|| ash_core::ToolReceipt {
+                    id: "receipt".into(),
+                }),
+                ..ToolOutput::default()
+            };
+            let step = Arc::new(Step {
+                items: vec![Item::ToolCall(ToolCall {
+                    id: ToolCallId::new(),
+                    name: if legacy { "receive" } else { "renamed_tool" }.into(),
+                    arguments: serde_json::json!({}),
+                    result: Ok(output),
+                })],
+            });
+            writer
+                .commit_step(
+                    Some(TurnStart {
+                        id: TurnId::new(),
+                        input: "collect".into(),
+                    }),
+                    step,
+                )
+                .await
+                .unwrap();
+            assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
+            writer
+                .finish_turn(
+                    None,
+                    TurnResult::Stopped(StopReason::EndTurn),
+                    TurnStats::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(store.receipt_recorded(id, "receipt").await.unwrap());
+            assert!(!store.receipt_recorded(id, "other").await.unwrap());
+            drop(writer);
+            let path = directory.path().join(session_filename(id));
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn input_titles_survive_compaction_and_interrupted_turn_recovery() {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
         let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
-        writer.set_name("初始名称".into()).await.unwrap();
         // Metadata alone must not create an empty resumable conversation.
         assert!(store.list_roots().await.unwrap().is_empty());
         writer
@@ -1086,7 +1147,12 @@ mod tests {
             }])
             .await
             .unwrap();
-        writer.set_name("修复标题".into()).await.unwrap();
+        writer
+            .append(vec![Record::Title {
+                title: "legacy generated title".into(),
+            }])
+            .await
+            .unwrap();
         drop(writer);
         let path = directory.path().join(session_filename(id));
         let mut file = tokio::fs::OpenOptions::new()
@@ -1098,16 +1164,64 @@ mod tests {
             .await
             .unwrap();
         drop(file);
-        assert_eq!(store.list_roots().await.unwrap()[0].title, "修复标题");
+        assert_eq!(store.list_roots().await.unwrap()[0].title, "fallback input");
         for _ in 0..2 {
             let opened = store.open(id).await.unwrap().unwrap();
-            assert_eq!(opened.session.name.as_deref(), Some("修复标题"));
+            assert_eq!(opened.session.name.as_deref(), Some("fallback input"));
             assert_eq!(opened.session.conversation.summary(), Some("summary"));
             assert!(opened.session.conversation.turns().is_empty());
             drop(opened);
         }
-        assert_eq!(store.list_roots().await.unwrap()[0].title, "修复标题");
+        assert_eq!(store.list_roots().await.unwrap()[0].title, "fallback input");
         assert_eq!(store.delete_tree(id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_uses_input_titles_and_filters_children() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let root = SessionIdentity::root(SessionId::new());
+        let unnamed = SessionIdentity::root(SessionId::new());
+        let child = root.child();
+        for (identity, input) in [
+            (root, "root input"),
+            (unnamed, "fallback"),
+            (child, "child"),
+        ] {
+            let mut writer = store.open_new(identity).await.unwrap();
+            writer.commit_turn(turn(1, input), None).await.unwrap();
+            if identity == root {
+                writer
+                    .append(vec![Record::Title {
+                        title: "legacy generated title".into(),
+                    }])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let titles = |summaries: Vec<SessionSummary>| {
+            summaries
+                .into_iter()
+                .map(|summary| (summary.session_id, summary.title))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            titles(store.list_roots().await.unwrap()),
+            [
+                (root.id(), "root input".into()),
+                (unnamed.id(), "fallback".into())
+            ]
+            .into()
+        );
+        assert_eq!(
+            titles(store.tree(root.id()).await.unwrap()),
+            [
+                (root.id(), "root input".into()),
+                (child.id(), "child".into())
+            ]
+            .into()
+        );
     }
 
     fn turn(id: u128, input: &str) -> Arc<Turn> {
@@ -1290,6 +1404,83 @@ mod tests {
         assert_eq!(context.summary(), Some("all turns"));
         assert!(context.turns().is_empty());
         assert!(stored.conversation.turns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_totals_survive_compaction_restore_fork_and_unfinished_tail() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id = SessionId::new();
+        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut expected = Conversation::new();
+        for index in 1..=4 {
+            let mut turn = tool_turn(index);
+            Arc::make_mut(&mut turn).stats = TurnStats {
+                input_tokens: 100 * index as u64,
+                output_tokens: 10,
+                generation_ms: 50,
+            };
+            let summary = (index == 3).then(|| "automatic summary".to_string());
+            writer
+                .commit_turn(turn.clone(), summary.clone())
+                .await
+                .unwrap();
+            expected.push(turn, summary);
+            if index == 2 {
+                writer.checkpoint("manual summary".into()).await.unwrap();
+                expected.compact("manual summary".into());
+            }
+        }
+        // A persisted step without TurnEnd must not contribute to totals.
+        writer
+            .commit_step(
+                Some(TurnStart {
+                    id: TurnId::from_u128(5),
+                    input: Input::user("unfinished"),
+                }),
+                tool_turn(5).steps[0].clone(),
+            )
+            .await
+            .unwrap();
+        drop(writer);
+        let loaded = store.load(id).await.unwrap().unwrap().conversation;
+        assert_eq!(loaded.stats(), expected.stats());
+        assert_eq!(loaded.stats().turns, 4);
+        assert_eq!(loaded.stats().usage.input_tokens, 1000);
+        assert_eq!(loaded.stats().completed_tool_calls, 4);
+        assert_eq!(loaded.turns().len(), 2);
+        // Fork before the last visible turn retains archived totals plus its prefix.
+        let (fork, input) = loaded.before(TurnId::from_u128(4)).unwrap();
+        assert_eq!(fork.stats().turns, 3);
+        assert_eq!(fork.stats().usage.input_tokens, 600);
+        let fork_id = SessionId::new();
+        let mut writer = store
+            .open_new(SessionIdentity::root(fork_id))
+            .await
+            .unwrap();
+        writer.seed(&fork, &input).await.unwrap();
+        writer.checkpoint("fork compacted".into()).await.unwrap();
+        drop(writer);
+        let restored = store
+            .open(fork_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session
+            .conversation;
+        assert!(restored.turns().is_empty());
+        assert_eq!(restored.stats(), fork.stats());
+        assert_eq!(
+            store
+                .open(fork_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .session
+                .conversation
+                .stats(),
+            fork.stats()
+        );
     }
 
     #[tokio::test]
@@ -1517,13 +1708,18 @@ mod tests {
     #[tokio::test]
     async fn init_record_has_a_fixed_read_bound() {
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join(session_filename(SessionId::new()));
+        let id = SessionId::new();
+        let path = directory.path().join(session_filename(id));
         tokio::fs::write(&path, vec![b'x'; MAX_INIT_RECORD_BYTES + 1])
             .await
             .unwrap();
 
         assert!(matches!(
             read_init(&path).await,
+            Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
+        ));
+        assert!(matches!(
+            JsonlSessionStore::new(directory.path()).open(id).await,
             Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
         ));
     }

@@ -1,18 +1,13 @@
 use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Instant,
 };
 
 use ash_core::{CancellationToken, ToolError};
 use ignore::WalkBuilder;
 
-static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
-const MAX_TEMP_FILE_ATTEMPTS: usize = 100;
 const IO_BUFFER_BYTES: usize = 8 * 1024;
 
 pub struct WorkspacePath {
@@ -45,13 +40,13 @@ impl Workspace {
         &self.root
     }
 
-    pub(crate) fn path(&self, requested: &str) -> Result<WorkspacePath, ToolError> {
+    pub(crate) fn path(&self, requested: &str) -> WorkspacePath {
         let full_path = resolve_path(&self.root, requested);
-        Ok(WorkspacePath { full_path })
+        WorkspacePath { full_path }
     }
 
     pub(crate) fn search_path(&self, requested: &str) -> Result<SearchPath, ToolError> {
-        let path = self.path(requested)?;
+        let path = self.path(requested);
         let full_path = std::fs::canonicalize(path.full_path()).map_err(|error| {
             ToolError::Execution(format!(
                 "cannot resolve {}: {error}",
@@ -65,7 +60,7 @@ impl Workspace {
     }
 
     pub(crate) fn resolve_dir(&self, requested: &str) -> Result<PathBuf, ToolError> {
-        let candidate = self.path(requested)?.full_path().to_path_buf();
+        let candidate = self.path(requested).full_path().to_path_buf();
         let resolved = std::fs::canonicalize(&candidate).map_err(|error| {
             ToolError::Execution(format!(
                 "cannot access working directory {}: {error}",
@@ -180,7 +175,7 @@ impl SearchPath {
 impl WorkspacePath {
     #[cfg(test)]
     pub(crate) fn new(root: &Path, requested: &str) -> Result<Self, ToolError> {
-        Workspace::new(root)?.path(requested)
+        Ok(Workspace::new(root)?.path(requested))
     }
 
     pub(crate) fn full_path(&self) -> &Path {
@@ -209,42 +204,29 @@ impl WorkspacePath {
         ensure_running(cancellation, deadline)?;
 
         let permissions = self.prepare_permissions(permissions)?;
-        let file_name = self
-            .full_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-
-        for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
-            let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
-            let temp = parent.join(format!(
-                ".{file_name}.ash-write-{}-{id}",
-                std::process::id()
-            ));
-            let file = match options.open(&temp) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(write_error(error)),
-            };
-            let result = self.commit_temp_file(
-                file,
-                &temp,
-                content,
-                permissions.as_ref(),
-                cancellation,
-                deadline,
-            );
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            return result;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".ash-write-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Builder applies umask, matching OpenOptions::create_new.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-
-        Err(ToolError::Execution(format!(
-            "cannot write file: could not allocate a temporary file after {MAX_TEMP_FILE_ATTEMPTS} attempts"
-        )))
+        let mut temporary = builder.tempfile_in(parent).map_err(write_error)?;
+        if let Some(permissions) = permissions {
+            temporary
+                .as_file()
+                .set_permissions(permissions)
+                .map_err(write_error)?;
+        }
+        write_all(&mut temporary, content, cancellation, deadline)?;
+        ensure_running(cancellation, deadline)?;
+        temporary.as_file().sync_all().map_err(write_error)?;
+        ensure_running(cancellation, deadline)?;
+        temporary
+            .persist(&self.full_path)
+            .map_err(|error| write_error(error.error))?;
+        Ok(())
     }
 
     fn prepare_permissions(
@@ -259,27 +241,6 @@ impl WorkspacePath {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(write_error(error)),
         }
-    }
-
-    fn commit_temp_file(
-        &self,
-        mut file: std::fs::File,
-        temp: &Path,
-        content: &[u8],
-        permissions: Option<&std::fs::Permissions>,
-        cancellation: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<(), ToolError> {
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions.clone())
-                .map_err(write_error)?;
-        }
-        write_all(&mut file, content, cancellation, deadline)?;
-        ensure_running(cancellation, deadline)?;
-        file.sync_all().map_err(write_error)?;
-        drop(file);
-        ensure_running(cancellation, deadline)?;
-        std::fs::rename(temp, &self.full_path).map_err(write_error)
     }
 }
 
@@ -343,6 +304,30 @@ mod tests {
     use super::*;
     use std::io;
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_creation_preserves_normal_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let normal = std::fs::File::create(root.path().join("normal")).unwrap();
+        let path = WorkspacePath::new(root.path(), "atomic").unwrap();
+        path.atomic_write(
+            b"content",
+            None,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(path.full_path())
+                .unwrap()
+                .permissions()
+                .mode(),
+            normal.metadata().unwrap().permissions().mode()
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 
     struct CancellingReader {
         cancellation: CancellationToken,

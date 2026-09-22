@@ -1,18 +1,18 @@
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 
-use crate::{input_history::InputHistory, titles::TitleJobs};
+use crate::input_history::InputHistory;
+use crate::models::{self, Models};
 use anyhow::{Context, Result};
 use ash_agent::{
     install_skills, Agent, Profile, PromptContext, Runtime, Session, Skill, TurnHandle,
-    BASE_INSTRUCTIONS, DEFAULT_MAX_CONTEXT_TOKENS,
+    BASE_INSTRUCTIONS,
 };
 use ash_collab::{SubagentEvent, SubagentEventKind, SubagentState};
-use ash_core::{Conversation, ModelId, SessionEvent, SessionId, TurnId, TurnResult};
-use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
+use ash_core::{Conversation, Input, ModelId, SessionEvent, SessionId, TurnId, TurnResult};
 use ash_tui::{SubagentUpdate, SubagentUpdateKind, SubagentViewState, UiCommand, UiEvent};
 use futures::StreamExt;
 use owo_colors::OwoColorize;
-use secrecy::SecretString;
+use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
 use crate::{Cli, Command};
@@ -26,6 +26,14 @@ struct InteractiveController {
     command_rx: tokio::sync::mpsc::Receiver<UiCommand>,
     subagent_events: tokio::sync::broadcast::Receiver<SubagentEvent>,
     history_store: InputHistory,
+    models: Arc<Models>,
+    recent_models: Vec<String>,
+}
+
+struct SessionChange {
+    session: Session,
+    conversation: Conversation,
+    input: Option<Input>,
 }
 
 #[derive(Default)]
@@ -56,6 +64,8 @@ impl TurnState {
 }
 
 struct AgentSetup {
+    models: Arc<Models>,
+    recent_models: Vec<String>,
     control: ash_collab::AgentControl,
     agent: Agent,
     runtime: Runtime,
@@ -66,7 +76,12 @@ struct AgentSetup {
 
 pub async fn run(mut cli: Cli) -> Result<()> {
     let command = cli.command.take();
-    let setup = tokio::task::spawn_blocking(move || build_setup(&cli)).await??;
+    let mut setup = tokio::task::spawn_blocking(move || build_setup(&cli)).await??;
+    if let Err(error) =
+        models::remember(&mut setup.recent_models, setup.agent.model().as_str()).await
+    {
+        tracing::warn!(%error, "cannot save recent models");
+    }
     match command {
         Some(Command::Run { prompt, .. }) => run_print(setup, prompt).await,
         None => run_interactive(setup).await,
@@ -74,26 +89,14 @@ pub async fn run(mut cli: Cli) -> Result<()> {
 }
 
 fn build_setup(cli: &Cli) -> Result<AgentSetup> {
-    let protocol = resolve_protocol(cli)?;
-    let api_key = env_value("ASH_API_KEY").context("set ASH_API_KEY in the process environment")?;
-    let model = resolve_model(cli, &protocol)?;
-    let base_url = cli.base_url.clone().or_else(|| env_value("ASH_BASE_URL"));
-    let max_context_tokens = resolve_max_context_tokens(
-        cli.max_context_tokens
-            .or(env_usize("ASH_MAX_CONTEXT_TOKENS")?),
-    )?;
+    let (models, model, recent_models) = Models::load(cli)?;
+    let max_context_tokens = models.context_window(&model)?;
     let working_dir = std::env::current_dir()?;
     let skills = Skill::discover(&working_dir)?;
     let active_skill = resolve_active_skill(cli, &skills)?;
     let profile = Profile::builtin(&cli.profile)?;
     let tools = ash_tools::tools(working_dir.clone(), None)?;
 
-    let provider = ProviderConfig {
-        protocol: protocol.clone(),
-        api_key: SecretString::from(api_key),
-        base_url,
-        model_config: load_model_config()?,
-    };
     let mut base = Agent::new(ModelId::new(model), tools)
         .with_system_prompt(BASE_INSTRUCTIONS)
         .with_prompt_context(PromptContext::load(&working_dir)?)
@@ -101,19 +104,24 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
     if let Some(skill) = &active_skill {
         base = skill.apply_overrides(base);
     }
+    models.prepare(base.model().as_str())?;
+    let protocol = models.protocol(base.model().as_str())?;
+    let context_window = models.context_window(base.model().as_str())?;
+    base = base.with_max_context_tokens(context_window);
     let definitions = build_profile_agents(&base, &skills, active_skill.as_ref())?;
     let agent = definitions
         .iter()
         .find(|agent| agent.profile() == Some(&profile))
         .cloned()
         .context("selected profile is missing from the built-in catalog")?;
-    let protocol = protocol.as_cli_name().to_string();
-    let runtime = Runtime::new(create_adapter(provider));
+    let runtime = Runtime::new(models.clone());
     let control = ash_collab::AgentControl::new(runtime.clone(), definitions)?;
     let agent = control.install_root(agent)?;
     let subagent_events = control.events();
 
     Ok(AgentSetup {
+        models,
+        recent_models,
         control,
         agent,
         runtime,
@@ -139,10 +147,18 @@ fn build_profile_agents(
 
 fn subagent_update(event: SubagentEvent) -> SubagentUpdate {
     let kind = match event.kind {
-        SubagentEventKind::StateChanged(state) => SubagentUpdateKind::StateChanged(match state {
-            SubagentState::Idle => SubagentViewState::Idle,
-            SubagentState::Running => SubagentViewState::Running,
-        }),
+        SubagentEventKind::Snapshot {
+            state,
+            stats,
+            last_turn,
+        } => SubagentUpdateKind::Snapshot {
+            state: match state {
+                SubagentState::Idle => SubagentViewState::Idle,
+                SubagentState::Running => SubagentViewState::Running,
+            },
+            stats,
+            last_turn,
+        },
         SubagentEventKind::Session(event) => SubagentUpdateKind::Session(event),
         SubagentEventKind::Removed => SubagentUpdateKind::Removed,
     };
@@ -152,28 +168,6 @@ fn subagent_update(event: SubagentEvent) -> SubagentUpdate {
         name: event.name,
         kind,
     }
-}
-
-fn resolve_protocol(cli: &Cli) -> Result<Protocol> {
-    if let Some(protocol) = cli.protocol.clone() {
-        return Ok(protocol);
-    }
-    match env_value("ASH_PROTOCOL") {
-        Some(name) => name
-            .parse()
-            .map_err(|_| anyhow::anyhow!("unknown protocol: {name}")),
-        None => Ok(Protocol::AnthropicMessages),
-    }
-}
-
-/// Resolve the model name with `--model` > `ASH_MODEL` > the protocol's
-/// default model.
-fn resolve_model(cli: &Cli, protocol: &Protocol) -> Result<String> {
-    cli.model
-        .clone()
-        .or_else(|| env_value("ASH_MODEL"))
-        .or_else(|| protocol.default_model().map(String::from))
-        .context("set ASH_MODEL in the process environment or pass --model")
 }
 
 fn resolve_active_skill(cli: &Cli, skills: &[Skill]) -> Result<Option<Skill>> {
@@ -187,42 +181,6 @@ fn resolve_active_skill(cli: &Cli, skills: &[Skill]) -> Result<Option<Skill>> {
                 .with_context(|| format!("skill not found: {skill_name}"))
         })
         .transpose()
-}
-
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-}
-
-fn load_model_config() -> Result<ModelConfig> {
-    match std::env::var("ASH_MODEL_CONFIG") {
-        Ok(config) => Ok(config.parse()?),
-        Err(std::env::VarError::NotPresent) => Ok(ModelConfig::default()),
-        Err(error) => Err(error).context("ASH_MODEL_CONFIG must contain valid Unicode"),
-    }
-}
-
-fn env_usize(name: &str) -> Result<Option<usize>> {
-    env_value(name)
-        .map(|value| {
-            let parsed = value
-                .parse::<usize>()
-                .with_context(|| format!("{name} must be a positive integer"))?;
-            if parsed == 0 {
-                anyhow::bail!("{name} must be a positive integer");
-            }
-            Ok(parsed)
-        })
-        .transpose()
-}
-
-fn resolve_max_context_tokens(configured: Option<usize>) -> Result<usize> {
-    let value = configured.unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS);
-    if value == 0 {
-        anyhow::bail!("maximum context tokens must be a positive integer");
-    }
-    Ok(value)
 }
 
 async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
@@ -351,6 +309,8 @@ fn write_turn(
 
 async fn run_interactive(setup: AgentSetup) -> Result<()> {
     let AgentSetup {
+        models,
+        recent_models,
         control,
         agent,
         runtime,
@@ -383,6 +343,8 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
         command_rx,
         subagent_events,
         history_store,
+        models,
+        recent_models,
     }
     .run()
     .await;
@@ -403,17 +365,17 @@ impl InteractiveController {
             .await;
         let mut events = self.session.events();
         let mut turns = TurnState::default();
-        let mut titles = TitleJobs::default();
         loop {
             tokio::select! {
-                title = titles.next(), if !titles.is_empty() => {
-                    if let Some(event) = title {
-                        self.send_ui_event(event).await;
-                    }
-                }
                 event = events.next() => match event {
                     Some(Ok(event)) => {
                         let finished = matches!(&event, SessionEvent::Finished { .. });
+                        if matches!(&event, SessionEvent::Started(_)) {
+                            self.send_ui_event(UiEvent::TitleChanged {
+                                session_id: self.session.id(),
+                                title: self.session.name(),
+                            }).await;
+                        }
                         match &event {
                             SessionEvent::Finished { turn, .. } => turns.finish(turn.id),
                             SessionEvent::Discarded { turn_id, .. } => turns.finish(*turn_id),
@@ -457,74 +419,97 @@ impl InteractiveController {
                 },
                 command = self.command_rx.recv() => {
                     let Some(command) = command else { break };
-                    match command {
+                    let change = match command {
                         UiCommand::Submit { input, reply } => {
                             let result = match self.session.try_submit(input.clone()) {
                                 Ok(turn) => {
                                     let turn_id = turn.id();
                                     turns.track(turn);
-                                    if titles.start(&self.session, &self.runtime, &self.agent, &input) {
-                                        self.send_ui_event(UiEvent::TitleChanged {
-                                            session_id: self.session.id(),
-                                            title: Some(input.clone()),
-                                            pending: true,
-                                        }).await;
-                                    }
                                     self.record_input(&input).await;
                                     Ok(turn_id)
                                 }
                                 Err(error) => Err(error.into()),
                             };
                             let _ = reply.send(result);
+                            None
                         }
                         UiCommand::Cancel => {
                             turns.cancel_active();
+                            None
                         }
-                        UiCommand::Undo => {
-                            if self.undo().await {
-                                events = self.session.events();
-                                turns.reset();
-                            }
+                        UiCommand::Undo => Some(self.fork_session(None).await),
+                        UiCommand::Compact => { self.compact_session().await; None }
+                        UiCommand::NewSession => Some(Ok(SessionChange {
+                            session: self.runtime.start(&self.agent),
+                            conversation: Conversation::new(),
+                            input: None,
+                        })),
+                        UiCommand::ListModels => {
+                            self.send_ui_event(UiEvent::ModelsListed { models: self.models.choices(self.agent.model().as_str(), &self.recent_models) }).await;
+                            None
                         }
-                        UiCommand::Compact => self.compact_session().await,
-                        UiCommand::NewSession => {
-                            self.control.close(self.session.id()).await;
-                            self.session = self.runtime.start(&self.agent);
-                            let _ = self
-                                .event_tx
-                                .send(UiEvent::ConversationChanged {
-                                    session_id: self.session.id(),
-                                    conversation: Conversation::new(),
-                                    input: None,
-                                })
-                                .await;
-                            events = self.session.events();
-                            turns.reset();
-                        }
-                        UiCommand::ListSessions => self.list_sessions().await,
-                        UiCommand::ResumeSession(session_id) => {
-                            self.resume_session(session_id).await;
-                            events = self.session.events();
-                            turns.reset();
-                        }
-                        UiCommand::ForkSession(turn_id) => {
-                            self.fork_session(turn_id).await;
-                            events = self.session.events();
-                            turns.reset();
-                        }
+                        UiCommand::SelectModel(id) => { self.select_model(id).await; None }
+                        UiCommand::ListSessions => { self.list_sessions().await; None }
+                        UiCommand::ResumeSession(id) => Some(self.resume_session(id).await),
+                        UiCommand::ForkSession(id) => Some(self.fork_session(Some(id)).await),
                         UiCommand::Exit => {
                             turns.cancel_active();
                             self.control.close(self.session.id()).await;
                             break;
                         }
+                    };
+                    if let Some(change) = change {
+                        match change {
+                            Ok(change) => {
+                                self.adopt_session(change).await;
+                                events = self.session.events();
+                                turns.reset();
+                            }
+                            Err(error) => self.send_ui_event(UiEvent::CommandFailed(error)).await,
+                        }
                     }
                     self.send_ui_event(UiEvent::TitleChanged {
                         session_id: self.session.id(),
                         title: self.session.name(),
-                        pending: titles.contains(self.session.id()),
                     }).await;
                 }
             }
+        }
+    }
+
+    async fn select_model(&mut self, id: String) {
+        let result = async {
+            self.models.prepare(&id)?;
+            let context_window = self.models.context_window(&id)?;
+            let protocol = self.models.protocol(&id)?;
+            self.session
+                .set_model(ModelId::new(id.clone()), context_window)
+                .await?;
+            self.agent = self
+                .agent
+                .clone()
+                .with_model(ModelId::new(id.clone()))
+                .with_max_context_tokens(context_window);
+            self.send_ui_event(UiEvent::ModelChanged {
+                model: id.clone(),
+                protocol,
+                context_window,
+            })
+            .await;
+            if let Err(error) = models::remember(&mut self.recent_models, &id).await {
+                self.send_ui_event(UiEvent::Warning(format!(
+                    "Model switched, but cannot save recent models: {error}"
+                )))
+                .await;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.send_ui_event(UiEvent::CommandFailed(format!(
+                "Cannot switch model: {error:#}"
+            )))
+            .await;
         }
     }
 
@@ -556,36 +541,15 @@ impl InteractiveController {
         let _ = self.event_tx.send(event).await;
     }
 
-    async fn undo(&mut self) -> bool {
-        let event = match self.session.undo().await {
-            Ok(Some(forked)) => {
-                let conversation = match forked.session.conversation().await {
-                    Ok(conversation) => conversation,
-                    Err(error) => {
-                        self.send_ui_event(UiEvent::CommandFailed(format!(
-                            "Failed to restore the undo result: {error}"
-                        )))
-                        .await;
-                        return false;
-                    }
-                };
-                let session_id = forked.session.id();
-                self.control.close(self.session.id()).await;
-                self.session = forked.session;
-                UiEvent::ConversationChanged {
-                    session_id,
-                    conversation,
-                    input: Some(forked.input),
-                }
-            }
-            Ok(None) => {
-                UiEvent::CommandFailed("No submitted turn is available to undo.".to_string())
-            }
-            Err(error) => UiEvent::CommandFailed(format!("Failed to undo the last turn: {error}")),
-        };
-        let changed = matches!(event, UiEvent::ConversationChanged { .. });
-        self.send_ui_event(event).await;
-        changed
+    async fn adopt_session(&mut self, change: SessionChange) {
+        self.control.close(self.session.id()).await;
+        self.session = change.session;
+        self.send_ui_event(UiEvent::ConversationChanged {
+            session_id: self.session.id(),
+            conversation: change.conversation,
+            input: change.input,
+        })
+        .await;
     }
 
     async fn compact_session(&self) {
@@ -617,64 +581,56 @@ impl InteractiveController {
         self.send_ui_event(event).await;
     }
 
-    async fn resume_session(&mut self, session_id: SessionId) {
-        let event = match self.runtime.resume(&self.agent, session_id).await {
-            Ok(Some(session)) => match session.conversation().await {
-                Ok(conversation) => {
-                    if let Err(error) = self.control.restore(session.identity()).await {
-                        self.send_ui_event(UiEvent::CommandFailed(format!(
-                            "Failed to restore collaboration: {error}"
-                        )))
-                        .await;
-                        return;
-                    }
-                    self.control.close(self.session.id()).await;
-                    let session_id = session.id();
-                    self.session = session;
-                    UiEvent::ConversationChanged {
-                        session_id,
-                        conversation,
-                        input: None,
-                    }
-                }
-                Err(error) => UiEvent::CommandFailed(format!("Failed to restore chat: {error}")),
-            },
-            Ok(None) => {
-                UiEvent::CommandFailed("That saved chat is no longer available.".to_string())
-            }
-            Err(error) => UiEvent::CommandFailed(format!("Failed to resume saved chat: {error}")),
-        };
-        self.send_ui_event(event).await;
+    async fn resume_session(&self, session_id: SessionId) -> Result<SessionChange, String> {
+        let session = self
+            .runtime
+            .resume(&self.agent, session_id)
+            .await
+            .map_err(|error| format!("Failed to resume saved chat: {error}"))?
+            .ok_or_else(|| "That saved chat is no longer available.".to_string())?;
+        let conversation = session
+            .conversation()
+            .await
+            .map_err(|error| format!("Failed to restore chat: {error}"))?;
+        self.control
+            .restore(session.identity())
+            .await
+            .map_err(|error| format!("Failed to restore collaboration: {error}"))?;
+        Ok(SessionChange {
+            session,
+            conversation,
+            input: None,
+        })
     }
 
-    async fn fork_session(&mut self, turn_id: TurnId) {
-        let event = match self.session.fork_at(turn_id).await {
-            Ok(Some(forked)) => {
-                let session = forked.session;
-                match session.conversation().await {
-                    Ok(conversation) => {
-                        self.control.close(self.session.id()).await;
-                        let session_id = session.id();
-                        self.session = session;
-                        UiEvent::ConversationChanged {
-                            session_id,
-                            conversation,
-                            input: Some(forked.input),
-                        }
-                    }
-                    Err(error) => {
-                        UiEvent::CommandFailed(format!("Failed to fork the current chat: {error}"))
-                    }
-                }
-            }
-            Ok(None) => UiEvent::CommandFailed(
-                "That prompt is no longer available to fork from.".to_string(),
+    async fn fork_session(&self, turn_id: Option<TurnId>) -> Result<SessionChange, String> {
+        let (result, unavailable, failure, restore_failure) = match turn_id {
+            Some(id) => (
+                self.session.fork_at(id).await,
+                "That prompt is no longer available to fork from.",
+                "Failed to fork the current chat",
+                "Failed to fork the current chat",
             ),
-            Err(error) => {
-                UiEvent::CommandFailed(format!("Failed to fork the current chat: {error}"))
-            }
+            None => (
+                self.session.undo().await,
+                "No submitted turn is available to undo.",
+                "Failed to undo the last turn",
+                "Failed to restore the undo result",
+            ),
         };
-        self.send_ui_event(event).await;
+        let forked = result
+            .map_err(|error| format!("{failure}: {error}"))?
+            .ok_or_else(|| unavailable.to_string())?;
+        let conversation = forked
+            .session
+            .conversation()
+            .await
+            .map_err(|error| format!("{restore_failure}: {error}"))?;
+        Ok(SessionChange {
+            session: forked.session,
+            conversation,
+            input: Some(forked.input),
+        })
     }
 }
 
@@ -720,6 +676,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_session_selection_preserves_the_current_turn() {
+        struct Pending;
+        impl ash_core::ModelClient for Pending {
+            fn stream(
+                &self,
+                _: ash_core::ModelRequest,
+            ) -> Result<ash_core::ModelStream, ash_core::ProtocolError> {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let runtime =
+            Runtime::new(std::sync::Arc::new(Pending)).with_session_directory(directory.path());
+        let agent = Agent::new(ModelId::new("test"), Vec::new());
+        let control = ash_collab::AgentControl::new(
+            runtime.clone(),
+            vec![agent
+                .clone()
+                .with_profile(Profile::builtin("default").unwrap())
+                .unwrap()],
+        )
+        .unwrap();
+        let session = runtime.start(&agent);
+        let id = session.id();
+        let mut turn = session.submit("working").await.unwrap();
+        turn.wait_started().await.unwrap();
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
+        let (_commands, command_rx) = tokio::sync::mpsc::channel(8);
+        let controller = InteractiveController {
+            subagent_events: control.events(),
+            control,
+            session,
+            agent,
+            runtime,
+            event_tx,
+            command_rx,
+            history_store: InputHistory::default(),
+            models: Arc::new(Models::default()),
+            recent_models: Vec::new(),
+        };
+        assert!(controller.resume_session(SessionId::new()).await.is_err());
+        assert!(controller.fork_session(Some(TurnId::new())).await.is_err());
+        assert!(controller.fork_session(None).await.is_err());
+        assert_eq!(controller.session.id(), id);
+        assert!(events.try_recv().is_err());
+        turn.cancellation_token().cancel();
+        assert!(matches!(
+            turn.wait().await,
+            Err(ash_core::AshError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
     async fn print_exit_requires_receipt_and_always_closes_running_descendants() {
         for state in ["running", "unread", "received"] {
             let (_directory, control, root) = print_test_control(state == "running");
@@ -728,20 +737,17 @@ mod tests {
                 cancellation: ash_core::CancellationToken::new(),
                 deadline: None,
             };
-            let created: serde_json::Value = serde_json::from_str(
-                &control
-                    .create(
-                        context.clone(),
-                        ash_collab::AgentArgs {
-                            profile: "default".into(),
-                            prompt: Some("do work".into()),
-                        },
-                    )
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            let child = serde_json::from_value(created["agent_id"].clone()).unwrap();
+            let created = control
+                .create(
+                    context.clone(),
+                    ash_collab::AgentArgs {
+                        profile: "default".into(),
+                        prompt: Some("do work".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            let child = created.info.id;
             let args = ash_collab::WaitArgs { agent_id: child };
             if state != "running" {
                 control.wait(context.clone(), args.clone()).await.unwrap();
@@ -755,7 +761,7 @@ mod tests {
                     .iter()
                     .find(|tool| tool.name() == "receive")
                     .unwrap();
-                let args = serde_json::json!({"agent":created["name"]});
+                let args = serde_json::json!({"agent":created.info.agent});
                 let output = wait.execute(context.clone(), args.clone()).await.unwrap();
                 wait.committed(context, &args, &output).await.unwrap();
             }
@@ -918,27 +924,5 @@ mod tests {
         write_turn(&turn, &mut output, &mut printed).unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), "final tail");
         assert_eq!(printed, 2);
-    }
-
-    #[test]
-    fn model_context_limit_defaults_to_one_million() {
-        // DeepSeek-V4 serves a 1M-token context window; that is the default
-        // budget we reserve for the model context projection.
-        assert_eq!(resolve_max_context_tokens(None).unwrap(), 1_000_000);
-        assert_eq!(resolve_max_context_tokens(Some(64_000)).unwrap(), 64_000);
-        assert!(resolve_max_context_tokens(Some(0)).is_err());
-    }
-
-    #[test]
-    fn protocol_names_have_one_parser() {
-        for protocol in [
-            Protocol::AnthropicMessages,
-            Protocol::Completions,
-            Protocol::Responses,
-        ] {
-            let name = protocol.as_cli_name();
-            assert_eq!(name.parse::<Protocol>().unwrap().as_cli_name(), name);
-        }
-        assert!("responses".parse::<Protocol>().is_err());
     }
 }

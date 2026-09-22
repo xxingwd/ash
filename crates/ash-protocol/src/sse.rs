@@ -236,6 +236,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_tool_arguments_do_not_discard_valid_calls_or_stop() {
+        let chunk = serde_json::json!({"choices": [{
+            "delta": {"tool_calls": [
+                {"index": 0, "id": "bad", "function": {"name": "read", "arguments": "{\"path\":"}},
+                {"index": 1, "id": "good", "function": {"name": "read", "arguments": "{\"path\":\"DESIGN.md\"}"}}
+            ]},
+            "finish_reason": "tool_calls"
+        }]});
+        let events = run_completions_stream(&format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        assert!(
+            matches!(&events[0], ModelEvent::ToolCall { id, arguments, .. }
+            if id.as_str() == "bad" && arguments == "{\"path\":")
+        );
+        assert!(
+            matches!(&events[1], ModelEvent::ToolCall { id, arguments, .. }
+            if id.as_str() == "good" && arguments == "{\"path\":\"DESIGN.md\"}")
+        );
+        assert_eq!(events[2], ModelEvent::Stop(StopReason::EndTurn));
+    }
+
+    #[tokio::test]
     async fn eof_without_terminal_marker_has_no_stop() {
         let events =
             run_completions_stream("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")

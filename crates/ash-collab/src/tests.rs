@@ -71,7 +71,7 @@ impl Harness {
             )
             .await
             .unwrap();
-        serde_json::from_value(value(&result)["agent_id"].clone()).unwrap()
+        result.info.id
     }
     async fn next(&mut self) -> Request {
         tokio::time::timeout(Duration::from_secs(2), self.requests.recv())
@@ -79,7 +79,11 @@ impl Harness {
             .unwrap()
             .unwrap()
     }
-    async fn send(&self, agent: SessionId, message: &str) -> Result<String, ash_core::ToolError> {
+    async fn send(
+        &self,
+        agent: SessionId,
+        message: &str,
+    ) -> Result<MessageAccepted, ash_core::ToolError> {
         self.control
             .message(
                 context(self.root),
@@ -90,7 +94,7 @@ impl Harness {
             )
             .await
     }
-    async fn wait(&self, args: WaitArgs) -> String {
+    async fn wait(&self, args: WaitArgs) -> Received {
         tokio::time::timeout(
             Duration::from_secs(2),
             self.control.wait(context(self.root), args),
@@ -108,24 +112,37 @@ impl Harness {
             .find(|tool| tool.name() == "receive")
             .unwrap();
         let arguments = self.named(serde_json::to_value(&args).unwrap()).await;
-        let output = tool
+        let mut output = tool
             .execute(context(self.root), arguments.clone())
             .await
             .unwrap();
+        let display = value(&output.text);
+        // Acknowledgement is independent of the user-facing text.
+        output.text = "display can change".into();
         tool.committed(context(self.root), &arguments, &output)
             .await
             .unwrap();
-        value(&output.text)
+        display
     }
 
-    async fn named(&self, record: Value) -> Value {
-        value(
-            &self
+    async fn named(&self, mut record: Value) -> Value {
+        if let Some(id) = record.as_object_mut().unwrap().remove("agent_id") {
+            let listing = self
                 .control
-                .named(self.root, &record.to_string())
+                .list(
+                    context(self.root),
+                    ListArgs {
+                        agent_id: Some(serde_json::from_value(id).unwrap()),
+                    },
+                )
                 .await
-                .unwrap(),
-        )
+                .unwrap();
+            let Listing::Agent(agent) = listing else {
+                panic!("expected child")
+            };
+            record["agent"] = agent.agent.into();
+        }
+        record
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Result<Value, ash_core::ToolError> {
@@ -149,8 +166,11 @@ fn context(identity: SessionIdentity) -> ToolContext {
         deadline: None,
     }
 }
-fn value(text: &str) -> Value {
-    serde_json::from_str(text).unwrap()
+fn value(value: &(impl serde::Serialize + ?Sized)) -> Value {
+    match serde_json::to_value(value).unwrap() {
+        Value::String(text) => serde_json::from_str(&text).unwrap(),
+        value => value,
+    }
 }
 fn agent_wait(id: SessionId) -> WaitArgs {
     WaitArgs { agent_id: id }
@@ -245,7 +265,7 @@ async fn unstarted_creation_receipt_reports_success_without_ambiguous_acceptance
             .unwrap(),
     );
     assert_eq!(listing["agents"].as_array().unwrap().len(), 1);
-    assert_eq!(listing["agents"][0]["agent_id"], receipt["agent_id"]);
+    assert_eq!(listing["agents"][0]["agent"], receipt["agent"]);
 }
 
 #[tokio::test]
@@ -427,6 +447,124 @@ async fn failed_replacement_commit_keeps_the_original_execution() {
     assert!(harness.requests.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn published_replacement_is_not_rolled_back_and_pauses_new_work() {
+    let mut harness = Harness::new();
+    let agent = harness.agent("default").await;
+    harness.send(agent, "original").await.unwrap();
+    let (_, original) = harness.next().await;
+    store::faults::fail_after(
+        harness._directory.path(),
+        store::faults::Phase::AfterPublish,
+        0,
+    );
+    harness.send(agent, "replacement").await.unwrap();
+    drop(original);
+    let (_, replacement) = harness.next().await;
+    assert!(harness.send(agent, "new work").await.is_err());
+    complete(replacement, "replacement completed");
+    assert_eq!(
+        harness.receive(agent_wait(agent)).await["result"]["message"],
+        "replacement completed"
+    );
+    harness.control.restore(harness.root).await.unwrap();
+    harness.send(agent, "after restore").await.unwrap();
+    complete(harness.next().await.1, "done");
+    harness.receive(agent_wait(agent)).await;
+}
+
+#[tokio::test]
+async fn published_start_completion_and_receipt_keep_memory_and_disk_in_agreement() {
+    let mut harness = Harness::new();
+    let agent = harness.agent("default").await;
+    for stage in 0..3 {
+        if stage == 0 {
+            store::faults::fail_after(
+                harness._directory.path(),
+                store::faults::Phase::AfterPublish,
+                0,
+            );
+        }
+        harness.send(agent, "task").await.unwrap();
+        let (_, response) = harness.next().await;
+        if stage == 1 {
+            store::faults::fail_after(
+                harness._directory.path(),
+                store::faults::Phase::AfterPublish,
+                0,
+            );
+        }
+        complete(response, "completed");
+        harness.wait(agent_wait(agent)).await;
+        if stage == 2 {
+            store::faults::fail_after(
+                harness._directory.path(),
+                store::faults::Phase::AfterPublish,
+                0,
+            );
+        }
+        assert_eq!(
+            harness.receive(agent_wait(agent)).await["result"]["message"],
+            "completed"
+        );
+        let disk = store::load(harness._directory.path(), harness.root.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(disk.line(&agent).execution.is_none());
+        assert!(!disk.line(&agent).result.is_unread());
+        assert_eq!(disk.line(&agent).result.get().unwrap().message, "completed");
+        assert_eq!(
+            harness.call("list", json!({})).await.unwrap()["agents"][0]["unread"],
+            false
+        );
+        assert!(harness.send(agent, "must wait for restore").await.is_err());
+        harness.control.restore(harness.root).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restored_child_snapshot_keeps_session_usage_across_turns() {
+    let mut harness = Harness::new();
+    let agent = harness.agent("default").await;
+    for _ in 0..2 {
+        harness.send(agent, "work").await.unwrap();
+        harness
+            .next()
+            .await
+            .1
+            .send(vec![
+                ModelEvent::Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                },
+                ModelEvent::Text("done".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+            .unwrap();
+        harness.receive(agent_wait(agent)).await;
+    }
+    let before = harness.control.snapshots(harness.root.id()).await.unwrap();
+    let mut recovered = Harness::new();
+    recovered.root = harness.root;
+    copy_directory(harness._directory.path(), recovered._directory.path());
+    recovered.control.restore(recovered.root).await.unwrap();
+    let after = recovered
+        .control
+        .snapshots(recovered.root.id())
+        .await
+        .unwrap();
+    for events in [&before, &after] {
+        let SubagentEventKind::Snapshot { stats, .. } = events[0].kind else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(stats.turns, 2);
+        assert_eq!(stats.usage.input_tokens, 200);
+        assert_eq!(stats.usage.output_tokens, 40);
+    }
+    assert!(recovered.requests.is_empty());
+}
+
 fn copy_directory(source: &std::path::Path, destination: &std::path::Path) {
     std::fs::create_dir_all(destination).unwrap();
     for entry in std::fs::read_dir(source).unwrap() {
@@ -475,14 +613,16 @@ async fn wait_and_message_in_one_batch_do_not_bypass_durable_receipt_gate() {
                 name: "receive".into(),
                 arguments: harness
                     .named(serde_json::to_value(agent_wait(agent)).unwrap())
-                    .await,
+                    .await
+                    .to_string(),
             },
             ModelEvent::ToolCall {
                 id: ash_core::ToolCallId::new(),
                 name: "message".into(),
                 arguments: harness
                     .named(json!({"agent_id":agent,"message":"too early"}))
-                    .await,
+                    .await
+                    .to_string(),
             },
             ModelEvent::Stop(StopReason::EndTurn),
         ])
@@ -598,9 +738,7 @@ async fn published_creation_sync_failure_retains_recoverable_agent_and_pauses_su
 async fn initial_submission_save_failure_returns_created_agent_and_receivable_diagnostic() {
     for (phase, diagnostic_failure) in [
         (store::faults::Phase::BeforePublish, false),
-        (store::faults::Phase::AfterPublish, false),
         (store::faults::Phase::BeforePublish, true),
-        (store::faults::Phase::AfterPublish, true),
     ] {
         let mut harness = Harness::new();
         harness.call("list", json!({})).await.unwrap();
@@ -833,7 +971,7 @@ async fn concurrent_receives_commit_together_and_cancellation_keeps_successful_r
             calls.push(ModelEvent::ToolCall {
                 id: ash_core::ToolCallId::new(),
                 name: "receive".into(),
-                arguments: harness.named(json!({"agent_id":id})).await,
+                arguments: harness.named(json!({"agent_id":id})).await.to_string(),
             });
         }
         calls.push(ModelEvent::Stop(StopReason::EndTurn));

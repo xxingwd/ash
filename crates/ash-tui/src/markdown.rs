@@ -1,50 +1,19 @@
-use crate::wrap::{wrap_graphemes_with_widths, WrapGrapheme};
+use crate::{
+    text_width::cell_width,
+    wrap::{wrap_prefixed_line, TokenPolicy},
+};
 use pulldown_cmark::{
     Alignment, CodeBlockKind, Event as MarkdownEvent, HeadingLevel, LinkType, Options, Parser, Tag,
     TagEnd,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
-    text::{Line as RatatuiLine, Span as RatatuiSpan},
+    text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct StyledSpan {
-    pub(crate) text: String,
-    pub(crate) style: Style,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RenderedLine {
-    spans: Vec<StyledSpan>,
-}
-
-impl RenderedLine {
-    pub(crate) fn is_blank(&self) -> bool {
-        self.spans.iter().all(|span| span.text.trim().is_empty())
-    }
-
-    pub(crate) fn patch_style(&mut self, style: Style) {
-        for span in &mut self.spans {
-            span.style = span.style.patch(style);
-        }
-    }
-
-    pub(crate) fn ratatui_line(&self) -> RatatuiLine<'_> {
-        RatatuiLine::from(
-            self.spans
-                .iter()
-                .map(|span| RatatuiSpan::styled(span.text.as_str(), span.style))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn plain_text(&self) -> String {
-        self.spans.iter().map(|span| span.text.as_str()).collect()
-    }
+pub(crate) fn is_blank(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|span| span.content.trim().is_empty())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,34 +21,32 @@ pub struct StreamingMarkdownCache {
     width: Option<u16>,
     stable_source_len: usize,
     stable_reference_links: usize,
-    stable_lines: Vec<RenderedLine>,
+    stable_lines: Vec<Line<'static>>,
 }
 
 impl StreamingMarkdownCache {
-    pub(crate) fn update(&mut self, source: &str, width: u16) -> Vec<RenderedLine> {
+    /// Return the rendered tail and the first row invalidated by this update.
+    pub(crate) fn update(&mut self, source: &str, width: u16) -> (Vec<Line<'static>>, usize) {
         let width = width.max(1);
-        if self.width != Some(width) || self.stable_source_len > source.len() {
-            self.width = Some(width);
-            self.stable_source_len = 0;
-            self.stable_reference_links = 0;
-            self.stable_lines.clear();
+        if self.width != Some(width)
+            || self.stable_source_len > source.len()
+            || (self.stable_source_len > 0
+                && reference_link_count_before(source, self.stable_source_len)
+                    != self.stable_reference_links)
+        {
+            *self = Self {
+                width: Some(width),
+                ..Self::default()
+            };
         }
-
-        if self.stable_source_len > 0 {
-            let reference_links = reference_link_count_before(source, self.stable_source_len);
-            if reference_links != self.stable_reference_links {
-                self.stable_source_len = 0;
-                self.stable_reference_links = 0;
-                self.stable_lines.clear();
-            }
-        }
+        let dirty_from = self.stable_lines.len();
 
         let remaining = &source[self.stable_source_len..];
         if let Some(split) = stable_markdown_split(remaining) {
             let fragment = render_markdown(&remaining[..split], width);
             if !fragment.is_empty() {
                 if !self.stable_lines.is_empty() {
-                    self.stable_lines.push(RenderedLine::default());
+                    self.stable_lines.push(Line::default());
                 }
                 self.stable_lines.extend(fragment);
             }
@@ -87,73 +54,50 @@ impl StreamingMarkdownCache {
             self.stable_source_len += split;
         }
 
-        render_markdown(&source[self.stable_source_len..], width)
+        (
+            render_markdown(&source[self.stable_source_len..], width),
+            dirty_from,
+        )
     }
 
-    pub(crate) fn stable_lines(&self) -> &[RenderedLine] {
+    pub(crate) fn stable_lines(&self) -> &[Line<'static>] {
         &self.stable_lines
     }
 
-    pub(crate) fn latest_lines(&self, tail: &[RenderedLine], maximum: usize) -> Vec<RenderedLine> {
-        let total = combined_line_count(&self.stable_lines, tail);
+    pub(crate) fn latest_lines(
+        &self,
+        tail: &[Line<'static>],
+        maximum: usize,
+    ) -> Vec<Line<'static>> {
+        let total = combined_lines(&self.stable_lines, tail).count();
         let start = total.saturating_sub(maximum);
-        (start..total)
-            .map(|index| {
-                combined_line(&self.stable_lines, tail, index)
-                    .cloned()
-                    .unwrap_or_default()
-            })
+        combined_lines(&self.stable_lines, tail)
+            .skip(start)
+            .map(|line| line.cloned().unwrap_or_default())
             .collect()
     }
 }
 
-/// Total combined row count: stable lines, an optional blank gap row between
-/// the stable and streaming tail, then the tail lines.
-#[must_use]
-pub const fn combined_line_count(stable: &[RenderedLine], tail: &[RenderedLine]) -> usize {
-    let gap = if !stable.is_empty() && !tail.is_empty() {
-        1
-    } else {
-        0
-    };
-    stable.len().saturating_add(gap).saturating_add(tail.len())
-}
-
-/// Maps a combined row index (stable lines, then the optional blank gap row,
-/// then the streaming tail lines) to the underlying line. Returns `None` for
-/// the gap row and for out-of-range indices.
-#[must_use]
-pub const fn combined_line<'a>(
-    stable: &'a [RenderedLine],
-    tail: &'a [RenderedLine],
-    index: usize,
-) -> Option<&'a RenderedLine> {
-    if index < stable.len() {
-        return Some(&stable[index]);
-    }
-    let has_gap = !stable.is_empty() && !tail.is_empty();
-    if has_gap && index == stable.len() {
-        return None;
-    }
-    let gap_offset = if has_gap { 1 } else { 0 };
-    let tail_index = index
-        .saturating_sub(stable.len())
-        .saturating_sub(gap_offset);
-    if tail_index < tail.len() {
-        Some(&tail[tail_index])
-    } else {
-        None
-    }
+/// Cached rows, an optional block separator, and the still-changing tail.
+pub(crate) fn combined_lines<'a>(
+    stable: &'a [Line<'static>],
+    tail: &'a [Line<'static>],
+) -> impl Iterator<Item = Option<&'a Line<'static>>> {
+    stable
+        .iter()
+        .map(Some)
+        .chain((!stable.is_empty() && !tail.is_empty()).then_some(None))
+        .chain(tail.iter().map(Some))
 }
 
 #[derive(Clone, Debug, Default)]
 struct LogicalLine {
     /// Prefix rendered only on the first visual row.
-    initial: Vec<StyledSpan>,
-    spans: Vec<StyledSpan>,
+    initial: Vec<Span<'static>>,
+    spans: Vec<Span<'static>>,
     /// Prefix re-applied to every wrapped continuation row (quote bars,
     /// list indent, marker gap, code indent).
-    continuation: Vec<StyledSpan>,
+    continuation: Vec<Span<'static>>,
     prefixed: bool,
     verbatim: bool,
 }
@@ -172,12 +116,12 @@ struct ItemState {
 
 #[derive(Clone, Debug, Default)]
 struct TableCell {
-    spans: Vec<StyledSpan>,
+    spans: Vec<Span<'static>>,
 }
 
 impl TableCell {
     fn is_empty(&self) -> bool {
-        self.spans.iter().all(|span| span.text.is_empty())
+        self.spans.iter().all(|span| span.content.is_empty())
     }
 
     fn width(&self) -> usize {
@@ -257,26 +201,22 @@ impl MarkdownWriter {
             let style = Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::DIM);
-            self.current.initial.push(StyledSpan {
-                text: quote_prefix.clone(),
-                style,
-            });
-            self.current.continuation.push(StyledSpan {
-                text: quote_prefix,
-                style,
-            });
+            self.current
+                .initial
+                .push(Span::styled(quote_prefix.clone(), style));
+            self.current
+                .continuation
+                .push(Span::styled(quote_prefix, style));
         }
 
         let list_indent = "  ".repeat(self.lists.len().saturating_sub(1));
         if !list_indent.is_empty() {
-            self.current.initial.push(StyledSpan {
-                text: list_indent.clone(),
-                style: Style::default(),
-            });
-            self.current.continuation.push(StyledSpan {
-                text: list_indent,
-                style: Style::default(),
-            });
+            self.current
+                .initial
+                .push(Span::styled(list_indent.clone(), Style::default()));
+            self.current
+                .continuation
+                .push(Span::styled(list_indent, Style::default()));
         }
 
         // The item marker plus any task checkbox (`- [x] `); continuation
@@ -287,7 +227,7 @@ impl MarkdownWriter {
                 || item.marker.clone(),
                 |task| format!("{}{task}", item.marker),
             );
-            let marker_width = UnicodeWidthStr::width(marker_text.as_str());
+            let marker_width = cell_width(marker_text.as_str());
             let prefix = if item.marker_used {
                 " ".repeat(marker_width)
             } else {
@@ -295,26 +235,20 @@ impl MarkdownWriter {
                 marker_text
             };
             let style = Style::default().fg(Color::Blue);
-            self.current.continuation.push(StyledSpan {
-                text: " ".repeat(marker_width),
-                style,
-            });
-            self.current.initial.push(StyledSpan {
-                text: prefix,
-                style,
-            });
+            self.current
+                .continuation
+                .push(Span::styled(" ".repeat(marker_width), style));
+            self.current.initial.push(Span::styled(prefix, style));
         }
 
         if self.code_block {
             let style = Style::default().add_modifier(Modifier::DIM);
-            self.current.initial.push(StyledSpan {
-                text: "  ".to_string(),
-                style,
-            });
-            self.current.continuation.push(StyledSpan {
-                text: "  ".to_string(),
-                style,
-            });
+            self.current
+                .initial
+                .push(Span::styled("  ".to_string(), style));
+            self.current
+                .continuation
+                .push(Span::styled("  ".to_string(), style));
             self.current.verbatim = true;
         }
     }
@@ -603,10 +537,10 @@ impl MarkdownWriter {
                 .collect::<Vec<_>>()
                 .join("  ");
             self.push_spans_line(
-                vec![StyledSpan {
-                    text: separator,
-                    style: Style::default().add_modifier(Modifier::DIM),
-                }],
+                vec![Span::styled(
+                    separator,
+                    Style::default().add_modifier(Modifier::DIM),
+                )],
                 true,
             );
         }
@@ -618,20 +552,19 @@ impl MarkdownWriter {
     }
 
     fn structural_prefix_width(&self) -> usize {
-        let quote_width = UnicodeWidthStr::width("│ ") * self.blockquote_depth;
-        let list_width = UnicodeWidthStr::width("  ") * self.lists.len().saturating_sub(1);
+        let quote_width = cell_width("│ ") * self.blockquote_depth;
+        let list_width = cell_width("  ") * self.lists.len().saturating_sub(1);
         let item_width = self.items.last().map_or(0, |item| {
-            UnicodeWidthStr::width(item.marker.as_str())
-                + item.task_marker.map_or(0, UnicodeWidthStr::width)
+            cell_width(item.marker.as_str()) + item.task_marker.map_or(0, cell_width)
         });
-        let code_width = usize::from(self.code_block) * UnicodeWidthStr::width("  ");
+        let code_width = usize::from(self.code_block) * cell_width("  ");
         quote_width + list_width + item_width + code_width
     }
 
-    fn push_spans_line(&mut self, spans: Vec<StyledSpan>, verbatim: bool) {
+    fn push_spans_line(&mut self, spans: Vec<Span<'static>>, verbatim: bool) {
         self.ensure_prefix();
         for span in spans {
-            push_styled_text(&mut self.current.spans, &span.text, span.style);
+            push_styled_text(&mut self.current.spans, &span.content, span.style);
         }
         self.current.verbatim |= verbatim;
         self.finish_line();
@@ -678,7 +611,7 @@ impl MarkdownWriter {
                     Style::default().add_modifier(Modifier::DIM),
                 );
                 for span in &value.spans {
-                    push_styled_text(&mut label_spans, &span.text, span.style);
+                    push_styled_text(&mut label_spans, &span.content, span.style);
                 }
                 self.push_spans_line(label_spans, false);
             }
@@ -689,7 +622,7 @@ impl MarkdownWriter {
     /// loop: one match arm per markdown construct, all sharing the same
     /// incremental renderer state.
     #[allow(clippy::too_many_lines)]
-    fn run(mut self, source: &str) -> Vec<RenderedLine> {
+    fn run(mut self, source: &str) -> Vec<Line<'static>> {
         for event in Parser::new_ext(source, markdown_options()) {
             if self.table.is_some() {
                 if self.handle_table_event(event) {
@@ -728,10 +661,10 @@ impl MarkdownWriter {
                     if let CodeBlockKind::Fenced(language) = kind {
                         if !language.trim().is_empty() {
                             self.ensure_prefix();
-                            self.current.spans.push(StyledSpan {
-                                text: language.to_string(),
-                                style: Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
-                            });
+                            self.current.spans.push(Span::styled(
+                                language.to_string(),
+                                Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+                            ));
                             self.finish_line();
                         }
                     }
@@ -793,10 +726,10 @@ impl MarkdownWriter {
                         .saturating_sub(self.structural_prefix_width())
                         .clamp(1, 24);
                     self.push_spans_line(
-                        vec![StyledSpan {
-                            text: "─".repeat(rule_width),
-                            style: Style::default().add_modifier(Modifier::DIM),
-                        }],
+                        vec![Span::styled(
+                            "─".repeat(rule_width),
+                            Style::default().add_modifier(Modifier::DIM),
+                        )],
                         true,
                     );
                     self.needs_block_gap = true;
@@ -825,48 +758,45 @@ impl MarkdownWriter {
     }
 }
 
-fn push_styled_text(spans: &mut Vec<StyledSpan>, text: &str, style: Style) {
+fn push_styled_text(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = spans.last_mut().filter(|last| last.style == style) {
-        last.text.push_str(text);
+        last.content.to_mut().push_str(text);
     } else {
-        spans.push(StyledSpan {
-            text: text.to_string(),
-            style,
-        });
+        spans.push(Span::styled(text.to_string(), style));
     }
 }
 
-fn styled_width(spans: &[StyledSpan]) -> usize {
+fn styled_width(spans: &[Span<'static>]) -> usize {
     spans
         .iter()
-        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
+        .map(|span| cell_width(span.content.as_ref()))
         .sum()
 }
 
-fn trim_styled_spans(spans: &mut Vec<StyledSpan>) {
+fn trim_styled_spans(spans: &mut Vec<Span<'static>>) {
     while let Some(first) = spans.first_mut() {
-        first.text = first.text.trim_start().to_string();
-        if first.text.is_empty() {
+        first.content = first.content.trim_start().to_string().into();
+        if first.content.is_empty() {
             spans.remove(0);
         } else {
             break;
         }
     }
     while let Some(last) = spans.last_mut() {
-        last.text = last.text.trim_end().to_string();
-        if last.text.is_empty() {
+        last.content = last.content.trim_end().to_string().into();
+        if last.content.is_empty() {
             spans.pop();
         } else {
             break;
         }
     }
 
-    let mut merged: Vec<StyledSpan> = Vec::with_capacity(spans.len());
+    let mut merged: Vec<Span<'static>> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
-        push_styled_text(&mut merged, &span.text, span.style);
+        push_styled_text(&mut merged, &span.content, span.style);
     }
     *spans = merged;
 }
@@ -930,7 +860,7 @@ fn table_row_spans(
     widths: &[usize],
     alignments: &[Alignment],
     row_style: Style,
-) -> Vec<StyledSpan> {
+) -> Vec<Span<'static>> {
     let mut output = Vec::new();
     for (column, column_width) in widths.iter().copied().enumerate() {
         if column > 0 {
@@ -957,7 +887,7 @@ fn table_row_spans(
         };
         push_styled_text(&mut output, &" ".repeat(left_padding), Style::default());
         for span in cell {
-            push_styled_text(&mut output, &span.text, span.style);
+            push_styled_text(&mut output, &span.content, span.style);
         }
         if column + 1 < widths.len() {
             push_styled_text(&mut output, &" ".repeat(right_padding), Style::default());
@@ -966,7 +896,7 @@ fn table_row_spans(
     output
 }
 
-fn truncate_styled_spans(spans: &[StyledSpan], maximum_width: usize) -> Vec<StyledSpan> {
+fn truncate_styled_spans(spans: &[Span<'static>], maximum_width: usize) -> Vec<Span<'static>> {
     if styled_width(spans) <= maximum_width {
         return spans.to_vec();
     }
@@ -980,8 +910,8 @@ fn truncate_styled_spans(spans: &[StyledSpan], maximum_width: usize) -> Vec<Styl
     let mut ellipsis_style = Style::default();
     'spans: for span in spans {
         ellipsis_style = span.style;
-        for grapheme in UnicodeSegmentation::graphemes(span.text.as_str(), true) {
-            let grapheme_width = UnicodeWidthStr::width(grapheme);
+        for grapheme in UnicodeSegmentation::graphemes(span.content.as_ref(), true) {
+            let grapheme_width = cell_width(grapheme);
             if width.saturating_add(grapheme_width) > content_width {
                 break 'spans;
             }
@@ -993,22 +923,22 @@ fn truncate_styled_spans(spans: &[StyledSpan], maximum_width: usize) -> Vec<Styl
     output
 }
 
-fn trim_and_collapse_blank_lines(lines: Vec<RenderedLine>) -> Vec<RenderedLine> {
+fn trim_and_collapse_blank_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     let mut collapsed = Vec::with_capacity(lines.len());
     let mut seen_content = false;
     for line in lines {
         if !seen_content {
-            if line.is_blank() {
+            if is_blank(&line) {
                 continue;
             }
             seen_content = true;
         }
-        if line.is_blank() && collapsed.last().is_some_and(RenderedLine::is_blank) {
+        if is_blank(&line) && collapsed.last().is_some_and(is_blank) {
             continue;
         }
         collapsed.push(line);
     }
-    while collapsed.last().is_some_and(RenderedLine::is_blank) {
+    while collapsed.last().is_some_and(is_blank) {
         collapsed.pop();
     }
     collapsed
@@ -1033,12 +963,12 @@ fn logical_line_is_blank(line: &LogicalLine) -> bool {
     line.initial
         .iter()
         .chain(line.spans.iter())
-        .all(|span| span.text.trim().is_empty())
+        .all(|span| span.content.trim().is_empty())
 }
 
-fn wrap_line(line: LogicalLine, width: usize) -> Vec<RenderedLine> {
+fn wrap_line(line: LogicalLine, width: usize) -> Vec<Line<'static>> {
     if logical_line_is_empty(&line) {
-        return vec![RenderedLine::default()];
+        return vec![Line::default()];
     }
 
     let prefix_limit = if line.spans.is_empty() {
@@ -1048,19 +978,26 @@ fn wrap_line(line: LogicalLine, width: usize) -> Vec<RenderedLine> {
     };
     let initial = clip_styled_spans(&line.initial, prefix_limit);
     let continuation = clip_styled_spans(&line.continuation, prefix_limit);
-    if line.verbatim {
-        wrap_verbatim(line.spans, &initial, &continuation, width)
+    let policy = if line.verbatim {
+        TokenPolicy::Verbatim
     } else {
-        wrap_words(line.spans, &initial, &continuation, width)
-    }
+        TokenPolicy::Words
+    };
+    wrap_prefixed_line(
+        &Line::from(line.spans),
+        Line::from(initial),
+        Line::from(continuation),
+        width,
+        policy,
+    )
 }
 
-fn clip_styled_spans(spans: &[StyledSpan], maximum_width: usize) -> Vec<StyledSpan> {
+fn clip_styled_spans(spans: &[Span<'static>], maximum_width: usize) -> Vec<Span<'static>> {
     let mut output = Vec::new();
     let mut width = 0usize;
     'spans: for span in spans {
-        for grapheme in UnicodeSegmentation::graphemes(span.text.as_str(), true) {
-            let grapheme_width = UnicodeWidthStr::width(grapheme);
+        for grapheme in UnicodeSegmentation::graphemes(span.content.as_ref(), true) {
+            let grapheme_width = cell_width(grapheme);
             if width.saturating_add(grapheme_width) > maximum_width {
                 break 'spans;
             }
@@ -1071,121 +1008,7 @@ fn clip_styled_spans(spans: &[StyledSpan], maximum_width: usize) -> Vec<StyledSp
     output
 }
 
-#[derive(Clone, Debug)]
-struct StyledGrapheme {
-    range: std::ops::Range<usize>,
-    style: Style,
-    width: usize,
-    whitespace: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-struct StyledText {
-    text: String,
-    graphemes: Vec<StyledGrapheme>,
-}
-
-fn styled_graphemes(spans: Vec<StyledSpan>) -> StyledText {
-    let mut output = StyledText::default();
-    for span in spans {
-        for grapheme in UnicodeSegmentation::graphemes(span.text.as_str(), true) {
-            let start = output.text.len();
-            output.text.push_str(grapheme);
-            output.graphemes.push(StyledGrapheme {
-                range: start..output.text.len(),
-                style: span.style,
-                width: UnicodeWidthStr::width(grapheme),
-                whitespace: grapheme.chars().all(char::is_whitespace),
-            });
-        }
-    }
-    output
-}
-
-fn prefixed_line(prefix: &[StyledSpan]) -> (RenderedLine, usize) {
-    let mut line = RenderedLine::default();
-    for span in prefix {
-        push_styled_text(&mut line.spans, &span.text, span.style);
-    }
-    (line, styled_width(prefix))
-}
-
-fn append_grapheme(line: &mut RenderedLine, source: &str, grapheme: &StyledGrapheme) {
-    push_styled_text(
-        &mut line.spans,
-        &source[grapheme.range.clone()],
-        grapheme.style,
-    );
-}
-
-fn wrap_verbatim(
-    spans: Vec<StyledSpan>,
-    initial: &[StyledSpan],
-    continuation: &[StyledSpan],
-    width: usize,
-) -> Vec<RenderedLine> {
-    let styled = styled_graphemes(spans);
-    let (mut current, mut current_width) = prefixed_line(initial);
-    let mut content_width = 0usize;
-    let mut output = Vec::new();
-
-    for grapheme in &styled.graphemes {
-        if content_width > 0 && current_width.saturating_add(grapheme.width) > width {
-            output.push(std::mem::take(&mut current));
-            let prefixed = prefixed_line(continuation);
-            current = prefixed.0;
-            current_width = prefixed.1;
-            content_width = 0;
-        }
-        append_grapheme(&mut current, &styled.text, grapheme);
-        current_width += grapheme.width;
-        content_width += grapheme.width;
-    }
-    output.push(current);
-    output
-}
-
-fn wrap_words(
-    spans: Vec<StyledSpan>,
-    initial: &[StyledSpan],
-    continuation: &[StyledSpan],
-    width: usize,
-) -> Vec<RenderedLine> {
-    let styled = styled_graphemes(spans);
-    let prefix_width = styled_width(initial);
-    let continuation_width = styled_width(continuation);
-    let first_width = width.saturating_sub(prefix_width).max(1);
-    let rest_width = width.saturating_sub(continuation_width).max(1);
-    let graphemes = styled
-        .graphemes
-        .into_iter()
-        .map(|grapheme| WrapGrapheme {
-            cluster: styled.text[grapheme.range.clone()].to_string(),
-            width: grapheme.width,
-            whitespace: grapheme.whitespace,
-            style: grapheme.style,
-        })
-        .collect::<Vec<_>>();
-
-    let mut output = Vec::new();
-    for (index, row) in wrap_graphemes_with_widths(&graphemes, first_width, rest_width)
-        .into_iter()
-        .enumerate()
-    {
-        let prefix = if index == 0 { initial } else { continuation };
-        let (mut line, _) = prefixed_line(prefix);
-        for grapheme in row {
-            push_styled_text(&mut line.spans, &grapheme.cluster, grapheme.style);
-        }
-        output.push(line);
-    }
-    if output.is_empty() {
-        output.push(prefixed_line(initial).0);
-    }
-    output
-}
-
-pub fn render_markdown(source: &str, width: u16) -> Vec<RenderedLine> {
+pub fn render_markdown(source: &str, width: u16) -> Vec<Line<'static>> {
     MarkdownWriter::new(usize::from(width.max(1))).run(source)
 }
 
@@ -1198,38 +1021,28 @@ fn markdown_options() -> Options {
 }
 
 fn stable_markdown_split(source: &str) -> Option<usize> {
-    let mut block_depth = 0usize;
-    let mut top_level_starts = Vec::new();
-    let mut contains_html_block = false;
-
+    let mut depth = 0;
+    let mut seen_block = false;
+    let mut split = None;
     for (event, range) in Parser::new_ext(source, markdown_options()).into_offset_iter() {
         match event {
-            MarkdownEvent::Start(tag) if is_block_tag(&tag) => {
-                contains_html_block |= matches!(tag, Tag::HtmlBlock);
-                if block_depth == 0 {
-                    top_level_starts.push(range.start);
+            MarkdownEvent::Start(Tag::HtmlBlock) => return None,
+            MarkdownEvent::Start(_) => {
+                // All start/end events are balanced. Inline tags nest inside their
+                // block, so the outermost start is always a block boundary.
+                if depth == 0 {
+                    if seen_block && follows_blank_line(source, range.start) {
+                        split = Some(range.start);
+                    }
+                    seen_block = true;
                 }
-                block_depth += 1;
+                depth += 1;
             }
-            MarkdownEvent::End(tag) if is_block_end(tag) => {
-                block_depth = block_depth.saturating_sub(1);
-            }
+            MarkdownEvent::End(_) => depth -= 1,
             _ => {}
         }
     }
-
-    if contains_html_block {
-        return None;
-    }
-
-    // A blank line prevents an incomplete table row or list continuation from
-    // retroactively changing a block that has already been cached.
-    top_level_starts
-        .get(1..)?
-        .iter()
-        .rev()
-        .copied()
-        .find(|start| follows_blank_line(source, *start))
+    split
 }
 
 fn reference_link_count_before(source: &str, end: usize) -> usize {
@@ -1265,56 +1078,29 @@ fn follows_blank_line(source: &str, start: usize) -> bool {
         .is_empty()
 }
 
-const fn is_block_tag(tag: &Tag<'_>) -> bool {
-    matches!(
-        tag,
-        Tag::Paragraph
-            | Tag::Heading { .. }
-            | Tag::BlockQuote(_)
-            | Tag::CodeBlock(_)
-            | Tag::HtmlBlock
-            | Tag::List(_)
-            | Tag::Item
-            | Tag::FootnoteDefinition(_)
-            | Tag::DefinitionList
-            | Tag::DefinitionListTitle
-            | Tag::DefinitionListDefinition
-            | Tag::Table(_)
-            | Tag::TableHead
-            | Tag::TableRow
-            | Tag::TableCell
-            | Tag::MetadataBlock(_)
-    )
-}
-
-const fn is_block_end(tag: TagEnd) -> bool {
-    matches!(
-        tag,
-        TagEnd::Paragraph
-            | TagEnd::Heading(_)
-            | TagEnd::BlockQuote(_)
-            | TagEnd::CodeBlock
-            | TagEnd::HtmlBlock
-            | TagEnd::List(_)
-            | TagEnd::Item
-            | TagEnd::FootnoteDefinition
-            | TagEnd::DefinitionList
-            | TagEnd::DefinitionListTitle
-            | TagEnd::DefinitionListDefinition
-            | TagEnd::Table
-            | TagEnd::TableHead
-            | TagEnd::TableRow
-            | TagEnd::TableCell
-            | TagEnd::MetadataBlock(_)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn text(lines: &[RenderedLine]) -> Vec<String> {
-        lines.iter().map(RenderedLine::plain_text).collect()
+    fn text(lines: &[Line<'static>]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn narrow_prefixes_and_verbatim_indentation_are_preserved() {
+        assert_eq!(text(&render_markdown("> x", 2)), vec!["│x"]);
+        assert_eq!(
+            text(&render_markdown("```\n  ab\n```", 3)),
+            vec!["  a", "  b"]
+        );
+    }
+
+    #[test]
+    fn code_wrap_preserves_internal_whitespace_rows() {
+        assert_eq!(
+            text(&render_markdown("```\nab  cd\n```", 4)),
+            vec!["  ab", "    ", "  cd"]
+        );
     }
 
     fn assert_streaming_matches_full(source: &str, width: u16) {
@@ -1325,10 +1111,10 @@ mod tests {
             .chain(std::iter::once((source.len(), '\0')))
         {
             let prefix = &source[..end];
-            let tail = cache.update(prefix, width);
+            let (tail, _) = cache.update(prefix, width);
             let mut actual = cache.stable_lines().to_vec();
             if !actual.is_empty() && !tail.is_empty() {
-                actual.push(RenderedLine::default());
+                actual.push(Line::default());
             }
             actual.extend(tail);
             assert_eq!(actual, render_markdown(prefix, width), "prefix: {prefix:?}");
@@ -1391,7 +1177,7 @@ mod tests {
         // the full `- [x] ` width instead of just the bullet width.
         assert!(rendered[1..]
             .iter()
-            .all(|line| line.starts_with("      ") && UnicodeWidthStr::width(line.as_str()) <= 16));
+            .all(|line| line.starts_with("      ") && cell_width(line.as_str()) <= 16));
     }
 
     #[test]
@@ -1400,7 +1186,7 @@ mod tests {
         assert_eq!(text(&lines), vec!["Name", "ash", "Sta…", "read", "y"]);
         assert!(lines
             .iter()
-            .all(|line| UnicodeWidthStr::width(line.plain_text().as_str()) <= 4));
+            .all(|line| cell_width(line.to_string().as_str()) <= 4));
     }
 
     #[test]
@@ -1441,7 +1227,7 @@ mod tests {
             vec!["Read the docs (https://example.com/docs) or https://example.com."]
         );
         assert!(lines[0].spans.iter().any(|span| {
-            span.text.contains("(https://example.com/docs)")
+            span.content.contains("(https://example.com/docs)")
                 && span.style.add_modifier.contains(Modifier::DIM)
         }));
     }
@@ -1451,7 +1237,7 @@ mod tests {
         let lines = render_markdown("| Value |\n|---|\n| foo**bar**baz |", 40);
         assert_eq!(text(&lines), vec!["Value", "─────────", "foobarbaz"]);
         assert!(lines[2].spans.iter().any(|span| {
-            span.text == "bar" && span.style.add_modifier.contains(Modifier::BOLD)
+            span.content == "bar" && span.style.add_modifier.contains(Modifier::BOLD)
         }));
     }
 

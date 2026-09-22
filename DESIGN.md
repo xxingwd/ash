@@ -41,9 +41,10 @@ Item
 `Conversation` contains only completed facts in the current memory window. Committing a checkpoint
 drops every covered `Arc<Turn>` and retains only its summary plus later turns. A running turn is private
 `TurnRunner` state and is converted to one immutable `Arc<Turn>` at completion. There is no flat
-message model or session usage accumulator. `TurnStats` is the durable statistics snapshot: provider
-input/output tokens and generation time. The completed tool-call count is never stored; it is always
-derived from the structured tool calls in `Turn.steps`, so no record can contradict them. Legacy
+message model. `TurnStats` is the durable per-turn statistics snapshot: provider
+input/output tokens and generation time. Per-turn completed tool-call counts are derived from
+structured tool calls in `Turn.steps`. `SessionStats` sums settled turns, usage, and completed tools;
+`Conversation` retains an archived aggregate when context compaction releases old turns. Legacy
 records that still carry a count field load unchanged and ignore it.
 
 `ModelContext` is the provider-neutral request view. It combines the conversation checkpoint,
@@ -51,8 +52,28 @@ uncovered completed turns, and an optional current input/steps overlay. Provider
 view directly to their wire format. They do not receive local message IDs or a second message DTO.
 Current input and committed steps are shared through `Arc`, so cloning a request for retry does not
 copy tool outputs or image attachments. These ownership changes do not change the serialized turn
-or step format. The CLI parses `ASH_MODEL_CONFIG` once into `ProviderConfig.model_config`; adapters
-apply this explicit configuration rather than reading process-global environment during translation.
+or step format. The CLI validates YAML model options into `ProviderConfig.model_config`; adapters apply this
+explicit configuration rather than reading process-global environment during translation.
+
+## Model configuration
+
+The CLI loads only `ash.yaml` in the shared Ash data directory (`~/.ash/ash.yaml`),
+alongside sessions and history. Providers share endpoint and credentials; each model declares its own
+protocol, so one provider can expose multiple wire APIs. Typed provider/model entries resolve to a model catalog implementing
+`ModelClient`. Requests carry the configured `provider/model` identity until the CLI router selects
+an adapter and substitutes the model map key as the API model ID. The optional model `name` is
+display-only; there is no separate API ID override. Adapters keep native protocol options and never read
+process environment. Connections are prepared only when selected, so unused provider credentials
+are not required. Model selection uses `-m/--model`, then the YAML default, recent valid selections,
+and finally the first configured identity. Connection settings come only from YAML; environment
+variables supply credentials only through explicit references. Missing models are a configuration error.
+
+`Session::set_model` changes the model and context budget atomically at an idle actor boundary;
+conversation and installed capabilities remain intact. The TUI owns only searchable display entries
+and sends selection commands to the CLI. Recent selections live in `~/.ash/model.json`, separately
+from the explicit YAML default. Model selection is a runtime preference, not part of the durable
+agent snapshot; resumed sessions use the caller's current model. Child role definitions retain their
+startup model independently of interactive root-session switches.
 
 ## Runtime and session
 
@@ -80,9 +101,10 @@ or sandboxed by this mechanism.
 
 The immutable Agent definition retains a registered tool catalog separately from its selected tools.
 A Session owns its current definition snapshot. Skills add registered tools rather than intersecting
-profile tools. `ToolOutput` carries typed installed-tool and observed-rule effects; these fields are
-not sent as extra provider content. The engine validates all effects against a candidate definition,
-commits the step and resulting snapshot together, and only then publishes the next request's tools.
+profile tools. `ToolOutput` carries typed installed-tool, observed-rule, and receipt effects; these fields are
+not sent as extra provider content. The session actor validates all effects against one candidate definition,
+commits the step and resulting snapshot together, then returns that committed definition to the runner.
+The runner uses this acknowledgement for the next request instead of applying the effects again.
 Same-response tool calls use the previous snapshot. Invalid additions do not partially install;
 other sessions remain unchanged. Runtime skill reads do not change models. Startup skills retain
 existing explicit model overrides. Child definitions remove collab tools from both
@@ -120,7 +142,9 @@ agent names within the root session, then apply direct-parent checks.
 Agent names follow an index into the `fake` English first-name dictionary; exhausted or occupied names receive
 numeric suffixes. Names are persisted on nodes,
 while events, execution state and storage paths retain IDs. Only structured identity metadata
-is projected to names; message bodies and history cursor IDs are left intact.
+is projected to names; message bodies and history cursor IDs are left intact. Controller methods return
+typed results with resolved names. Tools serialize them once at the model boundary; no serialized
+result is parsed back into JSON to rename fields.
 
 ## Persistence
 
@@ -132,7 +156,7 @@ Title { title }
 TurnStart { id, input }
 TurnStep { step, definition }
 TurnEnd { result, stats, summary }
-Checkpoint { summary }
+Checkpoint { summary, archived_stats? }
 Definition { definition }
 ```
 
@@ -239,6 +263,21 @@ prefix; unfinished streaming output and unfinished tool work are not invented.
 
 ## Tool execution
 
+Generated tool schemas express optional primitive/container fields with a single concrete type
+and omission from `required`, rather than a `[type, "null"]` union. This avoids tool-stream
+conversion failures in compatible providers. The transform follows schema nodes (including nested
+objects and definitions), preserves required nullable fields and multi-type unions, and leaves
+runtime deserialization unchanged: `Option<T>` still accepts omission and explicit null.
+
+Tool-call events carry raw JSON arguments; protocol adapters only assemble their fragments. The
+runtime parses arguments at the tool execution boundary. Both malformed JSON and typed argument
+validation failures use the existing ToolError::Execution path and return tool errors to the model.
+Malformed JSON calls are recorded with empty object arguments; the error preserves the original
+argument text, subject to the usual output bound. The invalid call is not executed, valid sibling
+calls still run, and the model can issue a corrected call. The persisted format is unchanged.
+Missing names and malformed stream envelopes remain protocol errors; incomplete streams retain
+retry behavior.
+
 The working directory is a path-resolution base, not a filesystem sandbox. File tools accept
 absolute paths and paths outside that directory; shell commands run with the host process's
 permissions. Isolation is an embedding or deployment concern, not a guarantee of the path types.
@@ -271,7 +310,9 @@ starts the optional task. Unpublished creation failures remove the new node. A f
 replacement retains the node and pauses submissions until restore saves successfully. Failure to start
 a published child returns created=true and start_error with a receivable diagnostic; callers must reuse it.
 
-Each Node owns one execution line, at most one accepted replacement, and a last result/unread flag.
+Each Node owns one execution line, at most one accepted replacement, and a last result modelled as
+absent, unread, or read. The result state serializes to the existing `result`/`unread` fields;
+invalid combinations are rejected during deserialization.
 The controller lock orders acceptance, replacement, completion and persistence. Execution IDs reject
 late callbacks. Accepted commands finish in owned tasks even if the caller drops its tool future;
 cancellation before acceptance rejects them. Different child Sessions run concurrently.
@@ -295,13 +336,22 @@ receive selects stopped result
   -> next root model request
 ```
 
+The selected receipt ID is stored in `ToolOutput.receipt`, independently of its display text.
+Live acknowledgement and new durable proofs use this metadata. For older turns without the field,
+receipt lookup retains a narrow compatibility fallback for the historical receive output shape.
+Only a complete, newline-terminated `TurnEnd` can prove delivery.
+
 Stopped unread children reject new messages. Same-response receive/message cannot bypass this boundary;
 old receipts cannot clear newer results. Cancellation of remaining waits can still commit successful
 outputs in the batch. On restore, uncertain delivery redelivers; only a completed personal turn proves
 a durable receipt when an unfinished turn could be truncated.
 
 State is atomically saved at collab/<root>/state.json: identities, names, fixed definitions and execution
-lines. Restore validates that every child belongs directly to the root and restores fixed capabilities.
+lines. Failed publication leaves the previous state in place. Once rename succeeds, a directory-sync
+failure must not roll memory back: accepted transitions finish, their results remain available, and new
+submissions pause until a successful restore sync. Creation retains the new child without starting its
+initial task when publication durability is uncertain. Restore validates that every child belongs
+directly to the root and restores fixed capabilities.
 Interrupted work becomes a diagnostic without replaying messages or shell commands. Missing completed
 Session records fail explicitly. Old multi-level collaboration state is rejected. Root close cancels and
 drains all children. Fork/undo copies personal history, not collaboration state. External effects are not
@@ -328,7 +378,11 @@ labelled with its profile and stable name. Execution generation checks discard s
 and lagged subscriptions replace rows from the same node snapshots used by list/receive. Parallel
 receive tool rows retain aggregated titles.
 
-The TUI has one business-state owner, `AppState`. Events mutate it directly and produce a small
+The TUI has one business-state owner, `AppState`. Current turn tracking, activity, committed-step
+count live together in `TurnView` and reset together at completion or replacement. Live blocks own
+their streaming state; preview lookup needs no separate block IDs or allocation counter.
+CLI session selection first prepares a `SessionChange`; only success adopts it, replaces the event
+subscription and clears turn tracking. Failed selections leave the current session intact. Events mutate it directly and produce a small
 `RenderPlan` describing terminal IO. `TerminalUi` owns only the terminal surface. Rendering borrows
 state and never stores a second conversation, operation, menu, stats, or transcript copy. Each
 `StepCommitted` replaces the current preview with canonical blocks and moves them into native
@@ -341,3 +395,37 @@ Submission acknowledgements are pending UI state, polled by the main loop before
 The UI continues draining events while waiting for acceptance, so a full event channel cannot
 deadlock submission. The controller uses non-blocking `try_submit` to keep cancellation responsive
 when the session reaches capacity. Context tokens and their limit are stored as one optional value.
+
+`Conversation::push` adds only the newly settled turn to its cached `SessionStats`; reading totals is
+constant-time. Compaction copies that aggregate to the archived prefix without changing the total.
+Fork constructs the selected prefix through the same push boundary, so saturated counters never need
+subtraction. Replay initializes both totals together; there is no setter that can invalidate them.
+Sessions expose settled `SessionStats` through a watch snapshot, readable while a turn is running.
+The initial JSONL validation scan also accumulates completed turn statistics and retains the total
+before the selected replay boundary. Restoration still loads only the latest checkpoint and its tail;
+unfinished turns do not contribute. Old checkpoints without aggregates are reconstructed from earlier
+records. Fork seeds include the archived aggregate alongside the summary, so copied histories retain
+usage even without the covered turn bodies. Previously created forks that already omitted those bodies
+cannot reconstruct missing usage. Older binaries with strict record schemas cannot read the new optional
+checkpoint aggregate field.
+
+Subagent state uses one Snapshot event carrying settled totals and the latest settled turn ID. The TUI
+only replaces its settled aggregate from these snapshots; Finished events never accumulate usage.
+Displayed metrics combine that aggregate with the current turn's replaceable activity. An idle snapshot
+or a snapshot covering the active turn clears live activity, regardless of when Finished is forwarded. Per-turn events and footers retain their original meaning; restarting the UI restores session
+totals from the child's log rather than starting at zero.
+
+Markdown renders directly to ratatui `Line`/`Span`, sharing grapheme wrapping with tool output.
+Prose uses word boundaries; code preserves whitespace. Callers retain their existing narrow-prefix
+rules. Output widths and truncation use grapheme clusters and ratatui cell widths. Terminal write
+failures propagate out of the UI; no partial-insertion retry state is maintained.
+
+Streaming Markdown retains its incremental cache and partial buffer updates. Assistant and reasoning
+share the cache-update path, and one iterator combines stable rows, the block separator and the tail.
+Cache updates also return the first invalidated row, so late reference definitions redraw previously
+cached link text before completion. Full reparsing on every update was rejected after a release-mode rendering benchmark showed a large
+regression for long responses. Tables, refresh pacing and native scrollback behavior are unchanged.
+
+Session titles come directly from the first input, normalized to one line and bounded to 160
+characters. They are stored only in `Init.title`; listing and restoration ignore legacy `Title`
+records. Naming makes no model requests. Terminal loading reflects session activity only.

@@ -2,6 +2,7 @@ use crate::picker::PickerState;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlashCommand {
+    Model,
     New,
     Clear,
     Undo,
@@ -76,6 +77,12 @@ const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         description: "compact earlier conversation history",
         command: SlashCommand::Compact,
+    },
+    CommandSpec {
+        name: "model",
+        aliases: &["models"],
+        description: "search and switch models",
+        command: SlashCommand::Model,
     },
     CommandSpec {
         name: "status",
@@ -213,6 +220,9 @@ mod tests {
 
     #[test]
     fn parses_commands_and_aliases() {
+        assert_eq!(parse("/model"), ParsedInput::Command(SlashCommand::Model));
+        assert_eq!(parse("/models"), ParsedInput::Command(SlashCommand::Model));
+        assert_eq!(completions("mo")[0].name, "model");
         assert_eq!(parse("/new"), ParsedInput::Command(SlashCommand::New));
         assert_eq!(parse("/undo"), ParsedInput::Command(SlashCommand::Undo));
         assert_eq!(parse("/fork"), ParsedInput::Command(SlashCommand::Fork));
@@ -240,6 +250,7 @@ mod tests {
     #[test]
     fn only_exit_can_run_during_a_turn() {
         for command in [
+            SlashCommand::Model,
             SlashCommand::New,
             SlashCommand::Clear,
             SlashCommand::Undo,

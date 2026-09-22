@@ -38,7 +38,8 @@ pub enum ModelEvent {
     ToolCall {
         id: ToolCallId,
         name: String,
-        arguments: serde_json::Value,
+        /// Raw JSON, parsed at the tool execution boundary.
+        arguments: String,
     },
     Usage {
         input_tokens: u64,

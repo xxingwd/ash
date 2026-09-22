@@ -41,19 +41,6 @@ impl WeakControl {
 const COLLAB_TOOLS: &[&str] = &["agent", "message", "receive", "list"];
 
 impl AgentControl {
-    pub async fn named(
-        &self,
-        identity: SessionIdentity,
-        output: &str,
-    ) -> Result<String, ToolError> {
-        self.ensure_tree(identity).await?;
-        let trees = self.inner.trees.lock().await;
-        let tree = trees
-            .get(&identity.root_id())
-            .ok_or_else(|| store::error("missing tree"))?;
-        encode(tree.named(serde_json::from_str(output).map_err(store::error)?)?)
-    }
-
     async fn named_agent(
         &self,
         identity: SessionIdentity,
@@ -77,7 +64,11 @@ impl AgentControl {
         })
     }
 
-    pub async fn create(&self, context: ToolContext, args: AgentArgs) -> Result<String, ToolError> {
+    pub async fn create(
+        &self,
+        context: ToolContext,
+        args: AgentArgs,
+    ) -> Result<CreatedAgent, ToolError> {
         let control = self.clone();
         run_command(async move { control.create_inner(context, args).await }).await
     }
@@ -85,7 +76,7 @@ impl AgentControl {
         &self,
         context: ToolContext,
         args: AgentArgs,
-    ) -> Result<String, ToolError> {
+    ) -> Result<CreatedAgent, ToolError> {
         if let Some(prompt) = &args.prompt {
             nonempty(prompt, "prompt")?;
         }
@@ -152,19 +143,18 @@ impl AgentControl {
                 });
             }
         }
-        let mut output = node_value(&tree.nodes[&id]);
-        output["created"] = Value::Bool(true);
-        if let Some(error) = start_error {
-            output["start_error"] = Value::String(error);
-        }
-        encode(output)
+        Ok(CreatedAgent {
+            info: node_info(tree, &tree.nodes[&id]),
+            created: true,
+            start_error,
+        })
     }
 
     pub async fn message(
         &self,
         context: ToolContext,
         args: MessageArgs,
-    ) -> Result<String, ToolError> {
+    ) -> Result<MessageAccepted, ToolError> {
         let control = self.clone();
         run_command(async move { control.message_inner(context, args).await }).await
     }
@@ -269,9 +259,7 @@ impl AgentControl {
                     let weak = weak.clone();
                     async move {
                         let control = weak.upgrade()?;
-                        let identity = ctx.identity;
-                        let output = control.create(ctx, args).await?;
-                        control.named(identity, &output).await
+                        encode(control.create(ctx, args).await?)
                     }
                 },
             )?;
@@ -289,8 +277,7 @@ impl AgentControl {
                     let control = weak.upgrade()?;
                     let identity = ctx.identity;
                     let agent_id = control.named_agent(identity, &args.agent).await?;
-                    let output = control.message(ctx, MessageArgs { agent_id, message: args.message }).await?;
-                    control.named(identity, &output).await
+                    encode(control.message(ctx, MessageArgs { agent_id, message: args.message }).await?)
                 }
             },
         )?;
@@ -311,8 +298,7 @@ impl AgentControl {
                         Some(name) => Some(control.named_agent(identity, &name).await?),
                         None => None,
                     };
-                    let output = control.list(ctx, ListArgs { agent_id }).await?;
-                    control.named(identity, &output).await
+                    encode(control.list(ctx, ListArgs { agent_id }).await?)
                 }
             },
         )?);
@@ -326,8 +312,15 @@ impl AgentControl {
                     let control = weak.upgrade()?;
                     let identity = ctx.identity;
                     let args = control.named_wait(identity, args).await?;
-                    let output = control.wait(ctx, args).await?;
-                    control.named(identity, &output).await
+                    let received = control.wait(ctx, args).await?;
+                    let receipt = received.result.as_ref().map(|result| ash_core::ToolReceipt {
+                        id: result.message_id.clone(),
+                    });
+                    Ok::<_, ToolError>(ToolOutput {
+                        text: encode(received)?,
+                        receipt,
+                        ..ToolOutput::default()
+                    })
                 }
             },
         )?;
@@ -381,23 +374,26 @@ impl AgentControl {
             )
             .await?;
         }
-        store::save(&self.directory(), identity.root_id(), &tree).await?;
+        store::save(&self.directory(), identity.root_id(), &mut tree).await?;
         trees.insert(identity.root_id(), tree);
         Ok(())
     }
 
     async fn recover_line(&self, line: &mut Line, owner: SessionId) -> Result<(), ToolError> {
         if let Some(active) = line.execution.take() {
-            line.result=Some(Completion::diagnostic(active.delivery.receiver,ExecutionStatus::Interrupted,"Execution was interrupted by runtime shutdown. No input or external side effect was replayed. Inspect state before sending continuation."));
-            line.unread = true;
-        } else if !line.unread {
-            if let Some(result) = &line.result {
-                line.unread = !self
-                    .inner
-                    .runtime
-                    .receipt_recorded(owner, &result.message_id)
-                    .await
-                    .map_err(store::error)?;
+            line.result = LastResult::Unread(Completion::diagnostic(
+                active.delivery.receiver, ExecutionStatus::Interrupted,
+                "Execution was interrupted by runtime shutdown. No input or external side effect was replayed. Inspect state before sending continuation.",
+            ));
+        } else if let LastResult::Read(result) = &line.result {
+            if !self
+                .inner
+                .runtime
+                .receipt_recorded(owner, &result.message_id)
+                .await
+                .map_err(store::error)?
+            {
+                line.result = LastResult::Unread(result.clone());
             }
         }
         Ok(())
@@ -409,7 +405,7 @@ impl AgentControl {
         let tree = trees
             .get_mut(&identity.root_id())
             .ok_or_else(|| store::error("missing tree"))?;
-        store::save(&self.directory(), identity.root_id(), tree).await?;
+        store::publish(&self.directory(), identity.root_id(), tree).await?;
         tree.closing = false;
         for node in tree.nodes.values() {
             self.publish(identity.root_id(), node.identity.id(), tree);
@@ -421,7 +417,7 @@ impl AgentControl {
         &self,
         context: ToolContext,
         args: MessageArgs,
-    ) -> Result<String, ToolError> {
+    ) -> Result<MessageAccepted, ToolError> {
         nonempty(&args.message, "message")?;
         self.ensure_tree(context.identity).await?;
         let root = context.identity.root_id();
@@ -444,17 +440,12 @@ impl AgentControl {
             message: args.message,
         };
         let action;
-        if let Some(execution) = tree.line(&target).execution.as_ref() {
+        if let Some(execution) = tree.line_mut(&target).execution.as_mut() {
             if execution.replacement.is_some() {
                 return Err(store::error(
                     "previous replacement is still settling; resend after it starts",
                 ));
             }
-            let execution = tree
-                .line_mut(&target)
-                .execution
-                .as_mut()
-                .ok_or_else(|| store::error("missing execution"))?;
             execution.replacement = Some(delivery.clone());
             let cancellation = execution.cancellation.clone();
             if let Err(error) = store::save(&self.directory(), root, tree).await {
@@ -469,7 +460,7 @@ impl AgentControl {
             }
             action = "replacement_accepted";
         } else {
-            if tree.line(&target).unread {
+            if tree.line(&target).result.is_unread() {
                 return Err(store::error(format!(
                     "receive the previous result with {} before sending more work",
                     receive_hint(tree, &target)
@@ -479,7 +470,11 @@ impl AgentControl {
                 .await?;
             action = "accepted";
         }
-        encode(json!({"agent_id":args.agent_id,"action":action,"message_id":delivery.id}))
+        Ok(MessageAccepted {
+            agent: tree.agent_name(target).into(),
+            action,
+            message_id: delivery.id,
+        })
     }
 
     async fn start_locked(
@@ -621,16 +616,11 @@ impl AgentControl {
             let Some(tree) = trees.get_mut(&root) else {
                 return;
             };
-            if !tree
-                .line(&target)
+            let Some(active) = tree
+                .line_mut(&target)
                 .execution
-                .as_ref()
-                .is_some_and(|active| active.id == execution_id)
-            {
-                return;
-            }
-            let active = tree.line_mut(&target).execution.take();
-            let Some(active) = active else {
+                .take_if(|active| active.id == execution_id)
+            else {
                 return;
             };
             if let Some(error) = active.failure {
@@ -642,19 +632,17 @@ impl AgentControl {
                 self.start_locked(tree, root, target, next).await
             } else {
                 let line = tree.line_mut(&target);
-                line.result = Some(completion.clone());
-                line.unread = true;
+                line.result = LastResult::Unread(completion.clone());
                 store::save(&self.directory(), root, tree).await
             };
             if let Err(error) = result {
                 let line = tree.line_mut(&target);
                 line.execution = None;
-                line.result = Some(Completion::diagnostic(
+                line.result = LastResult::Unread(Completion::diagnostic(
                     completion.sender_id,
                     ExecutionStatus::Failed,
                     format!("Collaboration persistence or scheduling failed: {error}"),
                 ));
-                line.unread = true;
                 tracing::error!(%error, "collaboration stopped");
             }
             if tree.line(&target).execution.is_none() {
@@ -673,10 +661,9 @@ impl AgentControl {
     ) -> Result<(), ToolError> {
         let line = tree.line_mut(target);
         line.execution = None;
-        line.result = Some(completion);
-        line.unread = true;
+        line.result = LastResult::Unread(completion);
         let result = store::save(&self.directory(), root, tree).await;
-        if let Some(completion) = &tree.line(target).result {
+        if let Some(completion) = tree.line(target).result.get() {
             self.publish(root, completion.sender_id, tree);
         }
         self.inner.updates.notify_waiters();
@@ -687,12 +674,12 @@ impl AgentControl {
         let node = &tree.nodes[&delivery.receiver];
         Ok(format!(
             "<collaboration_context>\n{}\n</collaboration_context>\n\n{}",
-            tree.named(json!({"agent_id":node.identity.id(),"parent_id":node.identity.parent_id(),"sender_id":delivery.sender,"message_id":delivery.id}))?,
+            json!({"agent":node.name,"parent":node.identity.parent_id().map(|id|tree.agent_name(id)),"sender":tree.agent_name(delivery.sender),"message_id":delivery.id}),
             delivery.message
         ))
     }
 
-    pub async fn wait(&self, context: ToolContext, args: WaitArgs) -> Result<String, ToolError> {
+    pub async fn wait(&self, context: ToolContext, args: WaitArgs) -> Result<Received, ToolError> {
         self.ensure_tree(context.identity).await?;
         loop {
             if context.cancellation.is_cancelled() {
@@ -708,7 +695,7 @@ impl AgentControl {
                     .ok_or_else(|| store::error("missing tree"))?;
                 let target = wait_target(tree, context.identity, &args)?;
                 if tree.line(&target).execution.is_none() {
-                    let mut result = tree.line(&target).result.clone();
+                    let mut result = tree.line(&target).result.get().cloned();
                     let mut truncated = false;
                     if let Some(completion) = &mut result {
                         while serde_json::to_vec(completion).map_err(store::error)?.len() > 60_000 {
@@ -717,9 +704,18 @@ impl AgentControl {
                             truncated = true;
                         }
                     }
-                    return encode(
-                        json!({"agent_id":target,"result":result,"state":"idle","truncated":truncated}),
-                    );
+                    return Ok(Received {
+                        agent: tree.agent_name(target).into(),
+                        result: result.map(|result| ReceivedMessage {
+                            sender: tree.agent_name(result.sender_id).into(),
+                            message_id: result.message_id,
+                            source: result.source,
+                            message: result.message,
+                            status: result.status,
+                        }),
+                        state: "idle",
+                        truncated,
+                    });
                 }
             }
             context.run(notified).await?;
@@ -732,8 +728,7 @@ impl AgentControl {
         args: WaitArgs,
         output: &ToolOutput,
     ) -> Result<(), ToolError> {
-        let value: Value = serde_json::from_str(&output.text).map_err(store::error)?;
-        let Some(message_id) = value["result"]["message_id"].as_str() else {
+        let Some(receipt) = &output.receipt else {
             return Ok(());
         };
         let mut trees = self.inner.trees.lock().await;
@@ -744,17 +739,18 @@ impl AgentControl {
         let line = tree.line_mut(&target);
         if line
             .result
-            .as_ref()
-            .is_some_and(|result| result.message_id == message_id)
+            .get()
+            .is_some_and(|result| result.message_id == receipt.id)
         {
-            line.unread = false;
+            let previous = line.result.clone();
+            line.result.mark_read();
             if let Err(error) =
                 store::save(&self.directory(), context.identity.root_id(), tree).await
             {
-                tree.line_mut(&target).unread = true;
+                tree.line_mut(&target).result = previous;
                 return Err(error);
             }
-            if let Some(result) = &tree.line(&target).result {
+            if let Some(result) = tree.line(&target).result.get() {
                 self.publish(context.identity.root_id(), result.sender_id, tree);
             }
         }
@@ -778,7 +774,7 @@ impl AgentControl {
         Ok(pending_work(tree, identity.id()))
     }
 
-    pub async fn list(&self, context: ToolContext, args: ListArgs) -> Result<String, ToolError> {
+    pub async fn list(&self, context: ToolContext, args: ListArgs) -> Result<Listing, ToolError> {
         self.ensure_tree(context.identity).await?;
         let trees = self.inner.trees.lock().await;
         let tree = trees
@@ -786,11 +782,29 @@ impl AgentControl {
             .ok_or_else(|| store::error("missing tree"))?;
         if let Some(id) = args.agent_id {
             let node = visible_node(tree, context.identity, id)?;
-            return encode(node_value(node));
+            return Ok(Listing::Agent(node_info(tree, node)));
         }
-        encode(
-            json!({"agent_id":context.identity.id(),"parent_id":context.identity.parent_id(),"agents":children(tree, context.identity.id()),"pending":pending_work(tree, context.identity.id())}),
-        )
+        Ok(Listing::Children {
+            agent: tree.agent_name(context.identity.id()).into(),
+            parent: context
+                .identity
+                .parent_id()
+                .map(|id| tree.agent_name(id).into()),
+            agents: tree
+                .nodes
+                .values()
+                .filter(|node| node.identity.parent_id() == Some(context.identity.id()))
+                .map(|node| node_info(tree, node))
+                .collect(),
+            pending: pending_work(tree, context.identity.id())
+                .into_iter()
+                .map(|work| NamedPendingWork {
+                    owner: tree.agent_name(work.owner_id).into(),
+                    agent: tree.agent_name(work.agent_id).into(),
+                    state: work.state,
+                })
+                .collect(),
+        })
     }
 
     fn publish(&self, root: SessionId, id: SessionId, tree: &Tree) {
@@ -887,9 +901,9 @@ impl Tool for ReceiveTool {
     }
 }
 
-async fn run_command(
-    operation: impl std::future::Future<Output = Result<String, ToolError>> + Send + 'static,
-) -> Result<String, ToolError> {
+async fn run_command<T: Send + 'static>(
+    operation: impl std::future::Future<Output = Result<T, ToolError>> + Send + 'static,
+) -> Result<T, ToolError> {
     tokio::spawn(operation).await.map_err(store::error)?
 }
 
@@ -897,7 +911,7 @@ fn pending_work(tree: &Tree, owner: SessionId) -> Vec<PendingWork> {
     let state = |line: &Line| {
         if line.execution.is_some() {
             Some(PendingState::Running)
-        } else if line.unread {
+        } else if line.result.is_unread() {
             Some(PendingState::Unread)
         } else {
             None
@@ -956,9 +970,6 @@ fn validate_tree(tree: &Tree, root: SessionId) -> Result<(), ToolError> {
             return Err(store::error("invalid persisted child identity"));
         }
         let line = &node.line;
-        if line.unread && line.result.is_none() {
-            return Err(store::error("unread persisted line has no result"));
-        }
         if let Some(active) = &line.execution {
             for delivery in std::iter::once(&active.delivery).chain(active.replacement.iter()) {
                 if delivery.receiver != *id || Some(delivery.sender) != node.identity.parent_id() {
@@ -968,7 +979,7 @@ fn validate_tree(tree: &Tree, root: SessionId) -> Result<(), ToolError> {
         }
         if line
             .result
-            .as_ref()
+            .get()
             .is_some_and(|result| result.sender_id != *id)
         {
             return Err(store::error("invalid persisted result sender"));
@@ -983,30 +994,46 @@ fn line_state(line: &Line) -> &'static str {
         None => "idle",
     }
 }
-fn node_value(node: &Node) -> Value {
-    json!({"agent_id":node.identity.id(),"name":node.name,"parent_id":node.identity.parent_id(),"profile":node.definition.profile.as_ref().map(|profile|profile.name()),"state":line_state(&node.line),"unread":node.line.unread,"started":node.started})
+fn node_info(tree: &Tree, node: &Node) -> AgentInfo {
+    AgentInfo {
+        id: node.identity.id(),
+        agent: node.name.clone(),
+        parent: node
+            .identity
+            .parent_id()
+            .map(|id| tree.agent_name(id).into()),
+        profile: node
+            .definition
+            .profile
+            .as_ref()
+            .map(|profile| profile.name().into()),
+        state: line_state(&node.line),
+        unread: node.line.result.is_unread(),
+        started: node.started,
+    }
 }
 
 fn node_event(tree: &Tree, root: SessionId, node: &Node) -> SubagentEvent {
+    let (stats, last_turn) = node
+        .session
+        .as_ref()
+        .map(|session| session.statistics())
+        .unwrap_or_default();
     SubagentEvent {
         parent_id: node.identity.parent_id(),
         root_id: root,
         session_id: node.identity.id(),
         name: label(tree, node.identity.id()),
-        kind: SubagentEventKind::StateChanged(if node.line.execution.is_some() {
-            SubagentState::Running
-        } else {
-            SubagentState::Idle
-        }),
+        kind: SubagentEventKind::Snapshot {
+            stats,
+            last_turn,
+            state: if node.line.execution.is_some() {
+                SubagentState::Running
+            } else {
+                SubagentState::Idle
+            },
+        },
     }
-}
-
-fn children(tree: &Tree, parent: SessionId) -> Vec<Value> {
-    tree.nodes
-        .values()
-        .filter(|node| node.identity.parent_id() == Some(parent))
-        .map(node_value)
-        .collect()
 }
 
 fn label(tree: &Tree, id: SessionId) -> String {
@@ -1029,7 +1056,7 @@ fn line_label(line: &Line) -> String {
         };
     }
     let mut flags = Vec::new();
-    if let Some(result) = &line.result {
+    if let Some(result) = line.result.get() {
         match result.status {
             ExecutionStatus::Stopped => {}
             ExecutionStatus::Failed => flags.push("failed"),
@@ -1038,7 +1065,7 @@ fn line_label(line: &Line) -> String {
             ExecutionStatus::Interrupted => flags.push("interrupted"),
         }
     }
-    if line.unread {
+    if line.result.is_unread() {
         flags.push("unread");
     }
     if flags.is_empty() {
@@ -1057,7 +1084,7 @@ fn nonempty(value: &str, name: &str) -> Result<(), ToolError> {
         Ok(())
     }
 }
-fn encode(value: Value) -> Result<String, ToolError> {
+fn encode(value: impl serde::Serialize) -> Result<String, ToolError> {
     serde_json::to_string(&value).map_err(store::error)
 }
 fn truncate(text: &mut String, limit: usize) {

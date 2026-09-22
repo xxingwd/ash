@@ -54,6 +54,8 @@ impl From<AshError> for UiError {
 
 #[derive(Debug)]
 pub enum UiCommand {
+    ListModels,
+    SelectModel(String),
     Submit {
         input: String,
         reply: tokio::sync::oneshot::Sender<Result<TurnId, UiError>>,
@@ -70,10 +72,17 @@ pub enum UiCommand {
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
+    ModelsListed {
+        models: Vec<crate::ModelOption>,
+    },
+    ModelChanged {
+        model: String,
+        protocol: String,
+        context_window: usize,
+    },
     TitleChanged {
         session_id: SessionId,
         title: Option<String>,
-        pending: bool,
     },
     Session(SessionEvent),
     Subagent(SubagentUpdate),
@@ -103,10 +112,16 @@ pub(crate) struct ContextUsage {
     pub(crate) limit: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct TurnView {
+    pub(crate) id: Option<TurnId>,
+    pub(crate) activity: Option<TurnActivity>,
+    pub(crate) committed_steps: usize,
+}
+
 pub(crate) struct AppState {
     terminal_focused: bool,
     pub(crate) session_title: Option<String>,
-    pub(crate) title_pending: bool,
     submission: Option<PendingSubmission>,
     pub(crate) protocol: String,
     pub(crate) model: String,
@@ -121,14 +136,9 @@ pub(crate) struct AppState {
     pub(crate) blocks: BlockStore,
     pub(crate) tools_expanded: bool,
     pub(crate) scroll_top: Option<u16>,
-    pub(crate) next_block_id: u64,
     pub(crate) status: StatusState,
-    pub(crate) turn_activity: Option<TurnActivity>,
+    pub(crate) turn: TurnView,
     pub(crate) context: Option<ContextUsage>,
-    pub(crate) current_turn_id: Option<TurnId>,
-    pub(crate) committed_steps: usize,
-    pub(crate) reasoning_block_id: Option<u64>,
-    pub(crate) assistant_block_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,6 +199,14 @@ enum PickerAction<T> {
 }
 
 impl AppState {
+    fn owns_turn(&self, id: TurnId) -> bool {
+        self.turn.id == Some(id) || (self.turn.id.is_none() && self.inputs.contains_key(&id))
+    }
+
+    fn accepts_live_event(&self, turn_id: TurnId) -> bool {
+        self.current_turn_id() == Some(turn_id) && self.operation.accepts_live_output()
+    }
+
     fn new(
         input_history: Vec<String>,
         protocol: String,
@@ -198,7 +216,6 @@ impl AppState {
         Self {
             terminal_focused: true,
             session_title: None,
-            title_pending: false,
             submission: None,
             protocol,
             model,
@@ -213,14 +230,9 @@ impl AppState {
             blocks: BlockStore::default(),
             tools_expanded: false,
             scroll_top: None,
-            next_block_id: 1,
             status: StatusState::default(),
-            turn_activity: None,
+            turn: TurnView::default(),
             context: None,
-            current_turn_id: None,
-            committed_steps: 0,
-            reasoning_block_id: None,
-            assistant_block_id: None,
         }
     }
 
@@ -228,15 +240,25 @@ impl AppState {
         let changed = self.session_id != Some(session_id);
         if changed {
             self.session_title = conversation.turns().first().map(|turn| turn.input.text());
-            self.title_pending = false;
         }
         self.session_id = Some(session_id);
         self.conversation = conversation;
         self.inputs.clear();
-        self.turn_activity = None;
+        self.turn = TurnView::default();
         self.context = None;
-        self.committed_steps = 0;
         changed
+    }
+
+    fn sync_subagents(&mut self, root_id: SessionId, updates: Vec<SubagentUpdate>) {
+        self.subagents.retain(|agent| {
+            agent.root_id != root_id
+                || updates.iter().any(|update| {
+                    update.root_id == agent.root_id && update.session_id == agent.session_id
+                })
+        });
+        for update in updates {
+            self.update_subagent(update);
+        }
     }
 
     fn update_subagent(&mut self, update: SubagentUpdate) {
@@ -255,15 +277,29 @@ impl AppState {
                 name: update.name.clone(),
                 state: SubagentViewState::Running,
                 activity: TurnActivity::default(),
+                completed_activity: TurnActivity::default(),
                 active_turn: None,
             });
             self.subagents.len() - 1
         });
         let agent = &mut self.subagents[position];
         match update.kind {
-            SubagentUpdateKind::StateChanged(state) => {
+            SubagentUpdateKind::Snapshot {
+                state,
+                stats,
+                last_turn,
+            } => {
                 agent.state = state;
                 agent.name = update.name;
+                agent.completed_activity = TurnActivity {
+                    stats: stats.usage,
+                    completed_tool_calls: stats.completed_tool_calls,
+                };
+                // State snapshots may overtake forwarded Finished events.
+                if state == SubagentViewState::Idle || agent.active_turn == last_turn {
+                    agent.active_turn = None;
+                    agent.activity = TurnActivity::default();
+                }
             }
             SubagentUpdateKind::Session(event) => update_subagent_session(agent, event),
             SubagentUpdateKind::Removed => {}
@@ -300,8 +336,7 @@ impl AppState {
                 turn.result,
                 ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn)
             )
-            && (self.current_turn_id() == Some(turn.id)
-                || (self.current_turn_id().is_none() && self.inputs.contains_key(&turn.id)))
+            && self.owns_turn(turn.id)
             && self.inputs.keys().all(|id| *id == turn.id)
     }
 
@@ -339,25 +374,19 @@ impl AppState {
 
 fn update_subagent_session(agent: &mut SubagentView, event: SessionEvent) {
     match event {
-        SessionEvent::Started(turn_id) => {
+        SessionEvent::Started(turn_id) if agent.active_turn != Some(turn_id) => {
             agent.active_turn = Some(turn_id);
             agent.activity = TurnActivity::default();
         }
         SessionEvent::Activity { turn_id, activity } if agent.active_turn == Some(turn_id) => {
             agent.activity = activity;
         }
-        SessionEvent::Finished { turn, .. } if agent.active_turn == Some(turn.id) => {
-            agent.active_turn = None;
-            agent.activity = TurnActivity {
-                stats: turn.stats,
-                completed_tool_calls: turn.completed_tool_calls(),
-            };
-        }
         SessionEvent::Discarded { turn_id, .. } if agent.active_turn == Some(turn_id) => {
             agent.active_turn = None;
             agent.activity = TurnActivity::default();
         }
-        SessionEvent::Text { .. }
+        SessionEvent::Started(_)
+        | SessionEvent::Text { .. }
         | SessionEvent::Retrying { .. }
         | SessionEvent::Thought { .. }
         | SessionEvent::Activity { .. }
@@ -477,16 +506,38 @@ fn handle_ui_event(
     event: UiEvent,
 ) -> anyhow::Result<LoopAction> {
     match event {
-        UiEvent::TitleChanged {
-            session_id,
-            title,
-            pending,
+        UiEvent::ModelsListed { models } => {
+            state
+                .operation
+                .finish_background(BackgroundAction::ListModels);
+            state.menu = crate::menu::ComposerMenuState::Models(
+                crate::model_picker::ModelPicker::new(models),
+            );
+            state.apply(terminal, RenderPlan::Redraw)?;
+            Ok(LoopAction::Continue)
+        }
+        UiEvent::ModelChanged {
+            model,
+            protocol,
+            context_window,
         } => {
+            state
+                .operation
+                .finish_background(BackgroundAction::SelectModel);
+            state.model = model;
+            state.protocol = protocol;
+            if let Some(context) = &mut state.context {
+                context.limit = context_window as u64;
+            }
+            let effect = state.command_output(&format!("Model: {}", state.model));
+            state.apply(terminal, effect)?;
+            Ok(LoopAction::Continue)
+        }
+        UiEvent::TitleChanged { session_id, title } => {
             if state.session_id == Some(session_id) {
                 if title.is_some() {
                     state.session_title = title;
                 }
-                state.title_pending = pending;
                 terminal.refresh_title(state)?;
             }
             Ok(LoopAction::Continue)
@@ -498,10 +549,7 @@ fn handle_ui_event(
             Ok(LoopAction::Continue)
         }
         UiEvent::SubagentsChanged { root_id, agents } => {
-            state.subagents.retain(|agent| agent.root_id != root_id);
-            for agent in agents {
-                state.update_subagent(agent);
-            }
+            state.sync_subagents(root_id, agents);
             state.apply(terminal, RenderPlan::Redraw)?;
             Ok(LoopAction::Continue)
         }
@@ -604,8 +652,8 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
                 RenderPlan::None
             };
             state.track_turn(turn_id);
-            state.turn_activity = None;
-            state.committed_steps = 0;
+            state.turn.activity = None;
+            state.turn.committed_steps = 0;
             let start = state.operation.turn_started();
             let effect = state.turn_started().merge(input_effect);
             let action = match start {
@@ -614,32 +662,23 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             };
             (effect, action)
         }
-        SessionEvent::Text { turn_id, text }
-            if state.current_turn_id() == Some(turn_id)
-                && state.operation.accepts_live_output() =>
-        {
+        SessionEvent::Text { turn_id, text } if state.accepts_live_event(turn_id) => {
             let effect = state.text(&text);
             (effect, LoopAction::Continue)
         }
-        SessionEvent::Thought { turn_id, text }
-            if state.current_turn_id() == Some(turn_id)
-                && state.operation.accepts_live_output() =>
-        {
+        SessionEvent::Thought { turn_id, text } if state.accepts_live_event(turn_id) => {
             let effect = state.thinking(&text);
             (effect, LoopAction::Continue)
         }
-        SessionEvent::Activity { turn_id, activity }
-            if state.current_turn_id() == Some(turn_id)
-                && state.operation.accepts_live_output() =>
-        {
-            state.turn_activity = Some(activity);
+        SessionEvent::Activity { turn_id, activity } if state.accepts_live_event(turn_id) => {
+            state.turn.activity = Some(activity);
             (RenderPlan::Redraw, LoopAction::Continue)
         }
         SessionEvent::Context {
             turn_id,
             tokens,
             limit,
-        } if state.current_turn_id() == Some(turn_id) && state.operation.accepts_live_output() => {
+        } if state.accepts_live_event(turn_id) => {
             state.context = Some(ContextUsage { tokens, limit });
             (RenderPlan::Redraw, LoopAction::Continue)
         }
@@ -648,7 +687,7 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             id,
             name,
             arguments,
-        } if state.current_turn_id() == Some(turn_id) && state.operation.accepts_live_output() => {
+        } if state.accepts_live_event(turn_id) => {
             let effect = state.tool_started(id, name, arguments);
             (effect, LoopAction::Continue)
         }
@@ -656,7 +695,7 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             turn_id,
             id,
             result,
-        } if state.current_turn_id() == Some(turn_id) && state.operation.accepts_live_output() => {
+        } if state.accepts_live_event(turn_id) => {
             let (output, is_error) = match &result {
                 Ok(output) => (output.as_str(), false),
                 Err(error) => (error.as_str(), true),
@@ -668,22 +707,16 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             turn_id,
             index,
             step,
-        } if state.current_turn_id() == Some(turn_id)
-            && state.operation.accepts_live_output()
-            && index == state.committed_steps =>
-        {
+        } if state.accepts_live_event(turn_id) && index == state.turn.committed_steps => {
             let effect = state.commit_step(&step);
             (effect, LoopAction::Continue)
         }
         SessionEvent::Finished { turn, summary } => {
-            let owns_turn = state.current_turn_id() == Some(turn.id)
-                || (state.current_turn_id().is_none() && state.inputs.contains_key(&turn.id));
-            if !owns_turn {
+            if !state.owns_turn(turn.id) {
                 return (RenderPlan::None, LoopAction::Continue);
             }
             state.track_turn(turn.id);
             state.operation.complete_turn();
-            state.turn_activity = None;
             state.finish_turn(turn.id);
             let compacted = summary.is_some();
             state.conversation.push(Arc::clone(&turn), summary);
@@ -694,14 +727,10 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             };
             (effect, LoopAction::Continue)
         }
-        SessionEvent::Discarded { turn_id, error }
-            if state.current_turn_id() == Some(turn_id)
-                || (state.current_turn_id().is_none() && state.inputs.contains_key(&turn_id)) =>
-        {
+        SessionEvent::Discarded { turn_id, error } if state.owns_turn(turn_id) => {
             let input = state.finish_turn(turn_id);
-            let has_committed_steps = state.committed_steps > 0;
+            let has_committed_steps = state.turn.committed_steps > 0;
             state.operation.complete_turn();
-            state.turn_activity = None;
             if !has_committed_steps {
                 if let Some(input) = input {
                     state.input.restore_submission(input);
@@ -764,11 +793,8 @@ async fn handle_key(
     commands: &tokio::sync::mpsc::Sender<UiCommand>,
     key: KeyEvent,
 ) -> anyhow::Result<LoopAction> {
-    if state.menu.session_picker_is_visible() {
-        return handle_session_key(state, terminal, commands, key).await;
-    }
-    if state.menu.fork_picker_is_visible() {
-        return handle_fork_key(state, terminal, commands, key).await;
+    if state.menu.picker_is_visible() {
+        return handle_picker_key(state, terminal, commands, key).await;
     }
     if is_cancel_key(state, &key) {
         return cancel_turn(state, terminal, commands).await;
@@ -847,72 +873,82 @@ async fn handle_key(
     Ok(LoopAction::Continue)
 }
 
-async fn handle_session_key(
+async fn handle_picker_key(
     state: &mut AppState,
     terminal: &mut TerminalUi,
     commands: &tokio::sync::mpsc::Sender<UiCommand>,
     key: KeyEvent,
 ) -> anyhow::Result<LoopAction> {
-    let Some(sessions) = state.menu.visible_session_picker_mut() else {
-        return Ok(LoopAction::Continue);
-    };
-    let Some(action) = picker_key_action(sessions, key) else {
-        return Ok(LoopAction::Continue);
-    };
-    let action = action.map(|index| sessions.items()[index].session_id);
-    match action {
-        PickerAction::KeepOpen => {}
-        PickerAction::Close => state.menu.close_sessions(),
-        PickerAction::Confirm(_) => {
-            state.menu.close_sessions();
-            state.operation.start_background(BackgroundAction::Resume);
+    let action = if let crate::menu::ComposerMenuState::Models(models) = &mut state.menu {
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(PickerAction::Close)
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                models.query.push(ch);
+                models.filter();
+                Some(PickerAction::KeepOpen)
+            }
+            KeyCode::Backspace => {
+                models.query.pop();
+                models.filter();
+                Some(PickerAction::KeepOpen)
+            }
+            KeyCode::Enter if models.picker.items().is_empty() => Some(PickerAction::KeepOpen),
+            _ => picker_key_action(&mut models.picker, key).map(|action| {
+                action.map(|index| {
+                    (
+                        BackgroundAction::SelectModel,
+                        UiCommand::SelectModel(models.picker.items()[index].id.clone()),
+                    )
+                })
+            }),
         }
-    }
-    state.render(terminal)?;
-    let PickerAction::Confirm(session_id) = action else {
+    } else if let Some(sessions) = state.menu.visible_session_picker_mut() {
+        picker_key_action(sessions, key).map(|action| {
+            action.map(|index| {
+                (
+                    BackgroundAction::Resume,
+                    UiCommand::ResumeSession(sessions.items()[index].session_id),
+                )
+            })
+        })
+    } else if let Some(points) = state.menu.visible_fork_picker_mut() {
+        picker_key_action(points, key).map(|action| {
+            action.map(|index| {
+                (
+                    BackgroundAction::Fork,
+                    UiCommand::ForkSession(points.items()[index].turn_id),
+                )
+            })
+        })
+    } else {
+        None
+    };
+    let Some(action) = action else {
         return Ok(LoopAction::Continue);
     };
-    if commands
-        .send(UiCommand::ResumeSession(session_id))
-        .await
-        .is_err()
-    {
-        return Ok(LoopAction::Exit);
-    }
-    Ok(LoopAction::Continue)
-}
-
-async fn handle_fork_key(
-    state: &mut AppState,
-    terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
-    key: KeyEvent,
-) -> anyhow::Result<LoopAction> {
-    let Some(points) = state.menu.visible_fork_picker_mut() else {
-        return Ok(LoopAction::Continue);
-    };
-    let Some(action) = picker_key_action(points, key) else {
-        return Ok(LoopAction::Continue);
-    };
-    let action = action.map(|index| points.items()[index].turn_id);
-    match action {
-        PickerAction::KeepOpen => {}
-        PickerAction::Close => state.menu.close_picker(),
-        PickerAction::Confirm(_) => {
+    let command = match action {
+        PickerAction::KeepOpen => None,
+        PickerAction::Close => {
             state.menu.close_picker();
-            state.operation.start_background(BackgroundAction::Fork);
+            None
         }
-    }
-    state.render(terminal)?;
-    let PickerAction::Confirm(turn_id) = action else {
-        return Ok(LoopAction::Continue);
+        PickerAction::Confirm((background, command)) => {
+            state.menu.close_picker();
+            state.operation.start_background(background);
+            Some(command)
+        }
     };
-    if commands
-        .send(UiCommand::ForkSession(turn_id))
-        .await
-        .is_err()
-    {
-        return Ok(LoopAction::Exit);
+    state.render(terminal)?;
+    if let Some(command) = command {
+        if commands.send(command).await.is_err() {
+            return Ok(LoopAction::Exit);
+        }
     }
     Ok(LoopAction::Continue)
 }
@@ -1138,6 +1174,12 @@ async fn run_command(
 ) -> anyhow::Result<LoopAction> {
     let mut effect = RenderPlan::Redraw;
     let outgoing = match command {
+        SlashCommand::Model => {
+            state
+                .operation
+                .start_background(BackgroundAction::ListModels);
+            Some(UiCommand::ListModels)
+        }
         SlashCommand::New | SlashCommand::Clear => {
             state.menu.close_picker();
             effect = effect.merge(state.start_new_session());
@@ -1218,6 +1260,14 @@ mod tests {
 
     use super::*;
 
+    fn subagent_state(state: SubagentViewState) -> SubagentUpdateKind {
+        SubagentUpdateKind::Snapshot {
+            state,
+            stats: ash_core::SessionStats::default(),
+            last_turn: None,
+        }
+    }
+
     fn test_state() -> AppState {
         AppState::new(
             Vec::new(),
@@ -1225,6 +1275,62 @@ mod tests {
             "mock".to_string(),
             PathBuf::from("/tmp/ash"),
         )
+    }
+
+    #[test]
+    fn whitespace_between_reads_does_not_add_rows_or_break_grouping() {
+        let mut state = test_state();
+        let read = |path: &str| {
+            ash_core::Item::ToolCall(ash_core::ToolCall {
+                id: ash_core::ToolCallId::from_provider(path),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": path}),
+                result: Ok("contents".into()),
+            })
+        };
+        state.commit_step(&ash_core::Step {
+            items: vec![
+                read("router.rs"),
+                ash_core::Item::Text("\n\n".into()),
+                read("api.rs"),
+            ],
+        });
+        let groups = crate::viewport::grouped_transcript(state.blocks.pending(), 79, false, None);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].buffer.area.height, 1);
+        assert_eq!(groups[0].source.len(), 2);
+    }
+
+    #[test]
+    fn whitespace_preview_is_removed_when_tools_start() {
+        let mut state = test_state();
+        state.text("\n\n");
+        state.tool_started(
+            ash_core::ToolCallId::from_provider("read"),
+            "read".into(),
+            serde_json::json!({"path": "api.rs"}),
+        );
+        assert_eq!(state.blocks.pending().len(), 1);
+    }
+
+    #[test]
+    fn streamed_indentation_survives_until_nonblank_text_arrives() {
+        let mut state = test_state();
+        state.text("    ");
+        state.text("let value = 1;\n");
+        state.tool_started(
+            ash_core::ToolCallId::from_provider("read"),
+            "read".into(),
+            serde_json::json!({"path": "api.rs"}),
+        );
+
+        let blocks = state.blocks.pending();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0].render(79, false),
+            crate::live_block::LiveBlock::assistant("    let value = 1;\n".into())
+                .render(79, false)
+        );
     }
 
     #[test]
@@ -1238,8 +1344,16 @@ mod tests {
         assert_eq!(state.blocks.pending().len(), 3);
         update_session(&mut state, SessionEvent::Retrying { turn_id });
         assert_eq!(state.blocks.pending().len(), 1);
-        assert!(state.reasoning_block_id.is_none());
-        assert!(state.assistant_block_id.is_none());
+        assert!(!state
+            .blocks
+            .pending()
+            .iter()
+            .any(crate::live_block::LiveBlock::is_running_reasoning));
+        assert!(!state
+            .blocks
+            .pending()
+            .iter()
+            .any(crate::live_block::LiveBlock::is_streaming_assistant));
         assert_eq!(state.current_turn_id(), Some(turn_id));
         state.text("new answer");
         assert_eq!(state.blocks.pending().len(), 2);
@@ -1256,7 +1370,7 @@ mod tests {
         let crate::menu::MenuView::Commands { items, .. } = state.menu.view() else {
             panic!("expected command completions");
         };
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 9);
     }
 
     #[test]
@@ -1296,13 +1410,13 @@ mod tests {
             root_id: first,
             session_id: first_child,
             name: "first".to_string(),
-            kind: SubagentUpdateKind::StateChanged(SubagentViewState::Running),
+            kind: subagent_state(SubagentViewState::Running),
         });
         state.update_subagent(SubagentUpdate {
             root_id: second,
             session_id: second_child,
             name: "second".to_string(),
-            kind: SubagentUpdateKind::StateChanged(SubagentViewState::Running),
+            kind: subagent_state(SubagentViewState::Running),
         });
 
         assert!(state.select_session(first, Conversation::new()));
@@ -1342,13 +1456,10 @@ mod tests {
         for session_id in [first, second] {
             state.update_subagent(update(
                 session_id,
-                SubagentUpdateKind::StateChanged(SubagentViewState::Running),
+                subagent_state(SubagentViewState::Running),
             ));
         }
-        state.update_subagent(update(
-            first,
-            SubagentUpdateKind::StateChanged(SubagentViewState::Idle),
-        ));
+        state.update_subagent(update(first, subagent_state(SubagentViewState::Idle)));
         assert_eq!(state.subagents.len(), 2);
         assert!(state
             .subagents
@@ -1376,9 +1487,7 @@ mod tests {
             kind,
         };
 
-        state.update_subagent(update(SubagentUpdateKind::StateChanged(
-            SubagentViewState::Running,
-        )));
+        state.update_subagent(update(subagent_state(SubagentViewState::Running)));
         state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
             turn_id,
         ))));
@@ -1397,6 +1506,183 @@ mod tests {
         assert_eq!(agent.active_turn, Some(turn_id));
         assert_eq!(agent.activity, activity);
         assert_eq!(agent.activity.completed_tool_calls, 1);
+    }
+
+    #[test]
+    fn child_stats_follow_session_snapshots_without_accumulating_finished_events() {
+        let root_id = SessionId::new();
+        let session_id = SessionId::new();
+        let mut state = test_state();
+        let update = |kind| SubagentUpdate {
+            root_id,
+            session_id,
+            name: "worker".into(),
+            kind,
+        };
+        let stats = ash_core::TurnStats {
+            input_tokens: 120,
+            output_tokens: 25,
+            generation_ms: 200,
+        };
+        for (index, result) in [
+            ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
+            ash_core::TurnResult::Cancelled,
+            ash_core::TurnResult::Failed("failure".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prior = index as u64;
+            let turn_id = TurnId::new();
+            state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
+                turn_id,
+            ))));
+            assert_eq!(
+                state.subagents[0].total_activity().stats.input_tokens,
+                prior * 120
+            );
+            let snapshot = SessionEvent::Activity {
+                turn_id,
+                activity: TurnActivity {
+                    stats,
+                    completed_tool_calls: 2,
+                },
+            };
+            for _ in 0..2 {
+                state.update_subagent(update(SubagentUpdateKind::Session(snapshot.clone())));
+            }
+            state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
+                turn_id,
+            ))));
+            assert_eq!(
+                state.subagents[0].total_activity().stats.input_tokens,
+                (prior + 1) * 120
+            );
+            assert_eq!(
+                state.subagents[0].total_activity().completed_tool_calls,
+                prior + 2
+            );
+            let mut turn = settled_turn(turn_id, "task");
+            let settled = Arc::make_mut(&mut turn);
+            settled.stats = stats;
+            settled.result = result;
+            settled.steps = vec![Arc::new(ash_core::Step {
+                items: vec![ash_core::Item::ToolCall(ash_core::ToolCall {
+                    id: ash_core::ToolCallId::from_provider("tool"),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    result: Ok(ash_core::ToolOutput::from("done")),
+                })],
+            })];
+            let finished = SessionEvent::Finished {
+                turn,
+                summary: None,
+            };
+            for _ in 0..2 {
+                state.update_subagent(update(SubagentUpdateKind::Session(finished.clone())));
+            }
+            // Finished events never mutate the authoritative session aggregate.
+            assert_eq!(
+                state.subagents[0].completed_activity.stats.input_tokens,
+                prior * 120
+            );
+            let authoritative = update(SubagentUpdateKind::Snapshot {
+                state: SubagentViewState::Idle,
+                stats: ash_core::SessionStats {
+                    turns: prior + 1,
+                    usage: ash_core::TurnStats {
+                        input_tokens: (prior + 1) * 120,
+                        output_tokens: (prior + 1) * 25,
+                        generation_ms: (prior + 1) * 200,
+                    },
+                    completed_tool_calls: prior + 1,
+                },
+                last_turn: Some(turn_id),
+            });
+            state.update_subagent(authoritative.clone());
+            // A late activity event cannot replace settled totals.
+            state.update_subagent(update(SubagentUpdateKind::Session(snapshot)));
+            let total = state.subagents[0].total_activity();
+            assert_eq!(total.stats.input_tokens, (prior + 1) * 120);
+            assert_eq!(total.stats.output_tokens, (prior + 1) * 25);
+            assert_eq!(total.stats.generation_ms, (prior + 1) * 200);
+            assert_eq!(total.completed_tool_calls, prior + 1);
+            state.sync_subagents(root_id, vec![authoritative]);
+            assert_eq!(state.subagents[0].total_activity(), total);
+        }
+        let previous = state.subagents[0].total_activity();
+        let discarded = TurnId::new();
+        state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
+            discarded,
+        ))));
+        state.update_subagent(update(SubagentUpdateKind::Session(
+            SessionEvent::Discarded {
+                turn_id: discarded,
+                error: None,
+            },
+        )));
+        assert_eq!(state.subagents[0].total_activity(), previous);
+        state.sync_subagents(root_id, Vec::new());
+        assert!(state.subagents.is_empty());
+    }
+
+    #[test]
+    fn session_snapshot_overtaking_finish_clears_live_stats_without_double_counting() {
+        let root_id = SessionId::new();
+        let session_id = SessionId::new();
+        let turn_id = TurnId::new();
+        let mut state = test_state();
+        let update = |kind| SubagentUpdate {
+            root_id,
+            session_id,
+            name: "restored".into(),
+            kind,
+        };
+        let stats = ash_core::SessionStats {
+            turns: 3,
+            usage: ash_core::TurnStats {
+                input_tokens: 900,
+                output_tokens: 60,
+                generation_ms: 500,
+            },
+            completed_tool_calls: 8,
+        };
+        let snapshot = |last_turn| {
+            update(SubagentUpdateKind::Snapshot {
+                state: SubagentViewState::Idle,
+                stats,
+                last_turn,
+            })
+        };
+        state.sync_subagents(root_id, vec![snapshot(None)]);
+        assert_eq!(state.subagents[0].total_activity().stats, stats.usage);
+        state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
+            turn_id,
+        ))));
+        state.update_subagent(update(SubagentUpdateKind::Session(
+            SessionEvent::Activity {
+                turn_id,
+                activity: TurnActivity {
+                    stats: stats.usage,
+                    completed_tool_calls: 1,
+                },
+            },
+        )));
+        state.update_subagent(update(SubagentUpdateKind::Snapshot {
+            state: SubagentViewState::Running,
+            stats,
+            last_turn: Some(turn_id),
+        }));
+        state.update_subagent(update(SubagentUpdateKind::Session(
+            SessionEvent::Finished {
+                turn: settled_turn(turn_id, "done"),
+                summary: None,
+            },
+        )));
+        assert_eq!(state.subagents[0].total_activity().stats, stats.usage);
+        assert_eq!(state.subagents[0].total_activity().completed_tool_calls, 8);
+        state.sync_subagents(root_id, vec![snapshot(Some(turn_id))]);
+        assert_eq!(state.subagents[0].total_activity().stats, stats.usage);
     }
 
     #[test]
@@ -1485,7 +1771,7 @@ mod tests {
         let stale = TurnId::new();
         state.track_turn(tracked);
         state.operation.start_turn();
-        let next_block_id = state.next_block_id;
+        let blocks = state.blocks.pending().len();
 
         let (plan, action) = update_session(
             &mut state,
@@ -1497,7 +1783,7 @@ mod tests {
 
         assert_eq!(plan, RenderPlan::None);
         assert_eq!(action, LoopAction::Continue);
-        assert_eq!(state.next_block_id, next_block_id);
+        assert_eq!(state.blocks.pending().len(), blocks);
         assert!(state.conversation.turns().is_empty());
     }
 
@@ -1539,8 +1825,10 @@ mod tests {
             },
         );
         assert_eq!(plan, RenderPlan::Commit);
-        assert_eq!(state.committed_steps, 1);
-        let next_block_id = state.next_block_id;
+        assert_eq!(state.turn.committed_steps, 1);
+        // Model the successful RenderPlan::Commit before receiving completion.
+        state.blocks.mark_all_committed();
+        let blocks = state.blocks.pending().len();
 
         let turn = Arc::new(ash_core::Turn {
             id,
@@ -1559,11 +1847,11 @@ mod tests {
 
         assert_eq!(plan, RenderPlan::Commit);
         assert_eq!(
-            state.next_block_id,
-            next_block_id + 1,
+            state.blocks.pending().len(),
+            blocks + 1,
             "only the footer is new"
         );
-        assert_eq!(state.committed_steps, 0);
+        assert_eq!(state.turn.committed_steps, 0);
     }
 
     #[test]
@@ -1631,7 +1919,7 @@ mod tests {
         let id = TurnId::new();
         state.queue_input(id, "question".to_string());
         update_session(&mut state, SessionEvent::Started(id));
-        let next_block_id = state.next_block_id;
+        let blocks = state.blocks.pending().len();
         let turn = Arc::new(ash_core::Turn {
             id,
             input: Input::user("question"),
@@ -1651,7 +1939,7 @@ mod tests {
         );
 
         assert_eq!(plan, RenderPlan::Commit);
-        assert_eq!(state.next_block_id, next_block_id + 2);
+        assert_eq!(state.blocks.pending().len(), blocks + 2);
     }
 
     #[test]
@@ -1705,7 +1993,7 @@ mod tests {
 
         assert_eq!(plan, RenderPlan::Redraw);
         assert!(state.input.text().is_empty());
-        assert_eq!(state.committed_steps, 0);
+        assert_eq!(state.turn.committed_steps, 0);
     }
 
     #[test]

@@ -1,76 +1,58 @@
 use std::collections::BTreeMap;
 
 use ash_core::{Item, ProtocolError, Step, StopReason};
-use reqwest::Client;
-use secrecy::ExposeSecret;
 use serde_json::{json, Value};
 
 use crate::{
     content_value, context_turns, image_data_url,
     pending_calls::{usage_event, PendingCall},
-    sse, text_tool_result, ProviderConfig,
+    sse, text_tool_result,
 };
-use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream};
+use ash_core::{ModelEvent, ModelRequest};
 
-const DEFAULT_BASE_URL: &str = "https://api.openai.com";
-
-pub struct CompletionsAdapter {
-    config: ProviderConfig,
-    client: Client,
-}
-
-impl CompletionsAdapter {
-    pub fn new(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            client: Client::new(),
+pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
+    let mut messages = Vec::new();
+    if let Some(system) = &req.system {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+    if let Some(summary) = req.context.summary() {
+        messages.push(json!({"role": "assistant", "content": summary}));
+    }
+    for (input, steps) in context_turns(&req.context) {
+        messages.push(json!({"role": "user", "content": chat_content(&input.content)}));
+        for step in steps {
+            push_step(&mut messages, step);
         }
     }
 
-    fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
-        let mut messages = Vec::new();
-        if let Some(system) = &req.system {
-            messages.push(json!({"role": "system", "content": system}));
-        }
-        if let Some(summary) = req.context.summary() {
-            messages.push(json!({"role": "assistant", "content": summary}));
-        }
-        for (input, steps) in context_turns(&req.context) {
-            messages.push(json!({"role": "user", "content": chat_content(&input.content)}));
-            for step in steps {
-                push_step(&mut messages, step);
-            }
-        }
-
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters_schema,
-                    }
-                })
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters_schema,
+                }
             })
-            .collect();
+        })
+        .collect();
 
-        let mut body = json!({
-            "model": req.model.as_str(),
-            "messages": messages,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        });
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
-        if let Some(max_tokens) = req.max_tokens {
-            body["max_tokens"] = json!(max_tokens);
-        }
-        Ok(body)
+    let mut body = json!({
+        "model": req.model.as_str(),
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
     }
+    if let Some(max_tokens) = req.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    Ok(body)
 }
 
 fn push_step(messages: &mut Vec<Value>, step: &Step) {
@@ -100,10 +82,7 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
     }
 
     let mut attachments = Vec::new();
-    for call in step.items.iter().filter_map(|item| match item {
-        Item::ToolCall(call) => Some(call),
-        Item::Text(_) | Item::Thought { .. } => None,
-    }) {
+    for call in step.tool_calls() {
         let (output, is_error) = match &call.result {
             Ok(output) => {
                 attachments.extend(output.attachments.iter());
@@ -151,22 +130,6 @@ fn chat_content(contents: &[ash_core::Content]) -> Value {
             }
         })
     })
-}
-
-impl ModelClient for CompletionsAdapter {
-    fn stream(&self, req: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let mut body = Self::build_request(&req)?;
-        self.config.model_config.apply(&mut body)?;
-        let request = self
-            .client
-            .post(format!(
-                "{}/v1/chat/completions",
-                self.config.base_url(DEFAULT_BASE_URL)
-            ))
-            .bearer_auth(self.config.api_key.expose_secret())
-            .json(&body);
-        Ok(sse::stream(request, CompletionsDecoder::default()))
-    }
 }
 
 #[derive(Default)]
@@ -267,9 +230,8 @@ impl sse::Decoder for CompletionsDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sse::Decoder, test_support, Protocol};
+    use crate::{sse::Decoder, test_support};
     use ash_core::{Content, Item, ToolCall, ToolCallId};
-    use secrecy::SecretString;
 
     #[test]
     fn aggregates_fragmented_tool_call() {
@@ -291,7 +253,7 @@ mod tests {
             vec![ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call_7"),
                 name: "bash".into(),
-                arguments: json!({"command": "pwd"}),
+                arguments: json!({"command": "pwd"}).to_string(),
             }]
         );
         assert_eq!(stop, Some(StopReason::EndTurn));
@@ -358,12 +320,6 @@ mod tests {
 
     #[test]
     fn includes_persisted_thoughts_in_chat_completion_history() {
-        let _adapter = CompletionsAdapter::new(ProviderConfig {
-            protocol: Protocol::Completions,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let request = test_support::request(vec![
             Item::Thought {
                 text: "private reasoning".into(),
@@ -372,7 +328,7 @@ mod tests {
             Item::Text("visible answer".into()),
         ]);
 
-        let body = CompletionsAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(body["messages"][1]["role"], "assistant");
         assert_eq!(body["messages"][1]["content"], "visible answer");
@@ -387,12 +343,6 @@ mod tests {
         // DeepSeek requires the `reasoning_content` of a tool-calling turn to be
         // echoed back verbatim in the next request; the assistant message then
         // carries both the thought and the tool calls together.
-        let _adapter = CompletionsAdapter::new(ProviderConfig {
-            protocol: Protocol::Completions,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let request = test_support::request(vec![
             Item::Thought {
                 text: "step reasoning".into(),
@@ -406,7 +356,7 @@ mod tests {
             }),
         ]);
 
-        let body = CompletionsAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         let message = &body["messages"][1];
         assert_eq!(message["role"], "assistant");
@@ -423,19 +373,13 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = CompletionsAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(body["messages"][2]["content"], "Error: permission denied");
     }
 
     #[test]
     fn sends_tool_images_after_all_chat_completion_tool_results() {
-        let _adapter = CompletionsAdapter::new(ProviderConfig {
-            protocol: Protocol::Completions,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let request = test_support::request(vec![
             test_support::tool_result("first", Ok(test_support::output("first", Vec::new()))),
             test_support::tool_result(
@@ -450,7 +394,7 @@ mod tests {
             ),
         ]);
 
-        let body = CompletionsAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(body["messages"][2]["role"], "tool");
         assert_eq!(body["messages"][3]["role"], "tool");

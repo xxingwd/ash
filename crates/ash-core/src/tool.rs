@@ -83,9 +83,17 @@ impl RepositoryInstruction {
     }
 }
 
+/// Durable acknowledgement selected by a tool, independent of its display text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolReceipt {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ToolReceipt>,
     pub attachments: Vec<Content>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed_tools: Vec<String>,
@@ -279,7 +287,8 @@ where
     Output: Into<ToolOutput> + Send + Sync + 'static,
 {
     validate_definition(name, description)?;
-    let schema = schemars::schema_for!(Args);
+    let mut schema = schemars::schema_for!(Args);
+    simplify_optional_types(&mut schema);
     let schema_value = serde_json::to_value(schema).map_err(|error| {
         ToolError::Execution(format!(
             "cannot serialize schema for tool '{name}': {error}"
@@ -294,6 +303,39 @@ where
         execute: f,
         _phantom: std::marker::PhantomData,
     }))
+}
+
+/// Some compatible providers misparse nullable type arrays. For an optional
+/// property, omission already expresses absence; keep runtime deserialization
+/// unchanged and simplify only a single concrete type paired with null.
+fn simplify_optional_types(schema: &mut schemars::Schema) {
+    schemars::transform::transform_subschemas(&mut simplify_optional_types, schema);
+    let required = schema.get("required").cloned().unwrap_or_default();
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for (name, property) in properties {
+        if required
+            .as_array()
+            .is_some_and(|required| required.iter().any(|field| field == name))
+        {
+            continue;
+        }
+        let Some(types) = property.get("type").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        if types.len() == 2 && types.iter().any(|kind| kind == "null") {
+            if let Some(kind) = types
+                .iter()
+                .find(|kind| kind.as_str().is_some_and(|s| s != "null"))
+            {
+                property["type"] = kind.clone();
+            }
+        }
+    }
 }
 
 fn validate_definition(name: &str, description: &str) -> Result<(), ToolError> {
@@ -350,6 +392,26 @@ mod tests {
     use super::*;
     use crate::SessionId;
 
+    #[test]
+    fn receipts_are_additive_to_the_tool_output_contract() {
+        let old = serde_json::json!({ "text": "done", "attachments": [] });
+        let mut output: ToolOutput = serde_json::from_value(old.clone()).unwrap();
+        assert!(output.receipt.is_none());
+        assert_eq!(serde_json::to_value(&output).unwrap(), old);
+        output.receipt = Some(ToolReceipt {
+            id: "receipt-1".into(),
+        });
+        insta::assert_json_snapshot!(output, @r#"
+        {
+          "text": "done",
+          "receipt": {
+            "id": "receipt-1"
+          },
+          "attachments": []
+        }
+        "#);
+    }
+
     #[tokio::test]
     async fn cancellation_wins_when_every_tool_branch_is_ready() {
         let cancellation = CancellationToken::new();
@@ -381,6 +443,84 @@ mod tests {
             empty_description,
             Err(ToolError::Execution(message)) if message == "tool description cannot be empty"
         ));
+    }
+
+    #[tokio::test]
+    async fn optional_tool_parameters_use_plain_types_without_changing_execution() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Args {
+            path: String,
+            limit: Option<std::num::NonZeroUsize>,
+        }
+        let tool = define_tool("read", "read", |_, args: Args| async move {
+            Ok(format!(
+                "{}:{}",
+                args.path,
+                args.limit.map_or(10, |n| n.get())
+            ))
+        })
+        .unwrap();
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["properties"]["limit"]["type"], "integer");
+        assert_eq!(schema["properties"]["limit"]["minimum"], 1);
+        assert_eq!(schema["required"], serde_json::json!(["path"]));
+        let context = ToolContext {
+            identity: SessionIdentity::root(SessionId::new()),
+            cancellation: CancellationToken::new(),
+            deadline: None,
+        };
+        for args in [
+            serde_json::json!({"path": "file"}),
+            serde_json::json!({"path": "file", "limit": null}),
+            serde_json::json!({"path": "file", "limit": 10}),
+        ] {
+            assert_eq!(
+                tool.execute(context.clone(), args).await.unwrap().text,
+                "file:10"
+            );
+        }
+        assert!(tool
+            .execute(context, serde_json::json!({"path": "file", "limit": 0}))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn simplifies_nested_optional_types_but_preserves_required_nullable_and_unions() {
+        let mut schema = schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "optional": {"type": ["null", "string"], "description": "directory"},
+                "required_nullable": {"type": ["integer", "null"]},
+                "union": {"type": ["string", "number", "null"]},
+                "only_null": {"type": "null"},
+                "entries": {"type": "array", "items": {
+                    "type": "object", "properties": {"flag": {"type": ["boolean", "null"]}}
+                }}
+            },
+            "required": ["required_nullable"],
+            "$defs": {"Nested": {"type": "object", "properties": {
+                "count": {"type": ["integer", "null"]}
+            }}},
+            "default": {"properties": {"literal": {"type": ["string", "null"]}}}
+        });
+        let original = schema.as_value().clone();
+        simplify_optional_types(&mut schema);
+        let schema = schema.as_value();
+        assert_eq!(schema["properties"]["optional"]["type"], "string");
+        assert_eq!(schema["properties"]["optional"]["description"], "directory");
+        assert_eq!(
+            schema["properties"]["entries"]["items"]["properties"]["flag"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            schema["$defs"]["Nested"]["properties"]["count"]["type"],
+            "integer"
+        );
+        for name in ["required_nullable", "union", "only_null"] {
+            assert_eq!(schema["properties"][name], original["properties"][name]);
+        }
+        assert_eq!(schema["default"], original["default"]);
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use ash_core::{ModelEvent, ProtocolError, ToolCallId};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub const fn usage_event(input_tokens: u64, output_tokens: u64) -> ModelEvent {
     ModelEvent::Usage {
@@ -14,8 +14,8 @@ pub const fn usage_event(input_tokens: u64, output_tokens: u64) -> ModelEvent {
 /// carry the id and name, and the arguments arrive as concatenated JSON
 /// fragments. This type stores the raw fragments and `finish` closes the
 /// call into a provider-neutral `ModelEvent` (empty arguments fall back to
-/// `{}`, a missing id falls back to a fresh `ToolCallId`, invalid JSON is a
-/// protocol error named after the provider).
+/// `{}` and a missing id falls back to a fresh `ToolCallId`). Arguments stay
+/// raw until tool execution so malformed JSON can become a tool error.
 #[derive(Default)]
 pub struct PendingCall {
     /// Provider tool-call id; `None` means the provider never sent one.
@@ -96,16 +96,12 @@ impl PendingCall {
             .ok_or_else(|| {
                 ProtocolError::InvalidResponse(format!("{protocol} tool call is missing a name"))
             })?;
-        let arguments = if self.arguments.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&self.arguments).map_err(|error| {
-                ProtocolError::InvalidResponse(format!(
-                    "invalid {protocol} tool arguments: {error}"
-                ))
-            })?
-        };
         let id = self.id.map(ToolCallId::from_provider).unwrap_or_default();
+        let arguments = if self.arguments.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            self.arguments
+        };
         Ok(ModelEvent::ToolCall {
             id,
             name,
@@ -139,7 +135,7 @@ mod tests {
                 arguments,
             } => {
                 assert_eq!(name, "read");
-                assert_eq!(arguments, json!({}));
+                assert_eq!(arguments, "{}");
                 assert!(!id.as_str().is_empty());
             }
             _ => panic!("expected a tool call event"),
@@ -160,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_preserves_provider_id_and_parses_arguments() {
+    fn finish_preserves_provider_id_and_raw_arguments() {
         let mut call = PendingCall::new("toolu_123", "bash");
         call.append_arguments("{\"command\":");
         call.append_arguments("\"pwd\"}");
@@ -175,24 +171,29 @@ mod tests {
             } => {
                 assert_eq!(id, ToolCallId::from_provider("toolu_123"));
                 assert_eq!(name, "bash");
-                assert_eq!(arguments, json!({"command": "pwd"}));
+                assert_eq!(arguments, r#"{"command":"pwd"}"#);
             }
             _ => panic!("expected a tool call event"),
         }
     }
 
     #[test]
-    fn finish_names_the_protocol_in_errors() {
+    fn malformed_arguments_pass_through_but_missing_names_remain_protocol_errors() {
         let mut invalid = PendingCall::new("id", "bash");
         invalid.append_arguments("{\"command\":");
         let invalid = invalid.finish("Anthropic");
 
         match invalid {
-            Err(ProtocolError::InvalidResponse(message)) => {
-                assert!(message.contains("Anthropic"));
-                assert!(message.contains("invalid Anthropic tool arguments"));
+            Ok(ModelEvent::ToolCall {
+                id,
+                name,
+                arguments,
+            }) => {
+                assert_eq!(id, ToolCallId::from_provider("id"));
+                assert_eq!(name, "bash");
+                assert_eq!(arguments, "{\"command\":");
             }
-            _ => panic!("expected an invalid response error"),
+            _ => panic!("expected a raw tool call"),
         }
 
         let unnamed = PendingCall::new("id", "").finish("Chat Completions");
@@ -217,7 +218,7 @@ mod tests {
             ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call_1"),
                 name: "read".to_string(),
-                arguments: json!({"path": "Cargo.toml"}),
+                arguments: json!({"path": "Cargo.toml"}).to_string(),
             }
         );
     }
@@ -241,7 +242,7 @@ mod tests {
             ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call_2"),
                 name: "write".to_string(),
-                arguments: json!({}),
+                arguments: json!({}).to_string(),
             }
         );
     }
@@ -258,7 +259,7 @@ mod tests {
             ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call_1"),
                 name: "read".to_string(),
-                arguments: json!({"path": "new"}),
+                arguments: json!({"path": "new"}).to_string(),
             }
         );
     }

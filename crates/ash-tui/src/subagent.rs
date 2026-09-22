@@ -8,7 +8,24 @@ pub struct SubagentView {
     pub name: String,
     pub state: SubagentViewState,
     pub activity: TurnActivity,
+    pub completed_activity: TurnActivity,
     pub active_turn: Option<TurnId>,
+}
+
+impl SubagentView {
+    /// UI totals: settled turns plus the current turn's replaceable snapshot.
+    pub fn total_activity(&self) -> TurnActivity {
+        TurnActivity {
+            stats: self
+                .completed_activity
+                .stats
+                .saturating_add(self.activity.stats),
+            completed_tool_calls: self
+                .completed_activity
+                .completed_tool_calls
+                .saturating_add(self.activity.completed_tool_calls),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +38,11 @@ pub struct SubagentUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentUpdateKind {
-    StateChanged(SubagentViewState),
+    Snapshot {
+        state: SubagentViewState,
+        stats: ash_core::SessionStats,
+        last_turn: Option<TurnId>,
+    },
     Session(SessionEvent),
     Removed,
 }

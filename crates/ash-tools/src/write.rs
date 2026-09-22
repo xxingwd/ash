@@ -53,7 +53,7 @@ async fn write_file(
     let requested = requested.to_string();
     let content = content.to_string();
     crate::path::ensure_running(&cancellation, deadline)?;
-    let path = workspace.path(&requested)?;
+    let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
         crate::path::ensure_running(&cancellation, deadline)?;
         path.atomic_write(content.as_bytes(), None, &cancellation, deadline)?;

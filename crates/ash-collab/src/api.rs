@@ -35,3 +35,67 @@ pub struct WaitArgs {
 pub struct ListArgs {
     pub agent_id: Option<SessionId>,
 }
+
+#[derive(Debug, Serialize)]
+pub struct AgentInfo {
+    #[serde(skip)]
+    pub id: SessionId,
+    pub agent: String,
+    pub parent: Option<String>,
+    pub profile: Option<String>,
+    pub state: &'static str,
+    pub unread: bool,
+    pub started: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreatedAgent {
+    #[serde(flatten)]
+    pub info: AgentInfo,
+    pub created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessageAccepted {
+    pub agent: String,
+    pub action: &'static str,
+    pub message_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Received {
+    pub agent: String,
+    pub result: Option<ReceivedMessage>,
+    pub state: &'static str,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReceivedMessage {
+    pub message_id: String,
+    pub sender: String,
+    pub source: crate::MessageSource,
+    pub message: String,
+    pub status: crate::ExecutionStatus,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Listing {
+    Agent(AgentInfo),
+    Children {
+        agent: String,
+        parent: Option<String>,
+        agents: Vec<AgentInfo>,
+        pending: Vec<NamedPendingWork>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct NamedPendingWork {
+    pub owner: String,
+    pub agent: String,
+    pub state: crate::PendingState,
+}

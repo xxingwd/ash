@@ -6,43 +6,6 @@ use serde_json::Value;
 use crate::scrollback::{sanitize_single_line, sanitize_terminal_text};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ToolKind {
-    Read,
-    Write,
-    Edit,
-    Glob,
-    Grep,
-    WebFetch,
-    Bash,
-    Skill,
-    Agent,
-    Message,
-    List,
-    Receive,
-    Other,
-}
-
-impl ToolKind {
-    fn from_name(name: &str) -> Self {
-        match name {
-            "read" => Self::Read,
-            "write" => Self::Write,
-            "edit" => Self::Edit,
-            "glob" => Self::Glob,
-            "grep" => Self::Grep,
-            "webfetch" => Self::WebFetch,
-            "bash" => Self::Bash,
-            "skill" => Self::Skill,
-            "agent" => Self::Agent,
-            "message" => Self::Message,
-            "list" => Self::List,
-            "receive" => Self::Receive,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolRenderer {
     Bash,
     Edit,
@@ -87,38 +50,57 @@ const GENERIC_SUMMARY: ToolDisplay =
 const GENERIC_EXPANDABLE: ToolDisplay =
     ToolDisplay::generic(OutputPresentation::Expandable, ToolGrouping::Collapsed);
 
-pub fn tool_display_for(name: &str) -> ToolDisplay {
-    match ToolKind::from_name(name) {
-        ToolKind::Bash => ToolDisplay {
-            renderer: ToolRenderer::Bash,
-            grouping: ToolGrouping::Never,
-        },
-        ToolKind::Edit => ToolDisplay {
-            renderer: ToolRenderer::Edit,
-            grouping: ToolGrouping::Never,
-        },
-        ToolKind::Write => ToolDisplay {
-            renderer: ToolRenderer::Write,
-            grouping: ToolGrouping::Never,
-        },
-        ToolKind::Read => ToolDisplay::generic(OutputPresentation::Omitted, ToolGrouping::Always),
-        ToolKind::Glob | ToolKind::Grep | ToolKind::WebFetch => GENERIC_SUMMARY,
-        ToolKind::Skill
-        | ToolKind::Agent
-        | ToolKind::Message
-        | ToolKind::List
-        | ToolKind::Receive => GENERIC_EXPANDABLE,
-        ToolKind::Other => GENERIC_PREVIEW,
+struct ToolSpec {
+    display: ToolDisplay,
+    detail: fn(&Value) -> String,
+}
+
+impl ToolSpec {
+    const fn new(display: ToolDisplay, detail: fn(&Value) -> String) -> Self {
+        Self { display, detail }
     }
 }
 
+fn tool_spec(name: &str) -> ToolSpec {
+    let standalone = |renderer| ToolDisplay {
+        renderer,
+        grouping: ToolGrouping::Never,
+    };
+    match name {
+        "bash" => ToolSpec::new(standalone(ToolRenderer::Bash), |args| {
+            string_argument(args, "command")
+        }),
+        "edit" => ToolSpec::new(standalone(ToolRenderer::Edit), raw_path_argument),
+        "write" => ToolSpec::new(standalone(ToolRenderer::Write), raw_path_argument),
+        "read" => ToolSpec::new(
+            ToolDisplay::generic(OutputPresentation::Omitted, ToolGrouping::Always),
+            short_path_argument,
+        ),
+        "glob" | "grep" => ToolSpec::new(GENERIC_SUMMARY, |args| string_argument(args, "pattern")),
+        "webfetch" => ToolSpec::new(GENERIC_SUMMARY, url_argument),
+        "skill" => ToolSpec::new(GENERIC_EXPANDABLE, |args| string_argument(args, "name")),
+        "agent" => ToolSpec::new(GENERIC_EXPANDABLE, |args| {
+            args.get("profile")
+                .map_or_else(|| "default".into(), |_| string_argument(args, "profile"))
+        }),
+        "message" | "list" | "receive" => {
+            ToolSpec::new(GENERIC_EXPANDABLE, |args| string_argument(args, "agent"))
+        }
+        _ => ToolSpec::new(GENERIC_PREVIEW, |_| String::new()),
+    }
+}
+
+pub fn tool_display_for(name: &str) -> ToolDisplay {
+    tool_spec(name).display
+}
+
 pub fn tool_display_for_result(name: &str, is_error: bool) -> ToolDisplay {
-    match ToolKind::from_name(name) {
-        // A failed command keeps the highlighted command line; the error
-        // only recolors the title, it does not change the presentation.
-        ToolKind::Bash => tool_display_for(name),
-        _ if is_error => GENERIC_PREVIEW,
-        _ => tool_display_for(name),
+    let display = tool_display_for(name);
+    // Failed Bash commands retain the highlighted command line.
+    if is_error && display.renderer != ToolRenderer::Bash {
+        GENERIC_PREVIEW
+    } else {
+        display
     }
 }
 
@@ -126,7 +108,7 @@ pub fn tool_display_for_result(name: &str, is_error: bool) -> ToolDisplay {
 /// name; presentation (label casing, state colors) happens at the render
 /// layer.
 pub fn tool_call_summary(name: &str, arguments: &Value) -> (String, String) {
-    (name.to_string(), tool_detail(name, arguments))
+    (name.to_string(), (tool_spec(name).detail)(arguments))
 }
 
 /// Consecutive same-name tools join a group only when this tool's display
@@ -147,25 +129,6 @@ pub fn grouped_tool_summary(name: &str, details: &[String]) -> (String, String) 
         .filter(|detail| seen.insert(*detail))
         .collect::<Vec<_>>();
     (name.to_string(), unique.join(", "))
-}
-
-fn tool_detail(name: &str, arguments: &Value) -> String {
-    match ToolKind::from_name(name) {
-        ToolKind::Read => short_path_argument(arguments),
-        ToolKind::Write | ToolKind::Edit => raw_path_argument(arguments),
-        ToolKind::Glob | ToolKind::Grep => string_argument(arguments, "pattern"),
-        ToolKind::WebFetch => url_argument(arguments),
-        ToolKind::Bash => string_argument(arguments, "command"),
-        ToolKind::Skill => string_argument(arguments, "name"),
-        ToolKind::Agent => arguments.get("profile").map_or_else(
-            || "default".into(),
-            |_| string_argument(arguments, "profile"),
-        ),
-        ToolKind::Message | ToolKind::List | ToolKind::Receive => {
-            string_argument(arguments, "agent")
-        }
-        ToolKind::Other => String::new(),
-    }
 }
 
 fn raw_path_argument(arguments: &Value) -> String {

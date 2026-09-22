@@ -1,4 +1,4 @@
-use std::{fmt, io, time::Instant};
+use std::{io, time::Instant};
 
 use ash_core::{Item, Step, ToolCallId, Turn, TurnId, TurnResult};
 use crossterm::terminal;
@@ -61,48 +61,46 @@ impl StatusState {
 
 #[derive(Debug, Default)]
 pub(crate) struct BlockStore {
-    blocks: Vec<LiveBlock>,
-    committed_len: usize,
+    committed: Vec<LiveBlock>,
+    pending: Vec<LiveBlock>,
 }
 
 impl BlockStore {
     fn clear(&mut self) {
-        self.blocks.clear();
-        self.committed_len = 0;
+        self.committed.clear();
+        self.pending.clear();
     }
 
-    const fn committed_is_empty(&self) -> bool {
-        self.committed_len == 0
+    fn committed_is_empty(&self) -> bool {
+        self.committed.is_empty()
     }
 
     pub(crate) fn pending(&self) -> &[LiveBlock] {
-        &self.blocks[self.committed_len..]
+        &self.pending
     }
 
     fn pending_mut(&mut self) -> &mut [LiveBlock] {
-        &mut self.blocks[self.committed_len..]
+        &mut self.pending
     }
 
     fn pending_is_empty(&self) -> bool {
-        self.committed_len == self.blocks.len()
+        self.pending.is_empty()
     }
 
     fn push_pending(&mut self, block: LiveBlock) {
-        self.blocks.push(block);
+        self.pending.push(block);
     }
 
     fn pending_position(&self, predicate: impl FnMut(&LiveBlock) -> bool) -> Option<usize> {
-        self.pending().iter().position(predicate)
+        self.pending.iter().position(predicate)
     }
 
     fn remove_pending(&mut self, position: usize) {
-        self.blocks.remove(self.committed_len + position);
+        self.pending.remove(position);
     }
 
     fn retain_pending(&mut self, predicate: impl FnMut(&LiveBlock) -> bool) {
-        let mut pending = self.blocks.split_off(self.committed_len);
-        pending.retain(predicate);
-        self.blocks.extend(pending);
+        self.pending.retain(predicate);
     }
 
     fn remove_streamed_turn(&mut self, current: Option<TurnId>, canonical: TurnId) {
@@ -113,46 +111,25 @@ impl BlockStore {
     }
 
     fn remove_turn(&mut self, turn_id: TurnId) {
-        let removed_committed = self.blocks[..self.committed_len]
-            .iter()
-            .filter(|block| block.belongs_to_turn(turn_id))
-            .count();
-        self.blocks.retain(|block| !block.belongs_to_turn(turn_id));
-        self.committed_len -= removed_committed;
+        self.committed
+            .retain(|block| !block.belongs_to_turn(turn_id));
+        self.pending.retain(|block| !block.belongs_to_turn(turn_id));
     }
 
     fn take_pending(&mut self) -> Vec<LiveBlock> {
-        self.blocks.split_off(self.committed_len)
+        std::mem::take(&mut self.pending)
     }
 
-    fn finish_commit(&mut self, pending: Vec<LiveBlock>, inserted: usize) {
-        let inserted = inserted.min(pending.len());
-        self.blocks.extend(pending);
-        self.committed_len += inserted;
-    }
-
-    fn mark_all_committed(&mut self) {
-        self.committed_len = self.blocks.len();
+    pub(crate) fn mark_all_committed(&mut self) {
+        self.committed.append(&mut self.pending);
     }
 
     fn take_committed(&mut self) -> Vec<LiveBlock> {
-        let pending = self.blocks.split_off(self.committed_len);
-        self.committed_len = 0;
-        std::mem::replace(&mut self.blocks, pending)
+        std::mem::take(&mut self.committed)
     }
 
-    fn rebuild_succeeded(&mut self, mut committed: Vec<LiveBlock>) {
-        let committed_len = committed.len();
-        committed.append(&mut self.blocks);
-        self.blocks = committed;
-        self.committed_len = committed_len;
-    }
-
-    fn rebuild_failed(&mut self, committed: Vec<LiveBlock>, inserted: usize) {
-        let mut remaining = committed.into_iter().skip(inserted).collect::<Vec<_>>();
-        self.committed_len = remaining.len();
-        remaining.append(&mut self.blocks);
-        self.blocks = remaining;
+    fn restore_committed(&mut self, committed: Vec<LiveBlock>) {
+        self.committed = committed;
     }
 }
 
@@ -184,8 +161,7 @@ impl AppState {
     }
 
     fn enqueue_welcome(&mut self) {
-        let id = self.allocate_block_id();
-        self.push_block(LiveBlock::welcome(id, self.working_dir.clone()));
+        self.push_block(LiveBlock::welcome(self.working_dir.clone()));
     }
 
     pub fn command_output(&mut self, message: &str) -> RenderPlan {
@@ -242,11 +218,11 @@ impl AppState {
             self.push_history_block(HistoryBlock::info(summary));
         }
         for turn in self.conversation.turns().to_vec() {
-            self.current_turn_id = Some(turn.id);
+            self.turn.id = Some(turn.id);
             self.push_turn(&turn, true);
             self.push_history_block(restored_turn_footer(&turn));
         }
-        self.current_turn_id = None;
+        self.turn.id = None;
         self.blocks.mark_all_committed();
         RenderPlan::Rebuild
     }
@@ -262,7 +238,7 @@ impl TerminalUi {
         self.title.update(
             state.session_title.as_deref(),
             &project,
-            state.operation.shows_activity() || state.title_pending,
+            state.operation.shows_activity(),
         )
     }
 
@@ -293,22 +269,22 @@ impl TerminalUi {
 
 impl AppState {
     pub const fn current_turn_id(&self) -> Option<TurnId> {
-        self.current_turn_id
+        self.turn.id
     }
 
     pub const fn track_turn(&mut self, turn_id: TurnId) {
-        self.current_turn_id = Some(turn_id);
+        self.turn.id = Some(turn_id);
     }
 
     pub fn commit_input(&mut self, turn_id: TurnId, input: &str) -> RenderPlan {
-        self.current_turn_id = Some(turn_id);
+        self.turn.id = Some(turn_id);
         self.scroll_top = None;
         self.commit_user_message(input)
     }
 
     pub fn commit_exit(&mut self, input: &str) {
         self.finish_live_output();
-        self.current_turn_id = None;
+        self.turn.id = None;
         let _ = self.commit_user_message(input);
     }
 
@@ -330,20 +306,18 @@ impl AppState {
         if source.is_empty() {
             return;
         }
-        let id = self.assistant_block_id.unwrap_or_else(|| {
-            self.finish_reasoning();
-            let id = self.allocate_block_id();
-            self.push_block(LiveBlock::assistant(id, String::new()));
-            self.assistant_block_id = Some(id);
-            id
-        });
         if let Some(block) = self
             .blocks
             .pending_mut()
             .iter_mut()
-            .find(|block| block.id() == id)
+            .find(|block| block.is_streaming_assistant())
         {
             block.append_markdown_source(source);
+        } else {
+            self.finish_reasoning();
+            let mut block = LiveBlock::assistant(String::new());
+            block.append_markdown_source(source);
+            self.push_block(block);
         }
     }
 
@@ -366,19 +340,17 @@ impl AppState {
     /// thinking blocks before text output, so no late-reasoning handling is
     /// needed here.
     pub fn thinking(&mut self, text: &str) -> RenderPlan {
-        let id = self.reasoning_block_id.unwrap_or_else(|| {
-            let id = self.allocate_block_id();
-            self.push_block(LiveBlock::reasoning(id));
-            self.reasoning_block_id = Some(id);
-            id
-        });
         if let Some(block) = self
             .blocks
             .pending_mut()
             .iter_mut()
-            .find(|block| block.id() == id)
+            .find(|block| block.is_running_reasoning())
         {
             block.append_reasoning_source(text);
+        } else {
+            let mut block = LiveBlock::reasoning();
+            block.append_reasoning_source(text);
+            self.push_block(block);
         }
         if delta_completes_line(text) {
             RenderPlan::Redraw
@@ -389,8 +361,7 @@ impl AppState {
 
     pub fn tool_started(&mut self, id: ToolCallId, name: String, arguments: Value) -> RenderPlan {
         self.finish_live_output();
-        let block_id = self.allocate_block_id();
-        self.push_block(LiveBlock::running_tool(block_id, id, name, arguments));
+        self.push_block(LiveBlock::running_tool(id, name, arguments));
         RenderPlan::Redraw
     }
 
@@ -406,7 +377,7 @@ impl AppState {
 
     pub fn discard_turn(&mut self, turn_id: TurnId) -> RenderPlan {
         self.finish_live_output();
-        let plan = if self.committed_steps == 0 {
+        let plan = if self.turn.committed_steps == 0 {
             self.blocks.remove_turn(turn_id);
             RenderPlan::Rebuild
         } else {
@@ -421,27 +392,23 @@ impl AppState {
 
     /// Discard unfinished streamed output after the user cancels.
     pub fn prepare_cancellation(&mut self) {
-        self.reasoning_block_id = None;
-        if let Some(turn_id) = self.current_turn_id {
+        if let Some(turn_id) = self.turn.id {
             self.blocks
                 .retain_pending(|block| !block.is_unfinished_response_for_turn(turn_id));
         }
-        self.assistant_block_id = None;
     }
 
     pub fn reset_response(&mut self) -> RenderPlan {
-        if let Some(turn_id) = self.current_turn_id {
+        if let Some(turn_id) = self.turn.id {
             self.blocks.remove_streamed_turn(Some(turn_id), turn_id);
         }
-        self.reasoning_block_id = None;
-        self.assistant_block_id = None;
         RenderPlan::Redraw
     }
 
     pub fn error(&mut self, error: &str) -> RenderPlan {
         self.finish_live_output();
         self.push_history_block(HistoryBlock::error(error));
-        if self.current_turn_id.is_some() {
+        if self.turn.id.is_some() {
             RenderPlan::Redraw
         } else {
             RenderPlan::Commit
@@ -451,12 +418,11 @@ impl AppState {
     /// Replace the current preview with one durable step and move it into scrollback.
     pub fn commit_step(&mut self, step: &Step) -> RenderPlan {
         self.finish_live_output();
-        if let Some(turn_id) = self.current_turn_id {
+        if let Some(turn_id) = self.turn.id {
             self.blocks.remove_streamed_turn(Some(turn_id), turn_id);
         }
-        self.assistant_block_id = None;
         self.push_step(step);
-        self.committed_steps += 1;
+        self.turn.committed_steps += 1;
         RenderPlan::Commit
     }
 
@@ -465,15 +431,12 @@ impl AppState {
         self.finish_live_output();
         let elapsed_seconds = self.status.elapsed_seconds();
         let footer = turn_footer(turn, elapsed_seconds);
-        self.blocks
-            .remove_streamed_turn(self.current_turn_id, turn.id);
-        self.assistant_block_id = None;
-        for step in turn.steps.iter().skip(self.committed_steps) {
+        self.blocks.remove_streamed_turn(self.turn.id, turn.id);
+        for step in turn.steps.iter().skip(self.turn.committed_steps) {
             self.push_step(step);
         }
         self.push_history_block(footer);
-        self.current_turn_id = None;
-        self.committed_steps = 0;
+        self.turn = Default::default();
         RenderPlan::Commit
     }
 }
@@ -538,7 +501,7 @@ impl AppState {
 impl TerminalUi {
     pub fn leave(&mut self, state: &mut AppState) -> io::Result<()> {
         state.finish_live_output();
-        state.current_turn_id = None;
+        state.turn.id = None;
         self.commit_transcript_to_scrollback(state)?;
         self.surface.leave_screen()
     }
@@ -547,23 +510,21 @@ impl TerminalUi {
 impl AppState {
     fn finish_live_output(&mut self) {
         self.finish_reasoning();
-        if let Some(id) = self.assistant_block_id.take() {
-            if let Some(block) = self
-                .blocks
-                .pending_mut()
-                .iter_mut()
-                .find(|block| block.id() == id)
-            {
-                block.finalize_markdown();
+        if let Some(position) = self
+            .blocks
+            .pending_position(LiveBlock::is_streaming_assistant)
+        {
+            if !self.blocks.pending_mut()[position].finalize_markdown() {
+                self.blocks.remove_pending(position);
             }
         }
     }
 
     fn finish_reasoning(&mut self) {
-        let Some(id) = self.reasoning_block_id.take() else {
-            return;
-        };
-        let Some(position) = self.blocks.pending_position(|block| block.id() == id) else {
+        let Some(position) = self
+            .blocks
+            .pending_position(LiveBlock::is_running_reasoning)
+        else {
             return;
         };
         if !self.blocks.pending_mut()[position].finish_reasoning() {
@@ -573,10 +534,7 @@ impl AppState {
 
     fn reset_turn_state(&mut self) {
         self.status.reset();
-        self.current_turn_id = None;
-        self.committed_steps = 0;
-        self.reasoning_block_id = None;
-        self.assistant_block_id = None;
+        self.turn = Default::default();
     }
 }
 
@@ -609,7 +567,7 @@ impl TerminalUi {
             // Shrink the live viewport before inserting history so committed rows remain visible
             // directly above the composer instead of disappearing above a full-screen viewport.
             terminal.render_viewport(state, width, height)?;
-            let inserted = insert_history_blocks(
+            insert_history_blocks(
                 &mut terminal.surface,
                 &pending,
                 render_width,
@@ -617,18 +575,12 @@ impl TerminalUi {
                 &state.working_dir,
             )?;
             terminal.render_viewport(state, width, height)?;
-            Ok(inserted)
+            Ok(())
         });
-        match &result {
-            Ok(inserted) => state.blocks.finish_commit(pending, *inserted),
-            Err(error) => {
-                // Blocks written to the terminal before the failure stay
-                // committed; only the untouched remainder stays pending so a
-                // retry never re-renders them.
-                state.blocks.finish_commit(pending, inserted_blocks(error));
-            }
-        }
-        result.map(|_| ())
+        state.blocks.pending = pending;
+        result?;
+        state.blocks.mark_all_committed();
+        Ok(())
     }
 
     fn rebuild_scrollback_at(
@@ -643,7 +595,7 @@ impl TerminalUi {
         let result = self.synchronized(|terminal| {
             terminal.surface.reset()?;
             terminal.render_viewport(state, width, height)?;
-            let inserted = insert_history_blocks(
+            insert_history_blocks(
                 &mut terminal.surface,
                 &committed,
                 render_width,
@@ -651,20 +603,10 @@ impl TerminalUi {
                 &state.working_dir,
             )?;
             terminal.render_viewport(state, width, height)?;
-            Ok(inserted)
+            Ok(())
         });
-        match &result {
-            Ok(_) => state.blocks.rebuild_succeeded(committed),
-            Err(error) => {
-                // Blocks already written to the terminal before the failure are
-                // not restored, otherwise the next commit would render them a
-                // second time.
-                state
-                    .blocks
-                    .rebuild_failed(committed, inserted_blocks(error));
-            }
-        }
-        result.map(|_| ())
+        state.blocks.restore_committed(committed);
+        result
     }
 
     fn scroll_up(
@@ -716,35 +658,24 @@ impl TerminalUi {
 }
 
 impl AppState {
-    const fn allocate_block_id(&mut self) -> u64 {
-        let id = self.next_block_id;
-        self.next_block_id = self.next_block_id.saturating_add(1);
-        id
-    }
-
     fn push_block(&mut self, block: LiveBlock) {
-        self.blocks
-            .push_pending(block.with_turn(self.current_turn_id));
+        self.blocks.push_pending(block.with_turn(self.turn.id));
     }
 
     fn push_history_block(&mut self, block: HistoryBlock) {
-        let id = self.allocate_block_id();
-        self.push_block(LiveBlock::history(id, block));
+        self.push_block(LiveBlock::history(block));
     }
 
     fn push_assistant_block(&mut self, source: String) {
-        let id = self.allocate_block_id();
-        self.push_block(LiveBlock::assistant(id, source));
+        self.push_block(LiveBlock::assistant(source));
     }
 
     fn push_thought_block(&mut self, source: String, elapsed_seconds: u64) {
-        let id = self.allocate_block_id();
-        self.push_block(LiveBlock::thought(id, source, elapsed_seconds));
+        self.push_block(LiveBlock::thought(source, elapsed_seconds));
     }
 
     fn push_tool_block(&mut self, name: String, arguments: Value, output: String, is_error: bool) {
-        let id = self.allocate_block_id();
-        self.push_block(LiveBlock::tool(id, name, arguments, output, is_error));
+        self.push_block(LiveBlock::tool(name, arguments, output, is_error));
     }
 
     /// Project one settled turn. Live input has already been committed by the
@@ -761,13 +692,13 @@ impl AppState {
     fn push_step(&mut self, step: &Step) {
         for item in &step.items {
             match item {
-                Item::Text(text) if !text.is_empty() => {
+                Item::Text(text) if !text.trim().is_empty() => {
                     self.push_assistant_block(text.clone());
                 }
                 Item::Thought {
                     text,
                     elapsed_seconds,
-                } if !text.is_empty() => {
+                } if !text.trim().is_empty() => {
                     self.push_thought_block(text.clone(), *elapsed_seconds);
                 }
                 Item::ToolCall(call) => {
@@ -792,68 +723,23 @@ impl AppState {
     }
 }
 
-/// Number of blocks that were rendered into the terminal before the first
-/// failure. Carried inside the error so a partial insert can roll back only
-/// the blocks that were never written.
-#[derive(Debug)]
-struct PartialInsert {
-    inserted: usize,
-    source: io::Error,
-}
-
-impl fmt::Display for PartialInsert {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "failed after inserting {} of {} history blocks",
-            self.inserted, self.source
-        )
-    }
-}
-
-impl std::error::Error for PartialInsert {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-impl From<PartialInsert> for io::Error {
-    fn from(partial: PartialInsert) -> Self {
-        Self::new(partial.source.kind(), partial)
-    }
-}
-
-fn inserted_blocks(error: &io::Error) -> usize {
-    error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<PartialInsert>())
-        .map_or(0, |partial| partial.inserted)
-}
-
-/// Inserts the blocks into the terminal surface, returning the number of
-/// source blocks physically written. Consecutive silent tools of the same
-/// name collapse into one inserted row; a failure still reports the
-/// source-block count so a retry never re-renders already-written history.
+/// Insert grouped history; terminal failures terminate the UI.
 fn insert_history_blocks(
     surface: &mut InlineScreen,
     blocks: &[LiveBlock],
     render_width: u16,
     tools_expanded: bool,
     working_dir: &std::path::Path,
-) -> io::Result<usize> {
-    let mut inserted = 0;
+) -> io::Result<()> {
     for group in
         viewport::grouped_transcript(blocks, render_width, tools_expanded, Some(working_dir))
     {
-        if let Err(source) = surface.insert_buffer(&group.buffer, 1) {
-            return Err(PartialInsert { inserted, source }.into());
-        }
-        inserted += group.source.len();
+        surface.insert_buffer(&group.buffer, 1)?;
         for block in group.source {
             block.clear_render_cache();
         }
     }
-    Ok(inserted)
+    Ok(())
 }
 
 const fn normalize_scroll_top(scroll_top: &mut Option<u16>, rendered_top: u16) {
@@ -911,75 +797,42 @@ mod tests {
     }
 
     #[test]
-    fn block_store_preserves_the_unwritten_suffix_after_a_partial_commit() {
-        let mut blocks = BlockStore::default();
-        let first = LiveBlock::history(1, HistoryBlock::info("first"));
-        let second = LiveBlock::history(2, HistoryBlock::info("second"));
-        blocks.push_pending(first);
-        blocks.push_pending(second);
-
-        let pending = blocks.take_pending();
-        blocks.finish_commit(pending, 1);
-
-        assert_eq!(blocks.committed_len, 1);
-        assert_eq!(blocks.blocks.len(), 2);
-        assert_eq!(blocks.blocks[0].id(), 1);
-        assert_eq!(blocks.pending()[0].id(), 2);
-    }
-
-    #[test]
     fn block_store_rebuild_success_preserves_pending_suffix() {
         let mut blocks = BlockStore::default();
-        blocks.push_pending(LiveBlock::history(1, HistoryBlock::info("committed")));
-        let pending = blocks.take_pending();
-        blocks.finish_commit(pending, 1);
-        blocks.push_pending(LiveBlock::history(2, HistoryBlock::info("pending")));
+        blocks.push_pending(LiveBlock::history(HistoryBlock::info("committed")));
+        blocks.mark_all_committed();
+        blocks.push_pending(LiveBlock::history(HistoryBlock::info("pending")));
 
         let committed = blocks.take_committed();
-        blocks.rebuild_succeeded(committed);
+        blocks.restore_committed(committed);
 
-        assert_eq!(blocks.committed_len, 1);
-        assert_eq!(blocks.blocks.len(), 2);
-        assert_eq!(blocks.pending()[0].id(), 2);
-    }
-
-    #[test]
-    fn block_store_rebuild_failure_preserves_unwritten_suffix_and_pending() {
-        let mut blocks = BlockStore::default();
-        for id in [1, 2] {
-            blocks.push_pending(LiveBlock::history(id, HistoryBlock::info("committed")));
-        }
-        let pending = blocks.take_pending();
-        blocks.finish_commit(pending, 2);
-        blocks.push_pending(LiveBlock::history(3, HistoryBlock::info("pending")));
-
-        let committed = blocks.take_committed();
-        blocks.rebuild_failed(committed, 1);
-
-        assert_eq!(blocks.committed_len, 1);
-        assert!(blocks.committed_len <= blocks.blocks.len());
-        assert_eq!(blocks.blocks[0].id(), 2);
-        assert_eq!(blocks.pending()[0].id(), 3);
+        assert_eq!(blocks.committed.len(), 1);
+        assert_eq!(blocks.pending.len(), 1);
+        assert_eq!(
+            blocks.pending()[0].render(80, false),
+            LiveBlock::history(HistoryBlock::info("pending")).render(80, false)
+        );
     }
 
     #[test]
     fn block_store_removes_a_turn_from_committed_and_pending_blocks() {
         let mut blocks = BlockStore::default();
         blocks.push_pending(
-            LiveBlock::history(1, HistoryBlock::user("question")).with_turn(Some(test_turn(7))),
+            LiveBlock::history(HistoryBlock::user("question")).with_turn(Some(test_turn(7))),
         );
-        let pending = blocks.take_pending();
-        blocks.finish_commit(pending, 1);
-        blocks.push_pending(
-            LiveBlock::assistant(2, "answer".to_string()).with_turn(Some(test_turn(7))),
-        );
-        blocks.push_pending(LiveBlock::history(3, HistoryBlock::info("status")));
+        blocks.mark_all_committed();
+        blocks
+            .push_pending(LiveBlock::assistant("answer".to_string()).with_turn(Some(test_turn(7))));
+        blocks.push_pending(LiveBlock::history(HistoryBlock::info("status")));
 
         blocks.remove_turn(test_turn(7));
 
-        assert_eq!(blocks.committed_len, 0);
+        assert!(blocks.committed_is_empty());
         assert_eq!(blocks.pending().len(), 1);
-        assert_eq!(blocks.pending()[0].id(), 3);
+        assert_eq!(
+            blocks.pending()[0].render(80, false),
+            LiveBlock::history(HistoryBlock::info("status")).render(80, false)
+        );
     }
 
     #[test]
@@ -1004,14 +857,14 @@ mod tests {
 
     #[test]
     fn cancellation_keeps_finalized_text_until_the_turn_settles() {
-        let mut text = LiveBlock::assistant(1, String::new()).with_turn(Some(test_turn(7)));
+        let mut text = LiveBlock::assistant(String::new()).with_turn(Some(test_turn(7)));
         assert!(text.append_markdown_source("Inspecting before the tool call."));
         text.finalize_markdown();
 
         assert!(!text.is_unfinished_response_for_turn(test_turn(7)));
 
         let prompt =
-            LiveBlock::history(2, HistoryBlock::user("inspect")).with_turn(Some(test_turn(7)));
+            LiveBlock::history(HistoryBlock::user("inspect")).with_turn(Some(test_turn(7)));
         assert!(!prompt.is_unfinished_response_for_turn(test_turn(7)));
     }
 
@@ -1019,7 +872,6 @@ mod tests {
     fn cancellation_removes_a_running_tool_until_it_has_a_result() {
         let call_id = ToolCallId::from_provider("call-1");
         let mut tool = LiveBlock::running_tool(
-            1,
             call_id.clone(),
             "bash".to_string(),
             serde_json::json!({"command": "sleep 10"}),

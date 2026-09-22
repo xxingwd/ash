@@ -13,7 +13,7 @@ use ash_core::{ToolCallId, TurnId};
 
 use crate::{
     history_block::HistoryBlock,
-    markdown::{render_markdown, RenderedLine, StreamingMarkdownCache},
+    markdown::{combined_lines, is_blank, render_markdown, StreamingMarkdownCache},
     scrollback::sanitize_terminal_text,
     tool_display::{tool_call_summary, tool_display_for, OutputPresentation, ToolRenderer},
     welcome_card::{welcome_card, WelcomeLine, WelcomeStyle},
@@ -25,7 +25,6 @@ const BULLET_PREFIX_COLUMNS: u16 = 2;
 /// A complete transcript entry retained by Ash and re-rendered after updates.
 #[derive(Clone, Debug)]
 pub struct LiveBlock {
-    id: u64,
     turn_id: Option<TurnId>,
     kind: LiveBlockKind,
     cache: RefCell<Option<RenderCache>>,
@@ -73,82 +72,55 @@ enum ToolState {
 }
 
 impl LiveBlock {
-    pub(crate) const fn welcome(id: u64, working_dir: PathBuf) -> Self {
-        Self::new(id, LiveBlockKind::Welcome(working_dir))
+    pub(crate) const fn welcome(working_dir: PathBuf) -> Self {
+        Self::new(LiveBlockKind::Welcome(working_dir))
     }
 
-    pub(crate) const fn history(id: u64, block: HistoryBlock) -> Self {
-        Self::new(id, LiveBlockKind::History(block))
+    pub(crate) const fn history(block: HistoryBlock) -> Self {
+        Self::new(LiveBlockKind::History(block))
     }
 
-    pub(crate) const fn assistant(id: u64, source: String) -> Self {
-        Self::new(
-            id,
-            LiveBlockKind::Assistant {
-                source,
-                streaming: false,
+    pub(crate) const fn assistant(source: String) -> Self {
+        Self::new(LiveBlockKind::Assistant {
+            source,
+            streaming: false,
+        })
+    }
+
+    pub(crate) const fn thought(source: String, elapsed_seconds: u64) -> Self {
+        Self::new(LiveBlockKind::Reasoning {
+            source,
+            state: ReasoningState::Finished { elapsed_seconds },
+        })
+    }
+
+    pub(crate) fn reasoning() -> Self {
+        Self::new(LiveBlockKind::Reasoning {
+            source: String::new(),
+            state: ReasoningState::Running {
+                started_at: Instant::now(),
             },
-        )
+        })
     }
 
-    pub(crate) const fn thought(id: u64, source: String, elapsed_seconds: u64) -> Self {
-        Self::new(
-            id,
-            LiveBlockKind::Reasoning {
-                source,
-                state: ReasoningState::Finished { elapsed_seconds },
-            },
-        )
+    pub(crate) fn tool(name: String, arguments: Value, output: String, is_error: bool) -> Self {
+        Self::new(LiveBlockKind::Tool {
+            name,
+            arguments,
+            state: ToolState::Finished { output, is_error },
+        })
     }
 
-    pub(crate) fn reasoning(id: u64) -> Self {
-        Self::new(
-            id,
-            LiveBlockKind::Reasoning {
-                source: String::new(),
-                state: ReasoningState::Running {
-                    started_at: Instant::now(),
-                },
-            },
-        )
+    pub(crate) fn running_tool(id: ToolCallId, name: String, arguments: Value) -> Self {
+        Self::new(LiveBlockKind::Tool {
+            name,
+            arguments,
+            state: ToolState::Running { id },
+        })
     }
 
-    pub(crate) fn tool(
-        id: u64,
-        name: String,
-        arguments: Value,
-        output: String,
-        is_error: bool,
-    ) -> Self {
-        Self::new(
-            id,
-            LiveBlockKind::Tool {
-                name,
-                arguments,
-                state: ToolState::Finished { output, is_error },
-            },
-        )
-    }
-
-    pub(crate) fn running_tool(
-        block_id: u64,
-        id: ToolCallId,
-        name: String,
-        arguments: Value,
-    ) -> Self {
-        Self::new(
-            block_id,
-            LiveBlockKind::Tool {
-                name,
-                arguments,
-                state: ToolState::Running { id },
-            },
-        )
-    }
-
-    const fn new(id: u64, kind: LiveBlockKind) -> Self {
+    const fn new(kind: LiveBlockKind) -> Self {
         Self {
-            id,
             turn_id: None,
             kind,
             cache: RefCell::new(None),
@@ -160,8 +132,24 @@ impl LiveBlock {
         self
     }
 
-    pub(crate) const fn id(&self) -> u64 {
-        self.id
+    pub(crate) fn is_streaming_assistant(&self) -> bool {
+        matches!(
+            self.kind,
+            LiveBlockKind::Assistant {
+                streaming: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn is_running_reasoning(&self) -> bool {
+        matches!(
+            self.kind,
+            LiveBlockKind::Reasoning {
+                state: ReasoningState::Running { .. },
+                ..
+            }
+        )
     }
 
     pub(crate) fn belongs_to_turn(&self, turn_id: TurnId) -> bool {
@@ -211,12 +199,14 @@ impl LiveBlock {
         true
     }
 
-    pub(crate) fn finalize_markdown(&mut self) {
-        let LiveBlockKind::Assistant { streaming, .. } = &mut self.kind else {
-            return;
+    pub(crate) fn finalize_markdown(&mut self) -> bool {
+        let LiveBlockKind::Assistant { source, streaming } = &mut self.kind else {
+            return false;
         };
+        let has_content = !source.trim().is_empty();
         *streaming = false;
         self.invalidate();
+        has_content
     }
 
     pub(crate) fn append_reasoning_source(&mut self, delta: &str) -> bool {
@@ -331,55 +321,55 @@ impl LiveBlock {
             return buffer;
         }
 
-        let previous = self.cache.borrow_mut().take();
-        let (buffer, streaming_markdown) = match &self.kind {
+        let source = match &self.kind {
             LiveBlockKind::Assistant {
                 source,
                 streaming: true,
-            } => {
-                let previous = previous.filter(|cached| cached.width == width);
-                let (previous_buffer, mut markdown) = previous.map_or_else(
-                    || (None, StreamingMarkdownCache::default()),
-                    |cached| {
-                        (
-                            Some(cached.buffer),
-                            cached.streaming_markdown.unwrap_or_default(),
-                        )
-                    },
-                );
-                let dirty_from = markdown.stable_lines().len();
-                let content_width = width.saturating_sub(BULLET_PREFIX_COLUMNS).max(1);
-                let tail = markdown.update(source, content_width);
-                let buffer = update_markdown_buffer(
+            }
+            | LiveBlockKind::Reasoning {
+                source,
+                state: ReasoningState::Running { .. },
+            } => Some(source),
+            _ => None,
+        };
+        let previous = self
+            .cache
+            .borrow_mut()
+            .take()
+            .filter(|cached| cached.width == width);
+        let (buffer, streaming_markdown) = if let Some(source) = source {
+            let (previous_buffer, mut markdown) = previous.map_or_else(
+                || (None, StreamingMarkdownCache::default()),
+                |cached| {
+                    (
+                        Some(cached.buffer),
+                        cached.streaming_markdown.unwrap_or_default(),
+                    )
+                },
+            );
+            let content_width = width.saturating_sub(BULLET_PREFIX_COLUMNS).max(1);
+            let (tail, dirty_from) = markdown.update(source, content_width);
+            let buffer = if matches!(self.kind, LiveBlockKind::Assistant { .. }) {
+                update_markdown_buffer(
                     previous_buffer,
                     markdown.stable_lines(),
                     &tail,
                     Style::default(),
                     width,
                     dirty_from,
-                );
-                (buffer, Some(markdown))
-            }
-            LiveBlockKind::Reasoning {
-                source,
-                state: ReasoningState::Running { .. },
-            } => {
-                let previous = previous.filter(|cached| cached.width == width);
-                let mut markdown = previous
-                    .and_then(|cached| cached.streaming_markdown)
-                    .unwrap_or_default();
-                let content_width = width.saturating_sub(BULLET_PREFIX_COLUMNS).max(1);
-                let tail = markdown.update(source, content_width);
-                let buffer = render_running_reasoning(
+                )
+            } else {
+                render_running_reasoning(
                     elapsed_seconds.unwrap_or_default(),
                     width,
                     expanded,
                     &markdown,
                     &tail,
-                );
-                (buffer, Some(markdown))
-            }
-            _ => (self.render_uncached(width, expanded, working_dir), None),
+                )
+            };
+            (buffer, Some(markdown))
+        } else {
+            (self.render_uncached(width, expanded, working_dir), None)
         };
         let buffer = Arc::new(buffer);
         self.cache.replace(Some(RenderCache {
@@ -419,7 +409,7 @@ impl LiveBlock {
             } => {
                 let content_width = width.saturating_sub(BULLET_PREFIX_COLUMNS).max(1);
                 let mut markdown = StreamingMarkdownCache::default();
-                let tail = markdown.update(source, content_width);
+                let (tail, _) = markdown.update(source, content_width);
                 render_running_reasoning(
                     started_at.elapsed().as_secs(),
                     width,
@@ -478,7 +468,7 @@ fn render_running_reasoning(
     width: u16,
     expanded: bool,
     markdown: &StreamingMarkdownCache,
-    tail: &[RenderedLine],
+    tail: &[Line<'static>],
 ) -> Buffer {
     let style = Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC);
     let mut header = render_markdown(
@@ -494,7 +484,7 @@ fn render_running_reasoning(
         crate::ansi::COLLAPSED_MAX_LINES
     };
     let mut body = markdown.latest_lines(tail, limit);
-    while body.last().is_some_and(RenderedLine::is_blank) {
+    while body.last().is_some_and(is_blank) {
         body.pop();
     }
     render_markdown_lines(
@@ -527,11 +517,13 @@ fn render_thought(source: &str, elapsed_seconds: u64, width: u16, expanded: bool
     }
     let content_width = width.saturating_sub(BULLET_PREFIX_COLUMNS).max(1);
     let mut lines = render_markdown(source, content_width);
-    while lines.last().is_some_and(RenderedLine::is_blank) {
+    while lines.last().is_some_and(is_blank) {
         lines.pop();
     }
     for line in &mut lines {
-        line.patch_style(style);
+        for span in &mut line.spans {
+            span.style = span.style.patch(style);
+        }
     }
     let height = u16::try_from(lines.len() + 1).unwrap_or(u16::MAX).max(1);
     let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height));
@@ -549,7 +541,7 @@ fn render_thought(source: &str, elapsed_seconds: u64, width: u16, expanded: bool
     );
     for (offset, line) in lines.into_iter().enumerate() {
         let mut spans = vec![Span::raw("  ")];
-        spans.extend(line.ratatui_line().spans);
+        spans.extend(line.spans);
         buffer.set_line(
             0,
             u16::try_from(offset).unwrap_or(u16::MAX).saturating_add(1),
@@ -605,12 +597,12 @@ fn render_markdown_block(source: &str, style: Style, width: u16) -> Buffer {
 }
 
 fn render_markdown_lines(
-    stable: &[RenderedLine],
-    tail: &[RenderedLine],
+    stable: &[Line<'static>],
+    tail: &[Line<'static>],
     style: Style,
     width: u16,
 ) -> Buffer {
-    let height = u16::try_from(markdown_line_count(stable, tail))
+    let height = u16::try_from(combined_lines(stable, tail).count())
         .unwrap_or(u16::MAX)
         .max(1);
     let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height));
@@ -620,14 +612,14 @@ fn render_markdown_lines(
 
 fn update_markdown_buffer(
     previous: Option<Arc<Buffer>>,
-    stable: &[RenderedLine],
-    tail: &[RenderedLine],
+    stable: &[Line<'static>],
+    tail: &[Line<'static>],
     style: Style,
     width: u16,
     dirty_from: usize,
 ) -> Buffer {
     let width = width.max(1);
-    let height = u16::try_from(markdown_line_count(stable, tail))
+    let height = u16::try_from(combined_lines(stable, tail).count())
         .unwrap_or(u16::MAX)
         .max(1);
     let (mut buffer, dirty_from) = previous
@@ -653,40 +645,27 @@ fn update_markdown_buffer(
 
 fn render_markdown_rows(
     buffer: &mut Buffer,
-    stable: &[RenderedLine],
-    tail: &[RenderedLine],
+    stable: &[Line<'static>],
+    tail: &[Line<'static>],
     style: Style,
     width: u16,
     start: usize,
 ) {
     let height = buffer.area.height;
-    let line_count = markdown_line_count(stable, tail).min(usize::from(height));
-    for index in start..line_count {
-        let Ok(y) = u16::try_from(index) else {
-            break;
-        };
-        let Some(rendered) = markdown_line(stable, tail, index) else {
-            continue;
-        };
+    for (index, rendered) in combined_lines(stable, tail)
+        .take(usize::from(height))
+        .enumerate()
+        .skip(start)
+    {
+        let Ok(y) = u16::try_from(index) else { break };
+        let Some(rendered) = rendered else { continue };
         let mut spans = crate::scrollback::content_row_prefix(index == 0);
-        spans.extend(rendered.ratatui_line().spans.into_iter().map(|mut span| {
+        spans.extend(rendered.spans.iter().cloned().map(|mut span| {
             span.style = span.style.patch(style);
             span
         }));
         buffer.set_line(0, y, &Line::from(spans), width);
     }
-}
-
-fn markdown_line_count(stable: &[RenderedLine], tail: &[RenderedLine]) -> usize {
-    crate::markdown::combined_line_count(stable, tail)
-}
-
-fn markdown_line<'a>(
-    stable: &'a [RenderedLine],
-    tail: &'a [RenderedLine],
-    index: usize,
-) -> Option<&'a RenderedLine> {
-    crate::markdown::combined_line(stable, tail, index)
 }
 
 /// Stack multiple row buffers vertically into one buffer, copying cells from
@@ -1142,6 +1121,33 @@ fn change_line_style(line: &str) -> Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "manual release-mode rendering benchmark"]
+    fn benchmark_streaming_markdown() {
+        let paragraph = "## Heading\n\nRust has **ownership**, `borrowing`, and clear state transitions.\n\n- first item\n- second item\n\n| Name | State |\n|---|---|\n| ash | ready |\n\n```rust\nlet value = Some(42);\n```\n\n";
+        for size in [4_096, 32_768, 131_072] {
+            let source = paragraph.repeat(size / paragraph.len() + 1);
+            let mut block = LiveBlock::assistant(String::new());
+            let started = Instant::now();
+            let mut slowest = std::time::Duration::ZERO;
+            let mut frames = 0;
+            for chunk in source.as_bytes().chunks(256) {
+                block.append_markdown_source(std::str::from_utf8(chunk).unwrap());
+                let frame = Instant::now();
+                std::hint::black_box(block.render(100, false));
+                slowest = slowest.max(frame.elapsed());
+                frames += 1;
+            }
+            eprintln!(
+                "stream {} bytes: {} frames, total {:?}, slowest {:?}",
+                source.len(),
+                frames,
+                started.elapsed(),
+                slowest
+            );
+        }
+    }
+
     use super::*;
 
     fn test_turn(n: u128) -> TurnId {
@@ -1150,7 +1156,7 @@ mod tests {
 
     #[test]
     fn markdown_blocks_reflow_at_the_current_width() {
-        let block = LiveBlock::assistant(1, "a long line that must wrap".to_string());
+        let block = LiveBlock::assistant("a long line that must wrap".to_string());
 
         let narrow = block.render(10, false);
         let wide = block.render(40, false);
@@ -1160,7 +1166,7 @@ mod tests {
 
     #[test]
     fn completed_blocks_reuse_rendering_until_the_content_changes() {
-        let mut block = LiveBlock::assistant(1, "hello".to_string());
+        let mut block = LiveBlock::assistant("hello".to_string());
 
         let first = block.render(40, false);
         let second = block.render(40, false);
@@ -1186,7 +1192,7 @@ mod tests {
             "| ash | ready |",
         ];
         let mut source = String::new();
-        let mut block = LiveBlock::assistant(1, String::new());
+        let mut block = LiveBlock::assistant(String::new());
 
         for chunk in chunks {
             source.push_str(chunk);
@@ -1206,7 +1212,7 @@ mod tests {
 
     #[test]
     fn streaming_markdown_falls_back_when_a_previous_buffer_is_still_borrowed() {
-        let mut block = LiveBlock::assistant(1, String::new());
+        let mut block = LiveBlock::assistant(String::new());
         assert!(block.append_markdown_source("First paragraph.\n\nSecond paragraph."));
         let retained = block.render(80, false);
         assert!(block.append_markdown_source("\n\nThird paragraph."));
@@ -1225,8 +1231,20 @@ mod tests {
     }
 
     #[test]
+    fn reference_definitions_update_cached_rows_before_completion() {
+        let mut block = LiveBlock::assistant(String::new());
+        block.append_markdown_source("Read [docs][target].\n\nNext paragraph.");
+        let _ = block.render(80, false);
+        block.append_markdown_source("\n\n[target]: https://example.com/docs\n\nAfter");
+        assert_eq!(block.render(80, false).as_ref(), &render_markdown_block(
+            "Read [docs][target].\n\nNext paragraph.\n\n[target]: https://example.com/docs\n\nAfter",
+            Style::default(), 80,
+        ));
+    }
+
+    #[test]
     fn finalizing_stream_reparses_cross_block_reference_links() {
-        let mut block = LiveBlock::assistant(1, String::new());
+        let mut block = LiveBlock::assistant(String::new());
         assert!(block.append_markdown_source("Read [the docs][docs].\n\nNext paragraph."));
         let _ = block.render(80, false);
         assert!(block.append_markdown_source("\n\n[docs]: https://example.com/docs"));
@@ -1246,7 +1264,7 @@ mod tests {
 
     #[test]
     fn committed_blocks_can_drop_their_render_cache_before_replay() {
-        let block = LiveBlock::assistant(1, "hello".to_string());
+        let block = LiveBlock::assistant("hello".to_string());
 
         let committed = block.render(40, false);
         block.clear_render_cache();
@@ -1258,8 +1276,7 @@ mod tests {
 
     #[test]
     fn blocks_keep_turn_ownership() {
-        let response =
-            LiveBlock::history(1, HistoryBlock::info("done")).with_turn(Some(test_turn(7)));
+        let response = LiveBlock::history(HistoryBlock::info("done")).with_turn(Some(test_turn(7)));
 
         assert!(response.belongs_to_turn(test_turn(7)));
         assert!(!response.belongs_to_turn(test_turn(8)));
@@ -1267,7 +1284,7 @@ mod tests {
 
     #[test]
     fn completed_thoughts_render_as_a_single_summary_line() {
-        let block = LiveBlock::thought(1, "detail".to_string(), 3);
+        let block = LiveBlock::thought("detail".to_string(), 3);
         let rendered = block.render(40, false);
 
         assert_eq!(rendered.area.height, 1);
@@ -1276,7 +1293,7 @@ mod tests {
 
     #[test]
     fn running_reasoning_is_a_live_transcript_block() {
-        let mut block = LiveBlock::reasoning(1).with_turn(Some(test_turn(7)));
+        let mut block = LiveBlock::reasoning().with_turn(Some(test_turn(7)));
         assert!(block.append_reasoning_source("inspect first"));
 
         let rendered = block.render(40, false);
@@ -1291,7 +1308,7 @@ mod tests {
 
     #[test]
     fn running_reasoning_has_a_safe_uncached_render() {
-        let mut block = LiveBlock::reasoning(1);
+        let mut block = LiveBlock::reasoning();
         assert!(block.append_reasoning_source("inspect first"));
 
         let rendered = block.render_uncached(40, false, None);
@@ -1318,7 +1335,7 @@ mod tests {
             .map(|line| format!("- item {line}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut block = LiveBlock::reasoning(1);
+        let mut block = LiveBlock::reasoning();
         assert!(block.append_reasoning_source(&source));
 
         let collapsed = block.render(80, false);
@@ -1333,7 +1350,6 @@ mod tests {
     fn running_tool_becomes_completed_in_the_same_block() {
         let call_id = ToolCallId::from_provider("call-1");
         let mut block = LiveBlock::running_tool(
-            1,
             call_id.clone(),
             "bash".to_string(),
             serde_json::json!({"command": "cargo test"}),
@@ -1356,7 +1372,6 @@ mod tests {
     fn tool_completion_requires_the_matching_call_id() {
         let call_id = ToolCallId::from_provider("call-1");
         let mut block = LiveBlock::running_tool(
-            1,
             call_id.clone(),
             "bash".to_string(),
             serde_json::json!({"command": "pwd"}),
@@ -1373,7 +1388,7 @@ mod tests {
 
     #[test]
     fn expanded_thoughts_reveal_the_full_reasoning_text() {
-        let block = LiveBlock::thought(1, "first\nsecond".to_string(), 3);
+        let block = LiveBlock::thought("first\nsecond".to_string(), 3);
         let rendered = block.render(40, true);
 
         assert_eq!(rendered.area.height, 3);
@@ -1385,34 +1400,29 @@ mod tests {
     #[test]
     fn groupable_tools_expose_a_group_detail() {
         let read = LiveBlock::tool(
-            1,
             "read".to_string(),
             serde_json::json!({"path": "/workspace/src/inline.rs"}),
             String::new(),
             false,
         );
         let running = LiveBlock::running_tool(
-            2,
             ToolCallId::from_provider("call-2"),
             "read".to_string(),
             serde_json::json!({"path": "/workspace/src/viewport.rs"}),
         );
         let bash = LiveBlock::tool(
-            3,
             "bash".to_string(),
             serde_json::json!({"command": "pwd"}),
             String::new(),
             false,
         );
         let skill = LiveBlock::tool(
-            4,
             "skill".to_string(),
             serde_json::json!({"name": "review"}),
             "full instructions".to_string(),
             false,
         );
         let failed = LiveBlock::tool(
-            5,
             "read".to_string(),
             serde_json::json!({"path": "/workspace/src/missing.rs"}),
             "file not found".to_string(),
@@ -1443,7 +1453,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": "seq 120"}),
             output,
@@ -1467,7 +1476,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": "seq 120"}),
             output,
@@ -1488,7 +1496,6 @@ mod tests {
     #[test]
     fn bash_output_preserves_ansi_colors() {
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": "ls --color"}),
             "\x1b[31mred.txt\x1b[0m\nplain".to_string(),
@@ -1513,7 +1520,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": command}),
             "done".to_string(),
@@ -1537,7 +1543,6 @@ mod tests {
     #[test]
     fn edit_and_write_render_from_tool_arguments() {
         let edit = LiveBlock::tool(
-            1,
             "edit".to_string(),
             serde_json::json!({
                 "path": "/workspace/src/main.rs",
@@ -1548,7 +1553,6 @@ mod tests {
         )
         .render(60, false);
         let write = LiveBlock::tool(
-            2,
             "write".to_string(),
             serde_json::json!({"path": "/workspace/src/new.rs", "content": "one\ntwo"}),
             "Wrote 7 bytes".to_string(),
@@ -1562,7 +1566,6 @@ mod tests {
         assert_eq!(write.area.height, 1);
 
         let relative = LiveBlock::tool(
-            4,
             "edit".to_string(),
             serde_json::json!({
                 "path": "/workspace/src/main.rs",
@@ -1591,7 +1594,6 @@ mod tests {
         );
 
         let expanded = LiveBlock::tool(
-            1,
             "edit".to_string(),
             serde_json::json!({
                 "path": "/workspace/src/main.rs",
@@ -1611,7 +1613,6 @@ mod tests {
         assert_eq!(expanded.cell((2, 2)).expect("added line").fg, Color::Green);
 
         let expanded_write = LiveBlock::tool(
-            2,
             "write".to_string(),
             serde_json::json!({"path": "/workspace/src/new.rs", "content": "one\ntwo"}),
             "Wrote 7 bytes".to_string(),
@@ -1630,7 +1631,6 @@ mod tests {
         );
 
         let tiny = LiveBlock::tool(
-            3,
             "write".to_string(),
             serde_json::json!({"path": "new.rs", "content": "one"}),
             String::new(),
@@ -1643,7 +1643,6 @@ mod tests {
     #[test]
     fn edit_content_that_resembles_diff_headers_is_not_hidden() {
         let block = LiveBlock::tool(
-            1,
             "edit".to_string(),
             serde_json::json!({
                 "path": "markers.txt",
@@ -1671,7 +1670,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let block = LiveBlock::tool(
-            1,
             "write".to_string(),
             serde_json::json!({"path": "long.txt", "content": content}),
             String::new(),
@@ -1690,7 +1688,6 @@ mod tests {
     #[test]
     fn malformed_specialized_tool_arguments_fall_back_to_generic_output() {
         let block = LiveBlock::tool(
-            1,
             "write".to_string(),
             serde_json::json!({"path": "same.txt"}),
             "Wrote 5 bytes".to_string(),
@@ -1774,7 +1771,7 @@ mod generic_output_tests {
 
     #[test]
     fn finalized_assistant_does_not_count_as_a_completed_tool() {
-        let mut block = LiveBlock::assistant(1, String::new()).with_turn(Some(test_turn(7)));
+        let mut block = LiveBlock::assistant(String::new()).with_turn(Some(test_turn(7)));
         assert!(block.append_markdown_source("partial"));
         assert!(block.is_unfinished_response_for_turn(test_turn(7)));
 
@@ -1786,7 +1783,6 @@ mod generic_output_tests {
     fn long_tool_title_wraps_instead_of_truncating() {
         let pattern = "very long pattern ".repeat(8);
         let block = LiveBlock::tool(
-            1,
             "grep".to_string(),
             serde_json::json!({"pattern": pattern, "path": "src"}),
             "match".to_string(),
@@ -1796,7 +1792,6 @@ mod generic_output_tests {
         let rendered = block.render(30, false);
         assert!(rendered.area.height > 2);
         let bash_block = LiveBlock::tool(
-            2,
             "bash".to_string(),
             serde_json::json!({"command": format!("cargo {}", "x".repeat(60))}),
             "ok".to_string(),
@@ -1837,7 +1832,6 @@ mod generic_output_tests {
     fn error_tool_output_is_shown_for_all_tools() {
         // A failed grep keeps its error message visible below the title.
         let block = LiveBlock::tool(
-            1,
             "grep".to_string(),
             serde_json::json!({"pattern": "[", "path": "src"}),
             "invalid regular expression".to_string(),
@@ -1852,7 +1846,6 @@ mod generic_output_tests {
     #[test]
     fn bash_error_title_is_red_and_shows_output() {
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": "false"}),
             "exit code 1".to_string(),
@@ -1892,7 +1885,7 @@ mod generic_output_tests {
         ];
 
         for (name, arguments, output) in cases {
-            let block = LiveBlock::tool(1, name.to_string(), arguments, output.to_string(), false);
+            let block = LiveBlock::tool(name.to_string(), arguments, output.to_string(), false);
 
             let collapsed = block.render(80, false);
             let collapsed_text = rendered_to_string(&collapsed);
@@ -1908,7 +1901,6 @@ mod generic_output_tests {
     #[test]
     fn successful_webfetch_summarizes_then_expands_fully() {
         let block = LiveBlock::tool(
-            1,
             "webfetch".to_string(),
             serde_json::json!({"url": "https://example.com/docs"}),
             "HTTP 200 OK · 42 chars\n\n# Documentation\n\nFull fetched page content.".to_string(),
@@ -1939,7 +1931,6 @@ mod generic_output_tests {
     fn expandable_tools_hide_success_until_expanded_but_errors_surface() {
         let snapshot = r#"{"result":{"sender_id":"research-id","message":"done"}}"#;
         let done = LiveBlock::tool(
-            1,
             "receive".to_string(),
             serde_json::json!({"agent_id":"research-id"}),
             snapshot.to_string(),
@@ -1953,7 +1944,6 @@ mod generic_output_tests {
         assert!(rendered_to_string(&expanded).contains("result"));
 
         let failed = LiveBlock::tool(
-            1,
             "receive".to_string(),
             serde_json::json!({"agent_id":"research-id"}),
             "receive failed".to_string(),
@@ -1984,7 +1974,6 @@ mod toggle_tests {
             .collect::<Vec<_>>()
             .join("\n");
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": "seq 30"}),
             output,
@@ -2003,7 +1992,6 @@ mod toggle_tests {
     #[test]
     fn single_overlong_output_line_is_bounded_when_collapsed() {
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": "cat big.log"}),
             "x".repeat(2_000),
@@ -2028,7 +2016,6 @@ mod toggle_tests {
     fn overlong_continuation_command_lines_obey_the_collapsed_budget() {
         let command = format!("echo first\n{}", "x".repeat(200));
         let block = LiveBlock::tool(
-            1,
             "bash".to_string(),
             serde_json::json!({"command": command}),
             "done".to_string(),

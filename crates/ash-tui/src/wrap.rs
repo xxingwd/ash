@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 
+use crate::text_width::cell_width;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -12,11 +13,10 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
-pub struct WrapGrapheme<S> {
-    pub cluster: String,
+pub struct WrapGrapheme<'a, S> {
+    pub cluster: &'a str,
     pub width: usize,
     pub whitespace: bool,
     pub style: S,
@@ -71,15 +71,47 @@ pub fn wrap_styled_line_with_prefix(
     } else {
         hanging
     };
+    wrap_prefixed_line(line, prefix, hanging, width, TokenPolicy::Words)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TokenPolicy {
+    Words,
+    Verbatim,
+}
+
+/// Callers choose prefix clipping; Markdown preserves narrow quote bars.
+pub(crate) fn wrap_prefixed_line(
+    line: &Line<'_>,
+    prefix: Line<'static>,
+    hanging: Line<'static>,
+    width: usize,
+    policy: TokenPolicy,
+) -> Vec<Line<'static>> {
     let graphemes = styled_line_graphemes(line);
     let prefix_width = line_width(&prefix);
     let hanging_width = line_width(&hanging);
     let first_width = width.saturating_sub(prefix_width).max(1);
     let rest_width = width.saturating_sub(hanging_width).max(1);
-    let rows = if graphemes.is_empty() {
-        vec![Vec::new()]
-    } else {
-        wrap_graphemes_with_widths(&graphemes, first_width, rest_width)
+    let rows = match policy {
+        TokenPolicy::Words => wrap_graphemes_with_widths(&graphemes, first_width, rest_width),
+        TokenPolicy::Verbatim => {
+            let mut rows = Vec::new();
+            let mut current = Vec::new();
+            let mut used = 0;
+            let mut available = first_width;
+            for grapheme in graphemes {
+                if used > 0 && used + grapheme.width > available {
+                    rows.push(std::mem::take(&mut current));
+                    used = 0;
+                    available = rest_width;
+                }
+                used += grapheme.width;
+                current.push(grapheme);
+            }
+            rows.push(current);
+            rows
+        }
     };
     rows.into_iter()
         .enumerate()
@@ -98,7 +130,7 @@ pub fn wrap_styled_line_with_prefix(
 fn line_width(line: &Line<'_>) -> usize {
     line.spans
         .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .map(|span| cell_width(span.content.as_ref()))
         .sum()
 }
 
@@ -203,18 +235,18 @@ pub fn truncate_rows(
 }
 
 #[cfg(test)]
-pub fn wrap_graphemes<S: Clone>(
-    graphemes: &[WrapGrapheme<S>],
+pub fn wrap_graphemes<'a, S: Clone>(
+    graphemes: &[WrapGrapheme<'a, S>],
     width: usize,
-) -> Vec<Vec<WrapGrapheme<S>>> {
+) -> Vec<Vec<WrapGrapheme<'a, S>>> {
     wrap_graphemes_with_widths(graphemes, width, width)
 }
 
-pub fn wrap_graphemes_with_widths<S: Clone>(
-    graphemes: &[WrapGrapheme<S>],
+pub fn wrap_graphemes_with_widths<'a, S: Clone>(
+    graphemes: &[WrapGrapheme<'a, S>],
     first_width: usize,
     rest_width: usize,
-) -> Vec<Vec<WrapGrapheme<S>>> {
+) -> Vec<Vec<WrapGrapheme<'a, S>>> {
     let first_width = first_width.max(1);
     let rest_width = rest_width.max(1);
     if graphemes.is_empty() {
@@ -242,7 +274,7 @@ pub fn wrap_graphemes_with_widths<S: Clone>(
                     row_width = rest_width;
                 }
                 current_width = current_width.saturating_add(grapheme.width);
-                current.push(grapheme);
+                current.push(grapheme.clone());
             }
             continue;
         }
@@ -256,7 +288,7 @@ pub fn wrap_graphemes_with_widths<S: Clone>(
         }
 
         current_width = current_width.saturating_add(token_width);
-        current.extend(token);
+        current.extend_from_slice(token);
     }
 
     if !current.is_empty() || rows.is_empty() {
@@ -265,9 +297,9 @@ pub fn wrap_graphemes_with_widths<S: Clone>(
     rows
 }
 
-fn flush_row<S: Clone>(
-    rows: &mut Vec<Vec<WrapGrapheme<S>>>,
-    current: &mut Vec<WrapGrapheme<S>>,
+fn flush_row<'a, S: Clone>(
+    rows: &mut Vec<Vec<WrapGrapheme<'a, S>>>,
+    current: &mut Vec<WrapGrapheme<'a, S>>,
     current_width: &mut usize,
 ) {
     while current.last().is_some_and(|grapheme| grapheme.whitespace) {
@@ -279,37 +311,19 @@ fn flush_row<S: Clone>(
     *current_width = 0;
 }
 
-fn tokenize<S: Clone>(graphemes: &[WrapGrapheme<S>]) -> Vec<Vec<WrapGrapheme<S>>> {
-    let mut tokens = Vec::new();
-    let mut current = Vec::new();
-    let mut kind = None;
-
-    for grapheme in graphemes {
-        let next = token_kind(grapheme);
-        if next == TokenKind::Cjk {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-            tokens.push(vec![grapheme.clone()]);
-            kind = None;
-            continue;
-        }
-        if kind.is_some_and(|kind| kind != next) && !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
-        }
-        kind = Some(next);
-        current.push(grapheme.clone());
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+fn tokenize<'a, 'b, S>(
+    graphemes: &'b [WrapGrapheme<'a, S>],
+) -> impl Iterator<Item = &'b [WrapGrapheme<'a, S>]> {
+    graphemes.chunk_by(|left, right| {
+        let kind = token_kind(left);
+        kind != TokenKind::Cjk && kind == token_kind(right)
+    })
 }
 
-fn token_kind<S>(grapheme: &WrapGrapheme<S>) -> TokenKind {
+fn token_kind<'a, S>(grapheme: &WrapGrapheme<'a, S>) -> TokenKind {
     if grapheme.whitespace {
         TokenKind::Space
-    } else if is_cjk_grapheme(&grapheme.cluster) {
+    } else if is_cjk_grapheme(grapheme.cluster) {
         TokenKind::Cjk
     } else {
         TokenKind::Word
@@ -317,25 +331,25 @@ fn token_kind<S>(grapheme: &WrapGrapheme<S>) -> TokenKind {
 }
 
 #[cfg(test)]
-fn plain_graphemes(text: &str) -> Vec<WrapGrapheme<()>> {
+fn plain_graphemes(text: &str) -> Vec<WrapGrapheme<'_, ()>> {
     UnicodeSegmentation::graphemes(text, true)
         .map(|cluster| WrapGrapheme {
-            width: display_width(cluster),
+            width: cell_width(cluster),
             whitespace: cluster.chars().all(char::is_whitespace),
-            cluster: cluster.to_string(),
+            cluster,
             style: (),
         })
         .collect()
 }
 
-fn styled_line_graphemes(line: &Line<'static>) -> Vec<WrapGrapheme<Style>> {
+fn styled_line_graphemes<'a>(line: &'a Line<'_>) -> Vec<WrapGrapheme<'a, Style>> {
     let mut graphemes = Vec::new();
     for span in &line.spans {
         for cluster in UnicodeSegmentation::graphemes(span.content.as_ref(), true) {
             graphemes.push(WrapGrapheme {
-                width: display_width(cluster),
+                width: cell_width(cluster),
                 whitespace: cluster.chars().all(char::is_whitespace),
-                cluster: cluster.to_string(),
+                cluster,
                 style: span.style,
             });
         }
@@ -343,26 +357,16 @@ fn styled_line_graphemes(line: &Line<'static>) -> Vec<WrapGrapheme<Style>> {
     graphemes
 }
 
-fn line_from_graphemes(row: Vec<WrapGrapheme<Style>>) -> Line<'static> {
+fn line_from_graphemes(row: Vec<WrapGrapheme<'_, Style>>) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for grapheme in row {
         if let Some(last) = spans.last_mut().filter(|span| span.style == grapheme.style) {
-            last.content.to_mut().push_str(&grapheme.cluster);
+            last.content.to_mut().push_str(grapheme.cluster);
         } else {
-            spans.push(Span::styled(grapheme.cluster, grapheme.style));
+            spans.push(Span::styled(grapheme.cluster.to_string(), grapheme.style));
         }
     }
     Line::from(spans)
-}
-
-fn display_width(cluster: &str) -> usize {
-    UnicodeWidthStr::width(cluster).max(
-        cluster
-            .chars()
-            .next()
-            .and_then(UnicodeWidthChar::width)
-            .unwrap_or(0),
-    )
 }
 
 fn is_cjk_grapheme(cluster: &str) -> bool {

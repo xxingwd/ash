@@ -9,6 +9,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use ash_core::{Content, Input, ModelContext, Step};
 use base64::Engine;
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strum::{AsRefStr, Display, EnumString};
@@ -16,10 +17,9 @@ use strum::{AsRefStr, Display, EnumString};
 /// Provider protocols supported by the adapters.
 ///
 /// Variant names match the adapter modules; the serialized forms (`anthropic`,
-/// `openai`, `openai-responses`) are the stable CLI and configuration values.
+/// `openai`, `openai-responses`) are the stable configuration values.
 /// Both serde and `strum::EnumString` accept exactly those serialized forms, so
-/// `Protocol` round-trips through JSON, `ASH_PROTOCOL`, and the `--protocol` flag
-/// with the same vocabulary.
+/// `Protocol` round-trips through JSON, YAML, and string parsing with the same vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, AsRefStr, Display, EnumString)]
 pub enum Protocol {
     /// Anthropic Messages API.
@@ -36,24 +36,11 @@ pub enum Protocol {
     Responses,
 }
 
-/// Default model for protocols that have a sensible built-in.
-const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
-
 impl Protocol {
-    /// Stable configuration name used by the CLI and `ASH_PROTOCOL`.
+    /// Stable name used in configuration and display.
     #[must_use]
-    pub fn as_cli_name(&self) -> &str {
+    pub fn as_config_name(&self) -> &str {
         self.as_ref()
-    }
-
-    /// Built-in default model for this protocol, if one exists. Protocols
-    /// without a default require an explicit `--model` or `ASH_MODEL`.
-    #[must_use]
-    pub const fn default_model(&self) -> Option<&'static str> {
-        match self {
-            Self::AnthropicMessages => Some(DEFAULT_ANTHROPIC_MODEL),
-            Self::Completions | Self::Responses => None,
-        }
     }
 }
 
@@ -132,10 +119,55 @@ pub use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream};
 
 #[must_use]
 pub fn create_adapter(cfg: ProviderConfig) -> Arc<dyn ModelClient> {
-    match cfg.protocol {
-        Protocol::AnthropicMessages => Arc::new(anthropic::AnthropicAdapter::new(cfg)),
-        Protocol::Completions => Arc::new(completions::CompletionsAdapter::new(cfg)),
-        Protocol::Responses => Arc::new(responses::ResponsesAdapter::new(cfg)),
+    Arc::new(HttpAdapter {
+        config: cfg,
+        client: reqwest::Client::new(),
+    })
+}
+
+struct HttpAdapter {
+    config: ProviderConfig,
+    client: reqwest::Client,
+}
+
+impl HttpAdapter {
+    fn request(&self, mut body: Value) -> Result<reqwest::RequestBuilder, ash_core::ProtocolError> {
+        self.config.model_config.apply(&mut body)?;
+        let (default, path) = match self.config.protocol {
+            Protocol::AnthropicMessages => ("https://api.anthropic.com", "/v1/messages"),
+            Protocol::Completions => ("https://api.openai.com", "/v1/chat/completions"),
+            Protocol::Responses => ("https://api.openai.com", "/v1/responses"),
+        };
+        let request = self
+            .client
+            .post(format!("{}{path}", self.config.base_url(default)));
+        let key = self.config.api_key.expose_secret();
+        let request = match self.config.protocol {
+            Protocol::AnthropicMessages => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+            Protocol::Completions | Protocol::Responses => request.bearer_auth(key),
+        };
+        Ok(request.json(&body))
+    }
+}
+
+impl ModelClient for HttpAdapter {
+    fn stream(&self, req: ModelRequest) -> Result<ModelStream, ash_core::ProtocolError> {
+        Ok(match self.config.protocol {
+            Protocol::AnthropicMessages => sse::stream(
+                self.request(anthropic::build_request(&req)?)?,
+                anthropic::AnthropicDecoder::default(),
+            ),
+            Protocol::Completions => sse::stream(
+                self.request(completions::build_request(&req)?)?,
+                completions::CompletionsDecoder::default(),
+            ),
+            Protocol::Responses => sse::stream(
+                self.request(responses::build_request(&req)?)?,
+                responses::ResponsesDecoder::default(),
+            ),
+        })
     }
 }
 
@@ -195,30 +227,20 @@ mod tests {
         assert_eq!(Protocol::AnthropicMessages.to_string(), "anthropic");
         assert_eq!(Protocol::Completions.to_string(), "openai");
         assert_eq!(Protocol::Responses.to_string(), "openai-responses");
-        // Display and `as_cli_name` must stay in lockstep.
+        // Display and `as_config_name` must stay in lockstep.
         for protocol in [
             Protocol::AnthropicMessages,
             Protocol::Completions,
             Protocol::Responses,
         ] {
-            assert_eq!(protocol.to_string(), protocol.as_cli_name());
+            assert_eq!(protocol.to_string(), protocol.as_config_name());
         }
     }
 
     #[test]
-    fn default_model_exists_only_for_anthropic() {
-        assert_eq!(
-            Protocol::AnthropicMessages.default_model(),
-            Some(DEFAULT_ANTHROPIC_MODEL)
-        );
-        assert_eq!(Protocol::Completions.default_model(), None);
-        assert_eq!(Protocol::Responses.default_model(), None);
-    }
-
-    #[test]
-    fn protocol_serde_and_cli_names_share_one_vocabulary() {
-        // serde, `EnumString`, and `as_cli_name` must all accept the same
-        // configuration values so JSON round-trips and CLI parsing never diverge.
+    fn protocol_serde_and_configuration_names_share_one_vocabulary() {
+        // serde, `EnumString`, and `as_config_name` must all accept the same
+        // configuration values so JSON round-trips and string parsing never diverge.
         for protocol in [
             Protocol::AnthropicMessages,
             Protocol::Completions,
@@ -227,7 +249,7 @@ mod tests {
             let json = serde_json::to_value(&protocol).unwrap();
             let round_tripped: Protocol = serde_json::from_value(json).unwrap();
             assert_eq!(round_tripped, protocol);
-            let parsed: Protocol = protocol.as_cli_name().parse().unwrap();
+            let parsed: Protocol = protocol.as_config_name().parse().unwrap();
             assert_eq!(parsed, protocol);
         }
     }
@@ -275,5 +297,72 @@ mod tests {
             ]),
             "one\ntwo"
         );
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+
+    #[test]
+    fn provider_requests_preserve_urls_auth_and_body_overrides() {
+        for (protocol, host, path) in [
+            (
+                Protocol::AnthropicMessages,
+                "https://api.anthropic.com",
+                "/v1/messages",
+            ),
+            (
+                Protocol::Completions,
+                "https://api.openai.com",
+                "/v1/chat/completions",
+            ),
+            (
+                Protocol::Responses,
+                "https://api.openai.com",
+                "/v1/responses",
+            ),
+        ] {
+            for base_url in [None, Some("https://proxy.example/custom/".to_string())] {
+                let expected_host = base_url
+                    .as_deref()
+                    .map(|value| value.trim_end_matches('/'))
+                    .unwrap_or(host)
+                    .to_string();
+                let adapter = HttpAdapter {
+                    config: ProviderConfig {
+                        protocol: protocol.clone(),
+                        api_key: secrecy::SecretString::from("test-key"),
+                        base_url,
+                        model_config: ModelConfig::from_options(serde_json::Map::from_iter([(
+                            String::from("temperature"),
+                            json!(0.25),
+                        )]))
+                        .unwrap(),
+                    },
+                    client: reqwest::Client::new(),
+                };
+                let request = adapter
+                    .request(json!({"stream":true}))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(request.url().as_str(), format!("{expected_host}{path}"));
+                assert_eq!(request.method(), reqwest::Method::POST);
+                if protocol == Protocol::AnthropicMessages {
+                    assert_eq!(request.headers()["x-api-key"], "test-key");
+                    assert_eq!(request.headers()["anthropic-version"], "2023-06-01");
+                    assert!(!request.headers().contains_key("authorization"));
+                } else {
+                    assert_eq!(request.headers()["authorization"], "Bearer test-key");
+                    assert!(!request.headers().contains_key("x-api-key"));
+                }
+                assert_eq!(
+                    serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap())
+                        .unwrap(),
+                    json!({"stream":true,"temperature":0.25})
+                );
+            }
+        }
     }
 }

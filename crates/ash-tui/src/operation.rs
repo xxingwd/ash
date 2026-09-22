@@ -16,6 +16,8 @@ impl ActivityView {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackgroundAction {
+    ListModels,
+    SelectModel,
     ListSessions,
     Resume,
     Fork,

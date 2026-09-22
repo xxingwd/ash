@@ -35,8 +35,24 @@ enum ContentBlock {
     ToolCall {
         id: ToolCallId,
         name: String,
-        arguments: serde_json::Value,
+        arguments: String,
     },
+}
+
+impl ContentBlock {
+    fn into_item(self, tools: &mut impl Iterator<Item = ToolCall>) -> Option<Item> {
+        match self {
+            Self::Text(text) => Some(Item::Text(text)),
+            Self::Thought {
+                text,
+                elapsed_seconds,
+            } => Some(Item::Thought {
+                text,
+                elapsed_seconds,
+            }),
+            Self::ToolCall { .. } => tools.next().map(Item::ToolCall),
+        }
+    }
 }
 
 enum ModelResponse {
@@ -77,7 +93,7 @@ pub(crate) struct EngineOutcome {
 
 pub(crate) struct StepCommit {
     pub(crate) step: Arc<Step>,
-    pub(crate) reply: oneshot::Sender<Result<(), AshError>>,
+    pub(crate) reply: oneshot::Sender<Result<Agent, AshError>>,
 }
 
 #[derive(Clone)]
@@ -93,11 +109,15 @@ impl StepCommitter {
         (Self::Channel(sender), receiver)
     }
 
-    async fn commit(&self, step: Arc<Step>) -> Result<(), AshError> {
+    async fn commit(&self, step: Arc<Step>, _agent: &Agent) -> Result<Agent, AshError> {
         let sender = match self {
             Self::Channel(sender) => sender,
             #[cfg(test)]
-            Self::Immediate => return Ok(()),
+            Self::Immediate => {
+                let mut candidate = _agent.clone();
+                candidate.apply_step(&step)?;
+                return Ok(candidate);
+            }
         };
         let (reply, result) = oneshot::channel();
         sender
@@ -361,17 +381,7 @@ impl TurnRunner<'_> {
     async fn commit_without_tools(&mut self, content: Vec<ContentBlock>) -> Result<(), AshError> {
         let items = content
             .into_iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(Item::Text(text)),
-                ContentBlock::Thought {
-                    text,
-                    elapsed_seconds,
-                } => Some(Item::Thought {
-                    text,
-                    elapsed_seconds,
-                }),
-                ContentBlock::ToolCall { .. } => None,
-            })
+            .filter_map(|block| block.into_item(&mut std::iter::empty()))
             .collect::<Vec<_>>();
         if items.is_empty() {
             return Ok(());
@@ -385,11 +395,10 @@ impl TurnRunner<'_> {
         }
         let has_tools = step.tool_calls().next().is_some();
         let step = Arc::new(step);
-        let mut candidate = self.agent.clone();
-        candidate
-            .apply_step(&step)
-            .map_err(|error| AshError::Config(error.to_string()))?;
-        self.committer.commit(Arc::clone(&step)).await?;
+        let candidate = self
+            .committer
+            .commit(Arc::clone(&step), &self.agent)
+            .await?;
         self.steps.push(Arc::clone(&step));
         for call in step.tool_calls() {
             if let Ok(output) = &call.result {
@@ -434,27 +443,23 @@ impl TurnRunner<'_> {
         let mut results = results.into_iter();
         let items = content
             .into_iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(Item::Text(text)),
-                ContentBlock::Thought {
-                    text,
-                    elapsed_seconds,
-                } => Some(Item::Thought {
-                    text,
-                    elapsed_seconds,
-                }),
-                ContentBlock::ToolCall { .. } => results.next().map(Item::ToolCall),
-            })
+            .filter_map(|block| block.into_item(&mut results))
             .collect();
         Step { items }
     }
 
-    async fn execute_tool_call(
-        &self,
-        id: ToolCallId,
-        name: String,
-        arguments: serde_json::Value,
-    ) -> ToolCall {
+    async fn execute_tool_call(&self, id: ToolCallId, name: String, arguments: String) -> ToolCall {
+        let parsed = serde_json::from_str::<serde_json::Value>(&arguments).map_err(|error| {
+            ToolError::Execution(format!(
+                "invalid arguments: invalid JSON: {error}. The tool was not executed. \
+                 Send a new tool call with complete JSON arguments. \
+                 The recorded arguments are {{}}; original arguments: {arguments}"
+            ))
+        });
+        let arguments = parsed
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|_| serde_json::json!({}));
         send_event(
             &self.events,
             SessionEvent::ToolStarted {
@@ -465,8 +470,11 @@ impl TurnRunner<'_> {
             },
         )
         .await;
-        let result = limit_tool_result(self.execute_tool(&name, arguments.clone()).await)
-            .map_err(|error| error.to_string());
+        let result = limit_tool_result(match parsed {
+            Ok(arguments) => self.execute_tool(&name, arguments).await,
+            Err(error) => Err(error),
+        })
+        .map_err(|error| error.to_string());
         send_event(
             &self.events,
             SessionEvent::ToolFinished {
@@ -517,7 +525,7 @@ impl TurnRunner<'_> {
                     Some(output) => output,
                     None => tool.execute(context.clone(), arguments).await?,
                 };
-                self.agent.clone().apply_output(&output)?;
+                self.agent.validate_output(&output)?;
                 Ok(output)
             })
             .await?
@@ -598,17 +606,23 @@ async fn collect_response(
     loop {
         let next = tokio::select! {
             biased;
-            () = cancellation.cancelled() => return accumulator.cancelled(),
+            () = cancellation.cancelled() => return accumulator.finish(ResponseEnd::Cancelled),
             next = stream.next() => next,
         };
         let Some(item) = next else {
-            return accumulator.finish();
+            return accumulator.finish(ResponseEnd::Eof);
         };
         match item {
             Ok(item) => accumulator.apply(events, item).await,
-            Err(error) => return accumulator.failed(error),
+            Err(error) => return accumulator.finish(ResponseEnd::Failed(error)),
         }
     }
+}
+
+enum ResponseEnd {
+    Eof,
+    Cancelled,
+    Failed(ProtocolError),
 }
 
 struct ResponseAccumulator {
@@ -692,38 +706,27 @@ impl ResponseAccumulator {
         }
     }
 
-    fn finish(mut self) -> ModelResponse {
+    fn finish(mut self, end: ResponseEnd) -> ModelResponse {
         self.finish_thought();
         let stats = self.stats();
-        match self.stop {
-            Some(reason) => ModelResponse::Stopped {
-                content: self.content,
-                reason,
-                stats,
-            },
-            None => {
-                self.content
-                    .retain(|block| !matches!(block, ContentBlock::ToolCall { .. }));
-                ModelResponse::Truncated {
+        match end {
+            ResponseEnd::Cancelled => ModelResponse::Cancelled { stats },
+            ResponseEnd::Failed(error) => ModelResponse::Failed { error, stats },
+            ResponseEnd::Eof => match self.stop {
+                Some(reason) => ModelResponse::Stopped {
                     content: self.content,
+                    reason,
                     stats,
+                },
+                None => {
+                    self.content
+                        .retain(|block| !matches!(block, ContentBlock::ToolCall { .. }));
+                    ModelResponse::Truncated {
+                        content: self.content,
+                        stats,
+                    }
                 }
-            }
-        }
-    }
-
-    fn cancelled(mut self) -> ModelResponse {
-        self.finish_thought();
-        ModelResponse::Cancelled {
-            stats: self.stats(),
-        }
-    }
-
-    fn failed(mut self, error: ProtocolError) -> ModelResponse {
-        self.finish_thought();
-        ModelResponse::Failed {
-            error,
-            stats: self.stats(),
+            },
         }
     }
 
@@ -886,6 +889,96 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn invalid_call_is_returned_to_model_without_execution_and_can_be_corrected() {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let counter = executions.clone();
+        let tool = define_tool("test", "test", move |_, _: ToolTestArgs| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok("executed".to_string()) }
+        })
+        .unwrap();
+        let valid = |id: &str| ModelEvent::ToolCall {
+            id: ToolCallId::from_provider(id),
+            name: "test".into(),
+            arguments: serde_json::json!({"index": 1}).to_string(),
+        };
+        let raw = "{\"index\":";
+        let model = MockModel {
+            responses: StdMutex::new(VecDeque::from([
+                vec![
+                    Ok(ModelEvent::ToolCall {
+                        id: ToolCallId::from_provider("bad"),
+                        name: "test".into(),
+                        arguments: raw.into(),
+                    }),
+                    Ok(ModelEvent::ToolCall {
+                        id: ToolCallId::from_provider("wrong-type"),
+                        name: "test".into(),
+                        arguments: serde_json::json!({"index": "bad"}).to_string(),
+                    }),
+                    Ok(valid("good")),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ],
+                vec![
+                    Ok(valid("corrected")),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ],
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ],
+            ])),
+            requests: StdMutex::new(Vec::new()),
+        };
+        let agent = Agent::new(ModelId::new("model"), vec![tool]);
+        let (events, mut event_rx) = mpsc::channel(64);
+        let outcome = run_turn(
+            &model,
+            &agent,
+            &Conversation::new(),
+            TurnId::new(),
+            Input::user("run tools"),
+            TurnChannels::immediate(events),
+            ToolContext {
+                identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+                cancellation: CancellationToken::new(),
+                deadline: None,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            outcome.turn.result,
+            TurnResult::Stopped(StopReason::EndTurn)
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let (_, steps) = requests[1].context.current().unwrap();
+        let calls = steps[0].tool_calls().collect::<Vec<_>>();
+        assert_eq!(calls[0].id, ToolCallId::from_provider("bad"));
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
+        let error = calls[0].result.as_ref().unwrap_err();
+        assert!(error.contains("invalid arguments: invalid JSON"));
+        assert!(error.contains("original arguments: {\"index\":"));
+        assert!(calls[1]
+            .result
+            .as_ref()
+            .unwrap_err()
+            .starts_with("invalid arguments:"));
+        assert!(calls[2].result.is_ok());
+        let encoded = serde_json::to_string(&steps[0]).unwrap();
+        let restored: Step = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, *steps[0]);
+        assert!(
+            std::iter::from_fn(|| event_rx.try_recv().ok()).any(|event| {
+                matches!(event, SessionEvent::ToolFinished { id, result: Err(_), .. }
+                if id == ToolCallId::from_provider("bad"))
+            })
+        );
+    }
+
     #[test]
     fn retry_delay_grows_and_caps() {
         assert_eq!(
@@ -957,7 +1050,7 @@ mod tests {
             Ok(ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call"),
                 name: "read".to_string(),
-                arguments: serde_json::json!({}),
+                arguments: serde_json::json!({}).to_string(),
             }),
             Ok(ModelEvent::Usage {
                 input_tokens: 12,
@@ -1051,7 +1144,7 @@ mod tests {
             ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call"),
                 name: "read".to_string(),
-                arguments: serde_json::json!({}),
+                arguments: serde_json::json!({}).to_string(),
             },
             ModelEvent::Stop(StopReason::Other("unknown".to_string())),
         ]);
@@ -1108,7 +1201,7 @@ mod tests {
                 Ok(ModelEvent::ToolCall {
                     id: ToolCallId::from_provider(format!("call-{index}")),
                     name: "test".to_string(),
-                    arguments: serde_json::json!({ "index": index }),
+                    arguments: serde_json::json!({ "index": index }).to_string(),
                 })
             })
             .chain([Ok(ModelEvent::Stop(StopReason::EndTurn))])
@@ -1169,7 +1262,7 @@ mod tests {
                     Ok(ModelEvent::ToolCall {
                         id: ToolCallId::from_provider("call-1"),
                         name: "test".to_string(),
-                        arguments: serde_json::json!({ "index": 1 }),
+                        arguments: serde_json::json!({ "index": 1 }).to_string(),
                     }),
                     Ok(ModelEvent::Usage {
                         input_tokens: 10,
@@ -1181,7 +1274,7 @@ mod tests {
                     Ok(ModelEvent::ToolCall {
                         id: ToolCallId::from_provider("call-2"),
                         name: "test".to_string(),
-                        arguments: serde_json::json!({ "index": 2 }),
+                        arguments: serde_json::json!({ "index": 2 }).to_string(),
                     }),
                     Ok(ModelEvent::Usage {
                         input_tokens: 20,
@@ -1274,7 +1367,7 @@ mod tests {
             ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("call"),
                 name: "read".to_string(),
-                arguments: serde_json::json!({}),
+                arguments: serde_json::json!({}).to_string(),
             },
             ModelEvent::Stop(StopReason::EndTurn),
         ]);

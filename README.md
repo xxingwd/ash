@@ -9,60 +9,72 @@ Ash 是一个 Rust 编写的命令行 coding agent。目前主链路包括：
 - 独立子 Agent 的并行委派、结果接收与恢复
 - 保留终端原生 scrollback 的 inline TUI
 
+## 模型配置
+
+全局配置位于 `~/.ash/ash.yaml`，与会话、历史记录使用同一目录。不读取项目配置。示例：
+
+```yaml
+model: gateway/your-model-id
+
+providers:
+  gateway:
+    base_url: https://api.example.com
+    api_key: "{env:GATEWAY_API_KEY}"
+    models:
+      your-model-id:
+        protocol: openai-responses
+        name: Coding Model
+        context_window: 200000
+        options:
+          reasoning:
+            effort: high
+          max_output_tokens: 8192
+```
+
+供应商负责共享地址和认证；模型条目的 key 就是发送给 API 的真实模型 ID，也用于 `provider/model` 引用。
+`name` 仅用于界面显示，可省略，默认显示模型 key；不再单独填写 `model_id`。
+每个模型还可配置上下文窗口和原生请求参数。每个模型的 `protocol` 必填，支持 `anthropic`、`openai`
+和 `openai-responses`。`base_url` 沿用 Ash 的服务根地址语义，由适配器追加
+`/v1/messages`、`/v1/chat/completions` 或 `/v1/responses`，不要重复填写 `/v1`。
+密钥支持完整字符串形式的 `{env:VARIABLE}` 引用；仅选中的模型要求对应变量存在。
+未知配置字段、无效协议、空模型 ID、非正上下文窗口和受保护的请求参数会报错。
+
+启动模型依次取 `-m/--model` > YAML 的 `model` > 最近使用的有效模型 >
+按完整标识排序的第一个模型。显式指定但不存在的模型会报错，不会静默回退。
+使用 YAML 模型目录时，配置和命令行均使用完整的 `provider/model`：
+
+```bash
+export GATEWAY_API_KEY=...
+cargo run -p ash-cli -- --model gateway/your-model-id
+```
+
+交互模式输入 `/model`（别名 `/models`）打开列表，输入文字过滤名称和供应商，
+↑/↓ 或 Ctrl+P/Ctrl+N 选择，Enter 确认，Esc 取消。输入 `/mo` 可使用现有 Tab 命令补全。
+列表标记当前模型和最近使用的模型；无匹配时可以继续修改搜索词。
+切换仅在空闲时允许，保留当前会话历史，同时更新后续请求的连接、参数和上下文窗口。
+后续 `/new`、`/resume` 使用当前选择；独立子代理继续使用启动时的角色模型。
+最近使用记录单独保存在 `~/.ash/model.json`，不改写 YAML 中的默认模型。
+
+模型相关 CLI 参数只保留 `-m/--model`，可放在 `run` 前或后。协议、地址、上下文窗口和请求参数
+统一在 YAML 中配置；不再读取 `ASH_MODEL`、`ASH_PROTOCOL`、`ASH_BASE_URL`、`ASH_API_KEY`、
+`ASH_MAX_CONTEXT_TOKENS` 或 `ASH_MODEL_CONFIG` 作为隐式覆盖。密钥只读取 YAML 显式引用的环境变量。
+没有配置模型时会提示配置文件路径，不再回退到内置模型或环境变量模式。
+
 ## 运行
 
-在进程环境中提供配置，然后直接运行 CLI：
+配置好 `ash.yaml` 并设置其中引用的密钥变量后：
 
 ```bash
-export ASH_PROTOCOL=openai-responses
-export ASH_MODEL=gpt-5
-export ASH_BASE_URL=https://api.example.com
-export ASH_API_KEY=...
-export ASH_MODEL_CONFIG='reasoning.effort=high;temperature=0.2'
-cargo run -p ash-cli
+ash                                  # 使用默认模型
+ash -m gateway/your-model-id                 # 临时切换模型
+ash run -m gateway/your-model-id "inspect this project"
 ```
 
-也可以只对单次命令设置环境变量：
+使用源码运行时，将 `ash` 替换为 `cargo run -p ash-cli --`。
+`--skill`、`--profile` 和 `run --log` 继续用于对应的非模型功能。
 
-```bash
-ASH_PROTOCOL=openai-responses \
-ASH_MODEL=gpt-5 \
-ASH_API_KEY=your-key \
-ASH_MODEL_CONFIG='reasoning.effort=high' \
-cargo run -p ash-cli
-```
-
-CLI 参数优先于对应的环境变量。
-
-Anthropic：
-
-```bash
-export ASH_API_KEY=...
-cargo run -p ash-cli -- --model claude-sonnet-4-20250514
-```
-
-OpenAI Responses：
-
-```bash
-export ASH_API_KEY=...
-cargo run -p ash-cli -- \
-  --protocol openai-responses \
-  --model gpt-5
-```
-
-兼容服务可以通过 `--base-url` 指定地址。
-
-`ASH_MODEL_CONFIG` 用 `;` 分隔 `key=value` 覆盖项，`.` 表示 body 中的嵌套对象。`true`、
-`false`、`null`、整数和小数会保留为 JSON 标量，其余值为字符串。例如 OpenAI Responses
-使用 `reasoning.effort=high`，Anthropic 可使用
-`thinking.type=adaptive;output_config.effort=high`。Ash 不解释这些供应商字段，只在发送前
-写入请求 body；`model`、`messages`、`input`、`tools`、`stream`、`system` 和
-`instructions` 等请求结构字段不能覆盖。
-这些配置在启动时读取、解析一次；嵌入式调用通过 `ProviderConfig.model_config` 显式传入，
-不同 adapter 的配置相互独立，请求转换不再读取进程环境变量。
-
-模型上下文窗口默认是 1M token，可用 `--max-context-tokens` 或
-`ASH_MAX_CONTEXT_TOKENS` 覆盖。Ash 使用每 4 个 UTF-8 字节约 1 token 的轻量估算，不引入 tokenizer
+模型上下文窗口默认是 1M token，可通过 YAML 中模型的 `context_window` 设置。
+Ash 使用每 4 个 UTF-8 字节约 1 token 的轻量估算，不引入 tokenizer
 依赖；该估算只用于模型调用前的 context preflight 和自动压缩判断。Turn 结束后的 `Worked`
 行显示本轮所有模型请求返回的输入、输出 token、生成速度和实际工具调用数；服务端未返回
 usage 时不会用本地估算回填。
@@ -159,7 +171,7 @@ Session ID：
 ```
 
 普通新会话在第一个 Step 完成或 Turn 结束时创建文件；带非空历史的 fork 会立即写入新文件。
-首行 `Init` 保存身份、标题和初始角色 / 提示词 / 能力快照。每轮写入 `TurnStart`、零个或多个
+首行 `Init` 保存身份、标题和初始角色 / 提示词 / 能力快照。标题直接取首次用户输入，不调用模型生成；列表与恢复都使用首行标题。每轮写入 `TurnStart`、零个或多个
 `TurnStep` 和 `TurnEnd`；`TurnStep` 将工具结果与更新后的能力快照一起同步落盘，然后才用于下一次
 模型请求。`Checkpoint` 保存压缩摘要。恢复遇到未封口的 Turn 时截去其对话内容，但通过
 `Definition` 记录保留已经提交的能力快照，避免再次恢复时丢失已安装工具。

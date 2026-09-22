@@ -172,6 +172,36 @@ mod tests {
     }
 
     #[test]
+    fn truncation_matches_path_order_across_directories() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        let mut paths = (0..=MAX_RESULTS)
+            .map(|index| std::path::PathBuf::from(format!("a/z{index:03}.rs")))
+            .collect::<Vec<_>>();
+        paths.push("a.rs".into());
+        for path in &paths {
+            std::fs::write(root.path().join(path), "").unwrap();
+        }
+        paths.sort();
+        let output = find_files(
+            root.path(),
+            ".",
+            "*.rs",
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(
+            output.lines().skip(1).take(MAX_RESULTS).collect::<Vec<_>>(),
+            paths
+                .iter()
+                .take(MAX_RESULTS)
+                .map(|path| path.to_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn truncates_large_result_sets() {
         let root = tempfile::tempdir().unwrap();
         for index in 0..=MAX_RESULTS {

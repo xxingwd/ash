@@ -142,17 +142,6 @@ impl Runtime {
         self.model.as_ref()
     }
 
-    /// Generate a short name using the configured provider, without running tools
-    /// or adding the naming exchange to a session's history. Dropping the future
-    /// cancels the request; a stalled provider is bounded by a 30-second timeout.
-    pub async fn generate_title(
-        &self,
-        agent: &Agent,
-        prompt: &str,
-    ) -> Result<String, ash_core::AshError> {
-        crate::title::generate(self.model(), agent.model().clone(), prompt).await
-    }
-
     pub(crate) fn model_handle(&self) -> Arc<dyn ModelClient> {
         Arc::clone(&self.model)
     }

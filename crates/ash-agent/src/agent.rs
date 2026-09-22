@@ -129,19 +129,25 @@ impl Agent {
         &self.observed_instructions
     }
 
+    fn capability_tool(&self, name: &str) -> Result<&Arc<dyn Tool>, ToolError> {
+        self.catalog
+            .iter()
+            .find(|tool| tool.name() == name)
+            .ok_or_else(|| ToolError::Execution(format!("unregistered capability tool: {name}")))
+    }
+
+    pub(crate) fn validate_output(&self, output: &ash_core::ToolOutput) -> Result<(), ToolError> {
+        output
+            .installed_tools
+            .iter()
+            .try_for_each(|name| self.capability_tool(name).map(|_| ()))
+    }
+
     pub(crate) fn apply_output(&mut self, output: &ash_core::ToolOutput) -> Result<(), ToolError> {
         let additions = output
             .installed_tools
             .iter()
-            .map(|name| {
-                self.catalog
-                    .iter()
-                    .find(|tool| tool.name() == name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ToolError::Execution(format!("unregistered capability tool: {name}"))
-                    })
-            })
+            .map(|name| self.capability_tool(name).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         for tool in additions {
             if !self
@@ -357,6 +363,30 @@ mod tests {
 
     fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
         define_tool(name, description, |_, ()| async { Ok("ok") }).unwrap()
+    }
+
+    #[test]
+    fn capability_validation_does_not_install_tools_and_rejects_partial_additions() {
+        let mut agent = Agent::new(ModelId::new("test"), vec![named_tool("read", "read")])
+            .without_tools(&["read"]);
+        let mut output = ash_core::ToolOutput {
+            installed_tools: vec!["read".into()],
+            ..Default::default()
+        };
+        agent.validate_output(&output).unwrap();
+        assert!(agent.tools().is_empty());
+
+        output.installed_tools.push("missing".into());
+        let error = agent.validate_output(&output).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            agent.apply_output(&output).unwrap_err().to_string()
+        );
+        assert!(agent.tools().is_empty());
+
+        output.installed_tools.pop();
+        agent.apply_output(&output).unwrap();
+        assert_eq!(agent.tools()[0].name(), "read");
     }
 
     #[test]

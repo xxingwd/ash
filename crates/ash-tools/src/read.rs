@@ -156,7 +156,7 @@ async fn read_file(
 ) -> Result<ToolOutput, ToolError> {
     let requested = requested.to_string();
     crate::path::ensure_running(&cancellation, deadline)?;
-    let path = workspace.path(&requested)?;
+    let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
         crate::path::ensure_running(&cancellation, deadline)?;
         let mut options = std::fs::OpenOptions::new();

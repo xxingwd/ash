@@ -1,22 +1,15 @@
 mod input_history;
+mod models;
 mod modes;
-mod titles;
 
-use ash_protocol::Protocol;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-
-fn parse_protocol_arg(value: &str) -> Result<Protocol, String> {
-    value
-        .parse()
-        .map_err(|_| format!("unknown protocol: {value}"))
-}
 
 #[derive(Parser)]
 #[command(name = "ash", about = "AI coding agent", version)]
 struct Cli {
-    /// Model to use
-    #[arg(short, long)]
+    /// Model to use (provider/model from ash.yaml)
+    #[arg(short, long, global = true)]
     model: Option<String>,
 
     /// Skill to activate
@@ -29,18 +22,6 @@ struct Cli {
         help = "Agent role: default, explore, or review"
     )]
     profile: String,
-
-    /// Provider protocol (anthropic, openai, openai-responses)
-    #[arg(long, value_parser = parse_protocol_arg)]
-    protocol: Option<Protocol>,
-
-    /// Base URL override
-    #[arg(long)]
-    base_url: Option<String>,
-
-    /// Model context window in tokens
-    #[arg(long)]
-    max_context_tokens: Option<usize>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -90,6 +71,22 @@ fn init_logging(enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_selection_works_before_and_after_run() {
+        for args in [
+            vec!["ash", "-m", "gateway/coding", "run", "inspect"],
+            vec!["ash", "run", "--model", "gateway/coding", "inspect"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap().model.as_deref(),
+                Some("gateway/coding")
+            );
+        }
+        for flag in ["--protocol", "--base-url", "--max-context-tokens"] {
+            assert!(Cli::try_parse_from(["ash", flag, "value"]).is_err());
+        }
+    }
 
     #[test]
     fn profile_defaults_and_explicit_role_are_parsed() {

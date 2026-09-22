@@ -116,7 +116,7 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
         busy,
         status_header: &status_header,
         elapsed: &elapsed,
-        turn_activity: state.turn_activity,
+        turn_activity: state.turn.activity,
         context_tokens: state.context.map(|context| context.tokens),
         context_limit: state.context.map(|context| context.limit),
         prompt_lines: &prompt.lines,
@@ -158,19 +158,16 @@ fn render_view(input: ViewportInput<'_>) -> ViewportFrame {
         .collect::<Vec<_>>();
     let layout = layout_stack(width, &items);
     let menu_rows = u16::try_from(input.menu.item_count().min(MENU_MAX_ROWS)).unwrap_or(u16::MAX);
-    let (screen_rows, fitted_height) = fit_screen_rows(
-        ScreenRows {
-            transcript: layout.height,
-            status: u16::from(input.busy),
-            composer: requested_composer_rows,
-            menu: menu_rows,
-            subagents: subagent_rows(input.subagents),
-            footer: if menu_rows == 0 { FOOTER_ROWS } else { 0 },
-        },
-        terminal_height,
-    );
+    let mut requested = ScreenRows::default();
+    requested[ScreenPart::Transcript] = layout.height;
+    requested[ScreenPart::Status] = u16::from(input.busy);
+    requested[ScreenPart::Composer] = requested_composer_rows;
+    requested[ScreenPart::Menu] = menu_rows;
+    requested[ScreenPart::Subagents] = subagent_rows(input.subagents);
+    requested[ScreenPart::Footer] = if menu_rows == 0 { FOOTER_ROWS } else { 0 };
+    let (screen_rows, fitted_height) = fit_screen_rows(requested, terminal_height);
     let screen = layout_screen(width, screen_rows, fitted_height);
-    let transcript_view_rows = screen.transcript.height;
+    let transcript_view_rows = screen[ScreenPart::Transcript].height;
 
     let max_scroll_top = layout.height.saturating_sub(transcript_view_rows);
     let scroll_top = input
@@ -186,25 +183,38 @@ fn render_view(input: ViewportInput<'_>) -> ViewportFrame {
         &mut buffer,
     );
 
-    if !screen.status.is_empty() {
-        render_status(screen.status, &input, &mut buffer);
+    if !screen[ScreenPart::Status].is_empty() {
+        render_status(screen[ScreenPart::Status], &input, &mut buffer);
     }
 
-    let prompt = prompt_window(&input, screen.composer.height);
-    render_composer(screen.composer, &prompt, &mut buffer);
-    if !screen.subagents.is_empty() {
-        render_subagents(screen.subagents, input.subagents, &mut buffer);
+    let prompt = prompt_window(&input, screen[ScreenPart::Composer].height);
+    render_composer(screen[ScreenPart::Composer], &prompt, &mut buffer);
+    if !screen[ScreenPart::Subagents].is_empty() {
+        render_subagents(screen[ScreenPart::Subagents], input.subagents, &mut buffer);
     }
     match input.menu {
-        MenuView::None => render_footer(screen.footer, &input, &mut buffer),
+        MenuView::Models {
+            items,
+            selected,
+            query,
+        } => {
+            render_model_menu(
+                screen[ScreenPart::Menu],
+                items,
+                selected,
+                query,
+                &mut buffer,
+            );
+        }
+        MenuView::None => render_footer(screen[ScreenPart::Footer], &input, &mut buffer),
         MenuView::Commands { items, selected } => {
-            render_command_menu(screen.menu, items, selected, &mut buffer);
+            render_command_menu(screen[ScreenPart::Menu], items, selected, &mut buffer);
         }
         MenuView::Sessions { items, selected } => {
-            render_session_menu(screen.menu, items, selected, &mut buffer);
+            render_session_menu(screen[ScreenPart::Menu], items, selected, &mut buffer);
         }
         MenuView::ForkPoints { items, selected } => {
-            render_fork_menu(screen.menu, items, selected, &mut buffer);
+            render_fork_menu(screen[ScreenPart::Menu], items, selected, &mut buffer);
         }
     }
 
@@ -214,7 +224,9 @@ fn render_view(input: ViewportInput<'_>) -> ViewportFrame {
             .unwrap_or(u16::MAX)
             .min(terminal_height)
             .max(1),
-        cursor_row: screen.composer.y.saturating_add(prompt.cursor_row),
+        cursor_row: screen[ScreenPart::Composer]
+            .y
+            .saturating_add(prompt.cursor_row),
         cursor_column: COMPOSER_TEXT_COLUMN
             .saturating_add(prompt.cursor_column)
             .min(input.terminal_width.saturating_sub(1)),
@@ -266,27 +278,7 @@ pub(crate) fn grouped_transcript<'a>(
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct ScreenRows {
-    transcript: u16,
-    status: u16,
-    composer: u16,
-    menu: u16,
-    subagents: u16,
-    footer: u16,
-}
-
-#[derive(Default)]
-struct ScreenAreas {
-    transcript: Rect,
-    status: Rect,
-    composer: Rect,
-    menu: Rect,
-    subagents: Rect,
-    footer: Rect,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ScreenPart {
     Transcript,
     Status,
@@ -294,6 +286,26 @@ enum ScreenPart {
     Menu,
     Subagents,
     Footer,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScreenParts<T>([T; ScreenPart::Footer as usize + 1]);
+
+type ScreenRows = ScreenParts<u16>;
+type ScreenAreas = ScreenParts<Rect>;
+
+impl<T> std::ops::Index<ScreenPart> for ScreenParts<T> {
+    type Output = T;
+
+    fn index(&self, part: ScreenPart) -> &T {
+        &self.0[part as usize]
+    }
+}
+
+impl<T> std::ops::IndexMut<ScreenPart> for ScreenParts<T> {
+    fn index_mut(&mut self, part: ScreenPart) -> &mut T {
+        &mut self.0[part as usize]
+    }
 }
 
 // Order defines which sections yield space first as the terminal shrinks.
@@ -313,26 +325,15 @@ const REMOVE_ORDER: [ScreenPart; 5] = [
 ];
 
 impl ScreenRows {
-    const fn rows_mut(&mut self, part: ScreenPart) -> &mut u16 {
-        match part {
-            ScreenPart::Transcript => &mut self.transcript,
-            ScreenPart::Status => &mut self.status,
-            ScreenPart::Composer => &mut self.composer,
-            ScreenPart::Menu => &mut self.menu,
-            ScreenPart::Subagents => &mut self.subagents,
-            ScreenPart::Footer => &mut self.footer,
-        }
-    }
-
     fn shrink_to_fit(&mut self, part: ScreenPart, minimum: u16, height: u16) {
         let overflow = screen_overflow(*self, height);
-        let rows = self.rows_mut(part);
+        let rows = &mut self[part];
         *rows = rows.saturating_sub(overflow.min(rows.saturating_sub(minimum)));
     }
 
     fn remove_if_needed(&mut self, part: ScreenPart, height: u16) {
         if screen_height(*self) > u32::from(height) {
-            *self.rows_mut(part) = 0;
+            self[part] = 0;
         }
     }
 }
@@ -355,41 +356,41 @@ fn screen_overflow(rows: ScreenRows, height: u16) -> u16 {
     u16::try_from(screen_height(rows).saturating_sub(u32::from(height))).unwrap_or(u16::MAX)
 }
 
+impl ScreenRows {
+    // The menu shares the composer's surface, without a gap between them.
+    fn sections(self) -> [(ScreenPart, u16); 5] {
+        [
+            ScreenPart::Transcript,
+            ScreenPart::Status,
+            ScreenPart::Composer,
+            ScreenPart::Subagents,
+            ScreenPart::Footer,
+        ]
+        .map(|part| {
+            let height = if part == ScreenPart::Composer {
+                self[part].saturating_add(self[ScreenPart::Menu])
+            } else {
+                self[part]
+            };
+            (part, height)
+        })
+    }
+}
+
 fn screen_height(rows: ScreenRows) -> u32 {
-    let values = [
-        rows.transcript,
-        rows.status,
-        rows.composer.saturating_add(rows.menu),
-        rows.subagents,
-        rows.footer,
-    ];
-    let content = values
-        .iter()
-        .fold(0_u32, |total, rows| total + u32::from(*rows));
-    let gaps = u32::try_from(
-        values
-            .iter()
-            .filter(|rows| **rows > 0)
-            .count()
-            .saturating_sub(1),
-    )
-    .unwrap_or(u32::MAX);
-    content + gaps * u32::from(SCREEN_SPACING)
+    let (content, count) = rows
+        .sections()
+        .into_iter()
+        .fold((0, 0_u32), |(height, count), (_, rows)| {
+            (height + u32::from(rows), count + u32::from(rows > 0))
+        });
+    content + count.saturating_sub(1) * u32::from(SCREEN_SPACING)
 }
 
 fn layout_screen(width: u16, rows: ScreenRows, fitted_height: u32) -> ScreenAreas {
     let mut parts = Vec::with_capacity(5);
     let mut constraints = Vec::with_capacity(5);
-    for (part, rows) in [
-        (ScreenPart::Transcript, rows.transcript),
-        (ScreenPart::Status, rows.status),
-        (
-            ScreenPart::Composer,
-            rows.composer.saturating_add(rows.menu),
-        ),
-        (ScreenPart::Subagents, rows.subagents),
-        (ScreenPart::Footer, rows.footer),
-    ] {
+    for (part, rows) in rows.sections() {
         if rows > 0 {
             parts.push(part);
             constraints.push(Constraint::Length(rows));
@@ -407,22 +408,15 @@ fn layout_screen(width: u16, rows: ScreenRows, fitted_height: u32) -> ScreenArea
         ));
     let mut areas = ScreenAreas::default();
     for (part, area) in parts.into_iter().zip(layout.iter().copied()) {
-        match part {
-            ScreenPart::Transcript => areas.transcript = area,
-            ScreenPart::Status => areas.status = area,
-            ScreenPart::Composer if rows.menu > 0 => {
-                let input_surface = Layout::vertical([
-                    Constraint::Length(rows.composer),
-                    Constraint::Length(rows.menu),
-                ])
-                .split(area);
-                areas.composer = input_surface[0];
-                areas.menu = input_surface[1];
-            }
-            ScreenPart::Composer => areas.composer = area,
-            ScreenPart::Menu => areas.menu = area,
-            ScreenPart::Subagents => areas.subagents = area,
-            ScreenPart::Footer => areas.footer = area,
+        areas[part] = area;
+        if part == ScreenPart::Composer && rows[ScreenPart::Menu] > 0 {
+            let input_surface = Layout::vertical([
+                Constraint::Length(rows[ScreenPart::Composer]),
+                Constraint::Length(rows[ScreenPart::Menu]),
+            ])
+            .split(area);
+            areas[ScreenPart::Composer] = input_surface[0];
+            areas[ScreenPart::Menu] = input_surface[1];
         }
     }
     areas
@@ -435,24 +429,20 @@ struct PromptWindow<'a> {
 }
 
 fn prompt_window<'a>(input: &'a ViewportInput<'_>, rows: u16) -> PromptWindow<'a> {
-    let total = input.prompt_lines.len();
-    if total == 0 {
+    let Some(window) = visible_window(
+        input.prompt_lines.len(),
+        usize::from(input.prompt_cursor_row),
+        usize::from(rows.max(1)),
+    ) else {
         return PromptWindow {
             lines: &[],
             cursor_row: 0,
             cursor_column: 0,
         };
-    }
-
-    let visible = usize::from(rows.max(1)).min(total);
-    let cursor = usize::from(input.prompt_cursor_row).min(total - 1);
-    let start = cursor
-        .saturating_add(1)
-        .saturating_sub(visible)
-        .min(total - visible);
+    };
     PromptWindow {
-        lines: &input.prompt_lines[start..start + visible],
-        cursor_row: u16::try_from(cursor - start).unwrap_or(u16::MAX),
+        lines: &input.prompt_lines[window.start..window.end()],
+        cursor_row: u16::try_from(window.selected - window.start).unwrap_or(u16::MAX),
         cursor_column: input.prompt_cursor_column,
     }
 }
@@ -502,7 +492,7 @@ fn render_subagents(area: Rect, subagents: &[SubagentView], buffer: &mut Buffer)
         let available = usize::from(area.width).saturating_sub(prefix_width);
         let name_width = UnicodeWidthStr::width(subagent.name.as_str());
         let metrics = activity_metrics(
-            subagent.activity,
+            subagent.total_activity(),
             available.saturating_sub(name_width).saturating_sub(2),
         );
         let show_metrics = !metrics.is_empty()
@@ -764,6 +754,55 @@ fn footer_right_width(context: Option<&str>, protocol: Option<&str>) -> u16 {
         .saturating_add(separator_width)
 }
 
+fn render_model_menu(
+    area: Rect,
+    items: &[crate::ModelOption],
+    selected: usize,
+    query: &str,
+    buffer: &mut Buffer,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let heading = format!("Model: {query}  (type to filter, ↑↓ select, Enter confirm, Esc cancel)");
+    buffer.set_line(area.x, area.y, &Line::raw(heading), area.width);
+    let rows = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    if rows.is_empty() {
+        return;
+    }
+    if items.is_empty() {
+        buffer.set_line(
+            rows.x,
+            rows.y,
+            &Line::raw("  No matching models"),
+            rows.width,
+        );
+    } else {
+        render_menu_rows(rows, items, selected, buffer, |_, style, prefix, item| {
+            let marker = if item.current {
+                " [current]"
+            } else if item.recent {
+                " [recent]"
+            } else {
+                ""
+            };
+            let text = sanitize_single_line(&format!("{}  {}{}", item.name, item.id, marker));
+            vec![
+                Span::styled(prefix, style),
+                Span::styled(
+                    truncate_end(&text, usize::from(rows.width).saturating_sub(2)),
+                    style,
+                ),
+            ]
+        });
+    }
+}
+
 fn render_command_menu(
     area: Rect,
     items: &[CommandCompletion],
@@ -867,7 +906,7 @@ fn render_menu_rows<T>(
     buffer: &mut Buffer,
     row: impl Fn(usize, Style, &'static str, &T) -> Vec<Span<'static>>,
 ) {
-    let Some(window) = menu_window(items.len(), selected, usize::from(area.height)) else {
+    let Some(window) = visible_window(items.len(), selected, usize::from(area.height)) else {
         return;
     };
     for (offset, item) in items[window.start..window.end()].iter().enumerate() {
@@ -893,19 +932,19 @@ fn render_menu_rows<T>(
     }
 }
 
-struct MenuWindow {
+struct VisibleWindow {
     start: usize,
     visible: usize,
     selected: usize,
 }
 
-impl MenuWindow {
+impl VisibleWindow {
     const fn end(&self) -> usize {
         self.start + self.visible
     }
 }
 
-fn menu_window(items_len: usize, selected: usize, max_visible: usize) -> Option<MenuWindow> {
+fn visible_window(items_len: usize, selected: usize, max_visible: usize) -> Option<VisibleWindow> {
     let visible = max_visible.min(items_len);
     if visible == 0 {
         return None;
@@ -915,7 +954,7 @@ fn menu_window(items_len: usize, selected: usize, max_visible: usize) -> Option<
         .saturating_add(1)
         .saturating_sub(visible)
         .min(items_len.saturating_sub(visible));
-    Some(MenuWindow {
+    Some(VisibleWindow {
         start,
         visible,
         selected,
@@ -983,46 +1022,51 @@ mod tests {
     }
 
     #[test]
-    fn screen_layout_handles_saturated_transcript_heights() {
-        let (rows, fitted_height) = fit_screen_rows(
-            ScreenRows {
-                transcript: u16::MAX,
-                status: 1,
-                composer: 1,
-                menu: 0,
-                subagents: 0,
-                footer: 1,
-            },
-            24,
-        );
+    fn model_picker_shows_search_selection_and_empty_results_at_small_sizes() {
+        let models = [crate::ModelOption {
+            id: "gateway/coding".into(),
+            name: "Coding".into(),
+            current: true,
+            recent: true,
+        }];
+        let area = Rect::new(0, 0, 80, 3);
+        let mut buffer = Buffer::empty(area);
+        render_model_menu(area, &models, 0, "cod", &mut buffer);
+        assert!(row_text(&buffer, 0).contains("Model: cod"));
+        assert!(row_text(&buffer, 1).contains("› Coding  gateway/coding [current]"));
+        for height in 0..=3 {
+            for width in [0, 1, 20, 80] {
+                let area = Rect::new(0, 0, width, height);
+                let mut buffer = Buffer::empty(area);
+                render_model_menu(area, &[], 0, "missing", &mut buffer);
+                if height > 1 && width == 80 {
+                    assert!(row_text(&buffer, 1).contains("No matching models"));
+                }
+            }
+        }
+    }
 
-        assert_eq!(rows.transcript, 18);
+    #[test]
+    fn screen_layout_handles_saturated_transcript_heights() {
+        let (rows, fitted_height) = fit_screen_rows(ScreenParts([u16::MAX, 1, 1, 0, 0, 1]), 24);
+
+        assert_eq!(rows[ScreenPart::Transcript], 18);
         assert_eq!(fitted_height, 24);
         assert_eq!(screen_height(rows), 24);
     }
 
     #[test]
     fn screen_layout_keeps_the_composer_in_a_one_row_terminal() {
-        let (rows, fitted_height) = fit_screen_rows(
-            ScreenRows {
-                transcript: 10,
-                status: 1,
-                composer: 4,
-                menu: 6,
-                subagents: 0,
-                footer: 1,
-            },
-            1,
-        );
+        let (rows, fitted_height) = fit_screen_rows(ScreenParts([10, 1, 4, 6, 0, 1]), 1);
 
-        assert_eq!(rows.composer, 1);
+        assert_eq!(rows[ScreenPart::Composer], 1);
         assert_eq!(fitted_height, 1);
         assert_eq!(screen_height(rows), 1);
     }
 
     #[test]
     fn places_status_composer_and_footer_after_short_content() {
-        let blocks = [LiveBlock::assistant(1, "answer".to_string())];
+        let blocks = [LiveBlock::assistant("answer".to_string())];
         let frame = render_view(ViewportInput {
             terminal_width: 80,
             terminal_height: 24,
@@ -1138,7 +1182,7 @@ mod tests {
 
     #[test]
     fn subagents_render_below_the_composer_and_above_the_footer() {
-        let blocks = [LiveBlock::assistant(1, "answer".to_string())];
+        let blocks = [LiveBlock::assistant("answer".to_string())];
         let subagents = [
             SubagentView {
                 root_id: ash_core::SessionId::new(),
@@ -1146,6 +1190,7 @@ mod tests {
                 name: "inspect_glob".to_string(),
                 state: SubagentViewState::Running,
                 activity: TurnActivity::default(),
+                completed_activity: TurnActivity::default(),
                 active_turn: None,
             },
             SubagentView {
@@ -1154,6 +1199,7 @@ mod tests {
                 name: "fix_bash".to_string(),
                 state: SubagentViewState::Running,
                 activity: TurnActivity::default(),
+                completed_activity: TurnActivity::default(),
                 active_turn: None,
             },
         ];
@@ -1187,13 +1233,14 @@ mod tests {
 
     #[test]
     fn idle_subagents_remain_visible() {
-        let blocks = [LiveBlock::assistant(1, "answer".to_string())];
+        let blocks = [LiveBlock::assistant("answer".to_string())];
         let subagents = [SubagentView {
             root_id: ash_core::SessionId::new(),
             session_id: ash_core::SessionId::new(),
             name: "inspect_glob".to_string(),
             state: SubagentViewState::Idle,
             activity: TurnActivity::default(),
+            completed_activity: TurnActivity::default(),
             active_turn: None,
         }];
         let frame = render_view(ViewportInput {
@@ -1232,6 +1279,7 @@ mod tests {
                 name: "idle".to_string(),
                 state: SubagentViewState::Idle,
                 activity: TurnActivity::default(),
+                completed_activity: TurnActivity::default(),
                 active_turn: None,
             },
             SubagentView {
@@ -1240,6 +1288,7 @@ mod tests {
                 name: "running".to_string(),
                 state: SubagentViewState::Running,
                 activity: TurnActivity::default(),
+                completed_activity: TurnActivity::default(),
                 active_turn: None,
             },
         ];
@@ -1260,6 +1309,7 @@ mod tests {
             name: "a_very_long_agent_name_that_would_hide_usage".to_string(),
             state: SubagentViewState::Idle,
             activity: TurnActivity::default(),
+            completed_activity: TurnActivity::default(),
             active_turn: None,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 54, 1));
@@ -1285,13 +1335,21 @@ mod tests {
                 },
                 completed_tool_calls: 2,
             },
+            completed_activity: TurnActivity {
+                stats: ash_core::TurnStats {
+                    input_tokens: 30,
+                    output_tokens: 15,
+                    generation_ms: 300,
+                },
+                completed_tool_calls: 3,
+            },
             active_turn: Some(TurnId::new()),
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 1));
 
         render_subagents(Rect::new(0, 0, 80, 1), &[agent], &mut buffer);
 
-        assert_eq!(row_text(&buffer, 0), "● worker  120 / 25 · 125/s · 2 tools");
+        assert_eq!(row_text(&buffer, 0), "● worker  150 / 40 · 80/s · 5 tools");
         assert!(buffer
             .cell((2, 0))
             .expect("name")
@@ -1314,6 +1372,7 @@ mod tests {
                 name: format!("agent_{index}"),
                 state: SubagentViewState::Idle,
                 activity: TurnActivity::default(),
+                completed_activity: TurnActivity::default(),
                 active_turn: None,
             })
             .collect::<Vec<_>>();
@@ -1487,7 +1546,7 @@ mod tests {
 
     #[test]
     fn running_reasoning_starts_at_the_top_of_the_transcript() {
-        let mut reasoning = LiveBlock::reasoning(1);
+        let mut reasoning = LiveBlock::reasoning();
         assert!(reasoning.append_reasoning_source("inspect first"));
         let blocks = [reasoning];
         let frame = render_view(ViewportInput {
@@ -1518,7 +1577,6 @@ mod tests {
     #[test]
     fn transcript_blocks_share_the_screen_with_the_composer() {
         let blocks = [LiveBlock::history(
-            1,
             crate::history_block::HistoryBlock::info("restored output"),
         )];
         let frame = render_view(ViewportInput {
@@ -1554,8 +1612,8 @@ mod tests {
     #[test]
     fn submitted_input_uses_content_height_and_shared_block_spacing() {
         let blocks = [
-            LiveBlock::history(1, crate::history_block::HistoryBlock::user("hello")),
-            LiveBlock::history(2, crate::history_block::HistoryBlock::info("after")),
+            LiveBlock::history(crate::history_block::HistoryBlock::user("hello")),
+            LiveBlock::history(crate::history_block::HistoryBlock::info("after")),
         ];
         let frame = render_view(ViewportInput {
             terminal_width: 40,
@@ -1589,7 +1647,6 @@ mod tests {
     #[test]
     fn multiline_composer_grows_between_the_transcript_and_footer() {
         let blocks = [LiveBlock::history(
-            1,
             crate::history_block::HistoryBlock::info("before"),
         )];
         let prompt = ["one".to_string(), "two".to_string(), "three".to_string()];
@@ -1663,10 +1720,9 @@ mod tests {
     fn transcript_follows_the_bottom_and_keeps_the_composer_fixed() {
         let blocks = (0..10)
             .map(|index| {
-                LiveBlock::history(
-                    index + 1,
-                    crate::history_block::HistoryBlock::info(&format!("entry {index}")),
-                )
+                LiveBlock::history(crate::history_block::HistoryBlock::info(&format!(
+                    "entry {index}"
+                )))
             })
             .collect::<Vec<_>>();
         let frame = render_view(ViewportInput {
@@ -1705,10 +1761,9 @@ mod tests {
     fn explicit_scroll_top_keeps_older_transcript_rows_visible() {
         let blocks = (0..10)
             .map(|index| {
-                LiveBlock::history(
-                    index + 1,
-                    crate::history_block::HistoryBlock::info(&format!("entry {index}")),
-                )
+                LiveBlock::history(crate::history_block::HistoryBlock::info(&format!(
+                    "entry {index}"
+                )))
             })
             .collect::<Vec<_>>();
         let frame = render_view(ViewportInput {
@@ -1743,34 +1798,29 @@ mod tests {
     fn consecutive_groupable_tools_follow_their_grouping_policy() {
         let blocks = [
             LiveBlock::tool(
-                1,
                 "read".to_string(),
                 serde_json::json!({"path": "/workspace/src/inline.rs"}),
                 String::new(),
                 false,
             ),
             LiveBlock::running_tool(
-                2,
                 ash_core::ToolCallId::from_provider("call-2"),
                 "read".to_string(),
                 serde_json::json!({"path": "/workspace/src/viewport.rs"}),
             ),
             LiveBlock::tool(
-                3,
                 "skill".to_string(),
                 serde_json::json!({"name": "review"}),
                 "review instructions".to_string(),
                 false,
             ),
             LiveBlock::tool(
-                4,
                 "skill".to_string(),
                 serde_json::json!({"name": "explore"}),
                 "explore instructions".to_string(),
                 false,
             ),
             LiveBlock::tool(
-                5,
                 "bash".to_string(),
                 serde_json::json!({"command": "pwd"}),
                 "/tmp".to_string(),
@@ -1822,21 +1872,18 @@ mod tests {
     fn failed_silent_tool_breaks_a_group_and_keeps_its_output() {
         let blocks = [
             LiveBlock::tool(
-                1,
                 "read".to_string(),
                 serde_json::json!({"path": "/workspace/src/inline.rs"}),
                 String::new(),
                 false,
             ),
             LiveBlock::tool(
-                2,
                 "read".to_string(),
                 serde_json::json!({"path": "/workspace/src/missing.rs"}),
                 "file not found".to_string(),
                 true,
             ),
             LiveBlock::tool(
-                3,
                 "read".to_string(),
                 serde_json::json!({"path": "/workspace/src/viewport.rs"}),
                 String::new(),
@@ -1859,7 +1906,6 @@ mod tests {
     #[test]
     fn a_single_running_read_keeps_its_own_row() {
         let blocks = [LiveBlock::running_tool(
-            1,
             ash_core::ToolCallId::from_provider("call-1"),
             "read".to_string(),
             serde_json::json!({"path": "/workspace/src/inline.rs"}),

@@ -3,7 +3,6 @@ use ash_core::{SessionId, ToolError};
 use fake::locales::{Data, EN};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(crate) fn agent_name<'a>(index: usize, used: impl Iterator<Item = &'a str>) -> String {
@@ -77,53 +76,6 @@ impl Tree {
         self.nodes
             .get(&id)
             .map_or("root", |node| node.name.as_str())
-    }
-
-    pub(crate) fn named(&self, mut record: Value) -> Result<Value, ToolError> {
-        let Value::Object(fields) = &mut record else {
-            return Ok(record);
-        };
-        if fields.contains_key("agent_id") {
-            fields.remove("name");
-        }
-        for (internal, external) in [
-            ("agent_id", "agent"),
-            ("parent_id", "parent"),
-            ("sender_id", "sender"),
-            ("receiver_id", "receiver"),
-            ("owner_id", "owner"),
-        ] {
-            if let Some(value) = fields.remove(internal) {
-                let value = if value.is_null() {
-                    value
-                } else {
-                    let id = serde_json::from_value(value).map_err(store::error)?;
-                    Value::from(self.agent_name(id))
-                };
-                fields.insert(external.into(), value);
-            }
-        }
-        for key in ["result", "pending", "agents", "children"] {
-            let Some(value) = fields.get_mut(key) else {
-                continue;
-            };
-            match value {
-                Value::Array(records) => {
-                    for record in records {
-                        *record = if record.is_string() {
-                            let id =
-                                serde_json::from_value(record.clone()).map_err(store::error)?;
-                            Value::from(self.agent_name(id))
-                        } else {
-                            self.named(record.take())?
-                        };
-                    }
-                }
-                Value::Object(_) => *value = self.named(value.take())?,
-                _ => {}
-            }
-        }
-        Ok(record)
     }
 }
 

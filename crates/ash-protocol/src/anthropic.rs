@@ -1,18 +1,15 @@
 use std::collections::BTreeMap;
 
 use ash_core::{Item, ProtocolError, Step, StopReason};
-use reqwest::Client;
-use secrecy::ExposeSecret;
 use serde_json::{json, Value};
 
 use crate::{
     base64_image, context_turns,
     pending_calls::{usage_event, PendingCall},
-    sse, ProviderConfig,
+    sse,
 };
-use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream};
+use ash_core::{ModelEvent, ModelRequest};
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
@@ -26,68 +23,54 @@ fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
     })
 }
 
-pub struct AnthropicAdapter {
-    config: ProviderConfig,
-    client: Client,
-}
-
-impl AnthropicAdapter {
-    pub fn new(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            client: Client::new(),
+pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
+    let mut messages = Vec::new();
+    if let Some(summary) = req.context.summary() {
+        messages.push(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": summary}],
+        }));
+    }
+    for (input, steps) in context_turns(&req.context) {
+        messages.push(json!({
+            "role": "user",
+            "content": input.content.iter().map(|content| match content {
+                ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
+                ash_core::Content::Image { media_type, data } => {
+                    anthropic_image_block(media_type, data)
+                }
+            }).collect::<Vec<Value>>(),
+        }));
+        for step in steps {
+            push_step(&mut messages, step);
         }
     }
 
-    fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
-        let mut messages = Vec::new();
-        if let Some(summary) = req.context.summary() {
-            messages.push(json!({
-                "role": "assistant",
-                "content": [{"type": "text", "text": summary}],
-            }));
-        }
-        for (input, steps) in context_turns(&req.context) {
-            messages.push(json!({
-                "role": "user",
-                "content": input.content.iter().map(|content| match content {
-                    ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
-                    ash_core::Content::Image { media_type, data } => {
-                        anthropic_image_block(media_type, data)
-                    }
-                }).collect::<Vec<Value>>(),
-            }));
-            for step in steps {
-                push_step(&mut messages, step);
-            }
-        }
-
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.parameters_schema,
-                })
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters_schema,
             })
-            .collect();
+        })
+        .collect();
 
-        let mut body = json!({
-            "model": req.model.as_str(),
-            "messages": messages,
-            "stream": true,
-            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-        });
-        if let Some(system) = &req.system {
-            body["system"] = json!(system);
-        }
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
-        Ok(body)
+    let mut body = json!({
+        "model": req.model.as_str(),
+        "messages": messages,
+        "stream": true,
+        "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+    });
+    if let Some(system) = &req.system {
+        body["system"] = json!(system);
     }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    Ok(body)
 }
 
 fn push_step(messages: &mut Vec<Value>, step: &Step) {
@@ -110,12 +93,7 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
     }
 
     let results = step
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::ToolCall(call) => Some(call),
-            Item::Text(_) | Item::Thought { .. } => None,
-        })
+        .tool_calls()
         .map(|call| {
             let (text, attachments, is_error) = match &call.result {
                 Ok(output) => (output.text.as_str(), output.attachments.as_slice(), false),
@@ -138,23 +116,6 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
         .collect::<Vec<_>>();
     if !results.is_empty() {
         messages.push(json!({"role": "user", "content": results}));
-    }
-}
-
-impl ModelClient for AnthropicAdapter {
-    fn stream(&self, req: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let mut body = Self::build_request(&req)?;
-        self.config.model_config.apply(&mut body)?;
-        let request = self
-            .client
-            .post(format!(
-                "{}/v1/messages",
-                self.config.base_url(DEFAULT_BASE_URL)
-            ))
-            .header("x-api-key", self.config.api_key.expose_secret())
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        Ok(sse::stream(request, AnthropicDecoder::default()))
     }
 }
 
@@ -348,9 +309,8 @@ impl AnthropicDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sse::Decoder, test_support, Protocol};
+    use crate::{sse::Decoder, test_support};
     use ash_core::{Content, Item, ToolCallId};
-    use secrecy::SecretString;
 
     #[test]
     fn aggregates_tool_arguments_and_preserves_provider_id() {
@@ -382,7 +342,7 @@ mod tests {
             vec![ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("toolu_123"),
                 name: "read".into(),
-                arguments: json!({"path": "README.md"}),
+                arguments: json!({"path": "README.md"}).to_string(),
             }]
         );
     }
@@ -505,43 +465,25 @@ mod tests {
 
     #[test]
     fn uses_the_default_output_limit() {
-        let _adapter = AnthropicAdapter::new(ProviderConfig {
-            protocol: Protocol::AnthropicMessages,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let request = test_support::request(Vec::new());
 
-        let body = AnthropicAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(body["max_tokens"], DEFAULT_MAX_OUTPUT_TOKENS);
     }
 
     #[test]
     fn honors_an_explicit_output_limit() {
-        let _adapter = AnthropicAdapter::new(ProviderConfig {
-            protocol: Protocol::AnthropicMessages,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let mut request = test_support::request(Vec::new());
         request.max_tokens = Some(1_024);
 
-        let body = AnthropicAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(body["max_tokens"], 1_024);
     }
 
     #[test]
     fn includes_persisted_thoughts_in_anthropic_history() {
-        let _adapter = AnthropicAdapter::new(ProviderConfig {
-            protocol: Protocol::AnthropicMessages,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let request = test_support::request(vec![
             Item::Thought {
                 text: "private reasoning".into(),
@@ -550,7 +492,7 @@ mod tests {
             Item::Text("visible answer".into()),
         ]);
 
-        let body = AnthropicAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         let content = &body["messages"][1]["content"];
         assert_eq!(content[0]["type"], "thinking");
@@ -566,7 +508,7 @@ mod tests {
             test_support::tool_result("call_2", Ok(test_support::output("second", Vec::new()))),
         ]);
 
-        let body = AnthropicAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(body["messages"].as_array().unwrap().len(), 3);
         assert_eq!(body["messages"][2]["role"], "user");
@@ -582,7 +524,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = AnthropicAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
         let result = &body["messages"][2]["content"][0];
 
         assert_eq!(result["content"][0]["text"], "permission denied");
@@ -591,12 +533,6 @@ mod tests {
 
     #[test]
     fn sends_tool_images_inside_the_anthropic_tool_result() {
-        let _adapter = AnthropicAdapter::new(ProviderConfig {
-            protocol: Protocol::AnthropicMessages,
-            api_key: SecretString::from("test"),
-            base_url: None,
-            model_config: crate::ModelConfig::default(),
-        });
         let request = test_support::request(vec![test_support::tool_result(
             "call",
             Ok(test_support::output(
@@ -608,7 +544,7 @@ mod tests {
             )),
         )]);
 
-        let body = AnthropicAdapter::build_request(&request).unwrap();
+        let body = build_request(&request).unwrap();
 
         assert_eq!(
             body["messages"][2]["content"][0]["content"][1]["type"],
