@@ -5,44 +5,43 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
-pub(crate) fn agent_name<'a>(index: usize, used: impl Iterator<Item = &'a str>) -> String {
-    let names = EN::NAME_FIRST_NAME;
-    available_name(names[index % names.len()], index / names.len(), used)
-}
-
+/// Draw random dictionary names until one is unused, then take it.
+///
+/// The dictionary dwarfs any realistic tree, so `find` succeeds almost
+/// immediately. If every draw collides, `names[0]` gets a numeric suffix.
 pub(crate) fn next_agent_name(tree: &Tree) -> String {
-    let index = tree.nodes.len();
-    agent_name(index, tree.nodes.values().map(|node| node.name.as_str()))
+    let names = EN::NAME_FIRST_NAME;
+    let used = tree
+        .nodes
+        .values()
+        .map(|node| node.name.as_str())
+        .collect::<BTreeSet<_>>();
+    (0..names.len())
+        .map(|_| names[fake::rand::random_range(0..names.len())])
+        .find(|name| !used.contains(name))
+        .map_or_else(|| unique_name(names[0], &used), str::to_owned)
 }
 
-fn numbered(name: &str, repetition: usize) -> String {
-    if repetition == 0 {
-        name.into()
-    } else {
-        format!("{name}-{}", repetition + 1)
+/// `name` itself when free, otherwise `name1`, `name2`, ... for the first free
+/// suffix.
+fn unique_name(name: &str, used: &BTreeSet<&str>) -> String {
+    if !used.contains(name) {
+        return name.to_owned();
     }
-}
-
-fn available_name<'a>(
-    name: &str,
-    mut repetition: usize,
-    used: impl Iterator<Item = &'a str>,
-) -> String {
-    let used = used.collect::<BTreeSet<_>>();
-    let mut candidate = numbered(name, repetition);
-    while used.contains(candidate.as_str()) {
-        repetition += 1;
-        candidate = numbered(name, repetition);
+    let mut suffix = 1;
+    loop {
+        let candidate = format!("{name}{suffix}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        suffix += 1;
     }
-    candidate
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MessageArgs {
-    #[schemars(
-        description = "Exact agent name returned by agent, list, or collaboration_context."
-    )]
+    #[schemars(description = "Exact agent name returned by agent or list.")]
     pub agent: String,
     pub message: String,
 }
@@ -50,6 +49,12 @@ pub(crate) struct MessageArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReceiveArgs {
+    pub agent: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveArgs {
     pub agent: String,
 }
 
@@ -84,27 +89,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indices_cover_the_dictionary_then_add_suffixes() {
-        let count = EN::NAME_FIRST_NAME.len();
-        let names = (0..count * 2)
-            .map(|index| agent_name(index, std::iter::empty()))
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(names.len(), count * 2);
-        assert_eq!(agent_name(0, std::iter::empty()), "Aaliyah");
-        assert_eq!(agent_name(1, std::iter::empty()), "Aaron");
-        assert_eq!(agent_name(count, std::iter::empty()), "Aaliyah-2");
-        assert_eq!(agent_name(count * 2, std::iter::empty()), "Aaliyah-3");
+    fn free_names_are_returned_as_is() {
+        let used = ["Ann"].into_iter().collect();
+        assert_eq!(unique_name("Ben", &used), "Ben");
     }
 
     #[test]
-    fn suffixes_skip_names_already_in_use() {
-        assert_eq!(
-            available_name("Aaron", 0, ["Aaron", "Aaron-2"].into_iter()),
-            "Aaron-3"
-        );
-        assert_eq!(
-            available_name("Aaliyah", 1, ["Aaliyah", "Aaliyah-2"].into_iter()),
-            "Aaliyah-3"
-        );
+    fn taken_names_get_the_next_free_suffix() {
+        let used = ["Ann", "Ann1"].into_iter().collect();
+        assert_eq!(unique_name("Ann", &used), "Ann2");
+    }
+
+    #[test]
+    fn new_trees_draw_names_from_the_dictionary() {
+        let name = next_agent_name(&Tree::default());
+        assert!(EN::NAME_FIRST_NAME.contains(&name.as_str()));
     }
 }

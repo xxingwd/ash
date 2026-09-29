@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, io::Write, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::input_history::InputHistory;
 use crate::models::{self, Models};
@@ -12,6 +16,7 @@ use ash_core::{Conversation, Input, ModelId, SessionEvent, SessionId, TurnId, Tu
 use ash_tui::{SubagentUpdate, SubagentUpdateKind, SubagentViewState, UiCommand, UiEvent};
 use futures::StreamExt;
 use owo_colors::OwoColorize;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
@@ -91,7 +96,7 @@ pub async fn run(mut cli: Cli) -> Result<()> {
 fn build_setup(cli: &Cli) -> Result<AgentSetup> {
     let (models, model, recent_models) = Models::load(cli)?;
     let max_context_tokens = models.context_window(&model)?;
-    let working_dir = std::env::current_dir()?;
+    let working_dir = canonical_working_dir(std::env::current_dir()?)?;
     let skills = Skill::discover(&working_dir)?;
     let active_skill = resolve_active_skill(cli, &skills)?;
     let profile = Profile::builtin(&cli.profile)?;
@@ -114,9 +119,31 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
         .find(|agent| agent.profile() == Some(&profile))
         .cloned()
         .context("selected profile is missing from the built-in catalog")?;
-    let runtime = Runtime::new(models.clone());
+    let initializer_models = models.clone();
+    let runtime = Runtime::new(models.clone(), move |config| {
+        let agent = base.clone().configure(config)?;
+        initializer_models
+            .prepare(agent.model().as_str())
+            .map_err(|error| ash_core::AshError::Config(error.to_string()))?;
+        let limit = initializer_models
+            .context_window(agent.model().as_str())
+            .map_err(|error| ash_core::AshError::Config(error.to_string()))?;
+        Ok(install_skills(
+            agent.with_max_context_tokens(limit),
+            skills.clone(),
+            active_skill.as_ref(),
+        )?)
+    })
+    .with_session_directory(workspace_session_directory(
+        &ash_core::ash_data_dir(),
+        &working_dir,
+    )?);
     let control = ash_collab::AgentControl::new(runtime.clone(), definitions)?;
-    let agent = control.install_root(agent)?;
+    let session_runtime = runtime.clone();
+    let session_control = control.clone();
+    let runtime = runtime.with_initializer(move |config| {
+        Ok(session_control.install_root(session_runtime.initialize(config)?)?)
+    });
     let subagent_events = control.events();
 
     Ok(AgentSetup {
@@ -129,6 +156,24 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
         working_dir,
         subagent_events,
     })
+}
+
+/// Resolve a working directory to its canonical, symlink-free absolute path so
+/// that every consumer (skills, tools, prompts, session storage) agrees on one
+/// identity for the same physical directory.
+fn canonical_working_dir(working_dir: PathBuf) -> Result<PathBuf> {
+    working_dir.canonicalize().with_context(|| {
+        format!(
+            "cannot resolve working directory: {}",
+            working_dir.display()
+        )
+    })
+}
+
+fn workspace_session_directory(data_dir: &Path, working_dir: &Path) -> Result<PathBuf> {
+    let canonical = canonical_working_dir(working_dir.to_path_buf())?;
+    let key = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    Ok(data_dir.join("sessions").join(format!("{key:x}")))
 }
 
 fn build_profile_agents(
@@ -192,7 +237,7 @@ async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
         stdin.read_line(&mut input).await?;
         input
     };
-    let session = setup.runtime.start(&setup.agent);
+    let session = setup.runtime.start(&setup.agent.config())?;
     let mut events = session.events();
     let mut completion = Box::pin(session.submit(input).await?.wait());
     let mut stdout = std::io::stdout();
@@ -224,7 +269,7 @@ async fn finish_print(
     identity: ash_core::SessionIdentity,
 ) -> Result<()> {
     let pending = control.pending(identity).await;
-    control.close(identity.id()).await;
+    control.close(identity.id()).await?;
     if let Some(notice) = ash_collab::pending_notice(&pending?) {
         anyhow::bail!("Root turn ended before collaboration was collected.\nSnapshot at turn completion:\n{notice}\nAny running descendants were cancelled during shutdown.");
     }
@@ -334,7 +379,7 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
         .with_provider(models.provider_name(&model)?)
         .with_input_history(input_history);
     let app_handle = tokio::spawn(async move { app.run(event_rx, command_tx).await });
-    let session = runtime.start(&agent);
+    let session = runtime.start(&agent.config())?;
 
     InteractiveController {
         control,
@@ -362,6 +407,7 @@ impl InteractiveController {
             .send(UiEvent::ConversationChanged {
                 session_id: self.session.id(),
                 conversation: Conversation::new(),
+                title: self.session.name(),
                 input: None,
             })
             .await;
@@ -441,11 +487,12 @@ impl InteractiveController {
                         }
                         UiCommand::Undo => Some(self.fork_session(None).await),
                         UiCommand::Compact => { self.compact_session().await; None }
-                        UiCommand::NewSession => Some(Ok(SessionChange {
-                            session: self.runtime.start(&self.agent),
-                            conversation: Conversation::new(),
-                            input: None,
-                        })),
+                        UiCommand::NewSession => Some(self.runtime.start(&self.agent.config())
+                            .map(|session| SessionChange {
+                                session,
+                                conversation: Conversation::new(),
+                                input: None,
+                            }).map_err(|error| error.to_string())),
                         UiCommand::ListModels => {
                             self.send_ui_event(UiEvent::ModelsListed { models: self.models.choices(self.agent.model().as_str(), &self.recent_models) }).await;
                             None
@@ -456,7 +503,9 @@ impl InteractiveController {
                         UiCommand::ForkSession(id) => Some(self.fork_session(Some(id)).await),
                         UiCommand::Exit => {
                             turns.cancel_active();
-                            self.control.close(self.session.id()).await;
+                            if let Err(error) = self.control.close(self.session.id()).await {
+                                tracing::warn!(%error, "cannot close collaboration");
+                            }
                             break;
                         }
                     };
@@ -546,12 +595,44 @@ impl InteractiveController {
         let _ = self.event_tx.send(event).await;
     }
 
+    async fn refresh_model(&mut self) -> Result<()> {
+        let config = self.session.configuration().await?;
+        let model = config.model.context("session model is missing")?;
+        let id = model.as_str();
+        let context_window = self.models.context_window(id)?;
+        self.send_ui_event(UiEvent::ModelChanged {
+            model: self.models.display_name(id)?,
+            provider: self.models.provider_name(id)?,
+            protocol: self.models.protocol(id)?,
+            context_window,
+        })
+        .await;
+        self.agent = self
+            .agent
+            .clone()
+            .with_model(model)
+            .with_max_context_tokens(context_window);
+        Ok(())
+    }
+
     async fn adopt_session(&mut self, change: SessionChange) {
-        self.control.close(self.session.id()).await;
+        if let Err(error) = self.control.close(self.session.id()).await {
+            self.send_ui_event(UiEvent::Warning(format!(
+                "Cannot close previous collaboration: {error}"
+            )))
+            .await;
+        }
         self.session = change.session;
+        if let Err(error) = self.refresh_model().await {
+            self.send_ui_event(UiEvent::Warning(format!(
+                "Cannot display session model: {error}"
+            )))
+            .await;
+        }
         self.send_ui_event(UiEvent::ConversationChanged {
             session_id: self.session.id(),
             conversation: change.conversation,
+            title: self.session.name(),
             input: change.input,
         })
         .await;
@@ -589,7 +670,7 @@ impl InteractiveController {
     async fn resume_session(&self, session_id: SessionId) -> Result<SessionChange, String> {
         let session = self
             .runtime
-            .resume(&self.agent, session_id)
+            .resume(session_id)
             .await
             .map_err(|error| format!("Failed to resume saved chat: {error}"))?
             .ok_or_else(|| "That saved chat is no longer available.".to_string())?;
@@ -643,6 +724,78 @@ impl InteractiveController {
 mod tests {
     use super::*;
 
+    fn initialize(config: &ash_agent::AgentConfig) -> Result<Agent, ash_core::AshError> {
+        Agent::new(ModelId::new("test"), Vec::new()).configure(config)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_working_dir_resolves_symlinks_and_dot_segments() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.path().join("link")).unwrap();
+
+        let resolved = canonical_working_dir(root.path().join("link").join(".")).unwrap();
+
+        assert_eq!(resolved, std::fs::canonicalize(&real).unwrap());
+    }
+
+    #[tokio::test]
+    async fn sessions_are_scoped_to_canonical_working_directory() {
+        struct Model;
+        impl ash_core::ModelClient for Model {
+            fn stream(
+                &self,
+                _: ash_core::ModelRequest,
+            ) -> Result<ash_core::ModelStream, ash_core::ProtocolError> {
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ash_core::ModelEvent::Text("done".into())),
+                    Ok(ash_core::ModelEvent::Stop(ash_core::StopReason::EndTurn)),
+                ])))
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let first = data.path().join("first");
+        let second = data.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let first_directory = workspace_session_directory(data.path(), &first).unwrap();
+        assert_eq!(
+            first_directory,
+            workspace_session_directory(data.path(), &first.join(".")).unwrap()
+        );
+        let second_directory = workspace_session_directory(data.path(), &second).unwrap();
+        assert_ne!(first_directory, second_directory);
+
+        let model = Arc::new(Model);
+        let agent = Agent::new(ModelId::new("test"), Vec::new());
+        let first_runtime =
+            Runtime::new(model.clone(), initialize).with_session_directory(&first_directory);
+        let session = first_runtime.start(&agent.config()).unwrap();
+        let id = session.id();
+        session
+            .submit("first turn")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+
+        let legacy = data.path().join("sessions").join(format!("{id}.jsonl"));
+        std::fs::copy(first_directory.join(format!("{id}.jsonl")), legacy).unwrap();
+        let restarted = Runtime::new(model.clone(), initialize)
+            .with_session_directory(workspace_session_directory(data.path(), &first).unwrap());
+        assert_eq!(restarted.list_sessions(None).await.unwrap().len(), 1);
+        assert!(restarted.resume(id).await.unwrap().is_some());
+
+        let other = Runtime::new(model, initialize).with_session_directory(second_directory);
+        assert!(other.list_sessions(None).await.unwrap().is_empty());
+        assert!(other.resume(id).await.unwrap().is_none());
+    }
+
     fn print_test_control(
         running: bool,
     ) -> (
@@ -667,7 +820,7 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(std::sync::Arc::new(Model(running)))
+        let runtime = Runtime::new(std::sync::Arc::new(Model(running)), initialize)
             .with_session_directory(directory.path());
         let definition = Agent::new(ModelId::new("test"), Vec::new())
             .with_profile(Profile::builtin("default").unwrap())
@@ -692,8 +845,8 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir().unwrap();
-        let runtime =
-            Runtime::new(std::sync::Arc::new(Pending)).with_session_directory(directory.path());
+        let runtime = Runtime::new(std::sync::Arc::new(Pending), initialize)
+            .with_session_directory(directory.path());
         let agent = Agent::new(ModelId::new("test"), Vec::new());
         let control = ash_collab::AgentControl::new(
             runtime.clone(),
@@ -703,7 +856,7 @@ mod tests {
                 .unwrap()],
         )
         .unwrap();
-        let session = runtime.start(&agent);
+        let session = runtime.start(&agent.config()).unwrap();
         let id = session.id();
         let mut turn = session.submit("working").await.unwrap();
         turn.wait_started().await.unwrap();
@@ -820,10 +973,6 @@ mod tests {
                 .system_prompt()
                 .unwrap()
                 .starts_with(profile.instructions()));
-            assert!(agent
-                .system_prompt()
-                .unwrap()
-                .contains("Shell scripts are not automatically analyzed"));
         }
     }
 
@@ -867,6 +1016,122 @@ mod tests {
         invalid.tools = Some(vec!["unknown".into()]);
         assert!(build_profile_agents(&base, &[], Some(&invalid)).is_err());
         assert_eq!(base.tools().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn resumed_explicit_profiles_rebuild_root_tools_without_restoring_skills() {
+        struct InspectModel(std::sync::Mutex<Vec<ash_core::ModelRequest>>);
+        impl ash_core::ModelClient for InspectModel {
+            fn stream(
+                &self,
+                request: ash_core::ModelRequest,
+            ) -> Result<ash_core::ModelStream, ash_core::ProtocolError> {
+                self.0.lock().unwrap().push(request);
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ash_core::ModelEvent::Text("done".into())),
+                    Ok(ash_core::ModelEvent::Stop(ash_core::StopReason::EndTurn)),
+                ])))
+            }
+        }
+        for profile in ["review", "explore"] {
+            let directory = tempfile::tempdir().unwrap();
+            let model = Arc::new(InspectModel(std::sync::Mutex::new(Vec::new())));
+            let base = Agent::new(
+                ModelId::new("test"),
+                ash_tools::tools(directory.path().to_path_buf(), None).unwrap(),
+            );
+            let skill = Skill::from_markdown(&directory.path().join("SKILL.md"),
+                "---\nname: extension\ndescription: Test extension\ntools: [write]\n---\nstartup skill rules").unwrap();
+            let definitions =
+                build_profile_agents(&base, std::slice::from_ref(&skill), Some(&skill)).unwrap();
+            let config = definitions
+                .iter()
+                .find(|agent| agent.profile().unwrap().name() == profile)
+                .unwrap()
+                .config();
+            let initial_base = base.clone();
+            let initial_skill = skill.clone();
+            let runtime = Runtime::new(model.clone(), move |config| {
+                Ok(install_skills(
+                    initial_base.clone().configure(config)?,
+                    vec![initial_skill.clone()],
+                    Some(&initial_skill),
+                )?)
+            })
+            .with_session_directory(directory.path());
+            let control = ash_collab::AgentControl::new(runtime.clone(), definitions).unwrap();
+            let root_control = control.clone();
+            let root_runtime = runtime.clone();
+            let runtime = runtime.with_initializer(move |config| {
+                Ok(root_control.install_root(root_runtime.initialize(config)?)?)
+            });
+            let session = runtime.start(&config).unwrap();
+            let id = session.id();
+            session.submit("first").await.unwrap().wait().await.unwrap();
+            session.close().await.unwrap();
+
+            // A new process has discoverable skills, but no explicitly active startup skill.
+            let definitions =
+                build_profile_agents(&base, std::slice::from_ref(&skill), None).unwrap();
+            let runtime = Runtime::new(model.clone(), move |config| {
+                Ok(install_skills(
+                    base.clone().configure(config)?,
+                    vec![skill.clone()],
+                    None,
+                )?)
+            })
+            .with_session_directory(directory.path());
+            let control = ash_collab::AgentControl::new(runtime.clone(), definitions).unwrap();
+            let root_control = control.clone();
+            let root_runtime = runtime.clone();
+            let runtime = runtime.with_initializer(move |config| {
+                Ok(root_control.install_root(root_runtime.initialize(config)?)?)
+            });
+            let resumed = runtime.resume(id).await.unwrap().unwrap();
+            control.restore(resumed.identity()).await.unwrap();
+            resumed
+                .submit("continue")
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            let fresh = runtime.start(&config).unwrap();
+            fresh.submit("fresh").await.unwrap().wait().await.unwrap();
+
+            let requests = model.0.lock().unwrap();
+            assert!(requests[0].tools.iter().any(|tool| tool.name == "write"));
+            let names = |request: &ash_core::ModelRequest| {
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(&requests[1]), names(&requests[2]));
+            for name in [
+                "read", "skill", "agent", "message", "receive", "list", "remove",
+            ] {
+                assert!(
+                    requests[1].tools.iter().any(|tool| tool.name == name),
+                    "missing {name}"
+                );
+            }
+            assert!(!requests[1]
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.name.as_str(), "write" | "edit")));
+            assert!(!requests[1]
+                .system
+                .as_deref()
+                .unwrap()
+                .contains("startup skill rules"));
+            assert!(requests[1]
+                .system
+                .as_deref()
+                .unwrap()
+                .contains(Profile::builtin(profile).unwrap().instructions()));
+        }
     }
 
     #[test]

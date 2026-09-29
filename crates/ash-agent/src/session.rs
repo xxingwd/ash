@@ -11,7 +11,7 @@ use crate::{
     context::estimate_request_tokens,
     engine::{compact, run_turn, EngineOutcome, StepCommitter, TurnChannels},
     jsonl::{JsonlSessionStore, OpenedSession, SessionWriter, TurnStart},
-    Agent, Runtime,
+    Agent, AgentConfig, Runtime,
 };
 
 const EMPTY_INPUT_ERROR: &str = "session input cannot be empty";
@@ -50,6 +50,8 @@ struct QueuedTurn {
 }
 
 enum Command {
+    Close(oneshot::Sender<Result<(), AshError>>),
+    Configuration(oneshot::Sender<Result<AgentConfig, AshError>>),
     SetModel {
         model: ash_core::ModelId,
         context_window: usize,
@@ -130,6 +132,16 @@ impl Session {
         self.name.borrow().clone()
     }
 
+    /// Close an idle session and release its writer before returning.
+    pub async fn close(&self) -> Result<(), AshError> {
+        self.ask(Command::Close).await
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+
     pub async fn submit(&self, input: impl Into<Input>) -> Result<TurnHandle, AshError> {
         let input = input.into();
         ensure_nonempty(&input)?;
@@ -174,6 +186,10 @@ impl Session {
             reply,
         })
         .await
+    }
+
+    pub async fn configuration(&self) -> Result<AgentConfig, AshError> {
+        self.ask(Command::Configuration).await
     }
 
     pub async fn conversation(&self) -> Result<Conversation, AshError> {
@@ -286,6 +302,11 @@ async fn run_session(
         let Some(command) = commands.recv().await else {
             break;
         };
+        if let Command::Close(reply) = command {
+            drop(state);
+            let _ = reply.send(Ok(()));
+            return;
+        }
         dispatch(command, &mut state, &mut queue, false).await;
     }
 }
@@ -459,6 +480,10 @@ async fn dispatch(
     busy: bool,
 ) {
     match command {
+        Command::Close(reply) => reject_busy(reply),
+        Command::Configuration(reply) => {
+            let _ = reply.send(Ok(state.agent.config()));
+        }
         Command::SetModel { reply, .. } if busy || !queue.is_empty() => reject_busy(reply),
         Command::SetModel {
             model,
@@ -470,12 +495,7 @@ async fn dispatch(
                     "model and positive context window are required".into(),
                 ))
             } else {
-                state.agent = state
-                    .agent
-                    .clone()
-                    .with_model(model)
-                    .with_max_context_tokens(context_window);
-                Ok(())
+                state.set_model(model, context_window).await
             };
             let _ = reply.send(result);
         }
@@ -621,10 +641,6 @@ impl SessionActorState {
         Self::with_identity(agent, runtime, SessionIdentity::root(SessionId::new()))
     }
 
-    pub(crate) fn new_child(agent: Agent, runtime: Runtime, parent: SessionIdentity) -> Self {
-        Self::with_identity(agent, runtime, parent.child())
-    }
-
     pub(crate) fn with_identity(agent: Agent, runtime: Runtime, identity: SessionIdentity) -> Self {
         let store = runtime.session_store_handle();
         Self {
@@ -639,41 +655,35 @@ impl SessionActorState {
         }
     }
 
-    pub(crate) async fn resume(&mut self, session_id: SessionId) -> Result<bool, AshError> {
-        let Some(opened) = self.store.open(session_id).await? else {
-            return Ok(false);
-        };
-        if !opened.session.identity.is_root() {
-            return Err(SessionError::ChildSession.into());
-        }
-        self.restore(opened)?;
-        Ok(true)
+    pub(crate) fn restore(runtime: Runtime, opened: OpenedSession) -> Result<Self, AshError> {
+        let config = opened
+            .session
+            .definition
+            .as_ref()
+            .ok_or_else(|| AshError::Config("session has no saved configuration".into()))?;
+        let agent = runtime.initialize(config)?;
+        let mut state = Self::with_identity(agent, runtime, opened.session.identity);
+        state.name.send_replace(opened.session.name);
+        state.conversation = opened.session.conversation;
+        state.writer = Some(opened.writer);
+        Ok(state)
     }
 
-    fn restore(&mut self, opened: OpenedSession) -> Result<(), AshError> {
-        if let Some(snapshot) = &opened.session.definition {
-            self.agent = self.agent.restore(snapshot)?;
-        }
-        self.name.send_replace(opened.session.name);
-        self.identity = opened.session.identity;
-        self.conversation = opened.session.conversation;
-        self.writer = Some(opened.writer);
-        self.writer
-            .as_mut()
-            .ok_or_else(closed)?
-            .set_definition(self.agent.snapshot());
+    pub(crate) async fn initialize(&mut self, title: &Input) -> Result<(), AshError> {
+        self.name
+            .send_replace(Some(crate::jsonl::input_title(title)));
+        self.writer().await?.initialize(title).await
+    }
+
+    async fn set_model(&mut self, model: ash_core::ModelId, limit: usize) -> Result<(), AshError> {
+        let candidate = self
+            .agent
+            .clone()
+            .with_model(model)
+            .with_max_context_tokens(limit);
+        self.writer().await?.configure(candidate.config()).await?;
+        self.agent = candidate;
         Ok(())
-    }
-
-    pub(crate) async fn resume_child(&mut self) -> Result<bool, AshError> {
-        let Some(opened) = self.store.open(self.identity.id()).await? else {
-            return Ok(false);
-        };
-        if opened.session.identity != self.identity {
-            return Err(AshError::Config("child identity mismatch".into()));
-        }
-        self.restore(opened)?;
-        Ok(true)
     }
 
     async fn commit_turn(
@@ -706,8 +716,6 @@ impl SessionActorState {
     ) -> Result<Agent, AshError> {
         let mut candidate = self.agent.clone();
         candidate.apply_step(&step)?;
-        let snapshot = candidate.snapshot();
-        self.writer().await?.set_definition(snapshot);
         self.writer().await?.commit_step(start, step).await?;
         self.agent = candidate;
         Ok(self.agent.clone())
@@ -723,10 +731,11 @@ impl SessionActorState {
             &self.conversation.context(),
             &tools,
         );
-        let Some((summary, _stats)) = compact(
+        let Some((summary, stats)) = compact(
             self.runtime.model(),
             &self.agent,
             &self.conversation,
+            self.identity.root_id(),
             cancellation,
         )
         .await?
@@ -739,10 +748,18 @@ impl SessionActorState {
             &tools,
         );
         if after >= before {
+            self.writer().await?.record_usage(stats).await?;
+            self.conversation.record_usage(stats);
+            self.publish_statistics();
             return Ok(false);
         }
-        self.writer().await?.checkpoint(summary.clone()).await?;
+        self.writer()
+            .await?
+            .checkpoint_with_usage(summary.clone(), stats)
+            .await?;
+        self.conversation.record_usage(stats);
         self.conversation.compact(summary);
+        self.publish_statistics();
         Ok(true)
     }
 
@@ -763,14 +780,15 @@ impl SessionActorState {
         let Some((conversation, input)) = self.conversation.before(turn_id) else {
             return Ok(None);
         };
-        let mut state = Self::new(self.agent.clone(), self.runtime.clone());
+        let agent = self.runtime.initialize(&self.agent.config())?;
+        let mut state = Self::new(agent, self.runtime.clone());
         if conversation.summary().is_some() || !conversation.turns().is_empty() {
             let title_input = conversation
                 .turns()
                 .first()
                 .map_or(&input, |turn| &turn.input);
             let mut writer = state.store.open_new(state.identity).await?;
-            writer.set_definition(state.agent.snapshot());
+            writer.set_definition(state.agent.config());
             writer.seed(&conversation, title_input).await?;
             state.writer = Some(writer);
             state
@@ -786,7 +804,7 @@ impl SessionActorState {
             let mut writer = self.store.open_new(self.identity).await?;
             writer.set_initial_title(self.name.borrow().clone());
             self.writer = Some(writer);
-            let snapshot = self.agent.snapshot();
+            let snapshot = self.agent.config();
             self.writer
                 .as_mut()
                 .ok_or_else(closed)?
@@ -849,7 +867,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let client = Arc::new(Capture(StdMutex::new(Vec::new())));
         let runtime = runtime(client.clone(), &directory);
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         let original_id = session.id();
         let mut events = session.events();
         session.submit("first").await.unwrap().wait().await.unwrap();
@@ -875,9 +893,25 @@ mod tests {
             }
         }
         assert_eq!(limits, [1_000_000, 32000]);
+        session.close().await.unwrap();
+        let resumed = runtime.resume(original_id).await.unwrap().unwrap();
+        assert_eq!(
+            resumed.configuration().await.unwrap().max_context_tokens,
+            Some(32000)
+        );
+        resumed
+            .submit("after resume")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
         let requests = client.0.lock().unwrap();
+        assert_eq!(requests[2].model.as_str(), "gateway/second");
         assert_eq!(requests[0].model.as_str(), "test-model");
         assert_eq!(requests[1].model.as_str(), "gateway/second");
+        assert_eq!(requests[0].session_id, Some(original_id));
+        assert_eq!(requests[1].session_id, Some(original_id));
         assert_eq!(requests[1].context.turns().len(), 1);
     }
 
@@ -885,7 +919,7 @@ mod tests {
     async fn switching_models_rejects_busy_sessions_and_invalid_limits() {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(PendingModel), &directory);
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         assert!(session.set_model(ModelId::new("new"), 0).await.is_err());
         let mut turn = session.submit("pending").await.unwrap();
         turn.wait_started().await.unwrap();
@@ -913,7 +947,8 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
-            let runtime = Runtime::new(Arc::new(PendingModel)).with_session_directory(&path);
+            let runtime =
+                Runtime::new(Arc::new(PendingModel), initialize).with_session_directory(&path);
             let mut state = SessionActorState::new(agent, runtime);
             let additions = if invalid_tool {
                 vec!["write".into(), "unknown".into()]
@@ -944,6 +979,119 @@ mod tests {
             assert!(state.agent.tools().is_empty());
             assert!(!path.join(format!("{}.jsonl", state.identity.id())).exists());
         }
+    }
+
+    #[tokio::test]
+    async fn resume_and_fork_reload_skills_on_demand() {
+        struct Capture(StdMutex<Vec<ModelRequest>>);
+        impl ash_core::ModelClient for Capture {
+            fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                let mut requests = self.0.lock().unwrap();
+                let first = !request.tools.iter().any(|tool| tool.name == "write");
+                assert!(requests.len() < 10, "skill failed to enable its tool");
+                requests.push(request);
+                let events = if first {
+                    vec![
+                        ModelEvent::ToolCall {
+                            id: ash_core::ToolCallId::from_provider("load"),
+                            name: "skill".into(),
+                            arguments: serde_json::json!({"name": "extension"}).to_string(),
+                        },
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ]
+                } else {
+                    vec![
+                        ModelEvent::Text("done".into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ]
+                };
+                Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+            }
+        }
+
+        let directory = TempDir::new().unwrap();
+        let skill_dir = directory.path().join("extension");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        let skill_text =
+            "---\nname: extension\ndescription: extension\ntools: [write]\n---\nUse write.";
+        std::fs::write(&skill_path, skill_text).unwrap();
+        let skill = crate::Skill::from_markdown(&skill_path, skill_text).unwrap();
+        let read = define_tool("read", "read", |_, ()| async { Ok("read") }).unwrap();
+        let write = define_tool("write", "write", |_, ()| async { Ok("write") }).unwrap();
+        let base = Agent::new(ModelId::new("test"), vec![read, write]);
+        let config = base
+            .clone()
+            .with_profile(
+                crate::Profile::parse(
+                    "review",
+                    "---\ndescription: review\ntools: read\n---\nreview",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .config();
+        let model = Arc::new(Capture(StdMutex::new(Vec::new())));
+        let runtime = runtime(model.clone(), &directory).with_initializer(move |config| {
+            Ok(crate::install_skills(
+                base.clone().configure(config)?,
+                vec![skill.clone()],
+                None,
+            )?)
+        });
+        let session = runtime.start(&config).unwrap();
+        let id = session.id();
+        session
+            .submit("load skill")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let second = session
+            .submit("second")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let fork = session.fork_at(second.id).await.unwrap().unwrap().session;
+        assert!(fork.conversation().await.unwrap().turns()[0]
+            .tool_calls()
+            .any(|call| call.name == "skill"));
+        fork.submit("fork").await.unwrap().wait().await.unwrap();
+        session
+            .submit("still loaded")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+
+        let resumed = runtime.resume(id).await.unwrap().unwrap();
+        resumed
+            .submit("continue")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let requests = model.0.lock().unwrap();
+        let has_write = requests
+            .iter()
+            .map(|request| {
+                assert!(request.tools.iter().any(|tool| tool.name == "skill"));
+                request.tools.iter().any(|tool| tool.name == "write")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            has_write,
+            [false, true, true, false, true, true, false, true]
+        );
+        let config = serde_json::to_value(&config).unwrap();
+        assert!(config.get("active_skills").is_none());
+        assert!(config.get("tools").is_none());
     }
 
     #[tokio::test]
@@ -982,7 +1130,8 @@ mod tests {
         let model = Arc::new(InspectModel {
             requests: StdMutex::new(Vec::new()),
         });
-        let runtime = Runtime::new(model.clone()).with_session_directory(directory.path());
+        let runtime =
+            Runtime::new(model.clone(), initialize).with_session_directory(directory.path());
         let activate = define_tool(
             "activate",
             "activate extra tools",
@@ -1007,7 +1156,9 @@ mod tests {
         let base = Agent::new(ModelId::new("model"), vec![activate, write])
             .with_profile(profile)
             .unwrap();
-        let session = runtime.start(&base);
+        let initial = base.clone();
+        let runtime = runtime.with_initializer(move |config| initial.clone().configure(config));
+        let session = runtime.start(&base.config()).unwrap();
         let id = session.id();
         let turn = session
             .submit("activate")
@@ -1028,7 +1179,7 @@ mod tests {
             .tools
             .iter()
             .any(|tool| tool.name == "write"));
-        let second = runtime.start(&base);
+        let second = runtime.start(&base.config()).unwrap();
         second
             .submit("independent")
             .await
@@ -1040,8 +1191,7 @@ mod tests {
             .tools
             .iter()
             .any(|tool| tool.name == "write"));
-        drop(session);
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        session.close().await.unwrap();
         let changed = base
             .with_profile(
                 crate::Profile::parse(
@@ -1051,7 +1201,8 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let restored = runtime.resume(&changed, id).await.unwrap().unwrap();
+        let runtime = runtime.with_initializer(move |config| changed.clone().configure(config));
+        let restored = runtime.resume(id).await.unwrap().unwrap();
         restored
             .submit("resume")
             .await
@@ -1071,7 +1222,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("replacement role instructions"));
-        assert!(last.tools.iter().any(|tool| tool.name == "write"));
+        assert!(!last.tools.iter().any(|tool| tool.name == "write"));
     }
 
     #[tokio::test]
@@ -1081,7 +1232,7 @@ mod tests {
             Arc::new(MockModel::new([response("one"), response("two")])),
             &directory,
         );
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         let id = session.id();
         assert_eq!(session.name(), None);
         session
@@ -1105,7 +1256,7 @@ mod tests {
         );
         drop(session);
         tokio::task::yield_now().await;
-        let resumed = runtime.resume(&agent(), id).await.unwrap().unwrap();
+        let resumed = runtime.resume(id).await.unwrap().unwrap();
         assert_eq!(resumed.name().as_deref(), Some("用户首次输入"));
     }
 
@@ -1183,8 +1334,12 @@ mod tests {
         Agent::new(ModelId::new("test-model"), Vec::new())
     }
 
+    fn initialize(config: &AgentConfig) -> Result<Agent, AshError> {
+        agent().configure(config)
+    }
+
     fn runtime(model: Arc<dyn ash_core::ModelClient>, directory: &TempDir) -> Runtime {
-        Runtime::new(model).with_session_directory(directory.path())
+        Runtime::new(model, initialize).with_session_directory(directory.path())
     }
 
     fn response(text: &str) -> Vec<ModelEvent> {
@@ -1197,7 +1352,9 @@ mod tests {
     #[tokio::test]
     async fn bounds_all_accepted_turns_even_after_the_mailbox_is_drained() {
         let directory = TempDir::new().unwrap();
-        let session = runtime(Arc::new(PendingModel), &directory).start(&agent());
+        let session = runtime(Arc::new(PendingModel), &directory)
+            .start(&agent().config())
+            .unwrap();
         let mut handles = VecDeque::new();
         for index in 0..MAX_PENDING_TURNS {
             handles.push_back(session.try_submit(format!("turn {index}")).unwrap());
@@ -1219,7 +1376,9 @@ mod tests {
     #[tokio::test]
     async fn async_submission_waits_for_capacity_without_losing_a_slot() {
         let directory = TempDir::new().unwrap();
-        let session = runtime(Arc::new(PendingModel), &directory).start(&agent());
+        let session = runtime(Arc::new(PendingModel), &directory)
+            .start(&agent().config())
+            .unwrap();
         let mut handles = VecDeque::new();
         for _ in 0..MAX_PENDING_TURNS {
             handles.push_back(session.submit("pending").await.unwrap());
@@ -1278,6 +1437,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_compaction_usage_is_counted_and_restored_even_when_summary_is_rejected() {
+        fn used(text: String, input_tokens: u64, output_tokens: u64) -> Vec<ModelEvent> {
+            vec![
+                ModelEvent::Text(text),
+                ModelEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                },
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        }
+
+        let directory = TempDir::new().unwrap();
+        let runtime = runtime(
+            Arc::new(MockModel::new([
+                used("history ".repeat(500), 10, 1),
+                used("short summary".into(), 40, 5),
+                used("ok".into(), 20, 2),
+                used("too long ".repeat(800), 60, 7),
+            ])),
+            &directory,
+        );
+        let session = runtime.start(&agent().config()).unwrap();
+        let id = session.id();
+        session.submit("first").await.unwrap().wait().await.unwrap();
+        assert!(session.compact().await.unwrap());
+        assert_eq!(session.statistics().0.usage.input_tokens, 50);
+        assert_eq!(session.statistics().0.usage.output_tokens, 6);
+        assert_eq!(session.statistics().0.turns, 1);
+
+        session
+            .submit("second")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(!session.compact().await.unwrap());
+        let expected = session.statistics().0;
+        assert_eq!(expected.usage.input_tokens, 130);
+        assert_eq!(expected.usage.output_tokens, 15);
+        assert_eq!(expected.turns, 2);
+        assert_eq!(session.conversation().await.unwrap().turns().len(), 1);
+
+        session.close().await.unwrap();
+        let resumed = runtime.resume(id).await.unwrap().unwrap();
+        assert_eq!(resumed.statistics().0, expected);
+        assert_eq!(resumed.conversation().await.unwrap().turns().len(), 1);
+    }
+
+    #[tokio::test]
     async fn dropping_manual_compaction_cancels_the_model_wait() {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(PendingModel), &directory);
@@ -1314,7 +1524,7 @@ mod tests {
             Arc::new(MockModel::new([response("one"), response("two")])),
             &directory,
         );
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         session.submit("first").await.unwrap().wait().await.unwrap();
         session
             .submit("second")
@@ -1350,7 +1560,7 @@ mod tests {
     async fn fork_before_the_first_turn_stays_in_memory() {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(MockModel::new([response("one")])), &directory);
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         let turn = session.submit("first").await.unwrap().wait().await.unwrap();
 
         let fork = session.fork_at(turn.id).await.unwrap().unwrap();
@@ -1404,7 +1614,9 @@ mod tests {
     async fn child_sessions_reject_fork_and_undo_even_when_empty() {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(MockModel::new([])), &directory);
-        let child = runtime.start_child(&agent(), SessionIdentity::root(SessionId::new()));
+        let child = runtime
+            .start_child(&agent().config(), SessionIdentity::root(SessionId::new()))
+            .unwrap();
 
         assert!(matches!(
             child.undo().await,
@@ -1420,7 +1632,7 @@ mod tests {
     async fn cancellation_without_tools_or_a_successor_discards_the_turn() {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(PendingModel), &directory);
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         let handle = session.submit("cancel me").await.unwrap();
         handle.cancellation_token().cancel();
 
@@ -1441,7 +1653,7 @@ mod tests {
             started: tokio::sync::Notify::new(),
         });
         let runtime = runtime(model.clone(), &directory);
-        let session = runtime.start(&agent());
+        let session = runtime.start(&agent().config()).unwrap();
         let first = session.submit("first").await.unwrap();
         model.started.notified().await;
         let second = session.submit("second").await.unwrap();
@@ -1480,7 +1692,10 @@ mod tests {
         });
         let tool = define_tool("test", "test", |_, (): ()| async { Ok("done") }).unwrap();
         let runtime = runtime(model, &directory);
-        let session = runtime.start(&Agent::new(ModelId::new("test-model"), vec![tool]));
+        let base = Agent::new(ModelId::new("test-model"), vec![tool]);
+        let config = base.config();
+        let runtime = runtime.with_initializer(move |config| base.clone().configure(config));
+        let session = runtime.start(&config).unwrap();
         let mut events = session.events();
         let handle = session.submit("run").await.unwrap();
 

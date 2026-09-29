@@ -94,6 +94,7 @@ pub enum UiEvent {
     ConversationChanged {
         session_id: SessionId,
         conversation: Conversation,
+        title: Option<String>,
         input: Option<Input>,
     },
     CompactionCompleted {
@@ -239,17 +240,37 @@ impl AppState {
         }
     }
 
-    fn select_session(&mut self, session_id: SessionId, conversation: Conversation) -> bool {
+    fn select_session(
+        &mut self,
+        session_id: SessionId,
+        conversation: Conversation,
+        title: Option<String>,
+    ) -> bool {
         let changed = self.session_id != Some(session_id);
-        if changed {
-            self.session_title = conversation.turns().first().map(|turn| turn.input.text());
-        }
+        self.session_title = title;
         self.session_id = Some(session_id);
         self.conversation = conversation;
         self.inputs.clear();
         self.turn = TurnView::default();
         self.context = None;
         changed
+    }
+
+    fn change_conversation(
+        &mut self,
+        session_id: SessionId,
+        conversation: Conversation,
+        title: Option<String>,
+    ) -> RenderPlan {
+        let initial_empty = self.session_id.is_none()
+            && conversation.turns().is_empty()
+            && conversation.summary().is_none();
+        self.select_session(session_id, conversation, title);
+        if initial_empty {
+            RenderPlan::Redraw
+        } else {
+            self.restore_session()
+        }
     }
 
     fn sync_subagents(&mut self, root_id: SessionId, updates: Vec<SubagentUpdate>) {
@@ -346,6 +367,15 @@ impl AppState {
     fn finish_command_failure(&mut self) {
         self.operation.finish();
         self.menu.close_picker();
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some(input) = self.menu.search_input_mut() {
+            input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+            self.menu.filter();
+        } else {
+            self.input.insert_paste(text);
+        }
     }
 
     fn sync_menu(&mut self) {
@@ -522,9 +552,8 @@ fn handle_ui_event(
             state
                 .operation
                 .finish_background(BackgroundAction::ListModels);
-            state.menu = crate::menu::ComposerMenuState::Models(
-                crate::model_picker::ModelPicker::new(models),
-            );
+            state.menu =
+                crate::menu::ComposerMenuState::Models(crate::picker::SearchPicker::new(models));
             state.apply(terminal, RenderPlan::Redraw)?;
             Ok(LoopAction::Continue)
         }
@@ -596,17 +625,14 @@ fn handle_ui_event(
         UiEvent::ConversationChanged {
             session_id,
             conversation,
+            title,
             input,
         } => {
-            let changed = state.select_session(session_id, conversation);
+            let effect = state.change_conversation(session_id, conversation, title);
             state.menu.close_picker();
             state.operation.finish();
             if let Some(input) = input {
                 state.input.set_text(input.text());
-            }
-            let mut effect = state.restore_session();
-            if changed {
-                effect = effect.merge(RenderPlan::Redraw);
             }
             state.apply(terminal, effect)?;
             Ok(LoopAction::Continue)
@@ -787,8 +813,8 @@ async fn handle_terminal_event(
             state.resize(terminal, width, height)?;
             Ok(LoopAction::Continue)
         }
-        CrosstermEvent::Paste(text) if !state.menu.picker_is_visible() => {
-            state.input.insert_paste(&text);
+        CrosstermEvent::Paste(text) => {
+            state.paste(&text);
             state.render(terminal)?;
             Ok(LoopAction::Continue)
         }
@@ -893,56 +919,42 @@ async fn handle_picker_key(
     commands: &tokio::sync::mpsc::Sender<UiCommand>,
     key: KeyEvent,
 ) -> anyhow::Result<LoopAction> {
-    let action = if let crate::menu::ComposerMenuState::Models(models) = &mut state.menu {
-        match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Some(PickerAction::Close)
-            }
-            KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                models.query.push(ch);
-                models.filter();
-                Some(PickerAction::KeepOpen)
-            }
-            KeyCode::Backspace => {
-                models.query.pop();
-                models.filter();
-                Some(PickerAction::KeepOpen)
-            }
-            KeyCode::Enter if models.picker.items().is_empty() => Some(PickerAction::KeepOpen),
-            _ => picker_key_action(&mut models.picker, key).map(|action| {
-                action.map(|index| {
-                    (
-                        BackgroundAction::SelectModel,
-                        UiCommand::SelectModel(models.picker.items()[index].id.clone()),
-                    )
+    if edit_picker_input(&mut state.menu, key) {
+        state.render(terminal)?;
+        return Ok(LoopAction::Continue);
+    }
+    let action =
+        match &mut state.menu {
+            ComposerMenuState::Models(models) => {
+                picker_key_action(&mut models.picker, key).map(|action| {
+                    action.map(|index| {
+                        (
+                            BackgroundAction::SelectModel,
+                            UiCommand::SelectModel(models.picker.items()[index].id.clone()),
+                        )
+                    })
                 })
-            }),
-        }
-    } else if let Some(sessions) = state.menu.visible_session_picker_mut() {
-        picker_key_action(sessions, key).map(|action| {
-            action.map(|index| {
-                (
-                    BackgroundAction::Resume,
-                    UiCommand::ResumeSession(sessions.items()[index].session_id),
-                )
-            })
-        })
-    } else if let Some(points) = state.menu.visible_fork_picker_mut() {
-        picker_key_action(points, key).map(|action| {
-            action.map(|index| {
-                (
-                    BackgroundAction::Fork,
-                    UiCommand::ForkSession(points.items()[index].turn_id),
-                )
-            })
-        })
-    } else {
-        None
-    };
+            }
+            ComposerMenuState::Sessions(sessions) => picker_key_action(&mut sessions.picker, key)
+                .map(|action| {
+                    action.map(|index| {
+                        (
+                            BackgroundAction::Resume,
+                            UiCommand::ResumeSession(sessions.picker.items()[index].session_id),
+                        )
+                    })
+                }),
+            ComposerMenuState::ForkPoints(points) => picker_key_action(&mut points.picker, key)
+                .map(|action| {
+                    action.map(|index| {
+                        (
+                            BackgroundAction::Fork,
+                            UiCommand::ForkSession(points.picker.items()[index].turn_id),
+                        )
+                    })
+                }),
+            ComposerMenuState::Commands(_) => None,
+        };
     let Some(action) = action else {
         return Ok(LoopAction::Continue);
     };
@@ -967,9 +979,59 @@ async fn handle_picker_key(
     Ok(LoopAction::Continue)
 }
 
+fn edit_picker_input(menu: &mut crate::menu::ComposerMenuState, key: KeyEvent) -> bool {
+    let Some(input) = menu.search_input_mut() else {
+        return false;
+    };
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return false;
+    }
+    let changed = match key.code {
+        KeyCode::Char(ch) if !ch.is_control() => {
+            input.insert(ch);
+            true
+        }
+        KeyCode::Backspace => {
+            input.backspace();
+            true
+        }
+        KeyCode::Delete => {
+            input.delete();
+            true
+        }
+        KeyCode::Left => {
+            input.move_left();
+            false
+        }
+        KeyCode::Right => {
+            input.move_right();
+            false
+        }
+        KeyCode::Home => {
+            input.move_home();
+            false
+        }
+        KeyCode::End => {
+            input.move_end();
+            false
+        }
+        _ => return false,
+    };
+    if changed {
+        menu.filter();
+    }
+    true
+}
+
 fn picker_key_action<T>(picker: &mut PickerState<T>, key: KeyEvent) -> Option<PickerAction<usize>> {
     match key.code {
         KeyCode::Esc => Some(PickerAction::Close),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(PickerAction::Close)
+        }
         KeyCode::Up => {
             picker.move_up();
             Some(PickerAction::KeepOpen)
@@ -989,7 +1051,7 @@ fn picker_key_action<T>(picker: &mut PickerState<T>, key: KeyEvent) -> Option<Pi
         KeyCode::Enter => Some(if picker.is_visible() {
             PickerAction::Confirm(picker.selected_index())
         } else {
-            PickerAction::Close
+            PickerAction::KeepOpen
         }),
         _ => None,
     }
@@ -1196,7 +1258,6 @@ async fn run_command(
         }
         SlashCommand::New | SlashCommand::Clear => {
             state.menu.close_picker();
-            effect = effect.merge(state.start_new_session());
             Some(UiCommand::NewSession)
         }
         SlashCommand::Resume => {
@@ -1292,7 +1353,49 @@ mod tests {
     }
 
     #[test]
-    fn welcome_and_footer_show_model_name_and_provider_separately() {
+    fn initial_empty_conversation_keeps_existing_terminal_history() {
+        let mut state = test_state();
+        state.welcome();
+        state.blocks.mark_all_committed();
+        let first = SessionId::new();
+
+        assert_eq!(
+            state.change_conversation(first, Conversation::new(), None),
+            RenderPlan::Redraw
+        );
+        assert_eq!(state.session_id, Some(first));
+        assert!(state.blocks.pending().is_empty());
+
+        let second = SessionId::new();
+        assert_eq!(
+            state.change_conversation(second, Conversation::new(), None),
+            RenderPlan::Rebuild
+        );
+        assert_eq!(state.session_id, Some(second));
+        assert!(state.blocks.pending().is_empty());
+    }
+
+    #[test]
+    fn restored_title_uses_session_metadata_after_compaction() {
+        let mut conversation = Conversation::new();
+        conversation.push(settled_turn(TurnId::new(), "original title"), None);
+        conversation.compact("summary".into());
+        conversation.push(settled_turn(TurnId::new(), "later input"), None);
+
+        let mut state = test_state();
+        state.change_conversation(
+            SessionId::new(),
+            conversation,
+            Some("original title".into()),
+        );
+        assert_eq!(state.session_title.as_deref(), Some("original title"));
+
+        state.change_conversation(SessionId::new(), Conversation::new(), None);
+        assert_eq!(state.session_title, None);
+    }
+
+    #[test]
+    fn welcome_shows_provider_while_footer_shows_model_and_directory() {
         let mut state = test_state();
         state.model = "Coding Display".into();
         state.provider = "gateway".into();
@@ -1311,10 +1414,106 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("provider:  gateway")));
         assert!(rows
             .iter()
-            .any(|row| { row.contains("Coding Display") && row.contains("gateway · openai") }));
-        assert!(!rows
-            .iter()
-            .any(|row| row.contains("gateway/Coding Display")));
+            .any(|row| row.contains("Coding Display · /tmp/ash")));
+        assert!(!rows.iter().any(|row| row.contains("gateway · openai")));
+    }
+
+    fn searchable_menus() -> [crate::menu::ComposerMenuState; 3] {
+        use crate::{menu::ComposerMenuState, picker::SearchPicker};
+        [
+            ComposerMenuState::Models(SearchPicker::new(vec![crate::ModelOption {
+                id: "gateway/alpha".into(),
+                name: "中文 Alpha".into(),
+                current: true,
+                recent: false,
+            }])),
+            ComposerMenuState::Sessions(SearchPicker::new(vec![ash_core::SessionSummary {
+                session_id: SessionId::new(),
+                title: "中文 Alpha".into(),
+                created_at: "2026-09-22".into(),
+            }])),
+            ComposerMenuState::ForkPoints(SearchPicker::new(vec![
+                crate::fork_picker::ForkOption {
+                    turn_id: TurnId::new(),
+                    prompt: "中文 Alpha".into(),
+                },
+            ])),
+        ]
+    }
+
+    #[test]
+    fn every_picker_shows_search_and_empty_results_without_changing_draft() {
+        for menu in searchable_menus() {
+            let mut state = test_state();
+            state.input.set_text("preserved draft");
+            state.menu = menu;
+            for ch in "zz".chars() {
+                assert!(edit_picker_input(
+                    &mut state.menu,
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+                ));
+            }
+            let frame = crate::viewport::render(&state, 80, 20);
+            let row = |y| {
+                (0..80)
+                    .map(|x| frame.buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(row(0).contains("zz"));
+            assert!(row(1).contains("No matches"));
+            assert!(!row(0).contains("preserved draft"));
+            assert!(state.menu.picker_is_visible());
+            for _ in 0..2 {
+                edit_picker_input(
+                    &mut state.menu,
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                );
+            }
+            state.paste("中文\nALPHA");
+            let frame = crate::viewport::render(&state, 80, 20);
+            let text = frame
+                .buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(text.contains("Alpha"));
+            assert!(!text.contains("No matches"));
+            assert_eq!(state.menu.search_input().unwrap().text(), "中文 ALPHA");
+            state.menu.close_picker();
+            assert_eq!(state.input.text(), "preserved draft");
+        }
+    }
+
+    #[test]
+    fn picker_query_supports_cursor_editing_and_empty_enter_does_not_close() {
+        for menu in searchable_menus() {
+            let mut state = test_state();
+            state.menu = menu;
+            state.paste("中X文");
+            for code in [KeyCode::Home, KeyCode::Right, KeyCode::Delete] {
+                assert!(edit_picker_input(
+                    &mut state.menu,
+                    KeyEvent::new(code, KeyModifiers::NONE)
+                ));
+            }
+            assert_eq!(state.menu.search_input().unwrap().text(), "中文");
+        }
+        let mut picker = PickerState::<String>::default();
+        assert!(matches!(
+            picker_key_action(
+                &mut picker,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            ),
+            Some(PickerAction::KeepOpen)
+        ));
+        assert!(matches!(
+            picker_key_action(
+                &mut picker,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Some(PickerAction::Close)
+        ));
     }
 
     #[test]
@@ -1459,7 +1658,7 @@ mod tests {
             kind: subagent_state(SubagentViewState::Running),
         });
 
-        assert!(state.select_session(first, Conversation::new()));
+        assert!(state.select_session(first, Conversation::new(), None));
         assert_eq!(
             state
                 .subagents
@@ -1469,7 +1668,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first"]
         );
-        assert!(state.select_session(second, Conversation::new()));
+        assert!(state.select_session(second, Conversation::new(), None));
         assert_eq!(
             state
                 .subagents

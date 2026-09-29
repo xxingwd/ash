@@ -191,6 +191,7 @@ pub(crate) mod test_support {
     pub fn request(items: Vec<Item>) -> ModelRequest {
         ModelRequest {
             model: ModelId::new("test"),
+            session_id: None,
             system: None,
             context: ModelContext::default()
                 .with_current(Input::user("question"), vec![Step { items }.into()]),

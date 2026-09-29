@@ -45,6 +45,9 @@ pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> 
     if let Some(system) = &req.system {
         body["instructions"] = json!(system);
     }
+    if let Some(session_id) = req.session_id {
+        body["prompt_cache_key"] = json!(session_id.to_string());
+    }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
@@ -687,6 +690,20 @@ mod tests {
         assert_eq!(body["input"][1]["content"], "visible answer");
         assert_eq!(body["input"][2]["type"], "reasoning");
         assert_eq!(body["input"][2]["summary"][0]["text"], "private reasoning");
+    }
+
+    #[test]
+    fn routes_prompt_cache_by_session() {
+        let mut request = test_support::request(Vec::new());
+        let session_id = ash_core::SessionId::new();
+        assert!(build_request(&request)
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none());
+
+        request.session_id = Some(session_id);
+        let body = build_request(&request).unwrap();
+        assert_eq!(body["prompt_cache_key"], session_id.to_string());
     }
 
     #[test]

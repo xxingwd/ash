@@ -1,6 +1,6 @@
 use std::{
     fmt::Write as _,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
@@ -62,24 +62,20 @@ async fn run_command(
         None => working_dir.root().to_path_buf(),
     };
     crate::path::ensure_running(&cancellation, deadline)?;
-    let stdout = tempfile::Builder::new()
-        .prefix("ash-bash-stdout-")
+    let output_file = tempfile::Builder::new()
+        .prefix("ash-bash-")
         .tempfile()
-        .map_err(|error| ToolError::Execution(format!("cannot capture stdout: {error}")))?;
-    let stderr = tempfile::Builder::new()
-        .prefix("ash-bash-stderr-")
-        .tempfile()
-        .map_err(|error| ToolError::Execution(format!("cannot capture stderr: {error}")))?;
+        .map_err(|error| ToolError::Execution(format!("cannot capture output: {error}")))?;
     let mut command = Command::new("bash");
     command
         .args(["-c", &args.command])
         .current_dir(cwd)
-        .stdout(Stdio::from(stdout.reopen().map_err(|error| {
-            ToolError::Execution(format!("cannot capture stdout: {error}"))
-        })?))
-        .stderr(Stdio::from(stderr.reopen().map_err(|error| {
-            ToolError::Execution(format!("cannot capture stderr: {error}"))
-        })?))
+        .stdout(Stdio::from(output_file.as_file().try_clone().map_err(
+            |error| ToolError::Execution(format!("cannot capture output: {error}")),
+        )?))
+        .stderr(Stdio::from(output_file.as_file().try_clone().map_err(
+            |error| ToolError::Execution(format!("cannot capture output: {error}")),
+        )?))
         .kill_on_drop(true);
 
     #[cfg(unix)]
@@ -90,7 +86,7 @@ async fn run_command(
     let remaining = deadline.saturating_duration_since(Instant::now());
     let effective_timeout = timeout.map_or(remaining, |timeout| timeout.min(remaining));
     let output = wait_for_child(&mut child, effective_timeout, &cancellation).await?;
-    let rendered = crate::path::run_blocking(move || render_files(stdout, stderr)).await?;
+    let rendered = crate::path::run_blocking(move || render_output(output_file)).await?;
     if output.success() {
         Ok(rendered)
     } else {
@@ -189,33 +185,6 @@ impl Drop for ManagedChild {
     fn drop(&mut self) {
         self.kill_processes();
     }
-}
-
-fn render_files(
-    mut stdout: tempfile::NamedTempFile,
-    mut stderr: tempfile::NamedTempFile,
-) -> Result<String, ToolError> {
-    let stdout_len = stdout.as_file().metadata().map_err(output_error)?.len();
-    let stderr_len = stderr.as_file().metadata().map_err(output_error)?.len();
-    stdout
-        .as_file_mut()
-        .seek(SeekFrom::Start(0))
-        .map_err(output_error)?;
-    stderr
-        .as_file_mut()
-        .seek(SeekFrom::Start(0))
-        .map_err(output_error)?;
-    let mut combined = tempfile::Builder::new()
-        .prefix("ash-bash-")
-        .tempfile()
-        .map_err(output_error)?;
-    std::io::copy(stdout.as_file_mut(), combined.as_file_mut()).map_err(output_error)?;
-    if stdout_len > 0 && stderr_len > 0 {
-        combined.write_all(b"\n").map_err(output_error)?;
-    }
-    std::io::copy(stderr.as_file_mut(), combined.as_file_mut()).map_err(output_error)?;
-    combined.flush().map_err(output_error)?;
-    render_output(combined)
 }
 
 fn render_output(mut output: tempfile::NamedTempFile) -> Result<String, ToolError> {
@@ -443,6 +412,7 @@ fn output_length_usize(length: u64) -> Result<usize, ToolError> {
 mod tests {
     use super::*;
     use ash_core::{CancellationToken, SessionId, SessionIdentity, ToolContext};
+    use std::io::Write;
 
     fn test_context() -> ToolContext {
         test_context_with(CancellationToken::new())
@@ -492,6 +462,20 @@ mod tests {
             output.contains(expected.to_str().unwrap()),
             "unexpected output: {output}"
         );
+    }
+
+    #[tokio::test]
+    async fn preserves_stdout_and_stderr_write_order() {
+        let root = tempfile::tempdir().unwrap();
+        let output = run_in(
+            root.path(),
+            "printf 'one\\n'; printf 'two\\n' >&2; printf 'three\\n'",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output, "one\ntwo\nthree\n");
     }
 
     #[tokio::test]

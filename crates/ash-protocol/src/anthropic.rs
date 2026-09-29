@@ -63,6 +63,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> 
         "messages": messages,
         "stream": true,
         "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+        "cache_control": {"type": "ephemeral"},
     });
     if let Some(system) = &req.system {
         body["system"] = json!(system);
@@ -470,6 +471,7 @@ mod tests {
         let body = build_request(&request).unwrap();
 
         assert_eq!(body["max_tokens"], DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
     }
 
     #[test]

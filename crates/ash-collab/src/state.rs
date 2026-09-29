@@ -1,4 +1,4 @@
-use ash_agent::{AgentSnapshot, Session};
+use ash_agent::Session;
 use ash_core::{CancellationToken, SessionId, SessionIdentity, Turn, TurnResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -7,15 +7,23 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tree {
     #[serde(skip)]
-    pub closing: bool,
+    pub lifecycle: Lifecycle,
     pub nodes: BTreeMap<SessionId, Node>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    #[default]
+    Open,
+    Closing,
+    Unavailable,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Node {
     pub identity: SessionIdentity,
     pub name: String,
-    pub definition: AgentSnapshot,
+    pub profile: String,
     pub started: bool,
     pub line: Line,
     #[serde(skip)]

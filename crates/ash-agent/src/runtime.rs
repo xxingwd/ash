@@ -1,22 +1,29 @@
 use std::{path::PathBuf, sync::Arc};
 
-use ash_core::{ModelClient, SessionId, SessionIdentity, SessionSummary};
+use ash_core::{AshError, ModelClient, SessionError, SessionId, SessionIdentity, SessionSummary};
 
 use crate::jsonl::JsonlSessionStore;
-use crate::{Agent, Session, SessionActorState};
+use crate::{Agent, AgentConfig, Session, SessionActorState};
+
+type AgentInitializer = dyn Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync;
 
 /// Provider-neutral dependencies and the only entry point for creating sessions.
 #[derive(Clone)]
 pub struct Runtime {
     model: Arc<dyn ModelClient>,
+    initialize: Arc<AgentInitializer>,
     session_store: Arc<JsonlSessionStore>,
 }
 
 impl Runtime {
     #[must_use]
-    pub fn new(model: Arc<dyn ModelClient>) -> Self {
+    pub fn new(
+        model: Arc<dyn ModelClient>,
+        initialize: impl Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             model,
+            initialize: Arc::new(initialize),
             session_store: Arc::new(JsonlSessionStore::default()),
         }
     }
@@ -32,27 +39,58 @@ impl Runtime {
         self.session_store.directory().to_path_buf()
     }
 
+    /// Use the embedding application's assembly for both new and restored sessions.
     #[must_use]
-    pub fn start(&self, agent: &Agent) -> Session {
-        Session::spawn(SessionActorState::new(agent.clone(), self.clone()))
+    pub fn with_initializer(
+        mut self,
+        initialize: impl Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync + 'static,
+    ) -> Self {
+        self.initialize = Arc::new(initialize);
+        self
     }
 
-    /// Start an empty child session of `parent`.
-    #[must_use]
-    pub fn start_child(&self, agent: &Agent, parent: SessionIdentity) -> Session {
-        Session::spawn(SessionActorState::new_child(
-            agent.clone(),
-            self.clone(),
-            parent,
-        ))
+    pub fn initialize(&self, config: &AgentConfig) -> Result<Agent, AshError> {
+        (self.initialize)(config)
     }
 
-    pub fn start_at(&self, agent: &Agent, identity: SessionIdentity) -> Session {
-        Session::spawn(SessionActorState::with_identity(
-            agent.clone(),
+    pub fn start(&self, config: &AgentConfig) -> Result<Session, AshError> {
+        self.start_at(config, SessionIdentity::root(SessionId::new()))
+    }
+
+    pub fn start_child(
+        &self,
+        config: &AgentConfig,
+        parent: SessionIdentity,
+    ) -> Result<Session, AshError> {
+        self.start_at(config, parent.child())
+    }
+
+    pub fn start_at(
+        &self,
+        config: &AgentConfig,
+        identity: SessionIdentity,
+    ) -> Result<Session, AshError> {
+        Ok(Session::spawn(SessionActorState::with_identity(
+            self.initialize(config)?,
             self.clone(),
             identity,
-        ))
+        )))
+    }
+
+    /// Persist a child identity and configuration before publishing it to collaborators.
+    pub async fn create_child(
+        &self,
+        config: &AgentConfig,
+        identity: SessionIdentity,
+        title: &ash_core::Input,
+    ) -> Result<Session, AshError> {
+        if identity.is_root() {
+            return Err(AshError::Config("expected child identity".into()));
+        }
+        let mut state =
+            SessionActorState::with_identity(self.initialize(config)?, self.clone(), identity);
+        state.initialize(title).await?;
+        Ok(Session::spawn(state))
     }
 
     pub async fn receipt_recorded(
@@ -67,32 +105,32 @@ impl Runtime {
 
     pub async fn restore_child(
         &self,
-        agent: &Agent,
         identity: SessionIdentity,
-    ) -> Result<Option<Session>, ash_core::AshError> {
-        let mut state = SessionActorState::with_identity(agent.clone(), self.clone(), identity);
-        if !state.resume_child().await? {
+    ) -> Result<Option<Session>, AshError> {
+        let Some(opened) = self.session_store.open(identity.id()).await? else {
             return Ok(None);
+        };
+        if identity.is_root() || opened.session.identity != identity {
+            return Err(AshError::Config("child identity mismatch".into()));
         }
-        Ok(Some(Session::spawn(state)))
+        Ok(Some(Session::spawn(SessionActorState::restore(
+            self.clone(),
+            opened,
+        )?)))
     }
 
-    /// Resume an existing session by id.
-    ///
-    /// # Errors
-    ///
-    /// Returns `AshError` when the session store cannot be read or the stored
-    /// session cannot be replayed.
-    pub async fn resume(
-        &self,
-        agent: &Agent,
-        session_id: SessionId,
-    ) -> Result<Option<Session>, ash_core::AshError> {
-        let mut state = SessionActorState::new(agent.clone(), self.clone());
-        if !state.resume(session_id).await? {
+    /// Read saved configuration before running the same initialization as `start`.
+    pub async fn resume(&self, session_id: SessionId) -> Result<Option<Session>, AshError> {
+        let Some(opened) = self.session_store.open(session_id).await? else {
             return Ok(None);
+        };
+        if !opened.session.identity.is_root() {
+            return Err(SessionError::ChildSession.into());
         }
-        Ok(Some(Session::spawn(state)))
+        Ok(Some(Session::spawn(SessionActorState::restore(
+            self.clone(),
+            opened,
+        )?)))
     }
 
     /// List resumable root sessions, optionally excluding one session.
@@ -123,9 +161,9 @@ impl Runtime {
         self.session_store.tree(root_id).await
     }
 
-    /// Delete a root session and every durable child session in its tree.
-    /// Returns the number of removed sessions, or zero when the root does not
-    /// exist.
+    /// Delete personal JSONL records for a root and its children, including
+    /// children whose root has no durable turns. Returns the removed file count.
+    /// The collaboration layer must separately remove its coordination state.
     ///
     /// # Errors
     ///
@@ -136,6 +174,14 @@ impl Runtime {
         root_id: SessionId,
     ) -> Result<usize, ash_core::AshError> {
         self.session_store.delete_tree(root_id).await
+    }
+
+    /// Delete a closed child session after its collaboration node is removed.
+    pub async fn delete_child_session(
+        &self,
+        identity: SessionIdentity,
+    ) -> Result<(), ash_core::AshError> {
+        self.session_store.delete_child(identity).await
     }
 
     pub(crate) fn model(&self) -> &dyn ModelClient {

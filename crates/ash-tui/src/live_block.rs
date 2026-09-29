@@ -866,8 +866,7 @@ fn render_bash_tool(
     stack_rows(&rows, width)
 }
 
-/// Build the title row with the highlighted command merged inline (like
-/// codex: `• bash <command>` on one line), plus a separate row for the
+/// Build the title row with the highlighted command merged inline, plus a separate row for the
 /// continuation lines of a multi-line command.
 fn render_bash_command_line(
     name: &str,

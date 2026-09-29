@@ -118,7 +118,7 @@ impl TurnStats {
     }
 }
 
-/// Totals of settled turns, including history removed from model context.
+/// Totals of settled turns and model usage, including compacted history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStats {
     pub turns: u64,
@@ -220,6 +220,8 @@ pub struct Conversation {
     checkpoint: Option<Checkpoint>,
     archived_stats: SessionStats,
     stats: SessionStats,
+    // Each event occurred before the turn at its index, or after the last turn.
+    usage_events: Vec<(usize, TurnStats)>,
 }
 
 impl Conversation {
@@ -236,6 +238,7 @@ impl Conversation {
             checkpoint: None,
             archived_stats: stats,
             stats,
+            usage_events: Vec::new(),
         }
     }
 
@@ -247,6 +250,11 @@ impl Conversation {
     #[must_use]
     pub const fn archived_stats(&self) -> SessionStats {
         self.archived_stats
+    }
+
+    #[must_use]
+    pub fn usage_events(&self) -> &[(usize, TurnStats)] {
+        &self.usage_events
     }
 
     #[must_use]
@@ -287,9 +295,15 @@ impl Conversation {
         self.turns.push(turn);
     }
 
+    pub fn record_usage(&mut self, usage: TurnStats) {
+        self.stats.usage = self.stats.usage.saturating_add(usage);
+        self.usage_events.push((self.turns.len(), usage));
+    }
+
     pub fn compact(&mut self, summary: String) {
         self.archived_stats = self.stats();
         self.turns = Vec::new();
+        self.usage_events.clear();
         self.checkpoint = Some(Checkpoint { summary });
     }
 
@@ -347,8 +361,18 @@ impl Conversation {
         let index = self.turns.iter().position(|turn| turn.id == turn_id)?;
         let mut prefix = Self::with_archived_stats(self.archived_stats);
         prefix.checkpoint = self.checkpoint.clone();
-        for turn in &self.turns[..index] {
-            prefix.push(Arc::clone(turn), None);
+        let mut usage_events = self.usage_events.iter().peekable();
+        for position in 0..=index {
+            while let Some(&(at, usage)) = usage_events.peek().copied() {
+                if at != position {
+                    break;
+                }
+                prefix.record_usage(usage);
+                usage_events.next();
+            }
+            if let Some(turn) = self.turns.get(position).filter(|_| position < index) {
+                prefix.push(Arc::clone(turn), None);
+            }
         }
         Some((prefix, self.turns[index].input.clone()))
     }
@@ -502,6 +526,47 @@ mod tests {
         assert_eq!(prefix.turns(), &[third]);
         assert_eq!(prefix.summary(), Some("summary"));
         assert_eq!(input, fourth.input);
+    }
+
+    #[test]
+    fn fork_includes_only_usage_before_its_turn() {
+        let first = turn(1, "first");
+        let second = turn(2, "second");
+        let mut conversation = Conversation::new();
+        conversation.push(Arc::clone(&first), None);
+        conversation.record_usage(TurnStats {
+            input_tokens: 10,
+            ..TurnStats::default()
+        });
+        conversation.push(Arc::clone(&second), None);
+        conversation.record_usage(TurnStats {
+            input_tokens: 20,
+            ..TurnStats::default()
+        });
+
+        assert_eq!(conversation.stats().usage.input_tokens, 30);
+        assert_eq!(
+            conversation
+                .before(first.id)
+                .unwrap()
+                .0
+                .stats()
+                .usage
+                .input_tokens,
+            0
+        );
+        let prefix = conversation.before(second.id).unwrap().0;
+        assert_eq!(prefix.stats().usage.input_tokens, 10);
+        assert_eq!(
+            prefix.usage_events(),
+            &[(
+                1,
+                TurnStats {
+                    input_tokens: 10,
+                    ..TurnStats::default()
+                }
+            )]
+        );
     }
 
     #[test]

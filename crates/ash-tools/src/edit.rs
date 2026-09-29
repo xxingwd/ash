@@ -62,7 +62,11 @@ async fn edit_file(
     let requested = requested.to_string();
     crate::path::ensure_running(&cancellation, deadline)?;
     let path = workspace.path(&requested);
-    crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
+    crate::path::run_file_mutation(cancellation, deadline, move |cancellation, deadline| {
+        let reported_path = path.full_path().to_path_buf();
+        let path = path
+            .write_target()
+            .map_err(|error| ToolError::Execution(format!("cannot edit file: {error}")))?;
         crate::path::ensure_running(&cancellation, deadline)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -82,25 +86,7 @@ async fn edit_file(
         let (bom, content) = original
             .strip_prefix('\u{feff}')
             .map_or(("", original.as_str()), |content| ("\u{feff}", content));
-        let line_ending = if content.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let normalized = normalize_newlines(content);
-        let edits = edits
-            .iter()
-            .map(|edit| Replacement {
-                old_text: normalize_newlines(&edit.old_text),
-                new_text: normalize_newlines(&edit.new_text),
-            })
-            .collect::<Vec<_>>();
-        let edited = apply_edits(&normalized, &edits)?;
-        let edited = if line_ending == "\r\n" {
-            edited.replace('\n', "\r\n")
-        } else {
-            edited
-        };
+        let edited = apply_edits(content, &edits)?;
         let content = format!("{bom}{edited}");
 
         if original == content {
@@ -115,7 +101,7 @@ async fn edit_file(
             deadline,
         )?;
         Ok(EditResult {
-            path: path.full_path().to_path_buf(),
+            path: reported_path,
         })
     })
     .await
@@ -132,20 +118,23 @@ fn apply_edits(content: &str, edits: &[Replacement]) -> Result<String, ToolError
         ));
     }
 
+    let (normalized, boundaries) = normalize_with_boundaries(content);
     let mut matches = Vec::with_capacity(edits.len());
     for (index, edit) in edits.iter().enumerate() {
-        if edit.old_text.is_empty() {
+        let old_text = normalize_newlines(&edit.old_text);
+        let new_text = normalize_newlines(&edit.new_text);
+        if old_text.is_empty() {
             return Err(ToolError::Execution(format!(
                 "edits[{index}].oldText must not be empty"
             )));
         }
-        if edit.old_text == edit.new_text {
+        if old_text == new_text {
             return Err(ToolError::Execution(format!(
                 "edits[{index}] does not change the file"
             )));
         }
-        let occurrences = content
-            .match_indices(&edit.old_text)
+        let occurrences = normalized
+            .match_indices(&old_text)
             .map(|(start, _)| start)
             .collect::<Vec<_>>();
         if occurrences.len() > 1 {
@@ -158,7 +147,7 @@ fn apply_edits(content: &str, edits: &[Replacement]) -> Result<String, ToolError
             .first()
             .copied()
             .ok_or_else(|| ToolError::Execution(format!("edits[{index}].oldText was not found")))?;
-        matches.push((start, start + edit.old_text.len(), index));
+        matches.push((start, start + old_text.len(), index));
     }
 
     matches.sort_unstable_by_key(|(start, _, _)| *start);
@@ -170,9 +159,72 @@ fn apply_edits(content: &str, edits: &[Replacement]) -> Result<String, ToolError
 
     let mut result = content.to_string();
     for (start, end, index) in matches.into_iter().rev() {
-        result.replace_range(start..end, &edits[index].new_text);
+        let start = boundaries[start];
+        let end = boundaries[end];
+        let line_ending = replacement_line_ending(content, start, end);
+        let replacement = normalize_newlines(&edits[index].new_text);
+        let replacement = replacement.replace('\n', line_ending);
+        result.replace_range(start..end, &replacement);
     }
     Ok(result)
+}
+
+fn replacement_line_ending(content: &str, start: usize, end: usize) -> &'static str {
+    fn first(text: &str) -> Option<&'static str> {
+        let bytes = text.as_bytes();
+        bytes
+            .iter()
+            .enumerate()
+            .find_map(|(index, byte)| match byte {
+                b'\r' if bytes.get(index + 1) == Some(&b'\n') => Some("\r\n"),
+                b'\r' => Some("\r"),
+                b'\n' => Some("\n"),
+                _ => None,
+            })
+    }
+
+    first(&content[start..end])
+        .or_else(|| first(&content[end..]))
+        .or_else(|| {
+            let prefix = &content[..start];
+            prefix.rfind(['\r', '\n']).and_then(|position| {
+                let start = if prefix.as_bytes()[position] == b'\n'
+                    && position > 0
+                    && prefix.as_bytes()[position - 1] == b'\r'
+                {
+                    position - 1
+                } else {
+                    position
+                };
+                first(&prefix[start..])
+            })
+        })
+        .unwrap_or("\n")
+}
+
+fn normalize_with_boundaries(content: &str) -> (String, Vec<usize>) {
+    let bytes = content.as_bytes();
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut boundaries = Vec::with_capacity(bytes.len() + 1);
+    boundaries.push(0);
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        index += 1;
+        if byte == b'\r' {
+            if bytes.get(index) == Some(&b'\n') {
+                index += 1;
+            }
+            normalized.push(b'\n');
+        } else {
+            normalized.push(byte);
+        }
+        boundaries.push(index);
+    }
+    (
+        String::from_utf8(normalized).expect("normalized UTF-8"),
+        boundaries,
+    )
 }
 
 #[cfg(test)]
@@ -210,10 +262,107 @@ mod tests {
 
     #[test]
     fn normalizes_line_endings_for_matching() {
-        let content = normalize_newlines("one\r\ntwo\r\n");
-        let edited = apply_edits(&content, &[replacement("one\ntwo", "three")]).unwrap();
+        let edited = apply_edits("one\r\ntwo\r\n", &[replacement("one\ntwo", "three")]).unwrap();
 
-        assert_eq!(edited, "three\n");
+        assert_eq!(edited, "three\r\n");
+    }
+
+    #[test]
+    fn preserves_unedited_mixed_line_endings() {
+        let original = "before\r\nchange\nafter\r\nlast\n";
+        let edited = apply_edits(original, &[replacement("change", "changed")]).unwrap();
+
+        assert_eq!(edited, "before\r\nchanged\nafter\r\nlast\n");
+    }
+
+    #[test]
+    fn inherits_previous_line_ending_when_replacing_unterminated_last_line() {
+        for ending in ["\r\n", "\n", "\r"] {
+            let original = format!("aaa{ending}bbb");
+            let edited = apply_edits(&original, &[replacement("bbb", "x\ny")]).unwrap();
+            assert_eq!(edited, format!("aaa{ending}x{ending}y"));
+        }
+    }
+
+    #[test]
+    fn replaces_multiline_match_without_changing_surrounding_endings() {
+        let original = "before\nalpha\r\nbeta\nafter\r\n";
+        let edited = apply_edits(original, &[replacement("alpha\nbeta", "new\nvalue")]).unwrap();
+
+        assert_eq!(edited, "before\nnew\r\nvalue\nafter\r\n");
+    }
+
+    #[test]
+    fn maps_unicode_matches_back_to_original_bytes() {
+        let edited = apply_edits("甲\r\n乙\n丙", &[replacement("乙", "新")]).unwrap();
+
+        assert_eq!(edited, "甲\r\n新\n丙");
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_keep_both_changes_across_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("shared.txt"), "first second").unwrap();
+        let first = Workspace::new(root.path()).unwrap();
+        let second = Workspace::new(root.path()).unwrap();
+        let edit = |old: &str, new: &str| {
+            vec![Replacement {
+                old_text: old.into(),
+                new_text: new.into(),
+            }]
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (a, b) = tokio::join!(
+            edit_file(
+                &first,
+                "shared.txt",
+                edit("first", "FIRST"),
+                CancellationToken::new(),
+                deadline
+            ),
+            edit_file(
+                &second,
+                "shared.txt",
+                edit("second", "SECOND"),
+                CancellationToken::new(),
+                deadline
+            ),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("shared.txt")).unwrap(),
+            "FIRST SECOND"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edits_symlink_target_without_replacing_link() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let target = root.path().join("target.txt");
+        let link = root.path().join("link.txt");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        let result = edit_file(
+            &workspace,
+            "link.txt",
+            vec![Replacement {
+                old_text: "old".into(),
+                new_text: "new".into(),
+            }],
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.path, link);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new");
     }
 
     #[tokio::test]

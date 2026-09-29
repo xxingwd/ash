@@ -30,7 +30,6 @@ const SCREEN_SPACING: u16 = 1;
 const SUBAGENTS_MAX_ROWS: usize = 4;
 const FOOTER_SIDE_PADDING: u16 = 2;
 const FOOTER_COLUMN_GAP: u16 = 3;
-const FOOTER_MIN_LEFT_WIDTH: u16 = 3;
 const COMMAND_NAME_PREFIX_COLUMNS: usize = 3;
 const MENU_COLUMN_GAP: usize = 2;
 const MENU_PREFIX_COLUMNS: usize = 2;
@@ -60,7 +59,6 @@ struct ViewportInput<'a> {
     pub(crate) prompt_cursor_column: u16,
     pub(crate) menu: MenuView<'a>,
     pub(crate) model: &'a str,
-    pub(crate) protocol: &'a str,
     pub(crate) working_dir: &'a Path,
     pub(crate) tools_expanded: bool,
     pub(crate) subagents: &'a [SubagentView],
@@ -100,14 +98,11 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
     };
     let status_header = sanitize_single_line(status_header);
     let model = sanitize_single_line(&state.model);
-    let protocol = sanitize_single_line(
-        &[state.provider.as_str(), state.protocol.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · "),
-    );
-    let prompt = state.input.view(composer_text_width(width));
+    let prompt = state
+        .menu
+        .search_input()
+        .unwrap_or(&state.input)
+        .view(composer_text_width(width));
     let subagents = state
         .subagents
         .iter()
@@ -130,7 +125,6 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
         prompt_cursor_column: prompt.cursor_column,
         menu: state.menu.view(),
         model: &model,
-        protocol: &protocol,
         working_dir: &state.working_dir,
         tools_expanded: state.tools_expanded,
         subagents: &subagents,
@@ -199,18 +193,8 @@ fn render_view(input: ViewportInput<'_>) -> ViewportFrame {
         render_subagents(screen[ScreenPart::Subagents], input.subagents, &mut buffer);
     }
     match input.menu {
-        MenuView::Models {
-            items,
-            selected,
-            query,
-        } => {
-            render_model_menu(
-                screen[ScreenPart::Menu],
-                items,
-                selected,
-                query,
-                &mut buffer,
-            );
+        MenuView::Models { items, selected } => {
+            render_model_menu(screen[ScreenPart::Menu], items, selected, &mut buffer);
         }
         MenuView::None => render_footer(screen[ScreenPart::Footer], &input, &mut buffer),
         MenuView::Commands { items, selected } => {
@@ -645,37 +629,21 @@ fn render_footer(area: Rect, input: &ViewportInput<'_>, buffer: &mut Buffer) {
         return;
     }
     let path = compact_path(input.working_dir);
-    let mut context = context_display(input.context_tokens, input.context_limit);
-    let mut protocol = (!input.protocol.is_empty()).then_some(input.protocol);
-    if !footer_right_fits(
-        area,
-        context.as_ref().map(|context| context.text.as_str()),
-        protocol,
-    ) {
-        if footer_right_fits(
-            area,
-            context.as_ref().map(|context| context.text.as_str()),
-            None,
-        ) {
-            protocol = None;
-        } else if footer_right_fits(area, None, protocol) {
-            context = None;
-        } else {
-            context = None;
-            protocol = None;
-        }
-    }
-    let displayed_context = context.as_ref().map(|context| context.text.as_str());
-    let right_width = footer_right_width(displayed_context, protocol);
-    let left_width = if right_width > 0 {
-        area.width
-            .saturating_sub(right_width)
-            .saturating_sub(FOOTER_SIDE_PADDING)
-            .saturating_sub(FOOTER_COLUMN_GAP)
-    } else {
-        area.width.saturating_sub(FOOTER_SIDE_PADDING * 2)
-    };
-    let (model, path) = fit_status_left(input.model, &path, left_width);
+    let context = context_display(input.context_tokens, input.context_limit);
+    let content_width = usize::from(area.width).saturating_sub(usize::from(FOOTER_SIDE_PADDING));
+    let context_width = context.as_ref().map_or(0, |context| {
+        UnicodeWidthStr::width(context.text.as_str()) + usize::from(FOOTER_COLUMN_GAP)
+    });
+    let (model, path) = fit_status_left(
+        input.model,
+        &path,
+        u16::try_from(content_width.saturating_sub(context_width)).unwrap_or(u16::MAX),
+    );
+    let used = UnicodeWidthStr::width(model.as_str())
+        + path.as_ref().map_or(0, |path| {
+            UnicodeWidthStr::width(path.as_str()) + usize::from(FOOTER_COLUMN_GAP)
+        });
+    let context = context.filter(|_| used + context_width <= content_width);
     let mut spans = vec![
         Span::raw("  "),
         Span::styled(model, Style::default().fg(Color::Cyan)),
@@ -687,30 +655,17 @@ fn render_footer(area: Rect, input: &ViewportInput<'_>, buffer: &mut Buffer) {
         ));
         spans.push(Span::styled(path, Style::default().fg(Color::Green)));
     }
-    buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
-    if context.is_some() || protocol.is_some() {
-        let right_x = area.x.saturating_add(
-            area.width
-                .saturating_sub(right_width.saturating_add(FOOTER_SIDE_PADDING)),
-        );
-        let mut spans = Vec::new();
-        if let Some(context) = context {
-            spans.push(Span::styled(
-                context.text,
-                Style::default().fg(context.color),
-            ));
-        }
-        if let Some(protocol) = protocol {
-            if !spans.is_empty() {
-                spans.push(Span::styled(
-                    " · ",
-                    Style::default().add_modifier(Modifier::DIM),
-                ));
-            }
-            spans.push(Span::styled(protocol, Style::default().fg(Color::Cyan)));
-        }
-        buffer.set_line(right_x, area.y, &Line::from(spans), right_width);
+    if let Some(context) = context {
+        spans.push(Span::styled(
+            " · ",
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+        spans.push(Span::styled(
+            context.text,
+            Style::default().fg(context.color),
+        ));
     }
+    buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
 }
 
 #[derive(Clone)]
@@ -740,73 +695,32 @@ fn context_display(
     })
 }
 
-fn footer_right_fits(area: Rect, context: Option<&str>, protocol: Option<&str>) -> bool {
-    let right_width = footer_right_width(context, protocol);
-    right_width > 0
-        && area.width
-            >= right_width
-                .saturating_add(FOOTER_SIDE_PADDING)
-                .saturating_add(FOOTER_COLUMN_GAP)
-                .saturating_add(FOOTER_MIN_LEFT_WIDTH)
-}
-
-fn footer_right_width(context: Option<&str>, protocol: Option<&str>) -> u16 {
-    let context_width = context.map_or(0, UnicodeWidthStr::width);
-    let protocol_width = protocol.map_or(0, UnicodeWidthStr::width);
-    let separator_width = u16::from(context.is_some() && protocol.is_some()) * 3;
-    u16::try_from(context_width)
-        .unwrap_or(u16::MAX)
-        .saturating_add(u16::try_from(protocol_width).unwrap_or(u16::MAX))
-        .saturating_add(separator_width)
-}
-
 fn render_model_menu(
     area: Rect,
     items: &[crate::ModelOption],
     selected: usize,
-    query: &str,
     buffer: &mut Buffer,
 ) {
     if area.is_empty() {
         return;
     }
-    let heading = format!("Model: {query}  (type to filter, ↑↓ select, Enter confirm, Esc cancel)");
-    buffer.set_line(area.x, area.y, &Line::raw(heading), area.width);
-    let rows = Rect::new(
-        area.x,
-        area.y.saturating_add(1),
-        area.width,
-        area.height.saturating_sub(1),
-    );
-    if rows.is_empty() {
-        return;
-    }
-    if items.is_empty() {
-        buffer.set_line(
-            rows.x,
-            rows.y,
-            &Line::raw("  No matching models"),
-            rows.width,
-        );
-    } else {
-        render_menu_rows(rows, items, selected, buffer, |_, style, prefix, item| {
-            let marker = if item.current {
-                " [current]"
-            } else if item.recent {
-                " [recent]"
-            } else {
-                ""
-            };
-            let text = sanitize_single_line(&format!("{}  {}{}", item.name, item.id, marker));
-            vec![
-                Span::styled(prefix, style),
-                Span::styled(
-                    truncate_end(&text, usize::from(rows.width).saturating_sub(2)),
-                    style,
-                ),
-            ]
-        });
-    }
+    render_menu_rows(area, items, selected, buffer, |_, style, prefix, item| {
+        let marker = if item.current {
+            " [current]"
+        } else if item.recent {
+            " [recent]"
+        } else {
+            ""
+        };
+        let text = sanitize_single_line(&format!("{}  {}{}", item.name, item.id, marker));
+        vec![
+            Span::styled(prefix, style),
+            Span::styled(
+                truncate_end(&text, usize::from(area.width).saturating_sub(2)),
+                style,
+            ),
+        ]
+    });
 }
 
 fn render_command_menu(
@@ -912,6 +826,10 @@ fn render_menu_rows<T>(
     buffer: &mut Buffer,
     row: impl Fn(usize, Style, &'static str, &T) -> Vec<Span<'static>>,
 ) {
+    if items.is_empty() && !area.is_empty() {
+        buffer.set_line(area.x, area.y, &Line::raw("  No matches"), area.width);
+        return;
+    }
     let Some(window) = visible_window(items.len(), selected, usize::from(area.height)) else {
         return;
     };
@@ -1016,7 +934,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1037,16 +954,16 @@ mod tests {
         }];
         let area = Rect::new(0, 0, 80, 3);
         let mut buffer = Buffer::empty(area);
-        render_model_menu(area, &models, 0, "cod", &mut buffer);
-        assert!(row_text(&buffer, 0).contains("Model: cod"));
-        assert!(row_text(&buffer, 1).contains("› Coding  gateway/coding [current]"));
+        render_model_menu(area, &models, 0, &mut buffer);
+        assert!(row_text(&buffer, 0).contains("› Coding  gateway/coding [current]"));
+        assert!(!row_text(&buffer, 0).contains("Model:"));
         for height in 0..=3 {
             for width in [0, 1, 20, 80] {
                 let area = Rect::new(0, 0, width, height);
                 let mut buffer = Buffer::empty(area);
-                render_model_menu(area, &[], 0, "missing", &mut buffer);
-                if height > 1 && width == 80 {
-                    assert!(row_text(&buffer, 1).contains("No matching models"));
+                render_model_menu(area, &[], 0, &mut buffer);
+                if height > 0 && width == 80 {
+                    assert!(row_text(&buffer, 0).contains("No matches"));
                 }
             }
         }
@@ -1089,7 +1006,6 @@ mod tests {
             prompt_cursor_column: 5,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1158,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_context_percentage_alongside_protocol() {
+    fn footer_shows_context_usage_after_the_directory() {
         let frame = render_view(ViewportInput {
             terminal_width: 60,
             terminal_height: 8,
@@ -1175,7 +1091,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1183,7 +1098,7 @@ mod tests {
 
         assert!((0..frame.buffer.area.height)
             .map(|row| row_text(&frame.buffer, row))
-            .any(|row| row.contains("50%") && row.contains("openai")));
+            .any(|row| row.contains("mock · /tmp/ash · 50%")));
     }
 
     #[test]
@@ -1225,7 +1140,6 @@ mod tests {
             prompt_cursor_column: 5,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &subagents,
@@ -1265,7 +1179,6 @@ mod tests {
             prompt_cursor_column: 5,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &subagents,
@@ -1418,7 +1331,6 @@ mod tests {
             prompt_cursor_column: 1,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1479,7 +1391,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1540,7 +1451,6 @@ mod tests {
                 selected: 0,
             },
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1571,7 +1481,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1601,7 +1510,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1637,7 +1545,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1672,7 +1579,6 @@ mod tests {
             prompt_cursor_column: 5,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1709,7 +1615,6 @@ mod tests {
             prompt_cursor_column: 6,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1747,7 +1652,6 @@ mod tests {
             prompt_cursor_column: 5,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1788,7 +1692,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1853,7 +1756,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],
@@ -1932,7 +1834,6 @@ mod tests {
             prompt_cursor_column: 0,
             menu: MenuView::None,
             model: "mock",
-            protocol: "openai",
             working_dir: Path::new("/tmp/ash"),
             tools_expanded: false,
             subagents: &[],

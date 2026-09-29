@@ -95,10 +95,8 @@ pub struct ToolOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ToolReceipt>,
     pub attachments: Vec<Content>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub installed_tools: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_instructions: Vec<RepositoryInstruction>,
 }
 
 impl ToolOutput {
@@ -149,14 +147,6 @@ pub trait Tool: Send + Sync {
         }
     }
     fn parameters_schema(&self) -> serde_json::Value;
-    async fn prepare(
-        &self,
-        _ctx: ToolContext,
-        _args: &serde_json::Value,
-        _observed: &[RepositoryInstruction],
-    ) -> Result<Option<ToolOutput>, ToolError> {
-        Ok(None)
-    }
     async fn committed(
         &self,
         _ctx: ToolContext,
@@ -189,15 +179,6 @@ struct InstructedTool {
 
 #[async_trait::async_trait]
 impl Tool for InstructedTool {
-    async fn prepare(
-        &self,
-        ctx: ToolContext,
-        args: &serde_json::Value,
-        observed: &[RepositoryInstruction],
-    ) -> Result<Option<ToolOutput>, ToolError> {
-        self.tool.prepare(ctx, args, observed).await
-    }
-
     async fn committed(
         &self,
         ctx: ToolContext,
@@ -391,6 +372,19 @@ where
 mod tests {
     use super::*;
     use crate::SessionId;
+
+    #[test]
+    fn installation_effects_are_neither_serialized_nor_restored() {
+        let output = ToolOutput {
+            installed_tools: vec!["edit".into()],
+            ..ToolOutput::default()
+        };
+        let mut record = serde_json::to_value(output).unwrap();
+        assert!(record.get("installed_tools").is_none());
+        record["installed_tools"] = serde_json::json!(["edit"]);
+        let restored: ToolOutput = serde_json::from_value(record).unwrap();
+        assert!(restored.installed_tools.is_empty());
+    }
 
     #[test]
     fn receipts_are_additive_to_the_tool_output_contract() {

@@ -15,3 +15,5 @@ pub use model::{ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream};
 pub use paths::*;
 pub use tool::*;
 pub use types::*;
+
+pub mod repository;

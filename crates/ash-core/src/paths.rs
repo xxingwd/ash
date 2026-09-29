@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// Ash data directory, i.e. `<user home>/.ash`.
 ///
-/// Sessions, message history and other platform-owned data live below this
+/// Session logs and other platform-owned data live below this
 /// directory. Falls back to a relative `.ash` directory when the current
 /// user's home directory cannot be determined.
 #[must_use]

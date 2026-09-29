@@ -36,6 +36,12 @@ pub struct ListArgs {
     pub agent_id: Option<SessionId>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveArgs {
+    pub agent_id: SessionId,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AgentInfo {
     #[serde(skip)]
@@ -62,6 +68,11 @@ pub struct MessageAccepted {
     pub agent: String,
     pub action: &'static str,
     pub message_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemovedAgent {
+    pub agent: String,
 }
 
 #[derive(Debug, Serialize)]

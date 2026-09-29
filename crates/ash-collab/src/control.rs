@@ -1,5 +1,5 @@
 use crate::{api::*, names, state::*, store, SubagentEvent, SubagentEventKind, SubagentState};
-use ash_agent::{Agent, AgentSnapshot, Runtime};
+use ash_agent::{Agent, Runtime};
 use ash_core::{
     define_tool_with_timeout, with_tool_instructions, CancellationToken, SessionId,
     SessionIdentity, Tool, ToolContext, ToolError, ToolOutput, ToolTimeout,
@@ -38,7 +38,7 @@ impl WeakControl {
     }
 }
 
-const COLLAB_TOOLS: &[&str] = &["agent", "message", "receive", "list"];
+const COLLAB_TOOLS: &[&str] = &["agent", "message", "receive", "list", "remove"];
 
 impl AgentControl {
     async fn named_agent(
@@ -94,25 +94,44 @@ impl AgentControl {
         let identity = context.identity.child();
         let id = identity.id();
         let name = names::next_agent_name(tree);
+        let session = self
+            .inner
+            .runtime
+            .create_child(
+                &definition.config(),
+                identity,
+                &ash_core::Input::user(args.prompt.as_deref().unwrap_or(&args.profile)),
+            )
+            .await
+            .map_err(store::error)?;
         tree.nodes.insert(
             id,
             Node {
                 identity,
                 name,
-                definition: definition.snapshot(),
+                profile: args.profile.clone(),
                 started: false,
                 line: Line::default(),
-                session: Some(self.inner.runtime.start_at(&definition, identity)),
+                session: Some(session),
             },
         );
         match store::publish(&self.directory(), root, tree).await {
             Ok(()) => {}
             Err(store::SaveError::Unpublished(error)) => {
-                tree.nodes.remove(&id);
+                if let Some(session) = tree.nodes.remove(&id).and_then(|node| node.session) {
+                    if let Err(cleanup) = session.close().await {
+                        tracing::warn!(%id, %cleanup, "cannot close unpublished child session");
+                    }
+                }
+                if let Err(cleanup) =
+                    tokio::fs::remove_file(self.directory().join(format!("{id}.jsonl"))).await
+                {
+                    tracing::warn!(%id, %cleanup, "cannot remove unpublished child record");
+                }
                 return Err(error);
             }
             Err(error @ store::SaveError::Published(_)) => {
-                tree.closing = true;
+                tree.lifecycle = Lifecycle::Unavailable;
                 self.publish(root, id, tree);
                 return Err(store::error(format!("{error}; agent retained and collaboration paused. Inspect list and restore before submitting more work; do not recreate it.", error = ToolError::from(error))));
             }
@@ -158,6 +177,15 @@ impl AgentControl {
         let control = self.clone();
         run_command(async move { control.message_inner(context, args).await }).await
     }
+
+    pub async fn remove(
+        &self,
+        context: ToolContext,
+        args: RemoveArgs,
+    ) -> Result<RemovedAgent, ToolError> {
+        let control = self.clone();
+        run_command(async move { control.remove_inner(context, args).await }).await
+    }
     pub fn new(runtime: Runtime, definitions: Vec<Agent>) -> Result<Self, ToolError> {
         let mut catalog = BTreeMap::new();
         for definition in definitions {
@@ -174,6 +202,12 @@ impl AgentControl {
             return Err(store::error("default profile is required"));
         }
         let (events, _) = broadcast::channel(256);
+        let child_runtime = runtime.clone();
+        let runtime = runtime.with_initializer(move |config| {
+            Ok(child_runtime
+                .initialize(config)?
+                .restrict_tools(COLLAB_TOOLS))
+        });
         Ok(Self {
             inner: Arc::new(ControlInner {
                 runtime,
@@ -215,17 +249,6 @@ impl AgentControl {
             ))
         })?;
         Ok(definition.clone().restrict_tools(COLLAB_TOOLS))
-    }
-
-    fn restore_definition(&self, snapshot: &AgentSnapshot) -> Result<Agent, ToolError> {
-        let name = snapshot
-            .profile
-            .as_ref()
-            .ok_or_else(|| store::error("stored child lacks profile"))?
-            .name();
-        let base = self.definition(name)?;
-        base.restore(&snapshot.clone().without_tools(COLLAB_TOOLS))
-            .map_err(store::error)
     }
 
     fn profile_catalog(&self) -> String {
@@ -328,6 +351,19 @@ impl AgentControl {
             tool: receive,
             control: self.downgrade(),
         }));
+        let weak = self.downgrade();
+        tools.push(define_tool_with_timeout(
+            "remove", "Delete a stopped direct child and its saved session. Receive any unread result first; running work cannot be removed.",
+            ToolTimeout::Disabled,
+            move |ctx, args: names::RemoveArgs| {
+                let weak = weak.clone();
+                async move {
+                    let control = weak.upgrade()?;
+                    let agent_id = control.named_agent(ctx.identity, &args.agent).await?;
+                    encode(control.remove(ctx, RemoveArgs { agent_id }).await?)
+                }
+            },
+        )?);
         Ok(tools)
     }
 
@@ -340,28 +376,18 @@ impl AgentControl {
             .await?
             .unwrap_or_default();
         validate_tree(&tree, identity.root_id())?;
-        let incomplete = tree
-            .nodes
-            .values()
-            .filter_map(|node| node.line.execution.as_ref())
-            .map(|active| active.delivery.receiver)
-            .collect::<BTreeSet<_>>();
         for node in tree.nodes.values_mut() {
-            let definition = self.restore_definition(&node.definition)?;
             node.session = match self
                 .inner
                 .runtime
-                .restore_child(&definition, node.identity)
+                .restore_child(node.identity)
                 .await
                 .map_err(store::error)?
             {
                 Some(session) => Some(session),
-                None if !node.started || incomplete.contains(&node.identity.id()) => {
-                    Some(self.inner.runtime.start_at(&definition, node.identity))
-                }
                 None => {
                     return Err(store::error(format!(
-                        "cannot restore completed child {}: its session record is missing",
+                        "cannot restore child {}: its session record is missing",
                         node.identity.id()
                     )))
                 }
@@ -405,8 +431,32 @@ impl AgentControl {
         let tree = trees
             .get_mut(&identity.root_id())
             .ok_or_else(|| store::error("missing tree"))?;
+        if tree.lifecycle == Lifecycle::Closing {
+            return Err(store::error("collaboration is closing"));
+        }
+        for node in tree.nodes.values_mut() {
+            if node
+                .session
+                .as_ref()
+                .is_none_or(ash_agent::Session::is_closed)
+            {
+                node.session = Some(
+                    self.inner
+                        .runtime
+                        .restore_child(node.identity)
+                        .await
+                        .map_err(store::error)?
+                        .ok_or_else(|| {
+                            store::error(format!(
+                                "cannot restore child {}: its session record is missing",
+                                node.identity.id()
+                            ))
+                        })?,
+                );
+            }
+        }
         store::publish(&self.directory(), identity.root_id(), tree).await?;
-        tree.closing = false;
+        tree.lifecycle = Lifecycle::Open;
         for node in tree.nodes.values() {
             self.publish(identity.root_id(), node.identity.id(), tree);
         }
@@ -425,7 +475,7 @@ impl AgentControl {
         let tree = trees
             .get_mut(&root)
             .ok_or_else(|| store::error("missing tree"))?;
-        if tree.closing {
+        if tree.lifecycle != Lifecycle::Open {
             return Err(store::error("collaboration is closing"));
         }
         if context.cancellation.is_cancelled() {
@@ -475,6 +525,93 @@ impl AgentControl {
             action,
             message_id: delivery.id,
         })
+    }
+
+    async fn remove_inner(
+        &self,
+        context: ToolContext,
+        args: RemoveArgs,
+    ) -> Result<RemovedAgent, ToolError> {
+        self.ensure_tree(context.identity).await?;
+        let root = context.identity.root_id();
+        let mut trees = self.inner.trees.lock().await;
+        let tree = trees
+            .get_mut(&root)
+            .ok_or_else(|| store::error("missing tree"))?;
+        if tree.lifecycle != Lifecycle::Open {
+            return Err(store::error("collaboration is closing"));
+        }
+        if context.cancellation.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let node = direct_child(tree, context.identity, args.agent_id)?;
+        if node.line.execution.is_some() {
+            return Err(store::error(
+                "wait for the agent to stop before removing it",
+            ));
+        }
+        if node.line.result.is_unread() {
+            return Err(store::error(format!(
+                "receive the previous result with {} before removing the agent",
+                receive_hint(tree, &args.agent_id)
+            )));
+        }
+        let session = node
+            .session
+            .as_ref()
+            .ok_or_else(|| store::error("recipient session unavailable"))?;
+        match session.close().await {
+            Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
+            Err(error) => return Err(store::error(format!("cannot close child session: {error}"))),
+        }
+
+        let mut node = tree
+            .nodes
+            .remove(&args.agent_id)
+            .ok_or_else(|| store::error("missing child"))?;
+        match store::publish(&self.directory(), root, tree).await {
+            Ok(()) => {}
+            Err(store::SaveError::Unpublished(error)) => {
+                let recovery_failure = match self.inner.runtime.restore_child(node.identity).await {
+                    Ok(Some(session)) => {
+                        node.session = Some(session);
+                        None
+                    }
+                    Ok(None) => Some("child session record is missing".to_string()),
+                    Err(error) => Some(error.to_string()),
+                };
+                if recovery_failure.is_some() {
+                    node.session = None;
+                    tree.lifecycle = Lifecycle::Unavailable;
+                }
+                tree.nodes.insert(args.agent_id, node);
+                return Err(match recovery_failure {
+                    Some(failure) => store::error(format!(
+                        "{error}; child restore failed: {failure}; collaboration paused"
+                    )),
+                    None => error,
+                });
+            }
+            Err(error @ store::SaveError::Published(_)) => {
+                tree.lifecycle = Lifecycle::Unavailable;
+                self.publish_removed(root, &node);
+                return Err(store::error(format!(
+                    "{error}; agent removal is published but durability is uncertain. Restore collaboration before submitting more work",
+                    error = ToolError::from(error)
+                )));
+            }
+        }
+        self.publish_removed(root, &node);
+        self.inner
+            .runtime
+            .delete_child_session(node.identity)
+            .await
+            .map_err(|error| {
+                store::error(format!(
+                    "agent removed, but session record deletion could not be confirmed: {error}"
+                ))
+            })?;
+        Ok(RemovedAgent { agent: node.name })
     }
 
     async fn start_locked(
@@ -588,17 +725,21 @@ impl AgentControl {
         let Some(tree) = trees.get(&root) else {
             return;
         };
-        if tree
-            .line(target)
+        let (Some(target), Some(sender_node)) = (tree.nodes.get(target), tree.nodes.get(&sender))
+        else {
+            return;
+        };
+        if target
+            .line
             .execution
             .as_ref()
             .is_some_and(|active| active.id == execution_id)
         {
             let _ = self.inner.events.send(SubagentEvent {
-                parent_id: tree.nodes[&sender].identity.parent_id(),
+                parent_id: sender_node.identity.parent_id(),
                 root_id: root,
                 session_id: sender,
-                name: label(tree, sender),
+                name: label(sender_node),
                 kind: SubagentEventKind::Session(event),
             });
         }
@@ -809,8 +950,18 @@ impl AgentControl {
 
     fn publish(&self, root: SessionId, id: SessionId, tree: &Tree) {
         if let Some(node) = tree.nodes.get(&id) {
-            let _ = self.inner.events.send(node_event(tree, root, node));
+            let _ = self.inner.events.send(node_event(root, node));
         }
+    }
+
+    fn publish_removed(&self, root: SessionId, node: &Node) {
+        let _ = self.inner.events.send(SubagentEvent {
+            parent_id: node.identity.parent_id(),
+            root_id: root,
+            session_id: node.identity.id(),
+            name: label(node),
+            kind: SubagentEventKind::Removed,
+        });
     }
 
     pub async fn snapshots(&self, root: SessionId) -> Result<Vec<SubagentEvent>, ToolError> {
@@ -822,24 +973,91 @@ impl AgentControl {
         Ok(tree
             .nodes
             .values()
-            .map(|node| node_event(tree, root, node))
+            .map(|node| node_event(root, node))
             .collect())
     }
 
-    pub async fn close(&self, root: SessionId) {
-        {
+    #[cfg(test)]
+    pub(crate) async fn child_session(
+        &self,
+        root: SessionId,
+        child: SessionId,
+    ) -> ash_agent::Session {
+        self.inner.trees.lock().await[&root].nodes[&child]
+            .session
+            .clone()
+            .unwrap()
+    }
+
+    pub async fn close(&self, root: SessionId) -> Result<(), ToolError> {
+        let control = self.clone();
+        run_command(async move { control.close_inner(root).await }).await
+    }
+
+    async fn close_inner(&self, root: SessionId) -> Result<(), ToolError> {
+        let sessions = {
             let mut trees = self.inner.trees.lock().await;
-            if let Some(tree) = trees.get_mut(&root) {
-                tree.closing = true;
-                for line in tree.nodes.values_mut().map(|node| &mut node.line) {
-                    if let Some(active) = &mut line.execution {
-                        active.replacement = None;
-                        active.cancellation.cancel();
-                    }
+            let Some(tree) = trees.get_mut(&root) else {
+                return Ok(());
+            };
+            if tree.lifecycle == Lifecycle::Closing {
+                return Err(store::error("collaboration is closing"));
+            }
+            tree.lifecycle = Lifecycle::Closing;
+            for line in tree.nodes.values_mut().map(|node| &mut node.line) {
+                if let Some(active) = &mut line.execution {
+                    active.replacement = None;
+                    active.cancellation.cancel();
+                }
+            }
+            tree.nodes
+                .values()
+                .filter_map(|node| {
+                    node.session
+                        .clone()
+                        .map(|session| (node.identity.id(), session))
+                })
+                .collect::<Vec<_>>()
+        };
+        self.wait_idle(root).await;
+        let mut failure = None;
+        for (id, session) in sessions {
+            match session.close().await {
+                Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
+                Err(error) => {
+                    failure.get_or_insert_with(|| {
+                        store::error(format!("cannot close child session {id}: {error}"))
+                    });
                 }
             }
         }
-        self.wait_idle(root).await;
+        let mut trees = self.inner.trees.lock().await;
+        if let Some(error) = failure {
+            if let Some(tree) = trees.get_mut(&root) {
+                tree.lifecycle = Lifecycle::Unavailable;
+            }
+            return Err(error);
+        }
+        trees.remove(&root);
+        Ok(())
+    }
+
+    /// Unload children, then remove personal logs and their coordination state.
+    /// The caller must close the root Session first. A failed deletion can be retried.
+    pub async fn delete_session_tree(&self, root: SessionId) -> Result<usize, ToolError> {
+        self.close(root).await?;
+        let removed = self
+            .inner
+            .runtime
+            .delete_session_tree(root)
+            .await
+            .map_err(store::error)?;
+        match tokio::fs::remove_dir_all(store::directory(&self.directory(), root)).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(store::error(error)),
+        }
+        Ok(removed)
     }
 
     async fn wait_idle(&self, root: SessionId) {
@@ -930,7 +1148,7 @@ fn pending_work(tree: &Tree, owner: SessionId) -> Vec<PendingWork> {
 }
 
 fn require_root(tree: &Tree, identity: SessionIdentity) -> Result<(), ToolError> {
-    if tree.closing {
+    if tree.lifecycle != Lifecycle::Open {
         return Err(store::error("collaboration is closing"));
     }
     if identity.is_root() {
@@ -939,7 +1157,12 @@ fn require_root(tree: &Tree, identity: SessionIdentity) -> Result<(), ToolError>
     Err(store::error("only the root agent may create agents"))
 }
 fn direct_child(tree: &Tree, identity: SessionIdentity, id: SessionId) -> Result<&Node, ToolError> {
-    tree.nodes.get(&id).filter(|node| node.identity.parent_id() == Some(identity.id())).ok_or_else(|| store::error("message/receive target must be a direct child; return your final answer to ask your parent for help"))
+    tree.nodes
+        .get(&id)
+        .filter(|node| node.identity.parent_id() == Some(identity.id()))
+        .ok_or_else(|| {
+            store::error("target must be a direct child; return your final answer to ask your parent for help")
+        })
 }
 fn visible_node(tree: &Tree, identity: SessionIdentity, id: SessionId) -> Result<&Node, ToolError> {
     tree.nodes
@@ -1002,18 +1225,14 @@ fn node_info(tree: &Tree, node: &Node) -> AgentInfo {
             .identity
             .parent_id()
             .map(|id| tree.agent_name(id).into()),
-        profile: node
-            .definition
-            .profile
-            .as_ref()
-            .map(|profile| profile.name().into()),
+        profile: Some(node.profile.clone()),
         state: line_state(&node.line),
         unread: node.line.result.is_unread(),
         started: node.started,
     }
 }
 
-fn node_event(tree: &Tree, root: SessionId, node: &Node) -> SubagentEvent {
+fn node_event(root: SessionId, node: &Node) -> SubagentEvent {
     let (stats, last_turn) = node
         .session
         .as_ref()
@@ -1023,7 +1242,7 @@ fn node_event(tree: &Tree, root: SessionId, node: &Node) -> SubagentEvent {
         parent_id: node.identity.parent_id(),
         root_id: root,
         session_id: node.identity.id(),
-        name: label(tree, node.identity.id()),
+        name: label(node),
         kind: SubagentEventKind::Snapshot {
             stats,
             last_turn,
@@ -1036,14 +1255,8 @@ fn node_event(tree: &Tree, root: SessionId, node: &Node) -> SubagentEvent {
     }
 }
 
-fn label(tree: &Tree, id: SessionId) -> String {
-    let node = &tree.nodes[&id];
-    let role = node
-        .definition
-        .profile
-        .as_ref()
-        .map(|profile| profile.name())
-        .unwrap_or("agent");
+fn label(node: &Node) -> String {
+    let role = &node.profile;
     format!("{role} {}{}", node.name, line_label(&node.line))
 }
 

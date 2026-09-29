@@ -11,7 +11,7 @@ mod runtime;
 mod session;
 mod skill;
 
-pub use agent::{Agent, AgentSnapshot, DEFAULT_MAX_CONTEXT_TOKENS};
+pub use agent::{Agent, AgentConfig, DEFAULT_MAX_CONTEXT_TOKENS};
 pub use ash_core::{Input, SessionEvent};
 pub use mcp::{load_mcp_tools, McpManager, McpServerConfig};
 pub use profile::Profile;

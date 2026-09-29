@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -41,7 +41,12 @@ impl Workspace {
     }
 
     pub(crate) fn path(&self, requested: &str) -> WorkspacePath {
-        let full_path = resolve_path(&self.root, requested);
+        let requested = Path::new(requested);
+        let full_path = if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            self.root.join(requested)
+        };
         WorkspacePath { full_path }
     }
 
@@ -189,6 +194,25 @@ impl WorkspacePath {
         options.open(&self.full_path)
     }
 
+    /// Resolve an existing target before reading and replacing it. Reject broken
+    /// symlinks rather than silently replacing the link itself.
+    pub(crate) fn write_target(&self) -> std::io::Result<Self> {
+        match std::fs::canonicalize(&self.full_path) {
+            Ok(full_path) => Ok(Self { full_path }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&self.full_path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(error);
+                }
+                Ok(Self {
+                    full_path: self.full_path.clone(),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn atomic_write(
         &self,
         content: &[u8],
@@ -259,6 +283,29 @@ where
         .map_err(|error| ToolError::Execution(format!("filesystem task failed: {error}")))?
 }
 
+/// Serialize built-in edits and writes within this process, including across
+/// workspaces. The blocking task owns the guard even if its caller is dropped.
+/// External programs and shell commands are not covered by this lock.
+pub(crate) async fn run_file_mutation<T: Send + 'static>(
+    cancellation: CancellationToken,
+    deadline: Instant,
+    operation: impl FnOnce(CancellationToken, Instant) -> Result<T, ToolError> + Send + 'static,
+) -> Result<T, ToolError> {
+    static WRITES: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+    let guard = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(ToolError::Cancelled),
+        () = tokio::time::sleep_until(deadline.into()) => return Err(ToolError::DeadlineExceeded),
+        guard = Arc::clone(&WRITES).lock_owned() => guard,
+    };
+    run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
+        let _guard = guard;
+        operation(cancellation, deadline)
+    })
+    .await
+}
+
 pub async fn run_tool_blocking<T>(
     cancellation: CancellationToken,
     deadline: Instant,
@@ -273,37 +320,35 @@ where
         .map_err(|error| ToolError::Execution(format!("filesystem task failed: {error}")))?
 }
 
-fn resolve_path(root: &Path, requested: &str) -> PathBuf {
-    let requested = Path::new(requested);
-    let combined = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        root.join(requested)
-    };
-    normalize_path(&combined)
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                clean.pop();
-            }
-            Component::Normal(part) => clean.push(part),
-            Component::RootDir => clean.push(Component::RootDir),
-            Component::Prefix(prefix) => clean.push(Component::Prefix(prefix)),
-        }
-    }
-    clean
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn dropping_mutation_wait_keeps_lock_until_blocking_work_finishes() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = tokio::spawn(run_file_mutation(
+            CancellationToken::new(),
+            deadline,
+            move |_, _| {
+                let _ = started_tx.send(());
+                release_rx.recv().unwrap();
+                Ok(())
+            },
+        ));
+        started_rx.await.unwrap();
+        first.abort();
+        let second = run_file_mutation(CancellationToken::new(), deadline, |_, _| Ok(()));
+        tokio::pin!(second);
+        let waiting = tokio::time::timeout(Duration::from_millis(20), &mut second).await;
+        release_tx.send(()).unwrap();
+        assert!(waiting.is_err());
+        second.await.unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -441,8 +486,29 @@ mod tests {
     fn allows_parent_escape() {
         let root = tempfile::tempdir().unwrap();
         let path = WorkspacePath::new(root.path(), "../secret").unwrap();
-        let expected = root.path().parent().unwrap().join("secret");
+        let expected = root.path().join("../secret");
         assert_eq!(path.full_path(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_parent_components_after_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let directory = outside.path().join("nested");
+        std::fs::create_dir(&directory).unwrap();
+        std::os::unix::fs::symlink(&directory, root.path().join("link")).unwrap();
+        std::fs::write(outside.path().join("target.txt"), "outside").unwrap();
+        std::fs::write(root.path().join("target.txt"), "inside").unwrap();
+
+        let path = WorkspacePath::new(root.path(), "link/../target.txt").unwrap();
+        let search = SearchPath::new(root.path(), "link/../target.txt").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(path.full_path()).unwrap(),
+            "outside"
+        );
+        assert_eq!(search.full_path(), outside.path().join("target.txt"));
     }
 
     #[test]

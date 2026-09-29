@@ -1,37 +1,28 @@
 use std::{sync::Arc, time::Duration};
 
-use ash_core::{AshError, ModelId, RepositoryInstruction, Tool, ToolDefinition, ToolError};
+use ash_core::{AshError, ModelId, Tool, ToolDefinition, ToolError};
 
 use crate::{Profile, PromptContext};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AgentSnapshot {
+/// Durable session choices. Installed tools and loaded skills are runtime state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentConfig {
     pub profile: Option<Profile>,
     system_prompt: Option<String>,
-    prompt_context: Option<PromptContext>,
-    tools: Vec<String>,
-    tool_instructions: std::collections::BTreeMap<String, String>,
-    observed_instructions: Vec<RepositoryInstruction>,
-}
-
-impl AgentSnapshot {
-    pub fn without_tools(mut self, names: &[&str]) -> Self {
-        self.tools.retain(|name| !names.contains(&name.as_str()));
-        self.tool_instructions
-            .retain(|name, _| !names.contains(&name.as_str()));
-        self
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<usize>,
 }
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
 pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(2);
 pub const COMPACTION_TRIGGER_PERCENT: usize = 80;
 
-/// Immutable behavior shared by every session that runs this agent.
+/// Assembled behavior for one session, including its current runtime tools.
 #[derive(Clone)]
 pub struct Agent {
     catalog: Vec<Arc<dyn Tool>>,
-    observed_instructions: Vec<RepositoryInstruction>,
     system_prompt: Option<String>,
     profile: Option<Profile>,
     prompt_context: Option<PromptContext>,
@@ -46,7 +37,6 @@ impl Agent {
     pub fn new(model: impl Into<ModelId>, tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
             catalog: deduplicate_tools(tools.clone()),
-            observed_instructions: Vec::new(),
             system_prompt: None,
             profile: None,
             prompt_context: None,
@@ -69,8 +59,7 @@ impl Agent {
         Ok(self)
     }
 
-    pub fn with_prompt_context(mut self, mut context: PromptContext) -> Self {
-        self.observed_instructions = context.take_repository();
+    pub fn with_prompt_context(mut self, context: PromptContext) -> Self {
         self.prompt_context = Some(context);
         self
     }
@@ -79,54 +68,33 @@ impl Agent {
         self.profile.as_ref()
     }
 
-    pub fn snapshot(&self) -> AgentSnapshot {
-        AgentSnapshot {
+    pub fn config(&self) -> AgentConfig {
+        AgentConfig {
             profile: self.profile.clone(),
             system_prompt: self.system_prompt.clone(),
-            prompt_context: self.prompt_context.clone(),
-            tools: self
-                .tools
-                .iter()
-                .map(|tool| tool.name().to_string())
-                .collect(),
-            tool_instructions: self
-                .tools
-                .iter()
-                .filter_map(|tool| {
-                    tool.instructions()
-                        .map(|text| (tool.name().to_string(), text.to_string()))
-                })
-                .collect(),
-            observed_instructions: self.observed_instructions.clone(),
+            model: Some(self.model.clone()),
+            max_context_tokens: Some(self.max_context_tokens),
         }
     }
 
-    pub fn restore(&self, snapshot: &AgentSnapshot) -> Result<Self, AshError> {
-        let mut agent = self.clone();
-        agent.profile = snapshot.profile.clone();
-        agent.system_prompt = snapshot.system_prompt.clone();
-        agent.prompt_context = snapshot.prompt_context.clone();
-        agent.observed_instructions = snapshot.observed_instructions.clone();
-        agent.tools = snapshot
-            .tools
-            .iter()
-            .map(|name| {
-                self.catalog
-                    .iter()
-                    .find(|tool| tool.name() == name)
-                    .cloned()
-                    .map(|tool| match snapshot.tool_instructions.get(name) {
-                        Some(text) => ash_core::with_tool_instructions(tool, text.clone()),
-                        None => tool,
-                    })
-                    .ok_or_else(|| AshError::Config(format!("cannot restore missing tool: {name}")))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(agent)
-    }
-
-    pub(crate) fn observed_instructions(&self) -> &[RepositoryInstruction] {
-        &self.observed_instructions
+    /// Apply session configuration to the base catalog, before installing session tools.
+    pub fn configure(mut self, config: &AgentConfig) -> Result<Self, AshError> {
+        self.system_prompt = config.system_prompt.clone();
+        self.tools = match &config.profile {
+            Some(profile) => profile.select_tools(&self.catalog)?,
+            None => self.catalog.clone(),
+        };
+        self.profile = config.profile.clone();
+        if let Some(model) = &config.model {
+            self.model = model.clone();
+        }
+        if let Some(limit) = config.max_context_tokens {
+            self.max_context_tokens = limit;
+        }
+        if let Some(context) = &self.prompt_context {
+            self.prompt_context = Some(context.reload()?);
+        }
+        Ok(self)
     }
 
     fn capability_tool(&self, name: &str) -> Result<&Arc<dyn Tool>, ToolError> {
@@ -156,17 +124,6 @@ impl Agent {
                 .any(|installed| installed.name() == tool.name())
             {
                 self.tools.push(tool);
-            }
-        }
-        for instruction in &output.observed_instructions {
-            if let Some(existing) = self
-                .observed_instructions
-                .iter_mut()
-                .find(|existing| existing.path == instruction.path)
-            {
-                *existing = instruction.clone();
-            } else {
-                self.observed_instructions.push(instruction.clone());
             }
         }
         Ok(())
@@ -285,9 +242,9 @@ impl Agent {
             .filter(|section| !section.is_empty())
             .map(str::to_owned)
             .chain(
-                self.observed_instructions
+                self.prompt_context
                     .iter()
-                    .map(RepositoryInstruction::render),
+                    .flat_map(|context| context.instructions()),
             )
             .collect::<Vec<_>>();
         (!sections.is_empty()).then(|| sections.join("\n\n"))
@@ -343,12 +300,110 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restricted_tools_cannot_return_through_capability_outputs_or_restore() {
+    fn configuration_keeps_fixed_prompt_but_refreshes_environment_and_rules() {
+        let old = tempfile::tempdir().unwrap();
+        let current = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join("AGENTS.md"), "old rule").unwrap();
+        std::fs::write(current.path().join("AGENTS.md"), "current rule").unwrap();
+        std::fs::write(global.path().join("AGENTS.md"), "old global rule").unwrap();
+        let original = Agent::new(ModelId::new("test"), Vec::new())
+            .with_system_prompt("fixed instructions")
+            .with_prompt_context(PromptContext::load_from(old.path(), global.path()).unwrap());
+        let snapshot = original.config();
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.get("observed_instructions").is_none());
+        assert!(json.get("tools").is_none());
+        assert!(json.get("prompt_context").is_none());
+        std::fs::write(global.path().join("AGENTS.md"), "current global rule").unwrap();
+        let current = Agent::new(ModelId::new("test"), Vec::new())
+            .with_prompt_context(PromptContext::load_from(current.path(), global.path()).unwrap());
+        let restored = current.configure(&snapshot).unwrap();
+        let prompt = restored.system_prompt().unwrap();
+        assert!(prompt.contains("fixed instructions"));
+        assert!(prompt.contains("current global rule"));
+        assert!(!prompt.contains("old global rule"));
+        assert!(prompt.contains("current rule"));
+        assert!(!prompt.contains("old rule"));
+        assert!(!prompt.contains(old.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn configuration_selects_profile_tools_before_module_installation() {
+        let profile = Profile::parse(
+            "test",
+            "---\ndescription: test\ntools: read\n---\nfixed role",
+        )
+        .unwrap();
+        let catalog = vec![
+            named_tool("read", "read"),
+            named_tool("write", "write"),
+            named_tool("skill", "skill"),
+        ];
+        let snapshot = Agent::new(ModelId::new("test"), catalog.clone())
+            .with_profile(profile)
+            .unwrap()
+            .config();
+        let current =
+            Agent::new(ModelId::new("test"), catalog).pushing_tools([with_tool_instructions(
+                named_tool("skill", "skill"),
+                "current skill instructions",
+            )]);
+        let restored = current.configure(&snapshot).unwrap();
+        let names = restored
+            .tools()
+            .iter()
+            .map(|tool| tool.name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["read"]);
+        assert!(!restored
+            .system_prompt()
+            .unwrap()
+            .contains("current skill instructions"));
+    }
+
+    #[test]
+    fn configuration_does_not_include_runtime_skill_tools() {
+        let profile = Profile::parse(
+            "review",
+            "---\ndescription: review\ntools: read\n---\nreview",
+        )
+        .unwrap();
+        let mut agent = Agent::new(
+            ModelId::new("test"),
+            vec![named_tool("read", "read"), named_tool("write", "write")],
+        )
+        .with_profile(profile)
+        .unwrap()
+        .installing_tools([named_tool("runtime", "runtime")])
+        .unwrap();
+        let snapshot = agent.config();
+        agent
+            .apply_output(&ash_core::ToolOutput {
+                installed_tools: vec!["write".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(agent.tools().len(), 3);
+
+        let restored = agent.configure(&snapshot).unwrap();
+        assert_eq!(
+            restored
+                .tools()
+                .iter()
+                .map(|tool| tool.name())
+                .collect::<Vec<_>>(),
+            ["read"]
+        );
+    }
+
+    #[test]
+    fn restricted_tools_cannot_return_through_capability_outputs_or_configuration() {
         let base = Agent::new(
             ModelId::new("test"),
             vec![named_tool("read", "read"), named_tool("agent", "create")],
         );
-        let snapshot = base.snapshot();
+        let snapshot = base.config();
         let mut worker = base.restrict_tools(&["agent"]);
         let output = ash_core::ToolOutput {
             installed_tools: vec!["agent".into()],
@@ -356,9 +411,7 @@ mod tests {
         };
         assert!(worker.apply_output(&output).is_err());
         assert_eq!(worker.tools().len(), 1);
-        assert!(worker.restore(&snapshot).is_err());
-        let stripped = snapshot.without_tools(&["agent"]);
-        assert_eq!(worker.restore(&stripped).unwrap().tools().len(), 1);
+        assert_eq!(worker.configure(&snapshot).unwrap().tools().len(), 1);
     }
 
     fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
@@ -473,29 +526,5 @@ mod tests {
         assert_eq!(inspect.system_prompt().as_deref(), Some("inspect rules"));
         assert_eq!(default.tools().len(), 2);
         assert!(!default.system_prompt().unwrap().contains("inspect rules"));
-    }
-
-    #[test]
-    fn repository_rules_replace_the_same_source_without_duplicate_versions() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("AGENTS.md");
-        std::fs::write(&path, "original rules").unwrap();
-        let mut agent = Agent::new(ModelId::new("test"), Vec::new())
-            .with_prompt_context(PromptContext::load(directory.path()).unwrap());
-        assert_eq!(agent.observed_instructions().len(), 1);
-        let mut instruction = agent.observed_instructions()[0].clone();
-        instruction.content = "updated rules".into();
-        let output = ash_core::ToolOutput {
-            observed_instructions: vec![instruction],
-            ..Default::default()
-        };
-        agent.apply_output(&output).unwrap();
-        agent.apply_output(&output).unwrap();
-        assert_eq!(agent.observed_instructions().len(), 1);
-        let prompt = agent.system_prompt().unwrap();
-        assert!(!prompt.contains("original rules"));
-        assert_eq!(prompt.matches("updated rules").count(), 1);
-        let restored = agent.restore(&agent.snapshot()).unwrap();
-        assert_eq!(restored.system_prompt(), agent.system_prompt());
     }
 }

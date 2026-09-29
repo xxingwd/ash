@@ -1,9 +1,9 @@
-use crate::model_picker::{ModelOption, ModelPicker};
+use crate::{input::InputState, model_picker::ModelOption};
 use ash_core::SessionSummary;
 
 use crate::{
     fork_picker::ForkOption,
-    picker::PickerState,
+    picker::SearchPicker,
     slash_command::{CommandCompletion, CommandCompletionState},
 };
 
@@ -14,7 +14,6 @@ pub enum MenuView<'a> {
     Models {
         items: &'a [ModelOption],
         selected: usize,
-        query: &'a str,
     },
     Commands {
         items: &'a [CommandCompletion],
@@ -31,29 +30,23 @@ pub enum MenuView<'a> {
 }
 
 impl MenuView<'_> {
-    pub(crate) const fn item_count(self) -> usize {
+    pub(crate) fn item_count(self) -> usize {
         match self {
             Self::None => 0,
-            Self::Models { items, .. } => {
-                if items.is_empty() {
-                    2
-                } else {
-                    items.len() + 1
-                }
-            }
+            Self::Models { items, .. } => items.len().max(1),
             Self::Commands { items, .. } => items.len(),
-            Self::Sessions { items, .. } => items.len(),
-            Self::ForkPoints { items, .. } => items.len(),
+            Self::Sessions { items, .. } => items.len().max(1),
+            Self::ForkPoints { items, .. } => items.len().max(1),
         }
     }
 }
 
 #[derive(Debug)]
 pub enum ComposerMenuState {
-    Models(ModelPicker),
+    Models(SearchPicker<ModelOption>),
     Commands(CommandCompletionState),
-    Sessions(PickerState<SessionSummary>),
-    ForkPoints(PickerState<ForkOption>),
+    Sessions(SearchPicker<SessionSummary>),
+    ForkPoints(SearchPicker<ForkOption>),
 }
 
 impl Default for ComposerMenuState {
@@ -74,21 +67,20 @@ impl ComposerMenuState {
             Self::Models(models) => MenuView::Models {
                 items: models.picker.items(),
                 selected: models.picker.selected_index(),
-                query: &models.query,
             },
             Self::Commands(completion) if completion.is_visible() => MenuView::Commands {
                 items: completion.items(),
                 selected: completion.selected_index(),
             },
-            Self::Sessions(picker) if picker.is_visible() => MenuView::Sessions {
-                items: picker.items(),
-                selected: picker.selected_index(),
+            Self::Sessions(search) => MenuView::Sessions {
+                items: search.picker.items(),
+                selected: search.picker.selected_index(),
             },
-            Self::ForkPoints(picker) if picker.is_visible() => MenuView::ForkPoints {
-                items: picker.items(),
-                selected: picker.selected_index(),
+            Self::ForkPoints(search) => MenuView::ForkPoints {
+                items: search.picker.items(),
+                selected: search.picker.selected_index(),
             },
-            Self::Commands(_) | Self::Sessions(_) | Self::ForkPoints(_) => MenuView::None,
+            Self::Commands(_) => MenuView::None,
         }
     }
 
@@ -99,28 +91,12 @@ impl ComposerMenuState {
         }
     }
 
-    pub(crate) const fn visible_session_picker_mut(
-        &mut self,
-    ) -> Option<&mut PickerState<SessionSummary>> {
-        match self {
-            Self::Sessions(picker) if picker.is_visible() => Some(picker),
-            Self::Models(_) | Self::Commands(_) | Self::Sessions(_) | Self::ForkPoints(_) => None,
-        }
-    }
-
-    pub(crate) const fn visible_fork_picker_mut(&mut self) -> Option<&mut PickerState<ForkOption>> {
-        match self {
-            Self::ForkPoints(picker) if picker.is_visible() => Some(picker),
-            Self::Models(_) | Self::Commands(_) | Self::Sessions(_) | Self::ForkPoints(_) => None,
-        }
-    }
-
     pub(crate) const fn session_picker_is_visible(&self) -> bool {
-        matches!(self, Self::Sessions(picker) if picker.is_visible())
+        matches!(self, Self::Sessions(_))
     }
 
     pub(crate) const fn fork_picker_is_visible(&self) -> bool {
-        matches!(self, Self::ForkPoints(picker) if picker.is_visible())
+        matches!(self, Self::ForkPoints(_))
     }
 
     pub(crate) const fn picker_is_visible(&self) -> bool {
@@ -130,11 +106,40 @@ impl ComposerMenuState {
     }
 
     pub(crate) fn open_sessions(&mut self, sessions: Vec<SessionSummary>) {
-        *self = Self::Sessions(PickerState::with_items(sessions));
+        *self = Self::Sessions(SearchPicker::new(sessions));
     }
 
     pub(crate) fn open_fork_points(&mut self, points: Vec<ForkOption>) {
-        *self = Self::ForkPoints(PickerState::with_items(points));
+        *self = Self::ForkPoints(SearchPicker::new(points));
+    }
+
+    pub(crate) fn search_input(&self) -> Option<&InputState> {
+        match self {
+            Self::Models(search) => Some(&search.input),
+            Self::Sessions(search) => Some(&search.input),
+            Self::ForkPoints(search) => Some(&search.input),
+            Self::Commands(_) => None,
+        }
+    }
+
+    pub(crate) fn search_input_mut(&mut self) -> Option<&mut InputState> {
+        match self {
+            Self::Models(search) => Some(&mut search.input),
+            Self::Sessions(search) => Some(&mut search.input),
+            Self::ForkPoints(search) => Some(&mut search.input),
+            Self::Commands(_) => None,
+        }
+    }
+
+    pub(crate) fn filter(&mut self) {
+        match self {
+            Self::Models(search) => search.filter(|item| format!("{} {}", item.name, item.id)),
+            Self::Sessions(search) => {
+                search.filter(|item| format!("{} {}", item.title, item.created_at))
+            }
+            Self::ForkPoints(search) => search.filter(|item| item.prompt.clone()),
+            Self::Commands(_) => {}
+        }
     }
 
     pub(crate) fn close_picker(&mut self) {

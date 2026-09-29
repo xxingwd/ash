@@ -53,8 +53,7 @@ const fn is_command_boundary(ch: char) -> bool {
 }
 
 /// Highlight a bash command string with syntax colors, one `Line` per source
-/// line. A lightweight hand-rolled lexer replaces the syntect engine: it
-/// scans for quoted strings, `$var`, `# comments`, and known keywords, and
+/// line. A lightweight lexer scans for quoted strings, `$var`, `# comments`, and known keywords, and
 /// colors everything else with the default foreground. This covers the
 /// simple commands agents actually run; exotic constructs just fall back to
 /// plain text.

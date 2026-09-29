@@ -4,35 +4,67 @@ use std::path::Path;
 use chrono::Local;
 
 pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");
-const MAX_AGENTS_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PromptContext {
     environment: String,
-    #[serde(skip)]
+    working_dir: std::path::PathBuf,
+    global_dir: std::path::PathBuf,
+    global: Option<RepositoryInstruction>,
     repository: Vec<RepositoryInstruction>,
 }
 
 impl PromptContext {
     pub fn load(working_dir: &Path) -> Result<Self, ash_core::AshError> {
+        Self::load_from(working_dir, &ash_core::ash_data_dir())
+    }
+
+    pub(crate) fn load_from(
+        working_dir: &Path,
+        global_dir: &Path,
+    ) -> Result<Self, ash_core::AshError> {
         let working_dir = std::fs::canonicalize(working_dir).map_err(|error| {
             ash_core::AshError::Config(format!(
                 "cannot resolve working directory {}: {error}",
                 working_dir.display()
             ))
         })?;
+        let global = ash_core::repository::read_instruction(global_dir)?;
         Ok(Self {
             environment: environment_context(&working_dir),
-            repository: load_agents_instructions(&working_dir)?,
+            working_dir: working_dir.clone(),
+            global_dir: global_dir.to_path_buf(),
+            repository: load_agents_instructions(&working_dir)?
+                .into_iter()
+                .filter(|instruction| {
+                    global
+                        .as_ref()
+                        .is_none_or(|global| global.path != instruction.path)
+                })
+                .collect(),
+            global,
         })
+    }
+
+    pub(crate) fn reload(&self) -> Result<Self, ash_core::AshError> {
+        Self::load_from(&self.working_dir, &self.global_dir)
     }
 
     pub(crate) fn environment(&self) -> &str {
         &self.environment
     }
 
-    pub(crate) fn take_repository(&mut self) -> Vec<RepositoryInstruction> {
-        std::mem::take(&mut self.repository)
+    pub(crate) fn instructions(&self) -> impl Iterator<Item = String> + '_ {
+        self.global
+            .iter()
+            .map(|instruction| {
+                format!(
+                    "Global instructions from {}:\n{}",
+                    instruction.path.display(),
+                    instruction.content
+                )
+            })
+            .chain(self.repository.iter().map(RepositoryInstruction::render))
     }
 }
 
@@ -55,56 +87,12 @@ fn environment_context(working_dir: &Path) -> String {
 fn load_agents_instructions(
     working_dir: &Path,
 ) -> Result<Vec<RepositoryInstruction>, ash_core::AshError> {
-    let mut sections: Vec<RepositoryInstruction> = Vec::new();
-    let mut remaining = MAX_AGENTS_INSTRUCTIONS_BYTES;
-    for directory in crate::project::directories(working_dir) {
-        let path = directory.join("AGENTS.md");
-        if remaining == 0 {
-            if let Some(last) = sections.last_mut() {
-                last.content.push_str("\n[Additional repository instructions exceeded the initial 64 KiB budget. Inspect applicable AGENTS.md files before operating in a new scope.]");
-            }
-            break;
-        }
-
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(ash_core::AshError::Config(format!(
-                    "cannot read {}: {error}",
-                    path.display()
-                )))
-            }
-        };
-        let truncated = contents.trim().len() > remaining;
-        let contents = truncate_utf8(contents.trim(), remaining);
-        remaining = remaining.saturating_sub(contents.len());
-        sections.push(RepositoryInstruction {
-            path,
-            scope: directory,
-            content: format!(
-                "{}{}",
-                contents,
-                if truncated {
-                    "\n[truncated at the initial 64 KiB instruction budget]"
-                } else {
-                    ""
-                }
-            ),
-        });
-    }
-    Ok(sections)
-}
-
-fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    ash_core::repository::project_directories(working_dir)
+        .iter()
+        .map(|directory| ash_core::repository::read_instruction(directory))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|rules| rules.into_iter().flatten().collect())
+        .map_err(Into::into)
 }
 
 fn escape_xml(value: &str) -> String {
@@ -131,6 +119,42 @@ mod tests {
     }
 
     #[test]
+    fn startup_loads_bounded_project_rules() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("AGENTS.md"), "你".repeat(30_000)).unwrap();
+        let startup = load_agents_instructions(directory.path()).unwrap();
+        let discovered = ash_core::repository::read_instruction(directory.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(startup, vec![discovered]);
+        assert!(startup[0].content.contains("truncated at 64 KiB"));
+    }
+
+    #[test]
+    fn loads_global_then_project_rules_only_through_current_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        let project = root.path().join("project");
+        let nested = project.join("nested");
+        std::fs::create_dir(&global).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(nested.join("deeper")).unwrap();
+        std::fs::write(global.join("AGENTS.md"), "global rules").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "project rules").unwrap();
+        std::fs::write(nested.join("AGENTS.md"), "current rules").unwrap();
+        std::fs::write(nested.join("deeper/AGENTS.md"), "deeper rules").unwrap();
+
+        let context = PromptContext::load_from(&nested, &global).unwrap();
+        let instructions = context.instructions().collect::<Vec<_>>();
+        assert_eq!(instructions.len(), 3);
+        assert!(instructions[0].contains("global rules"));
+        assert!(!instructions[0].contains("apply only"));
+        assert!(instructions[1].contains("project rules"));
+        assert!(instructions[2].contains("current rules"));
+        assert!(!instructions.join("\n").contains("deeper rules"));
+    }
+
+    #[test]
     fn builds_environment_agents_and_skills_context() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
@@ -146,7 +170,9 @@ mod tests {
 
         let agent = crate::Agent::new(ash_core::ModelId::new("test"), Vec::new())
             .with_system_prompt(BASE_INSTRUCTIONS)
-            .with_prompt_context(PromptContext::load(&nested).unwrap());
+            .with_prompt_context(
+                PromptContext::load_from(&nested, &root.path().join("global")).unwrap(),
+            );
         let prompt = crate::install_skills(agent, vec![skill.clone()], Some(&skill))
             .unwrap()
             .system_prompt()
@@ -166,11 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn truncates_agents_instructions_on_utf8_boundaries() {
-        assert_eq!(truncate_utf8("你好吗", 4), "你");
-    }
-
-    #[test]
     fn composes_explicit_role_tools_and_scoped_repository_in_order() {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("nested");
@@ -185,7 +206,9 @@ mod tests {
                 crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules").unwrap(),
             )
             .unwrap()
-            .with_prompt_context(PromptContext::load(&nested).unwrap())
+            .with_prompt_context(
+                PromptContext::load_from(&nested, &root.path().join("global")).unwrap(),
+            )
             .installing_tools([ash_core::with_tool_instructions(tool, "tool rules")])
             .unwrap();
         let prompt = agent.system_prompt().unwrap();

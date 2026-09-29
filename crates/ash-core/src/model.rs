@@ -4,7 +4,7 @@ use derive_more::{Display, From, Into};
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelContext, ProtocolError, StopReason, ToolCallId, ToolDefinition};
+use crate::{ModelContext, ProtocolError, SessionId, StopReason, ToolCallId, ToolDefinition};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, From, Into, Display)]
 pub struct ModelId(String);
@@ -23,6 +23,8 @@ impl ModelId {
 #[derive(Debug, Clone)]
 pub struct ModelRequest {
     pub model: ModelId,
+    /// Stable session identity available to adapters for prompt caching.
+    pub session_id: Option<SessionId>,
     pub system: Option<String>,
     pub context: ModelContext,
     pub tools: Vec<ToolDefinition>,

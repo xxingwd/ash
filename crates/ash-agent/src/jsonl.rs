@@ -20,7 +20,7 @@ const UNTITLED_CHAT: &str = "Untitled chat";
 #[derive(Debug)]
 pub(crate) struct StoredSession {
     pub(crate) name: Option<String>,
-    pub(crate) definition: Option<crate::AgentSnapshot>,
+    pub(crate) definition: Option<crate::AgentConfig>,
     pub(crate) identity: SessionIdentity,
     pub(crate) conversation: Conversation,
 }
@@ -32,13 +32,16 @@ pub(crate) struct OpenedSession {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum Record {
+    Config {
+        config: crate::AgentConfig,
+    },
     Title {
         title: String,
     },
     Init {
-        definition: Option<crate::AgentSnapshot>,
+        definition: Option<crate::AgentConfig>,
         identity: SessionIdentity,
         created_at: String,
         title: String,
@@ -49,12 +52,16 @@ enum Record {
     },
     TurnStep {
         step: Arc<Step>,
-        definition: Option<crate::AgentSnapshot>,
+        #[serde(default, rename = "definition", skip_serializing)]
+        _definition: Option<serde::de::IgnoredAny>,
     },
     TurnEnd {
         result: TurnResult,
         stats: TurnStats,
         summary: Option<String>,
+    },
+    Usage {
+        stats: TurnStats,
     },
     Checkpoint {
         summary: String,
@@ -62,7 +69,8 @@ enum Record {
         archived_stats: Option<SessionStats>,
     },
     Definition {
-        definition: crate::AgentSnapshot,
+        #[serde(default, rename = "definition", skip_serializing)]
+        _definition: Option<serde::de::IgnoredAny>,
     },
 }
 
@@ -74,8 +82,7 @@ pub(crate) struct TurnStart {
 #[derive(Debug)]
 pub(crate) struct SessionWriter {
     initial_title: Option<String>,
-    initial_definition: Option<crate::AgentSnapshot>,
-    definition: Option<crate::AgentSnapshot>,
+    initial_definition: Option<crate::AgentConfig>,
     path: PathBuf,
     identity: SessionIdentity,
     file: Option<tokio::fs::File>,
@@ -87,7 +94,6 @@ impl SessionWriter {
         Self {
             initial_title: None,
             initial_definition: None,
-            definition: None,
             path: directory.join(session_filename(identity.id())),
             identity,
             file: None,
@@ -99,12 +105,15 @@ impl SessionWriter {
         Self {
             initial_title: None,
             initial_definition: None,
-            definition: None,
             path,
             identity,
             file: Some(file),
             failed: false,
         }
+    }
+
+    pub(crate) async fn initialize(&mut self, title: &Input) -> Result<(), ash_core::AshError> {
+        self.append_with_title(Vec::new(), Some(title)).await
     }
 
     pub(crate) fn set_initial_title(&mut self, title: Option<String>) {
@@ -128,7 +137,7 @@ impl SessionWriter {
         let mut records = start.into_iter().map(Record::from).collect::<Vec<_>>();
         records.push(Record::TurnStep {
             step,
-            definition: self.definition.clone(),
+            _definition: None,
         });
         self.append(records).await
     }
@@ -149,13 +158,25 @@ impl SessionWriter {
         self.append(records).await
     }
 
-    pub(crate) fn set_definition(&mut self, definition: crate::AgentSnapshot) {
-        if self.initial_definition.is_none() {
-            self.initial_definition = Some(definition.clone());
+    pub(crate) async fn configure(
+        &mut self,
+        config: crate::AgentConfig,
+    ) -> Result<(), ash_core::AshError> {
+        if self.file.is_none() {
+            self.initial_definition = Some(config);
+            Ok(())
+        } else {
+            self.append(vec![Record::Config { config }]).await
         }
-        self.definition = Some(definition);
     }
 
+    pub(crate) fn set_definition(&mut self, definition: crate::AgentConfig) {
+        if self.initial_definition.is_none() {
+            self.initial_definition = Some(definition);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn checkpoint(&mut self, summary: String) -> Result<(), ash_core::AshError> {
         self.append(vec![Record::Checkpoint {
             summary,
@@ -164,25 +185,56 @@ impl SessionWriter {
         .await
     }
 
+    pub(crate) async fn checkpoint_with_usage(
+        &mut self,
+        summary: String,
+        usage: TurnStats,
+    ) -> Result<(), ash_core::AshError> {
+        // The existing log contains the archived turns and usage; scanning rebuilds totals.
+        self.append(vec![
+            Record::Usage { stats: usage },
+            Record::Checkpoint {
+                summary,
+                archived_stats: None,
+            },
+        ])
+        .await
+    }
+
+    pub(crate) async fn record_usage(
+        &mut self,
+        stats: TurnStats,
+    ) -> Result<(), ash_core::AshError> {
+        self.append(vec![Record::Usage { stats }]).await
+    }
+
     pub(crate) async fn seed(
         &mut self,
         conversation: &Conversation,
         title: &Input,
     ) -> Result<(), ash_core::AshError> {
-        let records = conversation
+        // A seed has no archived turns to scan, so carry their totals explicitly.
+        let mut records = conversation
             .summary()
             .map(|summary| Record::Checkpoint {
                 summary: summary.to_string(),
                 archived_stats: Some(conversation.archived_stats()),
             })
             .into_iter()
-            .chain(
-                conversation
-                    .turns()
-                    .iter()
-                    .flat_map(|turn| turn_records(turn, None)),
-            )
-            .collect();
+            .collect::<Vec<_>>();
+        let mut usage_events = conversation.usage_events().iter().peekable();
+        for position in 0..=conversation.turns().len() {
+            while let Some(&(at, stats)) = usage_events.peek().copied() {
+                if at != position {
+                    break;
+                }
+                records.push(Record::Usage { stats });
+                usage_events.next();
+            }
+            if let Some(turn) = conversation.turns().get(position) {
+                records.extend(turn_records(turn, None));
+            }
+        }
         self.append_with_title(records, Some(title)).await
     }
 
@@ -195,7 +247,7 @@ impl SessionWriter {
         records: Vec<Record>,
         title: Option<&Input>,
     ) -> Result<(), ash_core::AshError> {
-        if records.is_empty() {
+        if records.is_empty() && title.is_none() {
             return Ok(());
         }
         if self.failed {
@@ -239,10 +291,12 @@ impl SessionWriter {
                 .iter()
                 .find_map(|record| match record {
                     Record::TurnStart { input, .. } => Some(input),
-                    Record::Init { .. }
+                    Record::Config { .. }
+                    | Record::Init { .. }
                     | Record::Title { .. }
                     | Record::TurnStep { .. }
                     | Record::TurnEnd { .. }
+                    | Record::Usage { .. }
                     | Record::Definition { .. }
                     | Record::Checkpoint { .. } => None,
                 })
@@ -308,7 +362,7 @@ fn turn_records(turn: &Turn, summary: Option<String>) -> Vec<Record> {
     })
     .chain(turn.steps.iter().cloned().map(|step| Record::TurnStep {
         step,
-        definition: None,
+        _definition: None,
     }))
     .chain(std::iter::once(Record::TurnEnd {
         result: turn.result.clone(),
@@ -415,21 +469,6 @@ impl JsonlSessionStore {
         file.seek(std::io::SeekFrom::End(0))
             .await
             .map_err(StorageError::from)?;
-        if replay.valid_len < length {
-            let mut data = Vec::new();
-            if let Some(definition) = &replay.session.definition {
-                encode(
-                    &mut data,
-                    &Record::Definition {
-                        definition: definition.clone(),
-                    },
-                )?;
-            }
-            if !data.is_empty() {
-                file.write_all(&data).await.map_err(StorageError::from)?;
-                file.sync_data().await.map_err(StorageError::from)?;
-            }
-        }
         let writer = SessionWriter::existing(path, replay.session.identity, file);
         Ok(Some(OpenedSession {
             writer,
@@ -473,12 +512,6 @@ impl JsonlSessionStore {
         root_id: SessionId,
     ) -> Result<usize, ash_core::AshError> {
         let root_path = self.directory.join(session_filename(root_id));
-        if !tokio::fs::try_exists(&root_path)
-            .await
-            .map_err(StorageError::from)?
-        {
-            return Ok(0);
-        }
         let mut paths = Vec::new();
         for path in self.session_paths().await? {
             let init = match read_init(&path).await {
@@ -492,13 +525,18 @@ impl JsonlSessionStore {
                 paths.push(path);
             }
         }
-        let root = read_init(&root_path).await?;
-        if !root.identity.is_root() || root.identity.id() != root_id {
-            return Err(StorageError::IdentityMismatch {
-                expected: root_id,
-                actual: root.identity.id(),
+        if tokio::fs::try_exists(&root_path)
+            .await
+            .map_err(StorageError::from)?
+        {
+            let root = read_init(&root_path).await?;
+            if !root.identity.is_root() || root.identity.id() != root_id {
+                return Err(StorageError::IdentityMismatch {
+                    expected: root_id,
+                    actual: root.identity.id(),
+                }
+                .into());
             }
-            .into());
         }
 
         let mut locks = Vec::with_capacity(paths.len());
@@ -515,6 +553,32 @@ impl JsonlSessionStore {
             sync_directory(&self.directory).await?;
         }
         Ok(paths.len())
+    }
+
+    pub(crate) async fn delete_child(
+        &self,
+        identity: SessionIdentity,
+    ) -> Result<(), ash_core::AshError> {
+        if identity.is_root() {
+            return Err(ash_core::AshError::Config(
+                "cannot delete a root as a child session".into(),
+            ));
+        }
+        let path = self.directory.join(session_filename(identity.id()));
+        let lock = open_locked(&path).await?;
+        if read_init(&path).await?.identity != identity {
+            return Err(StorageError::Corrupt {
+                message: format!("child identity does not match {}", path.display()),
+                source: None,
+            }
+            .into());
+        }
+        tokio::fs::remove_file(&path)
+            .await
+            .map_err(StorageError::from)?;
+        drop(lock);
+        sync_directory(&self.directory).await?;
+        Ok(())
     }
 
     async fn summaries(
@@ -572,7 +636,7 @@ fn legacy_receipt_matches(call: &ash_core::ToolCall, message_id: &str) -> bool {
 }
 
 struct Init {
-    definition: Option<crate::AgentSnapshot>,
+    definition: Option<crate::AgentConfig>,
     identity: SessionIdentity,
     created_at: String,
     title: String,
@@ -590,8 +654,6 @@ struct Replay {
 }
 
 struct SessionScan {
-    name: Option<String>,
-    definition: Option<crate::AgentSnapshot>,
     init: Init,
     valid_len: u64,
     replay_offset: u64,
@@ -618,7 +680,12 @@ impl RecordValidator {
                 }
                 Ok(None)
             }
-            Record::Definition { .. } => Ok(None),
+            Record::Config { .. } if self.open.is_some() => Err(corrupt_at(
+                path,
+                "configuration appears inside open turn",
+                None,
+            )),
+            Record::Config { .. } | Record::Definition { .. } => Ok(None),
             Record::Init { .. } => Err(corrupt_at(
                 path,
                 "Init record appears after the first line",
@@ -652,6 +719,10 @@ impl RecordValidator {
                 validate_summary(summary.as_deref(), path)?;
                 Ok(summary.is_some().then_some(start))
             }
+            Record::Usage { .. } if self.open.is_some() => {
+                Err(corrupt_at(path, "usage appears inside open turn", None))
+            }
+            Record::Usage { .. } => Ok(None),
             Record::Checkpoint { summary, .. } => {
                 if self.open.is_some() {
                     return Err(corrupt_at(
@@ -691,7 +762,7 @@ async fn replay_file(
             continue;
         }
         match decode(&line, path)? {
-            Record::Definition { .. } | Record::Title { .. } => {}
+            Record::Config { .. } | Record::Definition { .. } | Record::Title { .. } => {}
             Record::Init { .. } => {
                 return Err(corrupt_at(
                     path,
@@ -731,6 +802,7 @@ async fn replay_file(
                     summary,
                 );
             }
+            Record::Usage { stats } => conversation.record_usage(stats),
             Record::Checkpoint { summary, .. } => {
                 conversation.compact(summary);
             }
@@ -738,8 +810,8 @@ async fn replay_file(
     }
     Ok(Replay {
         session: StoredSession {
-            name: scan.name,
-            definition: scan.definition,
+            name: Some(scan.init.title),
+            definition: scan.init.definition,
             identity: scan.init.identity,
             conversation,
         },
@@ -757,15 +829,13 @@ async fn scan_file(
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut valid_len = 0_u64;
-    let init = loop {
+    let mut init = loop {
         let read = read_init_line(&mut reader, &mut line, path).await?;
         valid_len += read as u64;
         if !line.is_empty() {
             break init_from_record(decode(&line, path)?, path)?;
         }
     };
-    let mut definition = init.definition.clone();
-    let name = Some(init.title.clone());
     let mut validator = RecordValidator::default();
     let mut replay_offset = valid_len;
     let mut totals = SessionStats::default();
@@ -786,16 +856,13 @@ async fn scan_file(
             archived_stats = totals;
         }
         match record {
+            Record::Config { config } => init.definition = Some(config),
             Record::Title { .. } => {}
-            Record::TurnStart { .. } => tool_calls = 0,
-            Record::TurnStep {
-                step,
-                definition: snapshot,
-            } => {
+            Record::TurnStart { .. } => {
+                tool_calls = 0;
+            }
+            Record::TurnStep { step, .. } => {
                 tool_calls = tool_calls.saturating_add(step.tool_calls().count() as u64);
-                if let Some(snapshot) = snapshot {
-                    definition = Some(snapshot);
-                }
             }
             Record::TurnEnd { stats, .. } => {
                 totals = totals.saturating_add(SessionStats {
@@ -804,6 +871,9 @@ async fn scan_file(
                     completed_tool_calls: tool_calls,
                 });
             }
+            Record::Usage { stats } => {
+                totals.usage = totals.usage.saturating_add(stats);
+            }
             Record::Checkpoint {
                 archived_stats: Some(stats),
                 ..
@@ -811,16 +881,11 @@ async fn scan_file(
                 totals = stats;
                 archived_stats = stats;
             }
-            Record::Definition {
-                definition: snapshot,
-            } => definition = Some(snapshot),
             _ => {}
         }
     }
     let valid_len = validator.open_offset().unwrap_or(valid_len);
     Ok(SessionScan {
-        name,
-        definition,
         init,
         valid_len,
         replay_offset,
@@ -896,11 +961,13 @@ fn init_from_record(record: Record, path: &Path) -> Result<Init, ash_core::AshEr
             title,
         }),
         Record::Init { .. } => Err(corrupt_at(path, "Init fields cannot be empty", None)),
-        Record::Title { .. }
+        Record::Config { .. }
+        | Record::Title { .. }
         | Record::TurnStart { .. }
         | Record::Definition { .. }
         | Record::TurnStep { .. }
         | Record::TurnEnd { .. }
+        | Record::Usage { .. }
         | Record::Checkpoint { .. } => Err(corrupt_at(path, "first record is not Init", None)),
     }
 }
@@ -1070,6 +1137,100 @@ mod tests {
     };
     use tempfile::TempDir;
 
+    #[test]
+    fn legacy_definitions_are_ignored_without_skipping_steps() {
+        let path = Path::new("legacy.jsonl");
+        let step = serde_json::json!({"type": "turn_step", "step": {"items": [{"Text": "kept"}]}, "definition": {"invalid_legacy_shape": true}});
+        let record = decode(step.to_string().as_bytes(), path).unwrap();
+        let Record::TurnStep { step, .. } = record else {
+            panic!("expected step")
+        };
+        assert_eq!(step.items[0].text(), Some("kept"));
+        assert!(decode(
+            br#"{"type":"definition","definition":{"ignored":true}}"#,
+            path
+        )
+        .is_ok());
+        let encoded = serde_json::to_value(Record::TurnStep {
+            step,
+            _definition: None,
+        })
+        .unwrap();
+        assert!(encoded.get("definition").is_none());
+    }
+
+    #[tokio::test]
+    async fn restores_records_with_unknown_fields() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id = SessionId::new();
+        let expected = tool_turn(1);
+        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        writer.commit_turn(turn(0, "first"), None).await.unwrap();
+        writer.checkpoint("earlier turns".into()).await.unwrap();
+        writer.commit_turn(expected.clone(), None).await.unwrap();
+        drop(writer);
+
+        let path = directory.path().join(session_filename(id));
+        let data = tokio::fs::read_to_string(&path).await.unwrap();
+        let data = data
+            .lines()
+            .map(|line| {
+                let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+                record["future_field"] = serde_json::json!({"nested": [1, true]});
+                record.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        tokio::fs::write(&path, data).await.unwrap();
+
+        let opened = store.open(id).await.unwrap().unwrap();
+        assert_eq!(opened.session.conversation.summary(), Some("earlier turns"));
+        assert_eq!(opened.session.conversation.turns(), &[expected]);
+        assert!(decode(br#"{"type":"future_record"}"#, &path).is_err());
+        assert!(decode(br#"{"type":"turn_start","id":1}"#, &path).is_err());
+    }
+
+    #[tokio::test]
+    async fn configuration_survives_checkpoint_and_interrupted_turn() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id = SessionId::new();
+        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let agent = crate::Agent::new(ash_core::ModelId::new("first"), Vec::new());
+        writer.configure(agent.config()).await.unwrap();
+        writer.commit_turn(turn(0, "first"), None).await.unwrap();
+        let updated = agent
+            .with_model(ash_core::ModelId::new("second"))
+            .with_max_context_tokens(32000)
+            .config();
+        writer.configure(updated.clone()).await.unwrap();
+        writer
+            .checkpoint("earlier conversation".into())
+            .await
+            .unwrap();
+        writer
+            .commit_step(
+                Some(TurnStart {
+                    id: TurnId::new(),
+                    input: "interrupted".into(),
+                }),
+                Arc::new(Step { items: Vec::new() }),
+            )
+            .await
+            .unwrap();
+        drop(writer);
+
+        let opened = store.open(id).await.unwrap().unwrap();
+        assert_eq!(opened.session.definition, Some(updated));
+        assert_eq!(
+            opened.session.conversation.summary(),
+            Some("earlier conversation")
+        );
+        assert!(opened.session.conversation.turns().is_empty());
+    }
+
     #[tokio::test]
     async fn receipts_require_a_complete_turn_and_support_legacy_records() {
         for legacy in [false, true] {
@@ -1222,6 +1383,28 @@ mod tests {
             ]
             .into()
         );
+    }
+
+    #[tokio::test]
+    async fn delete_child_checks_identity_before_removing_session() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let root = SessionIdentity::root(SessionId::new());
+        let child = root.child();
+        let mut writer = store.open_new(child).await.unwrap();
+        writer.commit_turn(turn(1, "child"), None).await.unwrap();
+        drop(writer);
+
+        let path = directory.path().join(session_filename(child.id()));
+        assert!(store.delete_child(root).await.is_err());
+        let wrong_root = SessionId::new();
+        let wrong_identity =
+            SessionIdentity::try_from_parts(child.id(), wrong_root, Some(root.id())).unwrap();
+        assert!(store.delete_child(wrong_identity).await.is_err());
+        assert!(path.exists());
+
+        store.delete_child(child).await.unwrap();
+        assert!(!path.exists());
     }
 
     fn turn(id: u128, input: &str) -> Arc<Turn> {
@@ -1404,6 +1587,42 @@ mod tests {
         assert_eq!(context.summary(), Some("all turns"));
         assert!(context.turns().is_empty());
         assert!(stored.conversation.turns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_records_survive_replay_and_fork_seed() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id = SessionId::new();
+        let first_usage = TurnStats {
+            input_tokens: 12,
+            ..TurnStats::default()
+        };
+        let later_usage = TurnStats {
+            input_tokens: 25,
+            ..TurnStats::default()
+        };
+        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        writer.commit_turn(turn(1, "first"), None).await.unwrap();
+        writer.record_usage(first_usage).await.unwrap();
+        writer.commit_turn(turn(2, "second"), None).await.unwrap();
+        writer.record_usage(later_usage).await.unwrap();
+        drop(writer);
+
+        let loaded = store.load(id).await.unwrap().unwrap().conversation;
+        assert_eq!(loaded.stats().usage.input_tokens, 37);
+        let (fork, input) = loaded.before(TurnId::from_u128(2)).unwrap();
+        assert_eq!(fork.stats().usage, first_usage);
+        let fork_id = SessionId::new();
+        let mut fork_writer = store
+            .open_new(SessionIdentity::root(fork_id))
+            .await
+            .unwrap();
+        fork_writer.seed(&fork, &input).await.unwrap();
+        drop(fork_writer);
+        let restored = store.load(fork_id).await.unwrap().unwrap().conversation;
+        assert_eq!(restored.stats(), fork.stats());
+        assert_eq!(restored.usage_events(), fork.usage_events());
     }
 
     #[tokio::test]
@@ -1664,7 +1883,7 @@ mod tests {
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
         writer
             .append(vec![Record::TurnStep {
-                definition: None,
+                _definition: None,
                 step: Arc::new(Step::default()),
             }])
             .await

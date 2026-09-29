@@ -7,3 +7,5 @@ Dispatch independent tasks first. To collect several children, call receive with
 receive returns the last message or failure diagnostic when that child stops. Stopping does not imply task success. Inspect pending and collect unfinished work before handing control back. If blocked, report the evidence and the decision needed.
 
 message interrupts the addressed agent before starting the replacement. Cancellation does not undo edits. If replacement is still settling, retry after it starts. A stopped unread result must be received before more work can be sent. On a changed task, collect or redirect affected work before starting conflicting writes. All agents share the filesystem. Reuse existing instances.
+
+Use remove only when a direct child is no longer needed. It deletes the stopped child's saved session; receive any unread result first. Running work cannot be removed.

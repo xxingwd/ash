@@ -13,7 +13,9 @@ pub(crate) async fn save(base: &Path, root: SessionId, tree: &mut Tree) -> Resul
         Err(SaveError::Published(error)) => {
             // Rename committed the transition. Finish already accepted work,
             // retain its result, and require restore before accepting more.
-            tree.closing = true;
+            if tree.lifecycle == crate::state::Lifecycle::Open {
+                tree.lifecycle = crate::state::Lifecycle::Unavailable;
+            }
             tracing::error!(%root, %error, "collaboration state published; directory durability uncertain, new submissions paused");
             Ok(())
         }

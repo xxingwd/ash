@@ -1,19 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub fn directories(working_dir: &Path) -> Vec<PathBuf> {
-    let root = working_dir
-        .ancestors()
-        .find(|directory| directory.join(".git").exists())
-        .unwrap_or(working_dir);
-
-    let mut directories = working_dir
-        .ancestors()
-        .take_while(|directory| *directory != root)
-        .map(Path::to_path_buf)
-        .collect::<Vec<_>>();
-    directories.push(root.to_path_buf());
-    directories.reverse();
-    directories
+    ash_core::repository::project_directories(working_dir)
 }
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ impl Models {
                     Entry {
                         name: model.name.unwrap_or_else(|| id.clone()),
                         model_id: ModelId::new(id),
-                        context_window: resolve_max_context_tokens(model.context_window)
+                        context_window: resolve_context_window(model.context_window)
                             .with_context(|| format!("{reference}: invalid context_window"))?,
                         provider: ProviderConfig {
                             protocol: model.protocol,
@@ -259,10 +259,10 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-fn resolve_max_context_tokens(configured: Option<usize>) -> Result<usize> {
+fn resolve_context_window(configured: Option<usize>) -> Result<usize> {
     let value = configured.unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS);
     if value == 0 {
-        anyhow::bail!("maximum context tokens must be a positive integer");
+        anyhow::bail!("context_window must be a positive integer");
     }
     Ok(value)
 }
@@ -341,9 +341,11 @@ providers:
         .unwrap();
         let models = Models::from_config(config).unwrap();
         models.prepare("gateway/actual/model").unwrap();
+        let session_id = ash_core::SessionId::new();
         let stream = models
             .stream(ModelRequest {
                 model: ModelId::new("gateway/actual/model"),
+                session_id: Some(session_id),
                 system: None,
                 context: Default::default(),
                 tools: vec![],
@@ -363,6 +365,7 @@ providers:
             .to_ascii_lowercase()
             .contains("authorization: bearer local-test-key"));
         assert_eq!(body["model"], "actual/model");
+        assert_eq!(body["prompt_cache_key"], session_id.to_string());
         assert_eq!(body["reasoning"]["effort"], "high");
     }
 
@@ -561,6 +564,7 @@ providers:
             let _stream = models
                 .stream(ModelRequest {
                     model: ModelId::new(id),
+                    session_id: None,
                     system: None,
                     context: Default::default(),
                     tools: vec![],
@@ -572,12 +576,10 @@ providers:
         assert_eq!(*b.0.lock().unwrap(), ["actual/model"]);
     }
     #[test]
-    fn model_context_limit_defaults_to_one_million() {
-        // DeepSeek-V4 serves a 1M-token context window; that is the default
-        // budget we reserve for the model context projection.
-        assert_eq!(resolve_max_context_tokens(None).unwrap(), 1_000_000);
-        assert_eq!(resolve_max_context_tokens(Some(64_000)).unwrap(), 64_000);
-        assert!(resolve_max_context_tokens(Some(0)).is_err());
+    fn model_context_limit_uses_default_and_requires_positive_value() {
+        assert_eq!(resolve_context_window(None).unwrap(), 1_000_000);
+        assert_eq!(resolve_context_window(Some(64_000)).unwrap(), 64_000);
+        assert!(resolve_context_window(Some(0)).is_err());
     }
 
     #[test]

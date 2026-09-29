@@ -23,6 +23,14 @@ impl ModelClient for Model {
         ))
     }
 }
+fn initialize(config: &ash_agent::AgentConfig) -> Result<Agent, ash_core::AshError> {
+    let tools = ["read", "glob", "grep", "bash", "edit", "write", "webfetch"]
+        .into_iter()
+        .map(|name| ash_core::define_tool(name, name, |_, ()| async { Ok("ok") }).unwrap())
+        .collect();
+    Agent::new(ModelId::new("test"), tools).configure(config)
+}
+
 struct Harness {
     runtime: Runtime,
     control: AgentControl,
@@ -34,7 +42,7 @@ impl Harness {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let (send, requests) = mpsc::unbounded_channel();
-        let runtime = Runtime::new(Arc::new(Model { requests: send }))
+        let runtime = Runtime::new(Arc::new(Model { requests: send }), initialize)
             .with_session_directory(directory.path());
         let definitions = Profile::builtins()
             .unwrap()
@@ -269,7 +277,7 @@ async fn unstarted_creation_receipt_reports_success_without_ambiguous_acceptance
 }
 
 #[tokio::test]
-async fn four_tools_and_unstarted_children_do_not_inherit_parent_role() {
+async fn five_tools_and_unstarted_children_do_not_inherit_parent_role() {
     let mut harness = Harness::new();
     let mut names = harness
         .control
@@ -279,7 +287,7 @@ async fn four_tools_and_unstarted_children_do_not_inherit_parent_role() {
         .map(|tool| tool.name().to_string())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, ["agent", "list", "message", "receive"]);
+    assert_eq!(names, ["agent", "list", "message", "receive", "remove"]);
     let agent = harness.agent("review").await;
     assert!(value(&harness.wait(agent_wait(agent)).await)["result"].is_null());
     assert!(harness.requests.try_recv().is_err());
@@ -298,6 +306,136 @@ async fn four_tools_and_unstarted_children_do_not_inherit_parent_role() {
         harness.receive(agent_wait(agent)).await["result"]["message"],
         "reviewed"
     );
+}
+
+#[tokio::test]
+async fn remove_deletes_idle_child_and_publishes_removed_event() {
+    let harness = Harness::new();
+    let mut events = harness.control.events();
+    let id = harness.agent("default").await;
+    let name = harness.named(json!({"agent_id": id})).await["agent"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = harness._directory.path().join(format!("{id}.jsonl"));
+    assert!(path.exists());
+
+    assert_eq!(
+        harness
+            .call("remove", json!({"agent": name}))
+            .await
+            .unwrap(),
+        json!({"agent": name})
+    );
+    assert!(!path.exists());
+    assert!(harness.call("list", json!({})).await.unwrap()["agents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(harness
+        .control
+        .snapshots(harness.root.id())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(std::iter::from_fn(|| events.try_recv().ok())
+        .any(|event| event.session_id == id && event.kind == SubagentEventKind::Removed));
+}
+
+#[tokio::test]
+async fn remove_rejects_running_and_unread_children() {
+    let mut harness = Harness::new();
+    let id = harness.agent("default").await;
+    let name = harness.named(json!({"agent_id": id})).await["agent"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    harness.send(id, "work").await.unwrap();
+    let (_, reply) = harness.next().await;
+    assert!(harness
+        .call("remove", json!({"agent": name}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("wait for the agent to stop"));
+    complete(reply, "done");
+    harness.wait(agent_wait(id)).await;
+    assert!(harness
+        .call("remove", json!({"agent": name}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("receive the previous result"));
+    harness.receive(agent_wait(id)).await;
+    harness
+        .call("remove", json!({"agent": name}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_remove_publication_restores_child_session() {
+    let mut harness = Harness::new();
+    let id = harness.agent("default").await;
+    let name = harness.named(json!({"agent_id": id})).await["agent"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store::faults::fail_after(
+        harness._directory.path(),
+        store::faults::Phase::BeforePublish,
+        0,
+    );
+    assert!(harness
+        .call("remove", json!({"agent": name}))
+        .await
+        .is_err());
+    assert!(harness
+        ._directory
+        .path()
+        .join(format!("{id}.jsonl"))
+        .exists());
+    harness.send(id, "still available").await.unwrap();
+    complete(harness.next().await.1, "done");
+    harness.receive(agent_wait(id)).await;
+}
+
+#[tokio::test]
+async fn uncertain_remove_publication_keeps_child_record_for_recovery() {
+    let harness = Harness::new();
+    let id = harness.agent("default").await;
+    let name = harness.named(json!({"agent_id": id})).await["agent"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = harness._directory.path().join(format!("{id}.jsonl"));
+    store::faults::fail_after(
+        harness._directory.path(),
+        store::faults::Phase::AfterPublish,
+        0,
+    );
+
+    let error = harness
+        .call("remove", json!({"agent": name}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("durability is uncertain"));
+    assert!(path.exists());
+    assert!(harness
+        .control
+        .snapshots(harness.root.id())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(harness.call("agent", json!({})).await.is_err());
+
+    harness.control.restore(harness.root).await.unwrap();
+    assert!(harness
+        .control
+        .snapshots(harness.root.id())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -420,6 +558,9 @@ fn agent_schema_rejects_old_names_and_invalid_profiles() {
         "default"
     );
     let schema = serde_json::to_value(schemars::schema_for!(crate::names::MessageArgs)).unwrap();
+    assert!(schema["properties"].get("agent").is_some());
+    assert!(schema["properties"].get("agent_id").is_none());
+    let schema = serde_json::to_value(schemars::schema_for!(crate::names::RemoveArgs)).unwrap();
     assert!(schema["properties"].get("agent").is_some());
     assert!(schema["properties"].get("agent_id").is_none());
 }
@@ -579,7 +720,7 @@ fn copy_directory(source: &std::path::Path, destination: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn concurrent_creation_assigns_distinct_names_from_one_sequence() {
+async fn concurrent_creation_assigns_distinct_names() {
     let harness = Harness::new();
     let outputs =
         futures::future::join_all((0..12).map(|_| harness.call("agent", json!({})))).await;
@@ -587,12 +728,7 @@ async fn concurrent_creation_assigns_distinct_names_from_one_sequence() {
         .into_iter()
         .map(|output| output.unwrap()["agent"].as_str().unwrap().to_string())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        names,
-        (0..12)
-            .map(|index| crate::names::agent_name(index, std::iter::empty()))
-            .collect()
-    );
+    assert_eq!(names.len(), 12);
 }
 
 #[tokio::test]
@@ -603,7 +739,15 @@ async fn wait_and_message_in_one_batch_do_not_bypass_durable_receipt_gate() {
     complete(harness.next().await.1, "child result");
     harness.wait(agent_wait(agent)).await;
     let parent = Agent::new(ModelId::new("test"), harness.control.tools().unwrap());
-    let session = harness.runtime.start_at(&parent, harness.root);
+    let session = harness
+        .runtime
+        .clone()
+        .with_initializer(move |config| parent.clone().configure(config))
+        .start_at(
+            &Agent::new(ModelId::new("test"), Vec::new()).config(),
+            harness.root,
+        )
+        .unwrap();
     let turn = session.submit("receive the child").await.unwrap();
     let (_, reply) = harness.next().await;
     reply
@@ -883,6 +1027,11 @@ async fn children_cannot_create_or_control_peers() {
             )
             .await
             .is_err());
+        assert!(harness
+            .control
+            .remove(context(caller), RemoveArgs { agent_id: second })
+            .await
+            .is_err());
     }
 }
 
@@ -906,16 +1055,15 @@ async fn recovery_preserves_names_and_reports_interruption_without_replay() {
     );
     recovered.send(agent, "continue").await.unwrap();
     let (request, response) = recovered.next().await;
-    assert!(!request
-        .tools
-        .iter()
-        .any(|tool| ["agent", "message", "receive", "list"].contains(&tool.name.as_str())));
+    assert!(!request.tools.iter().any(
+        |tool| ["agent", "message", "receive", "list", "remove"].contains(&tool.name.as_str())
+    ));
     complete(response, "resumed");
     assert_eq!(
         recovered.receive(agent_wait(agent)).await["result"]["message"],
         "resumed"
     );
-    original.control.close(original.root.id()).await;
+    original.control.close(original.root.id()).await.unwrap();
     drop(reply);
 }
 
@@ -963,7 +1111,15 @@ async fn concurrent_receives_commit_together_and_cancellation_keeps_successful_r
             .control
             .install_root(Agent::new(ModelId::new("test"), Vec::new()))
             .unwrap();
-        let session = harness.runtime.start_at(&parent, harness.root);
+        let session = harness
+            .runtime
+            .clone()
+            .with_initializer(move |config| parent.clone().configure(config))
+            .start_at(
+                &Agent::new(ModelId::new("test"), Vec::new()).config(),
+                harness.root,
+            )
+            .unwrap();
         let turn = session.submit("collect both").await.unwrap();
         let (_, reply) = harness.next().await;
         let mut calls = Vec::new();
@@ -1029,7 +1185,7 @@ async fn concurrent_receives_commit_together_and_cancellation_keeps_successful_r
             .map(value)
             .any(|record| record["type"] == "turn_step"
                 && record.to_string().contains("first result")));
-        harness.control.close(harness.root.id()).await;
+        harness.control.close(harness.root.id()).await.unwrap();
         if cancel {
             assert_eq!(
                 harness.receive(agent_wait(second)).await["result"]["status"],
@@ -1037,4 +1193,174 @@ async fn concurrent_receives_commit_together_and_cancellation_keeps_successful_r
             );
         }
     }
+}
+
+#[tokio::test]
+async fn unpublished_child_releases_its_lock_before_the_record_is_removed() {
+    let harness = Harness::new();
+    harness.call("list", json!({})).await.unwrap();
+    store::faults::fail_after(
+        harness._directory.path(),
+        store::faults::Phase::BeforePublish,
+        0,
+    );
+    assert!(harness
+        .call("agent", json!({"prompt": "must not publish"}))
+        .await
+        .is_err());
+    assert_eq!(
+        harness
+            .control
+            .delete_session_tree(harness.root.id())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn closing_releases_child_locks_and_allows_restore() {
+    let harness = Harness::new();
+    let child = harness.agent("default").await;
+    let identity =
+        SessionIdentity::try_from_parts(child, harness.root.id(), Some(harness.root.id())).unwrap();
+    harness.control.close(harness.root.id()).await.unwrap();
+    let opened = harness
+        .runtime
+        .restore_child(identity)
+        .await
+        .unwrap()
+        .unwrap();
+    opened.close().await.unwrap();
+    harness.control.restore(harness.root).await.unwrap();
+    assert_eq!(
+        harness.call("list", json!({})).await.unwrap()["agents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn busy_child_keeps_tree_and_records_until_close_can_retry() {
+    let mut harness = Harness::new();
+    let child = harness.agent("default").await;
+    let session = harness
+        .control
+        .child_session(harness.root.id(), child)
+        .await;
+    let turn = session.submit(ash_core::Input::user("busy")).await.unwrap();
+    let (_, reply) = harness.next().await;
+
+    assert!(harness.control.close(harness.root.id()).await.is_err());
+    assert!(harness
+        .control
+        .delete_session_tree(harness.root.id())
+        .await
+        .is_err());
+    assert!(store::directory(harness._directory.path(), harness.root.id()).exists());
+    assert!(harness
+        ._directory
+        .path()
+        .join(format!("{child}.jsonl"))
+        .exists());
+
+    complete(reply, "done");
+    turn.wait().await.unwrap();
+    assert_eq!(
+        harness
+            .control
+            .delete_session_tree(harness.root.id())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!store::directory(harness._directory.path(), harness.root.id()).exists());
+}
+
+#[tokio::test]
+async fn deletes_tree_when_a_child_actor_has_already_closed() {
+    let harness = Harness::new();
+    let child = harness.agent("default").await;
+    harness
+        .control
+        .child_session(harness.root.id(), child)
+        .await
+        .close()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        harness
+            .control
+            .delete_session_tree(harness.root.id())
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn restores_closed_children_after_partial_close_failure() {
+    let mut harness = Harness::new();
+    let closed_child = harness.agent("default").await;
+    let busy_child = harness.agent("default").await;
+    let closed_session = harness
+        .control
+        .child_session(harness.root.id(), closed_child)
+        .await;
+    let busy_session = harness
+        .control
+        .child_session(harness.root.id(), busy_child)
+        .await;
+    let turn = busy_session
+        .submit(ash_core::Input::user("busy"))
+        .await
+        .unwrap();
+    let (_, reply) = harness.next().await;
+
+    assert!(harness.control.close(harness.root.id()).await.is_err());
+    assert!(closed_session.is_closed());
+    complete(reply, "done");
+    turn.wait().await.unwrap();
+    harness.control.restore(harness.root).await.unwrap();
+
+    harness.send(closed_child, "restored").await.unwrap();
+    let (_, reply) = harness.next().await;
+    complete(reply, "available again");
+    harness
+        .wait(WaitArgs {
+            agent_id: closed_child,
+        })
+        .await;
+    harness.control.close(harness.root.id()).await.unwrap();
+}
+
+#[tokio::test]
+async fn deleting_tree_removes_children_and_coordination_without_root_history() {
+    let harness = Harness::new();
+    let child = harness.agent("default").await;
+    assert_eq!(
+        harness
+            .control
+            .delete_session_tree(harness.root.id())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!harness
+        ._directory
+        .path()
+        .join(format!("{child}.jsonl"))
+        .exists());
+    assert!(!store::directory(harness._directory.path(), harness.root.id()).exists());
+    assert_eq!(
+        harness
+            .control
+            .delete_session_tree(harness.root.id())
+            .await
+            .unwrap(),
+        0
+    );
 }

@@ -1,7 +1,41 @@
-/// Generic circular-navigation picker shared by the session and fork
-/// pickers. Keeps the selection index and provides the same wrap-around
-/// navigation for both, so the concrete pickers only add their typed
-/// accessors.
+use crate::input::InputState;
+
+/// A picker with a visible, independently editable search input. Closing it
+/// drops the query without modifying the composer's draft or input history.
+#[derive(Debug)]
+pub struct SearchPicker<T> {
+    all: Vec<T>,
+    pub(crate) input: InputState,
+    pub(crate) picker: PickerState<T>,
+}
+
+impl<T: Clone> SearchPicker<T> {
+    pub(crate) fn new(items: Vec<T>) -> Self {
+        Self {
+            picker: PickerState::with_items(items.clone()),
+            all: items,
+            input: InputState::default(),
+        }
+    }
+
+    pub(crate) fn filter(&mut self, text: impl Fn(&T) -> String) {
+        let query = self.input.text().to_lowercase();
+        let items = self
+            .all
+            .iter()
+            .filter(|item| {
+                let text = text(item).to_lowercase();
+                query.split_whitespace().all(|word| text.contains(word))
+            })
+            .cloned()
+            .collect();
+        self.picker.replace_items(items);
+        self.picker.set_selected(0);
+    }
+}
+
+/// Generic circular-navigation picker for searchable menus. Keeps the
+/// selection index and provides wrap-around navigation.
 #[derive(Debug)]
 pub struct PickerState<T> {
     items: Vec<T>,

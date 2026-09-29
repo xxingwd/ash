@@ -282,6 +282,7 @@ impl TurnRunner<'_> {
     fn request(&self) -> ModelRequest {
         ModelRequest {
             model: self.agent.model().clone(),
+            session_id: Some(self.context.identity.root_id()),
             system: self.agent.system_prompt(),
             context: self.model_context(),
             tools: self.agent.tool_definitions(),
@@ -309,6 +310,7 @@ impl TurnRunner<'_> {
                 self.model,
                 &self.agent,
                 self.conversation,
+                self.context.identity.root_id(),
                 &self.context.cancellation,
             )
             .await?
@@ -514,17 +516,7 @@ impl TurnRunner<'_> {
         };
         context
             .run(async {
-                let output = match tool
-                    .prepare(
-                        context.clone(),
-                        &arguments,
-                        self.agent.observed_instructions(),
-                    )
-                    .await?
-                {
-                    Some(output) => output,
-                    None => tool.execute(context.clone(), arguments).await?,
-                };
+                let output = tool.execute(context.clone(), arguments).await?;
                 self.agent.validate_output(&output)?;
                 Ok(output)
             })
@@ -540,6 +532,7 @@ pub(crate) async fn compact(
     model: &dyn ModelClient,
     agent: &Agent,
     conversation: &Conversation,
+    session_id: ash_core::SessionId,
     cancellation: &CancellationToken,
 ) -> Result<Option<(String, TurnStats)>, AshError> {
     let Some(prompt) = conversation.compact_prompt() else {
@@ -555,6 +548,7 @@ pub(crate) async fn compact(
     }
     let mut stream = model.stream(ModelRequest {
         model: agent.model().clone(),
+        session_id: Some(session_id),
         system: Some(COMPACTION_SYSTEM_PROMPT.to_string()),
         context: ash_core::ModelContext::default().with_current(Input::user(prompt), Vec::new()),
         tools: Vec::new(),
@@ -1339,9 +1333,16 @@ mod tests {
         let mut conversation = Conversation::new();
         conversation.push(settled_turn("remember this"), None);
 
-        let result = compact(&model, &agent, &conversation, &CancellationToken::new())
-            .await
-            .unwrap();
+        let session_id = ash_core::SessionId::new();
+        let result = compact(
+            &model,
+            &agent,
+            &conversation,
+            session_id,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             result.map(|(summary, _)| summary),
@@ -1350,6 +1351,7 @@ mod tests {
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
+        assert_eq!(request.session_id, Some(session_id));
         assert_eq!(request.system.as_deref(), Some(COMPACTION_SYSTEM_PROMPT));
         assert!(request.tools.is_empty());
         assert_eq!(request.max_tokens, None);
@@ -1375,11 +1377,15 @@ mod tests {
         let mut conversation = Conversation::new();
         conversation.push(settled_turn("remember this"), None);
 
-        assert!(
-            compact(&model, &agent, &conversation, &CancellationToken::new(),)
-                .await
-                .is_err()
-        );
+        assert!(compact(
+            &model,
+            &agent,
+            &conversation,
+            ash_core::SessionId::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .is_err());
         assert_eq!(model.requests.lock().unwrap().len(), 1);
     }
 

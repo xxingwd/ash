@@ -17,21 +17,17 @@ struct ReadArgs {
     limit: Option<NonZeroUsize>,
 }
 
-enum CurrentLine {
-    Buffered(Vec<u8>),
-    Oversized,
-}
-
 struct TextReadState {
     offset: usize,
     end: usize,
     line: usize,
     saw_input: bool,
     ends_with_line_break: bool,
-    current: CurrentLine,
+    current: Vec<u8>,
     selected: Vec<u8>,
     output_lines: usize,
     limited_by: Option<LimitKind>,
+    has_more: bool,
 }
 
 impl TextReadState {
@@ -42,10 +38,11 @@ impl TextReadState {
             line: 1,
             saw_input: false,
             ends_with_line_break: false,
-            current: CurrentLine::Buffered(Vec::new()),
+            current: Vec::new(),
             selected: Vec::with_capacity(DEFAULT_MAX_BYTES.min(8 * 1024)),
             output_lines: 0,
             limited_by: None,
+            has_more: false,
         }
     }
 
@@ -56,28 +53,27 @@ impl TextReadState {
     fn push(&mut self, byte: u8) {
         self.saw_input = true;
         self.ends_with_line_break = false;
+        if self.line >= self.end {
+            self.has_more = true;
+            return;
+        }
         if !self.accepts_current_line() {
             return;
         }
-        let CurrentLine::Buffered(current) = &mut self.current else {
-            return;
-        };
-        if current.len() < DEFAULT_MAX_BYTES {
-            current.push(byte);
-        } else {
-            self.current = CurrentLine::Oversized;
+        self.current.push(byte);
+        if self.selected.len() + usize::from(self.output_lines > 0) + self.current.len()
+            > DEFAULT_MAX_BYTES
+        {
+            self.limited_by = Some(LimitKind::Bytes);
+            self.has_more = true;
         }
     }
 
     fn finish_line(&mut self) {
-        let current = std::mem::replace(&mut self.current, CurrentLine::Buffered(Vec::new()));
+        let mut current = std::mem::take(&mut self.current);
         if !self.accepts_current_line() {
             return;
         }
-        let CurrentLine::Buffered(mut current) = current else {
-            self.limited_by = Some(LimitKind::Bytes);
-            return;
-        };
         let separator = usize::from(self.output_lines > 0);
         if self
             .selected
@@ -87,6 +83,7 @@ impl TextReadState {
             > DEFAULT_MAX_BYTES
         {
             self.limited_by = Some(LimitKind::Bytes);
+            self.has_more = true;
             return;
         }
         if separator != 0 {
@@ -97,6 +94,10 @@ impl TextReadState {
     }
 
     fn next_line(&mut self) {
+        if self.line >= self.end {
+            self.has_more = true;
+            return;
+        }
         self.finish_line();
         self.saw_input = true;
         self.ends_with_line_break = true;
@@ -104,11 +105,16 @@ impl TextReadState {
     }
 
     fn finish_file(&mut self) {
-        let output_lines = self.output_lines;
-        let terminal_line_is_empty = !self.saw_input || self.ends_with_line_break;
-        self.finish_line();
-        if terminal_line_is_empty && self.output_lines > output_lines {
-            self.output_lines -= 1;
+        if self.ends_with_line_break {
+            // Preserve the trailing newline when it fits, without inventing a line.
+            if self.accepts_current_line()
+                && self.output_lines > 0
+                && self.selected.len() < DEFAULT_MAX_BYTES
+            {
+                self.selected.push(b'\n');
+            }
+        } else if self.saw_input {
+            self.finish_line();
         }
     }
 
@@ -125,7 +131,7 @@ impl TextReadState {
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool(
         "read",
-        "Read a text file or image. Text is truncated to 2000 lines or 50KB; use offset and limit to continue. Images are resized to 2000px / 5MB. Supported images: jpg, png, gif, webp, and bmp.",
+        "Read a regular text file or image; directories, devices, and FIFOs are rejected. Text is truncated to 2000 lines or 50KB; use offset and limit to continue. Images are resized to 2000px / 5MB. Supported images: jpg, png, gif, webp, and bmp.",
         move |ctx, args: ReadArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -159,6 +165,13 @@ async fn read_file(
     let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
         crate::path::ensure_running(&cancellation, deadline)?;
+        let metadata = std::fs::metadata(path.full_path())
+            .map_err(|error| ToolError::Execution(format!("cannot read file: {error}")))?;
+        if !metadata.is_file() {
+            return Err(ToolError::Execution(
+                "read path is not a regular file".into(),
+            ));
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         crate::path::ensure_running(&cancellation, deadline)?;
@@ -225,7 +238,7 @@ fn render_reader(
     let mut skip_lf = false;
     let mut buffer = [0_u8; 8 * 1024];
 
-    loop {
+    'reading: loop {
         crate::path::ensure_running(cancellation, deadline)?;
         let count = reader
             .read(&mut buffer)
@@ -247,6 +260,9 @@ fn render_reader(
             } else {
                 state.push(byte);
             }
+            if state.has_more {
+                break 'reading;
+            }
         }
     }
     crate::path::ensure_running(cancellation, deadline)?;
@@ -257,12 +273,6 @@ fn render_reader(
             "offset {offset} is beyond end of file ({total_lines} lines total)"
         )));
     }
-    if state.limited_by.is_none()
-        && limit.unwrap_or(usize::MAX) > DEFAULT_MAX_LINES
-        && total_lines >= end
-    {
-        state.limited_by = Some(LimitKind::Lines);
-    }
     if state.output_lines == 0 && state.limited_by == Some(LimitKind::Bytes) {
         return Ok(format!(
             "[Line {offset} exceeds the {} read limit. Use bash to inspect a byte range.]",
@@ -272,22 +282,18 @@ fn render_reader(
 
     let mut output = String::from_utf8_lossy(&state.selected).into_owned();
     let last_line = offset + state.output_lines.saturating_sub(1);
-    if let Some(limited_by) = state.limited_by {
+    if state.has_more {
         let next_offset = last_line + 1;
-        let reason = match limited_by {
-            LimitKind::Lines => format!("{DEFAULT_MAX_LINES} line limit"),
-            LimitKind::Bytes => format!("{} limit", truncate::format_size(DEFAULT_MAX_BYTES)),
+        let reason = match state.limited_by {
+            Some(LimitKind::Bytes) => format!("{} limit", truncate::format_size(DEFAULT_MAX_BYTES)),
+            _ if limit.is_none_or(|limit| limit > DEFAULT_MAX_LINES) => {
+                format!("{DEFAULT_MAX_LINES} line limit")
+            }
+            _ => "requested line limit".to_string(),
         };
         let _ = write!(
             output,
-            "\n\n[Showing lines {offset}-{last_line} of {total_lines} ({reason}). Use offset={next_offset} to continue.]"
-        );
-    } else if last_line < total_lines {
-        let _ = write!(
-            output,
-            "\n\n[{} more lines in file. Use offset={} to continue.]",
-            total_lines - last_line,
-            last_line + 1
+            "\n\n[Showing lines {offset}-{last_line} ({reason}; more available). Use offset={next_offset} to continue.]"
         );
     }
     Ok(output)
@@ -313,10 +319,112 @@ mod tests {
         assert!(rendered.contains("offset=2001"));
     }
 
+    struct BoundedReader {
+        remaining: usize,
+        byte: u8,
+    }
+
+    impl Read for BoundedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            assert!(self.remaining > 0, "read continued past the output limit");
+            let count = buffer.len().min(self.remaining);
+            buffer[..count].fill(self.byte);
+            self.remaining -= count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn stops_scanning_after_confirming_more_lines() {
+        let rendered = render_reader(
+            BoundedReader {
+                remaining: 8 * 1024,
+                byte: b'\n',
+            },
+            None,
+            None,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+
+        assert!(rendered.contains("offset=2001"));
+    }
+
+    #[test]
+    fn stops_scanning_an_oversized_line() {
+        let rendered = render_reader(
+            BoundedReader {
+                remaining: 7 * 8 * 1024,
+                byte: b'x',
+            },
+            None,
+            None,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+
+        assert!(rendered.contains("Line 1 exceeds the 50.0KB read limit"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_without_opening_it() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_file(
+                &Workspace::new(root.path()).unwrap(),
+                "pipe",
+                None,
+                None,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(1),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+
+        assert!(error.to_string().contains("not a regular file"));
+    }
+
     #[test]
     fn renders_empty_files_without_a_misleading_tail_message() {
         let rendered = render_text("", None, None).unwrap();
         assert_eq!(rendered, "");
+    }
+
+    #[test]
+    fn does_not_report_more_when_only_the_trailing_newline_exceeds_the_byte_limit() {
+        let line = "x".repeat(DEFAULT_MAX_BYTES);
+        for ending in ["", "\n", "\r\n", "\r"] {
+            let content = format!("{line}{ending}");
+            assert_eq!(render_text(&content, None, None).unwrap(), line);
+            assert!(render_text(&content, Some(2), None).is_err());
+        }
+    }
+
+    #[test]
+    fn reports_more_when_a_real_line_exceeds_the_remaining_byte_budget() {
+        for next_line in ["x", ""] {
+            let content = format!("{}\n{next_line}\n", "x".repeat(DEFAULT_MAX_BYTES));
+            let rendered = render_text(&content, None, None).unwrap();
+            assert!(rendered.contains("50.0KB limit; more available"));
+            assert!(rendered.contains("offset=2"));
+            assert!(render_text(&content, Some(2), None).is_ok());
+        }
     }
 
     #[test]

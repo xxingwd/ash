@@ -139,8 +139,8 @@ impl InlineScreen {
         let writer = self.terminal.backend_mut().writer_mut();
         queue!(
             writer,
-            Clear(ClearType::Purge),
             Clear(ClearType::All),
+            Clear(ClearType::Purge),
             MoveTo(0, 0)
         )?;
         writer.flush()?;

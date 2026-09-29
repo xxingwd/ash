@@ -83,7 +83,7 @@ fn tool_spec(name: &str) -> ToolSpec {
             args.get("profile")
                 .map_or_else(|| "default".into(), |_| string_argument(args, "profile"))
         }),
-        "message" | "list" | "receive" => {
+        "message" | "list" | "receive" | "remove" => {
             ToolSpec::new(GENERIC_EXPANDABLE, |args| string_argument(args, "agent"))
         }
         _ => ToolSpec::new(GENERIC_PREVIEW, |_| String::new()),
@@ -280,7 +280,7 @@ mod tests {
             ),
             ("receive".into(), "Aaliyah, Aaron".into())
         );
-        for name in ["list", "receive"] {
+        for name in ["list", "receive", "remove"] {
             assert_eq!(
                 tool_call_summary(name, &json!({"agent":"Aaron"})),
                 (name.into(), "Aaron".into())
@@ -388,7 +388,7 @@ mod tests {
         for name in ["grep", "glob", "webfetch"] {
             assert_eq!(tool_display_for(name), GENERIC_SUMMARY, "{name}");
         }
-        for name in ["skill", "agent", "message", "receive", "list"] {
+        for name in ["skill", "agent", "message", "receive", "list", "remove"] {
             assert_eq!(tool_display_for(name), GENERIC_EXPANDABLE, "{name}");
         }
         assert_eq!(tool_display_for("custom_tool"), GENERIC_PREVIEW);

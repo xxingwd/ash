@@ -164,15 +164,17 @@ pub fn install(
         return Ok(agent);
     }
     if let Some(active) = active_skill {
-        agent.apply_output(&ToolOutput {
-            installed_tools: active.tools.clone().unwrap_or_default(),
-            ..ToolOutput::default()
-        })?;
         if !skills.iter().any(|skill| skill.name == active.name) {
             skills.push(active.clone());
         }
     }
     skills.sort_by(|left, right| left.name.cmp(&right.name));
+    if let Some(active) = active_skill {
+        agent.apply_output(&ToolOutput {
+            installed_tools: active.tools.clone().unwrap_or_default(),
+            ..ToolOutput::default()
+        })?;
+    }
     agent.installing_tools([tool_with_active(skills, active_skill)?])
 }
 
@@ -198,9 +200,16 @@ fn tool_with_active(
                 // run them off the async worker threads.
                 tokio::task::spawn_blocking(move || {
                     let text = load_skill(&skills, &args.name, already_active)?;
-                    let installed_tools = skills.iter().find(|skill| skill.name == args.name)
-                        .and_then(|skill| skill.tools.clone()).unwrap_or_default();
-                    Ok::<_, ToolError>(ToolOutput { text, installed_tools, ..ToolOutput::default() })
+                    let installed_tools = skills
+                        .iter()
+                        .find(|skill| skill.name == args.name)
+                        .and_then(|skill| skill.tools.clone())
+                        .unwrap_or_default();
+                    Ok::<_, ToolError>(ToolOutput {
+                        text,
+                        installed_tools,
+                        ..ToolOutput::default()
+                    })
                 })
                     .await
                     .map_err(|error| {

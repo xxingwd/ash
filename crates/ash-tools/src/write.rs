@@ -54,11 +54,15 @@ async fn write_file(
     let content = content.to_string();
     crate::path::ensure_running(&cancellation, deadline)?;
     let path = workspace.path(&requested);
-    crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
+    crate::path::run_file_mutation(cancellation, deadline, move |cancellation, deadline| {
+        let reported_path = path.full_path().to_path_buf();
+        let path = path
+            .write_target()
+            .map_err(|error| ToolError::Execution(format!("cannot write file: {error}")))?;
         crate::path::ensure_running(&cancellation, deadline)?;
         path.atomic_write(content.as_bytes(), None, &cancellation, deadline)?;
         Ok(WriteResult {
-            path: path.full_path().to_path_buf(),
+            path: reported_path,
         })
     })
     .await
@@ -159,7 +163,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn allows_symlink_writes_overwriting_link() {
+    async fn writes_symlink_target_without_replacing_link() {
         let root = tempfile::tempdir().unwrap();
         let workspace = Workspace::new(root.path()).unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -178,12 +182,43 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.path, root.path().join("link.txt"));
+        assert!(std::fs::symlink_metadata(root.path().join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "changed");
         assert_eq!(
             tokio::fs::read_to_string(root.path().join("link.txt"))
                 .await
                 .unwrap(),
             "changed"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn creates_file_after_resolving_symlink_parent_component() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("nested")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("nested"), root.path().join("link"))
+            .unwrap();
+
+        write_file(
+            &Workspace::new(root.path()).unwrap(),
+            "link/../new.txt",
+            "outside",
+            CancellationToken::new(),
+            Instant::now() + Duration::from_mins(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("new.txt")).unwrap(),
+            "outside"
+        );
+        assert!(!root.path().join("new.txt").exists());
     }
 
     #[tokio::test]

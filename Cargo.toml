@@ -74,6 +74,7 @@ secrecy = { version = "0.10.3", features = ["serde"] }
 directories = "6.0.0"
 async-trait = "0.1.91"
 rustix = "1.1.4"
+sha2 = "0.10.9"
 
 # Tools
 tempfile = "3.27.0"

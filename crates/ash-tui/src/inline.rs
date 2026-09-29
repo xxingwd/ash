@@ -203,13 +203,6 @@ impl AppState {
         self.command_output(&message)
     }
 
-    pub fn start_new_session(&mut self) -> RenderPlan {
-        self.begin_fresh_viewport();
-        self.enqueue_welcome();
-        self.blocks.mark_all_committed();
-        RenderPlan::Rebuild
-    }
-
     fn begin_fresh_viewport(&mut self) {
         self.blocks.clear();
         self.scroll_top = None;
