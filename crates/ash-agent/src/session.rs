@@ -736,6 +736,7 @@ impl SessionActorState {
         publish(events, event);
     }
 
+    #[cfg(test)]
     pub(crate) fn new(agent: Agent, runtime: Runtime) -> Self {
         Self::with_identity(agent, runtime, SessionIdentity::root(SessionId::new()))
     }
@@ -762,7 +763,7 @@ impl SessionActorState {
     }
 
     pub(crate) fn restore(runtime: Runtime, opened: OpenedSession) -> Result<Self, AshError> {
-        let agent = runtime.initialize(&opened.session.config)?;
+        let agent = runtime.initialize(&opened.session.config, opened.session.identity)?;
         let mut state = Self::with_identity(agent, runtime, opened.session.identity);
         state.update_snapshot(|snapshot| snapshot.title = Some(opened.session.title));
         state.conversation = opened.session.conversation;
@@ -887,8 +888,9 @@ impl SessionActorState {
         let Some((conversation, input)) = self.conversation.before(turn_id) else {
             return Ok(None);
         };
-        let agent = self.runtime.initialize(&self.agent.config())?;
-        let mut state = Self::new(agent, self.runtime.clone());
+        let identity = SessionIdentity::root(SessionId::new());
+        let agent = self.runtime.initialize(&self.agent.config(), identity)?;
+        let mut state = Self::with_identity(agent, self.runtime.clone(), identity);
         if conversation.summary().is_some() || !conversation.turns().is_empty() {
             let title_input = conversation
                 .turns()
@@ -1129,7 +1131,7 @@ mod tests {
             .unwrap()
             .config();
         let model = Arc::new(Capture(StdMutex::new(Vec::new())));
-        let runtime = runtime(model.clone(), &directory).with_initializer(move |config| {
+        let runtime = runtime(model.clone(), &directory).with_initializer(move |config, _| {
             Ok(crate::install_skills(
                 base.clone().configure(config)?,
                 vec![skill.clone()],
@@ -1253,7 +1255,7 @@ mod tests {
             .with_profile(profile)
             .unwrap();
         let initial = base.clone();
-        let runtime = runtime.with_initializer(move |config| initial.clone().configure(config));
+        let runtime = runtime.with_initializer(move |config, _| initial.clone().configure(config));
         let session = runtime.start(&base.config()).unwrap();
         let id = session.id();
         let turn = session
@@ -1297,7 +1299,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let runtime = runtime.with_initializer(move |config| changed.clone().configure(config));
+        let runtime = runtime.with_initializer(move |config, _| changed.clone().configure(config));
         let restored = runtime.resume(id).await.unwrap().unwrap();
         restored
             .submit("resume")
@@ -1963,7 +1965,7 @@ mod tests {
         let runtime = runtime(model, &directory);
         let base = Agent::new(ModelId::new("test-model"), vec![tool]);
         let config = base.config();
-        let runtime = runtime.with_initializer(move |config| base.clone().configure(config));
+        let runtime = runtime.with_initializer(move |config, _| base.clone().configure(config));
         let session = runtime.start(&config).unwrap();
         let mut events = session.events();
         let handle = session.submit("run").await.unwrap();

@@ -104,11 +104,7 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
         )?)
     });
     let control = ash_collab::AgentControl::new(runtime.clone(), definitions)?;
-    let session_runtime = runtime.clone();
-    let session_control = control.clone();
-    let runtime = runtime.with_initializer(move |config| {
-        Ok(session_control.install_root(session_runtime.initialize(config)?)?)
-    });
+    let runtime = control.runtime();
 
     Ok(AgentSetup {
         models,
@@ -943,11 +939,7 @@ mod tests {
                 )?)
             });
             let control = ash_collab::AgentControl::new(runtime.clone(), definitions).unwrap();
-            let root_control = control.clone();
-            let root_runtime = runtime.clone();
-            let runtime = runtime.with_initializer(move |config| {
-                Ok(root_control.install_root(root_runtime.initialize(config)?)?)
-            });
+            let runtime = control.runtime();
             let session = runtime.start(&config).unwrap();
             let id = session.id();
             session.submit("first").await.unwrap().wait().await.unwrap();
@@ -964,11 +956,7 @@ mod tests {
                 )?)
             });
             let control = ash_collab::AgentControl::new(runtime.clone(), definitions).unwrap();
-            let root_control = control.clone();
-            let root_runtime = runtime.clone();
-            let runtime = runtime.with_initializer(move |config| {
-                Ok(root_control.install_root(root_runtime.initialize(config)?)?)
-            });
+            let runtime = control.runtime();
             let resumed = runtime.resume(id).await.unwrap().unwrap();
             control.restore(resumed.identity()).await.unwrap();
             resumed

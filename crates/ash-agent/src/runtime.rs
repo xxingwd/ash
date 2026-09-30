@@ -5,7 +5,8 @@ use ash_core::{AshError, ModelClient, SessionError, SessionId, SessionIdentity, 
 use crate::jsonl::JsonlSessionStore;
 use crate::{Agent, AgentConfig, Session, SessionActorState};
 
-type AgentInitializer = dyn Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync;
+type AgentInitializer =
+    dyn Fn(&AgentConfig, SessionIdentity) -> Result<Agent, AshError> + Send + Sync;
 
 /// Provider-neutral dependencies and the only entry point for creating sessions.
 #[derive(Clone)]
@@ -25,7 +26,7 @@ impl Runtime {
     ) -> Self {
         Self {
             model,
-            initialize: Arc::new(initialize),
+            initialize: Arc::new(move |config, _| initialize(config)),
             session_store: Arc::new(JsonlSessionStore::new(session_directory)),
         }
     }
@@ -39,14 +40,21 @@ impl Runtime {
     #[must_use]
     pub fn with_initializer(
         mut self,
-        initialize: impl Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync + 'static,
+        initialize: impl Fn(&AgentConfig, SessionIdentity) -> Result<Agent, AshError>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         self.initialize = Arc::new(initialize);
         self
     }
 
-    pub fn initialize(&self, config: &AgentConfig) -> Result<Agent, AshError> {
-        (self.initialize)(config)
+    pub fn initialize(
+        &self,
+        config: &AgentConfig,
+        identity: SessionIdentity,
+    ) -> Result<Agent, AshError> {
+        (self.initialize)(config, identity)
     }
 
     pub fn start(&self, config: &AgentConfig) -> Result<Session, AshError> {
@@ -67,7 +75,7 @@ impl Runtime {
         identity: SessionIdentity,
     ) -> Result<Session, AshError> {
         Ok(Session::spawn(SessionActorState::with_identity(
-            self.initialize(config)?,
+            self.initialize(config, identity)?,
             self.clone(),
             identity,
         )))
@@ -83,8 +91,11 @@ impl Runtime {
         if identity.is_root() {
             return Err(AshError::Config("expected child identity".into()));
         }
-        let mut state =
-            SessionActorState::with_identity(self.initialize(config)?, self.clone(), identity);
+        let mut state = SessionActorState::with_identity(
+            self.initialize(config, identity)?,
+            self.clone(),
+            identity,
+        );
         state.initialize(title).await?;
         Ok(Session::spawn(state))
     }

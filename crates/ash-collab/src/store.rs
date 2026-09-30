@@ -54,6 +54,8 @@ pub(crate) async fn publish(base: &Path, root: SessionId, tree: &Tree) -> Result
     file.write_all(&data).await.map_err(error)?;
     file.sync_all().await.map_err(error)?;
     #[cfg(test)]
+    faults::pause(&directory).await;
+    #[cfg(test)]
     faults::check(base, faults::Phase::BeforePublish)?;
     tokio::fs::rename(&temporary, directory.join("state.json"))
         .await
@@ -81,6 +83,7 @@ pub(crate) fn error(error: impl std::fmt::Display) -> ToolError {
 pub(crate) mod faults {
     use super::*;
     use std::sync::Mutex;
+    use tokio::sync::oneshot;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Phase {
@@ -89,6 +92,35 @@ pub(crate) mod faults {
     }
 
     static FAILURES: Mutex<Vec<(PathBuf, Phase, usize)>> = Mutex::new(Vec::new());
+    type Pause = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
+
+    pub(crate) fn pause_next_publish(
+        base: &Path,
+        root: SessionId,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        PAUSES
+            .lock()
+            .unwrap()
+            .push((directory(base, root), started, resume));
+        (waiting, release)
+    }
+
+    pub(super) async fn pause(directory: &Path) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap();
+            pauses
+                .iter()
+                .position(|(path, _, _)| path == directory)
+                .map(|index| pauses.remove(index))
+        };
+        if let Some((_, started, resume)) = pause {
+            let _ = started.send(());
+            let _ = resume.await;
+        }
+    }
 
     pub(crate) fn fail_after(base: &Path, phase: Phase, saves: usize) {
         FAILURES.lock().unwrap().push((base.into(), phase, saves));

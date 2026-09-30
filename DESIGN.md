@@ -120,10 +120,15 @@ configuration. Environment and repository rules are reloaded during initializati
 ### Execution
 
 `Agent` contains the assembled tools and prompt for a running session. `Runtime` owns the model
-client, JSONL store, and one initializer supplied by the embedding application. The CLI initializer
-applies the session configuration to the base catalog before installing skills and root collaboration
-tools. Child initialization removes collaboration tools from the catalog. New, resumed, and forked
-sessions all use that initializer; there is no merge into an already assembled agent.
+client, JSONL store, and one initializer supplied by the embedding application. The CLI supplies
+base configuration and skill assembly, then obtains its execution runtime from `AgentControl::runtime()`.
+That runtime receives both `AgentConfig` and `SessionIdentity` at every initialization boundary:
+root identities install collaboration tools, while child identities remove those capabilities from
+both the installed set and catalog. New, resumed, and forked sessions use the same policy.
+Coordination keeps only the profiles' fixed configurations, rather than copies of assembled Agents.
+The capability initializer and installed tools hold weak references to control, preventing ownership cycles.
+`Runtime::with_initializer` callbacks and direct `initialize` calls now take the identity as a second
+argument; `Runtime::new` still accepts a configuration-only base initializer.
 
 ```text
 start(config)                       -> new root session
@@ -135,7 +140,8 @@ restore_child(identity)              -> load child configuration and history, th
 ```
 
 `Session` is an actor and the sole writer for its conversation. It serializes a bounded FIFO of
-submitted turns and allows view, fork, undo, and manual compaction only while idle. `TurnHandle`
+submitted turns. Committed history can be read while executing; fork, undo, and manual compaction
+require an idle boundary. `TurnHandle`
 owns cancellation and completion for a submitted turn; `Turn` is only the settled value.
 The capacity of 64 counts every accepted turn, including the running turn and the actor's internal
 queue. Each queued turn owns one semaphore permit until it finishes. `submit` waits for capacity;
@@ -332,11 +338,16 @@ replacement retains the node and pauses submissions until restore saves successf
 a published child returns created=true and start_error with a receivable diagnostic; callers must reuse it.
 
 Each Node owns one execution line, at most one accepted replacement, and a last result modelled as
-absent, unread, or read. The result state serializes to the existing `result`/`unread` fields;
-invalid combinations are rejected during deserialization.
-The controller lock orders acceptance, replacement, completion and persistence. Execution IDs reject
-late callbacks. Accepted commands finish in owned tasks even if the caller drops its tool future;
-cancellation before acceptance rejects them. Different child Sessions run concurrently.
+absent, unread, or read. Result state serializes directly as `none`, `{"unread": completion}` or
+`{"read": completion}`. Each root has its own async business mutex and Notify; acceptance, replacement,
+completion and persistence remain serialized within that root. The global index holds only root
+handles under a short synchronous lock and never covers IO or await. Different roots can initialize
+and save independently. An unloaded root initializes once under its own mutex; accepted initialization,
+restoration and receipt acknowledgement finish in owned tasks when their caller is dropped.
+Partial restoration failure closes opened children before returning so an immediate retry can reopen them.
+Callbacks hold weak references to their original root and validate the execution ID. A removed root
+is marked Closed before leaving the index, so queued operations and late callbacks cannot publish
+into a replacement instance. Cancellation before command acceptance rejects it; child Sessions run concurrently.
 
 message addresses a direct child. It starts idle received work or cancels the current turn and starts
 the accepted replacement after it settles. A second replacement while settling is rejected. Cancellation
@@ -347,7 +358,7 @@ runtime diagnostic. Never-started children return null; stopping does not imply 
 calls join in batches of at most eight before the next model request. Cancelling receive does not cancel
 the target. list inspects child states and pending work without receiving results.
 remove accepts only a stopped direct child with no unread result. It closes the child Session,
-publishes the tree without that node, deletes its personal JSONL, and emits `Removed` for the TUI.
+publishes the tree without that node, updates the display directory, and deletes its personal JSONL.
 An unpublished state change restores the child Session; uncertain directory durability retains
 the personal record and pauses collaboration until restore.
 
@@ -382,7 +393,7 @@ directly to the root and restores its fixed role by reapplying that profile's to
 Interrupted work becomes a diagnostic without replaying messages or shell commands. Missing child
 Session records fail explicitly. Old collaboration state without profile names is not migrated. Root close cancels and
 drains all children, closes their Sessions and removes the tree from memory. Child close
-waits do not hold the shared tree lock. Already-closed actors count as closed; other
+waits do not hold the root business lock, allowing completion callbacks to settle. Already-closed actors count as closed; other
 failures retain an unavailable tree that can be closed again or restored, reopening
 closed children. Restore rejects an in-progress close, and dropping the caller's
 close future does not interrupt cleanup. Session close acknowledges only

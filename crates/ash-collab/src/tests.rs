@@ -323,6 +323,118 @@ async fn five_tools_and_unstarted_children_do_not_inherit_parent_role() {
 }
 
 #[tokio::test]
+async fn the_same_runtime_applies_root_and_child_policy_on_create_restore_and_fork() {
+    let mut harness = Harness::new();
+    let runtime = harness.control.runtime();
+    let mut config = Agent::new(ModelId::new("role-model"), vec![]).config();
+    config.profile = Some(Profile::builtin("review").unwrap());
+    let root = runtime.start(&config).unwrap();
+    let child = runtime.start_child(&config, root.identity()).unwrap();
+    let root_turn = root.submit("root").await.unwrap();
+    let (request, reply) = harness.next().await;
+    assert_eq!(request.model.as_str(), "role-model");
+    assert!(request.tools.iter().any(|tool| tool.name == "agent"));
+    complete(reply, "root done");
+    let turn = root_turn.wait().await.unwrap();
+
+    let child_turn = child.submit("child").await.unwrap();
+    let (request, reply) = harness.next().await;
+    assert_eq!(request.model.as_str(), "role-model");
+    assert!(!request.tools.iter().any(
+        |tool| ["agent", "message", "receive", "list", "remove"].contains(&tool.name.as_str())
+    ));
+    complete(reply, "child done");
+    child_turn.wait().await.unwrap();
+    child.close().await.unwrap();
+    let restored_child = runtime
+        .restore_child(child.identity())
+        .await
+        .unwrap()
+        .unwrap();
+    let child_turn = restored_child.submit("child restored").await.unwrap();
+    let (request, reply) = harness.next().await;
+    assert!(!request.tools.iter().any(|tool| tool.name == "agent"));
+    complete(reply, "restored");
+    child_turn.wait().await.unwrap();
+    restored_child.close().await.unwrap();
+
+    let fork = root.fork_at(turn.id).await.unwrap().unwrap().session;
+    let fork_turn = fork.submit("fork").await.unwrap();
+    let (request, reply) = harness.next().await;
+    assert!(request.tools.iter().any(|tool| tool.name == "agent"));
+    complete(reply, "fork done");
+    fork_turn.wait().await.unwrap();
+    fork.close().await.unwrap();
+    root.close().await.unwrap();
+    let restored = runtime.resume(root.id()).await.unwrap().unwrap();
+    let restored_turn = restored.submit("root restored").await.unwrap();
+    let (request, reply) = harness.next().await;
+    assert!(request.tools.iter().any(|tool| tool.name == "agent"));
+    assert_eq!(request.model.as_str(), "role-model");
+    complete(reply, "root restored");
+    restored_turn.wait().await.unwrap();
+    restored.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_child_skill_cannot_reinstall_collaboration_from_the_parent_catalog() {
+    let mut harness = Harness::new();
+    let skill = ash_core::define_tool("skill", "install", |_, _: Value| async {
+        Ok(ToolOutput {
+            text: "installed".into(),
+            installed_tools: vec!["agent".into()],
+            ..ToolOutput::default()
+        })
+    })
+    .unwrap();
+    let agent = ash_core::define_tool("agent", "parent capability", |_, (): ()| async {
+        Ok("created")
+    })
+    .unwrap();
+    let base = Agent::new(ModelId::new("test"), vec![skill, agent]);
+    let definition = base
+        .clone()
+        .with_profile(Profile::parse("default", "---\ndescription: worker\n---\nWorker").unwrap())
+        .unwrap();
+    let config = base.config();
+    let runtime = harness
+        .runtime
+        .clone()
+        .with_initializer(move |config, _| base.clone().configure(config));
+    let control = AgentControl::new(runtime, vec![definition]).unwrap();
+    let child = control
+        .runtime()
+        .start_child(&config, harness.root)
+        .unwrap();
+    let turn = child.submit("install a capability").await.unwrap();
+    let (request, reply) = harness.next().await;
+    assert!(!request.tools.iter().any(|tool| tool.name == "agent"));
+    reply
+        .send(vec![
+            ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: "skill".into(),
+                arguments: "{}".into(),
+            },
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+        .unwrap();
+    let (request, reply) = harness.next().await;
+    assert!(!request.tools.iter().any(|tool| tool.name == "agent"));
+    complete(reply, "done");
+    let turn = turn.wait().await.unwrap();
+    assert!(turn.steps[0]
+        .tool_calls()
+        .next()
+        .unwrap()
+        .result
+        .as_ref()
+        .unwrap_err()
+        .contains("unregistered capability tool: agent"));
+    child.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn remove_deletes_idle_child_and_updates_the_view() {
     let harness = Harness::new();
     let id = harness.agent("default").await;
@@ -816,7 +928,7 @@ async fn wait_and_message_in_one_batch_do_not_bypass_durable_receipt_gate() {
     let session = harness
         .runtime
         .clone()
-        .with_initializer(move |config| parent.clone().configure(config))
+        .with_initializer(move |config, _| parent.clone().configure(config))
         .start_at(
             &Agent::new(ModelId::new("test"), Vec::new()).config(),
             harness.root,
@@ -1200,7 +1312,7 @@ async fn concurrent_receives_commit_together_and_cancellation_keeps_successful_r
         let session = harness
             .runtime
             .clone()
-            .with_initializer(move |config| parent.clone().configure(config))
+            .with_initializer(move |config, _| parent.clone().configure(config))
             .start_at(
                 &Agent::new(ModelId::new("test"), Vec::new()).config(),
                 harness.root,

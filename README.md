@@ -143,6 +143,10 @@ Ash 启动时会构建一份精简的系统上下文，包含：
 普通子代理没有协作工具，创建和管理子代理由根会话负责。
 Skill 不能重新开放已从子代理工具目录移除的协作工具。
 
+嵌入时使用 `AgentControl::runtime()` 创建主、子 Session，能力策略会按各自身份统一应用于
+新建、恢复和 fork。`Runtime::with_initializer` 与 `initialize` 接收配置和 SessionIdentity；
+基础 `Runtime::new` 的配置初始化接口不变。协作业务锁和通知按 root 隔离，显示查询仍只读内存。
+
 ### Skills
 
 项目 Skill 使用 `.agents/skills/<name>/SKILL.md`，用户 Skill 使用
