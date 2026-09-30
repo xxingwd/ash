@@ -1,8 +1,8 @@
 use crate::*;
 use ash_agent::{Agent, Profile, Runtime};
 use ash_core::{
-    CancellationToken, ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream, ProtocolError,
-    SessionId, SessionIdentity, StopReason, ToolContext, ToolOutput,
+    CancellationToken, ExecutionStatus, ModelClient, ModelEvent, ModelId, ModelRequest,
+    ModelStream, ProtocolError, SessionId, SessionIdentity, StopReason, ToolContext, ToolOutput,
 };
 use futures::{stream, StreamExt};
 use serde_json::{json, Value};
@@ -23,7 +23,10 @@ impl ModelClient for Model {
         ))
     }
 }
-fn initialize(config: &ash_agent::AgentConfig) -> Result<Agent, ash_core::AshError> {
+fn initialize(
+    config: &ash_agent::AgentConfig,
+    _: SessionIdentity,
+) -> Result<Agent, ash_core::AshError> {
     let tools = ["read", "glob", "grep", "bash", "edit", "write", "webfetch"]
         .into_iter()
         .map(|name| ash_core::define_tool(name, name, |_, ()| async { Ok("ok") }).unwrap())
@@ -71,6 +74,7 @@ impl Harness {
                 Agent::new(ModelId::new("test"), tools)
                     .with_profile(profile)
                     .unwrap()
+                    .config()
             })
             .collect::<Vec<_>>();
         Self {
@@ -329,7 +333,7 @@ async fn the_same_runtime_applies_root_and_child_policy_on_create_restore_and_fo
     let mut config = Agent::new(ModelId::new("role-model"), vec![]).config();
     config.profile = Some(Profile::builtin("review").unwrap());
     let root = runtime.start(&config).unwrap();
-    let child = runtime.start_child(&config, root.identity()).unwrap();
+    let child = runtime.start_at(&config, root.identity().child()).unwrap();
     let root_turn = root.submit("root").await.unwrap();
     let (request, reply) = harness.next().await;
     assert_eq!(request.model.as_str(), "role-model");
@@ -401,10 +405,10 @@ async fn a_child_skill_cannot_reinstall_collaboration_from_the_parent_catalog() 
         .runtime
         .clone()
         .with_initializer(move |config, _| base.clone().configure(config));
-    let control = AgentControl::new(runtime, vec![definition]).unwrap();
+    let control = AgentControl::new(runtime, vec![definition.config()]).unwrap();
     let child = control
         .runtime()
-        .start_child(&config, harness.root)
+        .start_at(&config, harness.root.child())
         .unwrap();
     let turn = child.submit("install a capability").await.unwrap();
     let (request, reply) = harness.next().await;
@@ -543,7 +547,7 @@ async fn failed_removal_recovery_is_visible_as_an_unavailable_child() {
         ash_core::CollaborationLifecycle::Unavailable
     );
     assert_eq!(view.agents.len(), 1);
-    assert_eq!(view.agents[0].identity.id(), id);
+    assert_eq!(view.agents[0].info.identity.id(), id);
     assert!(view.agents[0].session.is_none());
     assert!(harness.control.child_session(harness.root, id).is_err());
     assert!(!harness
@@ -727,7 +731,7 @@ async fn failed_replacement_commit_keeps_the_original_execution() {
     tokio::fs::create_dir(&temporary).await.unwrap();
     assert!(harness.send(agent, "not accepted").await.is_err());
     assert_eq!(
-        harness.view().agents[0].execution,
+        harness.view().agents[0].info.execution,
         ash_core::ChildExecution::Running
     );
     tokio::fs::remove_dir(&temporary).await.unwrap();
@@ -822,8 +826,8 @@ async fn display_view_tracks_child_execution_and_settled_usage() {
     harness.send(agent, "work").await.unwrap();
     let running = harness.view();
     let child = &running.agents[0];
-    assert_eq!(child.identity.id(), agent);
-    assert_eq!(child.execution, ash_core::ChildExecution::Running);
+    assert_eq!(child.info.identity.id(), agent);
+    assert_eq!(child.info.execution, ash_core::ChildExecution::Running);
     assert!(matches!(
         child.session.as_ref().unwrap().phase,
         ash_core::SessionPhase::Running { .. }
@@ -846,8 +850,8 @@ async fn display_view_tracks_child_execution_and_settled_usage() {
     assert_eq!(received.result.unwrap().message, "complete answer");
     let settled = harness.view();
     let child = &settled.agents[0];
-    assert_eq!(child.execution, ash_core::ChildExecution::Idle);
-    assert!(child.unread);
+    assert_eq!(child.info.execution, ash_core::ChildExecution::Idle);
+    assert!(child.info.result.unwrap().unread);
     let session = child.session.as_ref().unwrap();
     assert_eq!(session.phase, ash_core::SessionPhase::Idle);
     assert_eq!(session.stats.turns, 1);
@@ -924,11 +928,9 @@ async fn wait_and_message_in_one_batch_do_not_bypass_durable_receipt_gate() {
     harness.send(agent, "child task").await.unwrap();
     complete(harness.next().await.1, "child result");
     harness.wait(agent_wait(agent)).await;
-    let parent = Agent::new(ModelId::new("test"), harness.control.tools().unwrap());
     let session = harness
-        .runtime
-        .clone()
-        .with_initializer(move |config, _| parent.clone().configure(config))
+        .control
+        .runtime()
         .start_at(
             &Agent::new(ModelId::new("test"), Vec::new()).config(),
             harness.root,
@@ -1305,14 +1307,9 @@ async fn concurrent_receives_commit_together_and_cancellation_keeps_successful_r
         let (_, first_reply) = harness.next().await;
         harness.send(second, "second").await.unwrap();
         let (_, second_reply) = harness.next().await;
-        let parent = harness
-            .control
-            .install_root(Agent::new(ModelId::new("test"), Vec::new()))
-            .unwrap();
         let session = harness
-            .runtime
-            .clone()
-            .with_initializer(move |config, _| parent.clone().configure(config))
+            .control
+            .runtime()
             .start_at(
                 &Agent::new(ModelId::new("test"), Vec::new()).config(),
                 harness.root,
@@ -1533,7 +1530,7 @@ async fn restores_closed_children_after_partial_close_failure() {
     assert_eq!(
         view.agents
             .iter()
-            .find(|agent| agent.identity.id() == closed_child)
+            .find(|agent| agent.info.identity.id() == closed_child)
             .unwrap()
             .session
             .as_ref()

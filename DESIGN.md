@@ -127,12 +127,12 @@ root identities install collaboration tools, while child identities remove those
 both the installed set and catalog. New, resumed, and forked sessions use the same policy.
 Coordination keeps only the profiles' fixed configurations, rather than copies of assembled Agents.
 The capability initializer and installed tools hold weak references to control, preventing ownership cycles.
-`Runtime::with_initializer` callbacks and direct `initialize` calls now take the identity as a second
-argument; `Runtime::new` still accepts a configuration-only base initializer.
+`Runtime::new`, `with_initializer` and direct `initialize` calls all take configuration and identity.
+The CLI retains startup configuration only until creating a Session; later model selection and new
+sessions read that Session's configuration, without retaining another assembled Agent or Runtime.
 
 ```text
 start(config)                       -> new root session
-start_child(config, parent)          -> new child session
 resume(session_id)                   -> load configuration and history, then initialize
 start_at(config, identity)           -> caller-owned identity
 create_child(config, identity, title) -> persist child Init before publishing coordination
@@ -146,6 +146,9 @@ owns cancellation and completion for a submitted turn; `Turn` is only the settle
 The capacity of 64 counts every accepted turn, including the running turn and the actor's internal
 queue. Each queued turn owns one semaphore permit until it finishes. `submit` waits for capacity;
 `try_submit` reports `QueueFull` without blocking.
+`history()` returns `SessionHistory`: committed conversation and snapshot captured at the same actor
+boundary. `snapshot()` is the independent synchronous read. Actor shutdown releases its writer and
+publishes Closed before acknowledging close and ending the event stream.
 
 `SessionIdentity` contains `id`, `root_id`, and `parent_id`, and validates those relationships during
 construction and deserialization. Collaboration uses instance IDs internally. Model-facing tools resolve stable
@@ -244,7 +247,7 @@ pending automatic summary is used immediately and committed atomically with the 
 Manual compaction applies the same plan while idle and writes a standalone `Checkpoint`. It does not
 need a runner. Both paths skip compaction when there is no uncovered history or when the resulting
 request is not smaller.
-`compact_with_cancellation` accepts an external cancellation token. Dropping a compaction request
+`compact(cancellation)` accepts an explicit cancellation token. Dropping a compaction request
 cancels its model wait, but lets any checkpoint write already in progress settle before the actor
 handles the next command. The CLI drops that request when its UI event receiver closes.
 
@@ -474,9 +477,11 @@ unfinished turns do not contribute. Standalone checkpoints require an archived a
 include that aggregate alongside the summary, so copied histories retain usage even without the covered
 turn bodies. Automatic summaries in `TurnEnd` use the total preceding that turn as their archived prefix.
 
-Collaboration maintains a small in-memory directory of accepted node metadata and child Session handles.
-Business transitions publish that directory independently of the async persistence lock.
-`AgentControl::view` clones the directory and reads each Session snapshot; it never loads coordination
+Each root owns a small in-memory directory of accepted node metadata and child Session handles.
+There is one global root index; business transitions publish into their own root's directory under
+a short synchronous lock, separately from its async business mutex. ChildInfo is immutable shared
+metadata; view queries reuse it and read each child's current Session snapshot. TUI formats profile,
+name and result labels from these facts. `AgentControl::view` never loads coordination
 files, restores actors or waits for the business lock. An unloaded directory differs from a loaded empty
 one, and unavailable lifecycle or missing child sessions remain explicit. Execution and replacement
 state come from collaboration, while all live and settled metrics come from the child's Session.
@@ -486,8 +491,13 @@ awaits the turn handle to persist results and notify business receive/close wait
 directory, checking its relationship to the caller. It reports unloaded, unrelated or unavailable
 children instead of restoring them. Observers can read its snapshot and events without adopting a
 new execution session or closing the root. Shared display types live in `ash-core`; the TUI depends
-on neither the agent runtime nor collaboration control. The former `AgentControl::events()` and
-`SubagentEvent` exports are removed; consumers use `view()` or the individual Session's `events()`.
+on neither the agent runtime nor collaboration control. Consumers use `view()` and the individual
+Session's `events()`.
+
+TUI activity and command availability derive from SessionPhase. Its independent mutable state is
+the transcript event cursor, committed step count, pending command/submission and a TurnId whose
+preview the user requested to suppress. A snapshot can advance before buffered body events arrive;
+those events still follow the transcript cursor. There is no second Running/Cancelling state machine.
 
 Markdown renders directly to ratatui `Line`/`Span`, sharing grapheme wrapping with tool output.
 Prose uses word boundaries; code preserves whitespace. Callers retain their existing narrow-prefix

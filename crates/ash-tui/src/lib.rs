@@ -13,7 +13,6 @@ mod menu;
 mod model_picker;
 pub use model_picker::ModelOption;
 mod notification;
-mod operation;
 mod picker;
 mod scrollback;
 mod slash_command;

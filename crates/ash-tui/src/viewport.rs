@@ -1,6 +1,8 @@
 use std::{path::Path, sync::Arc};
 
-use ash_core::{ChildExecution, ChildView, SessionSummary, TurnActivity};
+use ash_core::{
+    ChildExecution, ChildInfo, ChildView, ExecutionStatus, SessionSummary, TurnActivity,
+};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Rect},
@@ -15,7 +17,6 @@ use crate::{
     fork_picker::ForkOption,
     live_block::{render_grouped_tool, LiveBlock},
     menu::MenuView,
-    operation::ActivityView,
     scrollback::sanitize_single_line,
     slash_command::CommandCompletion,
     status_line::{compact_path, fit_activity_metrics, fit_status_left, format_elapsed},
@@ -91,10 +92,9 @@ impl ViewportFrame {
 
 pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame {
     let elapsed = format_elapsed(state.status.elapsed_seconds());
-    let (busy, status_header) = match state.operation.activity_view() {
-        ActivityView::Idle => (false, ""),
-        ActivityView::Active { header, .. } => (true, header),
-    };
+    let status_header = state.activity_header();
+    let busy = status_header.is_some();
+    let status_header = status_header.unwrap_or_default();
     let status_header = sanitize_single_line(status_header);
     let model = sanitize_single_line(&state.model);
     let prompt = state
@@ -463,6 +463,36 @@ fn render_transcript(
     }
 }
 
+fn child_label(info: &ChildInfo) -> String {
+    let name = format!("{} {}", info.profile, info.name);
+    if info.execution.is_active() {
+        return if info.execution == ChildExecution::Replacing {
+            format!("{name} [replacing]")
+        } else {
+            name
+        };
+    }
+    let Some(result) = info.result else {
+        return name;
+    };
+    let status = match result.status {
+        ExecutionStatus::Stopped => None,
+        ExecutionStatus::Failed => Some("failed"),
+        ExecutionStatus::Cancelled => Some("cancelled"),
+        ExecutionStatus::Truncated => Some("truncated"),
+        ExecutionStatus::Interrupted => Some("interrupted"),
+    };
+    let flags = status
+        .into_iter()
+        .chain(result.unread.then_some("unread"))
+        .collect::<Vec<_>>();
+    if flags.is_empty() {
+        name
+    } else {
+        format!("{name} [{}]", flags.join(", "))
+    }
+}
+
 fn subagent_rows(subagents: &[ChildView]) -> u16 {
     if subagents.is_empty() {
         return 0;
@@ -481,13 +511,14 @@ fn render_subagents(area: Rect, subagents: &[ChildView], buffer: &mut Buffer) {
             ("!", Color::Yellow)
         } else {
             (
-                subagent_state_symbol(subagent.execution),
-                subagent_state_color(subagent.execution),
+                subagent_state_symbol(subagent.info.execution),
+                subagent_state_color(subagent.info.execution),
             )
         };
         let prefix_width = UnicodeWidthStr::width(state_symbol).saturating_add(1);
         let available = usize::from(area.width).saturating_sub(prefix_width);
-        let name_width = UnicodeWidthStr::width(subagent.name.as_str());
+        let label = child_label(&subagent.info);
+        let name_width = UnicodeWidthStr::width(label.as_str());
         let metrics = subagent
             .session
             .as_ref()
@@ -502,9 +533,9 @@ fn render_subagents(area: Rect, subagents: &[ChildView], buffer: &mut Buffer) {
                 .saturating_add(UnicodeWidthStr::width(metrics.as_str()).saturating_add(2))
                 <= available;
         let name = if show_metrics {
-            subagent.name.clone()
+            label
         } else {
-            truncate_end(&subagent.name, available)
+            truncate_end(&label, available)
         };
         let mut spans = vec![
             Span::styled(
@@ -908,12 +939,13 @@ mod tests {
     fn child(name: String, execution: ChildExecution) -> ChildView {
         let identity = ash_core::SessionIdentity::root(SessionId::new()).child();
         ChildView {
-            identity,
-            name,
-            profile: "default".into(),
-            execution,
-            unread: false,
-            started: true,
+            info: Arc::new(ChildInfo {
+                identity,
+                name,
+                profile: "default".into(),
+                execution,
+                result: None,
+            }),
             session: Some(Arc::new(ash_core::SessionSnapshot {
                 identity,
                 title: None,
@@ -940,6 +972,28 @@ mod tests {
             continuation_columns = UnicodeWidthStr::width(cell.symbol()).saturating_sub(1);
         }
         text.trim_end().to_string()
+    }
+
+    #[test]
+    fn child_labels_are_formatted_from_business_state_in_the_tui() {
+        let mut agent = child("Ada".into(), ChildExecution::Idle);
+        let info = Arc::make_mut(&mut agent.info);
+        info.profile = "review".into();
+        info.result = Some(ash_core::ChildResult {
+            status: ExecutionStatus::Failed,
+            unread: true,
+        });
+        assert_eq!(child_label(info), "review Ada [failed, unread]");
+        info.execution = ChildExecution::Replacing;
+        assert_eq!(child_label(info), "review Ada [replacing]");
+        info.execution = ChildExecution::Running;
+        assert_eq!(child_label(info), "review Ada");
+        info.execution = ChildExecution::Idle;
+        info.result = Some(ash_core::ChildResult {
+            status: ExecutionStatus::Stopped,
+            unread: false,
+        });
+        assert_eq!(child_label(info), "review Ada");
     }
 
     fn status_text(width: u16, header: &str) -> String {
@@ -1207,8 +1261,8 @@ mod tests {
 
         render_subagents(Rect::new(0, 0, 38, 2), &agents, &mut buffer);
 
-        assert!(row_text(&buffer, 0).starts_with("○ idle"));
-        assert!(row_text(&buffer, 1).starts_with("● running"));
+        assert!(row_text(&buffer, 0).starts_with("○ default idle"));
+        assert!(row_text(&buffer, 1).starts_with("● default running"));
         assert!(!row_text(&buffer, 1).contains("very long task"));
     }
 
@@ -1218,9 +1272,9 @@ mod tests {
             "a_very_long_agent_name_that_would_hide_usage".to_string(),
             ChildExecution::Idle,
         );
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 54, 1));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 64, 1));
 
-        render_subagents(Rect::new(0, 0, 54, 1), &[agent], &mut buffer);
+        render_subagents(Rect::new(0, 0, 64, 1), &[agent], &mut buffer);
 
         let row = row_text(&buffer, 0);
         assert!(row.contains("a_very_long_agent_name_that_would_hide_usage"));
@@ -1254,14 +1308,17 @@ mod tests {
 
         render_subagents(Rect::new(0, 0, 80, 1), &[agent], &mut buffer);
 
-        assert_eq!(row_text(&buffer, 0), "● worker  150 / 40 · 80/s · 5 tools");
+        assert_eq!(
+            row_text(&buffer, 0),
+            "● default worker  150 / 40 · 80/s · 5 tools"
+        );
         assert!(buffer
             .cell((2, 0))
             .expect("name")
             .modifier
             .contains(Modifier::BOLD));
         assert!(buffer
-            .cell((10, 0))
+            .cell((18, 0))
             .expect("metrics")
             .modifier
             .contains(Modifier::DIM));

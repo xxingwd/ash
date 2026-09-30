@@ -1,6 +1,12 @@
 use std::sync::Arc;
 
-use crate::{SessionIdentity, SessionStats, TurnActivity, TurnId};
+use crate::{Conversation, SessionIdentity, SessionStats, TurnActivity, TurnId};
+
+#[derive(Debug, Clone)]
+pub struct SessionHistory {
+    pub conversation: Conversation,
+    pub snapshot: Arc<SessionSnapshot>,
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
@@ -95,13 +101,33 @@ pub enum CollaborationLifecycle {
 
 #[derive(Debug, Clone)]
 pub struct ChildView {
+    pub info: Arc<ChildInfo>,
+    pub session: Option<Arc<SessionSnapshot>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChildInfo {
     pub identity: SessionIdentity,
     pub name: String,
     pub profile: String,
     pub execution: ChildExecution,
+    pub result: Option<ChildResult>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChildResult {
+    pub status: ExecutionStatus,
     pub unread: bool,
-    pub started: bool,
-    pub session: Option<Arc<SessionSnapshot>>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStatus {
+    Stopped,
+    Failed,
+    Cancelled,
+    Truncated,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

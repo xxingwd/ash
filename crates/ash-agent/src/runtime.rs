@@ -22,11 +22,14 @@ impl Runtime {
     pub fn new(
         model: Arc<dyn ModelClient>,
         session_directory: impl Into<PathBuf>,
-        initialize: impl Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync + 'static,
+        initialize: impl Fn(&AgentConfig, SessionIdentity) -> Result<Agent, AshError>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self {
             model,
-            initialize: Arc::new(move |config, _| initialize(config)),
+            initialize: Arc::new(initialize),
             session_store: Arc::new(JsonlSessionStore::new(session_directory)),
         }
     }
@@ -59,14 +62,6 @@ impl Runtime {
 
     pub fn start(&self, config: &AgentConfig) -> Result<Session, AshError> {
         self.start_at(config, SessionIdentity::root(SessionId::new()))
-    }
-
-    pub fn start_child(
-        &self,
-        config: &AgentConfig,
-        parent: SessionIdentity,
-    ) -> Result<Session, AshError> {
-        self.start_at(config, parent.child())
     }
 
     pub fn start_at(
@@ -156,18 +151,6 @@ impl Runtime {
         Ok(sessions)
     }
 
-    /// List every session in one collaboration tree, root included.
-    ///
-    /// # Errors
-    ///
-    /// Returns `AshError` when the session store cannot be read.
-    pub async fn session_tree(
-        &self,
-        root_id: SessionId,
-    ) -> Result<Vec<SessionSummary>, ash_core::AshError> {
-        self.session_store.tree(root_id).await
-    }
-
     /// Delete personal JSONL records for a root and its children, including
     /// children whose root has no durable turns. Returns the removed file count.
     /// The collaboration layer must separately remove its coordination state.
@@ -199,7 +182,7 @@ impl Runtime {
         Arc::clone(&self.model)
     }
 
-    pub(crate) fn session_store_handle(&self) -> Arc<JsonlSessionStore> {
-        Arc::clone(&self.session_store)
+    pub(crate) fn session_store(&self) -> &JsonlSessionStore {
+        self.session_store.as_ref()
     }
 }

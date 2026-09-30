@@ -1,5 +1,5 @@
 use ash_agent::Session;
-use ash_core::{CancellationToken, SessionId, SessionIdentity, Turn, TurnResult};
+use ash_core::{CancellationToken, ExecutionStatus, SessionId, SessionIdentity, Turn, TurnResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -79,16 +79,6 @@ pub(crate) struct Delivery {
     pub sender: SessionId,
     pub receiver: SessionId,
     pub message: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionStatus {
-    Stopped,
-    Failed,
-    Cancelled,
-    Truncated,
-    Interrupted,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

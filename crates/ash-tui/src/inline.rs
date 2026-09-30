@@ -237,7 +237,7 @@ impl TerminalUi {
         self.title.update(
             state.session_title(),
             &project,
-            state.operation.shows_activity(),
+            state.activity_header().is_some(),
         )
     }
 
@@ -267,7 +267,7 @@ impl TerminalUi {
 }
 
 impl AppState {
-    pub const fn current_turn_id(&self) -> Option<TurnId> {
+    pub const fn displayed_turn_id(&self) -> Option<TurnId> {
         self.turn.id
     }
 

@@ -88,7 +88,7 @@ pub struct ReceivedMessage {
     pub sender: String,
     pub source: crate::MessageSource,
     pub message: String,
-    pub status: crate::ExecutionStatus,
+    pub status: ash_core::ExecutionStatus,
 }
 
 #[derive(Debug, Serialize)]

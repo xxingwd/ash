@@ -477,15 +477,22 @@ impl JsonlSessionStore {
     }
 
     pub(crate) async fn list_roots(&self) -> Result<Vec<SessionSummary>, ash_core::AshError> {
-        self.summaries(|identity| identity.is_root()).await
-    }
-
-    pub(crate) async fn tree(
-        &self,
-        root_id: SessionId,
-    ) -> Result<Vec<SessionSummary>, ash_core::AshError> {
-        self.summaries(|identity| identity.root_id() == root_id)
-            .await
+        let mut summaries = Vec::new();
+        for path in self.session_paths().await? {
+            let init = read_init(&path).await?;
+            if init.identity.is_root() {
+                summaries.push(SessionSummary {
+                    session_id: init.identity.id(),
+                    title: init.title,
+                    created_at: init
+                        .created_at
+                        .with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
+                });
+            }
+        }
+        Ok(summaries)
     }
 
     pub(crate) async fn delete_tree(
@@ -554,28 +561,6 @@ impl JsonlSessionStore {
         drop(lock);
         sync_directory(&self.directory).await?;
         Ok(())
-    }
-
-    async fn summaries(
-        &self,
-        includes: impl Fn(SessionIdentity) -> bool,
-    ) -> Result<Vec<SessionSummary>, ash_core::AshError> {
-        let mut summaries = Vec::new();
-        for path in self.session_paths().await? {
-            let init = read_init(&path).await?;
-            if includes(init.identity) {
-                summaries.push(SessionSummary {
-                    session_id: init.identity.id(),
-                    title: init.title,
-                    created_at: init
-                        .created_at
-                        .with_timezone(&Local)
-                        .format("%Y-%m-%d %H:%M")
-                        .to_string(),
-                });
-            }
-        }
-        Ok(summaries)
     }
 
     async fn session_paths(&self) -> Result<Vec<PathBuf>, ash_core::AshError> {
@@ -1358,14 +1343,6 @@ mod tests {
             ]
             .into()
         );
-        assert_eq!(
-            titles(store.tree(root.id()).await.unwrap()),
-            [
-                (root.id(), "root input".into()),
-                (child.id(), "child".into())
-            ]
-            .into()
-        );
     }
 
     #[tokio::test]
@@ -1464,7 +1441,6 @@ mod tests {
                 if expected == filename_id && actual == identity.id()
         ));
         assert!(store.list_roots().await.is_err());
-        assert!(store.tree(identity.root_id()).await.is_err());
         assert!(store
             .receipt_recorded(filename_id, "receipt")
             .await

@@ -3,8 +3,8 @@ use std::{collections::HashMap, fmt, path::PathBuf, sync::Arc, time::Duration};
 #[cfg(test)]
 use ash_core::SessionError;
 use ash_core::{
-    AshError, CollaborationLifecycle, Conversation, Input, SessionEvent, SessionId, SessionSummary,
-    SessionView, TurnId,
+    AshError, CollaborationLifecycle, Conversation, Input, SessionEvent, SessionHistory, SessionId,
+    SessionPhase, SessionSummary, SessionView, TurnId,
 };
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -16,7 +16,6 @@ use crate::{
     inline::{BlockStore, RenderPlan, StatusState, TerminalUi},
     input::InputState,
     menu::ComposerMenuState,
-    operation::{BackgroundAction, OperationState, SubmissionPolicy, TurnStartOutcome},
     picker::PickerState,
     slash_command::{self, ParsedInput, SlashCommand},
 };
@@ -126,11 +125,7 @@ pub enum UiEvent {
         session_id: SessionId,
         event: SessionEvent,
     },
-    SessionRecovered {
-        session_id: SessionId,
-        conversation: Conversation,
-        snapshot: Arc<ash_core::SessionSnapshot>,
-    },
+    SessionRecovered(SessionHistory),
     ConversationChanged {
         source: ViewSource,
         conversation: Conversation,
@@ -167,9 +162,26 @@ impl fmt::Debug for ViewSource {
 }
 
 #[derive(Default)]
-pub(crate) struct TurnView {
+pub(crate) struct TranscriptTurn {
     pub(crate) id: Option<TurnId>,
     pub(crate) committed_steps: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BackgroundAction {
+    ListModels,
+    SelectModel,
+    ListSessions,
+    Resume,
+    Fork,
+    Compact,
+    Undo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SubmissionPolicy {
+    Start,
+    Queue,
 }
 
 pub(crate) struct AppState {
@@ -177,12 +189,13 @@ pub(crate) struct AppState {
     source: Option<ViewSource>,
     pub(crate) view: Option<SessionView>,
     submission: Option<PendingSubmission>,
+    suppressed_turn: Option<TurnId>,
     pub(crate) protocol: String,
     pub(crate) model: String,
     pub(crate) provider: String,
     pub(crate) working_dir: PathBuf,
     pub(crate) input: InputState,
-    pub(crate) operation: OperationState,
+    pending_action: Option<BackgroundAction>,
     pub(crate) menu: ComposerMenuState,
     pub(crate) conversation: Conversation,
     pub(crate) inputs: HashMap<TurnId, String>,
@@ -190,7 +203,7 @@ pub(crate) struct AppState {
     pub(crate) tools_expanded: bool,
     pub(crate) scroll_top: Option<u16>,
     pub(crate) status: StatusState,
-    pub(crate) turn: TurnView,
+    pub(crate) turn: TranscriptTurn,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,7 +269,72 @@ impl AppState {
     }
 
     fn accepts_live_event(&self, turn_id: TurnId) -> bool {
-        self.current_turn_id() == Some(turn_id) && self.operation.accepts_live_output()
+        // Execution snapshots can advance before the transcript consumes its events.
+        self.displayed_turn_id() == Some(turn_id)
+            && self.suppressed_turn != Some(turn_id)
+            && !matches!(self.phase(), SessionPhase::Cancelling { turn_id: current, .. } if current == turn_id)
+    }
+
+    fn phase(&self) -> SessionPhase {
+        self.view
+            .as_ref()
+            .map_or(SessionPhase::Idle, |view| view.session.phase)
+    }
+
+    pub(crate) fn activity_header(&self) -> Option<&'static str> {
+        match self.phase() {
+            SessionPhase::Compacting => Some("Compacting"),
+            SessionPhase::Closing => Some("Closing"),
+            _ if self.pending_action == Some(BackgroundAction::Compact) => Some("Compacting"),
+            SessionPhase::Cancelling { .. } => Some("Interrupting"),
+            _ if self.suppressed_turn.is_some() => Some("Interrupting"),
+            SessionPhase::Running { .. } => Some("Working"),
+            _ if self.turn.id.is_some() => Some("Working"),
+            _ => None,
+        }
+    }
+
+    fn submission_policy(&self) -> Option<SubmissionPolicy> {
+        if self.pending_action.is_some() || self.suppressed_turn.is_some() {
+            return None;
+        }
+        match self.phase() {
+            SessionPhase::Idle
+                if self.turn.id.is_none()
+                    && self.inputs.is_empty()
+                    && self
+                        .view
+                        .as_ref()
+                        .is_none_or(|view| view.session.queued_turns == 0) =>
+            {
+                Some(SubmissionPolicy::Start)
+            }
+            SessionPhase::Idle | SessionPhase::Running { .. } => Some(SubmissionPolicy::Queue),
+            _ => None,
+        }
+    }
+
+    fn can_cancel(&self) -> bool {
+        self.submission_policy() == Some(SubmissionPolicy::Queue)
+            && (self.turn.id.is_some() || self.phase().current_turn().is_some())
+    }
+
+    fn begin_cancellation(&mut self) -> bool {
+        if !self.can_cancel() {
+            return false;
+        }
+        self.suppressed_turn = self
+            .phase()
+            .current_turn()
+            .map(|(id, _)| id)
+            .or(self.turn.id);
+        self.suppressed_turn.is_some()
+    }
+
+    fn finish_background(&mut self, action: BackgroundAction) {
+        if self.pending_action == Some(action) {
+            self.pending_action = None;
+        }
     }
 
     fn new(
@@ -270,12 +348,13 @@ impl AppState {
             source: None,
             view: None,
             submission: None,
+            suppressed_turn: None,
             protocol,
             model,
             provider: String::new(),
             working_dir,
             input: InputState::with_history(input_history),
-            operation: OperationState::default(),
+            pending_action: None,
             menu: ComposerMenuState::default(),
             conversation: Conversation::new(),
             inputs: HashMap::new(),
@@ -283,7 +362,7 @@ impl AppState {
             tools_expanded: false,
             scroll_top: None,
             status: StatusState::default(),
-            turn: TurnView::default(),
+            turn: TranscriptTurn::default(),
         }
     }
 
@@ -292,7 +371,8 @@ impl AppState {
         self.refresh_view();
         self.conversation = conversation;
         self.inputs.clear();
-        self.turn = TurnView::default();
+        self.turn = TranscriptTurn::default();
+        self.suppressed_turn = None;
     }
 
     fn change_conversation(
@@ -317,10 +397,11 @@ impl AppState {
             if let Some(collaboration) = &mut view.collaboration {
                 collaboration.agents.sort_by(|left, right| {
                     right
+                        .info
                         .execution
                         .is_active()
-                        .cmp(&left.execution.is_active())
-                        .then_with(|| left.name.cmp(&right.name))
+                        .cmp(&left.info.execution.is_active())
+                        .then_with(|| left.info.name.cmp(&right.info.name))
                 });
             }
             self.view = Some(view);
@@ -338,14 +419,14 @@ impl AppState {
     }
 
     fn needs_refresh(&self) -> bool {
-        self.operation.shows_activity()
+        self.activity_header().is_some()
             || self.view.as_ref().is_some_and(|view| {
                 view.session.phase.is_active()
                     || view.session.queued_turns > 0
                     || view.collaboration.as_ref().is_some_and(|collaboration| {
                         collaboration.lifecycle == CollaborationLifecycle::Closing
                             || collaboration.agents.iter().any(|agent| {
-                                agent.execution.is_active()
+                                agent.info.execution.is_active()
                                     || agent
                                         .session
                                         .as_ref()
@@ -361,6 +442,9 @@ impl AppState {
         snapshot: &ash_core::SessionSnapshot,
     ) -> RenderPlan {
         let active = snapshot.phase.current_turn().map(|(id, _)| id);
+        self.suppressed_turn = self.suppressed_turn.filter(|id| {
+            active == Some(*id) || self.phase().current_turn().map(|(id, _)| id) == Some(*id)
+        });
         if let Some(previous) = self.turn.id.filter(|id| Some(*id) != active) {
             let settled = conversation.turns().iter().any(|turn| turn.id == previous);
             if let Some(input) = self
@@ -374,8 +458,7 @@ impl AppState {
         self.inputs
             .retain(|id, _| !conversation.turns().iter().any(|turn| turn.id == *id));
         self.conversation = conversation;
-        self.turn = TurnView::default();
-        self.operation.complete_turn();
+        self.turn = TranscriptTurn::default();
         let mut plan = self.restore_session();
         if let Some(turn_id) = active {
             if let Some(input) = self.input(turn_id).map(str::to_string) {
@@ -385,9 +468,8 @@ impl AppState {
             } else {
                 self.track_turn(turn_id);
             }
-            self.operation.start_turn();
             if matches!(snapshot.phase, ash_core::SessionPhase::Cancelling { .. }) {
-                self.operation.begin_cancellation();
+                self.suppressed_turn = Some(turn_id);
             }
         }
         plan
@@ -402,6 +484,9 @@ impl AppState {
     }
 
     fn finish_turn(&mut self, turn_id: TurnId) -> Option<String> {
+        if self.suppressed_turn == Some(turn_id) {
+            self.suppressed_turn = None;
+        }
         self.inputs.remove(&turn_id)
     }
 
@@ -411,7 +496,7 @@ impl AppState {
         };
         !self.terminal_focused
             && self.submission.is_none()
-            && self.operation.accepts_live_output()
+            && self.suppressed_turn != Some(turn.id)
             && matches!(
                 turn.result,
                 ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn)
@@ -421,7 +506,8 @@ impl AppState {
     }
 
     fn finish_command_failure(&mut self) {
-        self.operation.finish();
+        self.pending_action = None;
+        self.suppressed_turn = None;
         self.menu.close_picker();
     }
 
@@ -445,8 +531,7 @@ impl AppState {
 
     fn apply(&mut self, terminal: &mut TerminalUi, plan: RenderPlan) -> std::io::Result<()> {
         self.sync_menu();
-        self.status
-            .set_active(self.operation.activity_view().is_active());
+        self.status.set_active(self.activity_header().is_some());
         terminal.apply_plan(self, plan)
     }
 
@@ -520,7 +605,7 @@ impl App {
 
         loop {
             refresh.sync(
-                state.operation.shows_activity(),
+                state.activity_header().is_some(),
                 state.needs_refresh(),
                 Instant::now(),
             );
@@ -576,9 +661,7 @@ fn handle_ui_event(
 ) -> anyhow::Result<LoopAction> {
     match event {
         UiEvent::ModelsListed { models } => {
-            state
-                .operation
-                .finish_background(BackgroundAction::ListModels);
+            state.finish_background(BackgroundAction::ListModels);
             state.menu =
                 crate::menu::ComposerMenuState::Models(crate::picker::SearchPicker::new(models));
             state.apply(terminal, RenderPlan::Redraw)?;
@@ -589,9 +672,7 @@ fn handle_ui_event(
             provider,
             protocol,
         } => {
-            state
-                .operation
-                .finish_background(BackgroundAction::SelectModel);
+            state.finish_background(BackgroundAction::SelectModel);
             state.model = model;
             state.provider = provider;
             state.protocol = protocol;
@@ -613,17 +694,15 @@ fn handle_ui_event(
             }
             handle_session_event(state, terminal, event)
         }
-        UiEvent::SessionRecovered {
-            session_id,
-            conversation,
-            snapshot,
-        } if state.session_id() == Some(session_id) => {
+        UiEvent::SessionRecovered(history)
+            if state.session_id() == Some(history.snapshot.identity.id()) =>
+        {
             state.refresh_view();
-            let plan = state.recover_session(conversation, &snapshot);
+            let plan = state.recover_session(history.conversation, &history.snapshot);
             state.apply(terminal, plan)?;
             Ok(LoopAction::Continue)
         }
-        UiEvent::Session { .. } | UiEvent::SessionRecovered { .. } => Ok(LoopAction::Continue),
+        UiEvent::Session { .. } | UiEvent::SessionRecovered(_) => Ok(LoopAction::Continue),
         UiEvent::CommandFailed(error) => {
             state.finish_command_failure();
             let plan = state.error(&error).merge(RenderPlan::Redraw);
@@ -641,7 +720,7 @@ fn handle_ui_event(
         } => {
             state.refresh_view();
             state.conversation = conversation;
-            state.operation.finish();
+            state.pending_action = None;
             let effect = if changed {
                 state.restore_session()
             } else {
@@ -658,7 +737,7 @@ fn handle_ui_event(
         } => {
             let effect = state.change_conversation(source, conversation);
             state.menu.close_picker();
-            state.operation.finish();
+            state.pending_action = None;
             if let Some(input) = input {
                 state.input.set_text(input.text());
             }
@@ -666,9 +745,7 @@ fn handle_ui_event(
             Ok(LoopAction::Continue)
         }
         UiEvent::SessionsListed { sessions } => {
-            state
-                .operation
-                .finish_background(BackgroundAction::ListSessions);
+            state.finish_background(BackgroundAction::ListSessions);
             let effect = if sessions.is_empty() {
                 state.command_output("No saved chats are available to resume.")
             } else {
@@ -699,7 +776,7 @@ fn handle_session_event(
 #[allow(clippy::too_many_lines)]
 fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, LoopAction) {
     match event {
-        SessionEvent::Retrying { turn_id } if state.current_turn_id() == Some(turn_id) => {
+        SessionEvent::Retrying { turn_id } if state.displayed_turn_id() == Some(turn_id) => {
             (state.reset_response(), LoopAction::Continue)
         }
         SessionEvent::Started(turn_id) => {
@@ -712,12 +789,13 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
                 return (RenderPlan::None, LoopAction::Continue);
             }
             if state
-                .current_turn_id()
+                .displayed_turn_id()
                 .is_some_and(|current| current != turn_id)
             {
                 return (RenderPlan::None, LoopAction::Continue);
             }
-            let input_effect = if state.current_turn_id().is_none() {
+            let already_tracked = state.displayed_turn_id() == Some(turn_id);
+            let input_effect = if !already_tracked {
                 state
                     .input(turn_id)
                     .map(str::to_string)
@@ -729,11 +807,11 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             };
             state.track_turn(turn_id);
             state.turn.committed_steps = 0;
-            let start = state.operation.turn_started();
             let effect = RenderPlan::Redraw.merge(input_effect);
-            let action = match start {
-                TurnStartOutcome::StartedTurn => LoopAction::ResetTimers,
-                TurnStartOutcome::TurnAlreadyTracked => LoopAction::Continue,
+            let action = if already_tracked {
+                LoopAction::Continue
+            } else {
+                LoopAction::ResetTimers
             };
             (effect, action)
         }
@@ -779,7 +857,6 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
                 return (RenderPlan::None, LoopAction::Continue);
             }
             state.track_turn(turn.id);
-            state.operation.complete_turn();
             state.finish_turn(turn.id);
             let compacted = summary.is_some();
             state.conversation.push(Arc::clone(&turn), summary);
@@ -793,7 +870,6 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
         SessionEvent::Discarded { turn_id, error } if state.owns_turn(turn_id) => {
             let input = state.finish_turn(turn_id);
             let has_committed_steps = state.turn.committed_steps > 0;
-            state.operation.complete_turn();
             if !has_committed_steps {
                 if let Some(input) = input {
                     state.input.restore_submission(input);
@@ -893,7 +969,7 @@ async fn handle_key(
         }
         KeyCode::Enter => return submit_input(state, terminal, commands).await,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            match ctrl_c_action(state.input.is_empty(), state.operation.can_cancel()) {
+            match ctrl_c_action(state.input.is_empty(), state.can_cancel()) {
                 CtrlCAction::ClearInput => state.input.clear(),
                 CtrlCAction::CancelTurn => {
                     // A running turn treats Ctrl+C as a cancellation request
@@ -989,7 +1065,7 @@ async fn handle_picker_key(
         }
         PickerAction::Confirm((background, command)) => {
             state.menu.close_picker();
-            state.operation.start_background(background);
+            state.pending_action = Some(background);
             Some(command)
         }
     };
@@ -1124,7 +1200,7 @@ fn handle_completion_key(
 }
 
 fn is_cancel_key(state: &AppState, key: &KeyEvent) -> bool {
-    state.operation.can_cancel()
+    state.can_cancel()
         && key.code == KeyCode::Esc
         && key.kind == KeyEventKind::Press
         && key.modifiers.is_empty()
@@ -1156,8 +1232,9 @@ async fn cancel_turn(
     terminal: &mut TerminalUi,
     commands: &tokio::sync::mpsc::Sender<UiCommand>,
 ) -> anyhow::Result<LoopAction> {
+    state.refresh_view();
     state.prepare_cancellation();
-    if !state.operation.begin_cancellation() {
+    if !state.begin_cancellation() {
         return Ok(LoopAction::Continue);
     }
     state.render(terminal)?;
@@ -1176,7 +1253,7 @@ async fn submit_input(
     if state.submission.is_some() {
         return Ok(LoopAction::Continue);
     }
-    let Some(policy) = state.operation.submission_policy() else {
+    let Some(policy) = state.submission_policy() else {
         return Ok(LoopAction::Continue);
     };
     let parsed = slash_command::parse(state.input.text());
@@ -1229,7 +1306,6 @@ fn finish_submission(
             state.queue_input(turn_id, input.clone());
             let (effect, action) = match policy {
                 SubmissionPolicy::Start => {
-                    state.operation.start_turn();
                     let draft = std::mem::take(&mut state.input);
                     let effect = state.commit_input(turn_id, &input);
                     state.input = draft;
@@ -1275,9 +1351,7 @@ async fn run_command(
     let mut effect = RenderPlan::Redraw;
     let outgoing = match command {
         SlashCommand::Model => {
-            state
-                .operation
-                .start_background(BackgroundAction::ListModels);
+            state.pending_action = Some(BackgroundAction::ListModels);
             Some(UiCommand::ListModels)
         }
         SlashCommand::New | SlashCommand::Clear => {
@@ -1285,13 +1359,11 @@ async fn run_command(
             Some(UiCommand::NewSession)
         }
         SlashCommand::Resume => {
-            state
-                .operation
-                .start_background(BackgroundAction::ListSessions);
+            state.pending_action = Some(BackgroundAction::ListSessions);
             Some(UiCommand::ListSessions)
         }
         SlashCommand::Undo => {
-            state.operation.start_background(BackgroundAction::Undo);
+            state.pending_action = Some(BackgroundAction::Undo);
             Some(UiCommand::Undo)
         }
         SlashCommand::Fork => {
@@ -1316,7 +1388,7 @@ async fn run_command(
         }
         SlashCommand::Compact => {
             state.refresh_view();
-            state.operation.start_background(BackgroundAction::Compact);
+            state.pending_action = Some(BackgroundAction::Compact);
             Some(UiCommand::Compact)
         }
         SlashCommand::Status => {
@@ -1387,6 +1459,150 @@ mod tests {
             "mock".to_string(),
             PathBuf::from("/tmp/ash"),
         )
+    }
+
+    #[test]
+    fn snapshot_phase_drives_controls_before_any_execution_event() {
+        let identity = ash_core::SessionIdentity::root(SessionId::new());
+        let mut state = test_state();
+        let id = TurnId::new();
+        for (phase, header, policy) in [
+            (
+                SessionPhase::Running {
+                    turn_id: id,
+                    activity: Default::default(),
+                },
+                Some("Working"),
+                Some(SubmissionPolicy::Queue),
+            ),
+            (
+                SessionPhase::Cancelling {
+                    turn_id: id,
+                    activity: Default::default(),
+                },
+                Some("Interrupting"),
+                None,
+            ),
+            (SessionPhase::Compacting, Some("Compacting"), None),
+            (SessionPhase::Closing, Some("Closing"), None),
+            (SessionPhase::Closed, None, None),
+            (SessionPhase::Idle, None, Some(SubmissionPolicy::Start)),
+        ] {
+            let mut session = snapshot(identity);
+            session.phase = phase;
+            state.view = Some(SessionView {
+                session: Arc::new(session),
+                collaboration: None,
+            });
+            assert_eq!(state.activity_header(), header);
+            assert_eq!(state.submission_policy(), policy);
+            assert_eq!(
+                state.can_cancel(),
+                matches!(phase, SessionPhase::Running { .. })
+            );
+            assert_eq!(state.displayed_turn_id(), None);
+        }
+    }
+
+    #[test]
+    fn cancellation_before_the_start_event_still_suppresses_late_preview() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        let mut session = snapshot(ash_core::SessionIdentity::root(SessionId::new()));
+        session.phase = SessionPhase::Running {
+            turn_id: id,
+            activity: Default::default(),
+        };
+        state.view = Some(SessionView {
+            session: Arc::new(session),
+            collaboration: None,
+        });
+        state.queue_input(id, "task".into());
+        assert!(state.begin_cancellation());
+        Arc::make_mut(&mut state.view.as_mut().unwrap().session).phase = SessionPhase::Idle;
+        update_session(&mut state, SessionEvent::Started(id));
+        assert_eq!(state.suppressed_turn, Some(id));
+        let blocks = state.blocks.pending().len();
+        let (plan, _) = update_session(
+            &mut state,
+            SessionEvent::Text {
+                turn_id: id,
+                text: "late".into(),
+            },
+        );
+        assert_eq!(plan, RenderPlan::None);
+        assert_eq!(state.blocks.pending().len(), blocks);
+        update_session(
+            &mut state,
+            SessionEvent::Finished {
+                turn: settled_turn(id, "task"),
+                summary: None,
+            },
+        );
+        assert_eq!(state.suppressed_turn, None);
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
+    }
+
+    #[test]
+    fn a_settled_snapshot_does_not_drop_the_remaining_streamed_body() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        state.view = Some(SessionView {
+            session: Arc::new(snapshot(ash_core::SessionIdentity::root(SessionId::new()))),
+            collaboration: None,
+        });
+        state.queue_input(id, "task".into());
+        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Text {
+                turn_id: id,
+                text: "answer".into(),
+            },
+        );
+        assert!(state
+            .blocks
+            .pending()
+            .iter()
+            .any(crate::live_block::LiveBlock::is_streaming_assistant));
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Queue));
+    }
+
+    #[test]
+    fn queued_work_does_not_start_a_second_rendered_turn() {
+        let mut state = test_state();
+        let mut session = snapshot(ash_core::SessionIdentity::root(SessionId::new()));
+        session.queued_turns = 1;
+        state.view = Some(SessionView {
+            session: Arc::new(session),
+            collaboration: None,
+        });
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Queue));
+        let (commands, _receiver) = tokio::sync::mpsc::channel(1);
+        state.submission = Some(
+            PendingSubmission::send(&commands, "next".into(), SubmissionPolicy::Queue).unwrap(),
+        );
+        finish_submission(&mut state, Ok(TurnId::new()));
+        assert_eq!(state.displayed_turn_id(), None);
+        assert!(state.blocks.pending().is_empty());
+    }
+
+    #[test]
+    fn completion_preserves_a_pending_command_until_its_reply() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        state.track_turn(id);
+        state.pending_action = Some(BackgroundAction::ListSessions);
+        update_session(
+            &mut state,
+            SessionEvent::Finished {
+                turn: settled_turn(id, "task"),
+                summary: None,
+            },
+        );
+        assert_eq!(state.submission_policy(), None);
+        state.finish_background(BackgroundAction::ListSessions);
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
     }
 
     #[test]
@@ -1680,7 +1896,6 @@ mod tests {
     fn retry_discards_only_the_uncommitted_response_preview() {
         let mut state = test_state();
         let turn_id = TurnId::new();
-        state.operation.start_turn();
         state.commit_input(turn_id, "hello");
         state.thinking("old thought");
         state.text("old answer");
@@ -1697,7 +1912,7 @@ mod tests {
             .pending()
             .iter()
             .any(crate::live_block::LiveBlock::is_streaming_assistant));
-        assert_eq!(state.current_turn_id(), Some(turn_id));
+        assert_eq!(state.displayed_turn_id(), Some(turn_id));
         state.text("new answer");
         assert_eq!(state.blocks.pending().len(), 2);
     }
@@ -1706,10 +1921,10 @@ mod tests {
     fn derives_terminal_view_from_one_app_state() {
         let mut state = test_state();
         state.input.set_text("/");
-        state.operation.start_turn();
+        state.track_turn(TurnId::new());
 
         state.sync_menu();
-        assert!(state.operation.activity_view().is_active());
+        assert!(state.activity_header().is_some());
         let crate::menu::MenuView::Commands { items, .. } = state.menu.view() else {
             panic!("expected command completions");
         };
@@ -1719,27 +1934,31 @@ mod tests {
     #[test]
     fn cancellation_finishes_when_the_turn_finishes() {
         let mut state = test_state();
-        state.operation.start_turn();
-        assert!(state.operation.begin_cancellation());
+        let id = TurnId::new();
+        state.track_turn(id);
+        assert!(state.begin_cancellation());
 
-        state.operation.complete_turn();
-        assert!(!state.operation.is_busy());
+        update_session(
+            &mut state,
+            SessionEvent::Finished {
+                turn: settled_turn(id, "task"),
+                summary: None,
+            },
+        );
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
         assert!(state.input.is_empty());
     }
 
     #[test]
-    fn command_failure_releases_a_cancelling_operation() {
+    fn failed_cancellation_releases_the_request_and_preserves_the_live_turn() {
         let mut state = test_state();
-        state.operation.start_turn();
-        assert!(state.operation.begin_cancellation());
+        state.track_turn(TurnId::new());
+        assert!(state.begin_cancellation());
 
         state.finish_command_failure();
 
-        assert!(!state.operation.is_busy());
-        assert_eq!(
-            state.operation.submission_policy(),
-            Some(SubmissionPolicy::Start)
-        );
+        assert_eq!(state.suppressed_turn, None);
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Queue));
     }
 
     #[test]
@@ -1751,25 +1970,27 @@ mod tests {
             collaboration: Some(ash_core::CollaborationView {
                 lifecycle: CollaborationLifecycle::Open,
                 agents: vec![ash_core::ChildView {
-                    identity: root.child(),
-                    name: "worker".into(),
-                    profile: "default".into(),
-                    execution: ash_core::ChildExecution::Running,
-                    unread: false,
-                    started: true,
+                    info: Arc::new(ash_core::ChildInfo {
+                        identity: root.child(),
+                        name: "worker".into(),
+                        profile: "default".into(),
+                        execution: ash_core::ChildExecution::Running,
+                        result: None,
+                    }),
                     session: None,
                 }],
             }),
         };
         state.view = Some(view.clone());
-        assert!(!state.operation.is_busy());
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
         assert!(state.needs_refresh());
         // Execution remains active while the child turn is settled but its result is saving.
         view.collaboration.as_mut().unwrap().agents[0].session =
             Some(Arc::new(snapshot(root.child())));
         state.view = Some(view.clone());
         assert!(state.needs_refresh());
-        view.collaboration.as_mut().unwrap().agents[0].execution = ash_core::ChildExecution::Idle;
+        Arc::make_mut(&mut view.collaboration.as_mut().unwrap().agents[0].info).execution =
+            ash_core::ChildExecution::Idle;
         state.view = Some(view);
         assert!(!state.needs_refresh());
     }
@@ -1786,12 +2007,13 @@ mod tests {
                 collaboration: Some(ash_core::CollaborationView {
                     lifecycle: CollaborationLifecycle::Open,
                     agents: vec![ash_core::ChildView {
-                        identity: identity.child(),
-                        name: name.into(),
-                        profile: "default".into(),
-                        execution: ash_core::ChildExecution::Idle,
-                        unread: false,
-                        started: true,
+                        info: Arc::new(ash_core::ChildInfo {
+                            identity: identity.child(),
+                            name: name.into(),
+                            profile: "default".into(),
+                            execution: ash_core::ChildExecution::Idle,
+                            result: None,
+                        }),
                         session: None,
                     }],
                 }),
@@ -1812,8 +2034,8 @@ mod tests {
             .unwrap()
             .agents;
         assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].identity.parent_id(), Some(second.id()));
-        assert_eq!(agents[0].name, "second");
+        assert_eq!(agents[0].info.identity.parent_id(), Some(second.id()));
+        assert_eq!(agents[0].info.name, "second");
     }
 
     #[test]
@@ -1850,7 +2072,7 @@ mod tests {
             conversation,
             &snapshot(ash_core::SessionIdentity::root(SessionId::new())),
         );
-        assert!(!state.operation.is_busy());
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
         for event in [
             SessionEvent::Started(turn.id),
             SessionEvent::Finished {
@@ -1862,7 +2084,7 @@ mod tests {
             assert_eq!(plan, RenderPlan::None);
         }
         assert_eq!(state.conversation.turns().len(), 1);
-        assert!(!state.operation.is_busy());
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
     }
 
     #[test]
@@ -1903,7 +2125,7 @@ mod tests {
         state.recover_session(Conversation::new(), &history_snapshot);
         assert_eq!(state.input.text(), "next draft");
         assert_eq!(state.input.cursor(), cursor);
-        assert_eq!(state.current_turn_id(), Some(turn.id));
+        assert_eq!(state.displayed_turn_id(), Some(turn.id));
         update_session(
             &mut state,
             SessionEvent::Finished {
@@ -1912,7 +2134,7 @@ mod tests {
             },
         );
         assert_eq!(state.conversation.turns().len(), 1);
-        assert!(!state.operation.is_busy());
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
     }
 
     fn settled_turn(id: TurnId, input: &str) -> Arc<ash_core::Turn> {
@@ -1935,7 +2157,6 @@ mod tests {
         };
         state.queue_input(id, "task".into());
         state.track_turn(id);
-        state.operation.start_turn();
         assert!(!state.should_notify_completion(&event));
         state.terminal_focused = false;
         assert!(state.should_notify_completion(&event));
@@ -1966,9 +2187,9 @@ mod tests {
                 summary: None,
             }));
         }
-        state.operation.begin_cancellation();
+        state.begin_cancellation();
         assert!(!state.should_notify_completion(&event));
-        state.operation.start_turn();
+        state.suppressed_turn = None;
         assert!(!state.should_notify_completion(&SessionEvent::Finished {
             turn: settled_turn(next, "stale"),
             summary: None,
@@ -1986,7 +2207,6 @@ mod tests {
         let tracked = TurnId::new();
         let stale = TurnId::new();
         state.track_turn(tracked);
-        state.operation.start_turn();
         let blocks = state.blocks.pending().len();
 
         let (plan, action) = update_session(
@@ -2176,8 +2396,6 @@ mod tests {
         let id = TurnId::new();
         state.queue_input(id, "retry this".to_string());
         state.track_turn(id);
-        state.operation.start_turn();
-
         let (plan, action) = update_session(
             &mut state,
             SessionEvent::Discarded {
@@ -2189,13 +2407,13 @@ mod tests {
         assert_eq!(action, LoopAction::Continue);
         assert_eq!(plan, RenderPlan::Rebuild.merge(RenderPlan::Commit));
         assert_eq!(state.input.text(), "retry this");
-        assert!(!state.operation.is_busy());
+        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
     }
 
     #[test]
     fn escape_cancels_a_running_turn_even_with_a_draft() {
         let mut state = test_state();
-        state.operation.start_turn();
+        state.track_turn(TurnId::new());
         state.input.set_text("keep this draft");
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
 
@@ -2218,10 +2436,10 @@ mod tests {
     #[test]
     fn unavailable_input_is_blocked_without_changing_the_draft() {
         let mut state = test_state();
-        state.operation.start_turn();
+        state.track_turn(TurnId::new());
         state.input.set_text("/new");
 
-        let policy = state.operation.submission_policy().unwrap();
+        let policy = state.submission_policy().unwrap();
         let parsed = slash_command::parse(state.input.text());
         assert!(submission_is_blocked(policy, &parsed));
         assert_eq!(state.input.text(), "/new");
@@ -2238,8 +2456,8 @@ mod tests {
         let parsed = slash_command::parse("/exit");
         assert!(!submission_is_blocked(policy, &parsed));
 
-        assert!(state.operation.begin_cancellation());
-        assert_eq!(state.operation.submission_policy(), None);
+        assert!(state.begin_cancellation());
+        assert_eq!(state.submission_policy(), None);
         assert_eq!(state.input.text(), "/new");
     }
 

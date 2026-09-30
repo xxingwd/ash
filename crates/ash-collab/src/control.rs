@@ -1,9 +1,9 @@
 use crate::{api::*, names, state::*, store};
-use ash_agent::{Agent, AgentConfig, Runtime, Session};
+use ash_agent::{AgentConfig, Runtime, Session};
 use ash_core::{
-    define_tool_with_timeout, with_tool_instructions, CancellationToken, ChildExecution, ChildView,
-    CollaborationLifecycle, CollaborationView, SessionId, SessionIdentity, SessionView, Tool,
-    ToolContext, ToolError, ToolOutput, ToolTimeout,
+    define_tool_with_timeout, with_tool_instructions, CancellationToken, ChildExecution, ChildInfo,
+    ChildResult, ChildView, CollaborationLifecycle, CollaborationView, ExecutionStatus, SessionId,
+    SessionIdentity, SessionView, Tool, ToolContext, ToolError, ToolOutput, ToolTimeout,
 };
 use serde_json::{json, Value};
 use std::{
@@ -25,13 +25,13 @@ struct ControlInner {
     runtime: Runtime,
     definitions: BTreeMap<String, AgentConfig>,
     roots: RwLock<BTreeMap<SessionId, Arc<Root>>>,
-    views: RwLock<BTreeMap<SessionId, Arc<Directory>>>,
 }
 
 struct Root {
     id: SessionId,
     state: Mutex<RootState>,
     updates: Notify,
+    directory: RwLock<Option<Arc<Directory>>>,
 }
 
 enum RootState {
@@ -47,6 +47,7 @@ impl Root {
             id,
             state: Mutex::new(RootState::Unloaded),
             updates: Notify::new(),
+            directory: RwLock::new(None),
         }
     }
 
@@ -57,21 +58,46 @@ impl Root {
         })
         .map_err(|_| store::error("collaboration is not loaded or has closed"))
     }
+
+    fn publish(&self, tree: &Tree) {
+        let directory = Directory {
+            lifecycle: tree.lifecycle,
+            agents: tree
+                .nodes
+                .values()
+                .map(|node| {
+                    (
+                        Arc::new(ChildInfo {
+                            identity: node.identity,
+                            name: node.name.clone(),
+                            profile: node.profile.clone(),
+                            execution: match &node.line.execution {
+                                Some(active) if active.replacement.is_some() => {
+                                    ChildExecution::Replacing
+                                }
+                                Some(_) => ChildExecution::Running,
+                                None => ChildExecution::Idle,
+                            },
+                            result: node.line.result.get().map(|result| ChildResult {
+                                status: result.status,
+                                unread: node.line.result.is_unread(),
+                            }),
+                        }),
+                        node.session.clone(),
+                    )
+                })
+                .collect(),
+        };
+        *self
+            .directory
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(directory));
+    }
 }
 
 struct Directory {
     lifecycle: CollaborationLifecycle,
-    agents: Vec<ChildEntry>,
-}
-
-struct ChildEntry {
-    identity: SessionIdentity,
-    name: String,
-    profile: String,
-    execution: ChildExecution,
-    unread: bool,
-    started: bool,
-    session: Option<Session>,
+    agents: Vec<(Arc<ChildInfo>, Option<Session>)>,
 }
 
 impl WeakControl {
@@ -172,11 +198,11 @@ impl AgentControl {
             }
             Err(error @ store::SaveError::Published(_)) => {
                 tree.lifecycle = Lifecycle::Unavailable;
-                self.publish(root, tree);
+                handle.publish(tree);
                 return Err(store::error(format!("{error}; agent retained and collaboration paused. Inspect list and restore before submitting more work; do not recreate it.", error = ToolError::from(error))));
             }
         }
-        self.publish(root, tree);
+        handle.publish(tree);
         let mut start_error = None;
         if let Some(message) = args.prompt {
             if let Err(error) = self
@@ -226,15 +252,16 @@ impl AgentControl {
         let control = self.clone();
         run_command(async move { control.remove_inner(context, args).await }).await
     }
-    pub fn new(runtime: Runtime, definitions: Vec<Agent>) -> Result<Self, ToolError> {
+    pub fn new(runtime: Runtime, definitions: Vec<AgentConfig>) -> Result<Self, ToolError> {
         let mut catalog = BTreeMap::new();
         for definition in definitions {
             let name = definition
-                .profile()
+                .profile
+                .as_ref()
                 .ok_or_else(|| store::error("definition requires a profile"))?
                 .name()
                 .to_string();
-            if catalog.insert(name.clone(), definition.config()).is_some() {
+            if catalog.insert(name.clone(), definition).is_some() {
                 return Err(store::error(format!("duplicate profile: {name}")));
             }
         }
@@ -250,7 +277,9 @@ impl AgentControl {
                 let runtime = runtime.with_initializer(move |config, identity| {
                     let agent = base.initialize(config, identity)?;
                     if identity.is_root() {
-                        Ok(weak.upgrade()?.install_root(agent)?)
+                        Ok(agent
+                            .restrict_tools(COLLAB_TOOLS)
+                            .installing_tools(weak.upgrade()?.tools()?)?)
                     } else {
                         Ok(agent.restrict_tools(COLLAB_TOOLS))
                     }
@@ -259,7 +288,6 @@ impl AgentControl {
                     runtime,
                     definitions: catalog,
                     roots: RwLock::new(BTreeMap::new()),
-                    views: RwLock::new(BTreeMap::new()),
                 }
             }),
         })
@@ -278,11 +306,6 @@ impl AgentControl {
     }
     fn directory(&self) -> PathBuf {
         self.inner.runtime.session_directory()
-    }
-
-    pub fn install_root(&self, base: Agent) -> Result<Agent, ToolError> {
-        base.restrict_tools(COLLAB_TOOLS)
-            .installing_tools(self.tools()?)
     }
 
     fn definition(&self, name: &str) -> Result<&AgentConfig, ToolError> {
@@ -450,7 +473,7 @@ impl AgentControl {
                     RootState::Closed => return Err(store::error("collaboration has closed")),
                     RootState::Unloaded => {}
                 }
-                *state = RootState::Loaded(control.load_tree(id).await?);
+                *state = RootState::Loaded(control.load_tree(&initializing).await?);
                 Ok(())
             })
             .await?;
@@ -458,7 +481,8 @@ impl AgentControl {
         Ok(root)
     }
 
-    async fn load_tree(&self, root: SessionId) -> Result<Tree, ToolError> {
+    async fn load_tree(&self, handle: &Root) -> Result<Tree, ToolError> {
+        let root = handle.id;
         let mut tree = store::load(&self.directory(), root)
             .await?
             .unwrap_or_default();
@@ -503,7 +527,7 @@ impl AgentControl {
             }
             return Err(error);
         }
-        self.publish(root, &tree);
+        handle.publish(&tree);
         Ok(tree)
     }
 
@@ -569,7 +593,7 @@ impl AgentControl {
             Ok(())
         }
         .await;
-        self.publish(identity.root_id(), tree);
+        handle.publish(tree);
         result
     }
 
@@ -613,7 +637,7 @@ impl AgentControl {
                 return Err(error);
             }
             cancellation.cancel();
-            self.publish(root, tree);
+            handle.publish(tree);
             action = "replacement_accepted";
         } else {
             if tree.line(&target).result.is_unread() {
@@ -689,7 +713,7 @@ impl AgentControl {
                     tree.lifecycle = Lifecycle::Unavailable;
                 }
                 tree.nodes.insert(args.agent_id, node);
-                self.publish(root, tree);
+                handle.publish(tree);
                 return Err(match recovery_failure {
                     Some(failure) => store::error(format!(
                         "{error}; child restore failed: {failure}; collaboration paused"
@@ -699,14 +723,14 @@ impl AgentControl {
             }
             Err(error @ store::SaveError::Published(_)) => {
                 tree.lifecycle = Lifecycle::Unavailable;
-                self.publish(root, tree);
+                handle.publish(tree);
                 return Err(store::error(format!(
                     "{error}; agent removal is published but durability is uncertain. Restore collaboration before submitting more work",
                     error = ToolError::from(error)
                 )));
             }
         }
-        self.publish(root, tree);
+        handle.publish(tree);
         self.inner
             .runtime
             .delete_child_session(node.identity)
@@ -768,7 +792,7 @@ impl AgentControl {
                         active.cancellation.cancel();
                     }
                 }
-                self.publish(root, tree);
+                handle.publish(tree);
                 let weak = self.downgrade();
                 let weak_root = Arc::downgrade(handle);
                 let sender = delivery.receiver;
@@ -845,7 +869,7 @@ impl AgentControl {
                 tracing::error!(%error, "collaboration stopped");
             }
             if tree.line(&target).execution.is_none() {
-                self.publish(root, tree);
+                handle.publish(tree);
             }
             handle.updates.notify_waiters();
         })
@@ -862,7 +886,7 @@ impl AgentControl {
         line.execution = None;
         line.result = LastResult::Unread(completion);
         let result = store::save(&self.directory(), handle.id, tree).await;
-        self.publish(handle.id, tree);
+        handle.publish(tree);
         handle.updates.notify_waiters();
         result
     }
@@ -955,7 +979,7 @@ impl AgentControl {
                 tree.line_mut(&target).result = previous;
                 return Err(error);
             }
-            self.publish(context.identity.root_id(), tree);
+            root.publish(tree);
         }
         Ok(())
     }
@@ -1006,34 +1030,6 @@ impl AgentControl {
         })
     }
 
-    fn publish(&self, root: SessionId, tree: &Tree) {
-        let directory = Directory {
-            lifecycle: tree.lifecycle,
-            agents: tree
-                .nodes
-                .values()
-                .map(|node| ChildEntry {
-                    identity: node.identity,
-                    name: label(node),
-                    profile: node.profile.clone(),
-                    execution: match &node.line.execution {
-                        Some(active) if active.replacement.is_some() => ChildExecution::Replacing,
-                        Some(_) => ChildExecution::Running,
-                        None => ChildExecution::Idle,
-                    },
-                    unread: node.line.result.is_unread(),
-                    started: node.started,
-                    session: node.session.clone(),
-                })
-                .collect(),
-        };
-        self.inner
-            .views
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(root, Arc::new(directory));
-    }
-
     /// Read display state without loading a tree or taking its persistence lock.
     #[must_use]
     pub fn view(&self, session: &Session) -> SessionView {
@@ -1049,14 +1045,9 @@ impl AgentControl {
                 agents: directory
                     .agents
                     .iter()
-                    .map(|entry| ChildView {
-                        identity: entry.identity,
-                        name: entry.name.clone(),
-                        profile: entry.profile.clone(),
-                        execution: entry.execution,
-                        unread: entry.unread,
-                        started: entry.started,
-                        session: entry.session.as_ref().map(Session::snapshot),
+                    .map(|(info, session)| ChildView {
+                        info: Arc::clone(info),
+                        session: session.as_ref().map(Session::snapshot),
                     })
                     .collect(),
             }),
@@ -1076,23 +1067,24 @@ impl AgentControl {
         let entry = directory
             .agents
             .iter()
-            .find(|entry| {
-                entry.identity.id() == child && entry.identity.parent_id() == Some(parent.id())
+            .find(|(info, _)| {
+                info.identity.id() == child && info.identity.parent_id() == Some(parent.id())
             })
             .ok_or_else(|| store::error("session is not a loaded direct child"))?;
         entry
-            .session
+            .1
             .clone()
             .ok_or_else(|| store::error("child session is unavailable"))
     }
 
     fn read_directory(&self, root: SessionId) -> Option<Arc<Directory>> {
-        self.inner
-            .views
+        let handle = self.loaded_root(root)?;
+        let directory = handle
+            .directory
             .read()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&root)
-            .cloned()
+            .clone();
+        directory
     }
 
     pub async fn close(&self, root: SessionId) -> Result<(), ToolError> {
@@ -1125,7 +1117,7 @@ impl AgentControl {
                     active.cancellation.cancel();
                 }
             }
-            self.publish(root, tree);
+            handle.publish(tree);
             tree.nodes
                 .values()
                 .filter_map(|node| {
@@ -1151,7 +1143,7 @@ impl AgentControl {
         if let Some(error) = failure {
             if let RootState::Loaded(tree) = &mut *state {
                 tree.lifecycle = Lifecycle::Unavailable;
-                self.publish(root, tree);
+                handle.publish(tree);
             }
             return Err(error);
         }
@@ -1171,11 +1163,6 @@ impl AgentControl {
             .get(&handle.id)
             .is_some_and(|root| Arc::ptr_eq(root, handle))
         {
-            self.inner
-                .views
-                .write()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&handle.id);
             roots.remove(&handle.id);
         }
     }
@@ -1369,38 +1356,6 @@ fn node_info(tree: &Tree, node: &Node) -> AgentInfo {
     }
 }
 
-fn label(node: &Node) -> String {
-    let role = &node.profile;
-    format!("{role} {}{}", node.name, line_label(&node.line))
-}
-
-fn line_label(line: &Line) -> String {
-    if let Some(active) = &line.execution {
-        return if active.replacement.is_some() {
-            " [replacing]".into()
-        } else {
-            String::new()
-        };
-    }
-    let mut flags = Vec::new();
-    if let Some(result) = line.result.get() {
-        match result.status {
-            ExecutionStatus::Stopped => {}
-            ExecutionStatus::Failed => flags.push("failed"),
-            ExecutionStatus::Cancelled => flags.push("cancelled"),
-            ExecutionStatus::Truncated => flags.push("truncated"),
-            ExecutionStatus::Interrupted => flags.push("interrupted"),
-        }
-    }
-    if line.result.is_unread() {
-        flags.push("unread");
-    }
-    if flags.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", flags.join(", "))
-    }
-}
 fn receive_hint(tree: &Tree, target: &SessionId) -> String {
     format!("receive(agent={})", tree.agent_name(*target))
 }
@@ -1426,6 +1381,7 @@ fn truncate(text: &mut String, limit: usize) {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    use ash_agent::Agent;
     use ash_core::{
         ModelClient, ModelId, ModelRequest, ModelStream, ProtocolError, SessionEvent, SessionPhase,
     };
@@ -1448,11 +1404,14 @@ mod view_tests {
             )
             .unwrap();
         let base = agent.clone();
-        let runtime = Runtime::new(Arc::new(PendingModel), directory, move |config| {
+        let runtime = Runtime::new(Arc::new(PendingModel), directory, move |config, _| {
             base.clone().configure(config)
         });
         let session = runtime.start(&agent.config()).unwrap();
-        (AgentControl::new(runtime, vec![agent]).unwrap(), session)
+        (
+            AgentControl::new(runtime, vec![agent.config()]).unwrap(),
+            session,
+        )
     }
 
     #[tokio::test]
@@ -1695,17 +1654,14 @@ mod view_tests {
         std::fs::create_dir_all(&state_directory).unwrap();
         let path = state_directory.join("state.json");
         std::fs::write(&path, "invalid state").unwrap();
-        let locked_control = control.clone();
-        let root_id = session.id();
-        let (locked, ready) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let holder = tokio::task::spawn_blocking(move || {
-            let mut roots = locked_control.inner.roots.write().unwrap();
-            roots.insert(root_id, Arc::new(Root::new(root_id)));
-            let _ = locked.send(());
-            let _ = released.blocking_recv();
-        });
-        ready.await.unwrap();
+        let handle = Arc::new(Root::new(session.id()));
+        control
+            .inner
+            .roots
+            .write()
+            .unwrap()
+            .insert(session.id(), Arc::clone(&handle));
+        let guard = handle.state.lock().await;
         let query_control = control.clone();
         let query_session = session.clone();
         let child = session.identity().child();
@@ -1716,8 +1672,7 @@ mod view_tests {
             )
         });
         let result = tokio::time::timeout(Duration::from_secs(1), query).await;
-        release.send(()).unwrap();
-        holder.await.unwrap();
+        drop(guard);
         let (view, child) = result.unwrap().unwrap();
         assert!(child.is_err());
         assert!(view.collaboration.is_none());
@@ -1779,7 +1734,11 @@ mod view_tests {
         assert_eq!(observed.unwrap().id(), child.id());
         assert!(!root.is_closed());
         let agent = &view.collaboration.unwrap().agents[0];
-        assert_eq!(agent.execution, ChildExecution::Idle);
+        assert!(Arc::ptr_eq(
+            &agent.info,
+            &initial.collaboration.as_ref().unwrap().agents[0].info
+        ));
+        assert_eq!(agent.info.execution, ChildExecution::Idle);
         assert!(matches!(
             agent.session.as_ref().unwrap().phase,
             SessionPhase::Running { .. }

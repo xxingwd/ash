@@ -7,7 +7,8 @@ use crate::input_history::InputHistory;
 use crate::models::{self, Models};
 use anyhow::{Context, Result};
 use ash_agent::{
-    install_skills, Agent, Profile, PromptContext, Runtime, Session, Skill, BASE_INSTRUCTIONS,
+    install_skills, Agent, AgentConfig, Profile, PromptContext, Runtime, Session, Skill,
+    BASE_INSTRUCTIONS,
 };
 use ash_core::{Conversation, Input, ModelId, SessionEvent, SessionId, TurnId, TurnResult};
 use ash_tui::{UiCommand, UiEvent, ViewSource};
@@ -22,8 +23,6 @@ use crate::{Cli, Command};
 struct InteractiveController {
     control: ash_collab::AgentControl,
     session: Session,
-    agent: Agent,
-    runtime: Runtime,
     event_tx: tokio::sync::mpsc::Sender<UiEvent>,
     command_rx: tokio::sync::mpsc::Receiver<UiCommand>,
     history_store: InputHistory,
@@ -37,12 +36,11 @@ struct SessionChange {
     input: Option<Input>,
 }
 
-struct AgentSetup {
+struct Setup {
     models: Arc<Models>,
     recent_models: Vec<String>,
     control: ash_collab::AgentControl,
-    agent: Agent,
-    runtime: Runtime,
+    config: AgentConfig,
     protocol: String,
     working_dir: PathBuf,
 }
@@ -51,7 +49,7 @@ pub async fn run(mut cli: Cli) -> Result<()> {
     let command = cli.command.take();
     let mut setup = tokio::task::spawn_blocking(move || build_setup(&cli)).await??;
     if let Err(error) =
-        models::remember(&mut setup.recent_models, setup.agent.model().as_str()).await
+        models::remember(&mut setup.recent_models, setup.config.model.as_str()).await
     {
         tracing::warn!(%error, "cannot save recent models");
     }
@@ -61,7 +59,7 @@ pub async fn run(mut cli: Cli) -> Result<()> {
     }
 }
 
-fn build_setup(cli: &Cli) -> Result<AgentSetup> {
+fn build_setup(cli: &Cli) -> Result<Setup> {
     let (models, model, recent_models) = Models::load(cli)?;
     let max_context_tokens = models.context_window(&model)?;
     let working_dir = canonical_working_dir(std::env::current_dir()?)?;
@@ -81,15 +79,15 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
     let protocol = models.protocol(base.model().as_str())?;
     let context_window = models.context_window(base.model().as_str())?;
     base = base.with_max_context_tokens(context_window);
-    let definitions = build_profile_agents(&base, &skills, active_skill.as_ref())?;
-    let agent = definitions
+    let definitions = profile_configs(&base)?;
+    let config = definitions
         .iter()
-        .find(|agent| agent.profile() == Some(&profile))
+        .find(|config| config.profile.as_ref() == Some(&profile))
         .cloned()
         .context("selected profile is missing from the built-in catalog")?;
     let initializer_models = models.clone();
     let session_directory = workspace_session_directory(&ash_core::ash_data_dir(), &working_dir)?;
-    let runtime = Runtime::new(models.clone(), session_directory, move |config| {
+    let runtime = Runtime::new(models.clone(), session_directory, move |config, _| {
         let agent = base.clone().configure(config)?;
         initializer_models
             .prepare(agent.model().as_str())
@@ -103,15 +101,13 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
             active_skill.as_ref(),
         )?)
     });
-    let control = ash_collab::AgentControl::new(runtime.clone(), definitions)?;
-    let runtime = control.runtime();
+    let control = ash_collab::AgentControl::new(runtime, definitions)?;
 
-    Ok(AgentSetup {
+    Ok(Setup {
         models,
         recent_models,
         control,
-        agent,
-        runtime,
+        config,
         protocol,
         working_dir,
     })
@@ -135,17 +131,10 @@ fn workspace_session_directory(data_dir: &Path, working_dir: &Path) -> Result<Pa
     Ok(data_dir.join("sessions").join(format!("{key:x}")))
 }
 
-fn build_profile_agents(
-    base: &Agent,
-    skills: &[Skill],
-    active_skill: Option<&Skill>,
-) -> Result<Vec<Agent>> {
+fn profile_configs(base: &Agent) -> Result<Vec<AgentConfig>> {
     Profile::builtins()?
         .into_iter()
-        .map(|profile| {
-            let agent = base.clone().with_profile(profile)?;
-            Ok(install_skills(agent, skills.to_vec(), active_skill)?)
-        })
+        .map(|profile| Ok(base.clone().with_profile(profile)?.config()))
         .collect()
 }
 
@@ -162,7 +151,7 @@ fn resolve_active_skill(cli: &Cli, skills: &[Skill]) -> Result<Option<Skill>> {
         .transpose()
 }
 
-async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
+async fn run_print(setup: Setup, prompt: Option<String>) -> Result<()> {
     let input = if let Some(prompt) = prompt {
         prompt
     } else {
@@ -171,7 +160,7 @@ async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
         stdin.read_line(&mut input).await?;
         input
     };
-    let session = setup.runtime.start(&setup.agent.config())?;
+    let session = setup.control.runtime().start(&setup.config)?;
     let mut events = session.events();
     let mut completion = Box::pin(session.submit(input).await?.wait());
     let mut stdout = std::io::stdout();
@@ -284,17 +273,16 @@ fn write_turn(
     Ok(())
 }
 
-async fn run_interactive(setup: AgentSetup) -> Result<()> {
-    let AgentSetup {
+async fn run_interactive(setup: Setup) -> Result<()> {
+    let Setup {
         models,
         recent_models,
         control,
-        agent,
-        runtime,
+        config,
         protocol,
         working_dir,
     } = setup;
-    let model = agent.model().as_str().to_string();
+    let model = config.model.as_str().to_string();
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<UiCommand>(16);
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
     let event_rx = tokio_stream::wrappers::ReceiverStream::new(event_rx);
@@ -303,14 +291,12 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
     let app = ash_tui::App::new(protocol, models.display_name(&model)?, working_dir)
         .with_provider(models.provider_name(&model)?)
         .with_input_history(input_history);
+    let session = control.runtime().start(&config)?;
     let app_handle = tokio::spawn(async move { app.run(event_rx, command_tx).await });
-    let session = runtime.start(&agent.config())?;
 
     InteractiveController {
         control,
         session,
-        agent,
-        runtime,
         event_tx,
         command_rx,
         history_store,
@@ -355,9 +341,7 @@ impl InteractiveController {
                     Some(Err(error)) => {
                         tracing::warn!(%error, "session event receiver lagged");
                         match self.session.history().await {
-                            Ok((conversation, snapshot)) => self.send_ui_event(UiEvent::SessionRecovered {
-                                session_id: self.session.id(), conversation, snapshot,
-                            }).await,
+                            Ok(history) => self.send_ui_event(UiEvent::SessionRecovered(history)).await,
                             Err(error) => self.send_ui_event(UiEvent::Warning(format!("Cannot refresh conversation: {error}"))).await,
                         }
                     }
@@ -386,14 +370,12 @@ impl InteractiveController {
                         }
                         UiCommand::Undo => Some(self.fork_session(None).await),
                         UiCommand::Compact => { self.compact_session().await; None }
-                        UiCommand::NewSession => Some(self.runtime.start(&self.agent.config())
-                            .map(|session| SessionChange {
-                                session,
-                                conversation: Conversation::new(),
-                                input: None,
-                            }).map_err(|error| error.to_string())),
+                        UiCommand::NewSession => Some(self.new_session().await),
                         UiCommand::ListModels => {
-                            self.send_ui_event(UiEvent::ModelsListed { models: self.models.choices(self.agent.model().as_str(), &self.recent_models) }).await;
+                            match self.session.configuration().await {
+                                Ok(config) => self.send_ui_event(UiEvent::ModelsListed { models: self.models.choices(config.model.as_str(), &self.recent_models) }).await,
+                                Err(error) => self.send_ui_event(UiEvent::CommandFailed(error.to_string())).await,
+                            }
                             None
                         }
                         UiCommand::SelectModel(id) => { self.select_model(id).await; None }
@@ -432,11 +414,6 @@ impl InteractiveController {
             self.session
                 .set_model(ModelId::new(id.clone()), context_window)
                 .await?;
-            self.agent = self
-                .agent
-                .clone()
-                .with_model(ModelId::new(id.clone()))
-                .with_max_context_tokens(context_window);
             self.send_ui_event(UiEvent::ModelChanged {
                 model,
                 provider,
@@ -478,21 +455,32 @@ impl InteractiveController {
 
     async fn refresh_model(&mut self) -> Result<()> {
         let config = self.session.configuration().await?;
-        let model = config.model;
-        let id = model.as_str();
-        let context_window = self.models.context_window(id)?;
+        let id = config.model.as_str();
         self.send_ui_event(UiEvent::ModelChanged {
             model: self.models.display_name(id)?,
             provider: self.models.provider_name(id)?,
             protocol: self.models.protocol(id)?,
         })
         .await;
-        self.agent = self
-            .agent
-            .clone()
-            .with_model(model)
-            .with_max_context_tokens(context_window);
         Ok(())
+    }
+
+    async fn new_session(&self) -> Result<SessionChange, String> {
+        let config = self
+            .session
+            .configuration()
+            .await
+            .map_err(|error| error.to_string())?;
+        let session = self
+            .control
+            .runtime()
+            .start(&config)
+            .map_err(|error| error.to_string())?;
+        Ok(SessionChange {
+            session,
+            conversation: Conversation::new(),
+            input: None,
+        })
     }
 
     async fn adopt_session(&mut self, change: SessionChange) {
@@ -521,13 +509,13 @@ impl InteractiveController {
         let result = tokio::select! {
             biased;
             () = self.event_tx.closed() => return,
-            result = self.session.compact() => result,
+            result = self.session.compact(ash_core::CancellationToken::new()) => result,
         };
         let event = match result {
-            Ok(changed) => match self.session.conversation().await {
-                Ok(conversation) => UiEvent::CompactionCompleted {
+            Ok(changed) => match self.session.history().await {
+                Ok(history) => UiEvent::CompactionCompleted {
                     changed,
-                    conversation,
+                    conversation: history.conversation,
                 },
                 Err(error) => {
                     UiEvent::CommandFailed(format!("Failed to load compacted context: {error}"))
@@ -539,7 +527,12 @@ impl InteractiveController {
     }
 
     async fn list_sessions(&self) {
-        let event = match self.runtime.list_sessions(Some(self.session.id())).await {
+        let event = match self
+            .control
+            .runtime()
+            .list_sessions(Some(self.session.id()))
+            .await
+        {
             Ok(sessions) => UiEvent::SessionsListed { sessions },
             Err(error) => UiEvent::CommandFailed(format!("Failed to list saved chats: {error}")),
         };
@@ -548,15 +541,17 @@ impl InteractiveController {
 
     async fn resume_session(&self, session_id: SessionId) -> Result<SessionChange, String> {
         let session = self
-            .runtime
+            .control
+            .runtime()
             .resume(session_id)
             .await
             .map_err(|error| format!("Failed to resume saved chat: {error}"))?
             .ok_or_else(|| "That saved chat is no longer available.".to_string())?;
         let conversation = session
-            .conversation()
+            .history()
             .await
-            .map_err(|error| format!("Failed to restore chat: {error}"))?;
+            .map_err(|error| format!("Failed to restore chat: {error}"))?
+            .conversation;
         self.control
             .restore(session.identity())
             .await
@@ -588,9 +583,10 @@ impl InteractiveController {
             .ok_or_else(|| unavailable.to_string())?;
         let conversation = forked
             .session
-            .conversation()
+            .history()
             .await
-            .map_err(|error| format!("{restore_failure}: {error}"))?;
+            .map_err(|error| format!("{restore_failure}: {error}"))?
+            .conversation;
         Ok(SessionChange {
             session: forked.session,
             conversation,
@@ -603,7 +599,10 @@ impl InteractiveController {
 mod tests {
     use super::*;
 
-    fn initialize(config: &ash_agent::AgentConfig) -> Result<Agent, ash_core::AshError> {
+    fn initialize(
+        config: &ash_agent::AgentConfig,
+        _: ash_core::SessionIdentity,
+    ) -> Result<Agent, ash_core::AshError> {
         Agent::new(ModelId::new("test"), Vec::new()).configure(config)
     }
 
@@ -707,7 +706,7 @@ mod tests {
         let definition = Agent::new(ModelId::new("test"), Vec::new())
             .with_profile(Profile::builtin("default").unwrap())
             .unwrap();
-        let control = ash_collab::AgentControl::new(runtime, vec![definition]).unwrap();
+        let control = ash_collab::AgentControl::new(runtime, vec![definition.config()]).unwrap();
         (
             directory,
             control,
@@ -734,7 +733,8 @@ mod tests {
             vec![agent
                 .clone()
                 .with_profile(Profile::builtin("default").unwrap())
-                .unwrap()],
+                .unwrap()
+                .config()],
         )
         .unwrap();
         let session = runtime.start(&agent.config()).unwrap();
@@ -746,8 +746,6 @@ mod tests {
         let controller = InteractiveController {
             control,
             session,
-            agent,
-            runtime,
             event_tx,
             command_rx,
             history_store: InputHistory::default(),
@@ -764,6 +762,84 @@ mod tests {
             turn.wait().await,
             Err(ash_core::AshError::Cancelled)
         ));
+    }
+
+    #[tokio::test]
+    async fn new_session_uses_the_current_sessions_configuration_without_copying_history() {
+        struct Done;
+        impl ash_core::ModelClient for Done {
+            fn stream(
+                &self,
+                _: ash_core::ModelRequest,
+            ) -> Result<ash_core::ModelStream, ash_core::ProtocolError> {
+                Ok(Box::pin(futures::stream::iter([Ok(
+                    ash_core::ModelEvent::Stop(ash_core::StopReason::EndTurn),
+                )])))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let base = Agent::new(
+            ModelId::new("test"),
+            ash_tools::tools(directory.path().to_path_buf()).unwrap(),
+        );
+        let config = base
+            .clone()
+            .with_profile(Profile::builtin("review").unwrap())
+            .unwrap()
+            .config();
+        let definitions = profile_configs(&base).unwrap();
+        let runtime = Runtime::new(Arc::new(Done), directory.path(), move |config, _| {
+            base.clone().configure(config)
+        });
+        let control = ash_collab::AgentControl::new(runtime, definitions).unwrap();
+        let session = control.runtime().start(&config).unwrap();
+        session
+            .submit("original")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        session
+            .set_model(ModelId::new("other"), 1234)
+            .await
+            .unwrap();
+        let expected = session.configuration().await.unwrap();
+        let (event_tx, _events) = tokio::sync::mpsc::channel(1);
+        let (_commands, command_rx) = tokio::sync::mpsc::channel(1);
+        let controller = InteractiveController {
+            control,
+            session,
+            event_tx,
+            command_rx,
+            history_store: InputHistory::default(),
+            models: Arc::new(Models::default()),
+            recent_models: Vec::new(),
+        };
+        let change = controller.new_session().await.unwrap();
+        assert_ne!(change.session.id(), controller.session.id());
+        assert_eq!(change.session.configuration().await.unwrap(), expected);
+        assert!(change
+            .session
+            .history()
+            .await
+            .unwrap()
+            .conversation
+            .turns()
+            .is_empty());
+        assert_eq!(
+            controller
+                .session
+                .history()
+                .await
+                .unwrap()
+                .conversation
+                .turns()
+                .len(),
+            1
+        );
+        change.session.close().await.unwrap();
+        controller.session.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -792,7 +868,8 @@ mod tests {
             }
             if state == "received" {
                 let parent = control
-                    .install_root(Agent::new(ModelId::new("test"), Vec::new()))
+                    .runtime()
+                    .initialize(&Agent::new(ModelId::new("test"), Vec::new()).config(), root)
                     .unwrap();
                 let wait = parent
                     .tools()
@@ -837,8 +914,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let tools = ash_tools::tools(directory.path().to_path_buf()).unwrap();
         let base = Agent::new(ash_core::ModelId::new("model"), tools);
-        let agents = build_profile_agents(&base, &[], None).unwrap();
-        for agent in agents {
+        for config in profile_configs(&base).unwrap() {
+            let agent = base.clone().configure(&config).unwrap();
             let profile = agent.profile().unwrap();
             let names = agent
                 .tools()
@@ -872,9 +949,13 @@ mod tests {
             ash_core::ModelId::new("model"),
             ash_tools::tools(directory.path().to_path_buf()).unwrap(),
         );
-        let agents =
-            build_profile_agents(&base, std::slice::from_ref(&skill), Some(&skill)).unwrap();
-        for agent in agents {
+        for config in profile_configs(&base).unwrap() {
+            let agent = install_skills(
+                base.clone().configure(&config).unwrap(),
+                vec![skill.clone()],
+                Some(&skill),
+            )
+            .unwrap();
             let names = agent
                 .tools()
                 .iter()
@@ -894,7 +975,7 @@ mod tests {
         }
         let mut invalid = skill.clone();
         invalid.tools = Some(vec!["unknown".into()]);
-        assert!(build_profile_agents(&base, &[], Some(&invalid)).is_err());
+        assert!(install_skills(base.clone(), vec![], Some(&invalid)).is_err());
         assert_eq!(base.tools().len(), 7);
     }
 
@@ -922,16 +1003,15 @@ mod tests {
             );
             let skill = Skill::from_markdown(&directory.path().join("SKILL.md"),
                 "---\nname: extension\ndescription: Test extension\ntools: [write]\n---\nstartup skill rules").unwrap();
-            let definitions =
-                build_profile_agents(&base, std::slice::from_ref(&skill), Some(&skill)).unwrap();
+            let definitions = profile_configs(&base).unwrap();
             let config = definitions
                 .iter()
-                .find(|agent| agent.profile().unwrap().name() == profile)
+                .find(|config| config.profile.as_ref().unwrap().name() == profile)
                 .unwrap()
-                .config();
+                .clone();
             let initial_base = base.clone();
             let initial_skill = skill.clone();
-            let runtime = Runtime::new(model.clone(), directory.path(), move |config| {
+            let runtime = Runtime::new(model.clone(), directory.path(), move |config, _| {
                 Ok(install_skills(
                     initial_base.clone().configure(config)?,
                     vec![initial_skill.clone()],
@@ -946,9 +1026,8 @@ mod tests {
             session.close().await.unwrap();
 
             // A new process has discoverable skills, but no explicitly active startup skill.
-            let definitions =
-                build_profile_agents(&base, std::slice::from_ref(&skill), None).unwrap();
-            let runtime = Runtime::new(model.clone(), directory.path(), move |config| {
+            let definitions = profile_configs(&base).unwrap();
+            let runtime = Runtime::new(model.clone(), directory.path(), move |config, _| {
                 Ok(install_skills(
                     base.clone().configure(config)?,
                     vec![skill.clone()],

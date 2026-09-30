@@ -144,8 +144,9 @@ Ash 启动时会构建一份精简的系统上下文，包含：
 Skill 不能重新开放已从子代理工具目录移除的协作工具。
 
 嵌入时使用 `AgentControl::runtime()` 创建主、子 Session，能力策略会按各自身份统一应用于
-新建、恢复和 fork。`Runtime::with_initializer` 与 `initialize` 接收配置和 SessionIdentity；
-基础 `Runtime::new` 的配置初始化接口不变。协作业务锁和通知按 root 隔离，显示查询仍只读内存。
+新建、恢复和 fork。`Runtime::new`、`with_initializer` 与 `initialize` 统一接收配置和
+SessionIdentity。`history()` 返回同一执行边界的会话历史与快照，`compact(token)` 显式接收
+取消令牌。协作业务锁、通知和内存目录按 root 持有，显示查询只读内存，显示标签由 TUI 格式化。
 
 ### Skills
 

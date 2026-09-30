@@ -5,8 +5,8 @@ use std::{
 
 use ash_core::{
     AshError, CancellationToken, ContextUsage, Conversation, Input, SessionError, SessionEvent,
-    SessionId, SessionIdentity, SessionPhase, SessionSnapshot, SessionStats, Step, Turn,
-    TurnActivity, TurnId, TurnResult,
+    SessionHistory, SessionId, SessionIdentity, SessionPhase, SessionSnapshot, SessionStats, Step,
+    Turn, TurnActivity, TurnId, TurnResult,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::BroadcastStream;
@@ -14,7 +14,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::{
     context::estimate_request_tokens,
     engine::{compact, run_turn, EngineOutcome, StepCommitter, TurnChannels},
-    jsonl::{JsonlSessionStore, OpenedSession, SessionWriter, TurnStart},
+    jsonl::{OpenedSession, SessionWriter, TurnStart},
     Agent, AgentConfig, Runtime,
 };
 
@@ -62,7 +62,7 @@ enum Command {
         reply: oneshot::Sender<Result<(), AshError>>,
     },
     Submit(QueuedTurn),
-    History(oneshot::Sender<Result<(Conversation, Arc<SessionSnapshot>), AshError>>),
+    History(oneshot::Sender<Result<SessionHistory, AshError>>),
     Undo(oneshot::Sender<Result<Option<ForkedSession>, AshError>>),
     Fork {
         turn_id: TurnId,
@@ -77,7 +77,7 @@ enum Command {
 impl Session {
     pub(crate) fn spawn(state: SessionActorState) -> Self {
         let identity = state.identity;
-        state.publish_statistics();
+        state.settle();
         let snapshot = Arc::clone(&state.snapshot);
         let actor_snapshot = Arc::clone(&snapshot);
         let (commands, command_rx) = mpsc::channel(64);
@@ -85,24 +85,29 @@ impl Session {
         let capacity = Arc::new(Semaphore::new(MAX_PENDING_TURNS));
         let actor_capacity = Arc::clone(&capacity);
         tokio::spawn(async move {
-            if let Err(panic) = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+            let reply = match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 run_session(state, command_rx, &actor_events),
             ))
             .await
             {
-                tracing::error!(
-                    session_id = %identity.id(),
-                    message = %panic_payload(panic.as_ref()),
-                    "session actor panicked"
-                );
+                Ok(reply) => reply,
+                Err(panic) => {
+                    tracing::error!(session_id = %identity.id(), message = %panic_payload(panic.as_ref()), "session actor panicked");
+                    None
+                }
+            };
+            {
+                let mut snapshot = actor_snapshot
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                let snapshot = Arc::make_mut(&mut snapshot);
+                snapshot.phase = SessionPhase::Closed;
+                snapshot.queued_turns = 0;
             }
-            let mut snapshot = actor_snapshot
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            let snapshot = Arc::make_mut(&mut snapshot);
-            snapshot.phase = SessionPhase::Closed;
-            snapshot.queued_turns = 0;
             actor_capacity.close();
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(()));
+            }
         });
         Self {
             snapshot,
@@ -204,13 +209,8 @@ impl Session {
         self.ask(Command::Configuration).await
     }
 
-    /// Read committed history, including while a turn is executing.
-    pub async fn conversation(&self) -> Result<Conversation, AshError> {
-        self.history().await.map(|(conversation, _)| conversation)
-    }
-
     /// Read committed history and execution state at the same actor boundary.
-    pub async fn history(&self) -> Result<(Conversation, Arc<SessionSnapshot>), AshError> {
+    pub async fn history(&self) -> Result<SessionHistory, AshError> {
         self.ask(Command::History).await
     }
 
@@ -222,15 +222,7 @@ impl Session {
         self.ask(|reply| Command::Fork { turn_id, reply }).await
     }
 
-    pub async fn compact(&self) -> Result<bool, AshError> {
-        self.compact_with_cancellation(CancellationToken::new())
-            .await
-    }
-
-    pub async fn compact_with_cancellation(
-        &self,
-        cancellation: CancellationToken,
-    ) -> Result<bool, AshError> {
+    pub async fn compact(&self, cancellation: CancellationToken) -> Result<bool, AshError> {
         self.ask(|reply| Command::Compact {
             cancellation,
             reply,
@@ -304,7 +296,7 @@ async fn run_session(
     mut state: SessionActorState,
     mut commands: mpsc::Receiver<Command>,
     events: &broadcast::Sender<SessionEvent>,
-) {
+) -> Option<oneshot::Sender<Result<(), AshError>>> {
     let mut queue = VecDeque::new();
     loop {
         if let Some(turn) = queue.pop_front() {
@@ -317,14 +309,12 @@ async fn run_session(
         };
         if let Command::Close(reply) = command {
             state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Closing);
-            state.writer.take();
-            state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Closed);
             drop(state);
-            let _ = reply.send(Ok(()));
-            return;
+            return Some(reply);
         }
         dispatch(command, &mut state, &mut queue, None).await;
     }
+    None
 }
 
 async fn run_queued_turn(
@@ -533,7 +523,10 @@ async fn dispatch(
             state.update_snapshot(|snapshot| snapshot.queued_turns = queue.len());
         }
         Command::History(reply) => {
-            let _ = reply.send(Ok((state.conversation.clone(), state.snapshot())));
+            let _ = reply.send(Ok(SessionHistory {
+                conversation: state.conversation.clone(),
+                snapshot: state.snapshot(),
+            }));
         }
         Command::Undo(reply) => {
             let result = state.undo().await.map(|fork| {
@@ -570,7 +563,7 @@ async fn dispatch(
                     result = &mut operation => result,
                 }
             };
-            state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Idle);
+            state.settle();
             let _ = reply.send(result);
         }
     }
@@ -656,7 +649,6 @@ pub(crate) struct SessionActorState {
     agent: Agent,
     runtime: Runtime,
     conversation: Conversation,
-    store: Arc<JsonlSessionStore>,
     writer: Option<SessionWriter>,
 }
 
@@ -678,12 +670,13 @@ impl SessionActorState {
         update(Arc::make_mut(&mut snapshot));
     }
 
-    fn publish_statistics(&self) {
+    fn settle(&self) {
         let stats = self.conversation.stats();
         let last_turn = self.conversation.turns().last().map(|turn| turn.id);
         self.update_snapshot(|snapshot| {
             snapshot.stats = stats;
             snapshot.last_turn = last_turn;
+            snapshot.phase = SessionPhase::Idle;
         });
     }
 
@@ -722,15 +715,7 @@ impl SessionActorState {
                     limit: *limit,
                 });
             }),
-            SessionEvent::Finished { .. } | SessionEvent::Discarded { .. } => {
-                let stats = self.conversation.stats();
-                let last_turn = self.conversation.turns().last().map(|turn| turn.id);
-                self.update_snapshot(|snapshot| {
-                    snapshot.stats = stats;
-                    snapshot.last_turn = last_turn;
-                    snapshot.phase = SessionPhase::Idle;
-                });
-            }
+            SessionEvent::Finished { .. } | SessionEvent::Discarded { .. } => self.settle(),
             _ => {}
         }
         publish(events, event);
@@ -742,7 +727,6 @@ impl SessionActorState {
     }
 
     pub(crate) fn with_identity(agent: Agent, runtime: Runtime, identity: SessionIdentity) -> Self {
-        let store = runtime.session_store_handle();
         Self {
             identity,
             agent,
@@ -757,7 +741,6 @@ impl SessionActorState {
                 phase: SessionPhase::Idle,
                 context: None,
             }))),
-            store,
             writer: None,
         }
     }
@@ -855,7 +838,6 @@ impl SessionActorState {
         if after >= before {
             self.writer().record_usage(stats).await?;
             self.conversation.record_usage(stats);
-            self.publish_statistics();
             return Ok(false);
         }
         let archived_stats = self.conversation.stats().saturating_add(SessionStats {
@@ -867,7 +849,6 @@ impl SessionActorState {
             .await?;
         self.conversation.record_usage(stats);
         self.conversation.compact(summary);
-        self.publish_statistics();
         Ok(true)
     }
 
@@ -908,7 +889,8 @@ impl SessionActorState {
     fn writer(&mut self) -> &mut SessionWriter {
         let title = self.snapshot().title.clone();
         self.writer.get_or_insert_with(|| {
-            self.store
+            self.runtime
+                .session_store()
                 .new_writer(self.identity, self.agent.config(), title)
         })
     }
@@ -983,7 +965,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.id(), original_id);
-        assert_eq!(session.conversation().await.unwrap().turns().len(), 2);
+        assert_eq!(
+            session.history().await.unwrap().conversation.turns().len(),
+            2
+        );
         let mut limits = Vec::new();
         while let Some(Ok(event)) = events.next().await {
             match event {
@@ -1155,7 +1140,7 @@ mod tests {
             .await
             .unwrap();
         let fork = session.fork_at(second.id).await.unwrap().unwrap().session;
-        assert!(fork.conversation().await.unwrap().turns()[0]
+        assert!(fork.history().await.unwrap().conversation.turns()[0]
             .tool_calls()
             .any(|call| call.name == "skill"));
         fork.submit("fork").await.unwrap().wait().await.unwrap();
@@ -1436,7 +1421,7 @@ mod tests {
         Agent::new(ModelId::new("test-model"), Vec::new())
     }
 
-    fn initialize(config: &AgentConfig) -> Result<Agent, AshError> {
+    fn initialize(config: &AgentConfig, _: SessionIdentity) -> Result<Agent, AshError> {
         agent().configure(config)
     }
 
@@ -1665,7 +1650,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let running = session.clone();
         let token = cancellation.clone();
-        let task = tokio::spawn(async move { running.compact_with_cancellation(token).await });
+        let task = tokio::spawn(async move { running.compact(token).await });
         tokio::task::yield_now().await;
         assert_eq!(session.snapshot().phase, SessionPhase::Compacting);
         cancellation.cancel();
@@ -1676,7 +1661,7 @@ mod tests {
                 .unwrap(),
             Err(AshError::Cancelled)
         ));
-        let conversation = session.conversation().await.unwrap();
+        let conversation = session.history().await.unwrap().conversation;
         assert_eq!(conversation.turns().len(), 1);
         assert!(conversation.summary().is_none());
         assert_eq!(session.snapshot().phase, SessionPhase::Idle);
@@ -1708,7 +1693,7 @@ mod tests {
         let session = runtime.start(&agent().config()).unwrap();
         let id = session.id();
         session.submit("first").await.unwrap().wait().await.unwrap();
-        assert!(session.compact().await.unwrap());
+        assert!(session.compact(CancellationToken::new()).await.unwrap());
         assert_eq!(session.snapshot().stats.usage.input_tokens, 50);
         assert_eq!(session.snapshot().stats.usage.output_tokens, 6);
         assert_eq!(session.snapshot().stats.turns, 1);
@@ -1720,17 +1705,23 @@ mod tests {
             .wait()
             .await
             .unwrap();
-        assert!(!session.compact().await.unwrap());
+        assert!(!session.compact(CancellationToken::new()).await.unwrap());
         let expected = session.snapshot().stats;
         assert_eq!(expected.usage.input_tokens, 130);
         assert_eq!(expected.usage.output_tokens, 15);
         assert_eq!(expected.turns, 2);
-        assert_eq!(session.conversation().await.unwrap().turns().len(), 1);
+        assert_eq!(
+            session.history().await.unwrap().conversation.turns().len(),
+            1
+        );
 
         session.close().await.unwrap();
         let resumed = runtime.resume(id).await.unwrap().unwrap();
         assert_eq!(resumed.snapshot().stats, expected);
-        assert_eq!(resumed.conversation().await.unwrap().turns().len(), 1);
+        assert_eq!(
+            resumed.history().await.unwrap().conversation.turns().len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1749,16 +1740,18 @@ mod tests {
             None,
         );
         let session = Session::spawn(state);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), session.compact())
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            session.compact(CancellationToken::new())
+        )
+        .await
+        .is_err());
         let conversation =
-            tokio::time::timeout(std::time::Duration::from_secs(1), session.conversation())
+            tokio::time::timeout(std::time::Duration::from_secs(1), session.history())
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .conversation;
         assert_eq!(conversation.turns().len(), 1);
         assert!(conversation.summary().is_none());
     }
@@ -1783,8 +1776,20 @@ mod tests {
         let fork = session.undo().await.unwrap().unwrap();
 
         assert_eq!(fork.input, Input::user("second"));
-        assert_eq!(fork.session.conversation().await.unwrap().turns().len(), 1);
-        assert_eq!(session.conversation().await.unwrap().turns().len(), 2);
+        assert_eq!(
+            fork.session
+                .history()
+                .await
+                .unwrap()
+                .conversation
+                .turns()
+                .len(),
+            1
+        );
+        assert_eq!(
+            session.history().await.unwrap().conversation.turns().len(),
+            2
+        );
         let data = tokio::fs::read_to_string(
             directory
                 .path()
@@ -1814,9 +1819,10 @@ mod tests {
         assert_eq!(fork.input, Input::user("first"));
         assert!(fork
             .session
-            .conversation()
+            .history()
             .await
             .unwrap()
+            .conversation
             .turns()
             .is_empty());
         assert!(!tokio::fs::try_exists(
@@ -1851,7 +1857,13 @@ mod tests {
         assert!(fork.conversation.turns().is_empty());
         drop(fork);
 
-        let stored = state.store.load(fork_id).await.unwrap().unwrap();
+        let stored = state
+            .runtime
+            .session_store()
+            .load(fork_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.conversation.summary(), Some("older turns"));
         assert!(stored.conversation.turns().is_empty());
     }
@@ -1861,7 +1873,10 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(MockModel::new([])), &directory);
         let child = runtime
-            .start_child(&agent().config(), SessionIdentity::root(SessionId::new()))
+            .start_at(
+                &agent().config(),
+                SessionIdentity::root(SessionId::new()).child(),
+            )
             .unwrap();
 
         assert!(matches!(
@@ -1897,7 +1912,13 @@ mod tests {
         session.cancel().await.unwrap();
 
         assert!(matches!(handle.wait().await, Err(AshError::Cancelled)));
-        assert!(session.conversation().await.unwrap().turns().is_empty());
+        assert!(session
+            .history()
+            .await
+            .unwrap()
+            .conversation
+            .turns()
+            .is_empty());
         let idle = session.snapshot();
         assert_eq!(idle.phase, SessionPhase::Idle);
         assert_eq!(idle.stats, SessionStats::ZERO);
@@ -1925,7 +1946,13 @@ mod tests {
         let first = session.submit("first").await.unwrap();
         model.started.notified().await;
         let second = session.submit("second").await.unwrap();
-        assert!(session.conversation().await.unwrap().turns().is_empty());
+        assert!(session
+            .history()
+            .await
+            .unwrap()
+            .conversation
+            .turns()
+            .is_empty());
         assert_eq!(session.snapshot().queued_turns, 1);
         assert!(
             matches!(session.snapshot().phase, SessionPhase::Running { turn_id, .. } if turn_id == first.id())
@@ -1939,7 +1966,7 @@ mod tests {
             Err(AshError::Session(SessionError::Busy))
         ));
         assert!(matches!(
-            session.compact().await,
+            session.compact(CancellationToken::new()).await,
             Err(AshError::Session(SessionError::Busy))
         ));
 
@@ -1948,7 +1975,7 @@ mod tests {
         second.wait().await.unwrap();
 
         assert_eq!(first.result, TurnResult::Cancelled);
-        let conversation = session.conversation().await.unwrap();
+        let conversation = session.history().await.unwrap().conversation;
         assert_eq!(conversation.turns().len(), 2);
         assert_eq!(conversation.turns()[0].result, TurnResult::Cancelled);
         assert_eq!(session.snapshot().queued_turns, 0);
