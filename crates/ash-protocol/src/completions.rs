@@ -10,7 +10,7 @@ use crate::{
 };
 use ash_core::{ModelEvent, ModelRequest};
 
-pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
+pub(crate) fn build_request(req: &ModelRequest) -> Value {
     let mut messages = Vec::new();
     if let Some(system) = &req.system {
         messages.push(json!({"role": "system", "content": system}));
@@ -52,7 +52,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> 
     if let Some(max_tokens) = req.max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    Ok(body)
+    body
 }
 
 fn push_step(messages: &mut Vec<Value>, step: &Step) {
@@ -328,7 +328,7 @@ mod tests {
             Item::Text("visible answer".into()),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["messages"][1]["role"], "assistant");
         assert_eq!(body["messages"][1]["content"], "visible answer");
@@ -356,7 +356,7 @@ mod tests {
             }),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         let message = &body["messages"][1];
         assert_eq!(message["role"], "assistant");
@@ -373,7 +373,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["messages"][2]["content"], "Error: permission denied");
     }
@@ -394,7 +394,7 @@ mod tests {
             ),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["messages"][2]["role"], "tool");
         assert_eq!(body["messages"][3]["role"], "tool");

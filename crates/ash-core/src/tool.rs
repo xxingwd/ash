@@ -85,14 +85,16 @@ impl RepositoryInstruction {
 
 /// Durable acknowledgement selected by a tool, independent of its display text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolReceipt {
     pub id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolOutput {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ToolReceipt>,
     pub attachments: Vec<Content>,
     #[serde(skip)]
@@ -379,19 +381,20 @@ mod tests {
             installed_tools: vec!["edit".into()],
             ..ToolOutput::default()
         };
-        let mut record = serde_json::to_value(output).unwrap();
+        let mut record = serde_json::to_value(&output).unwrap();
         assert!(record.get("installed_tools").is_none());
-        record["installed_tools"] = serde_json::json!(["edit"]);
-        let restored: ToolOutput = serde_json::from_value(record).unwrap();
+        let restored: ToolOutput = serde_json::from_value(record.clone()).unwrap();
         assert!(restored.installed_tools.is_empty());
+        record["installed_tools"] = serde_json::json!(["edit"]);
+        assert!(serde_json::from_value::<ToolOutput>(record).is_err());
     }
 
     #[test]
-    fn receipts_are_additive_to_the_tool_output_contract() {
-        let old = serde_json::json!({ "text": "done", "attachments": [] });
-        let mut output: ToolOutput = serde_json::from_value(old.clone()).unwrap();
+    fn tool_outputs_serialize_receipts_only_when_present() {
+        let record = serde_json::json!({ "text": "done", "attachments": [] });
+        let mut output: ToolOutput = serde_json::from_value(record.clone()).unwrap();
         assert!(output.receipt.is_none());
-        assert_eq!(serde_json::to_value(&output).unwrap(), old);
+        assert_eq!(serde_json::to_value(&output).unwrap(), record);
         output.receipt = Some(ToolReceipt {
             id: "receipt-1".into(),
         });

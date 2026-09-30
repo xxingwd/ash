@@ -56,7 +56,7 @@ impl Models {
     pub fn load(cli: &Cli) -> Result<(Arc<Self>, String, Vec<String>)> {
         let path = config_path();
         let config = read_config(&path)?;
-        let recent = read_recent();
+        let recent = read_recent(&ash_core::ash_data_dir().join("model.json"))?;
         let explicit = cli.model.clone();
         let default = config.model.clone();
         let models = Self::from_config(config)
@@ -228,10 +228,12 @@ fn read_config(path: &Path) -> Result<Config> {
     }
 }
 
-fn read_recent() -> Vec<String> {
-    match std::fs::read(ash_core::ash_data_dir().join("model.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => Vec::new(),
+fn read_recent(path: &Path) -> Result<Vec<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid recent models: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
     }
 }
 
@@ -497,6 +499,27 @@ providers:
     }
 
     #[test]
+    fn recent_models_preserve_order_and_allow_a_missing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.json");
+        assert!(read_recent(&path).unwrap().is_empty());
+        std::fs::write(&path, r#"["b/m", "a/m"]"#).unwrap();
+        assert_eq!(read_recent(&path).unwrap(), ["b/m", "a/m"]);
+    }
+
+    #[test]
+    fn recent_models_reject_invalid_data_and_read_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.json");
+        for data in ["not-json", "", "{}", r#""a/m""#, r#"["a/m", 1]"#] {
+            std::fs::write(&path, data).unwrap();
+            assert!(read_recent(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        }
+        assert!(read_recent(directory.path()).is_err());
+    }
+
+    #[test]
     fn explicit_then_default_then_valid_recent_then_sorted_fallback() {
         let entries = BTreeMap::from([
             ("a/m".into(), entry("m", "test")),
@@ -589,9 +612,8 @@ providers:
             Protocol::Completions,
             Protocol::Responses,
         ] {
-            let name = protocol.as_config_name();
-            assert_eq!(name.parse::<Protocol>().unwrap().as_config_name(), name);
+            let name = protocol.to_string();
+            assert_eq!(name.parse::<Protocol>().unwrap(), protocol);
         }
-        assert!("responses".parse::<Protocol>().is_err());
     }
 }

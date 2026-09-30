@@ -6,13 +6,12 @@ use crate::{Profile, PromptContext};
 
 /// Durable session choices. Installed tools and loaded skills are runtime state.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub profile: Option<Profile>,
     system_prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_context_tokens: Option<usize>,
+    pub model: ModelId,
+    pub max_context_tokens: usize,
 }
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
@@ -35,12 +34,13 @@ pub struct Agent {
 impl Agent {
     #[must_use]
     pub fn new(model: impl Into<ModelId>, tools: Vec<Arc<dyn Tool>>) -> Self {
+        let tools = deduplicate_tools(tools);
         Self {
-            catalog: deduplicate_tools(tools.clone()),
+            catalog: tools.clone(),
             system_prompt: None,
             profile: None,
             prompt_context: None,
-            tools: deduplicate_tools(tools),
+            tools,
             model: model.into(),
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
@@ -72,8 +72,8 @@ impl Agent {
         AgentConfig {
             profile: self.profile.clone(),
             system_prompt: self.system_prompt.clone(),
-            model: Some(self.model.clone()),
-            max_context_tokens: Some(self.max_context_tokens),
+            model: self.model.clone(),
+            max_context_tokens: self.max_context_tokens,
         }
     }
 
@@ -85,12 +85,8 @@ impl Agent {
             None => self.catalog.clone(),
         };
         self.profile = config.profile.clone();
-        if let Some(model) = &config.model {
-            self.model = model.clone();
-        }
-        if let Some(limit) = config.max_context_tokens {
-            self.max_context_tokens = limit;
-        }
+        self.model = config.model.clone();
+        self.max_context_tokens = config.max_context_tokens;
         if let Some(context) = &self.prompt_context {
             self.prompt_context = Some(context.reload()?);
         }
@@ -298,6 +294,17 @@ mod tests {
     use ash_core::{define_tool, with_tool_instructions};
 
     use super::*;
+
+    #[test]
+    fn configuration_requires_resolved_model_and_context_budget() {
+        let config =
+            serde_json::to_value(Agent::new(ModelId::new("test"), Vec::new()).config()).unwrap();
+        for field in ["model", "max_context_tokens"] {
+            let mut missing = config.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<AgentConfig>(missing).is_err());
+        }
+    }
 
     #[test]
     fn configuration_keeps_fixed_prompt_but_refreshes_environment_and_rules() {

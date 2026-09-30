@@ -23,7 +23,7 @@ fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
     })
 }
 
-pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
+pub(crate) fn build_request(req: &ModelRequest) -> Value {
     let mut messages = Vec::new();
     if let Some(summary) = req.context.summary() {
         messages.push(json!({
@@ -71,7 +71,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> 
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
-    Ok(body)
+    body
 }
 
 fn push_step(messages: &mut Vec<Value>, step: &Step) {
@@ -468,7 +468,7 @@ mod tests {
     fn uses_the_default_output_limit() {
         let request = test_support::request(Vec::new());
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["max_tokens"], DEFAULT_MAX_OUTPUT_TOKENS);
         assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
@@ -479,7 +479,7 @@ mod tests {
         let mut request = test_support::request(Vec::new());
         request.max_tokens = Some(1_024);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["max_tokens"], 1_024);
     }
@@ -494,7 +494,7 @@ mod tests {
             Item::Text("visible answer".into()),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         let content = &body["messages"][1]["content"];
         assert_eq!(content[0]["type"], "thinking");
@@ -510,7 +510,7 @@ mod tests {
             test_support::tool_result("call_2", Ok(test_support::output("second", Vec::new()))),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["messages"].as_array().unwrap().len(), 3);
         assert_eq!(body["messages"][2]["role"], "user");
@@ -526,7 +526,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
         let result = &body["messages"][2]["content"][0];
 
         assert_eq!(result["content"][0]["text"], "permission denied");
@@ -546,7 +546,7 @@ mod tests {
             )),
         )]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(
             body["messages"][2]["content"][0]["content"][1]["type"],

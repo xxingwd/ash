@@ -67,7 +67,7 @@ impl Skill {
         if let Some(directory) = user_skills {
             load(directory)?;
         }
-        for directory in crate::project::directories(working_dir) {
+        for directory in ash_core::repository::project_directories(working_dir) {
             load(&directory.join(".agents/skills"))?;
         }
         Ok(skills.into_values().collect())
@@ -144,15 +144,6 @@ impl Skill {
     pub fn instructions(&self) -> &str {
         &self.instructions
     }
-}
-
-/// Build the skill-loading tool.
-///
-/// # Errors
-///
-/// Returns `ToolError` when the tool cannot be defined.
-pub fn tool(skills: Vec<Skill>) -> Result<Arc<dyn Tool>, ToolError> {
-    tool_with_active(skills, None)
 }
 
 pub fn install(
@@ -478,7 +469,7 @@ mod tests {
 
     #[test]
     fn runtime_tool_exposes_only_its_name_argument() {
-        let definition = tool(Vec::new()).unwrap().definition();
+        let definition = tool_with_active(Vec::new(), None).unwrap().definition();
         let properties = definition.parameters_schema["properties"]
             .as_object()
             .unwrap()

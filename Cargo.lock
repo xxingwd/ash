@@ -121,7 +121,6 @@ dependencies = [
  "futures",
  "rmcp",
  "schemars",
- "secrecy",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -166,6 +165,7 @@ dependencies = [
  "async-trait",
  "fake",
  "futures",
+ "insta",
  "schemars",
  "serde",
  "serde_json",
@@ -179,7 +179,6 @@ name = "ash-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "derive_more",
  "directories",
  "futures",
@@ -187,7 +186,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "strum",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",

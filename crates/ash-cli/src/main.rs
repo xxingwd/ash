@@ -83,9 +83,6 @@ mod tests {
                 Some("gateway/coding")
             );
         }
-        for flag in ["--protocol", "--base-url", "--max-context-tokens"] {
-            assert!(Cli::try_parse_from(["ash", flag, "value"]).is_err());
-        }
     }
 
     #[test]

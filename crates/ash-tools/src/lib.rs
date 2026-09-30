@@ -11,7 +11,7 @@ mod webfetch;
 mod write;
 
 use ash_core::{Tool, ToolError};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use crate::path::Workspace;
 
@@ -19,52 +19,18 @@ use crate::path::Workspace;
 ///
 /// # Errors
 ///
-/// Returns `ToolError` when a built-in tool cannot be constructed (for
-/// example, an unknown tool name in `enabled`).
-pub fn tools(
-    working_dir: impl Into<PathBuf>,
-    enabled: Option<&[String]>,
-) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
+/// Returns `ToolError` when the working directory or a built-in tool is invalid.
+pub fn tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
     let workspace = Workspace::new(working_dir.into())?;
-    let tools = all_tools(&workspace)?;
-    let Some(names) = enabled else {
-        return Ok(tools);
-    };
-    let known = tools.iter().map(|tool| tool.name()).collect::<HashSet<_>>();
-    let unknown = names
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !known.contains(name))
-        .collect::<Vec<_>>();
-    if !unknown.is_empty() {
-        let available = tools
-            .iter()
-            .map(|tool| tool.name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(ToolError::Execution(format!(
-            "unknown tool(s): {}; available tools: {available}",
-            unknown.join(", ")
-        )));
-    }
-    let enabled = names.iter().map(String::as_str).collect::<HashSet<_>>();
-    Ok(tools
-        .into_iter()
-        .filter(|tool| enabled.contains(tool.name()))
-        .collect())
-}
-
-fn all_tools(workspace: &Arc<Workspace>) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
-    let tools = vec![
-        read::tool(Arc::clone(workspace))?,
-        glob::tool(Arc::clone(workspace))?,
-        grep::tool(Arc::clone(workspace))?,
-        bash::tool(Arc::clone(workspace))?,
-        edit::tool(Arc::clone(workspace))?,
-        write::tool(Arc::clone(workspace))?,
+    Ok(vec![
+        read::tool(Arc::clone(&workspace))?,
+        glob::tool(Arc::clone(&workspace))?,
+        grep::tool(Arc::clone(&workspace))?,
+        bash::tool(Arc::clone(&workspace))?,
+        edit::tool(Arc::clone(&workspace))?,
+        write::tool(Arc::clone(&workspace))?,
         webfetch::tool()?,
-    ];
-    Ok(tools)
+    ])
 }
 
 #[cfg(test)]
@@ -75,7 +41,7 @@ mod tests {
 
     #[test]
     fn exposes_the_supported_tools_by_default() {
-        let names = tools(".", None)
+        let names = tools(".")
             .unwrap()
             .into_iter()
             .map(|tool| tool.name().to_string())
@@ -88,30 +54,8 @@ mod tests {
     }
 
     #[test]
-    fn selects_explicit_optional_tools_without_a_second_filtering_step() {
-        let enabled = vec!["read".to_string(), "webfetch".to_string()];
-        let names = tools(".", Some(&enabled))
-            .unwrap()
-            .into_iter()
-            .map(|tool| tool.name().to_string())
-            .collect::<Vec<_>>();
-
-        assert_eq!(names, ["read", "webfetch"]);
-    }
-
-    #[test]
-    fn rejects_unknown_tool_names() {
-        let error = tools(".", Some(&["read".into(), "reed".into()]))
-            .err()
-            .unwrap();
-
-        assert!(error.to_string().contains("unknown tool(s): reed"));
-        assert!(error.to_string().contains("available tools: read, glob"));
-    }
-
-    #[test]
     fn builtin_schemas_expose_only_the_supported_arguments() {
-        let definitions = tools(".", None)
+        let definitions = tools(".")
             .unwrap()
             .into_iter()
             .map(|tool| (tool.name().to_string(), tool.definition()))

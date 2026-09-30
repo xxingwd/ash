@@ -3,7 +3,8 @@ use std::{collections::HashMap, fmt, path::PathBuf, sync::Arc, time::Duration};
 #[cfg(test)]
 use ash_core::SessionError;
 use ash_core::{
-    AshError, Conversation, Input, SessionEvent, SessionId, SessionSummary, TurnActivity, TurnId,
+    AshError, CollaborationLifecycle, Conversation, Input, SessionEvent, SessionId, SessionSummary,
+    SessionView, TurnId,
 };
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -17,7 +18,6 @@ use crate::{
     operation::{BackgroundAction, OperationState, SubmissionPolicy, TurnStartOutcome},
     picker::PickerState,
     slash_command::{self, ParsedInput, SlashCommand},
-    SubagentUpdate, SubagentUpdateKind, SubagentView, SubagentViewState,
 };
 
 /// Pace complete assistant lines so streaming remains readable rather than
@@ -79,22 +79,19 @@ pub enum UiEvent {
         model: String,
         provider: String,
         protocol: String,
-        context_window: usize,
     },
-    TitleChanged {
+    Session {
         session_id: SessionId,
-        title: Option<String>,
+        event: SessionEvent,
     },
-    Session(SessionEvent),
-    Subagent(SubagentUpdate),
-    SubagentsChanged {
-        root_id: SessionId,
-        agents: Vec<SubagentUpdate>,
-    },
-    ConversationChanged {
+    SessionRecovered {
         session_id: SessionId,
         conversation: Conversation,
-        title: Option<String>,
+        snapshot: Arc<ash_core::SessionSnapshot>,
+    },
+    ConversationChanged {
+        source: ViewSource,
+        conversation: Conversation,
         input: Option<Input>,
     },
     CompactionCompleted {
@@ -108,22 +105,35 @@ pub enum UiEvent {
     Warning(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ContextUsage {
-    pub(crate) tokens: u64,
-    pub(crate) limit: u64,
+#[derive(Clone)]
+pub struct ViewSource(Arc<dyn Fn() -> SessionView + Send + Sync>);
+
+impl ViewSource {
+    pub fn new(query: impl Fn() -> SessionView + Send + Sync + 'static) -> Self {
+        Self(Arc::new(query))
+    }
+
+    fn read(&self) -> SessionView {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for ViewSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ViewSource")
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct TurnView {
     pub(crate) id: Option<TurnId>,
-    pub(crate) activity: Option<TurnActivity>,
     pub(crate) committed_steps: usize,
 }
 
 pub(crate) struct AppState {
     terminal_focused: bool,
-    pub(crate) session_title: Option<String>,
+    source: Option<ViewSource>,
+    pub(crate) view: Option<SessionView>,
     submission: Option<PendingSubmission>,
     pub(crate) protocol: String,
     pub(crate) model: String,
@@ -132,8 +142,6 @@ pub(crate) struct AppState {
     pub(crate) input: InputState,
     pub(crate) operation: OperationState,
     pub(crate) menu: ComposerMenuState,
-    pub(crate) subagents: Vec<SubagentView>,
-    pub(crate) session_id: Option<SessionId>,
     pub(crate) conversation: Conversation,
     pub(crate) inputs: HashMap<TurnId, String>,
     pub(crate) blocks: BlockStore,
@@ -141,7 +149,6 @@ pub(crate) struct AppState {
     pub(crate) scroll_top: Option<u16>,
     pub(crate) status: StatusState,
     pub(crate) turn: TurnView,
-    pub(crate) context: Option<ContextUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -218,7 +225,8 @@ impl AppState {
     ) -> Self {
         Self {
             terminal_focused: true,
-            session_title: None,
+            source: None,
+            view: None,
             submission: None,
             protocol,
             model,
@@ -227,8 +235,6 @@ impl AppState {
             input: InputState::with_history(input_history),
             operation: OperationState::default(),
             menu: ComposerMenuState::default(),
-            subagents: Vec::new(),
-            session_id: None,
             conversation: Conversation::new(),
             inputs: HashMap::new(),
             blocks: BlockStore::default(),
@@ -236,36 +242,26 @@ impl AppState {
             scroll_top: None,
             status: StatusState::default(),
             turn: TurnView::default(),
-            context: None,
         }
     }
 
-    fn select_session(
-        &mut self,
-        session_id: SessionId,
-        conversation: Conversation,
-        title: Option<String>,
-    ) -> bool {
-        let changed = self.session_id != Some(session_id);
-        self.session_title = title;
-        self.session_id = Some(session_id);
+    fn select_session(&mut self, source: ViewSource, conversation: Conversation) {
+        self.source = Some(source);
+        self.refresh_view();
         self.conversation = conversation;
         self.inputs.clear();
         self.turn = TurnView::default();
-        self.context = None;
-        changed
     }
 
     fn change_conversation(
         &mut self,
-        session_id: SessionId,
+        source: ViewSource,
         conversation: Conversation,
-        title: Option<String>,
     ) -> RenderPlan {
-        let initial_empty = self.session_id.is_none()
+        let initial_empty = self.session_id().is_none()
             && conversation.turns().is_empty()
             && conversation.summary().is_none();
-        self.select_session(session_id, conversation, title);
+        self.select_session(source, conversation);
         if initial_empty {
             RenderPlan::Redraw
         } else {
@@ -273,68 +269,86 @@ impl AppState {
         }
     }
 
-    fn sync_subagents(&mut self, root_id: SessionId, updates: Vec<SubagentUpdate>) {
-        self.subagents.retain(|agent| {
-            agent.root_id != root_id
-                || updates.iter().any(|update| {
-                    update.root_id == agent.root_id && update.session_id == agent.session_id
-                })
-        });
-        for update in updates {
-            self.update_subagent(update);
+    fn refresh_view(&mut self) {
+        if let Some(source) = &self.source {
+            let mut view = source.read();
+            if let Some(collaboration) = &mut view.collaboration {
+                collaboration.agents.sort_by(|left, right| {
+                    right
+                        .execution
+                        .is_active()
+                        .cmp(&left.execution.is_active())
+                        .then_with(|| left.name.cmp(&right.name))
+                });
+            }
+            self.view = Some(view);
         }
     }
 
-    fn update_subagent(&mut self, update: SubagentUpdate) {
-        let identity = |agent: &SubagentView| {
-            agent.root_id == update.root_id && agent.session_id == update.session_id
-        };
-        if matches!(update.kind, SubagentUpdateKind::Removed) {
-            self.subagents.retain(|agent| !identity(agent));
-            return;
-        }
+    pub(crate) fn session_title(&self) -> Option<&str> {
+        self.view
+            .as_ref()
+            .and_then(|view| view.session.title.as_deref())
+    }
 
-        let position = self.subagents.iter().position(identity).unwrap_or_else(|| {
-            self.subagents.push(SubagentView {
-                root_id: update.root_id,
-                session_id: update.session_id,
-                name: update.name.clone(),
-                state: SubagentViewState::Running,
-                activity: TurnActivity::default(),
-                completed_activity: TurnActivity::default(),
-                active_turn: None,
-            });
-            self.subagents.len() - 1
-        });
-        let agent = &mut self.subagents[position];
-        match update.kind {
-            SubagentUpdateKind::Snapshot {
-                state,
-                stats,
-                last_turn,
-            } => {
-                agent.state = state;
-                agent.name = update.name;
-                agent.completed_activity = TurnActivity {
-                    stats: stats.usage,
-                    completed_tool_calls: stats.completed_tool_calls,
-                };
-                // State snapshots may overtake forwarded Finished events.
-                if state == SubagentViewState::Idle || agent.active_turn == last_turn {
-                    agent.active_turn = None;
-                    agent.activity = TurnActivity::default();
-                }
+    fn session_id(&self) -> Option<SessionId> {
+        self.view.as_ref().map(|view| view.session.identity.id())
+    }
+
+    fn needs_refresh(&self) -> bool {
+        self.operation.shows_activity()
+            || self.view.as_ref().is_some_and(|view| {
+                view.session.phase.is_active()
+                    || view.session.queued_turns > 0
+                    || view.collaboration.as_ref().is_some_and(|collaboration| {
+                        collaboration.lifecycle == CollaborationLifecycle::Closing
+                            || collaboration.agents.iter().any(|agent| {
+                                agent.execution.is_active()
+                                    || agent
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|session| session.phase.is_active())
+                            })
+                    })
+            })
+    }
+
+    fn recover_session(
+        &mut self,
+        conversation: Conversation,
+        snapshot: &ash_core::SessionSnapshot,
+    ) -> RenderPlan {
+        let active = snapshot.phase.current_turn().map(|(id, _)| id);
+        if let Some(previous) = self.turn.id.filter(|id| Some(*id) != active) {
+            let settled = conversation.turns().iter().any(|turn| turn.id == previous);
+            if let Some(input) = self
+                .inputs
+                .remove(&previous)
+                .filter(|_| !settled && self.turn.committed_steps == 0 && self.input.is_empty())
+            {
+                self.input.restore_submission(input);
             }
-            SubagentUpdateKind::Session(event) => update_subagent_session(agent, event),
-            SubagentUpdateKind::Removed => {}
         }
-        self.subagents.sort_by(|left, right| {
-            right
-                .state
-                .is_active()
-                .cmp(&left.state.is_active())
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        self.inputs
+            .retain(|id, _| !conversation.turns().iter().any(|turn| turn.id == *id));
+        self.conversation = conversation;
+        self.turn = TurnView::default();
+        self.operation.complete_turn();
+        let mut plan = self.restore_session();
+        if let Some(turn_id) = active {
+            if let Some(input) = self.input(turn_id).map(str::to_string) {
+                let draft = std::mem::take(&mut self.input);
+                plan = plan.merge(self.commit_input(turn_id, &input));
+                self.input = draft;
+            } else {
+                self.track_turn(turn_id);
+            }
+            self.operation.start_turn();
+            if matches!(snapshot.phase, ash_core::SessionPhase::Cancelling { .. }) {
+                self.operation.begin_cancellation();
+            }
+        }
+        plan
     }
 
     fn queue_input(&mut self, turn_id: TurnId, input: String) {
@@ -402,33 +416,6 @@ impl AppState {
     ) -> std::io::Result<()> {
         self.sync_menu();
         terminal.resize_view(self, width, height)
-    }
-}
-
-fn update_subagent_session(agent: &mut SubagentView, event: SessionEvent) {
-    match event {
-        SessionEvent::Started(turn_id) if agent.active_turn != Some(turn_id) => {
-            agent.active_turn = Some(turn_id);
-            agent.activity = TurnActivity::default();
-        }
-        SessionEvent::Activity { turn_id, activity } if agent.active_turn == Some(turn_id) => {
-            agent.activity = activity;
-        }
-        SessionEvent::Discarded { turn_id, .. } if agent.active_turn == Some(turn_id) => {
-            agent.active_turn = None;
-            agent.activity = TurnActivity::default();
-        }
-        SessionEvent::Started(_)
-        | SessionEvent::Text { .. }
-        | SessionEvent::Retrying { .. }
-        | SessionEvent::Thought { .. }
-        | SessionEvent::Activity { .. }
-        | SessionEvent::Context { .. }
-        | SessionEvent::ToolStarted { .. }
-        | SessionEvent::ToolFinished { .. }
-        | SessionEvent::StepCommitted { .. }
-        | SessionEvent::Finished { .. }
-        | SessionEvent::Discarded { .. } => {}
     }
 }
 
@@ -514,15 +501,12 @@ impl App {
                         LoopAction::Exit => break,
                     }
                 }
-                _ = title_tick.tick() => {
+                _ = title_tick.tick(), if state.operation.shows_activity() => {
                     terminal.refresh_title(&state)?;
                 }
-                _ = status_tick.tick() => {
-                    let mut effect = RenderPlan::None;
-                    if state.operation.shows_activity() {
-                        effect = effect.merge(state.refresh_status());
-                    }
-                    state.apply(&mut terminal, effect)?;
+                _ = status_tick.tick(), if state.needs_refresh() => {
+                    state.refresh_view();
+                    state.apply(&mut terminal, RenderPlan::Redraw)?;
                 }
                 event = events.next() => {
                     let Some(event) = event else { break };
@@ -561,7 +545,6 @@ fn handle_ui_event(
             model,
             provider,
             protocol,
-            context_window,
         } => {
             state
                 .operation
@@ -569,33 +552,35 @@ fn handle_ui_event(
             state.model = model;
             state.provider = provider;
             state.protocol = protocol;
-            if let Some(context) = &mut state.context {
-                context.limit = context_window as u64;
-            }
+            state.refresh_view();
             let effect = state.command_output(&format!("Model: {}", state.model));
             state.apply(terminal, effect)?;
             Ok(LoopAction::Continue)
         }
-        UiEvent::TitleChanged { session_id, title } => {
-            if state.session_id == Some(session_id) {
-                if title.is_some() {
-                    state.session_title = title;
-                }
-                terminal.refresh_title(state)?;
+        UiEvent::Session { session_id, event } if state.session_id() == Some(session_id) => {
+            if matches!(
+                event,
+                SessionEvent::Started(_)
+                    | SessionEvent::StepCommitted { .. }
+                    | SessionEvent::ToolFinished { .. }
+                    | SessionEvent::Finished { .. }
+                    | SessionEvent::Discarded { .. }
+            ) {
+                state.refresh_view();
             }
+            handle_session_event(state, terminal, event)
+        }
+        UiEvent::SessionRecovered {
+            session_id,
+            conversation,
+            snapshot,
+        } if state.session_id() == Some(session_id) => {
+            state.refresh_view();
+            let plan = state.recover_session(conversation, &snapshot);
+            state.apply(terminal, plan)?;
             Ok(LoopAction::Continue)
         }
-        UiEvent::Session(event) => handle_session_event(state, terminal, event),
-        UiEvent::Subagent(update) => {
-            state.update_subagent(update);
-            state.apply(terminal, RenderPlan::Redraw)?;
-            Ok(LoopAction::Continue)
-        }
-        UiEvent::SubagentsChanged { root_id, agents } => {
-            state.sync_subagents(root_id, agents);
-            state.apply(terminal, RenderPlan::Redraw)?;
-            Ok(LoopAction::Continue)
-        }
+        UiEvent::Session { .. } | UiEvent::SessionRecovered { .. } => Ok(LoopAction::Continue),
         UiEvent::CommandFailed(error) => {
             state.finish_command_failure();
             let plan = state.error(&error).merge(RenderPlan::Redraw);
@@ -611,6 +596,7 @@ fn handle_ui_event(
             changed,
             conversation,
         } => {
+            state.refresh_view();
             state.conversation = conversation;
             state.operation.finish();
             let effect = if changed {
@@ -623,12 +609,11 @@ fn handle_ui_event(
             Ok(LoopAction::Continue)
         }
         UiEvent::ConversationChanged {
-            session_id,
+            source,
             conversation,
-            title,
             input,
         } => {
-            let effect = state.change_conversation(session_id, conversation, title);
+            let effect = state.change_conversation(source, conversation);
             state.menu.close_picker();
             state.operation.finish();
             if let Some(input) = input {
@@ -663,7 +648,7 @@ fn handle_session_event(
     let (plan, action) = update_session(state, event);
     state.apply(terminal, plan)?;
     if notify {
-        crate::notification::completed(state.session_title.as_deref());
+        crate::notification::completed(state.session_title());
     }
     Ok(action)
 }
@@ -675,6 +660,14 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             (state.reset_response(), LoopAction::Continue)
         }
         SessionEvent::Started(turn_id) => {
+            if state
+                .conversation
+                .turns()
+                .iter()
+                .any(|turn| turn.id == turn_id)
+            {
+                return (RenderPlan::None, LoopAction::Continue);
+            }
             if state
                 .current_turn_id()
                 .is_some_and(|current| current != turn_id)
@@ -692,10 +685,9 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
                 RenderPlan::None
             };
             state.track_turn(turn_id);
-            state.turn.activity = None;
             state.turn.committed_steps = 0;
             let start = state.operation.turn_started();
-            let effect = state.turn_started().merge(input_effect);
+            let effect = RenderPlan::Redraw.merge(input_effect);
             let action = match start {
                 TurnStartOutcome::StartedTurn => LoopAction::ResetTimers,
                 TurnStartOutcome::TurnAlreadyTracked => LoopAction::Continue,
@@ -709,18 +701,6 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
         SessionEvent::Thought { turn_id, text } if state.accepts_live_event(turn_id) => {
             let effect = state.thinking(&text);
             (effect, LoopAction::Continue)
-        }
-        SessionEvent::Activity { turn_id, activity } if state.accepts_live_event(turn_id) => {
-            state.turn.activity = Some(activity);
-            (RenderPlan::Redraw, LoopAction::Continue)
-        }
-        SessionEvent::Context {
-            turn_id,
-            tokens,
-            limit,
-        } if state.accepts_live_event(turn_id) => {
-            state.context = Some(ContextUsage { tokens, limit });
-            (RenderPlan::Redraw, LoopAction::Continue)
         }
         SessionEvent::ToolStarted {
             turn_id,
@@ -1331,16 +1311,28 @@ fn inserts_newline(key: &KeyEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::SubagentViewState;
-
     use super::*;
 
-    fn subagent_state(state: SubagentViewState) -> SubagentUpdateKind {
-        SubagentUpdateKind::Snapshot {
-            state,
-            stats: ash_core::SessionStats::default(),
+    fn snapshot(identity: ash_core::SessionIdentity) -> ash_core::SessionSnapshot {
+        ash_core::SessionSnapshot {
+            identity,
+            title: None,
+            stats: ash_core::SessionStats::ZERO,
             last_turn: None,
+            queued_turns: 0,
+            phase: ash_core::SessionPhase::Idle,
+            context: None,
         }
+    }
+
+    fn source(session_id: SessionId, title: Option<String>) -> ViewSource {
+        let mut snapshot = snapshot(ash_core::SessionIdentity::root(session_id));
+        snapshot.title = title;
+        let view = SessionView {
+            session: Arc::new(snapshot),
+            collaboration: None,
+        };
+        ViewSource::new(move || view.clone())
     }
 
     fn test_state() -> AppState {
@@ -1360,18 +1352,18 @@ mod tests {
         let first = SessionId::new();
 
         assert_eq!(
-            state.change_conversation(first, Conversation::new(), None),
+            state.change_conversation(source(first, None), Conversation::new()),
             RenderPlan::Redraw
         );
-        assert_eq!(state.session_id, Some(first));
+        assert_eq!(state.session_id(), Some(first));
         assert!(state.blocks.pending().is_empty());
 
         let second = SessionId::new();
         assert_eq!(
-            state.change_conversation(second, Conversation::new(), None),
+            state.change_conversation(source(second, None), Conversation::new()),
             RenderPlan::Rebuild
         );
-        assert_eq!(state.session_id, Some(second));
+        assert_eq!(state.session_id(), Some(second));
         assert!(state.blocks.pending().is_empty());
     }
 
@@ -1384,14 +1376,13 @@ mod tests {
 
         let mut state = test_state();
         state.change_conversation(
-            SessionId::new(),
+            source(SessionId::new(), Some("original title".into())),
             conversation,
-            Some("original title".into()),
         );
-        assert_eq!(state.session_title.as_deref(), Some("original title"));
+        assert_eq!(state.session_title(), Some("original title"));
 
-        state.change_conversation(SessionId::new(), Conversation::new(), None);
-        assert_eq!(state.session_title, None);
+        state.change_conversation(source(SessionId::new(), None), Conversation::new());
+        assert_eq!(state.session_title(), None);
     }
 
     #[test]
@@ -1639,289 +1630,126 @@ mod tests {
     }
 
     #[test]
-    fn subagent_events_are_scoped_by_root_and_session() {
-        let first = SessionId::new();
-        let second = SessionId::new();
-        let first_child = SessionId::new();
-        let second_child = SessionId::new();
+    fn child_execution_keeps_refreshing_after_the_root_finishes() {
+        let root = ash_core::SessionIdentity::root(SessionId::new());
         let mut state = test_state();
-        state.update_subagent(SubagentUpdate {
-            root_id: first,
-            session_id: first_child,
-            name: "first".to_string(),
-            kind: subagent_state(SubagentViewState::Running),
-        });
-        state.update_subagent(SubagentUpdate {
-            root_id: second,
-            session_id: second_child,
-            name: "second".to_string(),
-            kind: subagent_state(SubagentViewState::Running),
-        });
-
-        assert!(state.select_session(first, Conversation::new(), None));
-        assert_eq!(
-            state
-                .subagents
-                .iter()
-                .filter(|agent| agent.root_id == first)
-                .map(|agent| agent.name.as_str())
-                .collect::<Vec<_>>(),
-            ["first"]
-        );
-        assert!(state.select_session(second, Conversation::new(), None));
-        assert_eq!(
-            state
-                .subagents
-                .iter()
-                .filter(|agent| agent.root_id == second)
-                .map(|agent| agent.name.as_str())
-                .collect::<Vec<_>>(),
-            ["second"]
-        );
+        let mut view = SessionView {
+            session: Arc::new(snapshot(root)),
+            collaboration: Some(ash_core::CollaborationView {
+                lifecycle: CollaborationLifecycle::Open,
+                agents: vec![ash_core::ChildView {
+                    identity: root.child(),
+                    name: "worker".into(),
+                    profile: "default".into(),
+                    execution: ash_core::ChildExecution::Running,
+                    unread: false,
+                    started: true,
+                    session: None,
+                }],
+            }),
+        };
+        state.view = Some(view.clone());
+        assert!(!state.operation.is_busy());
+        assert!(state.needs_refresh());
+        // Execution remains active while the child turn is settled but its result is saving.
+        view.collaboration.as_mut().unwrap().agents[0].session =
+            Some(Arc::new(snapshot(root.child())));
+        state.view = Some(view.clone());
+        assert!(state.needs_refresh());
+        view.collaboration.as_mut().unwrap().agents[0].execution = ash_core::ChildExecution::Idle;
+        state.view = Some(view);
+        assert!(!state.needs_refresh());
     }
 
     #[test]
-    fn same_named_subagents_keep_independent_rows_and_states() {
-        let root_id = SessionId::new();
-        let first = SessionId::new();
-        let second = SessionId::new();
-        let mut state = test_state();
-        let update = |session_id, kind| SubagentUpdate {
-            root_id,
-            session_id,
-            name: "review Alice".into(),
-            kind,
-        };
-        for session_id in [first, second] {
-            state.update_subagent(update(
-                session_id,
-                subagent_state(SubagentViewState::Running),
-            ));
-        }
-        state.update_subagent(update(first, subagent_state(SubagentViewState::Idle)));
-        assert_eq!(state.subagents.len(), 2);
-        assert!(state
-            .subagents
-            .iter()
-            .any(|agent| agent.session_id == first && agent.state == SubagentViewState::Idle));
-        assert!(state
-            .subagents
-            .iter()
-            .any(|agent| agent.session_id == second && agent.state == SubagentViewState::Running));
-        state.update_subagent(update(first, SubagentUpdateKind::Removed));
-        assert_eq!(state.subagents.len(), 1);
-        assert_eq!(state.subagents[0].session_id, second);
-    }
-
-    #[test]
-    fn child_session_events_project_live_stats_and_tool_count() {
-        let root_id = SessionId::new();
-        let session_id = SessionId::new();
-        let turn_id = TurnId::new();
-        let mut state = test_state();
-        let update = |kind| SubagentUpdate {
-            root_id,
-            session_id,
-            name: "worker".to_string(),
-            kind,
-        };
-
-        state.update_subagent(update(subagent_state(SubagentViewState::Running)));
-        state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
-            turn_id,
-        ))));
-        let activity = TurnActivity {
-            stats: ash_core::TurnStats {
-                input_tokens: 120,
-                output_tokens: 25,
-                generation_ms: 200,
-            },
-            completed_tool_calls: 1,
-        };
-        state.update_subagent(update(SubagentUpdateKind::Session(
-            SessionEvent::Activity { turn_id, activity },
-        )));
-        let agent = &state.subagents[0];
-        assert_eq!(agent.active_turn, Some(turn_id));
-        assert_eq!(agent.activity, activity);
-        assert_eq!(agent.activity.completed_tool_calls, 1);
-    }
-
-    #[test]
-    fn child_stats_follow_session_snapshots_without_accumulating_finished_events() {
-        let root_id = SessionId::new();
-        let session_id = SessionId::new();
-        let mut state = test_state();
-        let update = |kind| SubagentUpdate {
-            root_id,
-            session_id,
-            name: "worker".into(),
-            kind,
-        };
-        let stats = ash_core::TurnStats {
-            input_tokens: 120,
-            output_tokens: 25,
-            generation_ms: 200,
-        };
-        for (index, result) in [
-            ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
-            ash_core::TurnResult::Cancelled,
-            ash_core::TurnResult::Failed("failure".into()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let prior = index as u64;
-            let turn_id = TurnId::new();
-            state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
-                turn_id,
-            ))));
-            assert_eq!(
-                state.subagents[0].total_activity().stats.input_tokens,
-                prior * 120
-            );
-            let snapshot = SessionEvent::Activity {
-                turn_id,
-                activity: TurnActivity {
-                    stats,
-                    completed_tool_calls: 2,
-                },
+    fn changing_sources_replaces_child_rows_and_title() {
+        let first = ash_core::SessionIdentity::root(SessionId::new());
+        let second = ash_core::SessionIdentity::root(SessionId::new());
+        let source = |identity: ash_core::SessionIdentity, name: &str| {
+            let mut session = snapshot(identity);
+            session.title = Some(name.into());
+            let view = SessionView {
+                session: Arc::new(session),
+                collaboration: Some(ash_core::CollaborationView {
+                    lifecycle: CollaborationLifecycle::Open,
+                    agents: vec![ash_core::ChildView {
+                        identity: identity.child(),
+                        name: name.into(),
+                        profile: "default".into(),
+                        execution: ash_core::ChildExecution::Idle,
+                        unread: false,
+                        started: true,
+                        session: None,
+                    }],
+                }),
             };
-            for _ in 0..2 {
-                state.update_subagent(update(SubagentUpdateKind::Session(snapshot.clone())));
-            }
-            state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
-                turn_id,
-            ))));
-            assert_eq!(
-                state.subagents[0].total_activity().stats.input_tokens,
-                (prior + 1) * 120
-            );
-            assert_eq!(
-                state.subagents[0].total_activity().completed_tool_calls,
-                prior + 2
-            );
-            let mut turn = settled_turn(turn_id, "task");
-            let settled = Arc::make_mut(&mut turn);
-            settled.stats = stats;
-            settled.result = result;
-            settled.steps = vec![Arc::new(ash_core::Step {
-                items: vec![ash_core::Item::ToolCall(ash_core::ToolCall {
-                    id: ash_core::ToolCallId::from_provider("tool"),
-                    name: "read".into(),
-                    arguments: serde_json::json!({}),
-                    result: Ok(ash_core::ToolOutput::from("done")),
-                })],
-            })];
-            let finished = SessionEvent::Finished {
-                turn,
-                summary: None,
-            };
-            for _ in 0..2 {
-                state.update_subagent(update(SubagentUpdateKind::Session(finished.clone())));
-            }
-            // Finished events never mutate the authoritative session aggregate.
-            assert_eq!(
-                state.subagents[0].completed_activity.stats.input_tokens,
-                prior * 120
-            );
-            let authoritative = update(SubagentUpdateKind::Snapshot {
-                state: SubagentViewState::Idle,
-                stats: ash_core::SessionStats {
-                    turns: prior + 1,
-                    usage: ash_core::TurnStats {
-                        input_tokens: (prior + 1) * 120,
-                        output_tokens: (prior + 1) * 25,
-                        generation_ms: (prior + 1) * 200,
-                    },
-                    completed_tool_calls: prior + 1,
-                },
-                last_turn: Some(turn_id),
-            });
-            state.update_subagent(authoritative.clone());
-            // A late activity event cannot replace settled totals.
-            state.update_subagent(update(SubagentUpdateKind::Session(snapshot)));
-            let total = state.subagents[0].total_activity();
-            assert_eq!(total.stats.input_tokens, (prior + 1) * 120);
-            assert_eq!(total.stats.output_tokens, (prior + 1) * 25);
-            assert_eq!(total.stats.generation_ms, (prior + 1) * 200);
-            assert_eq!(total.completed_tool_calls, prior + 1);
-            state.sync_subagents(root_id, vec![authoritative]);
-            assert_eq!(state.subagents[0].total_activity(), total);
-        }
-        let previous = state.subagents[0].total_activity();
-        let discarded = TurnId::new();
-        state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
-            discarded,
-        ))));
-        state.update_subagent(update(SubagentUpdateKind::Session(
-            SessionEvent::Discarded {
-                turn_id: discarded,
-                error: None,
-            },
-        )));
-        assert_eq!(state.subagents[0].total_activity(), previous);
-        state.sync_subagents(root_id, Vec::new());
-        assert!(state.subagents.is_empty());
+            ViewSource::new(move || view.clone())
+        };
+        let mut state = test_state();
+        state.select_session(source(first, "first"), Conversation::new());
+        state.select_session(source(second, "second"), Conversation::new());
+        assert_eq!(state.session_id(), Some(second.id()));
+        assert_eq!(state.session_title(), Some("second"));
+        let agents = &state
+            .view
+            .as_ref()
+            .unwrap()
+            .collaboration
+            .as_ref()
+            .unwrap()
+            .agents;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].identity.parent_id(), Some(second.id()));
+        assert_eq!(agents[0].name, "second");
     }
 
     #[test]
-    fn session_snapshot_overtaking_finish_clears_live_stats_without_double_counting() {
-        let root_id = SessionId::new();
-        let session_id = SessionId::new();
-        let turn_id = TurnId::new();
+    fn activity_events_wait_for_the_scheduled_snapshot_refresh() {
         let mut state = test_state();
-        let update = |kind| SubagentUpdate {
-            root_id,
-            session_id,
-            name: "restored".into(),
-            kind,
-        };
-        let stats = ash_core::SessionStats {
-            turns: 3,
-            usage: ash_core::TurnStats {
-                input_tokens: 900,
-                output_tokens: 60,
-                generation_ms: 500,
-            },
-            completed_tool_calls: 8,
-        };
-        let snapshot = |last_turn| {
-            update(SubagentUpdateKind::Snapshot {
-                state: SubagentViewState::Idle,
-                stats,
-                last_turn,
-            })
-        };
-        state.sync_subagents(root_id, vec![snapshot(None)]);
-        assert_eq!(state.subagents[0].total_activity().stats, stats.usage);
-        state.update_subagent(update(SubagentUpdateKind::Session(SessionEvent::Started(
-            turn_id,
-        ))));
-        state.update_subagent(update(SubagentUpdateKind::Session(
+        let id = TurnId::new();
+        state.queue_input(id, "question".into());
+        update_session(&mut state, SessionEvent::Started(id));
+        for event in [
             SessionEvent::Activity {
-                turn_id,
-                activity: TurnActivity {
-                    stats: stats.usage,
-                    completed_tool_calls: 1,
-                },
+                turn_id: id,
+                activity: ash_core::TurnActivity::default(),
             },
-        )));
-        state.update_subagent(update(SubagentUpdateKind::Snapshot {
-            state: SubagentViewState::Running,
-            stats,
-            last_turn: Some(turn_id),
-        }));
-        state.update_subagent(update(SubagentUpdateKind::Session(
+            SessionEvent::Context {
+                turn_id: id,
+                tokens: 500,
+                limit: 1_000,
+            },
+        ] {
+            let (plan, _) = update_session(&mut state, event);
+            assert_eq!(plan, RenderPlan::None);
+        }
+    }
+
+    #[test]
+    fn recovering_settled_history_ignores_delayed_turn_events() {
+        let mut state = test_state();
+        let turn = settled_turn(TurnId::new(), "question");
+        state.queue_input(turn.id, "question".into());
+        update_session(&mut state, SessionEvent::Started(turn.id));
+        let mut conversation = Conversation::new();
+        conversation.push(Arc::clone(&turn), None);
+        state.recover_session(
+            conversation,
+            &snapshot(ash_core::SessionIdentity::root(SessionId::new())),
+        );
+        assert!(!state.operation.is_busy());
+        for event in [
+            SessionEvent::Started(turn.id),
             SessionEvent::Finished {
-                turn: settled_turn(turn_id, "done"),
+                turn: Arc::clone(&turn),
                 summary: None,
             },
-        )));
-        assert_eq!(state.subagents[0].total_activity().stats, stats.usage);
-        assert_eq!(state.subagents[0].total_activity().completed_tool_calls, 8);
-        state.sync_subagents(root_id, vec![snapshot(Some(turn_id))]);
-        assert_eq!(state.subagents[0].total_activity().stats, stats.usage);
+        ] {
+            let (plan, _) = update_session(&mut state, event);
+            assert_eq!(plan, RenderPlan::None);
+        }
+        assert_eq!(state.conversation.turns().len(), 1);
+        assert!(!state.operation.is_busy());
     }
 
     #[test]
@@ -1936,6 +1764,42 @@ mod tests {
         assert_eq!(state.finish_turn(first).as_deref(), Some("first"));
         assert_eq!(state.finish_turn(second).as_deref(), Some("second"));
         assert!(state.inputs.is_empty());
+    }
+
+    #[test]
+    fn recovery_uses_the_history_phase_when_the_live_snapshot_has_advanced() {
+        let mut state = test_state();
+        let identity = ash_core::SessionIdentity::root(SessionId::new());
+        let turn = settled_turn(TurnId::new(), "question");
+        state.queue_input(turn.id, "question".into());
+        update_session(&mut state, SessionEvent::Started(turn.id));
+        state.input.set_text("next draft");
+        state.input.move_left();
+        let cursor = state.input.cursor();
+        let mut history_snapshot = snapshot(identity);
+        history_snapshot.phase = ash_core::SessionPhase::Running {
+            turn_id: turn.id,
+            activity: ash_core::TurnActivity::default(),
+        };
+        let mut live = snapshot(identity);
+        live.last_turn = Some(turn.id);
+        state.view = Some(SessionView {
+            session: Arc::new(live),
+            collaboration: None,
+        });
+        state.recover_session(Conversation::new(), &history_snapshot);
+        assert_eq!(state.input.text(), "next draft");
+        assert_eq!(state.input.cursor(), cursor);
+        assert_eq!(state.current_turn_id(), Some(turn.id));
+        update_session(
+            &mut state,
+            SessionEvent::Finished {
+                turn,
+                summary: None,
+            },
+        );
+        assert_eq!(state.conversation.turns().len(), 1);
+        assert!(!state.operation.is_busy());
     }
 
     fn settled_turn(id: TurnId, input: &str) -> Arc<ash_core::Turn> {
@@ -2091,65 +1955,6 @@ mod tests {
             "only the footer is new"
         );
         assert_eq!(state.turn.committed_steps, 0);
-    }
-
-    #[test]
-    fn context_snapshot_survives_turn_boundaries() {
-        let mut state = test_state();
-        let id = TurnId::new();
-        state.queue_input(id, "question".to_string());
-        update_session(&mut state, SessionEvent::Started(id));
-        update_session(
-            &mut state,
-            SessionEvent::Context {
-                turn_id: id,
-                tokens: 500,
-                limit: 1_000,
-            },
-        );
-
-        update_session(
-            &mut state,
-            SessionEvent::Finished {
-                turn: settled_turn(id, "question"),
-                summary: None,
-            },
-        );
-
-        assert_eq!(
-            state.context,
-            Some(ContextUsage {
-                tokens: 500,
-                limit: 1_000
-            })
-        );
-
-        let next = TurnId::new();
-        state.queue_input(next, "follow up".to_string());
-        update_session(&mut state, SessionEvent::Started(next));
-        assert_eq!(
-            state.context,
-            Some(ContextUsage {
-                tokens: 500,
-                limit: 1_000
-            })
-        );
-
-        update_session(
-            &mut state,
-            SessionEvent::Context {
-                turn_id: next,
-                tokens: 800,
-                limit: 1_000,
-            },
-        );
-        assert_eq!(
-            state.context,
-            Some(ContextUsage {
-                tokens: 800,
-                limit: 1_000
-            })
-        );
     }
 
     #[test]

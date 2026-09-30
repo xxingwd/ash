@@ -4,6 +4,7 @@ mod event;
 mod identity;
 mod model;
 mod paths;
+mod snapshot;
 mod tool;
 mod types;
 
@@ -13,6 +14,7 @@ pub use event::*;
 pub use identity::*;
 pub use model::{ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream};
 pub use paths::*;
+pub use snapshot::*;
 pub use tool::*;
 pub use types::*;
 

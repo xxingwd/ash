@@ -5,22 +5,20 @@ use std::{
 };
 
 use ash_core::{
-    ash_data_dir, Conversation, Input, SessionId, SessionIdentity, SessionStats, SessionSummary,
-    Step, StorageError, Turn, TurnId, TurnResult, TurnStats,
+    Conversation, Input, SessionId, SessionIdentity, SessionStats, SessionSummary, Step,
+    StorageError, Turn, TurnId, TurnResult, TurnStats,
 };
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
-use tracing::warn;
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 
 const MAX_SESSION_TITLE_CHARS: usize = 160;
-const MAX_INIT_RECORD_BYTES: usize = 1024 * 1024;
 const UNTITLED_CHAT: &str = "Untitled chat";
 
 #[derive(Debug)]
 pub(crate) struct StoredSession {
-    pub(crate) name: Option<String>,
-    pub(crate) definition: Option<crate::AgentConfig>,
+    pub(crate) title: String,
+    pub(crate) config: crate::AgentConfig,
     pub(crate) identity: SessionIdentity,
     pub(crate) conversation: Conversation,
 }
@@ -32,18 +30,15 @@ pub(crate) struct OpenedSession {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
     Config {
         config: crate::AgentConfig,
     },
-    Title {
-        title: String,
-    },
     Init {
-        definition: Option<crate::AgentConfig>,
+        config: crate::AgentConfig,
         identity: SessionIdentity,
-        created_at: String,
+        created_at: DateTime<Utc>,
         title: String,
     },
     TurnStart {
@@ -52,8 +47,6 @@ enum Record {
     },
     TurnStep {
         step: Arc<Step>,
-        #[serde(default, rename = "definition", skip_serializing)]
-        _definition: Option<serde::de::IgnoredAny>,
     },
     TurnEnd {
         result: TurnResult,
@@ -65,12 +58,7 @@ enum Record {
     },
     Checkpoint {
         summary: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        archived_stats: Option<SessionStats>,
-    },
-    Definition {
-        #[serde(default, rename = "definition", skip_serializing)]
-        _definition: Option<serde::de::IgnoredAny>,
+        archived_stats: SessionStats,
     },
 }
 
@@ -82,7 +70,7 @@ pub(crate) struct TurnStart {
 #[derive(Debug)]
 pub(crate) struct SessionWriter {
     initial_title: Option<String>,
-    initial_definition: Option<crate::AgentConfig>,
+    initial_config: crate::AgentConfig,
     path: PathBuf,
     identity: SessionIdentity,
     file: Option<tokio::fs::File>,
@@ -90,10 +78,15 @@ pub(crate) struct SessionWriter {
 }
 
 impl SessionWriter {
-    fn new(directory: &Path, identity: SessionIdentity) -> Self {
+    fn new(
+        directory: &Path,
+        identity: SessionIdentity,
+        config: crate::AgentConfig,
+        title: Option<String>,
+    ) -> Self {
         Self {
-            initial_title: None,
-            initial_definition: None,
+            initial_title: title,
+            initial_config: config,
             path: directory.join(session_filename(identity.id())),
             identity,
             file: None,
@@ -101,10 +94,15 @@ impl SessionWriter {
         }
     }
 
-    fn existing(path: PathBuf, identity: SessionIdentity, file: tokio::fs::File) -> Self {
+    fn existing(
+        path: PathBuf,
+        identity: SessionIdentity,
+        config: crate::AgentConfig,
+        file: tokio::fs::File,
+    ) -> Self {
         Self {
             initial_title: None,
-            initial_definition: None,
+            initial_config: config,
             path,
             identity,
             file: Some(file),
@@ -114,10 +112,6 @@ impl SessionWriter {
 
     pub(crate) async fn initialize(&mut self, title: &Input) -> Result<(), ash_core::AshError> {
         self.append_with_title(Vec::new(), Some(title)).await
-    }
-
-    pub(crate) fn set_initial_title(&mut self, title: Option<String>) {
-        self.initial_title = title;
     }
 
     #[cfg(test)]
@@ -135,10 +129,7 @@ impl SessionWriter {
         step: Arc<Step>,
     ) -> Result<(), ash_core::AshError> {
         let mut records = start.into_iter().map(Record::from).collect::<Vec<_>>();
-        records.push(Record::TurnStep {
-            step,
-            _definition: None,
-        });
+        records.push(Record::TurnStep { step });
         self.append(records).await
     }
 
@@ -162,25 +153,23 @@ impl SessionWriter {
         &mut self,
         config: crate::AgentConfig,
     ) -> Result<(), ash_core::AshError> {
-        if self.file.is_none() {
-            self.initial_definition = Some(config);
+        if self.file.is_none() && !self.failed {
+            self.initial_config = config;
             Ok(())
         } else {
             self.append(vec![Record::Config { config }]).await
         }
     }
 
-    pub(crate) fn set_definition(&mut self, definition: crate::AgentConfig) {
-        if self.initial_definition.is_none() {
-            self.initial_definition = Some(definition);
-        }
-    }
-
     #[cfg(test)]
-    pub(crate) async fn checkpoint(&mut self, summary: String) -> Result<(), ash_core::AshError> {
+    pub(crate) async fn checkpoint(
+        &mut self,
+        summary: String,
+        archived_stats: SessionStats,
+    ) -> Result<(), ash_core::AshError> {
         self.append(vec![Record::Checkpoint {
             summary,
-            archived_stats: None,
+            archived_stats,
         }])
         .await
     }
@@ -189,13 +178,13 @@ impl SessionWriter {
         &mut self,
         summary: String,
         usage: TurnStats,
+        archived_stats: SessionStats,
     ) -> Result<(), ash_core::AshError> {
-        // The existing log contains the archived turns and usage; scanning rebuilds totals.
         self.append(vec![
             Record::Usage { stats: usage },
             Record::Checkpoint {
                 summary,
-                archived_stats: None,
+                archived_stats,
             },
         ])
         .await
@@ -213,12 +202,11 @@ impl SessionWriter {
         conversation: &Conversation,
         title: &Input,
     ) -> Result<(), ash_core::AshError> {
-        // A seed has no archived turns to scan, so carry their totals explicitly.
         let mut records = conversation
             .summary()
             .map(|summary| Record::Checkpoint {
                 summary: summary.to_string(),
-                archived_stats: Some(conversation.archived_stats()),
+                archived_stats: conversation.archived_stats(),
             })
             .into_iter()
             .collect::<Vec<_>>();
@@ -293,11 +281,9 @@ impl SessionWriter {
                     Record::TurnStart { input, .. } => Some(input),
                     Record::Config { .. }
                     | Record::Init { .. }
-                    | Record::Title { .. }
                     | Record::TurnStep { .. }
                     | Record::TurnEnd { .. }
                     | Record::Usage { .. }
-                    | Record::Definition { .. }
                     | Record::Checkpoint { .. } => None,
                 })
                 .or(title);
@@ -307,20 +293,15 @@ impl SessionWriter {
             encode(
                 &mut data,
                 &Record::Init {
-                    definition: self.initial_definition.clone(),
+                    config: self.initial_config.clone(),
                     identity: self.identity,
-                    created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                    created_at: Utc::now(),
                     title: self
                         .initial_title
                         .clone()
                         .unwrap_or_else(|| input_title(first_input)),
                 },
             )?;
-            if data.len() > MAX_INIT_RECORD_BYTES {
-                return Err(corrupt(
-                    "initial session definition exceeds the 1 MiB metadata limit",
-                ));
-            }
         }
         for record in records {
             encode(&mut data, &record)?;
@@ -360,10 +341,12 @@ fn turn_records(turn: &Turn, summary: Option<String>) -> Vec<Record> {
         id: turn.id,
         input: turn.input.clone(),
     })
-    .chain(turn.steps.iter().cloned().map(|step| Record::TurnStep {
-        step,
-        _definition: None,
-    }))
+    .chain(
+        turn.steps
+            .iter()
+            .cloned()
+            .map(|step| Record::TurnStep { step }),
+    )
     .chain(std::iter::once(Record::TurnEnd {
         result: turn.result.clone(),
         stats: turn.stats,
@@ -374,12 +357,6 @@ fn turn_records(turn: &Turn, summary: Option<String>) -> Vec<Record> {
 
 pub(crate) struct JsonlSessionStore {
     directory: PathBuf,
-}
-
-impl Default for JsonlSessionStore {
-    fn default() -> Self {
-        Self::new(ash_data_dir().join("sessions"))
-    }
 }
 
 impl JsonlSessionStore {
@@ -393,12 +370,13 @@ impl JsonlSessionStore {
         &self.directory
     }
 
-    pub(crate) async fn open_new(
+    pub(crate) fn new_writer(
         &self,
         identity: SessionIdentity,
-    ) -> Result<SessionWriter, ash_core::AshError> {
-        ensure_directory(&self.directory).await?;
-        Ok(SessionWriter::new(&self.directory, identity))
+        config: crate::AgentConfig,
+        title: Option<String>,
+    ) -> SessionWriter {
+        SessionWriter::new(&self.directory, identity, config, title)
     }
 
     pub(crate) async fn receipt_recorded(
@@ -406,29 +384,34 @@ impl JsonlSessionStore {
         session: SessionId,
         message_id: &str,
     ) -> Result<bool, ash_core::AshError> {
-        let mut file =
-            match tokio::fs::File::open(self.directory.join(session_filename(session))).await {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(StorageError::from(error).into()),
-            };
+        let path = self.directory.join(session_filename(session));
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(StorageError::from(error).into()),
+        };
         let mut reader = BufReader::new(&mut file);
         let mut line = Vec::new();
+        let Some(read) = read_complete_line(&mut reader, &mut line).await? else {
+            return Ok(false);
+        };
+        init_from_record(decode(&line, &path)?, &path)?;
+        let mut offset = read as u64;
+        let mut validator = RecordValidator::default();
         let mut matched = false;
-        while read_complete_line(&mut reader, &mut line).await?.is_some() {
-            let record = match serde_json::from_slice::<Record>(&line) {
-                Ok(record) => record,
-                Err(_) => return Ok(false),
-            };
+        while let Some(read) = read_complete_line(&mut reader, &mut line).await? {
+            let record = decode(&line, &path)?;
+            validator.validate(&record, offset, &path)?;
+            offset += read as u64;
             match record {
                 Record::TurnStart { .. } => matched = false,
                 Record::TurnStep { step, .. } => {
                     matched |= step.tool_calls().any(|call| {
                         call.result.as_ref().ok().is_some_and(|output| {
-                            output.receipt.as_ref().map_or_else(
-                                || legacy_receipt_matches(call, message_id),
-                                |receipt| receipt.id == message_id,
-                            )
+                            output
+                                .receipt
+                                .as_ref()
+                                .is_some_and(|receipt| receipt.id == message_id)
                         })
                     });
                 }
@@ -452,13 +435,6 @@ impl JsonlSessionStore {
         }
         let mut file = open_locked(&path).await?;
         let replay = replay_file(&mut file, &path).await?;
-        if replay.session.identity.id() != session_id {
-            return Err(StorageError::IdentityMismatch {
-                expected: session_id,
-                actual: replay.session.identity.id(),
-            }
-            .into());
-        }
         let length = file.metadata().await.map_err(StorageError::from)?.len();
         if replay.valid_len < length {
             file.set_len(replay.valid_len)
@@ -469,7 +445,12 @@ impl JsonlSessionStore {
         file.seek(std::io::SeekFrom::End(0))
             .await
             .map_err(StorageError::from)?;
-        let writer = SessionWriter::existing(path, replay.session.identity, file);
+        let writer = SessionWriter::existing(
+            path,
+            replay.session.identity,
+            replay.session.config.clone(),
+            file,
+        );
         Ok(Some(OpenedSession {
             writer,
             session: replay.session,
@@ -514,13 +495,7 @@ impl JsonlSessionStore {
         let root_path = self.directory.join(session_filename(root_id));
         let mut paths = Vec::new();
         for path in self.session_paths().await? {
-            let init = match read_init(&path).await {
-                Ok(init) => init,
-                Err(error) => {
-                    warn!(path = %path.display(), %error, "skipping unreadable session");
-                    continue;
-                }
-            };
+            let init = read_init(&path).await?;
             if init.identity.root_id() == root_id {
                 paths.push(path);
             }
@@ -530,7 +505,7 @@ impl JsonlSessionStore {
             .map_err(StorageError::from)?
         {
             let root = read_init(&root_path).await?;
-            if !root.identity.is_root() || root.identity.id() != root_id {
+            if !root.identity.is_root() {
                 return Err(StorageError::IdentityMismatch {
                     expected: root_id,
                     actual: root.identity.id(),
@@ -587,14 +562,17 @@ impl JsonlSessionStore {
     ) -> Result<Vec<SessionSummary>, ash_core::AshError> {
         let mut summaries = Vec::new();
         for path in self.session_paths().await? {
-            match open_metadata(&path).await {
-                Ok((init, _reader)) if includes(init.identity) => summaries.push(SessionSummary {
+            let init = read_init(&path).await?;
+            if includes(init.identity) {
+                summaries.push(SessionSummary {
                     session_id: init.identity.id(),
                     title: init.title,
-                    created_at: display_created_at(&init.created_at),
-                }),
-                Ok(_) => {}
-                Err(error) => warn!(path = %path.display(), %error, "skipping unreadable session"),
+                    created_at: init
+                        .created_at
+                        .with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
+                });
             }
         }
         Ok(summaries)
@@ -614,7 +592,7 @@ impl JsonlSessionStore {
                     .metadata()
                     .await
                     .and_then(|metadata| metadata.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    .map_err(StorageError::from)?;
                 paths.push((modified, path));
             }
         }
@@ -623,22 +601,10 @@ impl JsonlSessionStore {
     }
 }
 
-// Compatibility for records written before ToolOutput carried receipt metadata.
-// New writes and live acknowledgement never inspect display text.
-fn legacy_receipt_matches(call: &ash_core::ToolCall, message_id: &str) -> bool {
-    call.name == "receive"
-        && call
-            .result
-            .as_ref()
-            .ok()
-            .and_then(|output| serde_json::from_str::<serde_json::Value>(&output.text).ok())
-            .is_some_and(|value| value["result"]["message_id"].as_str() == Some(message_id))
-}
-
 struct Init {
-    definition: Option<crate::AgentConfig>,
+    config: crate::AgentConfig,
     identity: SessionIdentity,
-    created_at: String,
+    created_at: DateTime<Utc>,
     title: String,
 }
 
@@ -674,18 +640,12 @@ impl RecordValidator {
         path: &Path,
     ) -> Result<Option<u64>, ash_core::AshError> {
         match record {
-            Record::Title { title } => {
-                if title.trim().is_empty() {
-                    return Err(corrupt_at(path, "title cannot be empty", None));
-                }
-                Ok(None)
-            }
             Record::Config { .. } if self.open.is_some() => Err(corrupt_at(
                 path,
                 "configuration appears inside open turn",
                 None,
             )),
-            Record::Config { .. } | Record::Definition { .. } => Ok(None),
+            Record::Config { .. } => Ok(None),
             Record::Init { .. } => Err(corrupt_at(
                 path,
                 "Init record appears after the first line",
@@ -758,11 +718,8 @@ async fn replay_file(
         let Some(_) = read_complete_line(&mut reader, &mut line).await? else {
             break;
         };
-        if line.is_empty() {
-            continue;
-        }
         match decode(&line, path)? {
-            Record::Config { .. } | Record::Definition { .. } | Record::Title { .. } => {}
+            Record::Config { .. } => {}
             Record::Init { .. } => {
                 return Err(corrupt_at(
                     path,
@@ -810,8 +767,8 @@ async fn replay_file(
     }
     Ok(Replay {
         session: StoredSession {
-            name: Some(scan.init.title),
-            definition: scan.init.definition,
+            title: scan.init.title,
+            config: scan.init.config,
             identity: scan.init.identity,
             conversation,
         },
@@ -828,14 +785,8 @@ async fn scan_file(
         .map_err(StorageError::from)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    let mut valid_len = 0_u64;
-    let mut init = loop {
-        let read = read_init_line(&mut reader, &mut line, path).await?;
-        valid_len += read as u64;
-        if !line.is_empty() {
-            break init_from_record(decode(&line, path)?, path)?;
-        }
-    };
+    let (mut init, read) = read_init_record(&mut reader, path).await?;
+    let mut valid_len = read as u64;
     let mut validator = RecordValidator::default();
     let mut replay_offset = valid_len;
     let mut totals = SessionStats::default();
@@ -846,18 +797,14 @@ async fn scan_file(
         let Some(read) = read_complete_line(&mut reader, &mut line).await? else {
             break;
         };
-        valid_len = valid_len.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        if line.is_empty() {
-            continue;
-        }
+        valid_len += read as u64;
         let record = decode(&line, path)?;
         if let Some(boundary) = validator.validate(&record, offset, path)? {
             replay_offset = boundary;
             archived_stats = totals;
         }
         match record {
-            Record::Config { config } => init.definition = Some(config),
-            Record::Title { .. } => {}
+            Record::Config { config } => init.config = config,
             Record::TurnStart { .. } => {
                 tool_calls = 0;
             }
@@ -875,7 +822,7 @@ async fn scan_file(
                 totals.usage = totals.usage.saturating_add(stats);
             }
             Record::Checkpoint {
-                archived_stats: Some(stats),
+                archived_stats: stats,
                 ..
             } => {
                 totals = stats;
@@ -910,61 +857,53 @@ async fn read_complete_line(
 }
 
 async fn read_init(path: &Path) -> Result<Init, ash_core::AshError> {
-    open_metadata(path).await.map(|(init, _)| init)
-}
-
-async fn open_metadata(
-    path: &Path,
-) -> Result<(Init, BufReader<tokio::fs::File>), ash_core::AshError> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(StorageError::from)?;
     let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    read_init_line(&mut reader, &mut line, path).await?;
-    let init = init_from_record(decode(&line, path)?, path)?;
-    Ok((init, reader))
+    read_init_record(&mut reader, path)
+        .await
+        .map(|(init, _)| init)
 }
 
-async fn read_init_line(
+async fn read_init_record(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-    line: &mut Vec<u8>,
     path: &Path,
-) -> Result<usize, ash_core::AshError> {
-    line.clear();
-    let bytes = reader
-        .take(MAX_INIT_RECORD_BYTES as u64 + 1)
-        .read_until(b'\n', line)
-        .await
-        .map_err(StorageError::from)?;
-    if bytes > MAX_INIT_RECORD_BYTES {
-        return Err(corrupt_at(path, "Init record is too large", None));
-    }
-    if bytes == 0 || !line.ends_with(b"\n") {
-        return Err(corrupt_at(path, "missing complete Init record", None));
-    }
-    line.pop();
-    Ok(bytes)
+) -> Result<(Init, usize), ash_core::AshError> {
+    let mut line = Vec::new();
+    let read = read_complete_line(reader, &mut line)
+        .await?
+        .ok_or_else(|| corrupt_at(path, "missing complete Init record", None))?;
+    Ok((init_from_record(decode(&line, path)?, path)?, read))
 }
 
 fn init_from_record(record: Record, path: &Path) -> Result<Init, ash_core::AshError> {
     match record {
         Record::Init {
-            definition,
+            config,
             identity,
             created_at,
             title,
-        } if !created_at.trim().is_empty() && !title.trim().is_empty() => Ok(Init {
-            definition,
-            identity,
-            created_at,
-            title,
-        }),
-        Record::Init { .. } => Err(corrupt_at(path, "Init fields cannot be empty", None)),
+        } if !title.trim().is_empty() => {
+            let expected = canonical_session_id(path)
+                .ok_or_else(|| corrupt_at(path, "invalid session filename", None))?;
+            if identity.id() != expected {
+                return Err(StorageError::IdentityMismatch {
+                    expected,
+                    actual: identity.id(),
+                }
+                .into());
+            }
+            Ok(Init {
+                config,
+                identity,
+                created_at,
+                title,
+            })
+        }
+        Record::Init { .. } => Err(corrupt_at(path, "Init.title cannot be empty", None)),
         Record::Config { .. }
-        | Record::Title { .. }
         | Record::TurnStart { .. }
-        | Record::Definition { .. }
         | Record::TurnStep { .. }
         | Record::TurnEnd { .. }
         | Record::Usage { .. }
@@ -1088,7 +1027,8 @@ fn canonical_session_id(path: &Path) -> Option<SessionId> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
         return None;
     }
-    path.file_stem()?.to_str()?.parse().ok()
+    let id = path.file_stem()?.to_str()?.parse().ok()?;
+    (path.file_name()?.to_str()? == session_filename(id)).then_some(id)
 }
 
 pub(crate) fn input_title(input: &Input) -> String {
@@ -1117,18 +1057,6 @@ fn shorten_title(title: &str) -> String {
         .collect()
 }
 
-fn display_created_at(created_at: &str) -> String {
-    DateTime::parse_from_rfc3339(created_at).map_or_else(
-        |_| created_at.to_string(),
-        |created_at| {
-            created_at
-                .with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,59 +1065,155 @@ mod tests {
     };
     use tempfile::TempDir;
 
-    #[test]
-    fn legacy_definitions_are_ignored_without_skipping_steps() {
-        let path = Path::new("legacy.jsonl");
-        let step = serde_json::json!({"type": "turn_step", "step": {"items": [{"Text": "kept"}]}, "definition": {"invalid_legacy_shape": true}});
-        let record = decode(step.to_string().as_bytes(), path).unwrap();
-        let Record::TurnStep { step, .. } = record else {
-            panic!("expected step")
-        };
-        assert_eq!(step.items[0].text(), Some("kept"));
-        assert!(decode(
-            br#"{"type":"definition","definition":{"ignored":true}}"#,
-            path
-        )
-        .is_ok());
-        let encoded = serde_json::to_value(Record::TurnStep {
-            step,
-            _definition: None,
-        })
-        .unwrap();
-        assert!(encoded.get("definition").is_none());
+    fn test_config() -> crate::AgentConfig {
+        crate::Agent::new(ash_core::ModelId::new("test"), Vec::new()).config()
     }
 
     #[tokio::test]
-    async fn restores_records_with_unknown_fields() {
+    async fn rejects_records_with_unknown_fields() {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
         let expected = tool_turn(1);
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(0, "first"), None).await.unwrap();
-        writer.checkpoint("earlier turns".into()).await.unwrap();
+        writer.configure(test_config()).await.unwrap();
+        writer.record_usage(TurnStats::default()).await.unwrap();
+        writer
+            .checkpoint("earlier turns".into(), stats(1))
+            .await
+            .unwrap();
         writer.commit_turn(expected.clone(), None).await.unwrap();
         drop(writer);
 
         let path = directory.path().join(session_filename(id));
         let data = tokio::fs::read_to_string(&path).await.unwrap();
-        let data = data
+        let records = data
             .lines()
-            .map(|line| {
-                let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
-                record["future_field"] = serde_json::json!({"nested": [1, true]});
-                record.to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        tokio::fs::write(&path, data).await.unwrap();
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        for index in 0..records.len() {
+            let mut invalid = records.clone();
+            invalid[index]["future_field"] = serde_json::json!({"nested": [1, true]});
+            let data = invalid
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            tokio::fs::write(&path, data).await.unwrap();
+            assert!(store.open(id).await.is_err(), "record {index}");
+            assert!(
+                store.receipt_recorded(id, "absent").await.is_err(),
+                "record {index}"
+            );
+        }
 
-        let opened = store.open(id).await.unwrap().unwrap();
-        assert_eq!(opened.session.conversation.summary(), Some("earlier turns"));
-        assert_eq!(opened.session.conversation.turns(), &[expected]);
         assert!(decode(br#"{"type":"future_record"}"#, &path).is_err());
         assert!(decode(br#"{"type":"turn_start","id":1}"#, &path).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_nested_session_data() {
+        let config = crate::Agent::new(ash_core::ModelId::new("test"), Vec::new())
+            .with_profile(crate::Profile::builtin("default").unwrap())
+            .unwrap()
+            .config();
+        let records = [
+            (
+                Record::Init {
+                    config,
+                    identity: SessionIdentity::root(SessionId::new()),
+                    created_at: Utc::now(),
+                    title: "test".into(),
+                },
+                vec!["/config", "/config/profile", "/identity"],
+            ),
+            (
+                Record::TurnStart {
+                    id: TurnId::new(),
+                    input: Input {
+                        content: vec![Content::Image {
+                            media_type: "image/png".into(),
+                            data: vec![1],
+                        }],
+                    },
+                },
+                vec!["/input", "/input/content/0/Image"],
+            ),
+            (
+                Record::TurnStep {
+                    step: Arc::new(Step {
+                        items: vec![
+                            Item::Thought {
+                                text: "reasoning".into(),
+                                elapsed_seconds: 1,
+                            },
+                            Item::ToolCall(ToolCall {
+                                id: ToolCallId::new(),
+                                name: "receive".into(),
+                                arguments: serde_json::json!({}),
+                                result: Ok(ToolOutput {
+                                    receipt: Some(ash_core::ToolReceipt {
+                                        id: "receipt".into(),
+                                    }),
+                                    ..ToolOutput::default()
+                                }),
+                            }),
+                        ],
+                    }),
+                },
+                vec![
+                    "/step",
+                    "/step/items/0/Thought",
+                    "/step/items/1/ToolCall",
+                    "/step/items/1/ToolCall/result/Ok",
+                    "/step/items/1/ToolCall/result/Ok/receipt",
+                ],
+            ),
+            (
+                Record::Checkpoint {
+                    summary: "summary".into(),
+                    archived_stats: SessionStats::ZERO,
+                },
+                vec!["/archived_stats", "/archived_stats/usage"],
+            ),
+        ];
+        let path = Path::new("session.jsonl");
+        for (record, pointers) in records {
+            let record = serde_json::to_value(record).unwrap();
+            assert!(decode(&serde_json::to_vec(&record).unwrap(), path).is_ok());
+            for pointer in pointers {
+                let mut invalid = record.clone();
+                invalid
+                    .pointer_mut(pointer)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("future_field".into(), serde_json::Value::Null);
+                assert!(
+                    decode(&serde_json::to_vec(&invalid).unwrap(), path).is_err(),
+                    "{pointer}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_initial_append_keeps_the_writer_unusable() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path().join("sessions"));
+        let mut writer =
+            store.new_writer(SessionIdentity::root(SessionId::new()), test_config(), None);
+        tokio::fs::write(store.directory(), b"not a directory")
+            .await
+            .unwrap();
+        assert!(writer.commit_turn(turn(0, "first"), None).await.is_err());
+        assert!(writer.configure(test_config()).await.is_err());
+        assert_eq!(
+            tokio::fs::read(store.directory()).await.unwrap(),
+            b"not a directory"
+        );
     }
 
     #[tokio::test]
@@ -1197,7 +1221,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         let agent = crate::Agent::new(ash_core::ModelId::new("first"), Vec::new());
         writer.configure(agent.config()).await.unwrap();
         writer.commit_turn(turn(0, "first"), None).await.unwrap();
@@ -1207,7 +1231,7 @@ mod tests {
             .config();
         writer.configure(updated.clone()).await.unwrap();
         writer
-            .checkpoint("earlier conversation".into())
+            .checkpoint("earlier conversation".into(), stats(1))
             .await
             .unwrap();
         writer
@@ -1223,7 +1247,7 @@ mod tests {
         drop(writer);
 
         let opened = store.open(id).await.unwrap().unwrap();
-        assert_eq!(opened.session.definition, Some(updated));
+        assert_eq!(opened.session.config, updated);
         assert_eq!(
             opened.session.conversation.summary(),
             Some("earlier conversation")
@@ -1232,60 +1256,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn receipts_require_a_complete_turn_and_support_legacy_records() {
-        for legacy in [false, true] {
-            let directory = TempDir::new().unwrap();
-            let store = JsonlSessionStore::new(directory.path());
-            let id = SessionId::new();
-            let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
-            let output = ToolOutput {
-                // Typed receipts do not depend on the name or even JSON display text.
-                text: if legacy {
-                    r#"{"result":{"message_id":"receipt"}}"#.into()
-                } else {
-                    "plain display text".into()
-                },
-                receipt: (!legacy).then(|| ash_core::ToolReceipt {
-                    id: "receipt".into(),
+    async fn receipts_require_a_complete_turn() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id = SessionId::new();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
+        writer
+            .commit_step(
+                Some(TurnStart {
+                    id: TurnId::new(),
+                    input: "collect".into(),
                 }),
-                ..ToolOutput::default()
-            };
-            let step = Arc::new(Step {
-                items: vec![Item::ToolCall(ToolCall {
-                    id: ToolCallId::new(),
-                    name: if legacy { "receive" } else { "renamed_tool" }.into(),
-                    arguments: serde_json::json!({}),
-                    result: Ok(output),
-                })],
-            });
-            writer
-                .commit_step(
-                    Some(TurnStart {
-                        id: TurnId::new(),
-                        input: "collect".into(),
-                    }),
-                    step,
-                )
-                .await
-                .unwrap();
-            assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
-            writer
-                .finish_turn(
-                    None,
-                    TurnResult::Stopped(StopReason::EndTurn),
-                    TurnStats::default(),
-                    None,
-                )
-                .await
-                .unwrap();
-            assert!(store.receipt_recorded(id, "receipt").await.unwrap());
-            assert!(!store.receipt_recorded(id, "other").await.unwrap());
-            drop(writer);
-            let path = directory.path().join(session_filename(id));
-            let bytes = std::fs::read(&path).unwrap();
-            std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-            assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
-        }
+                receipt_step(),
+            )
+            .await
+            .unwrap();
+        assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
+        writer
+            .finish_turn(
+                None,
+                TurnResult::Stopped(StopReason::EndTurn),
+                TurnStats::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(store.receipt_recorded(id, "receipt").await.unwrap());
+        assert!(!store.receipt_recorded(id, "other").await.unwrap());
+        drop(writer);
+        let path = directory.path().join(session_filename(id));
+        let data = tokio::fs::read(&path).await.unwrap();
+        tokio::fs::write(&path, &data[..data.len() - 1])
+            .await
+            .unwrap();
+        assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
+        let opened = store.open(id).await.unwrap().unwrap();
+        assert!(opened.session.conversation.turns().is_empty());
+        assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
     }
 
     #[tokio::test]
@@ -1293,14 +1300,14 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         // Metadata alone must not create an empty resumable conversation.
         assert!(store.list_roots().await.unwrap().is_empty());
         writer
             .commit_turn(turn(1, "fallback input"), None)
             .await
             .unwrap();
-        writer.checkpoint("summary".into()).await.unwrap();
+        writer.checkpoint("summary".into(), stats(1)).await.unwrap();
         writer
             .append(vec![Record::TurnStart {
                 id: TurnId::from_u128(2),
@@ -1308,27 +1315,11 @@ mod tests {
             }])
             .await
             .unwrap();
-        writer
-            .append(vec![Record::Title {
-                title: "legacy generated title".into(),
-            }])
-            .await
-            .unwrap();
         drop(writer);
-        let path = directory.path().join(session_filename(id));
-        let mut file = tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .await
-            .unwrap();
-        file.write_all(b"{\"type\":\"title\",\"title\":\"partial\"}")
-            .await
-            .unwrap();
-        drop(file);
         assert_eq!(store.list_roots().await.unwrap()[0].title, "fallback input");
         for _ in 0..2 {
             let opened = store.open(id).await.unwrap().unwrap();
-            assert_eq!(opened.session.name.as_deref(), Some("fallback input"));
+            assert_eq!(opened.session.title, "fallback input");
             assert_eq!(opened.session.conversation.summary(), Some("summary"));
             assert!(opened.session.conversation.turns().is_empty());
             drop(opened);
@@ -1349,16 +1340,8 @@ mod tests {
             (unnamed, "fallback"),
             (child, "child"),
         ] {
-            let mut writer = store.open_new(identity).await.unwrap();
+            let mut writer = store.new_writer(identity, test_config(), None);
             writer.commit_turn(turn(1, input), None).await.unwrap();
-            if identity == root {
-                writer
-                    .append(vec![Record::Title {
-                        title: "legacy generated title".into(),
-                    }])
-                    .await
-                    .unwrap();
-            }
         }
 
         let titles = |summaries: Vec<SessionSummary>| {
@@ -1391,7 +1374,7 @@ mod tests {
         let store = JsonlSessionStore::new(directory.path());
         let root = SessionIdentity::root(SessionId::new());
         let child = root.child();
-        let mut writer = store.open_new(child).await.unwrap();
+        let mut writer = store.new_writer(child, test_config(), None);
         writer.commit_turn(turn(1, "child"), None).await.unwrap();
         drop(writer);
 
@@ -1417,6 +1400,13 @@ mod tests {
         })
     }
 
+    fn stats(turns: u64) -> SessionStats {
+        SessionStats {
+            turns,
+            ..SessionStats::ZERO
+        }
+    }
+
     fn tool_turn(id: u128) -> Arc<Turn> {
         Arc::new(Turn {
             id: ash_core::TurnId::from_u128(id),
@@ -1434,12 +1424,98 @@ mod tests {
         })
     }
 
+    fn receipt_step() -> Arc<Step> {
+        Arc::new(Step {
+            items: vec![Item::ToolCall(ToolCall {
+                id: ToolCallId::new(),
+                name: "renamed_tool".into(),
+                arguments: serde_json::json!({}),
+                result: Ok(ToolOutput {
+                    text: "plain display text".into(),
+                    receipt: Some(ash_core::ToolReceipt {
+                        id: "receipt".into(),
+                    }),
+                    ..ToolOutput::default()
+                }),
+            })],
+        })
+    }
+
+    #[tokio::test]
+    async fn mismatched_filename_fails_before_listing_restoration_or_deletion() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let identity = SessionIdentity::root(SessionId::new());
+        let filename_id = SessionId::new();
+        let mut writer = store.new_writer(identity, test_config(), None);
+        writer.commit_turn(turn(1, "hello"), None).await.unwrap();
+        drop(writer);
+        let path = directory.path().join(session_filename(filename_id));
+        tokio::fs::rename(
+            directory.path().join(session_filename(identity.id())),
+            &path,
+        )
+        .await
+        .unwrap();
+        let data = tokio::fs::read(&path).await.unwrap();
+        assert!(matches!(
+            store.open(filename_id).await,
+            Err(ash_core::AshError::Storage(StorageError::IdentityMismatch { expected, actual }))
+                if expected == filename_id && actual == identity.id()
+        ));
+        assert!(store.list_roots().await.is_err());
+        assert!(store.tree(identity.root_id()).await.is_err());
+        assert!(store
+            .receipt_recorded(filename_id, "receipt")
+            .await
+            .is_err());
+        assert!(store.delete_tree(identity.root_id()).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn listing_only_includes_canonical_session_filenames() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id: SessionId = "abcdef00-0000-4000-8000-000000000001".parse().unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
+        writer.commit_turn(turn(1, "hello"), None).await.unwrap();
+        drop(writer);
+        let path = directory.path().join(session_filename(id));
+        for name in [
+            id.to_string().to_uppercase(),
+            id.to_string().replace('-', ""),
+        ] {
+            tokio::fs::copy(&path, directory.path().join(format!("{name}.jsonl")))
+                .await
+                .unwrap();
+        }
+        let listed = store.list_roots().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, id);
+        assert!(store.open(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn incomplete_init_cannot_prove_a_receipt() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let id = SessionId::new();
+        let path = directory.path().join(session_filename(id));
+        for data in ["", "{\"type\":\"init\""] {
+            tokio::fs::write(&path, data).await.unwrap();
+            assert!(!store.receipt_recorded(id, "receipt").await.unwrap());
+            assert!(store.open(id).await.is_err());
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), data);
+        }
+    }
+
     #[tokio::test]
     async fn root_commit_is_init_start_then_end() {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
 
         writer.commit_turn(turn(1, "hello"), None).await.unwrap();
 
@@ -1451,6 +1527,8 @@ mod tests {
         let init = serde_json::from_str::<serde_json::Value>(lines[0]).unwrap();
         assert_eq!(init["type"], "init");
         assert_eq!(init["title"], "hello");
+        assert_eq!(init["config"], serde_json::to_value(test_config()).unwrap());
+        assert!(serde_json::from_value::<DateTime<Utc>>(init["created_at"].clone()).is_ok());
         assert!(init.get("turn").is_none());
         assert!(init.get("turns").is_none());
         assert_eq!(
@@ -1468,7 +1546,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
         let second = turn(2, "second");
         writer
@@ -1528,7 +1606,7 @@ mod tests {
                 generation_ms: 20,
             },
         });
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer
             .commit_turn(Arc::clone(&expected), None)
             .await
@@ -1541,45 +1619,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn derived_tool_count_remains_canonical_with_legacy_stats() {
-        let directory = TempDir::new().unwrap();
-        let store = JsonlSessionStore::new(directory.path());
-        let id = SessionId::new();
-        let path = directory.path().join(session_filename(id));
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
-        writer.commit_turn(tool_turn(1), None).await.unwrap();
-        drop(writer);
-
-        let data = tokio::fs::read_to_string(&path).await.unwrap();
-        let mut records = data
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        assert!(records[2].get("stats").is_none());
-        assert!(records[3]["stats"].get("tool_calls").is_none());
-        records[3]["stats"]["tool_calls"] = serde_json::json!(99);
-        let data = records
-            .iter()
-            .map(serde_json::Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        tokio::fs::write(&path, data).await.unwrap();
-
-        let stored = store.load(id).await.unwrap().unwrap();
-
-        let turn = &stored.conversation.turns()[0];
-        assert_eq!(turn.completed_tool_calls(), 1, "steps are canonical");
-    }
-
-    #[tokio::test]
     async fn checkpoint_replays_after_all_existing_turns() {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
-        writer.checkpoint("all turns".to_string()).await.unwrap();
+        writer
+            .checkpoint("all turns".to_string(), stats(1))
+            .await
+            .unwrap();
         drop(writer);
 
         let stored = store.load(id).await.unwrap().unwrap();
@@ -1602,7 +1651,7 @@ mod tests {
             input_tokens: 25,
             ..TurnStats::default()
         };
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
         writer.record_usage(first_usage).await.unwrap();
         writer.commit_turn(turn(2, "second"), None).await.unwrap();
@@ -1614,10 +1663,7 @@ mod tests {
         let (fork, input) = loaded.before(TurnId::from_u128(2)).unwrap();
         assert_eq!(fork.stats().usage, first_usage);
         let fork_id = SessionId::new();
-        let mut fork_writer = store
-            .open_new(SessionIdentity::root(fork_id))
-            .await
-            .unwrap();
+        let mut fork_writer = store.new_writer(SessionIdentity::root(fork_id), test_config(), None);
         fork_writer.seed(&fork, &input).await.unwrap();
         drop(fork_writer);
         let restored = store.load(fork_id).await.unwrap().unwrap().conversation;
@@ -1630,7 +1676,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         let mut expected = Conversation::new();
         for index in 1..=4 {
             let mut turn = tool_turn(index);
@@ -1646,7 +1692,10 @@ mod tests {
                 .unwrap();
             expected.push(turn, summary);
             if index == 2 {
-                writer.checkpoint("manual summary".into()).await.unwrap();
+                writer
+                    .checkpoint("manual summary".into(), expected.stats())
+                    .await
+                    .unwrap();
                 expected.compact("manual summary".into());
             }
         }
@@ -1673,12 +1722,12 @@ mod tests {
         assert_eq!(fork.stats().turns, 3);
         assert_eq!(fork.stats().usage.input_tokens, 600);
         let fork_id = SessionId::new();
-        let mut writer = store
-            .open_new(SessionIdentity::root(fork_id))
+        let mut writer = store.new_writer(SessionIdentity::root(fork_id), test_config(), None);
+        writer.seed(&fork, &input).await.unwrap();
+        writer
+            .checkpoint("fork compacted".into(), fork.stats())
             .await
             .unwrap();
-        writer.seed(&fork, &input).await.unwrap();
-        writer.checkpoint("fork compacted".into()).await.unwrap();
         drop(writer);
         let restored = store
             .open(fork_id)
@@ -1707,15 +1756,15 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
         writer
-            .checkpoint("first summary".to_string())
+            .checkpoint("first summary".to_string(), stats(1))
             .await
             .unwrap();
         writer.commit_turn(turn(2, "second"), None).await.unwrap();
         writer
-            .checkpoint("latest summary".to_string())
+            .checkpoint("latest summary".to_string(), stats(2))
             .await
             .unwrap();
         let tail = turn(3, "tail");
@@ -1733,7 +1782,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         let mut conversation = Conversation::new();
         conversation.push(turn(1, "first"), None);
         conversation.push(turn(2, "second"), None);
@@ -1763,7 +1812,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         let mut conversation = Conversation::new();
         conversation.compact("older turns".to_string());
         let tail = turn(2, "tail");
@@ -1786,7 +1835,7 @@ mod tests {
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
         let step = Arc::new(tool_turn(1).steps[0].clone());
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(0, "complete"), None).await.unwrap();
         writer
             .commit_step(
@@ -1818,7 +1867,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "hello"), None).await.unwrap();
         drop(writer);
         let path = directory.path().join(session_filename(id));
@@ -1841,21 +1890,27 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "hello"), None).await.unwrap();
         drop(writer);
         let path = directory.path().join(session_filename(id));
-        let mut file = tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
+        let data = tokio::fs::read(&path).await.unwrap();
+        for suffix in [b"not-json\n".as_slice(), b"\n"] {
+            tokio::fs::write(&path, [&data, suffix].concat())
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.open(id).await,
+                Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
+            ));
+            assert!(store.receipt_recorded(id, "absent").await.is_err());
+        }
+        tokio::fs::write(&path, [b"\n".as_slice(), &data].concat())
             .await
             .unwrap();
-        file.write_all(b"not-json\n").await.unwrap();
-
-        assert!(matches!(
-            store.open(id).await,
-            Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
-        ));
+        assert!(store.open(id).await.is_err());
+        assert!(store.list_roots().await.is_err());
+        assert!(store.receipt_recorded(id, "absent").await.is_err());
     }
 
     #[tokio::test]
@@ -1863,7 +1918,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
         writer.commit_turn(turn(1, "again"), None).await.unwrap();
         drop(writer);
@@ -1872,6 +1927,7 @@ mod tests {
             store.open(id).await,
             Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
         ));
+        assert!(store.receipt_recorded(id, "absent").await.is_err());
     }
 
     #[tokio::test]
@@ -1879,11 +1935,10 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer.commit_turn(turn(1, "first"), None).await.unwrap();
         writer
             .append(vec![Record::TurnStep {
-                _definition: None,
                 step: Arc::new(Step::default()),
             }])
             .await
@@ -1894,6 +1949,7 @@ mod tests {
             store.open(id).await,
             Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
         ));
+        assert!(store.receipt_recorded(id, "absent").await.is_err());
     }
 
     #[tokio::test]
@@ -1901,7 +1957,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let id = SessionId::new();
-        let mut writer = store.open_new(SessionIdentity::root(id)).await.unwrap();
+        let mut writer = store.new_writer(SessionIdentity::root(id), test_config(), None);
         writer
             .commit_step(
                 Some(TurnStart {
@@ -1913,7 +1969,7 @@ mod tests {
             .await
             .unwrap();
         writer
-            .checkpoint("invalid boundary".to_string())
+            .checkpoint("invalid boundary".to_string(), SessionStats::ZERO)
             .await
             .unwrap();
         drop(writer);
@@ -1922,24 +1978,6 @@ mod tests {
             store.open(id).await,
             Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
         ));
-    }
-
-    #[tokio::test]
-    async fn init_record_has_a_fixed_read_bound() {
-        let directory = TempDir::new().unwrap();
-        let id = SessionId::new();
-        let path = directory.path().join(session_filename(id));
-        tokio::fs::write(&path, vec![b'x'; MAX_INIT_RECORD_BYTES + 1])
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            read_init(&path).await,
-            Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
-        ));
-        assert!(matches!(
-            JsonlSessionStore::new(directory.path()).open(id).await,
-            Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
-        ));
+        assert!(store.receipt_recorded(id, "absent").await.is_err());
     }
 }

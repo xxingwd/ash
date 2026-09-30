@@ -8,7 +8,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
     sync::Mutex,
 };
-use tracing::warn;
 
 const MAX_ENTRIES: usize = 1_000;
 const COMPACT_AT: usize = 1_200;
@@ -41,7 +40,7 @@ impl InputHistory {
         let mut lines = self.lines.lock().await;
         let count = match *lines {
             Some(count) => count,
-            None => read(&self.path).await?.1,
+            None => read(&self.path).await?.len(),
         };
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -53,8 +52,9 @@ impl InputHistory {
             .await?;
         write_line(&mut file, text).await?;
         file.flush().await?;
-        *lines = Some(count.saturating_add(1));
-        if lines.is_some_and(|count| count >= COMPACT_AT) {
+        let count = count + 1;
+        *lines = Some(count);
+        if count >= COMPACT_AT {
             let entries = read_recent(&self.path).await?;
             rewrite(&self.path, &entries).await?;
             *lines = Some(entries.len());
@@ -66,40 +66,35 @@ impl InputHistory {
     ///
     /// # Errors
     ///
-    /// Returns `AshError` when the history file exists but cannot be read.
+    /// Returns `AshError` when the history file cannot be read or contains invalid JSON strings.
     pub async fn load(&self) -> Result<Vec<String>, ash_core::AshError> {
-        let (entries, lines) = read(&self.path).await?;
-        *self.lines.lock().await = Some(lines);
+        let entries = read(&self.path).await?;
+        *self.lines.lock().await = Some(entries.len());
         Ok(recent(entries))
     }
 }
 
-async fn read(path: &Path) -> Result<(Vec<String>, usize), ash_core::AshError> {
+async fn read(path: &Path) -> Result<Vec<String>, ash_core::AshError> {
     let file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         }
         Err(error) => return Err(error.into()),
     };
     let mut lines = tokio::io::BufReader::new(file).lines();
     let mut entries = Vec::new();
-    let mut count = 0;
     while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        count += 1;
-        match serde_json::from_str::<String>(&line) {
-            Ok(text) => entries.push(text),
-            Err(error) => warn!(%error, "skipping malformed input history line"),
-        }
+        let text = serde_json::from_str::<String>(&line).map_err(|error| {
+            ash_core::AshError::Config(format!("invalid input history line: {error}"))
+        })?;
+        entries.push(text);
     }
-    Ok((entries, count))
+    Ok(entries)
 }
 
 async fn read_recent(path: &Path) -> Result<Vec<String>, ash_core::AshError> {
-    read(path).await.map(|(entries, _)| recent(entries))
+    read(path).await.map(recent)
 }
 
 fn recent(mut entries: Vec<String>) -> Vec<String> {
@@ -191,5 +186,22 @@ mod tests {
 
         assert_eq!(*store.lines.lock().await, Some(2));
         assert_eq!(store.load().await.unwrap(), vec!["existing", "new"]);
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_history_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let store = InputHistory {
+            path: path.clone(),
+            lines: Arc::new(Mutex::new(None)),
+        };
+
+        for data in ["not-json\n", "\n", "{}\n", "\"valid\"\nnot-json\n"] {
+            tokio::fs::write(&path, data).await.unwrap();
+            assert!(store.load().await.is_err());
+            assert!(store.append("new").await.is_err());
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), data);
+        }
     }
 }

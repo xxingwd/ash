@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -8,12 +7,10 @@ use crate::input_history::InputHistory;
 use crate::models::{self, Models};
 use anyhow::{Context, Result};
 use ash_agent::{
-    install_skills, Agent, Profile, PromptContext, Runtime, Session, Skill, TurnHandle,
-    BASE_INSTRUCTIONS,
+    install_skills, Agent, Profile, PromptContext, Runtime, Session, Skill, BASE_INSTRUCTIONS,
 };
-use ash_collab::{SubagentEvent, SubagentEventKind, SubagentState};
 use ash_core::{Conversation, Input, ModelId, SessionEvent, SessionId, TurnId, TurnResult};
-use ash_tui::{SubagentUpdate, SubagentUpdateKind, SubagentViewState, UiCommand, UiEvent};
+use ash_tui::{UiCommand, UiEvent, ViewSource};
 use futures::StreamExt;
 use owo_colors::OwoColorize;
 use sha2::{Digest, Sha256};
@@ -29,7 +26,6 @@ struct InteractiveController {
     runtime: Runtime,
     event_tx: tokio::sync::mpsc::Sender<UiEvent>,
     command_rx: tokio::sync::mpsc::Receiver<UiCommand>,
-    subagent_events: tokio::sync::broadcast::Receiver<SubagentEvent>,
     history_store: InputHistory,
     models: Arc<Models>,
     recent_models: Vec<String>,
@@ -41,33 +37,6 @@ struct SessionChange {
     input: Option<Input>,
 }
 
-#[derive(Default)]
-struct TurnState {
-    turns: VecDeque<TurnHandle>,
-}
-
-impl TurnState {
-    fn track(&mut self, turn: TurnHandle) {
-        self.turns.push_back(turn);
-    }
-
-    fn finish(&mut self, id: TurnId) {
-        if self.turns.front().map(TurnHandle::id) == Some(id) {
-            self.turns.pop_front();
-        }
-    }
-
-    fn cancel_active(&mut self) {
-        if let Some(turn) = self.turns.front() {
-            turn.cancellation_token().cancel();
-        }
-    }
-
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-}
-
 struct AgentSetup {
     models: Arc<Models>,
     recent_models: Vec<String>,
@@ -76,7 +45,6 @@ struct AgentSetup {
     runtime: Runtime,
     protocol: String,
     working_dir: PathBuf,
-    subagent_events: tokio::sync::broadcast::Receiver<SubagentEvent>,
 }
 
 pub async fn run(mut cli: Cli) -> Result<()> {
@@ -100,7 +68,7 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
     let skills = Skill::discover(&working_dir)?;
     let active_skill = resolve_active_skill(cli, &skills)?;
     let profile = Profile::builtin(&cli.profile)?;
-    let tools = ash_tools::tools(working_dir.clone(), None)?;
+    let tools = ash_tools::tools(working_dir.clone())?;
 
     let mut base = Agent::new(ModelId::new(model), tools)
         .with_system_prompt(BASE_INSTRUCTIONS)
@@ -120,7 +88,8 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
         .cloned()
         .context("selected profile is missing from the built-in catalog")?;
     let initializer_models = models.clone();
-    let runtime = Runtime::new(models.clone(), move |config| {
+    let session_directory = workspace_session_directory(&ash_core::ash_data_dir(), &working_dir)?;
+    let runtime = Runtime::new(models.clone(), session_directory, move |config| {
         let agent = base.clone().configure(config)?;
         initializer_models
             .prepare(agent.model().as_str())
@@ -133,18 +102,13 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
             skills.clone(),
             active_skill.as_ref(),
         )?)
-    })
-    .with_session_directory(workspace_session_directory(
-        &ash_core::ash_data_dir(),
-        &working_dir,
-    )?);
+    });
     let control = ash_collab::AgentControl::new(runtime.clone(), definitions)?;
     let session_runtime = runtime.clone();
     let session_control = control.clone();
     let runtime = runtime.with_initializer(move |config| {
         Ok(session_control.install_root(session_runtime.initialize(config)?)?)
     });
-    let subagent_events = control.events();
 
     Ok(AgentSetup {
         models,
@@ -154,7 +118,6 @@ fn build_setup(cli: &Cli) -> Result<AgentSetup> {
         runtime,
         protocol,
         working_dir,
-        subagent_events,
     })
 }
 
@@ -188,31 +151,6 @@ fn build_profile_agents(
             Ok(install_skills(agent, skills.to_vec(), active_skill)?)
         })
         .collect()
-}
-
-fn subagent_update(event: SubagentEvent) -> SubagentUpdate {
-    let kind = match event.kind {
-        SubagentEventKind::Snapshot {
-            state,
-            stats,
-            last_turn,
-        } => SubagentUpdateKind::Snapshot {
-            state: match state {
-                SubagentState::Idle => SubagentViewState::Idle,
-                SubagentState::Running => SubagentViewState::Running,
-            },
-            stats,
-            last_turn,
-        },
-        SubagentEventKind::Session(event) => SubagentUpdateKind::Session(event),
-        SubagentEventKind::Removed => SubagentUpdateKind::Removed,
-    };
-    SubagentUpdate {
-        root_id: event.root_id,
-        session_id: event.session_id,
-        name: event.name,
-        kind,
-    }
 }
 
 fn resolve_active_skill(cli: &Cli, skills: &[Skill]) -> Result<Option<Skill>> {
@@ -361,20 +299,13 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
         runtime,
         protocol,
         working_dir,
-        subagent_events,
     } = setup;
     let model = agent.model().as_str().to_string();
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<UiCommand>(16);
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
     let event_rx = tokio_stream::wrappers::ReceiverStream::new(event_rx);
     let history_store = InputHistory::default();
-    let input_history = match history_store.load().await {
-        Ok(history) => history,
-        Err(error) => {
-            tracing::warn!(%error, "failed to load input history");
-            Vec::new()
-        }
-    };
+    let input_history = history_store.load().await?;
     let app = ash_tui::App::new(protocol, models.display_name(&model)?, working_dir)
         .with_provider(models.provider_name(&model)?)
         .with_input_history(input_history);
@@ -388,7 +319,6 @@ async fn run_interactive(setup: AgentSetup) -> Result<()> {
         runtime,
         event_tx,
         command_rx,
-        subagent_events,
         history_store,
         models,
         recent_models,
@@ -405,39 +335,18 @@ impl InteractiveController {
         let _ = self
             .event_tx
             .send(UiEvent::ConversationChanged {
-                session_id: self.session.id(),
+                source: self.view_source(),
                 conversation: Conversation::new(),
-                title: self.session.name(),
                 input: None,
             })
             .await;
         let mut events = self.session.events();
-        let mut turns = TurnState::default();
         loop {
             tokio::select! {
                 event = events.next() => match event {
                     Some(Ok(event)) => {
                         let finished = matches!(&event, SessionEvent::Finished { .. });
-                        if matches!(&event, SessionEvent::Started(_)) {
-                            self.send_ui_event(UiEvent::TitleChanged {
-                                session_id: self.session.id(),
-                                title: self.session.name(),
-                            }).await;
-                        }
-                        match &event {
-                            SessionEvent::Finished { turn, .. } => turns.finish(turn.id),
-                            SessionEvent::Discarded { turn_id, .. } => turns.finish(*turn_id),
-                            SessionEvent::Started(_)
-                            | SessionEvent::Retrying { .. }
-                            | SessionEvent::Text { .. }
-                            | SessionEvent::Thought { .. }
-                            | SessionEvent::Activity { .. }
-                            | SessionEvent::Context { .. }
-                            | SessionEvent::ToolStarted { .. }
-                            | SessionEvent::ToolFinished { .. }
-                            | SessionEvent::StepCommitted { .. } => {}
-                        }
-                        let _ = self.event_tx.send(UiEvent::Session(event)).await;
+                        self.send_ui_event(UiEvent::Session { session_id: self.session.id(), event }).await;
                         if finished {
                             match self.control.pending(self.session.identity()).await {
                                 Ok(pending) => {
@@ -449,21 +358,16 @@ impl InteractiveController {
                             }
                         }
                     }
-                    Some(Err(error)) => tracing::warn!(%error, "session event receiver lagged"),
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "session event receiver lagged");
+                        match self.session.history().await {
+                            Ok((conversation, snapshot)) => self.send_ui_event(UiEvent::SessionRecovered {
+                                session_id: self.session.id(), conversation, snapshot,
+                            }).await,
+                            Err(error) => self.send_ui_event(UiEvent::Warning(format!("Cannot refresh conversation: {error}"))).await,
+                        }
+                    }
                     None => break,
-                },
-                event = self.subagent_events.recv() => match event {
-                    Ok(event) => {
-                        let _ = self
-                            .event_tx
-                            .send(UiEvent::Subagent(subagent_update(event)))
-                            .await;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "subagent event receiver lagged");
-                        self.refresh_subagents().await;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 command = self.command_rx.recv() => {
                     let Some(command) = command else { break };
@@ -472,7 +376,6 @@ impl InteractiveController {
                             let result = match self.session.try_submit(input.clone()) {
                                 Ok(turn) => {
                                     let turn_id = turn.id();
-                                    turns.track(turn);
                                     self.record_input(&input).await;
                                     Ok(turn_id)
                                 }
@@ -482,7 +385,9 @@ impl InteractiveController {
                             None
                         }
                         UiCommand::Cancel => {
-                            turns.cancel_active();
+                            if let Err(error) = self.session.cancel().await {
+                                self.send_ui_event(UiEvent::CommandFailed(error.to_string())).await;
+                            }
                             None
                         }
                         UiCommand::Undo => Some(self.fork_session(None).await),
@@ -502,7 +407,7 @@ impl InteractiveController {
                         UiCommand::ResumeSession(id) => Some(self.resume_session(id).await),
                         UiCommand::ForkSession(id) => Some(self.fork_session(Some(id)).await),
                         UiCommand::Exit => {
-                            turns.cancel_active();
+                            let _ = self.session.cancel().await;
                             if let Err(error) = self.control.close(self.session.id()).await {
                                 tracing::warn!(%error, "cannot close collaboration");
                             }
@@ -514,15 +419,10 @@ impl InteractiveController {
                             Ok(change) => {
                                 self.adopt_session(change).await;
                                 events = self.session.events();
-                                turns.reset();
                             }
                             Err(error) => self.send_ui_event(UiEvent::CommandFailed(error)).await,
                         }
                     }
-                    self.send_ui_event(UiEvent::TitleChanged {
-                        session_id: self.session.id(),
-                        title: self.session.name(),
-                    }).await;
                 }
             }
         }
@@ -547,7 +447,6 @@ impl InteractiveController {
                 model,
                 provider,
                 protocol,
-                context_window,
             })
             .await;
             if let Err(error) = models::remember(&mut self.recent_models, &id).await {
@@ -573,22 +472,10 @@ impl InteractiveController {
         }
     }
 
-    async fn refresh_subagents(&self) {
-        match self.control.snapshots(self.session.id()).await {
-            Ok(events) => {
-                self.send_ui_event(UiEvent::SubagentsChanged {
-                    root_id: self.session.id(),
-                    agents: events.into_iter().map(subagent_update).collect(),
-                })
-                .await
-            }
-            Err(error) => {
-                self.send_ui_event(UiEvent::CommandFailed(format!(
-                    "Cannot refresh collaboration: {error}"
-                )))
-                .await
-            }
-        }
+    fn view_source(&self) -> ViewSource {
+        let control = self.control.clone();
+        let session = self.session.clone();
+        ViewSource::new(move || control.view(&session))
     }
 
     async fn send_ui_event(&self, event: UiEvent) {
@@ -597,14 +484,13 @@ impl InteractiveController {
 
     async fn refresh_model(&mut self) -> Result<()> {
         let config = self.session.configuration().await?;
-        let model = config.model.context("session model is missing")?;
+        let model = config.model;
         let id = model.as_str();
         let context_window = self.models.context_window(id)?;
         self.send_ui_event(UiEvent::ModelChanged {
             model: self.models.display_name(id)?,
             provider: self.models.provider_name(id)?,
             protocol: self.models.protocol(id)?,
-            context_window,
         })
         .await;
         self.agent = self
@@ -630,9 +516,8 @@ impl InteractiveController {
             .await;
         }
         self.send_ui_event(UiEvent::ConversationChanged {
-            session_id: self.session.id(),
+            source: self.view_source(),
             conversation: change.conversation,
-            title: self.session.name(),
             input: change.input,
         })
         .await;
@@ -771,8 +656,7 @@ mod tests {
 
         let model = Arc::new(Model);
         let agent = Agent::new(ModelId::new("test"), Vec::new());
-        let first_runtime =
-            Runtime::new(model.clone(), initialize).with_session_directory(&first_directory);
+        let first_runtime = Runtime::new(model.clone(), &first_directory, initialize);
         let session = first_runtime.start(&agent.config()).unwrap();
         let id = session.id();
         session
@@ -784,14 +668,15 @@ mod tests {
             .unwrap();
         session.close().await.unwrap();
 
-        let legacy = data.path().join("sessions").join(format!("{id}.jsonl"));
-        std::fs::copy(first_directory.join(format!("{id}.jsonl")), legacy).unwrap();
-        let restarted = Runtime::new(model.clone(), initialize)
-            .with_session_directory(workspace_session_directory(data.path(), &first).unwrap());
+        let restarted = Runtime::new(
+            model.clone(),
+            workspace_session_directory(data.path(), &first).unwrap(),
+            initialize,
+        );
         assert_eq!(restarted.list_sessions(None).await.unwrap().len(), 1);
         assert!(restarted.resume(id).await.unwrap().is_some());
 
-        let other = Runtime::new(model, initialize).with_session_directory(second_directory);
+        let other = Runtime::new(model, second_directory, initialize);
         assert!(other.list_sessions(None).await.unwrap().is_empty());
         assert!(other.resume(id).await.unwrap().is_none());
     }
@@ -820,8 +705,11 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(std::sync::Arc::new(Model(running)), initialize)
-            .with_session_directory(directory.path());
+        let runtime = Runtime::new(
+            std::sync::Arc::new(Model(running)),
+            directory.path(),
+            initialize,
+        );
         let definition = Agent::new(ModelId::new("test"), Vec::new())
             .with_profile(Profile::builtin("default").unwrap())
             .unwrap();
@@ -845,8 +733,7 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(std::sync::Arc::new(Pending), initialize)
-            .with_session_directory(directory.path());
+        let runtime = Runtime::new(std::sync::Arc::new(Pending), directory.path(), initialize);
         let agent = Agent::new(ModelId::new("test"), Vec::new());
         let control = ash_collab::AgentControl::new(
             runtime.clone(),
@@ -863,7 +750,6 @@ mod tests {
         let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
         let (_commands, command_rx) = tokio::sync::mpsc::channel(8);
         let controller = InteractiveController {
-            subagent_events: control.events(),
             control,
             session,
             agent,
@@ -955,7 +841,7 @@ mod tests {
     #[test]
     fn builtin_profiles_select_tools_without_inheriting_management() {
         let directory = tempfile::tempdir().unwrap();
-        let tools = ash_tools::tools(directory.path().to_path_buf(), None).unwrap();
+        let tools = ash_tools::tools(directory.path().to_path_buf()).unwrap();
         let base = Agent::new(ash_core::ModelId::new("model"), tools);
         let agents = build_profile_agents(&base, &[], None).unwrap();
         for agent in agents {
@@ -990,7 +876,7 @@ mod tests {
             .unwrap();
         let base = Agent::new(
             ash_core::ModelId::new("model"),
-            ash_tools::tools(directory.path().to_path_buf(), None).unwrap(),
+            ash_tools::tools(directory.path().to_path_buf()).unwrap(),
         );
         let agents =
             build_profile_agents(&base, std::slice::from_ref(&skill), Some(&skill)).unwrap();
@@ -1038,7 +924,7 @@ mod tests {
             let model = Arc::new(InspectModel(std::sync::Mutex::new(Vec::new())));
             let base = Agent::new(
                 ModelId::new("test"),
-                ash_tools::tools(directory.path().to_path_buf(), None).unwrap(),
+                ash_tools::tools(directory.path().to_path_buf()).unwrap(),
             );
             let skill = Skill::from_markdown(&directory.path().join("SKILL.md"),
                 "---\nname: extension\ndescription: Test extension\ntools: [write]\n---\nstartup skill rules").unwrap();
@@ -1051,14 +937,13 @@ mod tests {
                 .config();
             let initial_base = base.clone();
             let initial_skill = skill.clone();
-            let runtime = Runtime::new(model.clone(), move |config| {
+            let runtime = Runtime::new(model.clone(), directory.path(), move |config| {
                 Ok(install_skills(
                     initial_base.clone().configure(config)?,
                     vec![initial_skill.clone()],
                     Some(&initial_skill),
                 )?)
-            })
-            .with_session_directory(directory.path());
+            });
             let control = ash_collab::AgentControl::new(runtime.clone(), definitions).unwrap();
             let root_control = control.clone();
             let root_runtime = runtime.clone();
@@ -1073,14 +958,13 @@ mod tests {
             // A new process has discoverable skills, but no explicitly active startup skill.
             let definitions =
                 build_profile_agents(&base, std::slice::from_ref(&skill), None).unwrap();
-            let runtime = Runtime::new(model.clone(), move |config| {
+            let runtime = Runtime::new(model.clone(), directory.path(), move |config| {
                 Ok(install_skills(
                     base.clone().configure(config)?,
                     vec![skill.clone()],
                     None,
                 )?)
-            })
-            .with_session_directory(directory.path());
+            });
             let control = ash_collab::AgentControl::new(runtime.clone(), definitions).unwrap();
             let root_control = control.clone();
             let root_runtime = runtime.clone();

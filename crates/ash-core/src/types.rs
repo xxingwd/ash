@@ -91,6 +91,7 @@ impl std::str::FromStr for SessionId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Content {
     Text(String),
     Image { media_type: String, data: Vec<u8> },

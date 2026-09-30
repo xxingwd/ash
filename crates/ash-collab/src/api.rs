@@ -48,7 +48,7 @@ pub struct AgentInfo {
     pub id: SessionId,
     pub agent: String,
     pub parent: Option<String>,
-    pub profile: Option<String>,
+    pub profile: String,
     pub state: &'static str,
     pub unread: bool,
     pub started: bool,
@@ -79,7 +79,6 @@ pub struct RemovedAgent {
 pub struct Received {
     pub agent: String,
     pub result: Option<ReceivedMessage>,
-    pub state: &'static str,
     pub truncated: bool,
 }
 

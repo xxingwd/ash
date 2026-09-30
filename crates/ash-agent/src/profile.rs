@@ -10,6 +10,7 @@ const BUILTINS: [(&str, &str); 3] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     name: String,
     description: String,

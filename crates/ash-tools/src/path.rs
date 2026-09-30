@@ -164,16 +164,10 @@ impl SearchPath {
     }
 
     pub(crate) fn relative(&self, path: &Path) -> PathBuf {
-        // `path` always comes from walking `self.full_path`, so stripping the
-        // canonical workspace prefix cannot fail; keep the full path as a
-        // defensive fallback.
+        // Searches outside the workspace keep their absolute paths.
         path.strip_prefix(&self.workspace)
             .unwrap_or(path)
             .to_path_buf()
-    }
-
-    pub(crate) fn open_file(&self, path: &Path) -> std::io::Result<std::fs::File> {
-        std::fs::File::open(path)
     }
 }
 

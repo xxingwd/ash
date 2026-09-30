@@ -12,7 +12,7 @@ use base64::Engine;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use strum::{AsRefStr, Display, EnumString};
+use strum::{Display, EnumString};
 
 /// Provider protocols supported by the adapters.
 ///
@@ -20,7 +20,7 @@ use strum::{AsRefStr, Display, EnumString};
 /// `openai`, `openai-responses`) are the stable configuration values.
 /// Both serde and `strum::EnumString` accept exactly those serialized forms, so
 /// `Protocol` round-trips through JSON, YAML, and string parsing with the same vocabulary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, AsRefStr, Display, EnumString)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
 pub enum Protocol {
     /// Anthropic Messages API.
     #[serde(rename = "anthropic")]
@@ -34,14 +34,6 @@ pub enum Protocol {
     #[serde(rename = "openai-responses")]
     #[strum(serialize = "openai-responses")]
     Responses,
-}
-
-impl Protocol {
-    /// Stable name used in configuration and display.
-    #[must_use]
-    pub fn as_config_name(&self) -> &str {
-        self.as_ref()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +106,7 @@ pub(crate) fn text_tool_result(output: &str, is_error: bool) -> Cow<'_, str> {
     }
 }
 
-/// Provider-neutral model client and stream vocabulary, re-exported for adapter code.
+/// Provider-neutral model client and stream vocabulary.
 pub use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream};
 
 #[must_use]
@@ -156,15 +148,15 @@ impl ModelClient for HttpAdapter {
     fn stream(&self, req: ModelRequest) -> Result<ModelStream, ash_core::ProtocolError> {
         Ok(match self.config.protocol {
             Protocol::AnthropicMessages => sse::stream(
-                self.request(anthropic::build_request(&req)?)?,
+                self.request(anthropic::build_request(&req))?,
                 anthropic::AnthropicDecoder::default(),
             ),
             Protocol::Completions => sse::stream(
-                self.request(completions::build_request(&req)?)?,
+                self.request(completions::build_request(&req))?,
                 completions::CompletionsDecoder::default(),
             ),
             Protocol::Responses => sse::stream(
-                self.request(responses::build_request(&req)?)?,
+                self.request(responses::build_request(&req))?,
                 responses::ResponsesDecoder::default(),
             ),
         })
@@ -228,29 +220,20 @@ mod tests {
         assert_eq!(Protocol::AnthropicMessages.to_string(), "anthropic");
         assert_eq!(Protocol::Completions.to_string(), "openai");
         assert_eq!(Protocol::Responses.to_string(), "openai-responses");
-        // Display and `as_config_name` must stay in lockstep.
-        for protocol in [
-            Protocol::AnthropicMessages,
-            Protocol::Completions,
-            Protocol::Responses,
-        ] {
-            assert_eq!(protocol.to_string(), protocol.as_config_name());
-        }
     }
 
     #[test]
     fn protocol_serde_and_configuration_names_share_one_vocabulary() {
-        // serde, `EnumString`, and `as_config_name` must all accept the same
-        // configuration values so JSON round-trips and string parsing never diverge.
         for protocol in [
             Protocol::AnthropicMessages,
             Protocol::Completions,
             Protocol::Responses,
         ] {
             let json = serde_json::to_value(&protocol).unwrap();
+            assert_eq!(json.as_str(), Some(protocol.to_string().as_str()));
             let round_tripped: Protocol = serde_json::from_value(json).unwrap();
             assert_eq!(round_tripped, protocol);
-            let parsed: Protocol = protocol.as_config_name().parse().unwrap();
+            let parsed: Protocol = protocol.to_string().parse().unwrap();
             assert_eq!(parsed, protocol);
         }
     }

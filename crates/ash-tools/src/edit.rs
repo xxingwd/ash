@@ -23,11 +23,6 @@ struct EditArgs {
     edits: Vec<Replacement>,
 }
 
-#[derive(Debug)]
-struct EditResult {
-    path: PathBuf,
-}
-
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool(
         "edit",
@@ -44,7 +39,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
                 let text = format!(
                     "Successfully replaced {} block(s) in {}.",
                     count,
-                    result.path.display()
+                    result.display()
                 );
                 Ok(ToolOutput::from(text))
             }
@@ -58,7 +53,7 @@ async fn edit_file(
     edits: Vec<Replacement>,
     cancellation: CancellationToken,
     deadline: Instant,
-) -> Result<EditResult, ToolError> {
+) -> Result<PathBuf, ToolError> {
     let requested = requested.to_string();
     crate::path::ensure_running(&cancellation, deadline)?;
     let path = workspace.path(&requested);
@@ -100,9 +95,7 @@ async fn edit_file(
             &cancellation,
             deadline,
         )?;
-        Ok(EditResult {
-            path: reported_path,
-        })
+        Ok(reported_path)
     })
     .await
 }
@@ -357,7 +350,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.path, link);
+        assert_eq!(result, link);
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -380,7 +373,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.path, root.path().join("input.txt"));
+        assert_eq!(result, root.path().join("input.txt"));
         assert_eq!(
             std::fs::read_to_string(root.path().join("input.txt")).unwrap(),
             "three\r\n"
@@ -403,7 +396,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.path, root.path().join("large.txt"));
+        assert_eq!(result, root.path().join("large.txt"));
         assert!(std::fs::read_to_string(root.path().join("large.txt"))
             .unwrap()
             .starts_with("changed\n"));
@@ -501,7 +494,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.path, file_path);
+        assert_eq!(result, file_path);
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "three\r\n");
     }
 }

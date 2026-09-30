@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use ash_core::{SessionSummary, TurnActivity};
+use ash_core::{ChildExecution, ChildView, SessionSummary, TurnActivity};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Rect},
@@ -20,7 +20,6 @@ use crate::{
     slash_command::CommandCompletion,
     status_line::{compact_path, fit_activity_metrics, fit_status_left, format_elapsed},
     text_width::truncate_end,
-    SubagentView, SubagentViewState,
 };
 
 const FOOTER_ROWS: u16 = 1;
@@ -61,7 +60,7 @@ struct ViewportInput<'a> {
     pub(crate) model: &'a str,
     pub(crate) working_dir: &'a Path,
     pub(crate) tools_expanded: bool,
-    pub(crate) subagents: &'a [SubagentView],
+    pub(crate) subagents: &'a [ChildView],
 }
 
 pub struct ViewportFrame {
@@ -103,12 +102,13 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
         .search_input()
         .unwrap_or(&state.input)
         .view(composer_text_width(width));
+    let snapshot = state.view.as_ref().map(|view| &view.session);
+    let context = snapshot.and_then(|session| session.context);
     let subagents = state
-        .subagents
-        .iter()
-        .filter(|agent| Some(agent.root_id) == state.session_id)
-        .cloned()
-        .collect::<Vec<_>>();
+        .view
+        .as_ref()
+        .and_then(|view| view.collaboration.as_ref())
+        .map_or(&[][..], |collaboration| collaboration.agents.as_slice());
     render_view(ViewportInput {
         terminal_width: width,
         terminal_height: height,
@@ -117,9 +117,10 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
         busy,
         status_header: &status_header,
         elapsed: &elapsed,
-        turn_activity: state.turn.activity,
-        context_tokens: state.context.map(|context| context.tokens),
-        context_limit: state.context.map(|context| context.limit),
+        turn_activity: snapshot
+            .and_then(|session| session.phase.current_turn().map(|(_, activity)| activity)),
+        context_tokens: context.map(|context| context.tokens),
+        context_limit: context.map(|context| context.limit),
         prompt_lines: &prompt.lines,
         prompt_cursor_row: prompt.cursor_row,
         prompt_cursor_column: prompt.cursor_column,
@@ -127,7 +128,7 @@ pub(crate) fn render(state: &AppState, width: u16, height: u16) -> ViewportFrame
         model: &model,
         working_dir: &state.working_dir,
         tools_expanded: state.tools_expanded,
-        subagents: &subagents,
+        subagents,
     })
 }
 
@@ -462,7 +463,7 @@ fn render_transcript(
     }
 }
 
-fn subagent_rows(subagents: &[SubagentView]) -> u16 {
+fn subagent_rows(subagents: &[ChildView]) -> u16 {
     if subagents.is_empty() {
         return 0;
     }
@@ -470,21 +471,32 @@ fn subagent_rows(subagents: &[SubagentView]) -> u16 {
     rows.saturating_add(u16::from(subagents.len() > SUBAGENTS_MAX_ROWS))
 }
 
-fn render_subagents(area: Rect, subagents: &[SubagentView], buffer: &mut Buffer) {
+fn render_subagents(area: Rect, subagents: &[ChildView], buffer: &mut Buffer) {
     if area.is_empty() {
         return;
     }
     let visible = subagents.len().min(SUBAGENTS_MAX_ROWS);
     for (index, subagent) in subagents.iter().take(visible).enumerate() {
-        let state_symbol = subagent_state_symbol(subagent.state);
-        let state_color = subagent_state_color(subagent.state);
+        let (state_symbol, state_color) = if subagent.session.is_none() {
+            ("!", Color::Yellow)
+        } else {
+            (
+                subagent_state_symbol(subagent.execution),
+                subagent_state_color(subagent.execution),
+            )
+        };
         let prefix_width = UnicodeWidthStr::width(state_symbol).saturating_add(1);
         let available = usize::from(area.width).saturating_sub(prefix_width);
         let name_width = UnicodeWidthStr::width(subagent.name.as_str());
-        let metrics = activity_metrics(
-            subagent.total_activity(),
-            available.saturating_sub(name_width).saturating_sub(2),
-        );
+        let metrics = subagent
+            .session
+            .as_ref()
+            .map_or_else(String::new, |session| {
+                activity_metrics(
+                    session.total_activity(),
+                    available.saturating_sub(name_width).saturating_sub(2),
+                )
+            });
         let show_metrics = !metrics.is_empty()
             && name_width
                 .saturating_add(UnicodeWidthStr::width(metrics.as_str()).saturating_add(2))
@@ -533,17 +545,17 @@ fn render_subagents(area: Rect, subagents: &[SubagentView], buffer: &mut Buffer)
     }
 }
 
-const fn subagent_state_symbol(state: SubagentViewState) -> &'static str {
+const fn subagent_state_symbol(state: ChildExecution) -> &'static str {
     match state {
-        SubagentViewState::Idle => "○",
-        SubagentViewState::Running => "●",
+        ChildExecution::Idle => "○",
+        ChildExecution::Running | ChildExecution::Replacing => "●",
     }
 }
 
-const fn subagent_state_color(state: SubagentViewState) -> Color {
+const fn subagent_state_color(state: ChildExecution) -> Color {
     match state {
-        SubagentViewState::Idle => Color::DarkGray,
-        SubagentViewState::Running => Color::Cyan,
+        ChildExecution::Idle => Color::DarkGray,
+        ChildExecution::Running | ChildExecution::Replacing => Color::Cyan,
     }
 }
 
@@ -892,6 +904,27 @@ mod tests {
     use ash_core::{SessionId, TurnId};
 
     use super::*;
+
+    fn child(name: String, execution: ChildExecution) -> ChildView {
+        let identity = ash_core::SessionIdentity::root(SessionId::new()).child();
+        ChildView {
+            identity,
+            name,
+            profile: "default".into(),
+            execution,
+            unread: false,
+            started: true,
+            session: Some(Arc::new(ash_core::SessionSnapshot {
+                identity,
+                title: None,
+                stats: ash_core::SessionStats::ZERO,
+                last_turn: None,
+                queued_turns: 0,
+                phase: ash_core::SessionPhase::Idle,
+                context: None,
+            })),
+        }
+    }
     fn row_text(buffer: &Buffer, y: u16) -> String {
         let mut continuation_columns = 0usize;
         let mut text = String::new();
@@ -1105,24 +1138,8 @@ mod tests {
     fn subagents_render_below_the_composer_and_above_the_footer() {
         let blocks = [LiveBlock::assistant("answer".to_string())];
         let subagents = [
-            SubagentView {
-                root_id: ash_core::SessionId::new(),
-                session_id: ash_core::SessionId::new(),
-                name: "inspect_glob".to_string(),
-                state: SubagentViewState::Running,
-                activity: TurnActivity::default(),
-                completed_activity: TurnActivity::default(),
-                active_turn: None,
-            },
-            SubagentView {
-                root_id: ash_core::SessionId::new(),
-                session_id: ash_core::SessionId::new(),
-                name: "fix_bash".to_string(),
-                state: SubagentViewState::Running,
-                activity: TurnActivity::default(),
-                completed_activity: TurnActivity::default(),
-                active_turn: None,
-            },
+            child("inspect_glob".to_string(), ChildExecution::Running),
+            child("fix_bash".to_string(), ChildExecution::Running),
         ];
         let frame = render_view(ViewportInput {
             terminal_width: 80,
@@ -1154,15 +1171,7 @@ mod tests {
     #[test]
     fn idle_subagents_remain_visible() {
         let blocks = [LiveBlock::assistant("answer".to_string())];
-        let subagents = [SubagentView {
-            root_id: ash_core::SessionId::new(),
-            session_id: ash_core::SessionId::new(),
-            name: "inspect_glob".to_string(),
-            state: SubagentViewState::Idle,
-            activity: TurnActivity::default(),
-            completed_activity: TurnActivity::default(),
-            active_turn: None,
-        }];
+        let subagents = [child("inspect_glob".to_string(), ChildExecution::Idle)];
         let frame = render_view(ViewportInput {
             terminal_width: 80,
             terminal_height: 24,
@@ -1190,26 +1199,9 @@ mod tests {
 
     #[test]
     fn subagent_rows_preserve_snapshot_order() {
-        let root_id = ash_core::SessionId::new();
         let agents = [
-            SubagentView {
-                root_id,
-                session_id: ash_core::SessionId::new(),
-                name: "idle".to_string(),
-                state: SubagentViewState::Idle,
-                activity: TurnActivity::default(),
-                completed_activity: TurnActivity::default(),
-                active_turn: None,
-            },
-            SubagentView {
-                root_id,
-                session_id: ash_core::SessionId::new(),
-                name: "running".to_string(),
-                state: SubagentViewState::Running,
-                activity: TurnActivity::default(),
-                completed_activity: TurnActivity::default(),
-                active_turn: None,
-            },
+            child("idle".to_string(), ChildExecution::Idle),
+            child("running".to_string(), ChildExecution::Running),
         ];
         let mut buffer = Buffer::empty(Rect::new(0, 0, 38, 2));
 
@@ -1222,15 +1214,10 @@ mod tests {
 
     #[test]
     fn subagent_rows_preserve_names_when_they_fit() {
-        let agent = SubagentView {
-            root_id: ash_core::SessionId::new(),
-            session_id: ash_core::SessionId::new(),
-            name: "a_very_long_agent_name_that_would_hide_usage".to_string(),
-            state: SubagentViewState::Idle,
-            activity: TurnActivity::default(),
-            completed_activity: TurnActivity::default(),
-            active_turn: None,
-        };
+        let agent = child(
+            "a_very_long_agent_name_that_would_hide_usage".to_string(),
+            ChildExecution::Idle,
+        );
         let mut buffer = Buffer::empty(Rect::new(0, 0, 54, 1));
 
         render_subagents(Rect::new(0, 0, 54, 1), &[agent], &mut buffer);
@@ -1241,11 +1228,10 @@ mod tests {
 
     #[test]
     fn subagent_rows_show_live_metrics_when_they_fit() {
-        let agent = SubagentView {
-            root_id: ash_core::SessionId::new(),
-            session_id: ash_core::SessionId::new(),
-            name: "worker".to_string(),
-            state: SubagentViewState::Running,
+        let mut agent = child("worker".into(), ChildExecution::Running);
+        let session = Arc::make_mut(agent.session.as_mut().unwrap());
+        session.phase = ash_core::SessionPhase::Running {
+            turn_id: TurnId::new(),
             activity: TurnActivity {
                 stats: ash_core::TurnStats {
                     input_tokens: 120,
@@ -1254,15 +1240,15 @@ mod tests {
                 },
                 completed_tool_calls: 2,
             },
-            completed_activity: TurnActivity {
-                stats: ash_core::TurnStats {
-                    input_tokens: 30,
-                    output_tokens: 15,
-                    generation_ms: 300,
-                },
-                completed_tool_calls: 3,
+        };
+        session.stats = ash_core::SessionStats {
+            turns: 1,
+            usage: ash_core::TurnStats {
+                input_tokens: 30,
+                output_tokens: 15,
+                generation_ms: 300,
             },
-            active_turn: Some(TurnId::new()),
+            completed_tool_calls: 3,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 1));
 
@@ -1283,17 +1269,8 @@ mod tests {
 
     #[test]
     fn subagent_rows_cap_visible_agents() {
-        let root_id = ash_core::SessionId::new();
         let agents = (0..5)
-            .map(|index| SubagentView {
-                root_id,
-                session_id: ash_core::SessionId::new(),
-                name: format!("agent_{index}"),
-                state: SubagentViewState::Idle,
-                activity: TurnActivity::default(),
-                completed_activity: TurnActivity::default(),
-                active_turn: None,
-            })
+            .map(|index| child(format!("agent_{index}"), ChildExecution::Idle))
             .collect::<Vec<_>>();
         let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 5));
 

@@ -14,11 +14,6 @@ struct WriteArgs {
     content: String,
 }
 
-#[derive(Debug)]
-struct WriteResult {
-    path: PathBuf,
-}
-
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool(
         "write",
@@ -35,7 +30,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
                 let text = format!(
                     "Wrote {} bytes to {}.",
                     args.content.len(),
-                    result.path.display()
+                    result.display()
                 );
                 Ok(ToolOutput::from(text))
             }
@@ -49,7 +44,7 @@ async fn write_file(
     content: &str,
     cancellation: CancellationToken,
     deadline: Instant,
-) -> Result<WriteResult, ToolError> {
+) -> Result<PathBuf, ToolError> {
     let requested = requested.to_string();
     let content = content.to_string();
     crate::path::ensure_running(&cancellation, deadline)?;
@@ -61,9 +56,7 @@ async fn write_file(
             .map_err(|error| ToolError::Execution(format!("cannot write file: {error}")))?;
         crate::path::ensure_running(&cancellation, deadline)?;
         path.atomic_write(content.as_bytes(), None, &cancellation, deadline)?;
-        Ok(WriteResult {
-            path: reported_path,
-        })
+        Ok(reported_path)
     })
     .await
 }
@@ -96,8 +89,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(added.path, root.path().join("src/new.rs"));
-        assert_eq!(updated.path, root.path().join("src/new.rs"));
+        assert_eq!(added, root.path().join("src/new.rs"));
+        assert_eq!(updated, root.path().join("src/new.rs"));
         assert_eq!(
             tokio::fs::read_to_string(root.path().join("src/new.rs"))
                 .await
@@ -154,7 +147,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.path, target);
+        assert_eq!(result, target);
         assert_eq!(
             tokio::fs::read_to_string(&target).await.unwrap(),
             "outside content"
@@ -181,7 +174,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.path, root.path().join("link.txt"));
+        assert_eq!(result, root.path().join("link.txt"));
         assert!(std::fs::symlink_metadata(root.path().join("link.txt"))
             .unwrap()
             .file_type()

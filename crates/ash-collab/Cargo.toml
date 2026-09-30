@@ -12,8 +12,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
 tracing = { workspace = true }
-futures = { workspace = true }
 fake = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 tempfile = { workspace = true }
+insta = { workspace = true }

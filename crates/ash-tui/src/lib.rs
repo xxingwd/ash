@@ -18,14 +18,12 @@ mod picker;
 mod scrollback;
 mod slash_command;
 mod status_line;
-mod subagent;
 mod text_width;
 mod tool_display;
 mod viewport;
 mod welcome_card;
 mod wrap;
 
-pub use app::{App, UiCommand, UiError, UiEvent};
-pub use subagent::{SubagentUpdate, SubagentUpdateKind, SubagentView, SubagentViewState};
+pub use app::{App, UiCommand, UiError, UiEvent, ViewSource};
 
 mod terminal_title;

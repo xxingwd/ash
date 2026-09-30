@@ -10,7 +10,7 @@ use crate::{
 };
 use ash_core::{ModelEvent, ModelRequest};
 
-pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> {
+pub(crate) fn build_request(req: &ModelRequest) -> Value {
     let mut input = Vec::new();
     if let Some(summary) = req.context.summary() {
         input.push(json!({"role": "assistant", "content": summary}));
@@ -54,7 +54,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Result<Value, ProtocolError> 
     if let Some(max_tokens) = req.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
-    Ok(body)
+    body
 }
 
 fn push_step(input: &mut Vec<Value>, step: &Step) {
@@ -684,7 +684,7 @@ mod tests {
             Item::Text("visible answer".into()),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["input"][1]["role"], "assistant");
         assert_eq!(body["input"][1]["content"], "visible answer");
@@ -696,13 +696,10 @@ mod tests {
     fn routes_prompt_cache_by_session() {
         let mut request = test_support::request(Vec::new());
         let session_id = ash_core::SessionId::new();
-        assert!(build_request(&request)
-            .unwrap()
-            .get("prompt_cache_key")
-            .is_none());
+        assert!(build_request(&request).get("prompt_cache_key").is_none());
 
         request.session_id = Some(session_id);
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
         assert_eq!(body["prompt_cache_key"], session_id.to_string());
     }
 
@@ -713,7 +710,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["input"][2]["output"], "Error: permission denied");
     }
@@ -734,7 +731,7 @@ mod tests {
             ),
         ]);
 
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request);
 
         assert_eq!(body["input"][3]["type"], "function_call_output");
         assert_eq!(body["input"][4]["type"], "function_call_output");

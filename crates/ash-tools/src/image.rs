@@ -146,9 +146,7 @@ fn fit_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
 }
 
 fn scale_dimension(value: u32, longest: u32, max_dimension: u32) -> u32 {
-    u32::try_from(u64::from(value) * u64::from(max_dimension) / u64::from(longest))
-        .unwrap_or(1)
-        .max(1)
+    ((u64::from(value) * u64::from(max_dimension) / u64::from(longest)) as u32).max(1)
 }
 
 const fn base64_len(bytes: usize) -> usize {

@@ -8,6 +8,7 @@ const MAX_COMPACT_TOOL_OUTPUT_CHARS: usize = 8 * 1024;
 const COMPACT_TOOL_OUTPUT_TRUNCATED: &str = "\n... tool output truncated ...";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Input {
     pub content: Vec<Content>,
 }
@@ -60,6 +61,7 @@ impl From<&str> for Input {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
@@ -68,6 +70,7 @@ pub struct ToolCall {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Item {
     Text(String),
     Thought { text: String, elapsed_seconds: u64 },
@@ -85,6 +88,7 @@ impl Item {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub items: Vec<Item>,
 }
@@ -101,6 +105,7 @@ impl Step {
 /// Durable statistics reported by the provider. The completed tool-call count
 /// is not stored here; it is always derived from `Turn.steps`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnStats {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -120,6 +125,7 @@ impl TurnStats {
 
 /// Totals of settled turns and model usage, including compacted history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionStats {
     pub turns: u64,
     pub usage: TurnStats,
@@ -168,6 +174,7 @@ pub enum TurnResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Turn {
     pub id: TurnId,
     pub input: Input,
@@ -185,11 +192,10 @@ impl Turn {
         self.steps.iter().flat_map(|step| step.tool_calls())
     }
 
-    /// Completed tool-call count derived from `steps`; saturates instead of
-    /// overflowing when the count exceeds `u64`.
+    /// Completed tool-call count derived from `steps`.
     #[must_use]
     pub fn completed_tool_calls(&self) -> u64 {
-        u64::try_from(self.tool_calls().count()).unwrap_or(u64::MAX)
+        self.tool_calls().count() as u64
     }
 
     #[must_use]
@@ -444,34 +450,6 @@ mod tests {
         let (cloned_input, cloned_steps) = cloned.current.as_ref().unwrap();
         assert!(Arc::ptr_eq(&input, cloned_input));
         assert!(Arc::ptr_eq(&step, &cloned_steps[0]));
-    }
-
-    #[test]
-    fn legacy_stats_with_a_tool_call_field_still_parse_and_derive_the_count() {
-        let turn = Turn {
-            id: TurnId::from_u128(1),
-            input: Input::user("run"),
-            steps: vec![Arc::new(Step {
-                items: vec![Item::ToolCall(ToolCall {
-                    id: ToolCallId::from_provider("call"),
-                    name: "read".to_string(),
-                    arguments: serde_json::json!({}),
-                    result: Ok("done".into()),
-                })],
-            })],
-            result: TurnResult::Stopped(StopReason::EndTurn),
-            stats: TurnStats {
-                input_tokens: 12,
-                output_tokens: 3,
-                generation_ms: 20,
-            },
-        };
-        let mut value = serde_json::to_value(&turn).unwrap();
-        value["stats"]["tool_calls"] = serde_json::json!(99);
-        let restored: Turn = serde_json::from_value(value).unwrap();
-
-        assert_eq!(restored.stats.input_tokens, 12);
-        assert_eq!(restored.completed_tool_calls(), 1, "steps are canonical");
     }
 
     #[test]

@@ -3,6 +3,8 @@ use ash_core::{CancellationToken, SessionId, SessionIdentity, Turn, TurnResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(crate) use ash_core::CollaborationLifecycle as Lifecycle;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tree {
@@ -11,15 +13,8 @@ pub(crate) struct Tree {
     pub nodes: BTreeMap<SessionId, Node>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Lifecycle {
-    #[default]
-    Open,
-    Closing,
-    Unavailable,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Node {
     pub identity: SessionIdentity,
     pub name: String,
@@ -31,49 +26,19 @@ pub(crate) struct Node {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Line {
     pub execution: Option<Execution>,
-    #[serde(flatten)]
     pub result: LastResult,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(try_from = "StoredResult")]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum LastResult {
     #[default]
     None,
     Unread(Completion),
     Read(Completion),
-}
-
-// Keep the existing state.json shape while rejecting impossible result states.
-#[derive(Serialize, Deserialize)]
-struct StoredResult<T = Completion> {
-    result: Option<T>,
-    unread: bool,
-}
-
-impl TryFrom<StoredResult> for LastResult {
-    type Error = &'static str;
-
-    fn try_from(stored: StoredResult) -> Result<Self, Self::Error> {
-        match (stored.result, stored.unread) {
-            (None, false) => Ok(Self::None),
-            (Some(result), true) => Ok(Self::Unread(result)),
-            (Some(result), false) => Ok(Self::Read(result)),
-            (None, true) => Err("unread persisted line has no result"),
-        }
-    }
-}
-
-impl Serialize for LastResult {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        StoredResult {
-            result: self.get(),
-            unread: self.is_unread(),
-        }
-        .serialize(serializer)
-    }
 }
 
 impl LastResult {
@@ -97,6 +62,7 @@ impl LastResult {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Execution {
     pub failure: Option<String>,
     pub id: SessionId,
@@ -107,6 +73,7 @@ pub(crate) struct Execution {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Delivery {
     pub id: String,
     pub sender: SessionId,
@@ -132,6 +99,7 @@ pub enum MessageSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Completion {
     pub message_id: String,
     pub sender_id: SessionId,
@@ -259,29 +227,161 @@ mod tests {
     use super::*;
 
     #[test]
-    fn result_states_preserve_the_existing_disk_format() {
+    fn result_states_round_trip_and_mark_read_idempotently() {
         let completion = Completion::diagnostic(SessionId::new(), ExecutionStatus::Stopped, "done");
-        for (result, unread) in [
-            (None, false),
-            (Some(completion.clone()), true),
-            (Some(completion), false),
+        for (result, stored, unread) in [
+            (LastResult::None, serde_json::json!("none"), false),
+            (
+                LastResult::Unread(completion.clone()),
+                serde_json::json!({ "unread": completion }),
+                true,
+            ),
+            (
+                LastResult::Read(completion.clone()),
+                serde_json::json!({ "read": completion }),
+                false,
+            ),
         ] {
-            let stored =
-                serde_json::json!({ "execution": null, "result": result, "unread": unread });
-            let mut line: Line = serde_json::from_value(stored.clone()).unwrap();
-            assert_eq!(serde_json::to_value(&line).unwrap(), stored);
+            let line = Line {
+                execution: None,
+                result,
+            };
+            let record = serde_json::to_value(&line).unwrap();
+            assert_eq!(
+                record,
+                serde_json::json!({ "execution": null, "result": stored })
+            );
+            let mut line: Line = serde_json::from_value(record).unwrap();
             assert_eq!(line.result.is_unread(), unread);
+            let before = line.result.get().cloned();
             line.result.mark_read();
             line.result.mark_read();
             assert!(!line.result.is_unread());
-            assert_eq!(
-                serde_json::to_value(line).unwrap()["result"],
-                stored["result"]
-            );
+            assert_eq!(line.result.get(), before.as_ref());
         }
         assert!(serde_json::from_value::<Line>(serde_json::json!({
-            "execution": null, "result": null, "unread": true,
+            "execution": null, "result": { "unread": null },
         }))
         .is_err());
+        assert!(serde_json::from_value::<Line>(serde_json::json!({
+            "execution": null,
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn result_state_serialization_contract() {
+        let completion = Completion {
+            message_id: "receipt-1".into(),
+            sender_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            source: MessageSource::Agent,
+            message: "done".into(),
+            status: ExecutionStatus::Stopped,
+        };
+        let lines = [
+            LastResult::None,
+            LastResult::Unread(completion.clone()),
+            LastResult::Read(completion),
+        ]
+        .map(|result| Line {
+            execution: None,
+            result,
+        });
+        insta::assert_json_snapshot!(lines, @r#"
+        [
+          {
+            "execution": null,
+            "result": "none"
+          },
+          {
+            "execution": null,
+            "result": {
+              "unread": {
+                "message_id": "receipt-1",
+                "sender_id": "00000000-0000-4000-8000-000000000001",
+                "source": "agent",
+                "message": "done",
+                "status": "stopped"
+              }
+            }
+          },
+          {
+            "execution": null,
+            "result": {
+              "read": {
+                "message_id": "receipt-1",
+                "sender_id": "00000000-0000-4000-8000-000000000001",
+                "source": "agent",
+                "message": "done",
+                "status": "stopped"
+              }
+            }
+          }
+        ]
+        "#);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_nested_state() {
+        let root = SessionIdentity::root(SessionId::new());
+        let child = root.child();
+        let delivery = Delivery {
+            id: "delivery".into(),
+            sender: root.id(),
+            receiver: child.id(),
+            message: "work".into(),
+        };
+        let mut tree = Tree::default();
+        tree.nodes.insert(
+            child.id(),
+            Node {
+                identity: child,
+                name: "agent".into(),
+                profile: "default".into(),
+                started: true,
+                line: Line {
+                    execution: Some(Execution {
+                        failure: None,
+                        id: SessionId::new(),
+                        delivery: delivery.clone(),
+                        replacement: Some(Delivery {
+                            id: "replacement".into(),
+                            ..delivery
+                        }),
+                        cancellation: CancellationToken::new(),
+                    }),
+                    result: LastResult::Read(Completion::diagnostic(
+                        child.id(),
+                        ExecutionStatus::Stopped,
+                        "done",
+                    )),
+                },
+                session: None,
+            },
+        );
+        let record = serde_json::to_value(tree).unwrap();
+        assert!(serde_json::from_value::<Tree>(record.clone()).is_ok());
+        for suffix in [
+            "",
+            "/identity",
+            "/line",
+            "/line/execution",
+            "/line/execution/delivery",
+            "/line/execution/replacement",
+            "/line/result/read",
+        ] {
+            let pointer = format!("/nodes/{}{suffix}", child.id());
+            let mut invalid = record.clone();
+            invalid
+                .pointer_mut(&pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("unknown_field".into(), serde_json::Value::Null);
+            assert!(
+                serde_json::from_value::<Tree>(invalid).is_err(),
+                "{pointer}"
+            );
+        }
     }
 }

@@ -16,22 +16,18 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Use the embedding application's session directory and agent initializer.
     #[must_use]
     pub fn new(
         model: Arc<dyn ModelClient>,
+        session_directory: impl Into<PathBuf>,
         initialize: impl Fn(&AgentConfig) -> Result<Agent, AshError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             model,
             initialize: Arc::new(initialize),
-            session_store: Arc::new(JsonlSessionStore::default()),
+            session_store: Arc::new(JsonlSessionStore::new(session_directory)),
         }
-    }
-
-    #[must_use]
-    pub fn with_session_directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.session_store = Arc::new(JsonlSessionStore::new(directory));
-        self
     }
 
     #[must_use]

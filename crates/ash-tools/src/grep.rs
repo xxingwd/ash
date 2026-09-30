@@ -247,7 +247,7 @@ fn search_file(
     deadline: Instant,
 ) -> Result<SearchProgress, ToolError> {
     crate::path::ensure_running(cancellation, deadline)?;
-    let file = search.open_file(path).map_err(|error| {
+    let file = std::fs::File::open(path).map_err(|error| {
         ToolError::Execution(format!("cannot read {}: {error}", path.display()))
     })?;
     let mut reader = BufReader::new(file);
@@ -495,10 +495,6 @@ mod tests {
             root.path().join("link.txt"),
         )
         .unwrap();
-
-        let search_path = SearchPath::new(root.path(), ".").unwrap();
-        let link = root.path().join("link.txt");
-        assert!(search_path.open_file(&link).is_ok());
 
         let output = search(
             root.path(),

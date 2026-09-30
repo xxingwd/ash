@@ -23,7 +23,6 @@ pub enum ParsedInput {
 #[derive(Clone, Copy)]
 struct CommandSpec {
     name: &'static str,
-    aliases: &'static [&'static str],
     description: &'static str,
     command: SlashCommand,
 }
@@ -44,55 +43,46 @@ pub struct CommandCompletionState {
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "new",
-        aliases: &[],
         description: "start a new chat",
         command: SlashCommand::New,
     },
     CommandSpec {
         name: "clear",
-        aliases: &[],
         description: "start a new chat",
         command: SlashCommand::Clear,
     },
     CommandSpec {
         name: "resume",
-        aliases: &[],
         description: "choose a saved chat to resume",
         command: SlashCommand::Resume,
     },
     CommandSpec {
         name: "undo",
-        aliases: &[],
         description: "undo the last submitted prompt",
         command: SlashCommand::Undo,
     },
     CommandSpec {
         name: "fork",
-        aliases: &[],
         description: "choose a prompt to fork from",
         command: SlashCommand::Fork,
     },
     CommandSpec {
         name: "compact",
-        aliases: &[],
         description: "compact earlier conversation history",
         command: SlashCommand::Compact,
     },
     CommandSpec {
         name: "model",
-        aliases: &["models"],
         description: "search and switch models",
         command: SlashCommand::Model,
     },
     CommandSpec {
         name: "status",
-        aliases: &[],
         description: "show the current session configuration",
         command: SlashCommand::Status,
     },
     CommandSpec {
         name: "exit",
-        aliases: &["quit"],
         description: "exit Ash",
         command: SlashCommand::Exit,
     },
@@ -117,20 +107,17 @@ pub fn parse(input: &str) -> ParsedInput {
         return ParsedInput::Invalid(format!("/{name} does not accept arguments"));
     }
 
-    COMMANDS
-        .iter()
-        .find(|spec| spec.name == name || spec.aliases.contains(&name))
-        .map_or_else(
-            || ParsedInput::Invalid(format!("unknown command '/{name}'")),
-            |spec| ParsedInput::Command(spec.command),
-        )
+    COMMANDS.iter().find(|spec| spec.name == name).map_or_else(
+        || ParsedInput::Invalid(format!("unknown command '/{name}'")),
+        |spec| ParsedInput::Command(spec.command),
+    )
 }
 
 pub fn is_bare_exit(input: &str) -> bool {
     let input = input.trim();
-    COMMANDS.iter().any(|spec| {
-        spec.command == SlashCommand::Exit && (spec.name == input || spec.aliases.contains(&input))
-    })
+    COMMANDS
+        .iter()
+        .any(|spec| spec.command == SlashCommand::Exit && spec.name == input)
 }
 
 pub fn completion_filter(input: &str, cursor: usize) -> Option<String> {
@@ -150,9 +137,8 @@ fn completions(filter: &str) -> Vec<CommandCompletion> {
     let mut exact = Vec::new();
     let mut prefix = Vec::new();
     for spec in COMMANDS {
-        let names = std::iter::once(spec.name).chain(spec.aliases.iter().copied());
-        let is_exact = names.clone().any(|name| name == filter);
-        let is_prefix = names.into_iter().any(|name| name.starts_with(filter));
+        let is_exact = spec.name == filter;
+        let is_prefix = spec.name.starts_with(filter);
         let completion = CommandCompletion {
             name: spec.name,
             description: spec.description,
@@ -219,9 +205,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_commands_and_aliases() {
+    fn parses_commands() {
         assert_eq!(parse("/model"), ParsedInput::Command(SlashCommand::Model));
-        assert_eq!(parse("/models"), ParsedInput::Command(SlashCommand::Model));
         assert_eq!(completions("mo")[0].name, "model");
         assert_eq!(parse("/new"), ParsedInput::Command(SlashCommand::New));
         assert_eq!(parse("/undo"), ParsedInput::Command(SlashCommand::Undo));
@@ -230,9 +215,7 @@ mod tests {
             parse("/compact"),
             ParsedInput::Command(SlashCommand::Compact)
         );
-        assert_eq!(parse(" /quit "), ParsedInput::Command(SlashCommand::Exit));
         assert!(is_bare_exit(" exit "));
-        assert!(is_bare_exit("quit"));
         assert!(!is_bare_exit("close"));
     }
 
@@ -265,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn completes_commands_by_name_and_alias_prefix() {
+    fn completes_commands_by_name_prefix() {
         assert_eq!(
             completions("cl"),
             vec![CommandCompletion {
@@ -273,7 +256,7 @@ mod tests {
                 description: "start a new chat",
             }]
         );
-        assert_eq!(completions("q")[0].name, "exit");
+        assert_eq!(completions("ex")[0].name, "exit");
         assert_eq!(
             completions("fork"),
             vec![CommandCompletion {

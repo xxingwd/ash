@@ -235,7 +235,7 @@ impl TerminalUi {
             .unwrap_or(state.working_dir.as_os_str())
             .to_string_lossy();
         self.title.update(
-            state.session_title.as_deref(),
+            state.session_title(),
             &project,
             state.operation.shows_activity(),
         )
@@ -291,10 +291,6 @@ impl AppState {
         self.input.clear();
         self.menu.close_picker();
         self.push_history_block(HistoryBlock::user(input));
-        RenderPlan::Redraw
-    }
-
-    pub fn turn_started(&mut self) -> RenderPlan {
         RenderPlan::Redraw
     }
 
@@ -483,16 +479,6 @@ impl AppState {
 
     pub fn scroll_to_bottom(&mut self) -> RenderPlan {
         self.scroll_top = None;
-        RenderPlan::Redraw
-    }
-
-    pub fn refresh_status(&mut self) -> RenderPlan {
-        if !self.operation.activity_view().is_active() && self.subagents.is_empty() {
-            return RenderPlan::None;
-        }
-        // The periodic working refresh is the fallback flush point: it
-        // updates elapsed time and flushes partial lines that never completed
-        // a newline.
         RenderPlan::Redraw
     }
 }

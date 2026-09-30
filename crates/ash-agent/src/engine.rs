@@ -240,7 +240,7 @@ impl TurnRunner<'_> {
                 if !retry || retries >= MAX_RETRIES {
                     break response;
                 }
-                let delay = retry_delay(retries, RETRY_BASE, RETRY_MAX);
+                let delay = retry_delay(retries);
                 send_event(&self.events, SessionEvent::Retrying { turn_id: self.id }).await;
                 debug!(turn_id = %self.id, retries, ?delay, "retrying model call");
                 tokio::select! {
@@ -335,8 +335,8 @@ impl TurnRunner<'_> {
     }
 
     async fn publish_context(&mut self, tokens: usize) {
-        let tokens = u64::try_from(tokens).unwrap_or(u64::MAX);
-        let limit = u64::try_from(self.agent.max_context_tokens()).unwrap_or(u64::MAX);
+        let tokens = tokens as u64;
+        let limit = self.agent.max_context_tokens() as u64;
         if self.last_context != Some((tokens, limit)) {
             self.last_context = Some((tokens, limit));
             send_event(
@@ -376,8 +376,7 @@ impl TurnRunner<'_> {
     }
 
     fn completed_tool_calls(&self) -> u64 {
-        u64::try_from(self.steps.iter().flat_map(|step| step.tool_calls()).count())
-            .unwrap_or(u64::MAX)
+        self.steps.iter().flat_map(|step| step.tool_calls()).count() as u64
     }
 
     async fn commit_without_tools(&mut self, content: Vec<ContentBlock>) -> Result<(), AshError> {
@@ -758,9 +757,7 @@ async fn send_event(events: &mpsc::Sender<SessionEvent>, event: SessionEvent) {
 }
 
 fn elapsed_generation_ms(first_output_at: Option<Instant>) -> u64 {
-    first_output_at.map_or(0, |started| {
-        started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
-    })
+    first_output_at.map_or(0, |started| started.elapsed().as_millis() as u64)
 }
 
 const fn retryable(error: &ProtocolError) -> bool {
@@ -776,10 +773,8 @@ const fn retryable(error: &ProtocolError) -> bool {
     )
 }
 
-fn retry_delay(attempt: u32, base: Duration, max: Duration) -> Duration {
-    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
-    let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
-    Duration::from_millis(base_ms.saturating_mul(1_u64 << attempt.min(20)).min(max_ms))
+fn retry_delay(attempt: u32) -> Duration {
+    (RETRY_BASE * (1 << attempt)).min(RETRY_MAX)
 }
 
 fn limit_tool_result(result: Result<ToolOutput, ToolError>) -> Result<ToolOutput, ToolError> {
@@ -801,17 +796,14 @@ fn limit_tool_output(output: String) -> String {
     if output.len() <= MAX_AGENT_OUTPUT_BYTES {
         return output;
     }
-    let content_budget =
-        MAX_AGENT_OUTPUT_BYTES.saturating_sub(AGENT_OUTPUT_TRUNCATION_NOTICE.len());
-    let tail_budget = AGENT_OUTPUT_TAIL_BYTES.min(content_budget);
-    let head_budget = content_budget.saturating_sub(tail_budget);
-    let mut head_end = head_budget.min(output.len());
+    let mut head_end =
+        MAX_AGENT_OUTPUT_BYTES - AGENT_OUTPUT_TRUNCATION_NOTICE.len() - AGENT_OUTPUT_TAIL_BYTES;
     while !output.is_char_boundary(head_end) {
-        head_end = head_end.saturating_sub(1);
+        head_end -= 1;
     }
-    let mut tail_start = output.len().saturating_sub(tail_budget);
-    while tail_start < output.len() && !output.is_char_boundary(tail_start) {
-        tail_start = tail_start.saturating_add(1);
+    let mut tail_start = output.len() - AGENT_OUTPUT_TAIL_BYTES;
+    while !output.is_char_boundary(tail_start) {
+        tail_start += 1;
     }
     format!(
         "{}{}{}",
@@ -975,14 +967,9 @@ mod tests {
 
     #[test]
     fn retry_delay_grows_and_caps() {
-        assert_eq!(
-            retry_delay(0, Duration::from_secs(1), Duration::from_secs(10)),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            retry_delay(9, Duration::from_secs(1), Duration::from_secs(10)),
-            Duration::from_secs(10)
-        );
+        for (attempt, seconds) in [1, 2, 4, 8, 10].into_iter().enumerate() {
+            assert_eq!(retry_delay(attempt as u32), Duration::from_secs(seconds));
+        }
     }
 
     #[tokio::test]
@@ -1031,10 +1018,15 @@ mod tests {
 
     #[test]
     fn large_tool_output_keeps_valid_utf8_tail() {
-        let source = "a".repeat(MAX_AGENT_OUTPUT_BYTES) + "中文tail";
-        let output = limit_tool_output(source);
-        assert!(output.contains(AGENT_OUTPUT_TRUNCATION_NOTICE));
-        assert!(output.ends_with("中文tail"));
+        for source in [
+            "a".repeat(MAX_AGENT_OUTPUT_BYTES),
+            "中文".repeat(MAX_AGENT_OUTPUT_BYTES / "中文".len() + 1),
+        ] {
+            let output = limit_tool_output(source + "中文tail");
+            assert!(output.len() <= MAX_AGENT_OUTPUT_BYTES);
+            assert!(output.contains(AGENT_OUTPUT_TRUNCATION_NOTICE));
+            assert!(output.ends_with("中文tail"));
+        }
     }
 
     #[tokio::test]

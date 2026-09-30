@@ -82,6 +82,7 @@ impl<'de> Deserialize<'de> for SessionIdentity {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Parts {
             id: SessionId,
             root_id: SessionId,
