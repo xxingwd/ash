@@ -242,10 +242,10 @@ impl TerminalUi {
     }
 
     pub(crate) fn apply_plan(&mut self, state: &mut AppState, plan: RenderPlan) -> io::Result<()> {
-        self.refresh_title(state)?;
         if plan == RenderPlan::None {
             return Ok(());
         }
+        self.refresh_title(state)?;
         let (width, height) = terminal_size()?;
         let width = width.max(1);
         let height = height.max(1);

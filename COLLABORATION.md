@@ -41,4 +41,9 @@ remove 只接受已停止且无未读结果的直属子代理。同批 receive/r
 
 每个子代理在 TUI 中有独立状态行，显示角色、人名、运行/改派/未读/失败状态。协作层只提供内存目录与子 Session 快照查询，显示不等待持久化锁，也不转发子代理事件。TUI 在有活动时每 350ms 读取；主会话空闲但子执行或结果结算仍进行时继续刷新。并发 receive 保留聚合展示。
 
+`AgentControl::view(&session)` 返回个人快照及 root 的已加载子代理目录；查询 child 时协作视图为空。
+`child_session(parent, child)` 只获取内存中已加载的直属子 Session，未加载、非直属或不可用时明确报错，
+不读磁盘、不恢复会话、不等待业务锁。上层直接读取它的 `snapshot()` 或 `events()`，观察不会关闭 root。
+原 `AgentControl::events()` 与 `SubagentEvent` 导出已删除，事件入口统一到各自的 Session。
+
 root 关闭取消并收束全部子代理。非交互 CLI 关闭前检查 pending，有未完成或未接收工作时报错；交互模式提示，不自动催办或续跑。Fork/undo 复制个人历史，不复制协作状态。文件系统共用，外部副作用不保证恰好一次。

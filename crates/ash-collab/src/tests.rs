@@ -433,6 +433,12 @@ async fn failed_removal_recovery_is_visible_as_an_unavailable_child() {
     assert_eq!(view.agents.len(), 1);
     assert_eq!(view.agents[0].identity.id(), id);
     assert!(view.agents[0].session.is_none());
+    assert!(harness.control.child_session(harness.root, id).is_err());
+    assert!(!harness
+        ._directory
+        .path()
+        .join(format!("{id}.jsonl"))
+        .exists());
 }
 
 #[tokio::test]
@@ -1326,10 +1332,7 @@ async fn closing_releases_child_locks_and_allows_restore() {
 async fn busy_child_keeps_tree_and_records_until_close_can_retry() {
     let mut harness = Harness::new();
     let child = harness.agent("default").await;
-    let session = harness
-        .control
-        .child_session(harness.root.id(), child)
-        .await;
+    let session = harness.control.child_session(harness.root, child).unwrap();
     let turn = session.submit(ash_core::Input::user("busy")).await.unwrap();
     let (_, reply) = harness.next().await;
 
@@ -1365,8 +1368,8 @@ async fn deletes_tree_when_a_child_actor_has_already_closed() {
     let child = harness.agent("default").await;
     harness
         .control
-        .child_session(harness.root.id(), child)
-        .await
+        .child_session(harness.root, child)
+        .unwrap()
         .close()
         .await
         .unwrap();
@@ -1388,12 +1391,12 @@ async fn restores_closed_children_after_partial_close_failure() {
     let busy_child = harness.agent("default").await;
     let closed_session = harness
         .control
-        .child_session(harness.root.id(), closed_child)
-        .await;
+        .child_session(harness.root, closed_child)
+        .unwrap();
     let busy_session = harness
         .control
-        .child_session(harness.root.id(), busy_child)
-        .await;
+        .child_session(harness.root, busy_child)
+        .unwrap();
     let turn = busy_session
         .submit(ash_core::Input::user("busy"))
         .await

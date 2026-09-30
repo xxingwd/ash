@@ -181,24 +181,22 @@ async fn run_print(setup: AgentSetup, prompt: Option<String>) -> Result<()> {
     let mut stdout = std::io::stdout();
     let mut printed_steps = 0;
 
-    loop {
+    let completed = loop {
         tokio::select! {
             biased;
             event = events.next() => match event {
                 Some(Ok(event)) => print_event(event, &mut stdout, &mut printed_steps)?,
                 Some(Err(error)) => tracing::warn!(%error, "session event receiver lagged"),
-                None => break,
+                None => break completion.await?,
             },
             result = &mut completion => {
-                let completed = result?;
-                write_turn(&completed, &mut stdout, &mut printed_steps)?;
-                println!();
-                print_usage(&completed);
-                return finish_print(&setup.control, session.identity()).await;
+                break result?;
             }
         }
-    }
+    };
+    write_turn(&completed, &mut stdout, &mut printed_steps)?;
     println!();
+    print_usage(&completed);
     finish_print(&setup.control, session.identity()).await
 }
 

@@ -26,7 +26,8 @@ pub struct Session {
     snapshot: Arc<RwLock<Arc<SessionSnapshot>>>,
     identity: SessionIdentity,
     commands: mpsc::Sender<Command>,
-    events: broadcast::Sender<SessionEvent>,
+    // Keep subscription access without keeping the actor's producer alive.
+    events: Arc<broadcast::Receiver<SessionEvent>>,
     capacity: Arc<Semaphore>,
 }
 
@@ -80,13 +81,12 @@ impl Session {
         let snapshot = Arc::clone(&state.snapshot);
         let actor_snapshot = Arc::clone(&snapshot);
         let (commands, command_rx) = mpsc::channel(64);
-        let (events, _) = broadcast::channel(256);
-        let actor_events = events.clone();
+        let (actor_events, events) = broadcast::channel(256);
         let capacity = Arc::new(Semaphore::new(MAX_PENDING_TURNS));
         let actor_capacity = Arc::clone(&capacity);
         tokio::spawn(async move {
             if let Err(panic) = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                run_session(state, command_rx, actor_events),
+                run_session(state, command_rx, &actor_events),
             ))
             .await
             {
@@ -108,7 +108,7 @@ impl Session {
             snapshot,
             identity,
             commands,
-            events,
+            events: Arc::new(events),
             capacity,
         }
     }
@@ -136,7 +136,7 @@ impl Session {
 
     #[must_use]
     pub fn events(&self) -> BroadcastStream<SessionEvent> {
-        BroadcastStream::new(self.events.subscribe())
+        BroadcastStream::new(self.events.resubscribe())
     }
 
     /// Cancel the executing turn; queued turns retain their own cancellation tokens.
@@ -303,13 +303,13 @@ impl TurnHandle {
 async fn run_session(
     mut state: SessionActorState,
     mut commands: mpsc::Receiver<Command>,
-    events: broadcast::Sender<SessionEvent>,
+    events: &broadcast::Sender<SessionEvent>,
 ) {
     let mut queue = VecDeque::new();
     loop {
         if let Some(turn) = queue.pop_front() {
             state.update_snapshot(|snapshot| snapshot.queued_turns = queue.len());
-            run_queued_turn(&mut state, turn, &mut queue, &mut commands, &events).await;
+            run_queued_turn(&mut state, turn, &mut queue, &mut commands, events).await;
             continue;
         }
         let Some(command) = commands.recv().await else {
@@ -1447,6 +1447,148 @@ mod tests {
             ModelEvent::Text(text.to_string()),
             ModelEvent::Stop(StopReason::EndTurn),
         ]
+    }
+
+    #[tokio::test]
+    async fn closing_ends_all_event_streams_while_handles_remain_readable() {
+        let directory = TempDir::new().unwrap();
+        let runtime = runtime(Arc::new(MockModel::new([response("done")])), &directory);
+        let session = runtime.start(&agent().config()).unwrap();
+        let observer = session.clone();
+        let first = session.events();
+        let second = observer.events();
+        session.submit("work").await.unwrap().wait().await.unwrap();
+        session.close().await.unwrap();
+
+        let (first, second, late) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let first = first.map(Result::unwrap).collect::<Vec<_>>().await;
+                let second = second.map(Result::unwrap).collect::<Vec<_>>().await;
+                let late = observer.events().next().await;
+                (first, second, late)
+            })
+            .await
+            .unwrap();
+        for events in [first, second] {
+            assert!(matches!(events.first(), Some(SessionEvent::Started(_))));
+            assert!(matches!(events.last(), Some(SessionEvent::Finished { .. })));
+        }
+        assert!(late.is_none());
+        assert_eq!(observer.snapshot().phase, SessionPhase::Closed);
+        assert_eq!(observer.snapshot().queued_turns, 0);
+        let reopened = runtime.resume(session.id()).await.unwrap().unwrap();
+        assert_eq!(reopened.snapshot().stats, observer.snapshot().stats);
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_closes_the_actor_before_its_event_stream() {
+        let directory = TempDir::new().unwrap();
+        let session = runtime(Arc::new(PendingModel), &directory)
+            .start(&agent().config())
+            .unwrap();
+        let snapshot = Arc::clone(&session.snapshot);
+        let mut events = session.events();
+        drop(session);
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(snapshot.read().unwrap().phase, SessionPhase::Closed);
+    }
+
+    #[tokio::test]
+    async fn a_panicked_actor_closes_events_and_rejects_accepted_turns() {
+        struct PanickingModel;
+
+        impl ash_core::ModelClient for PanickingModel {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                panic!("test model panic");
+            }
+        }
+
+        let directory = TempDir::new().unwrap();
+        let session = runtime(Arc::new(PanickingModel), &directory)
+            .start(&agent().config())
+            .unwrap();
+        let events = session.events();
+        let first = session.submit("first").await.unwrap();
+        let second = session.submit("queued").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            assert!(matches!(
+                first.wait().await,
+                Err(AshError::Session(SessionError::Closed))
+            ));
+            assert!(matches!(
+                second.wait().await,
+                Err(AshError::Session(SessionError::Closed))
+            ));
+            events.map(Result::unwrap).collect::<Vec<_>>().await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.snapshot().phase, SessionPhase::Closed);
+        assert_eq!(session.snapshot().queued_turns, 0);
+        assert!(matches!(
+            session.try_submit("later"),
+            Err(AshError::Session(SessionError::Closed))
+        ));
+    }
+
+    #[test]
+    fn cancelling_preserves_activity_and_accepts_its_final_update() {
+        let directory = TempDir::new().unwrap();
+        let state = SessionActorState::new(agent(), runtime(Arc::new(PendingModel), &directory));
+        let (events, _) = broadcast::channel(1);
+        let turn_id = TurnId::new();
+        let activity = TurnActivity {
+            stats: TurnStats {
+                input_tokens: 120,
+                output_tokens: 25,
+                ..TurnStats::default()
+            },
+            completed_tool_calls: 1,
+        };
+        state.emit(&events, SessionEvent::Started(turn_id));
+        state.emit(&events, SessionEvent::Activity { turn_id, activity });
+        state.mark_cancelling();
+        assert_eq!(
+            state.snapshot().phase,
+            SessionPhase::Cancelling { turn_id, activity }
+        );
+        assert_eq!(state.snapshot().total_activity(), activity);
+
+        let final_activity = TurnActivity {
+            completed_tool_calls: 2,
+            ..activity
+        };
+        state.emit(
+            &events,
+            SessionEvent::Activity {
+                turn_id,
+                activity: final_activity,
+            },
+        );
+        assert_eq!(
+            state.snapshot().phase,
+            SessionPhase::Cancelling {
+                turn_id,
+                activity: final_activity
+            }
+        );
+        assert_eq!(state.snapshot().stats, SessionStats::ZERO);
+        state.emit(
+            &events,
+            SessionEvent::Discarded {
+                turn_id,
+                error: None,
+            },
+        );
+        assert_eq!(state.snapshot().phase, SessionPhase::Idle);
+        assert_eq!(state.snapshot().total_activity(), TurnActivity::default());
     }
 
     #[tokio::test]

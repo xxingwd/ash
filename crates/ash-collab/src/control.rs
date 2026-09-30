@@ -940,14 +940,7 @@ impl AgentControl {
         let directory = session
             .identity()
             .is_root()
-            .then(|| {
-                self.inner
-                    .views
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(&session.id())
-                    .cloned()
-            })
+            .then(|| self.read_directory(session.id()))
             .flatten();
         SessionView {
             session: session.snapshot(),
@@ -970,16 +963,36 @@ impl AgentControl {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn child_session(
+    /// Access a loaded direct child without restoring it or waiting for persistence.
+    /// Its events can be observed without changing the selected execution session.
+    pub fn child_session(
         &self,
-        root: SessionId,
+        parent: SessionIdentity,
         child: SessionId,
-    ) -> ash_agent::Session {
-        self.inner.trees.lock().await[&root].nodes[&child]
+    ) -> Result<Session, ToolError> {
+        let directory = self
+            .read_directory(parent.root_id())
+            .ok_or_else(|| store::error("collaboration is not loaded"))?;
+        let entry = directory
+            .agents
+            .iter()
+            .find(|entry| {
+                entry.identity.id() == child && entry.identity.parent_id() == Some(parent.id())
+            })
+            .ok_or_else(|| store::error("session is not a loaded direct child"))?;
+        entry
             .session
             .clone()
-            .unwrap()
+            .ok_or_else(|| store::error("child session is unavailable"))
+    }
+
+    fn read_directory(&self, root: SessionId) -> Option<Arc<Directory>> {
+        self.inner
+            .views
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&root)
+            .cloned()
     }
 
     pub async fn close(&self, root: SessionId) -> Result<(), ToolError> {
@@ -1289,7 +1302,10 @@ fn truncate(text: &mut String, limit: usize) {
 #[cfg(test)]
 mod view_tests {
     use super::*;
-    use ash_core::{ModelClient, ModelId, ModelRequest, ModelStream, ProtocolError, SessionPhase};
+    use ash_core::{
+        ModelClient, ModelId, ModelRequest, ModelStream, ProtocolError, SessionEvent, SessionPhase,
+    };
+    use futures::StreamExt;
     use std::time::Duration;
 
     struct PendingModel;
@@ -1326,10 +1342,17 @@ mod view_tests {
         let trees = control.inner.trees.lock().await;
         let query_control = control.clone();
         let query_session = session.clone();
-        let query = tokio::task::spawn_blocking(move || query_control.view(&query_session));
+        let child = session.identity().child();
+        let query = tokio::task::spawn_blocking(move || {
+            (
+                query_control.view(&query_session),
+                query_control.child_session(query_session.identity(), child.id()),
+            )
+        });
         let result = tokio::time::timeout(Duration::from_secs(1), query).await;
         drop(trees);
-        let view = result.unwrap().unwrap();
+        let (view, child) = result.unwrap().unwrap();
+        assert!(child.is_err());
         assert!(view.collaboration.is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid state");
         std::fs::remove_file(path).unwrap();
@@ -1357,17 +1380,36 @@ mod view_tests {
             )
             .await
             .unwrap();
-        let child = control.child_session(root.id(), created.info.id).await;
+        let child = control
+            .child_session(root.identity(), created.info.id)
+            .unwrap();
+        assert!(control.child_session(child.identity(), child.id()).is_err());
+        assert!(control.child_session(root.identity(), root.id()).is_err());
+        assert!(control
+            .child_session(SessionIdentity::root(SessionId::new()), child.id())
+            .is_err());
+        let mut events = child.events();
         let initial = control.view(&root);
         let mut turn = child.submit("work").await.unwrap();
         turn.wait_started().await.unwrap();
+        assert!(
+            matches!(events.next().await, Some(Ok(SessionEvent::Started(id))) if id == turn.id())
+        );
         let trees = control.inner.trees.lock().await;
         let query_control = control.clone();
         let query_root = root.clone();
-        let query = tokio::task::spawn_blocking(move || query_control.view(&query_root));
+        let child_id = child.id();
+        let query = tokio::task::spawn_blocking(move || {
+            (
+                query_control.view(&query_root),
+                query_control.child_session(query_root.identity(), child_id),
+            )
+        });
         let result = tokio::time::timeout(Duration::from_secs(1), query).await;
         drop(trees);
-        let view = result.unwrap().unwrap();
+        let (view, observed) = result.unwrap().unwrap();
+        assert_eq!(observed.unwrap().id(), child.id());
+        assert!(!root.is_closed());
         let agent = &view.collaboration.unwrap().agents[0];
         assert_eq!(agent.execution, ChildExecution::Idle);
         assert!(matches!(
@@ -1387,5 +1429,6 @@ mod view_tests {
         let _ = turn.wait().await;
         control.close(root.id()).await.unwrap();
         assert!(control.view(&root).collaboration.is_none());
+        assert!(control.child_session(root.identity(), child.id()).is_err());
     }
 }

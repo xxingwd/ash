@@ -10,6 +10,7 @@ use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use futures::StreamExt;
+use tokio::time::Instant;
 
 use crate::{
     inline::{BlockStore, RenderPlan, StatusState, TerminalUi},
@@ -24,6 +25,47 @@ use crate::{
 /// tracking every delta: newline deltas flush immediately and this periodic
 /// status refresh redraws anything that did not complete a line yet.
 const STATUS_INTERVAL: Duration = Duration::from_millis(350);
+const TITLE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct RefreshSchedule {
+    title: Option<Instant>,
+    display: Option<Instant>,
+}
+
+impl RefreshSchedule {
+    fn sync(&mut self, title_active: bool, display_active: bool, now: Instant) {
+        self.title = title_active.then(|| self.title.unwrap_or(now + TITLE_INTERVAL));
+        self.display = display_active.then(|| self.display.unwrap_or(now + STATUS_INTERVAL));
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.title.into_iter().chain(self.display).min()
+    }
+
+    async fn wait(&self) {
+        match self.deadline() {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn reset_display(&mut self, now: Instant) {
+        self.display = self.display.map(|_| now + STATUS_INTERVAL);
+    }
+
+    fn advance(&mut self, now: Instant) -> (bool, bool) {
+        let title = self.title.is_some_and(|deadline| deadline <= now);
+        let display = self.display.is_some_and(|deadline| deadline <= now);
+        if title {
+            self.title = Some(now + TITLE_INTERVAL);
+        }
+        if display {
+            self.display = Some(now + STATUS_INTERVAL);
+        }
+        (title, display)
+    }
+}
 
 #[derive(Debug)]
 pub enum UiError {
@@ -472,24 +514,23 @@ impl App {
         );
         state.provider = self.provider;
         let mut keys = EventStream::new();
-        let mut title_tick = tokio::time::interval(Duration::from_millis(100));
-        title_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut status_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + STATUS_INTERVAL,
-            STATUS_INTERVAL,
-        );
-        status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut refresh = RefreshSchedule::default();
         let effect = state.welcome();
         state.apply(&mut terminal, effect)?;
 
         loop {
+            refresh.sync(
+                state.operation.shows_activity(),
+                state.needs_refresh(),
+                Instant::now(),
+            );
             tokio::select! {
                 biased;
                 result = submission_result(&mut state.submission) => {
                     let (plan, action) = finish_submission(&mut state, result);
                     state.apply(&mut terminal, plan)?;
                     if action == LoopAction::ResetTimers {
-                        status_tick.reset();
+                        refresh.reset_display(Instant::now());
                     }
                 }
                 key = keys.next() => {
@@ -497,23 +538,25 @@ impl App {
                     let event = key?;
                     match handle_terminal_event(&mut state, &mut terminal, &commands, event).await? {
                         LoopAction::Continue => {}
-                        LoopAction::ResetTimers => status_tick.reset(),
+                        LoopAction::ResetTimers => refresh.reset_display(Instant::now()),
                         LoopAction::Exit => break,
                     }
                 }
-                _ = title_tick.tick(), if state.operation.shows_activity() => {
-                    terminal.refresh_title(&state)?;
-                }
-                _ = status_tick.tick(), if state.needs_refresh() => {
-                    state.refresh_view();
-                    state.apply(&mut terminal, RenderPlan::Redraw)?;
+                () = refresh.wait() => {
+                    let (title, display) = refresh.advance(Instant::now());
+                    if display {
+                        state.refresh_view();
+                        state.apply(&mut terminal, RenderPlan::Redraw)?;
+                    } else if title {
+                        terminal.refresh_title(&state)?;
+                    }
                 }
                 event = events.next() => {
                     let Some(event) = event else { break };
                     match handle_ui_event(&mut state, &mut terminal, event)? {
                         LoopAction::Continue => {}
                         LoopAction::ResetTimers => {
-                            status_tick.reset();
+                            refresh.reset_display(Instant::now());
                         }
                         LoopAction::Exit => break,
                     }
@@ -1182,6 +1225,7 @@ fn finish_submission(
     };
     match result {
         Ok(turn_id) => {
+            state.refresh_view();
             state.queue_input(turn_id, input.clone());
             let (effect, action) = match policy {
                 SubmissionPolicy::Start => {
@@ -1271,6 +1315,7 @@ async fn run_command(
             None
         }
         SlashCommand::Compact => {
+            state.refresh_view();
             state.operation.start_background(BackgroundAction::Compact);
             Some(UiCommand::Compact)
         }
@@ -1342,6 +1387,74 @@ mod tests {
             "mock".to_string(),
             PathBuf::from("/tmp/ash"),
         )
+    }
+
+    #[test]
+    fn refresh_deadlines_stop_when_idle_and_resume_from_the_current_time() {
+        let now = Instant::now();
+        let mut schedule = RefreshSchedule::default();
+        schedule.sync(false, false, now);
+        assert_eq!(schedule.deadline(), None);
+        schedule.sync(true, true, now);
+        assert_eq!(schedule.deadline(), Some(now + TITLE_INTERVAL));
+        schedule.sync(false, true, now + TITLE_INTERVAL);
+        assert_eq!(schedule.deadline(), Some(now + STATUS_INTERVAL));
+        schedule.sync(false, false, now + STATUS_INTERVAL);
+        assert_eq!(schedule.deadline(), None);
+
+        let later = now + Duration::from_secs(20);
+        schedule.sync(true, true, later);
+        assert_eq!(schedule.advance(later), (false, false));
+        assert_eq!(schedule.deadline(), Some(later + TITLE_INTERVAL));
+    }
+
+    #[test]
+    fn one_refresh_wakeup_coalesces_title_and_display_without_catching_up() {
+        let now = Instant::now();
+        let mut schedule = RefreshSchedule::default();
+        schedule.sync(true, true, now);
+        assert_eq!(schedule.advance(now + TITLE_INTERVAL), (true, false));
+        let overdue = now + Duration::from_secs(5);
+        assert_eq!(schedule.advance(overdue), (true, true));
+        assert_eq!(schedule.advance(overdue), (false, false));
+        assert_eq!(schedule.deadline(), Some(overdue + TITLE_INTERVAL));
+    }
+
+    #[test]
+    fn partial_text_is_received_before_its_display_deadline_and_newlines_redraw() {
+        let mut state = test_state();
+        let turn_id = TurnId::new();
+        state.queue_input(turn_id, "question".into());
+        update_session(&mut state, SessionEvent::Started(turn_id));
+        let now = Instant::now();
+        let mut schedule = RefreshSchedule::default();
+        schedule.sync(false, state.needs_refresh(), now);
+        let (plan, _) = update_session(
+            &mut state,
+            SessionEvent::Text {
+                turn_id,
+                text: "partial".into(),
+            },
+        );
+        assert_eq!(plan, RenderPlan::None);
+        assert!(state
+            .blocks
+            .pending()
+            .iter()
+            .any(crate::live_block::LiveBlock::is_streaming_assistant));
+        assert_eq!(
+            schedule.advance(now + STATUS_INTERVAL - Duration::from_millis(1)),
+            (false, false)
+        );
+        let (plan, _) = update_session(
+            &mut state,
+            SessionEvent::Text {
+                turn_id,
+                text: "\n".into(),
+            },
+        );
+        assert_eq!(plan, RenderPlan::Redraw);
+        assert_eq!(schedule.advance(now + STATUS_INTERVAL), (false, true));
     }
 
     #[test]

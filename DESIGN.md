@@ -406,14 +406,11 @@ consumer can apply the same memory boundary.
 consumers do not mistake storage failure for cancellation. A resumed session replays the current
 summary and loaded turns through the same block conversion as a live finish.
 
-Collaboration events carry root, instance, and direct parent IDs. Every child Session has its own row
-labelled with its profile and stable name. Only Started, Activity, and Discarded session events are
-forwarded for child display; response content and tool payloads stay in the child session.
-One task observes activity and waits for the completion handle, so a lagged event stream cannot
-leave a separate observer waiting for a missed Finished event.
-Execution generation checks discard stale streams. Restore
-and lagged subscriptions replace rows from the same node snapshots used by list/receive. Parallel
-receive tool rows retain aggregated titles.
+Every child Session has its own row labelled with its profile and stable name. Rows read the
+collaboration directory and the child's Session snapshot; child events are not forwarded.
+One business task waits for the completion handle, persists the result, and wakes receive/close
+waiters. Execution ID checks reject late callbacks after replacement. Parallel receive tool rows
+retain aggregated titles.
 
 The TUI owns interaction and transcript state in `AppState`. Current preview turn tracking and the
 committed-step count live together in `TurnView`; activity, context and title come from Session snapshots. Live blocks own
@@ -440,7 +437,10 @@ Context tokens and their limit are stored as one optional value in the Session s
 The TUI queries display state every 350ms while the main operation, queued work or any child execution
 is active, including result settlement after a child Session becomes idle. Activity and Context events
 do not force a redraw. Title animation runs every 100ms while the displayed main operation is active.
-Both periodic timers stop when their work is idle; rendering cadence belongs only to the TUI.
+The same loop waits for the earliest title or display deadline, coalesces due work, and skips missed
+frames. A title-only deadline does not redraw the transcript. Neither deadline remains armed while
+its work is idle. Partial deltas update the preview without terminal IO; newline, tool, step and
+completion boundaries render immediately. Rendering cadence belongs only to the TUI.
 
 `Conversation::push` adds only the newly settled turn to its cached `SessionStats`; reading totals is
 constant-time. Compaction copies that aggregate to the archived prefix without changing the total.
@@ -453,6 +453,10 @@ only writer; readers clone the Arc under a short synchronous lock without awaiti
 turn publishes settled totals and clears current activity together, so displayed totals cannot count
 the same turn twice. Manual compaction exposes its phase and adds its usage even if its summary is rejected.
 Closing is published only for an accepted idle close, and actor termination publishes Closed.
+Only the actor owns the event producer. Session handles retain a read-only receiver used by `events()`
+to create independent receivers starting at the current boundary, without replaying old fragments.
+Actor termination releases the writer and publishes Closed before closing the event stream, even
+when Session handles remain alive. Buffered events can drain; subscriptions after closure end immediately.
 The initial JSONL validation scan also accumulates completed turn statistics and retains the total
 before the selected replay boundary. Restoration still loads only the latest checkpoint and its tail;
 unfinished turns do not contribute. Standalone checkpoints require an archived aggregate. Fork seeds
@@ -467,6 +471,12 @@ one, and unavailable lifecycle or missing child sessions remain explicit. Execut
 state come from collaboration, while all live and settled metrics come from the child's Session.
 There is no collaboration display broadcast or child-event forwarding task. The completion task still
 awaits the turn handle to persist results and notify business receive/close waiters.
+`AgentControl::child_session(parent, child)` retrieves the already loaded direct child from that
+directory, checking its relationship to the caller. It reports unloaded, unrelated or unavailable
+children instead of restoring them. Observers can read its snapshot and events without adopting a
+new execution session or closing the root. Shared display types live in `ash-core`; the TUI depends
+on neither the agent runtime nor collaboration control. The former `AgentControl::events()` and
+`SubagentEvent` exports are removed; consumers use `view()` or the individual Session's `events()`.
 
 Markdown renders directly to ratatui `Line`/`Span`, sharing grapheme wrapping with tool output.
 Prose uses word boundaries; code preserves whitespace. Callers retain their existing narrow-prefix
