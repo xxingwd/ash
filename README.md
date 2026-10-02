@@ -99,6 +99,7 @@ cargo run -p ash-cli -- run --log "inspect this project"  # 额外输出 debug �
 重试时会清除当前未提交的响应。
 
 非交互 `run` 会等待主、子会话的执行、输入队列和结果投递全部完成，并输出自动触发的后续主 turn。
+每个已完成 turn 的输出独立换行，避免后续自动回复与上一轮文字粘连。
 子结果自动提交给父 Session；交互模式持续显示这些后续 turn，无需接收工具。
 
 每个 Session 最多接受 64 个未完成输入，包含当前 turn。异步 `submit` 在输入落盘后确认接受；

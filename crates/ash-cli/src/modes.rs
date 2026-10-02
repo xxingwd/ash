@@ -194,7 +194,6 @@ async fn run_print(setup: Setup, prompt: Option<String>) -> Result<()> {
         if let TurnResult::Failed(error) = &completed.result {
             anyhow::bail!("{error}");
         }
-        println!();
         let stats = history.snapshot.stats;
         eprintln!(
             "[usage: {} in / {} out tokens, {} tools, {} ms]",
@@ -214,10 +213,16 @@ async fn run_print(setup: Setup, prompt: Option<String>) -> Result<()> {
     result.and(closed).and(children_closed)
 }
 
+#[derive(Default)]
+struct PrintedTurn {
+    steps: usize,
+    finished: bool,
+}
+
 fn print_event(
     event: SessionEvent,
     output: &mut impl Write,
-    printed: &mut std::collections::HashMap<TurnId, usize>,
+    printed: &mut std::collections::HashMap<TurnId, PrintedTurn>,
 ) -> std::io::Result<()> {
     match event {
         SessionEvent::StepCommitted {
@@ -225,10 +230,10 @@ fn print_event(
             step,
             index,
         } => {
-            let count = printed.entry(turn_id).or_default();
-            if index == *count {
+            let cursor = printed.entry(turn_id).or_default();
+            if !cursor.finished && index == cursor.steps {
                 write_step(&step, output)?;
-                *count += 1;
+                cursor.steps += 1;
             }
         }
         SessionEvent::ToolStarted { name, .. } => {
@@ -262,12 +267,18 @@ fn write_step(step: &ash_core::Step, output: &mut impl Write) -> std::io::Result
 fn write_turn(
     turn: &ash_core::Turn,
     output: &mut impl Write,
-    printed_steps: &mut usize,
+    printed: &mut PrintedTurn,
 ) -> std::io::Result<()> {
-    for step in turn.steps.iter().skip(*printed_steps) {
-        write_step(step, output)?;
-        *printed_steps += 1;
+    if printed.finished {
+        return Ok(());
     }
+    for step in turn.steps.iter().skip(printed.steps) {
+        write_step(step, output)?;
+        printed.steps += 1;
+    }
+    writeln!(output)?;
+    output.flush()?;
+    printed.finished = true;
     Ok(())
 }
 
@@ -1017,21 +1028,23 @@ mod tests {
         )
         .unwrap();
         write_turn(&turn, &mut output, printed.entry(turn.id).or_default()).unwrap();
-        assert_eq!(printed.get(&turn.id), Some(&2));
+        assert_eq!(printed[&turn.id].steps, 2);
+        assert!(printed[&turn.id].finished);
         let followup = TurnId::new();
         print_event(
             SessionEvent::StepCommitted {
                 turn_id: followup,
                 index: 0,
                 step: Arc::new(Step {
-                    items: vec![Item::Text(" followup".into())],
+                    items: vec![Item::Text("followup".into())],
                 }),
             },
             &mut output,
             &mut printed,
         )
         .unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "final tail followup");
-        assert_eq!(printed.get(&followup), Some(&1));
+        assert_eq!(String::from_utf8(output).unwrap(), "final tail\nfollowup");
+        assert_eq!(printed[&followup].steps, 1);
+        assert!(!printed[&followup].finished);
     }
 }
