@@ -9,9 +9,11 @@ use crate::path::Workspace;
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Replacement {
-    /// Exact text to replace; it must occur exactly once in the original file
+    /// Exact text from the latest read, preserving whitespace and excluding line numbers
+    /// and truncation markers. Include just enough context to match exactly once.
     old_text: String,
-    /// Replacement text
+    /// Replacement text; must differ from oldText. Preserve unchanged context included
+    /// in oldText. Use an empty string to delete the entire match.
     new_text: String,
 }
 
@@ -19,14 +21,15 @@ struct Replacement {
 struct EditArgs {
     /// File path, relative to the working directory or absolute
     path: String,
-    /// Non-overlapping replacements matched against the original file
+    /// Non-overlapping replacements matched against the original file, not incrementally.
+    /// Merge overlapping changes into one replacement.
     edits: Vec<Replacement>,
 }
 
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool(
         "edit",
-        "Edit one file using one or more exact replacements. Every edits[].oldText must be unique and non-overlapping in the original file; replacements are not applied incrementally.",
+        "Edit one existing UTF-8 file using exact text replacements. Read the file first. Do not run an edit concurrently with other reads or writes of the same file. If any replacement fails, no changes are written; reread before retrying.",
         move |ctx, args: EditArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();

@@ -86,12 +86,18 @@ mod tests {
         assert_eq!(required_names(&definitions["webfetch"]), ["url"]);
 
         let edit_schema = &definitions["edit"].parameters_schema;
+        assert!(edit_schema.get("$defs").is_none());
+        assert!(edit_schema.get("$schema").is_none());
+        assert!(edit_schema.get("title").is_none());
+        assert_eq!(edit_schema["properties"]["edits"]["type"], "array");
         let edit_items = &edit_schema["properties"]["edits"]["items"];
-        let replacement_name = edit_items["$ref"]
-            .as_str()
-            .and_then(|reference| reference.rsplit('/').next())
-            .unwrap();
-        let mut replacement_properties = edit_schema["$defs"][replacement_name]["properties"]
+        assert!(edit_items.get("$ref").is_none());
+        assert_eq!(edit_items["type"], "object");
+        assert_eq!(
+            edit_items["required"],
+            serde_json::json!(["oldText", "newText"])
+        );
+        let mut replacement_properties = edit_items["properties"]
             .as_object()
             .unwrap()
             .keys()

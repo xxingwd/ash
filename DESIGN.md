@@ -286,6 +286,10 @@ prefix; unfinished streaming output and unfinished tool work are not invented.
 
 ## Tool execution
 
+Generated tool schemas inline non-recursive nested types and omit `$schema` and `title`
+annotations from schema nodes. Recursive types retain the references and definitions they
+need. Parameter names, descriptions, constraints, defaults, and examples are preserved.
+
 Generated tool schemas express optional primitive/container fields with a single concrete type
 and omission from `required`, rather than a `[type, "null"]` union. This avoids tool-stream
 conversion failures in compatible providers. The transform follows schema nodes (including nested

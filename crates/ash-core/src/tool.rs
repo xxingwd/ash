@@ -270,8 +270,12 @@ where
     Output: Into<ToolOutput> + Send + Sync + 'static,
 {
     validate_definition(name, description)?;
-    let mut schema = schemars::schema_for!(Args);
-    simplify_optional_types(&mut schema);
+    let settings = schemars::generate::SchemaSettings::default().with(|settings| {
+        settings.inline_subschemas = true;
+        settings.meta_schema = None;
+    });
+    let mut schema = settings.into_generator().into_root_schema_for::<Args>();
+    normalize_tool_schema(&mut schema);
     let schema_value = serde_json::to_value(schema).map_err(|error| {
         ToolError::Execution(format!(
             "cannot serialize schema for tool '{name}': {error}"
@@ -288,11 +292,11 @@ where
     }))
 }
 
-/// Some compatible providers misparse nullable type arrays. For an optional
-/// property, omission already expresses absence; keep runtime deserialization
-/// unchanged and simplify only a single concrete type paired with null.
-fn simplify_optional_types(schema: &mut schemars::Schema) {
-    schemars::transform::transform_subschemas(&mut simplify_optional_types, schema);
+/// Visit schema nodes only, preserving argument names and example/default data.
+fn normalize_tool_schema(schema: &mut schemars::Schema) {
+    schemars::transform::transform_subschemas(&mut normalize_tool_schema, schema);
+    schema.remove("$schema");
+    schema.remove("title");
     let required = schema.get("required").cloned().unwrap_or_default();
     let Some(properties) = schema
         .get_mut("properties")
@@ -310,6 +314,7 @@ fn simplify_optional_types(schema: &mut schemars::Schema) {
         let Some(types) = property.get("type").and_then(serde_json::Value::as_array) else {
             continue;
         };
+        // Omission expresses absence; some providers misparse nullable type arrays.
         if types.len() == 2 && types.iter().any(|kind| kind == "null") {
             if let Some(kind) = types
                 .iter()
@@ -442,6 +447,95 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn generated_tool_schemas_inline_nested_arguments() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        #[schemars(title = "Entry", description = "A named entry")]
+        struct Entry {
+            name: String,
+            limit: Option<std::num::NonZeroUsize>,
+        }
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Args {
+            title: String,
+            entries: Vec<Entry>,
+        }
+        let tool = define_tool("sample", "sample", |_, args: Args| async move {
+            let entries = args
+                .entries
+                .iter()
+                .map(|entry| format!("{}:{}", entry.name, entry.limit.map_or(10, |n| n.get())))
+                .collect::<Vec<_>>();
+            Ok(format!("{}:{}", args.title, entries.join(",")))
+        })
+        .unwrap();
+
+        insta::assert_json_snapshot!(tool.parameters_schema(), @r#"
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "description": "A named entry",
+                "properties": {
+                  "limit": {
+                    "format": "uint",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "entries"
+          ],
+          "type": "object"
+        }
+        "#);
+    }
+
+    #[test]
+    fn generated_tool_schemas_preserve_recursive_references() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Node {
+            value: String,
+            children: Vec<Node>,
+        }
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Args {
+            node: Node,
+        }
+        let tool = define_tool("tree", "tree", |_, args: Args| async move {
+            Ok(format!("{}:{}", args.node.value, args.node.children.len()))
+        })
+        .unwrap();
+
+        let schema = tool.parameters_schema();
+        let reference = schema["properties"]["node"]["properties"]["children"]["items"]["$ref"]
+            .as_str()
+            .unwrap();
+        let target = schema
+            .pointer(reference.strip_prefix('#').unwrap())
+            .unwrap();
+        assert_eq!(target["type"], "object");
+        assert_eq!(target["properties"]["value"]["type"], "string");
+        assert!(target.get("title").is_none());
+        assert!(schema.get("$schema").is_none());
+        assert!(schema.get("title").is_none());
+    }
+
     #[tokio::test]
     async fn optional_tool_parameters_use_plain_types_without_changing_execution() {
         #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -483,27 +577,44 @@ mod tests {
     }
 
     #[test]
-    fn simplifies_nested_optional_types_but_preserves_required_nullable_and_unions() {
+    fn normalizes_schema_nodes_but_preserves_nullable_unions_and_literal_data() {
         let mut schema = schemars::json_schema!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Args",
             "type": "object",
             "properties": {
+                "title": {"type": "string", "title": "Title argument"},
                 "optional": {"type": ["null", "string"], "description": "directory"},
                 "required_nullable": {"type": ["integer", "null"]},
                 "union": {"type": ["string", "number", "null"]},
                 "only_null": {"type": "null"},
                 "entries": {"type": "array", "items": {
-                    "type": "object", "properties": {"flag": {"type": ["boolean", "null"]}}
+                    "type": "object", "title": "Entry",
+                    "properties": {"flag": {"type": ["boolean", "null"]}}
                 }}
             },
             "required": ["required_nullable"],
-            "$defs": {"Nested": {"type": "object", "properties": {
+            "$defs": {"Nested": {"type": "object", "title": "Nested", "properties": {
                 "count": {"type": ["integer", "null"]}
             }}},
-            "default": {"properties": {"literal": {"type": ["string", "null"]}}}
+            "default": {"title": "literal", "$schema": "literal", "properties": {
+                "literal": {"type": ["string", "null"]}
+            }},
+            "examples": [{"title": "literal", "$schema": "literal"}]
         });
         let original = schema.as_value().clone();
-        simplify_optional_types(&mut schema);
+        normalize_tool_schema(&mut schema);
         let schema = schema.as_value();
+        assert!(schema.get("$schema").is_none());
+        assert!(schema.get("title").is_none());
+        assert_eq!(
+            schema["properties"]["title"],
+            serde_json::json!({"type": "string"})
+        );
+        assert!(schema["properties"]["entries"]["items"]
+            .get("title")
+            .is_none());
+        assert!(schema["$defs"]["Nested"].get("title").is_none());
         assert_eq!(schema["properties"]["optional"]["type"], "string");
         assert_eq!(schema["properties"]["optional"]["description"], "directory");
         assert_eq!(
@@ -518,6 +629,7 @@ mod tests {
             assert_eq!(schema["properties"][name], original["properties"][name]);
         }
         assert_eq!(schema["default"], original["default"]);
+        assert_eq!(schema["examples"], original["examples"]);
     }
 
     #[tokio::test]

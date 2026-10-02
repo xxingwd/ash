@@ -476,10 +476,21 @@ impl JsonlSessionStore {
         Ok(Some(replay.session))
     }
 
+    /// List saved root sessions, newest first.
+    ///
+    /// Sessions whose records cannot be read (corrupt or with a mismatched
+    /// filename) are skipped so a single bad file does not hide every saved
+    /// chat. Genuine I/O failures still surface as errors.
     pub(crate) async fn list_roots(&self) -> Result<Vec<SessionSummary>, ash_core::AshError> {
         let mut summaries = Vec::new();
         for path in self.session_paths().await? {
-            let init = read_init(&path).await?;
+            let init = match read_init(&path).await {
+                Ok(init) => init,
+                Err(ash_core::AshError::Storage(
+                    StorageError::Corrupt { .. } | StorageError::IdentityMismatch { .. },
+                )) => continue,
+                Err(error) => return Err(error),
+            };
             if init.identity.is_root() {
                 summaries.push(SessionSummary {
                     session_id: init.identity.id(),
@@ -1419,7 +1430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mismatched_filename_fails_before_listing_restoration_or_deletion() {
+    async fn mismatched_filename_fails_operations_but_is_skipped_when_listing() {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let identity = SessionIdentity::root(SessionId::new());
@@ -1440,7 +1451,7 @@ mod tests {
             Err(ash_core::AshError::Storage(StorageError::IdentityMismatch { expected, actual }))
                 if expected == filename_id && actual == identity.id()
         ));
-        assert!(store.list_roots().await.is_err());
+        assert!(store.list_roots().await.unwrap().is_empty());
         assert!(store
             .receipt_recorded(filename_id, "receipt")
             .await
@@ -1885,8 +1896,30 @@ mod tests {
             .await
             .unwrap();
         assert!(store.open(id).await.is_err());
-        assert!(store.list_roots().await.is_err());
+        assert!(store.list_roots().await.unwrap().is_empty());
         assert!(store.receipt_recorded(id, "absent").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn corrupt_session_is_skipped_without_hiding_valid_ones() {
+        let directory = TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(directory.path());
+        let valid = SessionId::new();
+        let mut writer = store.new_writer(SessionIdentity::root(valid), test_config(), None);
+        writer.commit_turn(turn(1, "hello"), None).await.unwrap();
+        drop(writer);
+        let corrupt = SessionId::new();
+        let corrupt_path = directory.path().join(session_filename(corrupt));
+        let data = tokio::fs::read(directory.path().join(session_filename(valid)))
+            .await
+            .unwrap();
+        tokio::fs::write(&corrupt_path, [b"\n".as_slice(), &data].concat())
+            .await
+            .unwrap();
+
+        let listed = store.list_roots().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, valid);
     }
 
     #[tokio::test]
@@ -1955,5 +1988,28 @@ mod tests {
             Err(ash_core::AshError::Storage(StorageError::Corrupt { .. }))
         ));
         assert!(store.receipt_recorded(id, "absent").await.is_err());
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn scan_external_directory() {
+        let Ok(dir) = std::env::var("ASH_SCAN_DIR") else {
+            return;
+        };
+        let store = JsonlSessionStore::new(std::path::PathBuf::from(&dir));
+        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+        let (mut total, mut bad) = (0usize, 0usize);
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let path = entry.path();
+            let Some(id) = canonical_session_id(&path) else {
+                continue;
+            };
+            total += 1;
+            if let Err(error) = store.load(id).await {
+                bad += 1;
+                println!("FAIL\t{}\t{error}", path.display());
+            }
+        }
+        println!("SCAN_TOTAL={total} SCAN_BAD={bad}");
     }
 }
