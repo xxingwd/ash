@@ -284,11 +284,11 @@ impl AppState {
     pub fn commit_exit(&mut self, input: &str) {
         self.finish_live_output();
         self.turn.id = None;
+        self.input.clear();
         let _ = self.commit_user_message(input);
     }
 
     fn commit_user_message(&mut self, input: &str) -> RenderPlan {
-        self.input.clear();
         self.menu.close_picker();
         self.push_history_block(HistoryBlock::user(input));
         RenderPlan::Redraw
@@ -740,7 +740,7 @@ fn terminal_size() -> io::Result<(u16, u16)> {
 
 fn turn_footer(turn: &Turn, elapsed_seconds: u64) -> HistoryBlock {
     match &turn.result {
-        TurnResult::Cancelled => HistoryBlock::interrupted(),
+        TurnResult::Cancelled | TurnResult::Interrupted => HistoryBlock::interrupted(),
         TurnResult::Stopped(_) | TurnResult::Truncated => HistoryBlock::worked(
             format_elapsed(elapsed_seconds),
             turn.stats,
@@ -752,7 +752,7 @@ fn turn_footer(turn: &Turn, elapsed_seconds: u64) -> HistoryBlock {
 
 fn restored_turn_footer(turn: &Turn) -> HistoryBlock {
     match &turn.result {
-        TurnResult::Cancelled => HistoryBlock::interrupted(),
+        TurnResult::Cancelled | TurnResult::Interrupted => HistoryBlock::interrupted(),
         TurnResult::Stopped(_) | TurnResult::Truncated => {
             HistoryBlock::restored(turn.stats, turn.completed_tool_calls())
         }
@@ -872,7 +872,7 @@ mod tests {
     fn completed_turns_end_with_work_summary() {
         let turn = Turn {
             id: test_turn(7),
-            input: ash_core::Input::user("question"),
+            input: ash_core::Input::user("question").into(),
             steps: vec![std::sync::Arc::new(ash_core::Step {
                 items: vec![Item::ToolCall(ash_core::ToolCall {
                     id: ToolCallId::from_provider("call"),
@@ -908,7 +908,7 @@ mod tests {
     fn cancelled_turns_use_a_distinct_interruption_footer() {
         let turn = Turn {
             id: test_turn(7),
-            input: ash_core::Input::user("question"),
+            input: ash_core::Input::user("question").into(),
             steps: Vec::new(),
             result: TurnResult::Cancelled,
             stats: ash_core::TurnStats::default(),
@@ -921,7 +921,7 @@ mod tests {
     fn failed_and_interrupted_turns_end_with_their_error() {
         let turn = Turn {
             id: test_turn(7),
-            input: ash_core::Input::user("question"),
+            input: ash_core::Input::user("question").into(),
             steps: Vec::new(),
             result: TurnResult::Failed("invalid response".into()),
             stats: ash_core::TurnStats::default(),
@@ -936,7 +936,7 @@ mod tests {
     fn restored_turns_replay_persisted_stats_and_terminal_states() {
         let turn = |result, stats| Turn {
             id: test_turn(7),
-            input: ash_core::Input::user("question"),
+            input: ash_core::Input::user("question").into(),
             steps: Vec::new(),
             result,
             stats,

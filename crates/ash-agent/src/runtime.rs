@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 
 use ash_core::{AshError, ModelClient, SessionError, SessionId, SessionIdentity, SessionSummary};
 
@@ -14,7 +18,13 @@ pub struct Runtime {
     model: Arc<dyn ModelClient>,
     initialize: Arc<AgentInitializer>,
     session_store: Arc<JsonlSessionStore>,
+    sessions: Arc<RwLock<BTreeMap<SessionId, crate::session::WeakSession>>>,
+    activate: Option<Arc<SessionActivator>>,
 }
+
+type SessionActivator = dyn Fn(SessionIdentity) -> futures::future::BoxFuture<'static, Result<(), AshError>>
+    + Send
+    + Sync;
 
 impl Runtime {
     /// Use the embedding application's session directory and agent initializer.
@@ -31,12 +41,55 @@ impl Runtime {
             model,
             initialize: Arc::new(initialize),
             session_store: Arc::new(JsonlSessionStore::new(session_directory)),
+            sessions: Arc::new(RwLock::new(BTreeMap::new())),
+            activate: None,
         }
     }
 
     #[must_use]
     pub fn session_directory(&self) -> PathBuf {
         self.session_store.directory().to_path_buf()
+    }
+
+    #[must_use]
+    pub fn with_activation(
+        mut self,
+        activate: impl Fn(SessionIdentity) -> futures::future::BoxFuture<'static, Result<(), AshError>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.activate = Some(Arc::new(activate));
+        self
+    }
+
+    pub(crate) async fn activate(&self, identity: SessionIdentity) -> Result<(), AshError> {
+        if let Some(activate) = &self.activate {
+            activate(identity).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register(&self, session: &Session) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        sessions.retain(|_, session| {
+            session
+                .upgrade()
+                .is_some_and(|session| !session.is_closed())
+        });
+        sessions.insert(session.id(), session.downgrade());
+    }
+
+    #[must_use]
+    pub fn session(&self, id: SessionId) -> Option<Session> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)?
+            .upgrade()
     }
 
     /// Use the embedding application's assembly for both new and restored sessions.
@@ -95,30 +148,26 @@ impl Runtime {
         Ok(Session::spawn(state))
     }
 
-    pub async fn receipt_recorded(
+    /// Open and initialize every child before any restored queue can execute.
+    pub async fn restore_children(
         &self,
-        session: SessionId,
-        message_id: &str,
-    ) -> Result<bool, ash_core::AshError> {
-        self.session_store
-            .receipt_recorded(session, message_id)
-            .await
-    }
-
-    pub async fn restore_child(
-        &self,
-        identity: SessionIdentity,
-    ) -> Result<Option<Session>, AshError> {
-        let Some(opened) = self.session_store.open(identity.id()).await? else {
-            return Ok(None);
-        };
-        if identity.is_root() || opened.session.identity != identity {
-            return Err(AshError::Config("child identity mismatch".into()));
+        identities: &[SessionIdentity],
+    ) -> Result<Vec<Session>, AshError> {
+        let mut states = Vec::with_capacity(identities.len());
+        for &identity in identities {
+            let opened = self
+                .session_store
+                .open(identity.id())
+                .await?
+                .ok_or_else(|| {
+                    AshError::Config(format!("child session {} is missing", identity.id()))
+                })?;
+            if identity.is_root() || opened.session.identity != identity {
+                return Err(AshError::Config("child identity mismatch".into()));
+            }
+            states.push(SessionActorState::restore(self.clone(), opened)?);
         }
-        Ok(Some(Session::spawn(SessionActorState::restore(
-            self.clone(),
-            opened,
-        )?)))
+        Ok(states.into_iter().map(Session::spawn).collect())
     }
 
     /// Read saved configuration before running the same initialization as `start`.
@@ -129,10 +178,10 @@ impl Runtime {
         if !opened.session.identity.is_root() {
             return Err(SessionError::ChildSession.into());
         }
-        Ok(Some(Session::spawn(SessionActorState::restore(
-            self.clone(),
-            opened,
-        )?)))
+        let identity = opened.session.identity;
+        let state = SessionActorState::restore(self.clone(), opened)?;
+        self.activate(identity).await?;
+        Ok(Some(Session::spawn(state)))
     }
 
     /// List resumable root sessions, optionally excluding one session.

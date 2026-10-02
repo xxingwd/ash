@@ -12,7 +12,7 @@ provider, persistence, and presentation details at their boundaries.
 | `ash-protocol` | Translation between provider wire formats and `ash-core::ModelContext` |
 | `ash-tools` | Filesystem, search, shell, editing, and web tools |
 | `ash-agent` | Agent definition, turn execution, sessions, compaction, and JSONL persistence |
-| `ash-collab` | Direct-child delegation, durable receipts, and recovery |
+| `ash-collab` | Direct-child relationships and durable result routing |
 | `ash-tui` | Inline terminal state, rendering, and interaction |
 | `ash-cli` | Provider, prompt, tool, collaboration, and UI assembly |
 
@@ -50,8 +50,7 @@ structured tool calls in `Turn.steps`. `SessionStats` sums settled turns, usage,
 uncovered completed turns, and an optional current input/steps overlay. Provider adapters map that
 view directly to their wire format. They do not receive local message IDs or a second message DTO.
 Current input and committed steps are shared through `Arc`, so cloning a request for retry does not
-copy tool outputs or image attachments. These ownership changes do not change the serialized turn
-or step format. The CLI validates YAML model options into `ProviderConfig.model_config`; adapters apply this
+copy tool outputs or image attachments. The CLI validates YAML model options into `ProviderConfig.model_config`; adapters apply this
 explicit configuration rather than reading process-global environment during translation.
 
 ## Model configuration
@@ -102,7 +101,7 @@ deeper directories. Each instruction file is read with a 64 KiB bound; IO failur
 
 The immutable Agent definition retains a registered tool catalog separately from its selected tools.
 A Session owns its current definition snapshot. Skills add registered tools rather than intersecting
-profile tools. `ToolOutput` carries typed installed-tool and receipt effects; these fields are
+profile tools. `ToolOutput` carries typed installed-tool effects; these fields are
 not sent as extra provider content. The session actor validates all effects against one candidate definition,
 persists the step before publishing the candidate definition in memory, then returns it to the runner.
 The runner uses this acknowledgement for the next request instead of applying the effects again.
@@ -136,19 +135,27 @@ start(config)                       -> new root session
 resume(session_id)                   -> load configuration and history, then initialize
 start_at(config, identity)           -> caller-owned identity
 create_child(config, identity, title) -> persist child Init before publishing coordination
-restore_child(identity)              -> load child configuration and history, then initialize
+restore_children(identities)         -> prepare every child before starting restored queues
 ```
 
-`Session` is an actor and the sole writer for its conversation. It serializes a bounded FIFO of
-submitted turns. Committed history can be read while executing; fork, undo, and manual compaction
-require an idle boundary. `TurnHandle`
-owns cancellation and completion for a submitted turn; `Turn` is only the settled value.
-The capacity of 64 counts every accepted turn, including the running turn and the actor's internal
-queue. Each queued turn owns one semaphore permit until it finishes. `submit` waits for capacity;
-`try_submit` reports `QueueFull` without blocking.
-`history()` returns `SessionHistory`: committed conversation and snapshot captured at the same actor
-boundary. `snapshot()` is the independent synchronous read. Actor shutdown releases its writer and
-publishes Closed before acknowledging close and ending the event stream.
+`Session` is an actor and the sole writer for its conversation and input queue.
+`SessionInput` distinguishes user input, agent messages, and child results. All three use one FIFO.
+`submit(input)` returns a `Submission` only after `InputAccepted` is synced. Dropping the submission
+does not cancel accepted work. Its ID, cancellation and completion refer to that input.
+`Submission::wait()` returns the durable Turn, including `Failed`, `Cancelled` and `Interrupted`
+results; transport or persistence failures return an error instead.
+Capacity is 64 unfinished inputs, including the active turn; a full queue returns `QueueFull`.
+The actor writes `TurnStart` before invoking the model or tools. Cancellation settles only the current
+turn; queued inputs retain independent cancellation tokens. Close stops scheduling, cancels and
+settles the active turn, retains queued inputs, releases the writer, and then acknowledges shutdown.
+Storage failures stop scheduling; reopening recovers durable inputs instead of retrying IO in a loop.
+Fork, undo, model changes and manual compaction require an empty queue and an idle boundary.
+
+`history()` returns committed conversation and snapshot at one actor boundary. `snapshot()` is a
+synchronous memory read; `events()` is the sole presentation subscription. Runtime's weak session
+registry lets collaboration find the live parent without retaining it or restoring it during a query.
+The root activation hook restores child relationships before the root queue starts. Batch child
+restoration opens and initializes all children before any child queue can execute.
 
 `SessionIdentity` contains `id`, `root_id`, and `parent_id`, and validates those relationships during
 construction and deserialization. Collaboration uses instance IDs internally. Model-facing tools resolve stable
@@ -171,9 +178,11 @@ The only durable records are:
 ```text
 Init { identity, created_at, title, config }
 Config { config }
+InputAccepted { accepted: { id, input: SessionInput } }
 TurnStart { id, input }
 TurnStep { step }
-TurnEnd { result, stats, summary }
+TurnEnd { result, stats, summary, output: optional DeliveryId }
+ResultDelivered { id: DeliveryId }
 Usage { stats }
 Checkpoint { summary, archived_stats }
 ```
@@ -188,10 +197,13 @@ the runner accepts it into the next model request. Final provider statistics bel
 `TurnEnd.summary`, when present, summarizes all turns before that record; a standalone
 `Checkpoint` summarizes every turn before its position.
 
-Replay first validates complete records and finds the latest compaction boundary, then reconstructs
-the conversation from that boundary. Covered turns are not retained. A trailing open turn is not a
-settled business result and is truncated from its `TurnStart` when the session reopens. Nested starts,
-orphan steps or ends, duplicate turn IDs, and checkpoints inside an open turn are corruption.
+Replay validates every complete record and collects pending inputs, delivery cursors and pending
+child outputs across the whole journal. Conversation bodies are loaded only from the latest compaction
+boundary. Input acceptance and delivery acknowledgement may occur inside an active turn.
+An open turn is settled once as interrupted, retaining committed steps and actual tool results.
+It is never replayed. Later accepted inputs remain queued in their original order. Only an incomplete
+final line is truncated. Nested starts, orphan steps or ends, duplicate turn IDs, and checkpoints
+inside an open turn are corruption.
 
 The writer lazily creates and exclusively locks `<session-id>.jsonl`. A successful append flushes and
 syncs file data; first creation also syncs the session directory. A final line without a newline is
@@ -202,7 +214,6 @@ There is deliberately no format version, alternate legacy parser, or dual write.
 fields, including nested content and configuration, are strict; unknown fields, unknown variants,
 and missing required fields are corruption. `ToolOutput.installed_tools` is omitted from durable
 output because it describes an in-memory installation effect. A stored field with that name is rejected.
-Receipt queries use the same record ordering checks as replay and recognize receipts only in completed turns.
 
 Root listing reads `Init` metadata without replaying conversation bodies. The title comes from
 the first input and is stored in `Init.title`. Naming
@@ -210,7 +221,7 @@ makes no model request. The TUI owns terminal titles and their activity spinner.
 use the same store but cannot be resumed through the root path. Tree listing and deletion use
 `root_id` to include durable descendants.
 Session filenames use the canonical session ID. Every Init read checks that its identity matches the
-filename; listing, replay, deletion, and receipt queries share this check.
+filename; listing, replay, and deletion share this check.
 
 ## Fork and undo
 
@@ -279,10 +290,9 @@ event only when that `(tokens, limit)` snapshot changes. Transient events are no
 `StepCommitted` is published only after its `TurnStep` is synced; the final `Turn` remains canonical
 and its tool-call count derives from `Turn.steps`.
 
-Cancellation without an executed tool and without a queued successor discards the running turn and
-writes no record. If the turn already has a tool result or a later turn depends on it, cancellation is
-committed once as `TurnResult::Cancelled`. A process crash with an open turn truncates that unsettled
-prefix; unfinished streaming output and unfinished tool work are not invented.
+Every accepted cancellation is committed as `TurnResult::Cancelled`, even without tool calls.
+A crash leaves an interrupted terminal record on reopen. Recovery retains committed steps and
+does not invent unfinished text or tool results, or replay external side effects.
 
 ## Tool execution
 
@@ -333,83 +343,55 @@ disables it.
 
 ## Collaboration
 
-`ash-collab::AgentControl` owns five tools: `agent`, `message`, `receive`, `list`, and `remove`.
-The root creates independent direct children using a profile and optional initial prompt. Definitions
-are ordinary Agents. Children have no collaboration tools in either their installed set or registered
-catalog; skills cannot restore those capabilities. Profile catalogs and coordination instructions belong
-to the root's installed tools. Dynamic task input carries identity and sender facts, not authority.
+`AgentControl` installs four root tools: `agent`, `message`, `list`, and `remove`.
+Children have no collaboration tools in their installed set or registered catalog. Fixed child
+configuration lives in its Session Init. Coordination saves only identity, name and profile; it has
+no execution line, replacement queue, unread flag, receipt, or copy of child statistics.
 
-Creation validates before preparing a Session, atomically saves the child, publishes its state, then
-starts the optional task. Unpublished creation failures remove the new node. A failure after state
-replacement retains the node and pauses submissions until restore saves successfully. Failure to start
-a published child returns created=true and start_error with a receivable diagnostic; callers must reuse it.
+Creation persists the child's Init, atomically publishes its relationship, and then accepts the
+optional prompt into the child Session. Unpublished creation is rolled back. Uncertain directory
+durability retains the child without starting the prompt and pauses new business commands until
+restore confirms the saved state. Message submits directly to the same child FIFO and does not
+interrupt existing work. List reads Session state. Remove requires an idle child with no queued inputs
+or pending results, closes its writer, publishes removal and deletes its personal journal.
 
-Each Node owns one execution line, at most one accepted replacement, and a last result modelled as
-absent, unread, or read. Result state serializes directly as `none`, `{"unread": completion}` or
-`{"read": completion}`. Each root has its own async business mutex and Notify; acceptance, replacement,
-completion and persistence remain serialized within that root. The global index holds only root
-handles under a short synchronous lock and never covers IO or await. Different roots can initialize
-and save independently. An unloaded root initializes once under its own mutex; accepted initialization,
-restoration and receipt acknowledgement finish in owned tasks when their caller is dropped.
-Partial restoration failure closes opened children before returning so an immediate retry can reopen them.
-Callbacks hold weak references to their original root and validate the execution ID. A removed root
-is marked Closed before leaving the index, so queued operations and late callbacks cannot publish
-into a replacement instance. Cancellation before command acceptance rejects it; child Sessions run concurrently.
+Each root has an async mutex for relationship mutations and a short synchronous display directory.
+The global index never holds a lock across IO or await. Queries reuse immutable child metadata and
+read current Session snapshots; they never load files, restore actors, or wait for the business mutex.
+Accepted relationship operations finish in owned tasks if their caller drops the future.
+Child restoration prepares the complete batch before starting queues, so a missing child cannot
+cause other restored queues to execute during a failed restore.
 
-message addresses a direct child. It starts idle received work or cancels the current turn and starts
-the accepted replacement after it settles. A second replacement while settling is rejected. Cancellation
-does not roll back edits. Children report results or ask for help through their final replies.
-
-receive follows the child's execution through replacement until it stops, returning its last text or
-runtime diagnostic. Never-started children return null; stopping does not imply success. Multiple receive
-calls join in batches of at most eight before the next model request. Cancelling receive does not cancel
-the target. list inspects child states and pending work without receiving results.
-remove accepts only a stopped direct child with no unread result. It closes the child Session,
-publishes the tree without that node, updates the display directory, and deletes its personal JSONL.
-An unpublished state change restores the child Session; uncertain directory durability retains
-the personal record and pauses collaboration until restore.
-
-The receipt boundary is:
+The delivery transaction is:
 
 ```text
-receive selects stopped result
-  -> root TurnStep fsync
-  -> Tool::committed checks selected message ID
-  -> collab result=Read(completion) state fsync
-  -> next root model request
+child TurnEnd + output ID fsync
+  -> parent InputAccepted fsync
+  -> child ResultDelivered fsync
 ```
 
-The selected receipt ID is stored in `ToolOutput.receipt`, independently of its display text.
-Live acknowledgement and durable proofs use this metadata.
-Only a complete, newline-terminated `TurnEnd` can prove delivery.
+`DeliveryId { session, sequence }` is stable across retries. Sequence comes from the child's complete
+settled-turn total, including archived history and recovered interruptions. The terminal record
+stores only this ID; result text and status are reconstructed from canonical turn facts.
+The child keeps outputs pending until the parent durably accepts them. Parent acceptance stores a
+per-source cursor atomically with the input. Retries reuse the original parent input ID, including
+after compaction and restart; memory retains one cursor per source, rather than every past delivery.
 
-Stopped unread children reject new messages. Same-response receive/message cannot bypass this boundary;
-old receipts cannot clear newer results. Cancellation of remaining waits can still commit successful
-outputs in the batch. On restore, uncertain delivery redelivers; only a completed personal turn proves
-a durable receipt when an unfinished turn could be truncated.
+One routing task per child waits for business changes and drains durable outputs. It never observes
+presentation events, polls on a timer, or depends on the original tool invocation or submission handle.
+A parent that is idle or has cancelled its current turn accepts the result into its FIFO and starts
+a new turn. A closed or absent parent retains pending results until explicit restoration. A full
+parent queue applies backpressure. Storage errors make coordination unavailable and remain visible
+to drain callers; restoration reopens the persisted queues.
 
-State is atomically saved at collab/<root>/state.json: identities, names, profile names and execution
-lines. Result state is serialized directly as `none`, `{"unread": completion}`, or `{"read": completion}`;
-there is no separate unread flag or flattened conversion. All stored fields, including nested state,
-are strict. Fixed definitions live only in each child's Init, written before the node is published.
-Failed publication leaves the previous state in place. Once rename succeeds, a directory-sync
-failure must not roll memory back: accepted transitions finish, their results remain available, and new
-submissions pause until a successful restore sync. Creation retains the new child without starting its
-initial task when publication durability is uncertain. Restore validates that every child belongs
-directly to the root and restores its fixed role by reapplying that profile's tool selection. A failed child publication closes the unpublished session and removes its record before returning, so the file lock does not outlive the rejected node.
-Interrupted work becomes a diagnostic without replaying messages or shell commands. Missing child
-Session records fail explicitly. Old collaboration state without profile names is not migrated. Root close cancels and
-drains all children, closes their Sessions and removes the tree from memory. Child close
-waits do not hold the root business lock, allowing completion callbacks to settle. Already-closed actors count as closed; other
-failures retain an unavailable tree that can be closed again or restored, reopening
-closed children. Restore rejects an in-progress close, and dropping the caller's
-close future does not interrupt cleanup. Session close acknowledges only
-after dropping the actor state and releasing its file lock. AgentControl coordinates deletion of session logs
-and collab state; callers close the root Session first. Fork/undo copies personal history, not collaboration state. External effects are not
-exactly-once, and agents share the filesystem.
+Root shutdown stops routing and closes children while retaining pending inputs and outputs.
+The caller closes the parent first. Dropping control also stops its routing tasks and releases child
+writers. Fork/undo copies committed personal history, without copying queues, delivery cursors or
+collaboration state. Filesystem side effects are not guaranteed exactly once.
 
-Noninteractive CLI snapshots pending before closing children and reports unresolved work as an error.
-Interactive mode warns without automatically dispatching or cancelling. Neither path adds a continuation loop.
+Noninteractive CLI waits for root and children to have no running, queued, or undelivered work before
+closing. It prints committed steps from every resulting root turn, with an independent cursor per
+turn. Interactive mode keeps observing root events as child results start later turns.
 
 ## Events and TUI
 
@@ -426,12 +408,11 @@ summary and loaded turns through the same block conversion as a live finish.
 
 Every child Session has its own row labelled with its profile and stable name. Rows read the
 collaboration directory and the child's Session snapshot; child events are not forwarded.
-One business task waits for the completion handle, persists the result, and wakes receive/close
-waiters. Execution ID checks reject late callbacks after replacement. Parallel receive tool rows
-retain aggregated titles.
+Business routing is independent of these display events. A started event includes the typed input,
+so automatically resumed turns can display their input without a CLI-maintained submission handle.
 
 The TUI owns interaction and transcript state in `AppState`. Current preview turn tracking and the
-committed-step count live together in `TurnView`; activity, context and title come from Session snapshots. Live blocks own
+committed-step count live together in `TranscriptTurn`; activity, context and title come from Session snapshots. Live blocks own
 their streaming state; preview lookup needs no separate block IDs or allocation counter.
 CLI session selection first prepares a `SessionChange`; only success adopts it, replaces the event
 subscription and display query source, and clears turn tracking. Failed selections leave the current session intact.
@@ -446,11 +427,10 @@ loading path.
 
 Submission acknowledgements are pending UI state, polled by the main loop before live events.
 The UI continues draining events while waiting for acceptance, so a full event channel cannot
-deadlock submission. The controller uses non-blocking `try_submit` to keep cancellation responsive
-when the session reaches capacity. Cancellation targets the executing turn through the Session command
+deadlock submission. The controller runs durable submission in an owned task while continuing to drain commands and events. Cancellation targets the executing turn through the Session command
 queue rather than a controller-maintained list of completion handles. A lagged event receiver reads
 committed history and execution state at one actor boundary and corrects the preview without clearing
-the composer's draft; delayed events for already settled turns cannot duplicate it.
+the composer's draft; delayed events and submission acknowledgements for already settled turns cannot duplicate it.
 Context tokens and their limit are stored as one optional value in the Session snapshot.
 The TUI queries display state every 350ms while the main operation, queued work or any child execution
 is active, including result settlement after a child Session becomes idle. Activity and Context events
@@ -465,19 +445,20 @@ constant-time. Compaction copies that aggregate to the archived prefix without c
 Fork constructs the selected prefix through the same push boundary, so saturated counters never need
 subtraction. Replay initializes both totals together; there is no setter that can invalidate them.
 Each Session exposes one immutable `Arc<SessionSnapshot>` containing identity, first-input title,
-settled totals, latest loaded settled turn ID, queued-turn count, execution phase and context usage.
+settled totals, latest loaded settled turn ID, current typed input, queued-input count, pending-result
+count, last result status, execution phase and context usage.
 Running and Cancelling phases contain the current turn ID and complete activity. The actor is the
 only writer; readers clone the Arc under a short synchronous lock without awaiting IO. Committing a
 turn publishes settled totals and clears current activity together, so displayed totals cannot count
 the same turn twice. Manual compaction exposes its phase and adds its usage even if its summary is rejected.
-Closing is published only for an accepted idle close, and actor termination publishes Closed.
+Close settles active work before publishing Closed; pending queue counts remain readable after shutdown.
 Only the actor owns the event producer. Session handles retain a read-only receiver used by `events()`
 to create independent receivers starting at the current boundary, without replaying old fragments.
 Actor termination releases the writer and publishes Closed before closing the event stream, even
 when Session handles remain alive. Buffered events can drain; subscriptions after closure end immediately.
 The initial JSONL validation scan also accumulates completed turn statistics and retains the total
 before the selected replay boundary. Restoration still loads only the latest checkpoint and its tail;
-unfinished turns do not contribute. Standalone checkpoints require an archived aggregate. Fork seeds
+interrupted turns contribute only committed facts and explicitly reported terminal statistics. Standalone checkpoints require an archived aggregate. Fork seeds
 include that aggregate alongside the summary, so copied histories retain usage even without the covered
 turn bodies. Automatic summaries in `TurnEnd` use the total preceding that turn as their archived prefix.
 
@@ -487,10 +468,8 @@ a short synchronous lock, separately from its async business mutex. ChildInfo is
 metadata; view queries reuse it and read each child's current Session snapshot. TUI formats profile,
 name and result labels from these facts. `AgentControl::view` never loads coordination
 files, restores actors or waits for the business lock. An unloaded directory differs from a loaded empty
-one, and unavailable lifecycle or missing child sessions remain explicit. Execution and replacement
-state come from collaboration, while all live and settled metrics come from the child's Session.
-There is no collaboration display broadcast or child-event forwarding task. The completion task still
-awaits the turn handle to persist results and notify business receive/close waiters.
+one, and unavailable lifecycle or missing child sessions remain explicit. Execution, queue and result state all come from the child Session.
+There is no collaboration display broadcast or child-event forwarding task.
 `AgentControl::child_session(parent, child)` retrieves the already loaded direct child from that
 directory, checking its relationship to the caller. It reports unloaded, unrelated or unavailable
 children instead of restoring them. Observers can read its snapshot and events without adopting a

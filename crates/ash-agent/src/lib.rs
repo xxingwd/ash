@@ -17,5 +17,5 @@ pub use profile::Profile;
 pub use prompt::{PromptContext, BASE_INSTRUCTIONS};
 pub use runtime::Runtime;
 pub(crate) use session::SessionActorState;
-pub use session::{ForkedSession, Session, TurnHandle};
+pub use session::{ForkedSession, Session, Submission};
 pub use skill::{install as install_skills, Skill};

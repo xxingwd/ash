@@ -1984,26 +1984,26 @@ mod generic_output_tests {
     fn expandable_tools_hide_success_until_expanded_but_errors_surface() {
         let snapshot = r#"{"result":{"sender_id":"research-id","message":"done"}}"#;
         let done = LiveBlock::tool(
-            "receive".to_string(),
+            "message".to_string(),
             serde_json::json!({"agent_id":"research-id"}),
             snapshot.to_string(),
             false,
         );
         let rendered = done.render(50, false);
         assert_eq!(rendered.area.height, 1);
-        assert!(row_text(&rendered, 0).contains("Receive"));
+        assert!(row_text(&rendered, 0).contains("Message"));
 
         let expanded = done.render(80, true);
         assert!(rendered_to_string(&expanded).contains("result"));
 
         let failed = LiveBlock::tool(
-            "receive".to_string(),
+            "message".to_string(),
             serde_json::json!({"agent_id":"research-id"}),
-            "receive failed".to_string(),
+            "message failed".to_string(),
             true,
         );
         let rendered = failed.render(50, false);
-        assert!(rendered_to_string(&rendered).contains("receive failed"));
+        assert!(rendered_to_string(&rendered).contains("message failed"));
     }
 }
 

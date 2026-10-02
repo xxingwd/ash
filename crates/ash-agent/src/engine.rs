@@ -152,7 +152,7 @@ pub(crate) async fn run_turn(
     agent: &Agent,
     conversation: &Conversation,
     id: TurnId,
-    input: Input,
+    input: impl Into<ash_core::SessionInput>,
     channels: TurnChannels,
     context: ToolContext,
 ) -> EngineOutcome {
@@ -161,7 +161,7 @@ pub(crate) async fn run_turn(
         agent: agent.clone(),
         conversation,
         id,
-        input: Arc::new(input),
+        input: Arc::new(input.into()),
         events: channels.events,
         committer: channels.committer,
         context,
@@ -179,7 +179,7 @@ struct TurnRunner<'a> {
     agent: Agent,
     conversation: &'a Conversation,
     id: TurnId,
-    input: Arc<Input>,
+    input: Arc<ash_core::SessionInput>,
     events: mpsc::Sender<SessionEvent>,
     committer: StepCommitter,
     context: ToolContext,
@@ -297,7 +297,7 @@ impl TurnRunner<'_> {
                 || self.conversation.context(),
                 |summary| self.conversation.context_with_summary(summary),
             )
-            .with_current(self.input.clone(), self.steps.clone())
+            .with_current(self.input.input(), self.steps.clone())
     }
 
     async fn prepare_request(&mut self) -> Result<ModelRequest, AshError> {
@@ -319,7 +319,7 @@ impl TurnRunner<'_> {
                 let context = self
                     .conversation
                     .context_with_summary(&summary)
-                    .with_current(self.input.clone(), self.steps.clone());
+                    .with_current(self.input.input(), self.steps.clone());
                 let compacted_tokens =
                     estimate_request_tokens(request.system.as_deref(), &context, &request.tools);
                 if compacted_tokens < tokens {
@@ -401,20 +401,6 @@ impl TurnRunner<'_> {
             .commit(Arc::clone(&step), &self.agent)
             .await?;
         self.steps.push(Arc::clone(&step));
-        for call in step.tool_calls() {
-            if let Ok(output) = &call.result {
-                if let Some(tool) = self
-                    .agent
-                    .tools()
-                    .iter()
-                    .find(|tool| tool.name() == call.name)
-                {
-                    tool.committed(self.context.clone(), &call.arguments, output)
-                        .await
-                        .map_err(|error| AshError::Config(error.to_string()))?;
-                }
-            }
-        }
         self.agent = candidate;
         if has_tools {
             self.publish_activity().await;
@@ -868,7 +854,7 @@ mod tests {
     fn settled_turn(input: &str) -> Arc<Turn> {
         Arc::new(Turn {
             id: TurnId::new(),
-            input: Input::user(input),
+            input: Input::user(input).into(),
             steps: Vec::new(),
             result: TurnResult::Stopped(StopReason::EndTurn),
             stats: TurnStats::default(),

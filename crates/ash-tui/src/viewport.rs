@@ -1,8 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use ash_core::{
-    ChildExecution, ChildInfo, ChildView, ExecutionStatus, SessionSummary, TurnActivity,
-};
+use ash_core::{ChildView, ExecutionStatus, SessionSummary, TurnActivity};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Rect},
@@ -463,29 +461,29 @@ fn render_transcript(
     }
 }
 
-fn child_label(info: &ChildInfo) -> String {
-    let name = format!("{} {}", info.profile, info.name);
-    if info.execution.is_active() {
-        return if info.execution == ChildExecution::Replacing {
-            format!("{name} [replacing]")
-        } else {
-            name
-        };
-    }
-    let Some(result) = info.result else {
+fn child_label(child: &ChildView) -> String {
+    let name = format!("{} {}", child.info.profile, child.info.name);
+    let Some(session) = &child.session else {
         return name;
     };
-    let status = match result.status {
-        ExecutionStatus::Stopped => None,
-        ExecutionStatus::Failed => Some("failed"),
-        ExecutionStatus::Cancelled => Some("cancelled"),
-        ExecutionStatus::Truncated => Some("truncated"),
-        ExecutionStatus::Interrupted => Some("interrupted"),
+    let status = if session.phase.is_active() {
+        None
+    } else {
+        match session.last_result {
+            Some(ExecutionStatus::Failed) => Some("failed"),
+            Some(ExecutionStatus::Cancelled) => Some("cancelled"),
+            Some(ExecutionStatus::Truncated) => Some("truncated"),
+            Some(ExecutionStatus::Interrupted) => Some("interrupted"),
+            Some(ExecutionStatus::Stopped) | None => None,
+        }
     };
-    let flags = status
-        .into_iter()
-        .chain(result.unread.then_some("unread"))
-        .collect::<Vec<_>>();
+    let mut flags = status.into_iter().map(str::to_string).collect::<Vec<_>>();
+    if session.queued_turns > 0 {
+        flags.push(format!("{} queued", session.queued_turns));
+    }
+    if session.pending_results > 0 {
+        flags.push(format!("{} pending", session.pending_results));
+    }
     if flags.is_empty() {
         name
     } else {
@@ -511,13 +509,23 @@ fn render_subagents(area: Rect, subagents: &[ChildView], buffer: &mut Buffer) {
             ("!", Color::Yellow)
         } else {
             (
-                subagent_state_symbol(subagent.info.execution),
-                subagent_state_color(subagent.info.execution),
+                subagent_state_symbol(
+                    subagent
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.phase.is_active()),
+                ),
+                subagent_state_color(
+                    subagent
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.phase.is_active()),
+                ),
             )
         };
         let prefix_width = UnicodeWidthStr::width(state_symbol).saturating_add(1);
         let available = usize::from(area.width).saturating_sub(prefix_width);
-        let label = child_label(&subagent.info);
+        let label = child_label(subagent);
         let name_width = UnicodeWidthStr::width(label.as_str());
         let metrics = subagent
             .session
@@ -576,17 +584,19 @@ fn render_subagents(area: Rect, subagents: &[ChildView], buffer: &mut Buffer) {
     }
 }
 
-const fn subagent_state_symbol(state: ChildExecution) -> &'static str {
-    match state {
-        ChildExecution::Idle => "○",
-        ChildExecution::Running | ChildExecution::Replacing => "●",
+const fn subagent_state_symbol(active: bool) -> &'static str {
+    if active {
+        "●"
+    } else {
+        "○"
     }
 }
 
-const fn subagent_state_color(state: ChildExecution) -> Color {
-    match state {
-        ChildExecution::Idle => Color::DarkGray,
-        ChildExecution::Running | ChildExecution::Replacing => Color::Cyan,
+const fn subagent_state_color(active: bool) -> Color {
+    if active {
+        Color::Cyan
+    } else {
+        Color::DarkGray
     }
 }
 
@@ -936,15 +946,13 @@ mod tests {
 
     use super::*;
 
-    fn child(name: String, execution: ChildExecution) -> ChildView {
+    fn child(name: String, active: bool) -> ChildView {
         let identity = ash_core::SessionIdentity::root(SessionId::new()).child();
         ChildView {
-            info: Arc::new(ChildInfo {
+            info: Arc::new(ash_core::ChildInfo {
                 identity,
                 name,
                 profile: "default".into(),
-                execution,
-                result: None,
             }),
             session: Some(Arc::new(ash_core::SessionSnapshot {
                 identity,
@@ -952,7 +960,17 @@ mod tests {
                 stats: ash_core::SessionStats::ZERO,
                 last_turn: None,
                 queued_turns: 0,
-                phase: ash_core::SessionPhase::Idle,
+                current_input: None,
+                pending_results: 0,
+                last_result: None,
+                phase: if active {
+                    ash_core::SessionPhase::Running {
+                        turn_id: TurnId::new(),
+                        activity: TurnActivity::default(),
+                    }
+                } else {
+                    ash_core::SessionPhase::Idle
+                },
                 context: None,
             })),
         }
@@ -975,25 +993,17 @@ mod tests {
     }
 
     #[test]
-    fn child_labels_are_formatted_from_business_state_in_the_tui() {
-        let mut agent = child("Ada".into(), ChildExecution::Idle);
-        let info = Arc::make_mut(&mut agent.info);
-        info.profile = "review".into();
-        info.result = Some(ash_core::ChildResult {
-            status: ExecutionStatus::Failed,
-            unread: true,
-        });
-        assert_eq!(child_label(info), "review Ada [failed, unread]");
-        info.execution = ChildExecution::Replacing;
-        assert_eq!(child_label(info), "review Ada [replacing]");
-        info.execution = ChildExecution::Running;
-        assert_eq!(child_label(info), "review Ada");
-        info.execution = ChildExecution::Idle;
-        info.result = Some(ash_core::ChildResult {
-            status: ExecutionStatus::Stopped,
-            unread: false,
-        });
-        assert_eq!(child_label(info), "review Ada");
+    fn child_labels_show_session_results_and_pending_queue() {
+        let mut agent = child("Ada".into(), false);
+        Arc::make_mut(&mut agent.info).profile = "review".into();
+        Arc::make_mut(agent.session.as_mut().unwrap()).last_result = Some(ExecutionStatus::Failed);
+        assert_eq!(child_label(&agent), "review Ada [failed]");
+        Arc::make_mut(agent.session.as_mut().unwrap()).pending_results = 1;
+        assert_eq!(child_label(&agent), "review Ada [failed, 1 pending]");
+        Arc::make_mut(agent.session.as_mut().unwrap()).last_result = Some(ExecutionStatus::Stopped);
+        Arc::make_mut(agent.session.as_mut().unwrap()).pending_results = 0;
+        Arc::make_mut(agent.session.as_mut().unwrap()).queued_turns = 2;
+        assert_eq!(child_label(&agent), "review Ada [2 queued]");
     }
 
     fn status_text(width: u16, header: &str) -> String {
@@ -1192,8 +1202,8 @@ mod tests {
     fn subagents_render_below_the_composer_and_above_the_footer() {
         let blocks = [LiveBlock::assistant("answer".to_string())];
         let subagents = [
-            child("inspect_glob".to_string(), ChildExecution::Running),
-            child("fix_bash".to_string(), ChildExecution::Running),
+            child("inspect_glob".to_string(), true),
+            child("fix_bash".to_string(), true),
         ];
         let frame = render_view(ViewportInput {
             terminal_width: 80,
@@ -1225,7 +1235,7 @@ mod tests {
     #[test]
     fn idle_subagents_remain_visible() {
         let blocks = [LiveBlock::assistant("answer".to_string())];
-        let subagents = [child("inspect_glob".to_string(), ChildExecution::Idle)];
+        let subagents = [child("inspect_glob".to_string(), false)];
         let frame = render_view(ViewportInput {
             terminal_width: 80,
             terminal_height: 24,
@@ -1254,8 +1264,8 @@ mod tests {
     #[test]
     fn subagent_rows_preserve_snapshot_order() {
         let agents = [
-            child("idle".to_string(), ChildExecution::Idle),
-            child("running".to_string(), ChildExecution::Running),
+            child("idle".to_string(), false),
+            child("running".to_string(), true),
         ];
         let mut buffer = Buffer::empty(Rect::new(0, 0, 38, 2));
 
@@ -1270,7 +1280,7 @@ mod tests {
     fn subagent_rows_preserve_names_when_they_fit() {
         let agent = child(
             "a_very_long_agent_name_that_would_hide_usage".to_string(),
-            ChildExecution::Idle,
+            false,
         );
         let mut buffer = Buffer::empty(Rect::new(0, 0, 64, 1));
 
@@ -1282,7 +1292,7 @@ mod tests {
 
     #[test]
     fn subagent_rows_show_live_metrics_when_they_fit() {
-        let mut agent = child("worker".into(), ChildExecution::Running);
+        let mut agent = child("worker".into(), true);
         let session = Arc::make_mut(agent.session.as_mut().unwrap());
         session.phase = ash_core::SessionPhase::Running {
             turn_id: TurnId::new(),
@@ -1327,7 +1337,7 @@ mod tests {
     #[test]
     fn subagent_rows_cap_visible_agents() {
         let agents = (0..5)
-            .map(|index| child(format!("agent_{index}"), ChildExecution::Idle))
+            .map(|index| child(format!("agent_{index}"), false))
             .collect::<Vec<_>>();
         let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 5));
 

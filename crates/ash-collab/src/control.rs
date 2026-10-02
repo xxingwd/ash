@@ -1,11 +1,10 @@
 use crate::{api::*, names, state::*, store};
 use ash_agent::{AgentConfig, Runtime, Session};
 use ash_core::{
-    define_tool_with_timeout, with_tool_instructions, CancellationToken, ChildExecution, ChildInfo,
-    ChildResult, ChildView, CollaborationLifecycle, CollaborationView, ExecutionStatus, SessionId,
-    SessionIdentity, SessionView, Tool, ToolContext, ToolError, ToolOutput, ToolTimeout,
+    define_tool_with_timeout, with_tool_instructions, CancellationToken, ChildInfo, ChildView,
+    CollaborationLifecycle, CollaborationView, SessionId, SessionIdentity, SessionInput,
+    SessionPhase, SessionView, Tool, ToolContext, ToolError, ToolTimeout,
 };
-use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -17,27 +16,38 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, Notify};
 pub struct AgentControl {
     inner: Arc<ControlInner>,
 }
-#[derive(Clone)]
-struct WeakControl {
-    inner: Weak<ControlInner>,
-}
+
 struct ControlInner {
     runtime: Runtime,
     definitions: BTreeMap<String, AgentConfig>,
     roots: RwLock<BTreeMap<SessionId, Arc<Root>>>,
 }
 
+impl Drop for ControlInner {
+    fn drop(&mut self) {
+        for root in self
+            .roots
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+        {
+            root.stop.cancel();
+        }
+    }
+}
+
 struct Root {
     id: SessionId,
     state: Mutex<RootState>,
     updates: Notify,
+    settled: Notify,
+    stop: CancellationToken,
     directory: RwLock<Option<Arc<Directory>>>,
 }
 
 enum RootState {
     Unloaded,
     Loaded(Tree),
-    // Queued users of an old handle cannot publish into a replacement root.
     Closed,
 }
 
@@ -47,6 +57,8 @@ impl Root {
             id,
             state: Mutex::new(RootState::Unloaded),
             updates: Notify::new(),
+            settled: Notify::new(),
+            stop: CancellationToken::new(),
             directory: RwLock::new(None),
         }
     }
@@ -71,17 +83,6 @@ impl Root {
                             identity: node.identity,
                             name: node.name.clone(),
                             profile: node.profile.clone(),
-                            execution: match &node.line.execution {
-                                Some(active) if active.replacement.is_some() => {
-                                    ChildExecution::Replacing
-                                }
-                                Some(_) => ChildExecution::Running,
-                                None => ChildExecution::Idle,
-                            },
-                            result: node.line.result.get().map(|result| ChildResult {
-                                status: result.status,
-                                unread: node.line.result.is_unread(),
-                            }),
                         }),
                         node.session.clone(),
                     )
@@ -92,6 +93,16 @@ impl Root {
             .directory
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(directory));
+        self.updates.notify_waiters();
+        self.settled.notify_waiters();
+    }
+
+    async fn delivery_failed(&self, error: ash_core::AshError) {
+        if let Ok(mut tree) = self.lock().await {
+            tree.delivery_error = Some(error.to_string());
+            tree.lifecycle = Lifecycle::Unavailable;
+            self.publish(&tree);
+        }
     }
 }
 
@@ -100,158 +111,9 @@ struct Directory {
     agents: Vec<(Arc<ChildInfo>, Option<Session>)>,
 }
 
-impl WeakControl {
-    pub fn upgrade(&self) -> Result<AgentControl, ToolError> {
-        self.inner
-            .upgrade()
-            .map(|inner| AgentControl { inner })
-            .ok_or_else(|| store::error("collaboration runtime is closed"))
-    }
-}
-
-const COLLAB_TOOLS: &[&str] = &["agent", "message", "receive", "list", "remove"];
+const COLLAB_TOOLS: &[&str] = &["agent", "message", "list", "remove"];
 
 impl AgentControl {
-    async fn named_agent(
-        &self,
-        identity: SessionIdentity,
-        name: &str,
-    ) -> Result<SessionId, ToolError> {
-        let root = self.ensure_tree(identity).await?;
-        let tree = root.lock().await?;
-        tree.agent_id(name)
-    }
-
-    async fn named_wait(
-        &self,
-        identity: SessionIdentity,
-        args: names::ReceiveArgs,
-    ) -> Result<WaitArgs, ToolError> {
-        Ok(WaitArgs {
-            agent_id: self.named_agent(identity, &args.agent).await?,
-        })
-    }
-
-    pub async fn create(
-        &self,
-        context: ToolContext,
-        args: AgentArgs,
-    ) -> Result<CreatedAgent, ToolError> {
-        let control = self.clone();
-        run_command(async move { control.create_inner(context, args).await }).await
-    }
-    async fn create_inner(
-        &self,
-        context: ToolContext,
-        args: AgentArgs,
-    ) -> Result<CreatedAgent, ToolError> {
-        if let Some(prompt) = &args.prompt {
-            nonempty(prompt, "prompt")?;
-        }
-        let definition = self.definition(&args.profile)?;
-        let handle = self.ensure_tree(context.identity).await?;
-        let root = context.identity.root_id();
-        let mut guard = handle.lock().await?;
-        let tree = &mut *guard;
-        require_root(tree, context.identity)?;
-        if context.cancellation.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        let identity = context.identity.child();
-        let id = identity.id();
-        let name = names::next_agent_name(tree);
-        let session = self
-            .inner
-            .runtime
-            .create_child(
-                definition,
-                identity,
-                &ash_core::Input::user(args.prompt.as_deref().unwrap_or(&args.profile)),
-            )
-            .await
-            .map_err(store::error)?;
-        tree.nodes.insert(
-            id,
-            Node {
-                identity,
-                name,
-                profile: args.profile.clone(),
-                started: false,
-                line: Line::default(),
-                session: Some(session),
-            },
-        );
-        match store::publish(&self.directory(), root, tree).await {
-            Ok(()) => {}
-            Err(store::SaveError::Unpublished(error)) => {
-                if let Some(session) = tree.nodes.remove(&id).and_then(|node| node.session) {
-                    if let Err(cleanup) = session.close().await {
-                        tracing::warn!(%id, %cleanup, "cannot close unpublished child session");
-                    }
-                }
-                if let Err(cleanup) =
-                    tokio::fs::remove_file(self.directory().join(format!("{id}.jsonl"))).await
-                {
-                    tracing::warn!(%id, %cleanup, "cannot remove unpublished child record");
-                }
-                return Err(error);
-            }
-            Err(error @ store::SaveError::Published(_)) => {
-                tree.lifecycle = Lifecycle::Unavailable;
-                handle.publish(tree);
-                return Err(store::error(format!("{error}; agent retained and collaboration paused. Inspect list and restore before submitting more work; do not recreate it.", error = ToolError::from(error))));
-            }
-        }
-        handle.publish(tree);
-        let mut start_error = None;
-        if let Some(message) = args.prompt {
-            if let Err(error) = self
-                .start_locked(
-                    &handle,
-                    tree,
-                    id,
-                    Delivery {
-                        id: SessionId::new().to_string(),
-                        sender: context.identity.id(),
-                        receiver: id,
-                        message,
-                    },
-                )
-                .await
-            {
-                let message =
-                    format!("Agent was created but its initial task could not start: {error}");
-                let completion = Completion::diagnostic(id, ExecutionStatus::Failed, &message);
-                start_error = Some(match self.settle(&handle, tree, &id, completion).await {
-                    Ok(()) => message,
-                    Err(error) => format!("{message}; cannot persist failure diagnostic: {error}"),
-                });
-            }
-        }
-        Ok(CreatedAgent {
-            info: node_info(tree, &tree.nodes[&id]),
-            created: true,
-            start_error,
-        })
-    }
-
-    pub async fn message(
-        &self,
-        context: ToolContext,
-        args: MessageArgs,
-    ) -> Result<MessageAccepted, ToolError> {
-        let control = self.clone();
-        run_command(async move { control.message_inner(context, args).await }).await
-    }
-
-    pub async fn remove(
-        &self,
-        context: ToolContext,
-        args: RemoveArgs,
-    ) -> Result<RemovedAgent, ToolError> {
-        let control = self.clone();
-        run_command(async move { control.remove_inner(context, args).await }).await
-    }
     pub fn new(runtime: Runtime, definitions: Vec<AgentConfig>) -> Result<Self, ToolError> {
         let mut catalog = BTreeMap::new();
         for definition in definitions {
@@ -269,21 +131,37 @@ impl AgentControl {
             return Err(store::error("default profile is required"));
         }
         Ok(Self {
-            inner: Arc::new_cyclic(|inner| {
-                let weak = WeakControl {
-                    inner: inner.clone(),
-                };
+            inner: Arc::new_cyclic(|inner: &Weak<ControlInner>| {
+                let tools = inner.clone();
+                let activation = inner.clone();
                 let base = runtime.clone();
-                let runtime = runtime.with_initializer(move |config, identity| {
-                    let agent = base.initialize(config, identity)?;
-                    if identity.is_root() {
-                        Ok(agent
-                            .restrict_tools(COLLAB_TOOLS)
-                            .installing_tools(weak.upgrade()?.tools()?)?)
-                    } else {
-                        Ok(agent.restrict_tools(COLLAB_TOOLS))
-                    }
-                });
+                let runtime = runtime
+                    .with_initializer(move |config, identity| {
+                        let agent = base
+                            .initialize(config, identity)?
+                            .restrict_tools(COLLAB_TOOLS);
+                        if identity.is_root() {
+                            let control = upgrade(&tools)?;
+                            Ok(agent.installing_tools(control.tools()?)?)
+                        } else {
+                            Ok(agent)
+                        }
+                    })
+                    .with_activation(move |identity| {
+                        let weak = activation.clone();
+                        Box::pin(async move {
+                            if identity.is_root() {
+                                upgrade(&weak)
+                                    .map_err(|error| ash_core::AshError::Config(error.to_string()))?
+                                    .restore(identity)
+                                    .await
+                                    .map_err(|error| {
+                                        ash_core::AshError::Config(error.to_string())
+                                    })?;
+                            }
+                            Ok(())
+                        })
+                    });
                 ControlInner {
                     runtime,
                     definitions: catalog,
@@ -293,36 +171,26 @@ impl AgentControl {
         })
     }
 
-    /// The common runtime applies capabilities according to each Session's identity.
     #[must_use]
     pub fn runtime(&self) -> Runtime {
         self.inner.runtime.clone()
     }
 
-    fn downgrade(&self) -> WeakControl {
-        WeakControl {
-            inner: Arc::downgrade(&self.inner),
-        }
-    }
     fn directory(&self) -> PathBuf {
         self.inner.runtime.session_directory()
     }
 
-    fn definition(&self, name: &str) -> Result<&AgentConfig, ToolError> {
-        self.inner.definitions.get(name).ok_or_else(|| {
-            store::error(format!(
-                "unknown profile: {name}; available: {}",
-                self.inner
-                    .definitions
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        })
-    }
-
-    fn profile_catalog(&self) -> String {
+    pub(crate) fn tools(&self) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
+        let weak = Arc::downgrade(&self.inner);
+        let agent = define_tool_with_timeout(
+            "agent",
+            "Create a direct child using a profile. Optional prompt queues its first task.",
+            ToolTimeout::Disabled,
+            move |ctx, args: AgentArgs| {
+                let weak = weak.clone();
+                async move { encode(upgrade(&weak)?.create(ctx, args).await?) }
+            },
+        )?;
         let profiles = self
             .inner
             .definitions
@@ -339,104 +207,80 @@ impl AgentControl {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        format!("Available agent profiles (default: default):\n{profiles}")
-    }
-
-    pub(crate) fn tools(&self) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
-        let mut tools = Vec::new();
-        {
-            let weak = self.downgrade();
-            let tool = define_tool_with_timeout(
-                "agent",
-                "Create an independent direct child using a profile. Optional prompt starts its first task.",
-                ToolTimeout::Disabled,
-                move |ctx, args: AgentArgs| {
-                    let weak = weak.clone();
-                    async move {
-                        let control = weak.upgrade()?;
-                        encode(control.create(ctx, args).await?)
-                    }
-                },
-            )?;
-            tools.push(with_tool_instructions(tool, format!(
-                "Keep the returned agent name. created=true means the instance exists; started=false means it has not begun executing. If start_error is present, receive its diagnostic before retrying the same instance; do not create a replacement. Names are stable throughout the session tree. Only the root creates agents. Children cannot create or manage other agents.\n\n{}", self.profile_catalog()
-            )));
-        }
-        let weak = self.downgrade();
+        let agent = with_tool_instructions(agent, format!(
+            "Children execute their queued inputs in order. Their results arrive automatically as new inputs to this session. Only the root manages children.\n\nAvailable profiles (default: default):\n{profiles}"
+        ));
+        let weak = Arc::downgrade(&self.inner);
         let message = define_tool_with_timeout(
-            "message", "Assign work to a direct child by name. Running work is interrupted before the replacement starts.",
+            "message",
+            "Queue a message for a direct child by name.",
             ToolTimeout::Disabled,
             move |ctx, args: names::MessageArgs| {
                 let weak = weak.clone();
                 async move {
-                    let control = weak.upgrade()?;
-                    let identity = ctx.identity;
-                    let agent_id = control.named_agent(identity, &args.agent).await?;
-                    encode(control.message(ctx, MessageArgs { agent_id, message: args.message }).await?)
+                    let control = upgrade(&weak)?;
+                    let agent_id = control.named_agent(ctx.identity, &args.agent).await?;
+                    encode(
+                        control
+                            .message(
+                                ctx,
+                                MessageArgs {
+                                    agent_id,
+                                    message: args.message,
+                                },
+                            )
+                            .await?,
+                    )
                 }
             },
         )?;
-        tools.push(with_tool_instructions(
-            message,
-            include_str!("../prompt.md"),
-        ));
-        let weak = self.downgrade();
-        tools.push(define_tool_with_timeout(
-            "list", "List direct children and pending work, or inspect a direct child by name. Does not receive results.",
+        let weak = Arc::downgrade(&self.inner);
+        let list = define_tool_with_timeout(
+            "list",
+            "List direct children and their session state, or inspect one by name.",
             ToolTimeout::Disabled,
             move |ctx, args: names::ListArgs| {
                 let weak = weak.clone();
                 async move {
-                    let control = weak.upgrade()?;
-                    let identity = ctx.identity;
+                    let control = upgrade(&weak)?;
                     let agent_id = match args.agent {
-                        Some(name) => Some(control.named_agent(identity, &name).await?),
+                        Some(name) => Some(control.named_agent(ctx.identity, &name).await?),
                         None => None,
                     };
                     encode(control.list(ctx, ListArgs { agent_id }).await?)
                 }
             },
-        )?);
-        let weak = self.downgrade();
-        let receive = define_tool_with_timeout(
-            "receive", "Wait for a direct child to stop and receive its last message or diagnostic. Multiple receive calls in one response run concurrently and all results return together.",
-            ToolTimeout::Disabled,
-            move |ctx, args: names::ReceiveArgs| {
-                let weak = weak.clone();
-                async move {
-                    let control = weak.upgrade()?;
-                    let identity = ctx.identity;
-                    let args = control.named_wait(identity, args).await?;
-                    let received = control.wait(ctx, args).await?;
-                    let receipt = received.result.as_ref().map(|result| ash_core::ToolReceipt {
-                        id: result.message_id.clone(),
-                    });
-                    Ok::<_, ToolError>(ToolOutput {
-                        text: encode(received)?,
-                        receipt,
-                        ..ToolOutput::default()
-                    })
-                }
-            },
         )?;
-        tools.push(Arc::new(ReceiveTool {
-            tool: receive,
-            control: self.downgrade(),
-        }));
-        let weak = self.downgrade();
-        tools.push(define_tool_with_timeout(
-            "remove", "Delete a stopped direct child and its saved session. Receive any unread result first; running work cannot be removed.",
+        let weak = Arc::downgrade(&self.inner);
+        let remove = define_tool_with_timeout(
+            "remove",
+            "Delete an idle direct child with no queued inputs or undelivered results.",
             ToolTimeout::Disabled,
             move |ctx, args: names::RemoveArgs| {
                 let weak = weak.clone();
                 async move {
-                    let control = weak.upgrade()?;
+                    let control = upgrade(&weak)?;
                     let agent_id = control.named_agent(ctx.identity, &args.agent).await?;
                     encode(control.remove(ctx, RemoveArgs { agent_id }).await?)
                 }
             },
-        )?);
-        Ok(tools)
+        )?;
+        Ok(vec![
+            agent,
+            with_tool_instructions(message, include_str!("../prompt.md")),
+            list,
+            remove,
+        ])
+    }
+
+    fn root(&self, id: SessionId) -> Arc<Root> {
+        self.inner
+            .roots
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(id)
+            .or_insert_with(|| Arc::new(Root::new(id)))
+            .clone()
     }
 
     fn loaded_root(&self, id: SessionId) -> Option<Arc<Root>> {
@@ -449,588 +293,418 @@ impl AgentControl {
     }
 
     async fn ensure_tree(&self, identity: SessionIdentity) -> Result<Arc<Root>, ToolError> {
-        let id = identity.root_id();
-        let root = self
-            .inner
-            .roots
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(id)
-            .or_insert_with(|| Arc::new(Root::new(id)))
-            .clone();
-        let ready = match &*root.state.lock().await {
-            RootState::Loaded(_) => true,
-            RootState::Closed => return Err(store::error("collaboration has closed")),
-            RootState::Unloaded => false,
-        };
-        if !ready {
-            let control = self.clone();
-            let initializing = Arc::clone(&root);
-            run_command(async move {
-                let mut state = initializing.state.lock().await;
-                match &*state {
-                    RootState::Loaded(_) => return Ok(()),
-                    RootState::Closed => return Err(store::error("collaboration has closed")),
-                    RootState::Unloaded => {}
-                }
-                *state = RootState::Loaded(control.load_tree(&initializing).await?);
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(root)
-    }
-
-    async fn load_tree(&self, handle: &Root) -> Result<Tree, ToolError> {
-        let root = handle.id;
-        let mut tree = store::load(&self.directory(), root)
-            .await?
-            .unwrap_or_default();
-        let result = async {
-            validate_tree(&tree, root)?;
-            for node in tree.nodes.values_mut() {
-                node.session = match self
-                    .inner
-                    .runtime
-                    .restore_child(node.identity)
-                    .await
-                    .map_err(store::error)?
-                {
-                    Some(session) => Some(session),
-                    None => {
-                        return Err(store::error(format!(
-                            "cannot restore child {}: its session record is missing",
-                            node.identity.id()
-                        )))
-                    }
-                };
-                self.recover_line(
-                    &mut node.line,
-                    node.identity
-                        .parent_id()
-                        .ok_or_else(|| store::error("missing parent"))?,
-                )
-                .await?;
+        let control = self.clone();
+        run_command(async move {
+            if !identity.is_root() {
+                return Err(store::error("only the root manages children"));
             }
-            store::save(&self.directory(), root, &mut tree).await
-        }
-        .await;
-        if let Err(error) = result {
-            for session in tree
+            let root = control.root(identity.id());
+            let mut state = root.state.lock().await;
+            match &*state {
+                RootState::Closed => return Err(store::error("collaboration has closed")),
+                RootState::Loaded(_) => {
+                    drop(state);
+                    return Ok(root);
+                }
+                RootState::Unloaded => {}
+            }
+            let mut tree = store::load(&control.directory(), root.id)
+                .await?
+                .unwrap_or_default();
+            validate_tree(&tree, identity)?;
+            let identities = tree
                 .nodes
-                .values_mut()
-                .filter_map(|node| node.session.take())
-            {
-                if let Err(cleanup) = session.close().await {
-                    tracing::warn!(%root, %cleanup, "cannot close partially restored child");
-                }
-            }
-            return Err(error);
-        }
-        handle.publish(&tree);
-        Ok(tree)
-    }
-
-    async fn recover_line(&self, line: &mut Line, owner: SessionId) -> Result<(), ToolError> {
-        if let Some(active) = line.execution.take() {
-            line.result = LastResult::Unread(Completion::diagnostic(
-                active.delivery.receiver, ExecutionStatus::Interrupted,
-                "Execution was interrupted by runtime shutdown. No input or external side effect was replayed. Inspect state before sending continuation.",
-            ));
-        } else if let LastResult::Read(result) = &line.result {
-            if !self
+                .values()
+                .map(|node| node.identity)
+                .collect::<Vec<_>>();
+            let sessions = control
                 .inner
                 .runtime
-                .receipt_recorded(owner, &result.message_id)
+                .restore_children(&identities)
                 .await
-                .map_err(store::error)?
-            {
-                line.result = LastResult::Unread(result.clone());
+                .map_err(store::error)?;
+            for (node, session) in tree.nodes.values_mut().zip(sessions) {
+                node.session = Some(session);
             }
-        }
-        Ok(())
+            root.publish(&tree);
+            for node in tree.nodes.values() {
+                if let Some(session) = &node.session {
+                    control.route(&root, session.clone(), node.name.clone());
+                }
+            }
+            *state = RootState::Loaded(tree);
+            drop(state);
+            Ok(root)
+        })
+        .await
     }
 
     pub async fn restore(&self, identity: SessionIdentity) -> Result<(), ToolError> {
+        let mut root = self.ensure_tree(identity).await?;
+        let failed = {
+            let tree = root.lock().await?;
+            if tree.lifecycle == Lifecycle::Closing {
+                return Err(store::error("collaboration is closing"));
+            }
+            tree.delivery_error.is_some()
+        };
+        if failed {
+            self.close(root.id).await?;
+            root = self.ensure_tree(identity).await?;
+        }
+        let mut tree = root.lock().await?;
+        if tree.lifecycle == Lifecycle::Unavailable {
+            store::publish(&self.directory(), root.id, &tree).await?;
+            tree.lifecycle = Lifecycle::Open;
+            root.publish(&tree);
+        }
+        root.updates.notify_waiters();
+        Ok(())
+    }
+
+    async fn named_agent(
+        &self,
+        identity: SessionIdentity,
+        name: &str,
+    ) -> Result<SessionId, ToolError> {
+        self.ensure_tree(identity)
+            .await?
+            .lock()
+            .await?
+            .agent_id(name)
+    }
+
+    pub async fn create(
+        &self,
+        context: ToolContext,
+        args: AgentArgs,
+    ) -> Result<CreatedAgent, ToolError> {
         let control = self.clone();
-        run_command(async move { control.restore_inner(identity).await }).await
-    }
-
-    async fn restore_inner(&self, identity: SessionIdentity) -> Result<(), ToolError> {
-        let handle = self.ensure_tree(identity).await?;
-        let mut guard = handle.lock().await?;
-        let tree = &mut *guard;
-        if tree.lifecycle == Lifecycle::Closing {
-            return Err(store::error("collaboration is closing"));
-        }
-        let result = async {
-            for node in tree.nodes.values_mut() {
-                if node.session.as_ref().is_none_or(Session::is_closed) {
-                    node.session = Some(
-                        self.inner
-                            .runtime
-                            .restore_child(node.identity)
-                            .await
-                            .map_err(store::error)?
-                            .ok_or_else(|| {
-                                store::error(format!(
-                                    "cannot restore child {}: its session record is missing",
-                                    node.identity.id()
-                                ))
-                            })?,
-                    );
-                }
+        run_command(async move {
+            if let Some(prompt) = &args.prompt {
+                nonempty(prompt)?;
             }
-            match store::publish(&self.directory(), identity.root_id(), tree).await {
-                Ok(()) => tree.lifecycle = Lifecycle::Open,
-                Err(error) => {
-                    if matches!(error, store::SaveError::Published(_)) {
-                        tree.lifecycle = Lifecycle::Unavailable;
+            let config = control
+                .inner
+                .definitions
+                .get(&args.profile)
+                .ok_or_else(|| store::error(format!("unknown profile: {}", args.profile)))?
+                .clone();
+            let root = control.ensure_tree(context.identity).await?;
+            let mut tree = root.lock().await?;
+            require_open(&tree, &context)?;
+            let identity = context.identity.child();
+            let title = ash_core::Input::user(args.prompt.as_deref().unwrap_or("New agent"));
+            let session = control
+                .inner
+                .runtime
+                .create_child(&config, identity, &title)
+                .await
+                .map_err(store::error)?;
+            let name = names::next_agent_name(&tree);
+            tree.nodes.insert(
+                identity.id(),
+                Node {
+                    identity,
+                    name,
+                    profile: args.profile,
+                    session: Some(session.clone()),
+                },
+            );
+            if let Err(failure) = store::publish(&control.directory(), root.id, &tree).await {
+                match failure {
+                    store::SaveError::Unpublished(error) => {
+                        tree.nodes.remove(&identity.id());
+                        let _ = session.close().await;
+                        let _ = control.inner.runtime.delete_child_session(identity).await;
+                        return Err(error);
                     }
-                    return Err(error.into());
+                    store::SaveError::Published(error) => {
+                        tree.lifecycle = Lifecycle::Unavailable;
+                        root.publish(&tree);
+                        control.route(
+                            &root,
+                            session.clone(),
+                            tree.nodes[&identity.id()].name.clone(),
+                        );
+                        return Ok(CreatedAgent {
+                            info: info(&tree.nodes[&identity.id()]),
+                            created: true,
+                            start_error: Some(error.to_string()),
+                        });
+                    }
                 }
             }
-            Ok(())
-        }
-        .await;
-        handle.publish(tree);
-        result
+            root.publish(&tree);
+            control.route(
+                &root,
+                session.clone(),
+                tree.nodes[&identity.id()].name.clone(),
+            );
+            let start_error = match args.prompt {
+                Some(prompt) => session
+                    .submit(SessionInput::Agent {
+                        sender: context.identity,
+                        input: prompt.into(),
+                    })
+                    .await
+                    .err()
+                    .map(|error| error.to_string()),
+                None => None,
+            };
+            Ok(CreatedAgent {
+                info: info(&tree.nodes[&identity.id()]),
+                created: true,
+                start_error,
+            })
+        })
+        .await
     }
 
-    async fn message_inner(
+    pub async fn message(
         &self,
         context: ToolContext,
         args: MessageArgs,
     ) -> Result<MessageAccepted, ToolError> {
-        nonempty(&args.message, "message")?;
-        let handle = self.ensure_tree(context.identity).await?;
-        let root = context.identity.root_id();
-        let mut guard = handle.lock().await?;
-        let tree = &mut *guard;
-        if tree.lifecycle != Lifecycle::Open {
-            return Err(store::error("collaboration is closing"));
-        }
-        if context.cancellation.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        direct_child(tree, context.identity, args.agent_id)?;
-        let target = args.agent_id;
-        let delivery = Delivery {
-            id: SessionId::new().to_string(),
-            sender: context.identity.id(),
-            receiver: args.agent_id,
-            message: args.message,
-        };
-        let action;
-        if let Some(execution) = tree.line_mut(&target).execution.as_mut() {
-            if execution.replacement.is_some() {
-                return Err(store::error(
-                    "previous replacement is still settling; resend after it starts",
-                ));
-            }
-            execution.replacement = Some(delivery.clone());
-            let cancellation = execution.cancellation.clone();
-            if let Err(error) = store::save(&self.directory(), root, tree).await {
-                if let Some(active) = &mut tree.line_mut(&target).execution {
-                    active.replacement = None;
-                }
-                return Err(error);
-            }
-            cancellation.cancel();
-            handle.publish(tree);
-            action = "replacement_accepted";
-        } else {
-            if tree.line(&target).result.is_unread() {
-                return Err(store::error(format!(
-                    "receive the previous result with {} before sending more work",
-                    receive_hint(tree, &target)
-                )));
-            }
-            self.start_locked(&handle, tree, target, delivery.clone())
-                .await?;
-            action = "accepted";
-        }
-        Ok(MessageAccepted {
-            agent: tree.agent_name(target).into(),
-            action,
-            message_id: delivery.id,
-        })
-    }
-
-    async fn remove_inner(
-        &self,
-        context: ToolContext,
-        args: RemoveArgs,
-    ) -> Result<RemovedAgent, ToolError> {
-        let handle = self.ensure_tree(context.identity).await?;
-        let root = context.identity.root_id();
-        let mut guard = handle.lock().await?;
-        let tree = &mut *guard;
-        if tree.lifecycle != Lifecycle::Open {
-            return Err(store::error("collaboration is closing"));
-        }
-        if context.cancellation.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        let node = direct_child(tree, context.identity, args.agent_id)?;
-        if node.line.execution.is_some() {
-            return Err(store::error(
-                "wait for the agent to stop before removing it",
-            ));
-        }
-        if node.line.result.is_unread() {
-            return Err(store::error(format!(
-                "receive the previous result with {} before removing the agent",
-                receive_hint(tree, &args.agent_id)
-            )));
-        }
-        let session = node
-            .session
-            .as_ref()
-            .ok_or_else(|| store::error("recipient session unavailable"))?;
-        match session.close().await {
-            Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
-            Err(error) => return Err(store::error(format!("cannot close child session: {error}"))),
-        }
-
-        let mut node = tree
-            .nodes
-            .remove(&args.agent_id)
-            .ok_or_else(|| store::error("missing child"))?;
-        match store::publish(&self.directory(), root, tree).await {
-            Ok(()) => {}
-            Err(store::SaveError::Unpublished(error)) => {
-                let recovery_failure = match self.inner.runtime.restore_child(node.identity).await {
-                    Ok(Some(session)) => {
-                        node.session = Some(session);
-                        None
-                    }
-                    Ok(None) => Some("child session record is missing".to_string()),
-                    Err(error) => Some(error.to_string()),
-                };
-                if recovery_failure.is_some() {
-                    node.session = None;
-                    tree.lifecycle = Lifecycle::Unavailable;
-                }
-                tree.nodes.insert(args.agent_id, node);
-                handle.publish(tree);
-                return Err(match recovery_failure {
-                    Some(failure) => store::error(format!(
-                        "{error}; child restore failed: {failure}; collaboration paused"
-                    )),
-                    None => error,
-                });
-            }
-            Err(error @ store::SaveError::Published(_)) => {
-                tree.lifecycle = Lifecycle::Unavailable;
-                handle.publish(tree);
-                return Err(store::error(format!(
-                    "{error}; agent removal is published but durability is uncertain. Restore collaboration before submitting more work",
-                    error = ToolError::from(error)
-                )));
-            }
-        }
-        handle.publish(tree);
-        self.inner
-            .runtime
-            .delete_child_session(node.identity)
-            .await
-            .map_err(|error| {
-                store::error(format!(
-                    "agent removed, but session record deletion could not be confirmed: {error}"
-                ))
-            })?;
-        Ok(RemovedAgent { agent: node.name })
-    }
-
-    async fn start_locked(
-        &self,
-        handle: &Arc<Root>,
-        tree: &mut Tree,
-        target: SessionId,
-        delivery: Delivery,
-    ) -> Result<(), ToolError> {
-        let root = handle.id;
-        let execution_id = SessionId::new();
-        tree.line_mut(&target).execution = Some(Execution {
-            failure: None,
-            id: execution_id,
-            delivery: delivery.clone(),
-            replacement: None,
-            cancellation: CancellationToken::new(),
-        });
-        if let Err(error) = store::save(&self.directory(), root, tree).await {
-            tree.line_mut(&target).execution = None;
-            return Err(error);
-        }
-        let submission = async {
-            let input = Self::input(tree, &delivery)?;
-            let session = tree.nodes[&delivery.receiver]
+        let control = self.clone();
+        run_command(async move {
+            nonempty(&args.message)?;
+            let root = control.ensure_tree(context.identity).await?;
+            let tree = root.lock().await?;
+            require_open(&tree, &context)?;
+            let node = tree
+                .nodes
+                .get(&args.agent_id)
+                .ok_or_else(|| store::error("unknown direct child"))?;
+            let session = node
                 .session
                 .as_ref()
-                .ok_or_else(|| store::error("recipient session unavailable"))?;
-            let mut turn = session.try_submit(input).map_err(store::error)?;
-            turn.wait_started().await.map_err(store::error)?;
-            Ok::<_, ToolError>(turn)
-        }
-        .await;
-        match submission {
-            Ok(turn) => {
-                tree.line_mut(&target)
-                    .execution
-                    .as_mut()
-                    .ok_or_else(|| store::error("missing execution"))?
-                    .cancellation = turn.cancellation_token();
-                tree.nodes
-                    .get_mut(&delivery.receiver)
-                    .ok_or_else(|| store::error("missing recipient"))?
-                    .started = true;
-                let durable_start = store::save(&self.directory(), root, tree).await;
-                if let Err(error) = durable_start {
-                    if let Some(active) = &mut tree.line_mut(&target).execution {
-                        active.failure = Some(format!("Cannot persist execution start: {error}"));
-                        active.cancellation.cancel();
-                    }
-                }
-                handle.publish(tree);
-                let weak = self.downgrade();
-                let weak_root = Arc::downgrade(handle);
-                let sender = delivery.receiver;
-                tokio::spawn(async move {
-                    let completion = match turn.wait().await {
-                        Ok(turn) => Completion::from_turn(sender, Ok(&turn)),
-                        Err(ash_core::AshError::Cancelled) => Completion::diagnostic(
-                            sender,
-                            ExecutionStatus::Cancelled,
-                            "Agent was cancelled; existing side effects were not rolled back.",
-                        ),
-                        Err(error) => Completion::from_turn(sender, Err(error.to_string())),
-                    };
-                    if let (Ok(control), Some(root)) = (weak.upgrade(), weak_root.upgrade()) {
-                        control.finish(root, target, execution_id, completion).await;
-                    }
-                });
-            }
-            Err(error) => {
-                let completion = Completion::diagnostic(
-                    delivery.receiver,
-                    ExecutionStatus::Failed,
-                    format!("Recipient could not start: {error}"),
-                );
-                self.settle(handle, tree, &target, completion).await?;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(
-        &self,
-        handle: Arc<Root>,
-        target: SessionId,
-        execution_id: SessionId,
-        mut completion: Completion,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async move {
-            let Ok(mut guard) = handle.lock().await else {
-                return;
-            };
-            let root = handle.id;
-            let tree = &mut *guard;
-            let Some(node) = tree.nodes.get_mut(&target) else {
-                return;
-            };
-            let Some(active) = node
-                .line
-                .execution
-                .take_if(|active| active.id == execution_id)
-            else {
-                return;
-            };
-            if let Some(error) = active.failure {
-                completion =
-                    Completion::diagnostic(completion.sender_id, ExecutionStatus::Failed, error);
-            }
-            let next = active.replacement;
-            let result = if let Some(next) = next {
-                self.start_locked(&handle, tree, target, next).await
-            } else {
-                let line = tree.line_mut(&target);
-                line.result = LastResult::Unread(completion.clone());
-                store::save(&self.directory(), root, tree).await
-            };
-            if let Err(error) = result {
-                let line = tree.line_mut(&target);
-                line.execution = None;
-                line.result = LastResult::Unread(Completion::diagnostic(
-                    completion.sender_id,
-                    ExecutionStatus::Failed,
-                    format!("Collaboration persistence or scheduling failed: {error}"),
-                ));
-                tracing::error!(%error, "collaboration stopped");
-            }
-            if tree.line(&target).execution.is_none() {
-                handle.publish(tree);
-            }
-            handle.updates.notify_waiters();
+                .ok_or_else(|| store::error("child session is unavailable"))?;
+            let submission = session
+                .submit(SessionInput::Agent {
+                    sender: context.identity,
+                    input: args.message.into(),
+                })
+                .await
+                .map_err(store::error)?;
+            Ok(MessageAccepted {
+                agent: node.name.clone(),
+                input_id: submission.id(),
+            })
         })
-    }
-
-    async fn settle(
-        &self,
-        handle: &Root,
-        tree: &mut Tree,
-        target: &SessionId,
-        completion: Completion,
-    ) -> Result<(), ToolError> {
-        let line = tree.line_mut(target);
-        line.execution = None;
-        line.result = LastResult::Unread(completion);
-        let result = store::save(&self.directory(), handle.id, tree).await;
-        handle.publish(tree);
-        handle.updates.notify_waiters();
-        result
-    }
-
-    fn input(tree: &Tree, delivery: &Delivery) -> Result<String, ToolError> {
-        let node = &tree.nodes[&delivery.receiver];
-        Ok(format!(
-            "<collaboration_context>\n{}\n</collaboration_context>\n\n{}",
-            json!({"agent":node.name,"parent":node.identity.parent_id().map(|id|tree.agent_name(id)),"sender":tree.agent_name(delivery.sender),"message_id":delivery.id}),
-            delivery.message
-        ))
-    }
-
-    pub async fn wait(&self, context: ToolContext, args: WaitArgs) -> Result<Received, ToolError> {
-        let root = context.run(self.ensure_tree(context.identity)).await??;
-        loop {
-            if context.cancellation.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let notified = root.updates.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let guard = context.run(root.lock()).await??;
-                let tree = &*guard;
-                let target = wait_target(tree, context.identity, &args)?;
-                if tree.line(&target).execution.is_none() {
-                    let mut result = tree.line(&target).result.get().cloned();
-                    let mut truncated = false;
-                    if let Some(completion) = &mut result {
-                        while serde_json::to_vec(completion).map_err(store::error)?.len() > 60_000 {
-                            let limit = completion.message.len() / 2;
-                            truncate(&mut completion.message, limit);
-                            truncated = true;
-                        }
-                    }
-                    return Ok(Received {
-                        agent: tree.agent_name(target).into(),
-                        result: result.map(|result| ReceivedMessage {
-                            sender: tree.agent_name(result.sender_id).into(),
-                            message_id: result.message_id,
-                            source: result.source,
-                            message: result.message,
-                            status: result.status,
-                        }),
-                        truncated,
-                    });
-                }
-            }
-            context.run(notified).await?;
-        }
-    }
-
-    async fn received(
-        &self,
-        context: ToolContext,
-        args: WaitArgs,
-        output: &ToolOutput,
-    ) -> Result<(), ToolError> {
-        let Some(receipt) = output.receipt.clone() else {
-            return Ok(());
-        };
-        let control = self.clone();
-        run_command(async move { control.received_inner(context, args, receipt).await }).await
-    }
-
-    async fn received_inner(
-        &self,
-        context: ToolContext,
-        args: WaitArgs,
-        receipt: ash_core::ToolReceipt,
-    ) -> Result<(), ToolError> {
-        let root = self
-            .loaded_root(context.identity.root_id())
-            .ok_or_else(|| store::error("missing tree"))?;
-        let mut guard = root.lock().await?;
-        let tree = &mut *guard;
-        let target = wait_target(tree, context.identity, &args)?;
-        let line = tree.line_mut(&target);
-        if line
-            .result
-            .get()
-            .is_some_and(|result| result.message_id == receipt.id)
-        {
-            let previous = line.result.clone();
-            line.result.mark_read();
-            if let Err(error) =
-                store::save(&self.directory(), context.identity.root_id(), tree).await
-            {
-                tree.line_mut(&target).result = previous;
-                return Err(error);
-            }
-            root.publish(tree);
-        }
-        Ok(())
-    }
-
-    pub async fn pending(&self, identity: SessionIdentity) -> Result<Vec<PendingWork>, ToolError> {
-        let root = self.ensure_tree(identity).await?;
-        let guard = root.lock().await?;
-        let tree = &*guard;
-        if !identity.is_root()
-            && !tree
-                .nodes
-                .get(&identity.id())
-                .is_some_and(|node| node.identity == identity)
-        {
-            return Err(store::error("caller is not in this collaboration"));
-        }
-        Ok(pending_work(tree, identity.id()))
+        .await
     }
 
     pub async fn list(&self, context: ToolContext, args: ListArgs) -> Result<Listing, ToolError> {
         let root = self.ensure_tree(context.identity).await?;
-        let guard = root.lock().await?;
-        let tree = &*guard;
-        if let Some(id) = args.agent_id {
-            let node = visible_node(tree, context.identity, id)?;
-            return Ok(Listing::Agent(node_info(tree, node)));
+        let tree = root.lock().await?;
+        match args.agent_id {
+            Some(id) => Ok(Listing::Agent(info(
+                tree.nodes
+                    .get(&id)
+                    .ok_or_else(|| store::error("unknown direct child"))?,
+            ))),
+            None => Ok(Listing::Children {
+                agent: "root".into(),
+                parent: None,
+                agents: tree.nodes.values().map(info).collect(),
+            }),
         }
-        Ok(Listing::Children {
-            agent: tree.agent_name(context.identity.id()).into(),
-            parent: context
-                .identity
-                .parent_id()
-                .map(|id| tree.agent_name(id).into()),
-            agents: tree
-                .nodes
-                .values()
-                .filter(|node| node.identity.parent_id() == Some(context.identity.id()))
-                .map(|node| node_info(tree, node))
-                .collect(),
-            pending: pending_work(tree, context.identity.id())
-                .into_iter()
-                .map(|work| NamedPendingWork {
-                    owner: tree.agent_name(work.owner_id).into(),
-                    agent: tree.agent_name(work.agent_id).into(),
-                    state: work.state,
-                })
-                .collect(),
-        })
     }
 
-    /// Read display state without loading a tree or taking its persistence lock.
+    pub async fn remove(
+        &self,
+        context: ToolContext,
+        args: RemoveArgs,
+    ) -> Result<RemovedAgent, ToolError> {
+        let control = self.clone();
+        run_command(async move {
+            let root = control.ensure_tree(context.identity).await?;
+            let mut tree = root.lock().await?;
+            require_open(&tree, &context)?;
+            let node = tree
+                .nodes
+                .get(&args.agent_id)
+                .ok_or_else(|| store::error("unknown direct child"))?;
+            let session = node
+                .session
+                .as_ref()
+                .ok_or_else(|| store::error("child session is unavailable"))?
+                .clone();
+            let snapshot = session.snapshot();
+            if snapshot.phase.is_active()
+                || snapshot.queued_turns > 0
+                || snapshot.pending_results > 0
+            {
+                return Err(store::error(
+                    "child still has running, queued, or undelivered work",
+                ));
+            }
+            session.close().await.map_err(store::error)?;
+            let mut node = tree
+                .nodes
+                .remove(&args.agent_id)
+                .ok_or_else(|| store::error("child disappeared"))?;
+            match store::publish(&control.directory(), root.id, &tree).await {
+                Ok(()) => {}
+                Err(store::SaveError::Unpublished(error)) => {
+                    node.session = control
+                        .inner
+                        .runtime
+                        .restore_children(&[node.identity])
+                        .await
+                        .map_err(store::error)?
+                        .pop();
+                    if let Some(session) = &node.session {
+                        control.route(&root, session.clone(), node.name.clone());
+                    }
+                    tree.nodes.insert(args.agent_id, node);
+                    root.publish(&tree);
+                    return Err(error);
+                }
+                Err(store::SaveError::Published(error)) => {
+                    tree.lifecycle = Lifecycle::Unavailable;
+                    root.publish(&tree);
+                    return Err(store::error(error));
+                }
+            }
+            root.publish(&tree);
+            control
+                .inner
+                .runtime
+                .delete_child_session(node.identity)
+                .await
+                .map_err(store::error)?;
+            Ok(RemovedAgent { agent: node.name })
+        })
+        .await
+    }
+
+    fn route(&self, root: &Arc<Root>, child: Session, name: String) {
+        let weak = Arc::downgrade(&self.inner);
+        let handle = Arc::downgrade(root);
+        let stop = root.stop.clone();
+        tokio::spawn(async move {
+            let child_changes = child.changes();
+            loop {
+                let child_changed = child_changes.notified();
+                tokio::pin!(child_changed);
+                child_changed.as_mut().enable();
+                let Some(root) = handle.upgrade() else {
+                    break;
+                };
+                let root_changed = root.updates.notified();
+                tokio::pin!(root_changed);
+                root_changed.as_mut().enable();
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let parent = inner.runtime.session(root.id);
+                drop(inner);
+                let parent_changes = parent
+                    .as_ref()
+                    .map(Session::changes)
+                    .unwrap_or_else(|| Arc::new(Notify::new()));
+                let parent_changed = parent_changes.notified();
+                tokio::pin!(parent_changed);
+                parent_changed.as_mut().enable();
+                if stop.is_cancelled() || child.is_closed() {
+                    break;
+                }
+                let outputs = match child.outputs().await {
+                    Ok(outputs) => outputs,
+                    Err(error) => {
+                        root.delivery_failed(error).await;
+                        break;
+                    }
+                };
+                if let (Some(output), Some(parent)) = (
+                    outputs.first(),
+                    parent.as_ref().filter(|parent| !parent.is_closed()),
+                ) {
+                    let result = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => break,
+                        result = parent.submit(SessionInput::ChildResult { agent: name.clone(), result: output.clone() }) => result,
+                    };
+                    match result {
+                        Ok(_) => {
+                            if let Err(error) = child.acknowledge(output.id).await {
+                                root.delivery_failed(error).await;
+                                break;
+                            }
+                            root.settled.notify_waiters();
+                            continue;
+                        }
+                        Err(ash_core::AshError::Session(
+                            ash_core::SessionError::QueueFull | ash_core::SessionError::Closed,
+                        )) => {}
+                        Err(error) => {
+                            root.delivery_failed(error).await;
+                            break;
+                        }
+                    }
+                }
+                root.settled.notify_waiters();
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = child_changed => {}
+                    () = parent_changed => {}
+                    () = root_changed => {}
+                }
+            }
+            if weak.upgrade().is_none() && !child.is_closed() {
+                let _ = child.close().await;
+            }
+        });
+    }
+
+    /// Wait until root and children have no running, queued, or undelivered work.
+    pub async fn drain(&self, session: &Session) -> Result<(), ToolError> {
+        let root = self.ensure_tree(session.identity()).await?;
+        let session_changes = session.changes();
+        loop {
+            let changed = root.settled.notified();
+            let session_changed = session_changes.notified();
+            tokio::pin!(changed, session_changed);
+            changed.as_mut().enable();
+            session_changed.as_mut().enable();
+            let tree = root.lock().await?;
+            if let Some(error) = &tree.delivery_error {
+                return Err(store::error(error));
+            }
+            if tree.lifecycle != Lifecycle::Open {
+                return Err(store::error("collaboration is unavailable"));
+            }
+            if session.is_closed()
+                || tree
+                    .nodes
+                    .values()
+                    .filter_map(|node| node.session.as_ref())
+                    .any(Session::is_closed)
+            {
+                return Err(store::error(
+                    "a session closed before collaboration completed",
+                ));
+            }
+            if !busy(session)
+                && tree
+                    .nodes
+                    .values()
+                    .filter_map(|node| node.session.as_ref())
+                    .all(|session| !busy(session))
+            {
+                return Ok(());
+            }
+            drop(tree);
+            tokio::select! {
+                () = changed => {}
+                () = session_changed => {}
+                () = root.stop.cancelled() => return Err(store::error("collaboration has closed")),
+            }
+        }
+    }
+
     #[must_use]
     pub fn view(&self, session: &Session) -> SessionView {
         let directory = session
@@ -1054,8 +728,6 @@ impl AgentControl {
         }
     }
 
-    /// Access a loaded direct child without restoring it or waiting for persistence.
-    /// Its events can be observed without changing the selected execution session.
     pub fn child_session(
         &self,
         parent: SessionIdentity,
@@ -1064,111 +736,69 @@ impl AgentControl {
         let directory = self
             .read_directory(parent.root_id())
             .ok_or_else(|| store::error("collaboration is not loaded"))?;
-        let entry = directory
+        directory
             .agents
             .iter()
             .find(|(info, _)| {
                 info.identity.id() == child && info.identity.parent_id() == Some(parent.id())
             })
-            .ok_or_else(|| store::error("session is not a loaded direct child"))?;
-        entry
-            .1
-            .clone()
-            .ok_or_else(|| store::error("child session is unavailable"))
+            .and_then(|(_, session)| session.clone())
+            .ok_or_else(|| store::error("session is not a loaded direct child"))
     }
 
-    fn read_directory(&self, root: SessionId) -> Option<Arc<Directory>> {
-        let handle = self.loaded_root(root)?;
-        let directory = handle
+    fn read_directory(&self, id: SessionId) -> Option<Arc<Directory>> {
+        self.loaded_root(id)?
             .directory
             .read()
             .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        directory
+            .clone()
     }
 
-    pub async fn close(&self, root: SessionId) -> Result<(), ToolError> {
+    pub async fn close(&self, id: SessionId) -> Result<(), ToolError> {
         let control = self.clone();
-        run_command(async move { control.close_inner(root).await }).await
-    }
-
-    async fn close_inner(&self, root: SessionId) -> Result<(), ToolError> {
-        let Some(handle) = self.loaded_root(root) else {
-            return Ok(());
-        };
-        let sessions = {
-            let mut state = handle.state.lock().await;
-            let tree = match &mut *state {
-                RootState::Loaded(tree) => tree,
-                RootState::Unloaded => {
-                    *state = RootState::Closed;
-                    self.remove_root(&handle);
-                    return Ok(());
-                }
-                RootState::Closed => return Ok(()),
+        run_command(async move {
+            let Some(root) = control.loaded_root(id) else {
+                return Ok(());
             };
-            if tree.lifecycle == Lifecycle::Closing {
-                return Err(store::error("collaboration is closing"));
-            }
-            tree.lifecycle = Lifecycle::Closing;
-            for line in tree.nodes.values_mut().map(|node| &mut node.line) {
-                if let Some(active) = &mut line.execution {
-                    active.replacement = None;
-                    active.cancellation.cancel();
+            let sessions = {
+                let mut state = root.state.lock().await;
+                match &mut *state {
+                    RootState::Loaded(tree) => {
+                        tree.lifecycle = Lifecycle::Closing;
+                        root.publish(tree);
+                        tree.nodes
+                            .values()
+                            .filter_map(|node| node.session.clone())
+                            .collect::<Vec<_>>()
+                    }
+                    RootState::Unloaded | RootState::Closed => Vec::new(),
+                }
+            };
+            root.stop.cancel();
+            for session in sessions {
+                match session.close().await {
+                    Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
+                    Err(error) => return Err(store::error(error)),
                 }
             }
-            handle.publish(tree);
-            tree.nodes
-                .values()
-                .filter_map(|node| {
-                    node.session
-                        .clone()
-                        .map(|session| (node.identity.id(), session))
-                })
-                .collect::<Vec<_>>()
-        };
-        self.wait_idle(&handle).await;
-        let mut failure = None;
-        for (id, session) in sessions {
-            match session.close().await {
-                Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
-                Err(error) => {
-                    failure.get_or_insert_with(|| {
-                        store::error(format!("cannot close child session {id}: {error}"))
-                    });
-                }
+            *root.state.lock().await = RootState::Closed;
+            let mut roots = control
+                .inner
+                .roots
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if roots
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &root))
+            {
+                roots.remove(&id);
             }
-        }
-        let mut state = handle.state.lock().await;
-        if let Some(error) = failure {
-            if let RootState::Loaded(tree) = &mut *state {
-                tree.lifecycle = Lifecycle::Unavailable;
-                handle.publish(tree);
-            }
-            return Err(error);
-        }
-        *state = RootState::Closed;
-        self.remove_root(&handle);
-        handle.updates.notify_waiters();
-        Ok(())
+            root.updates.notify_waiters();
+            Ok(())
+        })
+        .await
     }
 
-    fn remove_root(&self, handle: &Arc<Root>) {
-        let mut roots = self
-            .inner
-            .roots
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if roots
-            .get(&handle.id)
-            .is_some_and(|root| Arc::ptr_eq(root, handle))
-        {
-            roots.remove(&handle.id);
-        }
-    }
-
-    /// Unload children, then remove personal logs and their coordination state.
-    /// The caller must close the root Session first. A failed deletion can be retried.
     pub async fn delete_session_tree(&self, root: SessionId) -> Result<usize, ToolError> {
         self.close(root).await?;
         let removed = self
@@ -1184,578 +814,87 @@ impl AgentControl {
         }
         Ok(removed)
     }
+}
 
-    async fn wait_idle(&self, root: &Root) {
-        loop {
-            let notified = root.updates.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                if !root.lock().await.is_ok_and(|tree| {
-                    tree.nodes
-                        .values()
-                        .any(|node| node.line.execution.is_some())
-                }) {
-                    break;
-                }
-            }
-            notified.await;
+fn upgrade(weak: &Weak<ControlInner>) -> Result<AgentControl, ToolError> {
+    weak.upgrade()
+        .map(|inner| AgentControl { inner })
+        .ok_or_else(|| store::error("collaboration runtime is closed"))
+}
+
+fn busy(session: &Session) -> bool {
+    let snapshot = session.snapshot();
+    snapshot.phase.is_active()
+        || snapshot.current_input.is_some()
+        || snapshot.queued_turns > 0
+        || snapshot.pending_results > 0
+}
+
+fn info(node: &Node) -> AgentInfo {
+    let snapshot = node.session.as_ref().map(Session::snapshot);
+    AgentInfo {
+        id: node.identity.id(),
+        agent: node.name.clone(),
+        parent: Some("root".into()),
+        profile: node.profile.clone(),
+        state: snapshot
+            .as_ref()
+            .map_or("unavailable", |snapshot| match snapshot.phase {
+                SessionPhase::Idle => "idle",
+                SessionPhase::Running { .. } => "running",
+                SessionPhase::Cancelling { .. } => "cancelling",
+                SessionPhase::Compacting => "compacting",
+                SessionPhase::Closing => "closing",
+                SessionPhase::Closed => "closed",
+            }),
+        queued: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.queued_turns),
+        pending_results: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.pending_results),
+    }
+}
+
+fn require_open(tree: &Tree, context: &ToolContext) -> Result<(), ToolError> {
+    if context.cancellation.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if tree.lifecycle != Lifecycle::Open {
+        return Err(store::error("collaboration is not open"));
+    }
+    Ok(())
+}
+
+fn validate_tree(tree: &Tree, root: SessionIdentity) -> Result<(), ToolError> {
+    let mut names = BTreeSet::new();
+    for (id, node) in &tree.nodes {
+        if *id != node.identity.id()
+            || node.identity.parent_id() != Some(root.id())
+            || node.identity.root_id() != root.id()
+            || node.name.trim().is_empty()
+            || node.profile.trim().is_empty()
+            || !names.insert(&node.name)
+        {
+            return Err(store::error("invalid collaboration tree"));
         }
     }
+    Ok(())
 }
 
-struct ReceiveTool {
-    tool: Arc<dyn Tool>,
-    control: WeakControl,
+fn nonempty(message: &str) -> Result<(), ToolError> {
+    if message.trim().is_empty() {
+        return Err(store::error("message cannot be empty"));
+    }
+    Ok(())
 }
 
-#[async_trait::async_trait]
-impl Tool for ReceiveTool {
-    fn name(&self) -> &str {
-        self.tool.name()
-    }
-    fn description(&self) -> &str {
-        self.tool.description()
-    }
-    fn parameters_schema(&self) -> Value {
-        self.tool.parameters_schema()
-    }
-    fn timeout(&self) -> ToolTimeout {
-        ToolTimeout::Disabled
-    }
-    async fn execute(&self, context: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
-        self.tool.execute(context, args).await
-    }
-    async fn committed(
-        &self,
-        context: ToolContext,
-        args: &Value,
-        output: &ToolOutput,
-    ) -> Result<(), ToolError> {
-        let control = self.control.upgrade()?;
-        let args = control
-            .named_wait(
-                context.identity,
-                serde_json::from_value(args.clone()).map_err(store::error)?,
-            )
-            .await?;
-        control.received(context, args, output).await
-    }
+fn encode(value: impl serde::Serialize) -> Result<String, ToolError> {
+    serde_json::to_string(&value).map_err(store::error)
 }
 
 async fn run_command<T: Send + 'static>(
     operation: impl std::future::Future<Output = Result<T, ToolError>> + Send + 'static,
 ) -> Result<T, ToolError> {
     tokio::spawn(operation).await.map_err(store::error)?
-}
-
-fn pending_work(tree: &Tree, owner: SessionId) -> Vec<PendingWork> {
-    let state = |line: &Line| {
-        if line.execution.is_some() {
-            Some(PendingState::Running)
-        } else if line.result.is_unread() {
-            Some(PendingState::Unread)
-        } else {
-            None
-        }
-    };
-    let agents = tree.nodes.values().filter_map(|node| {
-        let owner_id = node.identity.parent_id()?;
-        (owner_id == owner).then_some(())?;
-        Some(PendingWork {
-            owner_id,
-            agent_id: node.identity.id(),
-            state: state(&node.line)?,
-        })
-    });
-    agents.collect()
-}
-
-fn require_root(tree: &Tree, identity: SessionIdentity) -> Result<(), ToolError> {
-    if tree.lifecycle != Lifecycle::Open {
-        return Err(store::error("collaboration is closing"));
-    }
-    if identity.is_root() {
-        return Ok(());
-    }
-    Err(store::error("only the root agent may create agents"))
-}
-fn direct_child(tree: &Tree, identity: SessionIdentity, id: SessionId) -> Result<&Node, ToolError> {
-    tree.nodes
-        .get(&id)
-        .filter(|node| node.identity.parent_id() == Some(identity.id()))
-        .ok_or_else(|| {
-            store::error("target must be a direct child; return your final answer to ask your parent for help")
-        })
-}
-fn visible_node(tree: &Tree, identity: SessionIdentity, id: SessionId) -> Result<&Node, ToolError> {
-    tree.nodes
-        .get(&id)
-        .filter(|node| id == identity.id() || node.identity.parent_id() == Some(identity.id()))
-        .ok_or_else(|| store::error("agent is not visible to caller"))
-}
-
-fn wait_target(
-    tree: &Tree,
-    identity: SessionIdentity,
-    args: &WaitArgs,
-) -> Result<SessionId, ToolError> {
-    direct_child(tree, identity, args.agent_id)?;
-    Ok(args.agent_id)
-}
-fn validate_tree(tree: &Tree, root: SessionId) -> Result<(), ToolError> {
-    let mut names = BTreeSet::new();
-    for (id, node) in &tree.nodes {
-        if node.name.is_empty() || node.name == "root" || !names.insert(&node.name) {
-            return Err(store::error("invalid or duplicate persisted agent name"));
-        }
-        if *id == root
-            || *id != node.identity.id()
-            || node.identity.root_id() != root
-            || node.identity.parent_id() != Some(root)
-        {
-            return Err(store::error("invalid persisted child identity"));
-        }
-        let line = &node.line;
-        if let Some(active) = &line.execution {
-            for delivery in std::iter::once(&active.delivery).chain(active.replacement.iter()) {
-                if delivery.receiver != *id || Some(delivery.sender) != node.identity.parent_id() {
-                    return Err(store::error("invalid persisted execution recipient"));
-                }
-            }
-        }
-        if line
-            .result
-            .get()
-            .is_some_and(|result| result.sender_id != *id)
-        {
-            return Err(store::error("invalid persisted result sender"));
-        }
-    }
-    Ok(())
-}
-fn line_state(line: &Line) -> &'static str {
-    match &line.execution {
-        Some(active) if active.replacement.is_some() => "replacing",
-        Some(_) => "running",
-        None => "idle",
-    }
-}
-fn node_info(tree: &Tree, node: &Node) -> AgentInfo {
-    AgentInfo {
-        id: node.identity.id(),
-        agent: node.name.clone(),
-        parent: node
-            .identity
-            .parent_id()
-            .map(|id| tree.agent_name(id).into()),
-        profile: node.profile.clone(),
-        state: line_state(&node.line),
-        unread: node.line.result.is_unread(),
-        started: node.started,
-    }
-}
-
-fn receive_hint(tree: &Tree, target: &SessionId) -> String {
-    format!("receive(agent={})", tree.agent_name(*target))
-}
-fn nonempty(value: &str, name: &str) -> Result<(), ToolError> {
-    if value.trim().is_empty() {
-        Err(store::error(format!("{name} cannot be empty")))
-    } else {
-        Ok(())
-    }
-}
-fn encode(value: impl serde::Serialize) -> Result<String, ToolError> {
-    serde_json::to_string(&value).map_err(store::error)
-}
-fn truncate(text: &mut String, limit: usize) {
-    let mut end = limit.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text.push_str("\n[truncated]");
-}
-
-#[cfg(test)]
-mod view_tests {
-    use super::*;
-    use ash_agent::Agent;
-    use ash_core::{
-        ModelClient, ModelId, ModelRequest, ModelStream, ProtocolError, SessionEvent, SessionPhase,
-    };
-    use futures::StreamExt;
-    use std::time::Duration;
-
-    struct PendingModel;
-
-    impl ModelClient for PendingModel {
-        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
-            Ok(Box::pin(futures::stream::pending()))
-        }
-    }
-
-    fn setup(directory: &std::path::Path) -> (AgentControl, Session) {
-        let agent = Agent::new(ModelId::new("test"), vec![])
-            .with_profile(
-                ash_agent::Profile::parse("default", "---\ndescription: worker\n---\nWorker")
-                    .unwrap(),
-            )
-            .unwrap();
-        let base = agent.clone();
-        let runtime = Runtime::new(Arc::new(PendingModel), directory, move |config, _| {
-            base.clone().configure(config)
-        });
-        let session = runtime.start(&agent.config()).unwrap();
-        (
-            AgentControl::new(runtime, vec![agent.config()]).unwrap(),
-            session,
-        )
-    }
-
-    #[tokio::test]
-    async fn dropping_control_cancels_children_without_runtime_or_observer_cycles() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, root) = setup(directory.path());
-        let created = control
-            .create(
-                ToolContext {
-                    identity: root.identity(),
-                    cancellation: CancellationToken::new(),
-                    deadline: None,
-                },
-                AgentArgs {
-                    profile: "default".into(),
-                    prompt: Some("work".into()),
-                },
-            )
-            .await
-            .unwrap();
-        let runtime = control.runtime();
-        let child = control
-            .child_session(root.identity(), created.info.id)
-            .unwrap();
-        let events = child.events();
-        let inner = Arc::downgrade(&control.inner);
-        let handle = Arc::downgrade(&control.loaded_root(root.id()).unwrap());
-        drop(child);
-        drop(control);
-        assert!(inner.upgrade().is_none());
-        assert!(handle.upgrade().is_none());
-        tokio::time::timeout(Duration::from_secs(1), events.collect::<Vec<_>>())
-            .await
-            .unwrap();
-        assert!(runtime
-            .start(&Agent::new(ModelId::new("test"), vec![]).config())
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn receiving_can_cancel_while_the_root_business_lock_is_busy() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, root) = setup(directory.path());
-        let created = control
-            .create(
-                ToolContext {
-                    identity: root.identity(),
-                    cancellation: CancellationToken::new(),
-                    deadline: None,
-                },
-                AgentArgs {
-                    profile: "default".into(),
-                    prompt: Some("work".into()),
-                },
-            )
-            .await
-            .unwrap();
-        let handle = control.loaded_root(root.id()).unwrap();
-        let guard = handle.lock().await.unwrap();
-        let cancellation = CancellationToken::new();
-        let receiving = control.wait(
-            ToolContext {
-                identity: root.identity(),
-                cancellation: cancellation.clone(),
-                deadline: None,
-            },
-            WaitArgs {
-                agent_id: created.info.id,
-            },
-        );
-        tokio::pin!(receiving);
-        assert!(futures::poll!(&mut receiving).is_pending());
-        cancellation.cancel();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), receiving)
-                .await
-                .unwrap(),
-            Err(ToolError::Cancelled)
-        ));
-        let child = control
-            .child_session(root.identity(), created.info.id)
-            .unwrap();
-        assert!(child.snapshot().phase.is_active());
-        assert!(guard.nodes[&created.info.id].line.execution.is_some());
-        drop(guard);
-        control.close(root.id()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn another_root_can_dispatch_and_query_while_the_first_root_is_saving() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, root) = setup(directory.path());
-        let other = control
-            .runtime()
-            .start(&control.inner.definitions["default"])
-            .unwrap();
-        let (paused, release) = store::faults::pause_next_publish(directory.path(), root.id());
-        let waiting_control = control.clone();
-        let identity = root.identity();
-        let waiting = tokio::spawn(async move { waiting_control.restore(identity).await });
-        tokio::time::timeout(Duration::from_secs(1), paused)
-            .await
-            .unwrap()
-            .unwrap();
-        let created = tokio::time::timeout(
-            Duration::from_secs(1),
-            control.create(
-                ToolContext {
-                    identity: other.identity(),
-                    cancellation: CancellationToken::new(),
-                    deadline: None,
-                },
-                AgentArgs {
-                    profile: "default".into(),
-                    prompt: Some("work".into()),
-                },
-            ),
-        )
-        .await;
-        if let Ok(Ok(created)) = &created {
-            assert_eq!(created.info.state, "running");
-            assert!(control
-                .child_session(other.identity(), created.info.id)
-                .unwrap()
-                .snapshot()
-                .phase
-                .is_active());
-            assert_eq!(control.view(&other).collaboration.unwrap().agents.len(), 1);
-        }
-        release.send(()).unwrap();
-        waiting.await.unwrap().unwrap();
-        let created = created.unwrap().unwrap();
-        assert_eq!(created.info.parent.as_deref(), Some("root"));
-        assert!(control
-            .child_session(other.identity(), created.info.id)
-            .is_ok());
-        control.close(root.id()).await.unwrap();
-        control.close(other.id()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn concurrent_initial_restore_reuses_children_after_the_first_caller_is_dropped() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, root) = setup(directory.path());
-        let created = control
-            .create(
-                ToolContext {
-                    identity: root.identity(),
-                    cancellation: CancellationToken::new(),
-                    deadline: None,
-                },
-                AgentArgs {
-                    profile: "default".into(),
-                    prompt: None,
-                },
-            )
-            .await
-            .unwrap();
-        control.close(root.id()).await.unwrap();
-        let (paused, release) = store::faults::pause_next_publish(directory.path(), root.id());
-        let restoring_control = control.clone();
-        let identity = root.identity();
-        let first = tokio::spawn(async move { restoring_control.restore(identity).await });
-        tokio::time::timeout(Duration::from_secs(1), paused)
-            .await
-            .unwrap()
-            .unwrap();
-        first.abort();
-        assert!(first.await.unwrap_err().is_cancelled());
-        release.send(()).unwrap();
-        let (left, right) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(
-                control.restore(root.identity()),
-                control.restore(root.identity())
-            )
-        })
-        .await
-        .unwrap();
-        left.unwrap();
-        right.unwrap();
-        let left = control
-            .child_session(root.identity(), created.info.id)
-            .unwrap();
-        let right = control
-            .child_session(root.identity(), created.info.id)
-            .unwrap();
-        assert!(Arc::ptr_eq(&left.snapshot(), &right.snapshot()));
-        control.close(root.id()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn failed_initial_restore_releases_children_and_can_retry_immediately() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, root) = setup(directory.path());
-        let created = control
-            .create(
-                ToolContext {
-                    identity: root.identity(),
-                    cancellation: CancellationToken::new(),
-                    deadline: None,
-                },
-                AgentArgs {
-                    profile: "default".into(),
-                    prompt: None,
-                },
-            )
-            .await
-            .unwrap();
-        let old = control.loaded_root(root.id()).unwrap();
-        control.close(root.id()).await.unwrap();
-        store::faults::fail_after(directory.path(), store::faults::Phase::BeforePublish, 0);
-        assert!(control.restore(root.identity()).await.is_err());
-        control.restore(root.identity()).await.unwrap();
-        let current = control.loaded_root(root.id()).unwrap();
-        assert!(!Arc::ptr_eq(&old, &current));
-        control
-            .finish(
-                old,
-                created.info.id,
-                SessionId::new(),
-                Completion::diagnostic(
-                    created.info.id,
-                    ExecutionStatus::Failed,
-                    "stale completion",
-                ),
-            )
-            .await;
-        assert!(control.pending(root.identity()).await.unwrap().is_empty());
-        assert!(control
-            .child_session(root.identity(), created.info.id)
-            .is_ok());
-        control.close(root.id()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn queries_do_not_load_disk_or_wait_for_the_business_lock() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, session) = setup(directory.path());
-        let state_directory = store::directory(directory.path(), session.id());
-        std::fs::create_dir_all(&state_directory).unwrap();
-        let path = state_directory.join("state.json");
-        std::fs::write(&path, "invalid state").unwrap();
-        let handle = Arc::new(Root::new(session.id()));
-        control
-            .inner
-            .roots
-            .write()
-            .unwrap()
-            .insert(session.id(), Arc::clone(&handle));
-        let guard = handle.state.lock().await;
-        let query_control = control.clone();
-        let query_session = session.clone();
-        let child = session.identity().child();
-        let query = tokio::task::spawn_blocking(move || {
-            (
-                query_control.view(&query_session),
-                query_control.child_session(query_session.identity(), child.id()),
-            )
-        });
-        let result = tokio::time::timeout(Duration::from_secs(1), query).await;
-        drop(guard);
-        let (view, child) = result.unwrap().unwrap();
-        assert!(child.is_err());
-        assert!(view.collaboration.is_none());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid state");
-        std::fs::remove_file(path).unwrap();
-        control.restore(session.identity()).await.unwrap();
-        let view = control.view(&session);
-        assert!(view.collaboration.unwrap().agents.is_empty());
-    }
-
-    #[tokio::test]
-    async fn queries_read_child_actor_state_without_republishing_the_directory() {
-        let directory = tempfile::tempdir().unwrap();
-        let (control, root) = setup(directory.path());
-        let context = ToolContext {
-            identity: root.identity(),
-            cancellation: CancellationToken::new(),
-            deadline: None,
-        };
-        let created = control
-            .create(
-                context,
-                AgentArgs {
-                    profile: "default".into(),
-                    prompt: None,
-                },
-            )
-            .await
-            .unwrap();
-        let child = control
-            .child_session(root.identity(), created.info.id)
-            .unwrap();
-        assert!(control.child_session(child.identity(), child.id()).is_err());
-        assert!(control.child_session(root.identity(), root.id()).is_err());
-        assert!(control
-            .child_session(SessionIdentity::root(SessionId::new()), child.id())
-            .is_err());
-        let mut events = child.events();
-        let initial = control.view(&root);
-        let mut turn = child.submit("work").await.unwrap();
-        turn.wait_started().await.unwrap();
-        assert!(
-            matches!(events.next().await, Some(Ok(SessionEvent::Started(id))) if id == turn.id())
-        );
-        let handle = control.loaded_root(root.id()).unwrap();
-        let trees = handle.lock().await.unwrap();
-        let query_control = control.clone();
-        let query_root = root.clone();
-        let child_id = child.id();
-        let query = tokio::task::spawn_blocking(move || {
-            (
-                query_control.view(&query_root),
-                query_control.child_session(query_root.identity(), child_id),
-            )
-        });
-        let result = tokio::time::timeout(Duration::from_secs(1), query).await;
-        drop(trees);
-        let (view, observed) = result.unwrap().unwrap();
-        assert_eq!(observed.unwrap().id(), child.id());
-        assert!(!root.is_closed());
-        let agent = &view.collaboration.unwrap().agents[0];
-        assert!(Arc::ptr_eq(
-            &agent.info,
-            &initial.collaboration.as_ref().unwrap().agents[0].info
-        ));
-        assert_eq!(agent.info.execution, ChildExecution::Idle);
-        assert!(matches!(
-            agent.session.as_ref().unwrap().phase,
-            SessionPhase::Running { .. }
-        ));
-        assert_eq!(
-            initial.collaboration.unwrap().agents[0]
-                .session
-                .as_ref()
-                .unwrap()
-                .phase,
-            SessionPhase::Idle
-        );
-        assert!(control.view(&child).collaboration.is_none());
-        child.cancel().await.unwrap();
-        let _ = turn.wait().await;
-        control.close(root.id()).await.unwrap();
-        assert!(control.view(&root).collaboration.is_none());
-        assert!(control.child_session(root.identity(), child.id()).is_err());
-    }
 }

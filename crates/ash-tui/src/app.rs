@@ -397,10 +397,15 @@ impl AppState {
             if let Some(collaboration) = &mut view.collaboration {
                 collaboration.agents.sort_by(|left, right| {
                     right
-                        .info
-                        .execution
-                        .is_active()
-                        .cmp(&left.info.execution.is_active())
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.phase.is_active())
+                        .cmp(
+                            &left
+                                .session
+                                .as_ref()
+                                .is_some_and(|session| session.phase.is_active()),
+                        )
                         .then_with(|| left.info.name.cmp(&right.info.name))
                 });
             }
@@ -426,11 +431,11 @@ impl AppState {
                     || view.collaboration.as_ref().is_some_and(|collaboration| {
                         collaboration.lifecycle == CollaborationLifecycle::Closing
                             || collaboration.agents.iter().any(|agent| {
-                                agent.info.execution.is_active()
-                                    || agent
-                                        .session
-                                        .as_ref()
-                                        .is_some_and(|session| session.phase.is_active())
+                                agent.session.as_ref().is_some_and(|session| {
+                                    session.phase.is_active()
+                                        || session.queued_turns > 0
+                                        || session.pending_results > 0
+                                })
                             })
                     })
             })
@@ -461,10 +466,14 @@ impl AppState {
         self.turn = TranscriptTurn::default();
         let mut plan = self.restore_session();
         if let Some(turn_id) = active {
-            if let Some(input) = self.input(turn_id).map(str::to_string) {
-                let draft = std::mem::take(&mut self.input);
+            if let Some(input) = self.input(turn_id).map(str::to_string).or_else(|| {
+                snapshot
+                    .current_input
+                    .as_ref()
+                    .filter(|input| input.id == turn_id)
+                    .map(|input| input.input.text())
+            }) {
                 plan = plan.merge(self.commit_input(turn_id, &input));
-                self.input = draft;
             } else {
                 self.track_turn(turn_id);
             }
@@ -684,7 +693,7 @@ fn handle_ui_event(
         UiEvent::Session { session_id, event } if state.session_id() == Some(session_id) => {
             if matches!(
                 event,
-                SessionEvent::Started(_)
+                SessionEvent::Started { .. }
                     | SessionEvent::StepCommitted { .. }
                     | SessionEvent::ToolFinished { .. }
                     | SessionEvent::Finished { .. }
@@ -779,7 +788,7 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
         SessionEvent::Retrying { turn_id } if state.displayed_turn_id() == Some(turn_id) => {
             (state.reset_response(), LoopAction::Continue)
         }
-        SessionEvent::Started(turn_id) => {
+        SessionEvent::Started { turn_id, input } => {
             if state
                 .conversation
                 .turns()
@@ -796,12 +805,11 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             }
             let already_tracked = state.displayed_turn_id() == Some(turn_id);
             let input_effect = if !already_tracked {
-                state
+                let text = state
                     .input(turn_id)
                     .map(str::to_string)
-                    .map_or(RenderPlan::None, |input| {
-                        state.commit_input(turn_id, &input)
-                    })
+                    .unwrap_or_else(|| input.text());
+                state.commit_input(turn_id, &text)
             } else {
                 RenderPlan::None
             };
@@ -1303,15 +1311,22 @@ fn finish_submission(
     match result {
         Ok(turn_id) => {
             state.refresh_view();
-            state.queue_input(turn_id, input.clone());
+            let settled = state
+                .conversation
+                .turns()
+                .iter()
+                .any(|turn| turn.id == turn_id);
+            if !settled {
+                state.queue_input(turn_id, input.clone());
+            }
             let (effect, action) = match policy {
-                SubmissionPolicy::Start => {
-                    let draft = std::mem::take(&mut state.input);
+                SubmissionPolicy::Start if !settled && state.displayed_turn_id().is_none() => {
                     let effect = state.commit_input(turn_id, &input);
-                    state.input = draft;
                     (effect, LoopAction::ResetTimers)
                 }
-                SubmissionPolicy::Queue => (RenderPlan::Redraw, LoopAction::Continue),
+                SubmissionPolicy::Start | SubmissionPolicy::Queue => {
+                    (RenderPlan::Redraw, LoopAction::Continue)
+                }
             };
             state.input.record_submission(&input);
             (effect, action)
@@ -1437,6 +1452,9 @@ mod tests {
             stats: ash_core::SessionStats::ZERO,
             last_turn: None,
             queued_turns: 0,
+            current_input: None,
+            pending_results: 0,
+            last_result: None,
             phase: ash_core::SessionPhase::Idle,
             context: None,
         }
@@ -1520,7 +1538,13 @@ mod tests {
         state.queue_input(id, "task".into());
         assert!(state.begin_cancellation());
         Arc::make_mut(&mut state.view.as_mut().unwrap().session).phase = SessionPhase::Idle;
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
         assert_eq!(state.suppressed_turn, Some(id));
         let blocks = state.blocks.pending().len();
         let (plan, _) = update_session(
@@ -1552,7 +1576,13 @@ mod tests {
             collaboration: None,
         });
         state.queue_input(id, "task".into());
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
         update_session(
             &mut state,
             SessionEvent::Text {
@@ -1641,7 +1671,13 @@ mod tests {
         let mut state = test_state();
         let turn_id = TurnId::new();
         state.queue_input(turn_id, "question".into());
-        update_session(&mut state, SessionEvent::Started(turn_id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id,
+                input: Arc::new("question".into()),
+            },
+        );
         let now = Instant::now();
         let mut schedule = RefreshSchedule::default();
         schedule.sync(false, state.needs_refresh(), now);
@@ -1962,35 +1998,35 @@ mod tests {
     }
 
     #[test]
-    fn child_execution_keeps_refreshing_after_the_root_finishes() {
+    fn child_work_keeps_refreshing_after_the_root_finishes() {
         let root = ash_core::SessionIdentity::root(SessionId::new());
         let mut state = test_state();
+        let mut child = snapshot(root.child());
+        child.pending_results = 1;
         let mut view = SessionView {
             session: Arc::new(snapshot(root)),
             collaboration: Some(ash_core::CollaborationView {
                 lifecycle: CollaborationLifecycle::Open,
                 agents: vec![ash_core::ChildView {
                     info: Arc::new(ash_core::ChildInfo {
-                        identity: root.child(),
+                        identity: child.identity,
                         name: "worker".into(),
                         profile: "default".into(),
-                        execution: ash_core::ChildExecution::Running,
-                        result: None,
                     }),
-                    session: None,
+                    session: Some(Arc::new(child)),
                 }],
             }),
         };
         state.view = Some(view.clone());
         assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
         assert!(state.needs_refresh());
-        // Execution remains active while the child turn is settled but its result is saving.
-        view.collaboration.as_mut().unwrap().agents[0].session =
-            Some(Arc::new(snapshot(root.child())));
-        state.view = Some(view.clone());
-        assert!(state.needs_refresh());
-        Arc::make_mut(&mut view.collaboration.as_mut().unwrap().agents[0].info).execution =
-            ash_core::ChildExecution::Idle;
+        Arc::make_mut(
+            view.collaboration.as_mut().unwrap().agents[0]
+                .session
+                .as_mut()
+                .unwrap(),
+        )
+        .pending_results = 0;
         state.view = Some(view);
         assert!(!state.needs_refresh());
     }
@@ -2011,8 +2047,6 @@ mod tests {
                             identity: identity.child(),
                             name: name.into(),
                             profile: "default".into(),
-                            execution: ash_core::ChildExecution::Idle,
-                            result: None,
                         }),
                         session: None,
                     }],
@@ -2043,7 +2077,13 @@ mod tests {
         let mut state = test_state();
         let id = TurnId::new();
         state.queue_input(id, "question".into());
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
         for event in [
             SessionEvent::Activity {
                 turn_id: id,
@@ -2061,11 +2101,70 @@ mod tests {
     }
 
     #[test]
+    fn automatic_result_start_and_recovery_preserve_the_composer_draft() {
+        let identity = ash_core::SessionIdentity::root(SessionId::new());
+        let id = TurnId::new();
+        let input = Arc::new(ash_core::SessionInput::ChildResult {
+            agent: "worker".into(),
+            result: ash_core::SessionOutput::from_result(
+                ash_core::DeliveryId {
+                    session: identity.child().id(),
+                    sequence: 1,
+                },
+                TurnId::new(),
+                &ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
+                Some("completed task"),
+            ),
+        });
+        let mut state = test_state();
+        state.input.set_text("next draft");
+        state.input.move_left();
+        let cursor = state.input.cursor();
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: input.clone(),
+            },
+        );
+        assert_eq!(state.input.text(), "next draft");
+        assert_eq!(state.input.cursor(), cursor);
+        assert_eq!(state.displayed_turn_id(), Some(id));
+        assert!(state.inputs.is_empty());
+
+        let mut snapshot = snapshot(identity);
+        snapshot.phase = SessionPhase::Running {
+            turn_id: id,
+            activity: Default::default(),
+        };
+        snapshot.current_input = Some(Arc::new(ash_core::AcceptedInput {
+            id,
+            input: (*input).clone(),
+        }));
+        let mut recovered = test_state();
+        recovered.input.set_text("next draft");
+        recovered.input.move_left();
+        recovered.recover_session(Conversation::new(), &snapshot);
+        assert_eq!(recovered.input.text(), "next draft");
+        assert_eq!(recovered.input.cursor(), cursor);
+        assert_eq!(recovered.displayed_turn_id(), Some(id));
+        let blocks = recovered.blocks.pending().len();
+        update_session(&mut recovered, SessionEvent::Started { turn_id: id, input });
+        assert_eq!(recovered.blocks.pending().len(), blocks);
+    }
+
+    #[test]
     fn recovering_settled_history_ignores_delayed_turn_events() {
         let mut state = test_state();
         let turn = settled_turn(TurnId::new(), "question");
         state.queue_input(turn.id, "question".into());
-        update_session(&mut state, SessionEvent::Started(turn.id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: turn.id,
+                input: Arc::new("question".into()),
+            },
+        );
         let mut conversation = Conversation::new();
         conversation.push(Arc::clone(&turn), None);
         state.recover_session(
@@ -2074,7 +2173,10 @@ mod tests {
         );
         assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
         for event in [
-            SessionEvent::Started(turn.id),
+            SessionEvent::Started {
+                turn_id: turn.id,
+                input: Arc::new("question".into()),
+            },
             SessionEvent::Finished {
                 turn: Arc::clone(&turn),
                 summary: None,
@@ -2107,7 +2209,13 @@ mod tests {
         let identity = ash_core::SessionIdentity::root(SessionId::new());
         let turn = settled_turn(TurnId::new(), "question");
         state.queue_input(turn.id, "question".into());
-        update_session(&mut state, SessionEvent::Started(turn.id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: turn.id,
+                input: Arc::new("question".into()),
+            },
+        );
         state.input.set_text("next draft");
         state.input.move_left();
         let cursor = state.input.cursor();
@@ -2140,7 +2248,7 @@ mod tests {
     fn settled_turn(id: TurnId, input: &str) -> Arc<ash_core::Turn> {
         Arc::new(ash_core::Turn {
             id,
-            input: Input::user(input),
+            input: Input::user(input).into(),
             steps: Vec::new(),
             result: ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
             stats: ash_core::TurnStats::default(),
@@ -2250,7 +2358,13 @@ mod tests {
             items: vec![ash_core::Item::Text("answer".to_string())],
         });
         state.queue_input(id, "question".to_string());
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
 
         let (plan, _) = update_session(
             &mut state,
@@ -2268,7 +2382,7 @@ mod tests {
 
         let turn = Arc::new(ash_core::Turn {
             id,
-            input: Input::user("question"),
+            input: Input::user("question").into(),
             steps: vec![step],
             result: ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
             stats: ash_core::TurnStats::default(),
@@ -2295,11 +2409,17 @@ mod tests {
         let mut state = test_state();
         let id = TurnId::new();
         state.queue_input(id, "question".to_string());
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
         let blocks = state.blocks.pending().len();
         let turn = Arc::new(ash_core::Turn {
             id,
-            input: Input::user("question"),
+            input: Input::user("question").into(),
             steps: vec![Arc::new(ash_core::Step {
                 items: vec![ash_core::Item::Text("answer".to_string())],
             })],
@@ -2326,7 +2446,13 @@ mod tests {
         state.conversation.push(Arc::clone(&old), None);
         let id = TurnId::new();
         state.queue_input(id, "new".to_string());
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
 
         let (plan, _) = update_session(
             &mut state,
@@ -2348,7 +2474,13 @@ mod tests {
         let mut state = test_state();
         let id = TurnId::new();
         state.queue_input(id, "do not retry".to_string());
-        update_session(&mut state, SessionEvent::Started(id));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
         update_session(
             &mut state,
             SessionEvent::StepCommitted {
@@ -2531,6 +2663,43 @@ mod tests {
         assert_eq!(state.input.text(), "next draft");
         assert_eq!(state.input(turn_id), Some("submitted"));
         assert!(state.submission.is_none());
+    }
+
+    #[test]
+    fn late_submission_confirmation_does_not_repeat_started_or_finished_inputs() {
+        for finished in [false, true] {
+            let (commands, _incoming) = tokio::sync::mpsc::channel(1);
+            let mut state = test_state();
+            state.submission = Some(
+                PendingSubmission::send(&commands, "submitted".into(), SubmissionPolicy::Start)
+                    .unwrap(),
+            );
+            let id = TurnId::new();
+            update_session(
+                &mut state,
+                SessionEvent::Started {
+                    turn_id: id,
+                    input: Arc::new("submitted".into()),
+                },
+            );
+            if finished {
+                update_session(
+                    &mut state,
+                    SessionEvent::Finished {
+                        turn: settled_turn(id, "submitted"),
+                        summary: None,
+                    },
+                );
+            }
+            state.input.set_text("next draft");
+            let blocks = state.blocks.pending().len();
+            let (_, action) = finish_submission(&mut state, Ok(id));
+            assert_eq!(action, LoopAction::Continue);
+            assert_eq!(state.blocks.pending().len(), blocks);
+            assert_eq!(state.input.text(), "next draft");
+            assert_eq!(state.displayed_turn_id(), (!finished).then_some(id));
+            assert_eq!(state.input(id), (!finished).then_some("submitted"));
+        }
     }
 
     #[test]

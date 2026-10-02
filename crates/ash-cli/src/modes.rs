@@ -156,99 +156,97 @@ async fn run_print(setup: Setup, prompt: Option<String>) -> Result<()> {
         prompt
     } else {
         let mut input = String::new();
-        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
-        stdin.read_line(&mut input).await?;
+        tokio::io::BufReader::new(tokio::io::stdin())
+            .read_line(&mut input)
+            .await?;
         input
     };
     let session = setup.control.runtime().start(&setup.config)?;
     let mut events = session.events();
-    let mut completion = Box::pin(session.submit(input).await?.wait());
-    let mut stdout = std::io::stdout();
-    let mut printed_steps = 0;
-
-    let completed = loop {
-        tokio::select! {
-            biased;
-            event = events.next() => match event {
-                Some(Ok(event)) => print_event(event, &mut stdout, &mut printed_steps)?,
-                Some(Err(error)) => tracing::warn!(%error, "session event receiver lagged"),
-                None => break completion.await?,
-            },
-            result = &mut completion => {
-                break result?;
+    let result = async {
+        let submission = session.submit(input).await?;
+        let completion = async {
+            let turn = submission.wait().await?;
+            setup.control.drain(&session).await?;
+            Ok::<_, anyhow::Error>(turn)
+        };
+        tokio::pin!(completion);
+        let mut stdout = std::io::stdout();
+        let mut printed = std::collections::HashMap::new();
+        let completed = loop {
+            tokio::select! {
+                biased;
+                event = events.next() => match event {
+                    Some(Ok(event)) => print_event(event, &mut stdout, &mut printed)?,
+                    Some(Err(error)) => tracing::warn!(%error, "session event receiver lagged"),
+                    None => break completion.await?,
+                },
+                result = &mut completion => break result?,
+            }
+        };
+        let history = session.history().await?;
+        for turn in history.conversation.turns() {
+            write_turn(turn, &mut stdout, printed.entry(turn.id).or_default())?;
+            if let TurnResult::Failed(error) = &turn.result {
+                anyhow::bail!("{error}");
             }
         }
-    };
-    write_turn(&completed, &mut stdout, &mut printed_steps)?;
-    println!();
-    print_usage(&completed);
-    finish_print(&setup.control, session.identity()).await
-}
-
-async fn finish_print(
-    control: &ash_collab::AgentControl,
-    identity: ash_core::SessionIdentity,
-) -> Result<()> {
-    let pending = control.pending(identity).await;
-    control.close(identity.id()).await?;
-    if let Some(notice) = ash_collab::pending_notice(&pending?) {
-        anyhow::bail!("Root turn ended before collaboration was collected.\nSnapshot at turn completion:\n{notice}\nAny running descendants were cancelled during shutdown.");
+        if let TurnResult::Failed(error) = &completed.result {
+            anyhow::bail!("{error}");
+        }
+        println!();
+        let stats = history.snapshot.stats;
+        eprintln!(
+            "[usage: {} in / {} out tokens, {} tools, {} ms]",
+            stats.usage.input_tokens,
+            stats.usage.output_tokens,
+            stats.completed_tool_calls,
+            stats.usage.generation_ms
+        );
+        Ok(())
     }
-    Ok(())
-}
-
-/// Print the completed turn's token usage to stderr, mirroring the tool
-/// diagnostics already shown there. Useful when diagnosing a run.
-fn print_usage(turn: &ash_core::Turn) {
-    let stats = turn.stats;
-    eprintln!(
-        "[usage: {} in / {} out tokens, {} tools, {} ms]",
-        stats.input_tokens,
-        stats.output_tokens,
-        turn.completed_tool_calls(),
-        stats.generation_ms,
-    );
+    .await;
+    let closed = match session.close().await {
+        Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    let children_closed = setup.control.close(session.id()).await.map_err(Into::into);
+    result.and(closed).and(children_closed)
 }
 
 fn print_event(
     event: SessionEvent,
     output: &mut impl Write,
-    printed_steps: &mut usize,
+    printed: &mut std::collections::HashMap<TurnId, usize>,
 ) -> std::io::Result<()> {
     match event {
-        SessionEvent::StepCommitted { step, index, .. } if index == *printed_steps => {
-            write_step(&step, output)?;
-            *printed_steps += 1;
-        }
-        SessionEvent::ToolStarted {
-            name, arguments, ..
+        SessionEvent::StepCommitted {
+            turn_id,
+            step,
+            index,
         } => {
-            let target = if name == "receive" {
-                arguments
-                    .get("agent")
-                    .and_then(|value| value.as_str())
-                    .map(|name| format!(" waiting for agent={name}"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            eprintln!("{}", format!("[tool: {name}]{target}").cyan());
+            let count = printed.entry(turn_id).or_default();
+            if index == *count {
+                write_step(&step, output)?;
+                *count += 1;
+            }
+        }
+        SessionEvent::ToolStarted { name, .. } => {
+            eprintln!("{}", format!("[tool: {name}]").cyan());
         }
         SessionEvent::ToolFinished {
             result: Err(error), ..
-        } => eprintln!("{}", format!("[error: {error}]").red()),
+        } => {
+            eprintln!("{}", format!("[error: {error}]").red());
+        }
         SessionEvent::Finished { turn, .. } => {
-            write_turn(&turn, output, printed_steps)?;
-            match &turn.result {
-                TurnResult::Failed(error) => {
-                    eprintln!("{}", format!("[error: {error}]").red());
-                }
-                TurnResult::Stopped(_) | TurnResult::Cancelled | TurnResult::Truncated => {}
-            }
+            write_turn(&turn, output, printed.entry(turn.id).or_default())?;
         }
         SessionEvent::Discarded {
             error: Some(error), ..
-        } => eprintln!("{}", format!("[error: {error}]").red()),
+        } => {
+            eprintln!("{}", format!("[error: {error}]").red());
+        }
         _ => {}
     }
     Ok(())
@@ -325,18 +323,7 @@ impl InteractiveController {
             tokio::select! {
                 event = events.next() => match event {
                     Some(Ok(event)) => {
-                        let finished = matches!(&event, SessionEvent::Finished { .. });
                         self.send_ui_event(UiEvent::Session { session_id: self.session.id(), event }).await;
-                        if finished {
-                            match self.control.pending(self.session.identity()).await {
-                                Ok(pending) => {
-                                    if let Some(notice) = ash_collab::pending_notice(&pending) {
-                                        self.send_ui_event(UiEvent::Warning(notice)).await;
-                                    }
-                                }
-                                Err(error) => self.send_ui_event(UiEvent::Warning(format!("Cannot inspect collaboration: {error}"))).await,
-                            }
-                        }
                     }
                     Some(Err(error)) => {
                         tracing::warn!(%error, "session event receiver lagged");
@@ -351,19 +338,23 @@ impl InteractiveController {
                     let Some(command) = command else { break };
                     let change = match command {
                         UiCommand::Submit { input, reply } => {
-                            let result = match self.session.try_submit(input.clone()) {
-                                Ok(turn) => {
-                                    let turn_id = turn.id();
-                                    self.record_input(&input).await;
-                                    Ok(turn_id)
+                            let session = self.session.clone();
+                            let history = self.history_store.clone();
+                            let events = self.event_tx.clone();
+                            tokio::spawn(async move {
+                                let result = session.submit(input.clone()).await.map(|submission| submission.id()).map_err(Into::into);
+                                let accepted = result.is_ok();
+                                let _ = reply.send(result);
+                                if accepted {
+                                    if let Err(error) = history.append(&input).await {
+                                        let _ = events.send(UiEvent::Warning(format!("Cannot record input history: {error}"))).await;
+                                    }
                                 }
-                                Err(error) => Err(error.into()),
-                            };
-                            let _ = reply.send(result);
+                            });
                             None
                         }
                         UiCommand::Cancel => {
-                            if let Err(error) = self.session.cancel().await {
+                            if let Err(error) = self.session.cancel_current().await {
                                 self.send_ui_event(UiEvent::CommandFailed(error.to_string())).await;
                             }
                             None
@@ -383,7 +374,7 @@ impl InteractiveController {
                         UiCommand::ResumeSession(id) => Some(self.resume_session(id).await),
                         UiCommand::ForkSession(id) => Some(self.fork_session(Some(id)).await),
                         UiCommand::Exit => {
-                            let _ = self.session.cancel().await;
+                            let _ = self.session.close().await;
                             if let Err(error) = self.control.close(self.session.id()).await {
                                 tracing::warn!(%error, "cannot close collaboration");
                             }
@@ -393,8 +384,12 @@ impl InteractiveController {
                     if let Some(change) = change {
                         match change {
                             Ok(change) => {
+                                let next_events = change.session.events();
                                 self.adopt_session(change).await;
-                                events = self.session.events();
+                                events = next_events;
+                                if let Ok(history) = self.session.history().await {
+                                    self.send_ui_event(UiEvent::SessionRecovered(history)).await;
+                                }
                             }
                             Err(error) => self.send_ui_event(UiEvent::CommandFailed(error)).await,
                         }
@@ -437,20 +432,14 @@ impl InteractiveController {
         }
     }
 
-    async fn record_input(&self, input: &str) {
-        if let Err(error) = self.history_store.append(input).await {
-            tracing::warn!(%error, "failed to persist input history");
-        }
+    async fn send_ui_event(&self, event: UiEvent) {
+        let _ = self.event_tx.send(event).await;
     }
 
     fn view_source(&self) -> ViewSource {
         let control = self.control.clone();
         let session = self.session.clone();
         ViewSource::new(move || control.view(&session))
-    }
-
-    async fn send_ui_event(&self, event: UiEvent) {
-        let _ = self.event_tx.send(event).await;
     }
 
     async fn refresh_model(&mut self) -> Result<()> {
@@ -484,6 +473,9 @@ impl InteractiveController {
     }
 
     async fn adopt_session(&mut self, change: SessionChange) {
+        if let Err(error) = self.session.close().await {
+            tracing::warn!(%error, "cannot close previous session");
+        }
         if let Err(error) = self.control.close(self.session.id()).await {
             self.send_ui_event(UiEvent::Warning(format!(
                 "Cannot close previous collaboration: {error}"
@@ -552,10 +544,6 @@ impl InteractiveController {
             .await
             .map_err(|error| format!("Failed to restore chat: {error}"))?
             .conversation;
-        self.control
-            .restore(session.identity())
-            .await
-            .map_err(|error| format!("Failed to restore collaboration: {error}"))?;
         Ok(SessionChange {
             session,
             conversation,
@@ -674,46 +662,6 @@ mod tests {
         assert!(other.resume(id).await.unwrap().is_none());
     }
 
-    fn print_test_control(
-        running: bool,
-    ) -> (
-        tempfile::TempDir,
-        ash_collab::AgentControl,
-        ash_core::SessionIdentity,
-    ) {
-        struct Model(bool);
-        impl ash_core::ModelClient for Model {
-            fn stream(
-                &self,
-                _: ash_core::ModelRequest,
-            ) -> Result<ash_core::ModelStream, ash_core::ProtocolError> {
-                if self.0 {
-                    Ok(Box::pin(futures::stream::pending()))
-                } else {
-                    Ok(Box::pin(futures::stream::iter([
-                        Ok(ash_core::ModelEvent::Text("child finished".into())),
-                        Ok(ash_core::ModelEvent::Stop(ash_core::StopReason::EndTurn)),
-                    ])))
-                }
-            }
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(
-            std::sync::Arc::new(Model(running)),
-            directory.path(),
-            initialize,
-        );
-        let definition = Agent::new(ModelId::new("test"), Vec::new())
-            .with_profile(Profile::builtin("default").unwrap())
-            .unwrap();
-        let control = ash_collab::AgentControl::new(runtime, vec![definition.config()]).unwrap();
-        (
-            directory,
-            control,
-            ash_core::SessionIdentity::root(SessionId::new()),
-        )
-    }
-
     #[tokio::test]
     async fn failed_session_selection_preserves_the_current_turn() {
         struct Pending;
@@ -739,8 +687,8 @@ mod tests {
         .unwrap();
         let session = runtime.start(&agent.config()).unwrap();
         let id = session.id();
-        let mut turn = session.submit("working").await.unwrap();
-        turn.wait_started().await.unwrap();
+        let turn = session.submit("working").await.unwrap();
+        session.history().await.unwrap();
         let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
         let (_commands, command_rx) = tokio::sync::mpsc::channel(8);
         let controller = InteractiveController {
@@ -757,11 +705,8 @@ mod tests {
         assert!(controller.fork_session(None).await.is_err());
         assert_eq!(controller.session.id(), id);
         assert!(events.try_recv().is_err());
-        turn.cancellation_token().cancel();
-        assert!(matches!(
-            turn.wait().await,
-            Err(ash_core::AshError::Cancelled)
-        ));
+        turn.cancel();
+        assert_eq!(turn.wait().await.unwrap().result, TurnResult::Cancelled);
     }
 
     #[tokio::test]
@@ -840,73 +785,6 @@ mod tests {
         );
         change.session.close().await.unwrap();
         controller.session.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn print_exit_requires_receipt_and_always_closes_running_descendants() {
-        for state in ["running", "unread", "received"] {
-            let (_directory, control, root) = print_test_control(state == "running");
-            let context = ash_core::ToolContext {
-                identity: root,
-                cancellation: ash_core::CancellationToken::new(),
-                deadline: None,
-            };
-            let created = control
-                .create(
-                    context.clone(),
-                    ash_collab::AgentArgs {
-                        profile: "default".into(),
-                        prompt: Some("do work".into()),
-                    },
-                )
-                .await
-                .unwrap();
-            let child = created.info.id;
-            let args = ash_collab::WaitArgs { agent_id: child };
-            if state != "running" {
-                control.wait(context.clone(), args.clone()).await.unwrap();
-            }
-            if state == "received" {
-                let parent = control
-                    .runtime()
-                    .initialize(&Agent::new(ModelId::new("test"), Vec::new()).config(), root)
-                    .unwrap();
-                let wait = parent
-                    .tools()
-                    .iter()
-                    .find(|tool| tool.name() == "receive")
-                    .unwrap();
-                let args = serde_json::json!({"agent":created.info.agent});
-                let output = wait.execute(context.clone(), args.clone()).await.unwrap();
-                wait.committed(context, &args, &output).await.unwrap();
-            }
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                finish_print(&control, root),
-            )
-            .await
-            .unwrap();
-            if state == "received" {
-                assert!(result.is_ok());
-            } else {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains(&child.to_string()));
-                assert!(error.contains(state));
-                assert!(error.contains("before collaboration was collected"));
-            }
-            assert!(control
-                .pending(root)
-                .await
-                .unwrap()
-                .iter()
-                .all(|work| work.state != ash_collab::PendingState::Running));
-        }
-    }
-
-    #[tokio::test]
-    async fn print_exit_without_delegation_does_not_require_wait() {
-        let (_directory, control, root) = print_test_control(false);
-        assert!(finish_print(&control, root).await.is_ok());
     }
 
     #[test]
@@ -1058,9 +936,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(names(&requests[1]), names(&requests[2]));
-            for name in [
-                "read", "skill", "agent", "message", "receive", "list", "remove",
-            ] {
+            for name in ["read", "skill", "agent", "message", "list", "remove"] {
                 assert!(
                     requests[1].tools.iter().any(|tool| tool.name == name),
                     "missing {name}"
@@ -1092,7 +968,7 @@ mod tests {
             items: vec![Item::Text("final".into())],
         });
         let mut output = Vec::new();
-        let mut printed = 0;
+        let mut printed = std::collections::HashMap::new();
         print_event(
             SessionEvent::Text {
                 turn_id: id,
@@ -1121,7 +997,7 @@ mod tests {
         .unwrap();
         let turn = Arc::new(Turn {
             id,
-            input: Input::user("question"),
+            input: Input::user("question").into(),
             steps: vec![
                 step,
                 Arc::new(Step {
@@ -1140,8 +1016,22 @@ mod tests {
             &mut printed,
         )
         .unwrap();
-        write_turn(&turn, &mut output, &mut printed).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "final tail");
-        assert_eq!(printed, 2);
+        write_turn(&turn, &mut output, printed.entry(turn.id).or_default()).unwrap();
+        assert_eq!(printed.get(&turn.id), Some(&2));
+        let followup = TurnId::new();
+        print_event(
+            SessionEvent::StepCommitted {
+                turn_id: followup,
+                index: 0,
+                step: Arc::new(Step {
+                    items: vec![Item::Text(" followup".into())],
+                }),
+            },
+            &mut output,
+            &mut printed,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "final tail followup");
+        assert_eq!(printed.get(&followup), Some(&1));
     }
 }

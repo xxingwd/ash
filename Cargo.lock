@@ -162,7 +162,6 @@ version = "0.1.0"
 dependencies = [
  "ash-agent",
  "ash-core",
- "async-trait",
  "fake",
  "futures",
  "insta",

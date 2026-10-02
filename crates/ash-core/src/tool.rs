@@ -83,19 +83,10 @@ impl RepositoryInstruction {
     }
 }
 
-/// Durable acknowledgement selected by a tool, independent of its display text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ToolReceipt {
-    pub id: String,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolOutput {
     pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<ToolReceipt>,
     pub attachments: Vec<Content>,
     #[serde(skip)]
     pub installed_tools: Vec<String>,
@@ -149,14 +140,6 @@ pub trait Tool: Send + Sync {
         }
     }
     fn parameters_schema(&self) -> serde_json::Value;
-    async fn committed(
-        &self,
-        _ctx: ToolContext,
-        _args: &serde_json::Value,
-        _output: &ToolOutput,
-    ) -> Result<(), ToolError> {
-        Ok(())
-    }
     async fn execute(
         &self,
         ctx: ToolContext,
@@ -181,14 +164,6 @@ struct InstructedTool {
 
 #[async_trait::async_trait]
 impl Tool for InstructedTool {
-    async fn committed(
-        &self,
-        ctx: ToolContext,
-        args: &serde_json::Value,
-        output: &ToolOutput,
-    ) -> Result<(), ToolError> {
-        self.tool.committed(ctx, args, output).await
-    }
     fn name(&self) -> &str {
         self.tool.name()
     }
@@ -392,26 +367,6 @@ mod tests {
         assert!(restored.installed_tools.is_empty());
         record["installed_tools"] = serde_json::json!(["edit"]);
         assert!(serde_json::from_value::<ToolOutput>(record).is_err());
-    }
-
-    #[test]
-    fn tool_outputs_serialize_receipts_only_when_present() {
-        let record = serde_json::json!({ "text": "done", "attachments": [] });
-        let mut output: ToolOutput = serde_json::from_value(record.clone()).unwrap();
-        assert!(output.receipt.is_none());
-        assert_eq!(serde_json::to_value(&output).unwrap(), record);
-        output.receipt = Some(ToolReceipt {
-            id: "receipt-1".into(),
-        });
-        insta::assert_json_snapshot!(output, @r#"
-        {
-          "text": "done",
-          "receipt": {
-            "id": "receipt-1"
-          },
-          "attachments": []
-        }
-        "#);
     }
 
     #[tokio::test]

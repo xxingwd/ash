@@ -83,7 +83,7 @@ fn tool_spec(name: &str) -> ToolSpec {
             args.get("profile")
                 .map_or_else(|| "default".into(), |_| string_argument(args, "profile"))
         }),
-        "message" | "list" | "receive" | "remove" => {
+        "message" | "list" | "remove" => {
             ToolSpec::new(GENERIC_EXPANDABLE, |args| string_argument(args, "agent"))
         }
         _ => ToolSpec::new(GENERIC_PREVIEW, |_| String::new()),
@@ -270,17 +270,17 @@ mod tests {
             ("agent".into(), "default".into())
         );
         assert_eq!(
-            tool_call_summary("receive", &json!({"agent":"Aaliyah"})),
-            ("receive".into(), "Aaliyah".into())
+            tool_call_summary("message", &json!({"agent":"Aaliyah"})),
+            ("message".into(), "Aaliyah".into())
         );
         assert_eq!(
             grouped_tool_summary(
-                "receive",
+                "message",
                 &["Aaliyah".into(), "Aaron".into(), "Aaliyah".into()]
             ),
-            ("receive".into(), "Aaliyah, Aaron".into())
+            ("message".into(), "Aaliyah, Aaron".into())
         );
-        for name in ["list", "receive", "remove"] {
+        for name in ["list", "message", "remove"] {
             assert_eq!(
                 tool_call_summary(name, &json!({"agent":"Aaron"})),
                 (name.into(), "Aaron".into())
@@ -388,12 +388,12 @@ mod tests {
         for name in ["grep", "glob", "webfetch"] {
             assert_eq!(tool_display_for(name), GENERIC_SUMMARY, "{name}");
         }
-        for name in ["skill", "agent", "message", "receive", "list", "remove"] {
+        for name in ["skill", "agent", "message", "list", "remove"] {
             assert_eq!(tool_display_for(name), GENERIC_EXPANDABLE, "{name}");
         }
         assert_eq!(tool_display_for("custom_tool"), GENERIC_PREVIEW);
         assert_eq!(tool_display_for_result("read", true), GENERIC_PREVIEW);
-        assert_eq!(tool_display_for_result("receive", true), GENERIC_PREVIEW);
+        assert_eq!(tool_display_for_result("message", true), GENERIC_PREVIEW);
         assert_eq!(
             tool_display_for_result("bash", true),
             tool_display_for("bash")

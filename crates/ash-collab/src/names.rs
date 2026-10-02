@@ -48,12 +48,6 @@ pub(crate) struct MessageArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ReceiveArgs {
-    pub agent: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RemoveArgs {
     pub agent: String,
 }
@@ -75,12 +69,6 @@ impl Tree {
                     "unknown agent: {name}; use list to inspect available agents"
                 ))
             })
-    }
-
-    pub(crate) fn agent_name(&self, id: SessionId) -> &str {
-        self.nodes
-            .get(&id)
-            .map_or("root", |node| node.name.as_str())
     }
 }
 

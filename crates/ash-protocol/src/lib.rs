@@ -163,14 +163,16 @@ impl ModelClient for HttpAdapter {
     }
 }
 
-pub(crate) fn context_turns(
-    context: &ModelContext,
-) -> impl Iterator<Item = (&Input, &[Arc<Step>])> {
+pub(crate) fn context_turns(context: &ModelContext) -> impl Iterator<Item = (Input, &[Arc<Step>])> {
     context
         .turns()
         .iter()
-        .map(|turn| (&turn.input, turn.steps.as_slice()))
-        .chain(context.current())
+        .map(|turn| (turn.input.input(), turn.steps.as_slice()))
+        .chain(
+            context
+                .current()
+                .map(|(input, steps)| (input.clone(), steps)),
+        )
 }
 
 #[cfg(test)]

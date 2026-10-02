@@ -24,12 +24,6 @@ pub struct MessageArgs {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WaitArgs {
-    pub agent_id: SessionId,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListArgs {
@@ -50,8 +44,8 @@ pub struct AgentInfo {
     pub parent: Option<String>,
     pub profile: String,
     pub state: &'static str,
-    pub unread: bool,
-    pub started: bool,
+    pub queued: usize,
+    pub pending_results: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,29 +60,12 @@ pub struct CreatedAgent {
 #[derive(Debug, Serialize)]
 pub struct MessageAccepted {
     pub agent: String,
-    pub action: &'static str,
-    pub message_id: String,
+    pub input_id: ash_core::TurnId,
 }
 
 #[derive(Debug, Serialize)]
 pub struct RemovedAgent {
     pub agent: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Received {
-    pub agent: String,
-    pub result: Option<ReceivedMessage>,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ReceivedMessage {
-    pub message_id: String,
-    pub sender: String,
-    pub source: crate::MessageSource,
-    pub message: String,
-    pub status: ash_core::ExecutionStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,13 +76,5 @@ pub enum Listing {
         agent: String,
         parent: Option<String>,
         agents: Vec<AgentInfo>,
-        pending: Vec<NamedPendingWork>,
     },
-}
-
-#[derive(Debug, Serialize)]
-pub struct NamedPendingWork {
-    pub owner: String,
-    pub agent: String,
-    pub state: crate::PendingState,
 }

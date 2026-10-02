@@ -7,7 +7,10 @@ use crate::{Step, ToolCallId, Turn, TurnId, TurnStats};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
-    Started(TurnId),
+    Started {
+        turn_id: TurnId,
+        input: Arc<crate::SessionInput>,
+    },
     Retrying {
         turn_id: TurnId,
     },

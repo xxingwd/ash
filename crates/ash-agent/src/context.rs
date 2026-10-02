@@ -20,7 +20,7 @@ pub fn estimate_request_tokens(
     let history_bytes = context
         .turns()
         .iter()
-        .map(|turn| input_bytes(&turn.input).saturating_add(steps_bytes(&turn.steps)))
+        .map(|turn| input_bytes(&turn.input.input()).saturating_add(steps_bytes(&turn.steps)))
         .chain(
             context
                 .current()

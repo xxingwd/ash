@@ -15,6 +15,9 @@ pub struct SessionSnapshot {
     pub stats: SessionStats,
     pub last_turn: Option<TurnId>,
     pub queued_turns: usize,
+    pub current_input: Option<Arc<crate::AcceptedInput>>,
+    pub pending_results: usize,
+    pub last_result: Option<ExecutionStatus>,
     pub phase: SessionPhase,
     pub context: Option<ContextUsage>,
 }
@@ -110,14 +113,6 @@ pub struct ChildInfo {
     pub identity: SessionIdentity,
     pub name: String,
     pub profile: String,
-    pub execution: ChildExecution,
-    pub result: Option<ChildResult>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ChildResult {
-    pub status: ExecutionStatus,
-    pub unread: bool,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -130,16 +125,15 @@ pub enum ExecutionStatus {
     Interrupted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChildExecution {
-    Idle,
-    Running,
-    Replacing,
-}
-
-impl ChildExecution {
-    #[must_use]
-    pub const fn is_active(self) -> bool {
-        matches!(self, Self::Running | Self::Replacing)
+impl From<&crate::TurnResult> for ExecutionStatus {
+    fn from(result: &crate::TurnResult) -> Self {
+        match result {
+            crate::TurnResult::Stopped(crate::StopReason::MaxTokens)
+            | crate::TurnResult::Truncated => Self::Truncated,
+            crate::TurnResult::Stopped(_) => Self::Stopped,
+            crate::TurnResult::Failed(_) => Self::Failed,
+            crate::TurnResult::Cancelled => Self::Cancelled,
+            crate::TurnResult::Interrupted => Self::Interrupted,
+        }
     }
 }

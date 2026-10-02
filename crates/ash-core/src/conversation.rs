@@ -169,6 +169,7 @@ impl From<&Turn> for SessionStats {
 pub enum TurnResult {
     Stopped(StopReason),
     Cancelled,
+    Interrupted,
     Truncated,
     Failed(String),
 }
@@ -177,7 +178,7 @@ pub enum TurnResult {
 #[serde(deny_unknown_fields)]
 pub struct Turn {
     pub id: TurnId,
-    pub input: Input,
+    pub input: crate::SessionInput,
     pub steps: Vec<Arc<Step>>,
     pub result: TurnResult,
     pub stats: TurnStats,
@@ -380,7 +381,7 @@ impl Conversation {
                 prefix.push(Arc::clone(turn), None);
             }
         }
-        Some((prefix, self.turns[index].input.clone()))
+        Some((prefix, self.turns[index].input.input()))
     }
 }
 
@@ -431,7 +432,7 @@ mod tests {
     fn turn(id: u128, input: &str) -> Arc<Turn> {
         Arc::new(Turn {
             id: TurnId::from_u128(id),
-            input: Input::user(input),
+            input: Input::user(input).into(),
             steps: Vec::new(),
             result: TurnResult::Stopped(StopReason::EndTurn),
             stats: TurnStats::default(),
@@ -503,7 +504,7 @@ mod tests {
 
         assert_eq!(prefix.turns(), &[third]);
         assert_eq!(prefix.summary(), Some("summary"));
-        assert_eq!(input, fourth.input);
+        assert_eq!(input, fourth.input.input());
     }
 
     #[test]
@@ -570,7 +571,7 @@ mod tests {
         conversation.push(
             Arc::new(Turn {
                 id: TurnId::from_u128(1),
-                input: Input::user("run"),
+                input: Input::user("run").into(),
                 steps: vec![Arc::new(Step {
                     items: vec![Item::ToolCall(ToolCall {
                         id: ToolCallId::from_provider("call"),
