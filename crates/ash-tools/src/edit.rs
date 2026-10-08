@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{borrow::Cow, ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
 use ash_core::{define_tool, CancellationToken, Tool, ToolError, ToolOutput};
 use schemars::JsonSchema;
@@ -24,6 +24,11 @@ struct EditArgs {
     /// Non-overlapping replacements matched against the original file, not incrementally.
     /// Merge overlapping changes into one replacement.
     edits: Vec<Replacement>,
+}
+
+struct EditMatch {
+    range: Range<usize>,
+    edit_index: usize,
 }
 
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
@@ -81,11 +86,7 @@ async fn edit_file(
         let original = String::from_utf8(raw).map_err(|error| {
             ToolError::Execution(format!("cannot read file: {}", error.utf8_error()))
         })?;
-        let (bom, content) = original
-            .strip_prefix('\u{feff}')
-            .map_or(("", original.as_str()), |content| ("\u{feff}", content));
-        let edited = apply_edits(content, &edits)?;
-        let content = format!("{bom}{edited}");
+        let content = apply_edits(&original, &edits)?;
 
         if original == content {
             return Err(ToolError::Execution(
@@ -103,8 +104,12 @@ async fn edit_file(
     .await
 }
 
-fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn apply_edits(content: &str, edits: &[Replacement]) -> Result<String, ToolError> {
@@ -114,7 +119,10 @@ fn apply_edits(content: &str, edits: &[Replacement]) -> Result<String, ToolError
         ));
     }
 
-    let (normalized, boundaries) = normalize_with_boundaries(content);
+    let (bom, content) = content
+        .strip_prefix('\u{feff}')
+        .map_or(("", content), |content| ("\u{feff}", content));
+    let normalized = normalize_newlines(content);
     let mut matches = Vec::with_capacity(edits.len());
     for (index, edit) in edits.iter().enumerate() {
         let old_text = normalize_newlines(&edit.old_text);
@@ -129,40 +137,74 @@ fn apply_edits(content: &str, edits: &[Replacement]) -> Result<String, ToolError
                 "edits[{index}] does not change the file"
             )));
         }
-        let occurrences = normalized
-            .match_indices(&old_text)
-            .map(|(start, _)| start)
-            .collect::<Vec<_>>();
-        if occurrences.len() > 1 {
+        let mut occurrences = normalized.match_indices(old_text.as_ref());
+        let (start, _) = occurrences
+            .next()
+            .ok_or_else(|| ToolError::Execution(format!("edits[{index}].oldText was not found")))?;
+        let count = 1 + occurrences.count();
+        if count > 1 {
             return Err(ToolError::Execution(format!(
                 "edits[{index}].oldText matches {} locations; include more context",
-                occurrences.len()
+                count
             )));
         }
-        let start = occurrences
-            .first()
-            .copied()
-            .ok_or_else(|| ToolError::Execution(format!("edits[{index}].oldText was not found")))?;
-        matches.push((start, start + old_text.len(), index));
+        matches.push(EditMatch {
+            range: start..start + old_text.len(),
+            edit_index: index,
+        });
     }
+    drop(normalized);
 
-    matches.sort_unstable_by_key(|(start, _, _)| *start);
-    if matches.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+    matches.sort_unstable_by_key(|matched| matched.range.start);
+    if matches
+        .windows(2)
+        .any(|pair| pair[1].range.start < pair[0].range.end)
+    {
         return Err(ToolError::Execution(
             "edits contain overlapping oldText regions; merge them into one replacement".into(),
         ));
     }
 
-    let mut result = content.to_string();
-    for (start, end, index) in matches.into_iter().rev() {
-        let start = boundaries[start];
-        let end = boundaries[end];
-        let line_ending = replacement_line_ending(content, start, end);
-        let replacement = normalize_newlines(&edits[index].new_text);
-        let replacement = replacement.replace('\n', line_ending);
-        result.replace_range(start..end, &replacement);
+    restore_offsets(content, &mut matches);
+    let mut result = String::with_capacity(bom.len() + content.len());
+    result.push_str(bom);
+    let mut cursor = 0;
+    for EditMatch { range, edit_index } in matches {
+        result.push_str(&content[cursor..range.start]);
+        let line_ending = replacement_line_ending(content, range.start, range.end);
+        let replacement = normalize_newlines(&edits[edit_index].new_text);
+        if line_ending == "\n" {
+            result.push_str(&replacement);
+        } else {
+            result.push_str(&replacement.replace('\n', line_ending));
+        }
+        cursor = range.end;
     }
+    result.push_str(&content[cursor..]);
     Ok(result)
+}
+
+fn restore_offsets(content: &str, matches: &mut [EditMatch]) {
+    let mut crlf_positions = content
+        .match_indices("\r\n")
+        .enumerate()
+        .map(|(removed, (offset, _))| offset - removed)
+        .peekable();
+    let mut removed = 0;
+    // Match boundaries are sorted. Count collapsed CRLF bytes only up to each
+    // boundary instead of storing an original offset for every file byte.
+    for matched in matches {
+        for offset in [&mut matched.range.start, &mut matched.range.end] {
+            while crlf_positions
+                .peek()
+                .is_some_and(|position| *position < *offset)
+            {
+                crlf_positions.next();
+                removed += 1;
+            }
+            *offset += removed;
+        }
+    }
 }
 
 fn replacement_line_ending(content: &str, start: usize, end: usize) -> &'static str {
@@ -196,31 +238,6 @@ fn replacement_line_ending(content: &str, start: usize, end: usize) -> &'static 
             })
         })
         .unwrap_or("\n")
-}
-
-fn normalize_with_boundaries(content: &str) -> (String, Vec<usize>) {
-    let bytes = content.as_bytes();
-    let mut normalized = Vec::with_capacity(bytes.len());
-    let mut boundaries = Vec::with_capacity(bytes.len() + 1);
-    boundaries.push(0);
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        index += 1;
-        if byte == b'\r' {
-            if bytes.get(index) == Some(&b'\n') {
-                index += 1;
-            }
-            normalized.push(b'\n');
-        } else {
-            normalized.push(byte);
-        }
-        boundaries.push(index);
-    }
-    (
-        String::from_utf8(normalized).expect("normalized UTF-8"),
-        boundaries,
-    )
 }
 
 #[cfg(test)]
@@ -293,6 +310,33 @@ mod tests {
         let edited = apply_edits("甲\r\n乙\n丙", &[replacement("乙", "新")]).unwrap();
 
         assert_eq!(edited, "甲\r\n新\n丙");
+    }
+
+    #[test]
+    fn applies_adjacent_edits_in_any_order_with_mixed_line_endings() {
+        let edited = apply_edits(
+            "甲\r\n乙\r\n丙\r丁\n尾",
+            &[
+                replacement("丁\n", "四\n"),
+                replacement("乙\n", "二\n"),
+                replacement("丙\n", "三\n"),
+                replacement("甲\n", "一\n"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(edited, "一\r\n二\r\n三\r四\n尾");
+    }
+
+    #[test]
+    fn preserves_bom_when_replacing_the_first_and_last_blocks() {
+        let edited = apply_edits(
+            "\u{feff}甲\r\n乙\r\n丙",
+            &[replacement("丙", ""), replacement("甲\n", "首\n")],
+        )
+        .unwrap();
+
+        assert_eq!(edited, "\u{feff}首\r\n乙\r\n");
     }
 
     #[tokio::test]
@@ -386,8 +430,8 @@ mod tests {
     #[tokio::test]
     async fn large_edits_succeed() {
         let root = tempfile::tempdir().unwrap();
-        let content = format!("needle\n{}", "x".repeat(64 * 1024));
-        std::fs::write(root.path().join("large.txt"), content).unwrap();
+        let content = format!("needle\n{}", "x".repeat(10 * 1024 * 1024));
+        std::fs::write(root.path().join("large.txt"), &content).unwrap();
 
         let result = edit_file(
             &Workspace::new(root.path()).unwrap(),
@@ -400,9 +444,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(result, root.path().join("large.txt"));
-        assert!(std::fs::read_to_string(root.path().join("large.txt"))
-            .unwrap()
-            .starts_with("changed\n"));
+        let edited = std::fs::read_to_string(root.path().join("large.txt")).unwrap();
+        assert_eq!(edited, format!("changed\n{}", &content[7..]));
     }
 
     #[cfg(unix)]
