@@ -4,7 +4,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::RepositoryInstruction;
+use ash_core::RepositoryInstruction;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{path}: {source}")]
+struct InstructionReadError {
+    path: PathBuf,
+    #[source]
+    source: std::io::Error,
+}
 
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
 
@@ -26,28 +34,38 @@ pub fn project_directories(directory: &Path) -> Vec<PathBuf> {
 
 pub fn read_instruction(directory: &Path) -> std::io::Result<Option<RepositoryInstruction>> {
     let path = directory.join("AGENTS.md");
+    let with_path = |source: std::io::Error| {
+        std::io::Error::new(
+            source.kind(),
+            InstructionReadError {
+                path: path.clone(),
+                source,
+            },
+        )
+    };
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => return Err(with_path(error)),
     };
     let mut bytes = Vec::new();
     file.take((MAX_INSTRUCTION_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(&with_path)?;
     let truncated = bytes.len() > MAX_INSTRUCTION_BYTES;
     bytes.truncate(MAX_INSTRUCTION_BYTES);
     if let Err(error) = std::str::from_utf8(&bytes) {
         if truncated && error.error_len().is_none() {
             bytes.truncate(error.valid_up_to());
         } else {
-            return Err(std::io::Error::new(
+            return Err(with_path(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("{}: {error}", path.display()),
-            ));
+                error,
+            )));
         }
     }
     let content = String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        .map_err(|error| with_path(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
     Ok(Some(RepositoryInstruction {
         path,
         scope: directory.to_path_buf(),
@@ -66,6 +84,22 @@ pub fn read_instruction(directory: &Path) -> std::io::Result<Option<RepositoryIn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_errors_include_the_instruction_path_and_preserve_the_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("AGENTS.md");
+        std::fs::create_dir(&path).unwrap();
+        let error = read_instruction(temp.path()).unwrap_err();
+        assert!(error.to_string().contains(path.to_str().unwrap()));
+        let contextual = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<InstructionReadError>()
+            .unwrap();
+        assert_eq!(error.kind(), contextual.source.kind());
+        assert!(std::error::Error::source(contextual).is_some());
+    }
 
     #[test]
     fn returns_directories_from_project_root_to_working_directory() {

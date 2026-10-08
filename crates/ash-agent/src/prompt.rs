@@ -29,7 +29,7 @@ impl PromptContext {
                 working_dir.display()
             ))
         })?;
-        let global = ash_core::repository::read_instruction(global_dir)?;
+        let global = crate::repository::read_instruction(global_dir)?;
         Ok(Self {
             environment: environment_context(&working_dir),
             working_dir: working_dir.clone(),
@@ -87,9 +87,9 @@ fn environment_context(working_dir: &Path) -> String {
 fn load_agents_instructions(
     working_dir: &Path,
 ) -> Result<Vec<RepositoryInstruction>, ash_core::AshError> {
-    ash_core::repository::project_directories(working_dir)
+    crate::repository::project_directories(working_dir)
         .iter()
-        .map(|directory| ash_core::repository::read_instruction(directory))
+        .map(|directory| crate::repository::read_instruction(directory))
         .collect::<Result<Vec<_>, _>>()
         .map(|rules| rules.into_iter().flatten().collect())
         .map_err(Into::into)
@@ -123,7 +123,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("AGENTS.md"), "你".repeat(30_000)).unwrap();
         let startup = load_agents_instructions(directory.path()).unwrap();
-        let discovered = ash_core::repository::read_instruction(directory.path())
+        let discovered = crate::repository::read_instruction(directory.path())
             .unwrap()
             .unwrap();
         assert_eq!(startup, vec![discovered]);

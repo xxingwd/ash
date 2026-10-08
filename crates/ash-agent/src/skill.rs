@@ -67,7 +67,7 @@ impl Skill {
         if let Some(directory) = user_skills {
             load(directory)?;
         }
-        for directory in ash_core::repository::project_directories(working_dir) {
+        for directory in crate::repository::project_directories(working_dir) {
             load(&directory.join(".agents/skills"))?;
         }
         Ok(skills.into_values().collect())

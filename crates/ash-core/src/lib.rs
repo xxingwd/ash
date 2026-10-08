@@ -19,5 +19,3 @@ pub use paths::*;
 pub use snapshot::*;
 pub use tool::*;
 pub use types::*;
-
-pub mod repository;

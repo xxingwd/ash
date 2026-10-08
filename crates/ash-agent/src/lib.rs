@@ -6,6 +6,7 @@ mod jsonl;
 mod mcp;
 mod profile;
 mod prompt;
+pub mod repository;
 mod runtime;
 mod session;
 mod skill;
