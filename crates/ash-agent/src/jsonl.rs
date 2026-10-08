@@ -913,6 +913,204 @@ async fn replay_file(
     })
 }
 
+struct ScanTurn {
+    id: TurnId,
+    tool_calls: u64,
+    last_text: Option<String>,
+}
+
+struct ScanState {
+    scan: SessionScan,
+    validator: RecordValidator,
+    totals: SessionStats,
+    current: Option<ScanTurn>,
+}
+
+impl ScanState {
+    fn new(init: Init, valid_len: u64) -> Self {
+        Self {
+            scan: SessionScan {
+                init,
+                valid_len,
+                replay_offset: valid_len,
+                archived_stats: SessionStats::ZERO,
+                queue: VecDeque::new(),
+                deliveries: HashMap::new(),
+                outputs: VecDeque::new(),
+                last_turn: None,
+            },
+            validator: RecordValidator::default(),
+            totals: SessionStats::ZERO,
+            current: None,
+        }
+    }
+
+    /// Apply one complete record without filesystem IO.
+    fn apply(
+        &mut self,
+        record: Record,
+        read: usize,
+        path: &Path,
+    ) -> Result<(), ash_core::AshError> {
+        let offset = self.scan.valid_len;
+        if let Some(boundary) = self.validator.validate(&record, offset, path)? {
+            self.scan.replay_offset = boundary;
+            self.scan.archived_stats = self.totals;
+        }
+        match record {
+            Record::InputAccepted { accepted } => self.accept(accepted, path)?,
+            Record::ResultDelivered { id } => self.acknowledge(id, path)?,
+            Record::Config { config } => self.scan.init.config = config,
+            Record::TurnStart { id, input } => self.start_turn(id, input, path)?,
+            Record::TurnStep { step } => self.push_step(&step, path)?,
+            Record::TurnEnd {
+                stats,
+                output,
+                result,
+                ..
+            } => self.finish_turn(stats, output, result, path)?,
+            Record::Usage { stats } => self.totals.usage = self.totals.usage.saturating_add(stats),
+            Record::Checkpoint { archived_stats, .. } => {
+                self.totals = archived_stats;
+                self.scan.archived_stats = archived_stats;
+            }
+            Record::Init { .. } => {
+                return Err(corrupt_at(
+                    path,
+                    "Init record appears after the first line",
+                    None,
+                ))
+            }
+        }
+        self.scan.valid_len += read as u64;
+        Ok(())
+    }
+
+    fn acknowledge(&mut self, id: DeliveryId, path: &Path) -> Result<(), ash_core::AshError> {
+        let front = self
+            .scan
+            .outputs
+            .front()
+            .ok_or_else(|| corrupt_at(path, "delivery acknowledgement without result", None))?;
+        if front.id != id {
+            return Err(corrupt_at(
+                path,
+                "results must be acknowledged in order",
+                None,
+            ));
+        }
+        self.scan.outputs.pop_front();
+        Ok(())
+    }
+
+    fn start_turn(
+        &mut self,
+        id: TurnId,
+        input: SessionInput,
+        path: &Path,
+    ) -> Result<(), ash_core::AshError> {
+        if let Some(accepted) = self.scan.queue.pop_front() {
+            if accepted.id != id || accepted.input != input {
+                return Err(corrupt_at(path, "turn starts out of input order", None));
+            }
+        }
+        self.current = Some(ScanTurn {
+            id,
+            tool_calls: 0,
+            last_text: None,
+        });
+        Ok(())
+    }
+
+    fn push_step(&mut self, step: &Step, path: &Path) -> Result<(), ash_core::AshError> {
+        let current = self
+            .current
+            .as_mut()
+            .ok_or_else(|| corrupt_at(path, "turn step appears outside a turn", None))?;
+        if !self.scan.init.identity.is_root() {
+            if let Some(text) = step
+                .items
+                .iter()
+                .filter_map(ash_core::Item::text)
+                .rfind(|text| !text.trim().is_empty())
+            {
+                current.last_text = Some(text.to_string());
+            }
+        }
+        current.tool_calls = current
+            .tool_calls
+            .saturating_add(step.tool_calls().count() as u64);
+        Ok(())
+    }
+
+    fn accept(&mut self, accepted: AcceptedInput, path: &Path) -> Result<(), ash_core::AshError> {
+        if let Some(id) = accepted.input.delivery_id() {
+            let previous = self
+                .scan
+                .deliveries
+                .get(&id.session)
+                .map_or(0, |cursor| cursor.sequence);
+            if Some(id.sequence) != previous.checked_add(1) {
+                return Err(corrupt_at(
+                    path,
+                    "result delivery is duplicate or out of order",
+                    None,
+                ));
+            }
+            self.scan.deliveries.insert(
+                id.session,
+                DeliveryCursor {
+                    sequence: id.sequence,
+                    turn: accepted.id,
+                },
+            );
+        }
+        self.scan.queue.push_back(accepted);
+        Ok(())
+    }
+
+    fn finish_turn(
+        &mut self,
+        stats: TurnStats,
+        output: Option<DeliveryId>,
+        result: TurnResult,
+        path: &Path,
+    ) -> Result<(), ash_core::AshError> {
+        let identity = self.scan.init.identity;
+        if output.is_some() == identity.is_root() {
+            return Err(corrupt_at(
+                path,
+                "terminal output must match session role",
+                None,
+            ));
+        }
+        let current = self
+            .current
+            .take()
+            .ok_or_else(|| corrupt_at(path, "missing result turn", None))?;
+        if let Some(output) = output {
+            if output.session != identity.id()
+                || Some(output.sequence) != self.totals.turns.checked_add(1)
+            {
+                return Err(corrupt_at(path, "invalid child result identity", None));
+            }
+            self.scan.outputs.push_back(SessionOutput::from_result(
+                output,
+                current.id,
+                &result,
+                current.last_text.as_deref(),
+            ));
+        }
+        self.scan.last_turn = Some((current.id, (&result).into()));
+        self.totals = self.totals.saturating_add(SessionStats {
+            turns: 1,
+            usage: stats,
+            completed_tool_calls: current.tool_calls,
+        });
+        Ok(())
+    }
+}
+
 async fn scan_file(
     file: &mut tokio::fs::File,
     path: &Path,
@@ -922,154 +1120,12 @@ async fn scan_file(
         .map_err(StorageError::from)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    let (mut init, read) = read_init_record(&mut reader, path).await?;
-    let mut valid_len = read as u64;
-    let mut validator = RecordValidator::default();
-    let mut replay_offset = valid_len;
-    let mut totals = SessionStats::default();
-    let mut archived_stats = totals;
-    let mut tool_calls = 0u64;
-    let mut queue = VecDeque::<AcceptedInput>::new();
-    let mut deliveries = HashMap::new();
-    let mut outputs = VecDeque::<SessionOutput>::new();
-    let mut current = None;
-    let mut last_text = None;
-    let mut last_turn = None;
-    loop {
-        let offset = valid_len;
-        let Some(read) = read_complete_line(&mut reader, &mut line).await? else {
-            break;
-        };
-        valid_len += read as u64;
-        let record = decode(&line, path)?;
-        if let Some(boundary) = validator.validate(&record, offset, path)? {
-            replay_offset = boundary;
-            archived_stats = totals;
-        }
-        match record {
-            Record::InputAccepted { accepted } => {
-                if let Some(id) = accepted.input.delivery_id() {
-                    let previous = deliveries
-                        .get(&id.session)
-                        .map_or(0, |cursor: &DeliveryCursor| cursor.sequence);
-                    if Some(id.sequence) != previous.checked_add(1) {
-                        return Err(corrupt_at(
-                            path,
-                            "result delivery is duplicate or out of order",
-                            None,
-                        ));
-                    }
-                    deliveries.insert(
-                        id.session,
-                        DeliveryCursor {
-                            sequence: id.sequence,
-                            turn: accepted.id,
-                        },
-                    );
-                }
-                queue.push_back(accepted);
-            }
-            Record::ResultDelivered { id } => {
-                let Some(front) = outputs.front() else {
-                    return Err(corrupt_at(
-                        path,
-                        "delivery acknowledgement without result",
-                        None,
-                    ));
-                };
-                if front.id != id {
-                    return Err(corrupt_at(
-                        path,
-                        "results must be acknowledged in order",
-                        None,
-                    ));
-                }
-                outputs.pop_front();
-            }
-            Record::Config { config } => init.config = config,
-            Record::TurnStart { id, ref input } => {
-                current = Some(id);
-                last_text = None;
-                if let Some(accepted) = queue.pop_front() {
-                    if accepted.id != id || accepted.input != *input {
-                        return Err(corrupt_at(path, "turn starts out of input order", None));
-                    }
-                }
-                tool_calls = 0;
-            }
-            Record::TurnStep { step, .. } => {
-                if !init.identity.is_root() {
-                    if let Some(text) = step
-                        .items
-                        .iter()
-                        .filter_map(ash_core::Item::text)
-                        .rfind(|text| !text.trim().is_empty())
-                    {
-                        last_text = Some(text.to_string());
-                    }
-                }
-                tool_calls = tool_calls.saturating_add(step.tool_calls().count() as u64);
-            }
-            Record::TurnEnd {
-                stats,
-                output,
-                result,
-                ..
-            } => {
-                if output.is_some() == init.identity.is_root() {
-                    return Err(corrupt_at(
-                        path,
-                        "terminal output must match session role",
-                        None,
-                    ));
-                }
-                let id = current
-                    .take()
-                    .ok_or_else(|| corrupt_at(path, "missing result turn", None))?;
-                last_turn = Some((id, (&result).into()));
-                if let Some(output) = output {
-                    if output.session != init.identity.id()
-                        || init.identity.is_root()
-                        || Some(output.sequence) != totals.turns.checked_add(1)
-                    {
-                        return Err(corrupt_at(path, "invalid child result identity", None));
-                    }
-                    outputs.push_back(SessionOutput::from_result(
-                        output,
-                        id,
-                        &result,
-                        last_text.as_deref(),
-                    ));
-                }
-                totals = totals.saturating_add(SessionStats {
-                    turns: 1,
-                    usage: stats,
-                    completed_tool_calls: tool_calls,
-                });
-            }
-            Record::Usage { stats } => {
-                totals.usage = totals.usage.saturating_add(stats);
-            }
-            Record::Checkpoint {
-                archived_stats: stats,
-                ..
-            } => {
-                totals = stats;
-                archived_stats = stats;
-            }
-            _ => {}
-        }
+    let (init, read) = read_init_record(&mut reader, path).await?;
+    let mut state = ScanState::new(init, read as u64);
+    while let Some(read) = read_complete_line(&mut reader, &mut line).await? {
+        state.apply(decode(&line, path)?, read, path)?;
     }
-    Ok(SessionScan {
-        init,
-        valid_len,
-        replay_offset,
-        archived_stats,
-        queue,
-        deliveries,
-        outputs,
-        last_turn,
-    })
+    Ok(state.scan)
 }
 
 async fn read_complete_line(

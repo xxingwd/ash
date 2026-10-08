@@ -570,92 +570,7 @@ async fn dispatch(
         }
         Command::Compact { reply, .. } if busy || !queue.is_empty() => reject_busy(reply),
         Command::Submit { turn, reply } => {
-            if state.closing.is_some() || state.failed {
-                let _ = reply.send(Err(closed()));
-                return;
-            }
-            let duplicate = match turn.accepted.input.delivery_id() {
-                Some(delivery) => match state.delivered_input(delivery).await {
-                    Ok(id) => id,
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        return;
-                    }
-                },
-                None => None,
-            };
-            if let Some(id) = duplicate {
-                let token =
-                    if let Some(queued) = queue.iter().find(|queued| queued.accepted.id == id) {
-                        queued.cancellation.clone()
-                    } else if state
-                        .snapshot()
-                        .phase
-                        .current_turn()
-                        .is_some_and(|(current, _)| current == id)
-                    {
-                        cancellation.cloned().unwrap_or_default()
-                    } else {
-                        CancellationToken::new()
-                    };
-                if let Some(completion) = turn.completion {
-                    if state
-                        .snapshot()
-                        .phase
-                        .current_turn()
-                        .is_some_and(|(current, _)| current == id)
-                        || queue.iter().any(|queued| queued.accepted.id == id)
-                    {
-                        state.waiters.entry(id).or_default().push(completion);
-                    } else {
-                        let result = state
-                            .runtime
-                            .session_store()
-                            .turn(state.identity.id(), id)
-                            .await
-                            .and_then(|turn| turn.ok_or_else(closed));
-                        let _ = completion.send(result);
-                    }
-                }
-                let _ = reply.send(Ok((id, token)));
-                return;
-            }
-            if queue.len() + usize::from(busy) >= MAX_PENDING_TURNS {
-                let _ = reply.send(Err(SessionError::QueueFull.into()));
-                return;
-            }
-            let id = turn.accepted.id;
-            match state.writer().accept(turn.accepted.clone()).await {
-                Ok(()) => {
-                    if let Some(delivery) = turn.accepted.input.delivery_id() {
-                        state.deliveries.insert(
-                            delivery.session,
-                            DeliveryCursor {
-                                sequence: delivery.sequence,
-                                turn: id,
-                            },
-                        );
-                    }
-                    if state.snapshot().title.is_none() {
-                        state.update_snapshot(|snapshot| {
-                            snapshot.title = Some(crate::jsonl::input_title(&Input::user(
-                                turn.accepted.input.text(),
-                            )))
-                        });
-                    }
-                    let token = turn.cancellation.clone();
-                    queue.push_back(turn);
-                    state.update_snapshot(|snapshot| snapshot.queued_turns = queue.len());
-                    let _ = reply.send(Ok((id, token)));
-                }
-                Err(error) => {
-                    state.failed = true;
-                    if let Some(cancellation) = cancellation {
-                        cancellation.cancel();
-                    }
-                    let _ = reply.send(Err(error));
-                }
-            }
+            accept_input(state, queue, cancellation, turn, reply).await;
         }
         Command::Outputs(reply) => {
             let _ = reply.send(Ok(state.outputs.iter().cloned().collect()));
@@ -729,6 +644,105 @@ async fn dispatch(
             let _ = reply.send(result);
         }
     }
+}
+
+async fn accept_input(
+    state: &mut SessionActorState,
+    queue: &mut VecDeque<QueuedTurn>,
+    cancellation: Option<&CancellationToken>,
+    turn: QueuedTurn,
+    reply: oneshot::Sender<Result<(TurnId, CancellationToken), AshError>>,
+) {
+    let busy = cancellation.is_some();
+    if state.closing.is_some() || state.failed {
+        let _ = reply.send(Err(closed()));
+        return;
+    }
+    let duplicate = match turn.accepted.input.delivery_id() {
+        Some(delivery) => match state.delivered_input(delivery).await {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        },
+        None => None,
+    };
+    if let Some(id) = duplicate {
+        let token = observe_input(state, queue, cancellation, id, turn.completion).await;
+        let _ = reply.send(Ok((id, token)));
+        return;
+    }
+    if queue.len() + usize::from(busy) >= MAX_PENDING_TURNS {
+        let _ = reply.send(Err(SessionError::QueueFull.into()));
+        return;
+    }
+    let id = turn.accepted.id;
+    match state.writer().accept(turn.accepted.clone()).await {
+        Ok(()) => {
+            if let Some(delivery) = turn.accepted.input.delivery_id() {
+                state.deliveries.insert(
+                    delivery.session,
+                    DeliveryCursor {
+                        sequence: delivery.sequence,
+                        turn: id,
+                    },
+                );
+            }
+            if state.snapshot().title.is_none() {
+                state.update_snapshot(|snapshot| {
+                    snapshot.title = Some(crate::jsonl::input_title(&Input::user(
+                        turn.accepted.input.text(),
+                    )))
+                });
+            }
+            let token = turn.cancellation.clone();
+            queue.push_back(turn);
+            state.update_snapshot(|snapshot| snapshot.queued_turns = queue.len());
+            let _ = reply.send(Ok((id, token)));
+        }
+        Err(error) => {
+            state.failed = true;
+            if let Some(cancellation) = cancellation {
+                cancellation.cancel();
+            }
+            let _ = reply.send(Err(error));
+        }
+    }
+}
+
+/// Reuse the original cancellation/completion boundary for a delivery retry.
+async fn observe_input(
+    state: &mut SessionActorState,
+    queue: &VecDeque<QueuedTurn>,
+    cancellation: Option<&CancellationToken>,
+    id: TurnId,
+    completion: Option<TurnReply>,
+) -> CancellationToken {
+    let queued = queue.iter().find(|turn| turn.accepted.id == id);
+    let running = state
+        .snapshot()
+        .phase
+        .current_turn()
+        .is_some_and(|(current, _)| current == id);
+    let token = queued
+        .map(|turn| turn.cancellation.clone())
+        .or_else(|| running.then(|| cancellation.cloned().unwrap_or_default()))
+        .unwrap_or_default();
+    if let Some(completion) = completion {
+        if running || queued.is_some() {
+            state.waiters.entry(id).or_default().push(completion);
+        } else {
+            let result = state
+                .runtime
+                .session_store()
+                .turn(state.identity.id(), id)
+                .await
+                .and_then(|turn| turn.ok_or_else(closed));
+            let _ = completion.send(result);
+        }
+    }
+    token
 }
 
 fn reject_busy<T>(reply: oneshot::Sender<Result<T, AshError>>) {
