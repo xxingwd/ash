@@ -161,7 +161,7 @@ async fn run_print(setup: Setup, prompt: Option<String>) -> Result<()> {
             .await?;
         input
     };
-    let session = setup.control.runtime().start(&setup.config)?;
+    let session = setup.control.runtime().start_async(&setup.config).await?;
     let mut events = session.events();
     let result = async {
         let submission = session.submit(input).await?;
@@ -300,7 +300,7 @@ async fn run_interactive(setup: Setup) -> Result<()> {
     let app = ash_tui::App::new(protocol, models.display_name(&model)?, working_dir)
         .with_provider(models.provider_name(&model)?)
         .with_input_history(input_history);
-    let session = control.runtime().start(&config)?;
+    let session = control.runtime().start_async(&config).await?;
     let app_handle = tokio::spawn(async move { app.run(event_rx, command_tx).await });
 
     InteractiveController {
@@ -474,7 +474,8 @@ impl InteractiveController {
         let session = self
             .control
             .runtime()
-            .start(&config)
+            .start_async(&config)
+            .await
             .map_err(|error| error.to_string())?;
         Ok(SessionChange {
             session,

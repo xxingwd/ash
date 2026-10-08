@@ -1238,18 +1238,28 @@ async fn open_locked(path: &Path) -> Result<tokio::fs::File, ash_core::AshError>
 }
 
 async fn locked(path: &Path, create_new: bool) -> Result<tokio::fs::File, ash_core::AshError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).append(true);
-    if create_new {
-        options.create_new(true);
-    }
-    let file = options.open(path).map_err(StorageError::from)?;
-    file.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => StorageError::AlreadyOpen {
-            path: path.display().to_string(),
-        },
-        std::fs::TryLockError::Error(error) => StorageError::Io(error),
-    })?;
+    let path = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).append(true);
+        if create_new {
+            options.create_new(true);
+        }
+        let file = options.open(&path).map_err(StorageError::from)?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => StorageError::AlreadyOpen {
+                path: path.display().to_string(),
+            },
+            std::fs::TryLockError::Error(error) => StorageError::Io(error),
+        })?;
+        Ok::<_, StorageError>(file)
+    })
+    .await
+    .map_err(|error| {
+        StorageError::Io(std::io::Error::other(format!(
+            "journal open task failed: {error}"
+        )))
+    })??;
     Ok(tokio::fs::File::from_std(file))
 }
 

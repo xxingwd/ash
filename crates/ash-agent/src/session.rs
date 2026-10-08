@@ -947,8 +947,10 @@ impl SessionActorState {
         }
     }
 
-    pub(crate) fn restore(runtime: Runtime, opened: OpenedSession) -> Result<Self, AshError> {
-        let agent = runtime.initialize(&opened.session.config, opened.session.identity)?;
+    pub(crate) async fn restore(runtime: Runtime, opened: OpenedSession) -> Result<Self, AshError> {
+        let agent = runtime
+            .initialize_async(&opened.session.config, opened.session.identity)
+            .await?;
         let mut state = Self::with_identity(agent, runtime, opened.session.identity);
         state.update_snapshot(|snapshot| snapshot.title = Some(opened.session.title));
         state.conversation = opened.session.conversation;
@@ -1106,7 +1108,10 @@ impl SessionActorState {
             return Ok(None);
         };
         let identity = SessionIdentity::root(SessionId::new());
-        let agent = self.runtime.initialize(&self.agent.config(), identity)?;
+        let agent = self
+            .runtime
+            .initialize_async(&self.agent.config(), identity)
+            .await?;
         let mut state = Self::with_identity(agent, self.runtime.clone(), identity);
         if conversation.summary().is_some() || !conversation.turns().is_empty() {
             let title_input = conversation

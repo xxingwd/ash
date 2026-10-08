@@ -77,7 +77,8 @@ impl Agent {
         }
     }
 
-    /// Apply session configuration to the base catalog, before installing session tools.
+    /// Apply session configuration and refresh environment and repository instructions.
+    /// This performs synchronous filesystem IO; async runtimes use blocking workers.
     pub fn configure(mut self, config: &AgentConfig) -> Result<Self, AshError> {
         self.system_prompt = config.system_prompt.clone();
         self.tools = match &config.profile {
@@ -87,9 +88,11 @@ impl Agent {
         self.profile = config.profile.clone();
         self.model = config.model.clone();
         self.max_context_tokens = config.max_context_tokens;
-        if let Some(context) = &self.prompt_context {
-            self.prompt_context = Some(context.reload()?);
-        }
+        self.prompt_context = self
+            .prompt_context
+            .as_ref()
+            .map(PromptContext::reload)
+            .transpose()?;
         Ok(self)
     }
 
@@ -304,6 +307,20 @@ mod tests {
             missing.as_object_mut().unwrap().remove(field);
             assert!(serde_json::from_value::<AgentConfig>(missing).is_err());
         }
+    }
+
+    #[test]
+    fn configuration_propagates_repository_reload_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        let path = directory.path().join("AGENTS.md");
+        std::fs::write(&path, "original rule").unwrap();
+        let base = Agent::new(ModelId::new("test"), Vec::new()).with_prompt_context(
+            PromptContext::load_from(directory.path(), global.path()).unwrap(),
+        );
+        // A reload would now fail with invalid UTF-8.
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(base.clone().configure(&base.config()).is_err());
     }
 
     #[test]
