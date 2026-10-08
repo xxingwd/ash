@@ -36,6 +36,31 @@ pub struct RemoveArgs {
     pub agent_id: SessionId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Unavailable,
+    Idle,
+    Running,
+    Cancelling,
+    Compacting,
+    Closing,
+    Closed,
+}
+
+impl From<ash_core::SessionPhase> for AgentState {
+    fn from(phase: ash_core::SessionPhase) -> Self {
+        match phase {
+            ash_core::SessionPhase::Idle => Self::Idle,
+            ash_core::SessionPhase::Running { .. } => Self::Running,
+            ash_core::SessionPhase::Cancelling { .. } => Self::Cancelling,
+            ash_core::SessionPhase::Compacting => Self::Compacting,
+            ash_core::SessionPhase::Closing => Self::Closing,
+            ash_core::SessionPhase::Closed => Self::Closed,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AgentInfo {
     #[serde(skip)]
@@ -43,7 +68,7 @@ pub struct AgentInfo {
     pub agent: String,
     pub parent: Option<String>,
     pub profile: String,
-    pub state: &'static str,
+    pub state: AgentState,
     pub queued: usize,
     pub pending_results: usize,
 }

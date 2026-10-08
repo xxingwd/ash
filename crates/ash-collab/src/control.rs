@@ -3,7 +3,7 @@ use ash_agent::{AgentConfig, Runtime, Session};
 use ash_core::{
     define_tool_with_timeout, with_tool_instructions, CancellationToken, ChildInfo, ChildView,
     CollaborationLifecycle, CollaborationView, SessionId, SessionIdentity, SessionInput,
-    SessionPhase, SessionView, Tool, ToolContext, ToolError, ToolTimeout,
+    SessionView, Tool, ToolContext, ToolError, ToolTimeout,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -839,14 +839,7 @@ fn info(node: &Node) -> AgentInfo {
         profile: node.profile.clone(),
         state: snapshot
             .as_ref()
-            .map_or("unavailable", |snapshot| match snapshot.phase {
-                SessionPhase::Idle => "idle",
-                SessionPhase::Running { .. } => "running",
-                SessionPhase::Cancelling { .. } => "cancelling",
-                SessionPhase::Compacting => "compacting",
-                SessionPhase::Closing => "closing",
-                SessionPhase::Closed => "closed",
-            }),
+            .map_or(AgentState::Unavailable, |snapshot| snapshot.phase.into()),
         queued: snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.queued_turns),
