@@ -24,8 +24,8 @@ pub struct Agent {
     catalog: Vec<Arc<dyn Tool>>,
     system_prompt: Option<String>,
     profile: Option<Profile>,
-    prompt_context: Option<PromptContext>,
-    tools: Vec<Arc<dyn Tool>>,
+    prompt_context: Option<Arc<PromptContext>>,
+    tools: Vec<String>,
     model: ModelId,
     max_context_tokens: usize,
     tool_timeout: Duration,
@@ -40,7 +40,7 @@ impl Agent {
             system_prompt: None,
             profile: None,
             prompt_context: None,
-            tools,
+            tools: tools.iter().map(|tool| tool.name().to_string()).collect(),
             model: model.into(),
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
@@ -54,13 +54,17 @@ impl Agent {
     }
 
     pub fn with_profile(mut self, profile: Profile) -> Result<Self, AshError> {
-        self.tools = profile.select_tools(&self.tools)?;
+        self.tools = profile
+            .select_tools(&self.catalog)?
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
         self.profile = Some(profile);
         Ok(self)
     }
 
     pub fn with_prompt_context(mut self, context: PromptContext) -> Self {
-        self.prompt_context = Some(context);
+        self.prompt_context = Some(Arc::new(context));
         self
     }
 
@@ -82,8 +86,16 @@ impl Agent {
     pub fn configure(mut self, config: &AgentConfig) -> Result<Self, AshError> {
         self.system_prompt = config.system_prompt.clone();
         self.tools = match &config.profile {
-            Some(profile) => profile.select_tools(&self.catalog)?,
-            None => self.catalog.clone(),
+            Some(profile) => profile
+                .select_tools(&self.catalog)?
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect(),
+            None => self
+                .catalog
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect(),
         };
         self.profile = config.profile.clone();
         self.model = config.model.clone();
@@ -91,7 +103,7 @@ impl Agent {
         self.prompt_context = self
             .prompt_context
             .as_ref()
-            .map(PromptContext::reload)
+            .map(|context| context.reload().map(Arc::new))
             .transpose()?;
         Ok(self)
     }
@@ -117,12 +129,8 @@ impl Agent {
             .map(|name| self.capability_tool(name).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         for tool in additions {
-            if !self
-                .tools
-                .iter()
-                .any(|installed| installed.name() == tool.name())
-            {
-                self.tools.push(tool);
+            if !self.tools.iter().any(|installed| installed == tool.name()) {
+                self.tools.push(tool.name().to_string());
             }
         }
         Ok(())
@@ -145,7 +153,7 @@ impl Agent {
         let mut names = self
             .tools
             .iter()
-            .map(|tool| tool.name())
+            .map(String::as_str)
             .collect::<std::collections::HashSet<_>>();
         for tool in &incoming {
             if !names.insert(tool.name()) {
@@ -171,7 +179,8 @@ impl Agent {
                 self.catalog.push(tool.clone());
             }
         }
-        self.tools.extend(incoming);
+        self.tools
+            .extend(incoming.iter().map(|tool| tool.name().to_string()));
         Ok(self)
     }
 
@@ -195,9 +204,10 @@ impl Agent {
 
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<Arc<dyn Tool>>) -> Self {
-        self.tools = deduplicate_tools(tools);
-        for tool in &self.tools {
-            upsert_tool(&mut self.catalog, tool.clone());
+        let tools = deduplicate_tools(tools);
+        self.tools = tools.iter().map(|tool| tool.name().to_string()).collect();
+        for tool in tools {
+            upsert_tool(&mut self.catalog, tool);
         }
         self
     }
@@ -207,20 +217,22 @@ impl Agent {
     #[must_use]
     pub fn pushing_tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
         for tool in tools {
-            upsert_tool(&mut self.catalog, tool.clone());
-            upsert_tool(&mut self.tools, tool);
+            if !self.tools.iter().any(|name| name == tool.name()) {
+                self.tools.push(tool.name().to_string());
+            }
+            upsert_tool(&mut self.catalog, tool);
         }
         self
     }
 
     #[must_use]
     pub fn without_tools(mut self, names: &[&str]) -> Self {
-        self.tools.retain(|tool| !names.contains(&tool.name()));
+        self.tools.retain(|name| !names.contains(&name.as_str()));
         self
     }
 
     pub fn restrict_tools(mut self, names: &[&str]) -> Self {
-        self.tools.retain(|tool| !names.contains(&tool.name()));
+        self.tools.retain(|name| !names.contains(&name.as_str()));
         self.catalog.retain(|tool| !names.contains(&tool.name()));
         self
     }
@@ -232,8 +244,11 @@ impl Agent {
             .as_deref()
             .into_iter()
             .chain(self.profile.as_ref().map(Profile::instructions));
-        let environment = self.prompt_context.as_ref().map(PromptContext::environment);
-        let tools = self.tools.iter().filter_map(|tool| tool.instructions());
+        let environment = self
+            .prompt_context
+            .as_ref()
+            .map(|context| context.environment());
+        let tools = self.tools().filter_map(|tool| tool.instructions());
         let sections = explicit
             .chain(environment)
             .chain(tools)
@@ -249,9 +264,15 @@ impl Agent {
         (!sections.is_empty()).then(|| sections.join("\n\n"))
     }
 
-    #[must_use]
-    pub fn tools(&self) -> &[Arc<dyn Tool>] {
-        &self.tools
+    pub fn tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
+        self.tools.iter().filter_map(|name| {
+            let tool = self.catalog.iter().find(|tool| tool.name() == name);
+            debug_assert!(
+                tool.is_some(),
+                "installed tool missing from catalog: {name}"
+            );
+            tool
+        })
     }
 
     #[must_use]
@@ -270,7 +291,7 @@ impl Agent {
     }
 
     pub(crate) fn tool_definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.iter().map(|tool| tool.definition()).collect()
+        self.tools().map(|tool| tool.definition()).collect()
     }
 }
 
@@ -374,11 +395,7 @@ mod tests {
                 "current skill instructions",
             )]);
         let restored = current.configure(&snapshot).unwrap();
-        let names = restored
-            .tools()
-            .iter()
-            .map(|tool| tool.name())
-            .collect::<Vec<_>>();
+        let names = restored.tools().map(|tool| tool.name()).collect::<Vec<_>>();
         assert_eq!(names, ["read"]);
         assert!(!restored
             .system_prompt()
@@ -408,15 +425,11 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(agent.tools().len(), 3);
+        assert_eq!(agent.tools().count(), 3);
 
         let restored = agent.configure(&snapshot).unwrap();
         assert_eq!(
-            restored
-                .tools()
-                .iter()
-                .map(|tool| tool.name())
-                .collect::<Vec<_>>(),
+            restored.tools().map(|tool| tool.name()).collect::<Vec<_>>(),
             ["read"]
         );
     }
@@ -434,8 +447,8 @@ mod tests {
             ..ash_core::ToolOutput::from("skill requests agent creation")
         };
         assert!(worker.apply_output(&output).is_err());
-        assert_eq!(worker.tools().len(), 1);
-        assert_eq!(worker.configure(&snapshot).unwrap().tools().len(), 1);
+        assert_eq!(worker.tools().count(), 1);
+        assert_eq!(worker.configure(&snapshot).unwrap().tools().count(), 1);
     }
 
     fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
@@ -451,7 +464,7 @@ mod tests {
             ..Default::default()
         };
         agent.validate_output(&output).unwrap();
-        assert!(agent.tools().is_empty());
+        assert!(agent.tools().next().is_none());
 
         output.installed_tools.push("missing".into());
         let error = agent.validate_output(&output).unwrap_err();
@@ -459,11 +472,11 @@ mod tests {
             error.to_string(),
             agent.apply_output(&output).unwrap_err().to_string()
         );
-        assert!(agent.tools().is_empty());
+        assert!(agent.tools().next().is_none());
 
         output.installed_tools.pop();
         agent.apply_output(&output).unwrap();
-        assert_eq!(agent.tools()[0].name(), "read");
+        assert_eq!(agent.tools().next().unwrap().name(), "read");
     }
 
     #[test]
@@ -474,10 +487,10 @@ mod tests {
         )
         .pushing_tools([named_tool("read", "new")]);
 
-        assert_eq!(agent.tools().len(), 2);
-        assert_eq!(agent.tools()[0].name(), "read");
-        assert_eq!(agent.tools()[0].description(), "new");
-        assert_eq!(agent.tools()[1].name(), "bash");
+        assert_eq!(agent.tools().count(), 2);
+        assert_eq!(agent.tools().next().unwrap().name(), "read");
+        assert_eq!(agent.tools().next().unwrap().description(), "new");
+        assert_eq!(agent.tools().nth(1).unwrap().name(), "bash");
     }
 
     #[test]
@@ -527,8 +540,8 @@ mod tests {
             .clone()
             .installing_tools([named_tool("new", "first"), named_tool("new", "second"),])
             .is_err());
-        assert_eq!(base.tools().len(), 1);
-        assert_eq!(base.tools()[0].description(), "original");
+        assert_eq!(base.tools().count(), 1);
+        assert_eq!(base.tools().next().unwrap().description(), "original");
     }
 
     #[test]
@@ -546,9 +559,32 @@ mod tests {
         let default = base
             .with_profile(Profile::builtin("default").unwrap())
             .unwrap();
-        assert_eq!(inspect.tools().len(), 1);
+        assert_eq!(inspect.tools().count(), 1);
         assert_eq!(inspect.system_prompt().as_deref(), Some("inspect rules"));
-        assert_eq!(default.tools().len(), 2);
+        assert_eq!(default.tools().count(), 2);
         assert!(!default.system_prompt().unwrap().contains("inspect rules"));
+    }
+
+    #[test]
+    fn profile_changes_resolve_the_full_catalog_and_latest_implementation() {
+        let restricted = Profile::parse(
+            "inspect",
+            "---\ndescription: Inspect\ntools: read\n---\ninspect",
+        )
+        .unwrap();
+        let agent = Agent::new(
+            ModelId::new("test"),
+            vec![named_tool("read", "old"), named_tool("write", "write")],
+        )
+        .with_profile(restricted.clone())
+        .unwrap()
+        .pushing_tools([named_tool("read", "new")])
+        .with_profile(Profile::builtin("default").unwrap())
+        .unwrap();
+        assert_eq!(agent.tools().count(), 2);
+        assert_eq!(agent.tools().next().unwrap().description(), "new");
+        let agent = agent.with_profile(restricted).unwrap();
+        assert_eq!(agent.tools().count(), 1);
+        assert_eq!(agent.tools().next().unwrap().description(), "new");
     }
 }

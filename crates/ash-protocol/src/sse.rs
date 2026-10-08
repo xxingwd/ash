@@ -32,6 +32,7 @@ impl StreamEventCounts {
         match item {
             ModelEvent::Text(_) => self.text_deltas += 1,
             ModelEvent::Reasoning(_) => self.reasoning_deltas += 1,
+            ModelEvent::Continuation(_) => {}
             ModelEvent::ToolCall { .. } => self.tool_calls += 1,
             ModelEvent::Usage { .. } => self.usage_reports += 1,
             ModelEvent::Stop(_) => self.stop_events += 1,
@@ -89,11 +90,10 @@ where
             counts.observe(&item);
             yield item;
         }
-        if let Some(stop) = stop {
-            let stop = ModelEvent::Stop(stop);
-            log_model_event(&stop);
-            counts.observe(&stop);
-            yield stop;
+        let stop = stop.map(ModelEvent::Stop);
+        if let Some(stop) = &stop {
+            log_model_event(stop);
+            counts.observe(stop);
         }
 
         tracing::debug!(
@@ -107,6 +107,9 @@ where
             wire_closed,
             "sse stream summary"
         );
+        if let Some(stop) = stop {
+            yield stop;
+        }
     })
 }
 
@@ -114,7 +117,7 @@ where
 /// tracing never receives model content or tool arguments.
 fn log_model_event(item: &ModelEvent) {
     match item {
-        ModelEvent::Text(_) | ModelEvent::Reasoning(_) => {}
+        ModelEvent::Text(_) | ModelEvent::Reasoning(_) | ModelEvent::Continuation(_) => {}
         ModelEvent::ToolCall { id, name, .. } => {
             tracing::debug!(tool_call_id = %id, tool = %name, "model tool call")
         }

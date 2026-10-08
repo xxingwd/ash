@@ -103,6 +103,14 @@ impl SessionWriter {
         self.fail_next_append = true;
     }
 
+    /// Discard a newly created fork journal while retaining its writer lock.
+    pub(crate) async fn discard(self) -> Result<(), ash_core::AshError> {
+        if self.file.is_some() {
+            remove_journal(&self.path).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_failed(&self) -> bool {
         self.failed
     }
@@ -480,13 +488,7 @@ impl JsonlSessionStore {
                 }
                 Record::TurnEnd { result, stats, .. } => {
                     if let Some(active) = active.take() {
-                        return Ok(Some(Arc::new(Turn {
-                            id,
-                            input: active.input,
-                            steps: active.steps,
-                            result,
-                            stats,
-                        })));
+                        return Ok(Some(active.finish(result, stats)));
                     }
                 }
                 _ => {}
@@ -634,6 +636,21 @@ impl JsonlSessionStore {
         Ok(summaries)
     }
 
+    /// Remove only a journal known to have been created by a failed fork.
+    pub(crate) async fn discard_fork(&self, id: SessionId) -> Result<(), ash_core::AshError> {
+        let path = self.directory.join(session_filename(id));
+        let _lock = match open_locked(&path).await {
+            Ok(file) => file,
+            Err(ash_core::AshError::Storage(StorageError::Io(error)))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
+        remove_journal(&path).await
+    }
+
     pub(crate) async fn delete_tree(
         &self,
         root_id: SessionId,
@@ -738,6 +755,18 @@ struct OpenTurn {
     steps: Vec<Arc<Step>>,
 }
 
+impl OpenTurn {
+    fn finish(self, result: TurnResult, stats: TurnStats) -> Arc<Turn> {
+        Arc::new(Turn {
+            id: self.id,
+            input: self.input,
+            steps: self.steps,
+            result,
+            stats,
+        })
+    }
+}
+
 struct Replay {
     session: StoredSession,
     valid_len: u64,
@@ -753,93 +782,6 @@ struct SessionScan {
     deliveries: HashMap<SessionId, DeliveryCursor>,
     outputs: VecDeque<SessionOutput>,
     last_turn: Option<(TurnId, ash_core::ExecutionStatus)>,
-}
-
-#[derive(Default)]
-struct RecordValidator {
-    ids: HashSet<TurnId>,
-    open: Option<(u64, TurnId)>,
-    accepted: HashSet<TurnId>,
-}
-
-impl RecordValidator {
-    fn validate(
-        &mut self,
-        record: &Record,
-        offset: u64,
-        path: &Path,
-    ) -> Result<Option<u64>, ash_core::AshError> {
-        match record {
-            Record::InputAccepted { accepted } => {
-                if accepted.input.is_empty()
-                    || self.ids.contains(&accepted.id)
-                    || !self.accepted.insert(accepted.id)
-                {
-                    return Err(corrupt_at(
-                        path,
-                        "invalid or duplicate accepted input",
-                        None,
-                    ));
-                }
-                Ok(None)
-            }
-            Record::ResultDelivered { .. } => Ok(None),
-            Record::Config { .. } if self.open.is_some() => Err(corrupt_at(
-                path,
-                "configuration appears inside open turn",
-                None,
-            )),
-            Record::Config { .. } => Ok(None),
-            Record::Init { .. } => Err(corrupt_at(
-                path,
-                "Init record appears after the first line",
-                None,
-            )),
-            Record::TurnStart { id, .. } => {
-                if self.open.is_some() {
-                    return Err(corrupt_at(
-                        path,
-                        "turn starts before previous turn ends",
-                        None,
-                    ));
-                }
-                if !self.ids.insert(*id) {
-                    return Err(corrupt_at(path, "duplicate turn id", None));
-                }
-                self.open = Some((offset, *id));
-                Ok(None)
-            }
-            Record::TurnStep { .. } => {
-                if self.open.is_none() {
-                    return Err(corrupt_at(path, "turn step appears outside a turn", None));
-                }
-                Ok(None)
-            }
-            Record::TurnEnd { summary, .. } => {
-                let (start, _) = self
-                    .open
-                    .take()
-                    .ok_or_else(|| corrupt_at(path, "turn ends without starting", None))?;
-                validate_summary(summary.as_deref(), path)?;
-                Ok(summary.is_some().then_some(start))
-            }
-            Record::Usage { .. } if self.open.is_some() => {
-                Err(corrupt_at(path, "usage appears inside open turn", None))
-            }
-            Record::Usage { .. } => Ok(None),
-            Record::Checkpoint { summary, .. } => {
-                if self.open.is_some() {
-                    return Err(corrupt_at(
-                        path,
-                        "checkpoint appears inside open turn",
-                        None,
-                    ));
-                }
-                validate_summary(Some(summary), path)?;
-                Ok(Some(offset))
-            }
-        }
-    }
 }
 
 async fn replay_file(
@@ -891,16 +833,7 @@ async fn replay_file(
                 let active = open
                     .take()
                     .ok_or_else(|| corrupt_at(path, "turn ends without starting", None))?;
-                conversation.push(
-                    Arc::new(Turn {
-                        id: active.id,
-                        input: active.input,
-                        steps: active.steps,
-                        result,
-                        stats,
-                    }),
-                    summary,
-                );
+                conversation.push(active.finish(result, stats), summary);
             }
             Record::Usage { stats } => conversation.record_usage(stats),
             Record::Checkpoint { summary, .. } => {
@@ -920,19 +853,13 @@ async fn replay_file(
             last_turn: scan.last_turn,
         },
         valid_len: scan.valid_len,
-        interrupted: open.map(|active| {
-            Arc::new(Turn {
-                id: active.id,
-                input: active.input,
-                steps: active.steps,
-                result: TurnResult::Interrupted,
-                stats: TurnStats::default(),
-            })
-        }),
+        interrupted: open
+            .map(|active| active.finish(TurnResult::Interrupted, TurnStats::default())),
     })
 }
 
 struct ScanTurn {
+    start: u64,
     id: TurnId,
     tool_calls: u64,
     last_text: Option<String>,
@@ -940,12 +867,90 @@ struct ScanTurn {
 
 struct ScanState {
     scan: SessionScan,
-    validator: RecordValidator,
+    ids: HashSet<TurnId>,
+    accepted: HashSet<TurnId>,
     totals: SessionStats,
     current: Option<ScanTurn>,
 }
 
 impl ScanState {
+    fn validate(
+        &mut self,
+        record: &Record,
+        offset: u64,
+        path: &Path,
+    ) -> Result<Option<u64>, ash_core::AshError> {
+        match record {
+            Record::InputAccepted { accepted } => {
+                if accepted.input.is_empty()
+                    || self.ids.contains(&accepted.id)
+                    || !self.accepted.insert(accepted.id)
+                {
+                    return Err(corrupt_at(
+                        path,
+                        "invalid or duplicate accepted input",
+                        None,
+                    ));
+                }
+                Ok(None)
+            }
+            Record::ResultDelivered { .. } => Ok(None),
+            Record::Config { .. } if self.current.is_some() => Err(corrupt_at(
+                path,
+                "configuration appears inside open turn",
+                None,
+            )),
+            Record::Config { .. } => Ok(None),
+            Record::Init { .. } => Err(corrupt_at(
+                path,
+                "Init record appears after the first line",
+                None,
+            )),
+            Record::TurnStart { id, .. } => {
+                if self.current.is_some() {
+                    return Err(corrupt_at(
+                        path,
+                        "turn starts before previous turn ends",
+                        None,
+                    ));
+                }
+                if !self.ids.insert(*id) {
+                    return Err(corrupt_at(path, "duplicate turn id", None));
+                }
+                Ok(None)
+            }
+            Record::TurnStep { .. } => {
+                if self.current.is_none() {
+                    return Err(corrupt_at(path, "turn step appears outside a turn", None));
+                }
+                Ok(None)
+            }
+            Record::TurnEnd { summary, .. } => {
+                let start = self
+                    .current
+                    .as_ref()
+                    .ok_or_else(|| corrupt_at(path, "turn ends without starting", None))?
+                    .start;
+                validate_summary(summary.as_deref(), path)?;
+                Ok(summary.is_some().then_some(start))
+            }
+            Record::Usage { .. } if self.current.is_some() => {
+                Err(corrupt_at(path, "usage appears inside open turn", None))
+            }
+            Record::Usage { .. } => Ok(None),
+            Record::Checkpoint { summary, .. } => {
+                if self.current.is_some() {
+                    return Err(corrupt_at(
+                        path,
+                        "checkpoint appears inside open turn",
+                        None,
+                    ));
+                }
+                validate_summary(Some(summary), path)?;
+                Ok(Some(offset))
+            }
+        }
+    }
     fn new(init: Init, valid_len: u64) -> Self {
         Self {
             scan: SessionScan {
@@ -958,7 +963,8 @@ impl ScanState {
                 outputs: VecDeque::new(),
                 last_turn: None,
             },
-            validator: RecordValidator::default(),
+            ids: HashSet::new(),
+            accepted: HashSet::new(),
             totals: SessionStats::ZERO,
             current: None,
         }
@@ -972,7 +978,7 @@ impl ScanState {
         path: &Path,
     ) -> Result<(), ash_core::AshError> {
         let offset = self.scan.valid_len;
-        if let Some(boundary) = self.validator.validate(&record, offset, path)? {
+        if let Some(boundary) = self.validate(&record, offset, path)? {
             self.scan.replay_offset = boundary;
             self.scan.archived_stats = self.totals;
         }
@@ -1034,6 +1040,7 @@ impl ScanState {
             }
         }
         self.current = Some(ScanTurn {
+            start: self.scan.valid_len,
             id,
             tool_calls: 0,
             last_text: None,
@@ -1291,6 +1298,16 @@ async fn ensure_directory(path: &Path) -> Result<(), ash_core::AshError> {
     Ok(())
 }
 
+async fn remove_journal(path: &Path) -> Result<(), ash_core::AshError> {
+    tokio::fs::remove_file(path)
+        .await
+        .map_err(StorageError::from)?;
+    if let Some(directory) = path.parent() {
+        sync_directory(directory).await?;
+    }
+    Ok(())
+}
+
 async fn sync_directory(path: &Path) -> Result<(), ash_core::AshError> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
@@ -1450,7 +1467,7 @@ mod tests {
                     input: Input {
                         content: vec![Content::Image {
                             media_type: "image/png".into(),
-                            data: vec![1],
+                            data: vec![1].into(),
                         }],
                     }
                     .into(),
@@ -1808,7 +1825,7 @@ mod tests {
                     Content::Text("inspect".to_string()),
                     Content::Image {
                         media_type: "image/png".to_string(),
-                        data: vec![1, 2, 3],
+                        data: vec![1, 2, 3].into(),
                     },
                 ],
             }
@@ -1827,7 +1844,7 @@ mod tests {
                             "done",
                             vec![Content::Image {
                                 media_type: "image/png".to_string(),
-                                data: vec![4, 5, 6],
+                                data: vec![4, 5, 6].into(),
                             }],
                         )),
                     }),

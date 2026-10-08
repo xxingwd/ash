@@ -14,7 +14,10 @@ pub use error::*;
 pub use event::*;
 pub use identity::*;
 pub use input::*;
-pub use model::{ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream};
+pub use model::{
+    ModelClient, ModelEvent, ModelId, ModelRequest, ModelRequestRef, ModelStream,
+    PreparedModelRequest,
+};
 pub use paths::*;
 pub use snapshot::*;
 pub use tool::*;

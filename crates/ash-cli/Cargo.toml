@@ -15,7 +15,6 @@ ash-agent = { workspace = true }
 ash-collab = { workspace = true }
 ash-tui = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
 futures = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }

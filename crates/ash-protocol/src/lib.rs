@@ -107,7 +107,9 @@ pub(crate) fn text_tool_result(output: &str, is_error: bool) -> Cow<'_, str> {
 }
 
 /// Provider-neutral model client and stream vocabulary.
-pub use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream};
+pub use ash_core::{
+    ModelClient, ModelEvent, ModelRequest, ModelRequestRef, ModelStream, PreparedModelRequest,
+};
 
 #[must_use]
 pub fn create_adapter(cfg: ProviderConfig) -> Arc<dyn ModelClient> {
@@ -123,8 +125,23 @@ struct HttpAdapter {
 }
 
 impl HttpAdapter {
-    fn request(&self, mut body: Value) -> Result<reqwest::RequestBuilder, ash_core::ProtocolError> {
+    fn body(&self, req: ModelRequestRef<'_>) -> Result<Value, ash_core::ProtocolError> {
+        let mut body = match self.config.protocol {
+            Protocol::AnthropicMessages => anthropic::build_request(req),
+            Protocol::Completions => completions::build_request(req),
+            Protocol::Responses => responses::build_request(req),
+        };
         self.config.model_config.apply(&mut body)?;
+        Ok(body)
+    }
+
+    fn request(
+        &self,
+        req: ModelRequestRef<'_>,
+    ) -> Result<(reqwest::RequestBuilder, usize), ash_core::ProtocolError> {
+        let body = serde_json::to_vec(&self.body(req)?)
+            .map_err(|error| ash_core::ProtocolError::InvalidRequest(error.to_string()))?;
+        let tokens = body.len().div_ceil(4);
         let (default, path) = match self.config.protocol {
             Protocol::AnthropicMessages => ("https://api.anthropic.com", "/v1/messages"),
             Protocol::Completions => ("https://api.openai.com", "/v1/chat/completions"),
@@ -140,38 +157,65 @@ impl HttpAdapter {
                 .header("anthropic-version", "2023-06-01"),
             Protocol::Completions | Protocol::Responses => request.bearer_auth(key),
         };
-        Ok(request.json(&body))
+        Ok((
+            request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+            tokens,
+        ))
     }
 }
 
 impl ModelClient for HttpAdapter {
+    fn estimate_request_tokens(&self, req: ModelRequestRef<'_>) -> Option<usize> {
+        self.request(req).ok().map(|(_, tokens)| tokens)
+    }
+
+    fn prepare(
+        &self,
+        req: ModelRequest,
+    ) -> Result<PreparedModelRequest<'_>, ash_core::ProtocolError> {
+        let (request, tokens) = self.request(req.view())?;
+        let protocol = self.config.protocol.clone();
+        let model = req.model;
+        Ok(PreparedModelRequest::new(Some(tokens), move || {
+            let request = request.try_clone().ok_or_else(|| {
+                ash_core::ProtocolError::InvalidRequest(
+                    "prepared request body cannot be replayed".into(),
+                )
+            })?;
+            Ok(match protocol {
+                Protocol::AnthropicMessages => sse::stream(
+                    request,
+                    anthropic::AnthropicDecoder::default().with_model(model.as_str()),
+                ),
+                Protocol::Completions => {
+                    sse::stream(request, completions::CompletionsDecoder::default())
+                }
+                Protocol::Responses => sse::stream(
+                    request,
+                    responses::ResponsesDecoder::default().with_model(model.as_str()),
+                ),
+            })
+        }))
+    }
+
     fn stream(&self, req: ModelRequest) -> Result<ModelStream, ash_core::ProtocolError> {
-        Ok(match self.config.protocol {
-            Protocol::AnthropicMessages => sse::stream(
-                self.request(anthropic::build_request(&req))?,
-                anthropic::AnthropicDecoder::default(),
-            ),
-            Protocol::Completions => sse::stream(
-                self.request(completions::build_request(&req))?,
-                completions::CompletionsDecoder::default(),
-            ),
-            Protocol::Responses => sse::stream(
-                self.request(responses::build_request(&req))?,
-                responses::ResponsesDecoder::default(),
-            ),
-        })
+        self.prepare(req)?.stream()
     }
 }
 
-pub(crate) fn context_turns(context: &ModelContext) -> impl Iterator<Item = (Input, &[Arc<Step>])> {
+pub(crate) fn context_turns(
+    context: &ModelContext,
+) -> impl Iterator<Item = (Cow<'_, Input>, &[Arc<Step>])> {
     context
         .turns()
         .iter()
-        .map(|turn| (turn.input.input(), turn.steps.as_slice()))
+        .map(|turn| (turn.input.model_input(), turn.steps.as_slice()))
         .chain(
             context
                 .current()
-                .map(|(input, steps)| (input.clone(), steps)),
+                .map(|(input, steps)| (Cow::Borrowed(input), steps)),
         )
 }
 
@@ -277,7 +321,7 @@ mod tests {
                 Content::Text("one".into()),
                 Content::Image {
                     media_type: "image/png".into(),
-                    data: vec![1],
+                    data: vec![1].into(),
                 },
                 Content::Text("two".into()),
             ]),
@@ -289,6 +333,163 @@ mod tests {
 #[cfg(test)]
 mod http_tests {
     use super::*;
+    use ash_core::Item;
+
+    fn adapter(protocol: Protocol) -> HttpAdapter {
+        HttpAdapter {
+            config: ProviderConfig {
+                protocol,
+                api_key: secrecy::SecretString::from("test-key"),
+                base_url: None,
+                model_config: ModelConfig::default(),
+            },
+            client: reqwest::Client::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_http_request_estimates_and_replays_the_same_serialized_body() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let byte = socket.read_u8().await.unwrap();
+                    bytes.push(byte);
+                    if bytes.ends_with(b"\r\n\r\n") {
+                        break bytes.len();
+                    }
+                };
+                let headers = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                bytes.resize(header_end + length, 0);
+                socket.read_exact(&mut bytes[header_end..]).await.unwrap();
+                bodies.push(bytes[header_end..].to_vec());
+                let body = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            bodies
+        });
+        let mut adapter = adapter(Protocol::Completions);
+        adapter.config.base_url = Some(format!("http://{address}"));
+        let request = test_support::request(vec![ash_core::Item::Text("你好".into())]);
+        let prepared = adapter.prepare(request).unwrap();
+        for _ in 0..2 {
+            let mut stream = prepared.stream().unwrap();
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                ModelEvent::Stop(ash_core::StopReason::EndTurn)
+            ));
+        }
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies[0], bodies[1]);
+        assert_eq!(
+            prepared.estimated_tokens(),
+            Some(bodies[0].len().div_ceil(4))
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bodies[0]).unwrap()["model"],
+            "test"
+        );
+    }
+
+    #[test]
+    fn estimates_signed_reasoning_once_and_ignores_incompatible_payloads() {
+        for (protocol, name) in [
+            (Protocol::AnthropicMessages, "anthropic"),
+            (Protocol::Responses, "responses"),
+        ] {
+            let adapter = adapter(protocol);
+            let continuation = ash_core::Continuation {
+                protocol: name.into(),
+                model: "test".into(),
+                data: json!({"type": "reasoning", "thinking": "x".repeat(8192)}),
+            };
+            let items = vec![
+                Item::Continuation(continuation.clone()),
+                Item::Text("answer".into()),
+            ];
+            let request = test_support::request(items.clone());
+            let mut displayed = items;
+            displayed.insert(
+                0,
+                Item::Thought {
+                    text: "x".repeat(8192),
+                    elapsed_seconds: 1,
+                },
+            );
+            assert_eq!(
+                adapter.estimate_request_tokens(request.view()),
+                adapter.estimate_request_tokens(test_support::request(displayed).view()),
+            );
+
+            let text_only = test_support::request(vec![Item::Text("answer".into())]);
+            for incompatible in [
+                ash_core::Continuation {
+                    model: "other".into(),
+                    ..continuation.clone()
+                },
+                ash_core::Continuation {
+                    protocol: "other".into(),
+                    ..continuation.clone()
+                },
+            ] {
+                let request = test_support::request(vec![
+                    Item::Continuation(incompatible),
+                    Item::Text("answer".into()),
+                ]);
+                assert_eq!(
+                    adapter.estimate_request_tokens(request.view()),
+                    adapter.estimate_request_tokens(text_only.view()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn completions_estimate_counts_thoughts_and_ignores_opaque_continuations() {
+        let adapter = adapter(Protocol::Completions);
+        let plain = test_support::request(vec![Item::Text("answer".into())]);
+        let items = vec![
+            Item::Thought {
+                text: "x".repeat(8192),
+                elapsed_seconds: 1,
+            },
+            Item::Text("answer".into()),
+        ];
+        let request = test_support::request(items.clone());
+        assert!(
+            adapter.estimate_request_tokens(request.view())
+                > adapter.estimate_request_tokens(plain.view())
+        );
+        let mut with_payload = items;
+        with_payload.insert(
+            0,
+            Item::Continuation(ash_core::Continuation {
+                protocol: "anthropic".into(),
+                model: "test".into(),
+                data: json!({"thinking": "x".repeat(8192)}),
+            }),
+        );
+        assert_eq!(
+            adapter.estimate_request_tokens(request.view()),
+            adapter.estimate_request_tokens(test_support::request(with_payload).view()),
+        );
+    }
 
     #[test]
     fn provider_requests_preserve_urls_auth_and_body_overrides() {
@@ -329,8 +530,9 @@ mod http_tests {
                     client: reqwest::Client::new(),
                 };
                 let request = adapter
-                    .request(json!({"stream":true}))
+                    .request(test_support::request(Vec::new()).view())
                     .unwrap()
+                    .0
                     .build()
                     .unwrap();
                 assert_eq!(request.url().as_str(), format!("{expected_host}{path}"));
@@ -343,11 +545,12 @@ mod http_tests {
                     assert_eq!(request.headers()["authorization"], "Bearer test-key");
                     assert!(!request.headers().contains_key("x-api-key"));
                 }
-                assert_eq!(
+                let body =
                     serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap())
-                        .unwrap(),
-                    json!({"stream":true,"temperature":0.25})
-                );
+                        .unwrap();
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["temperature"], 0.25);
+                assert_eq!(body["model"], "test");
             }
         }
     }

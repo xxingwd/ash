@@ -4,6 +4,7 @@ mod block_layout;
 mod buffer;
 mod fork_picker;
 mod history_block;
+mod host;
 mod inline;
 mod inline_surface;
 mod input;
@@ -23,6 +24,7 @@ mod viewport;
 mod welcome_card;
 mod wrap;
 
-pub use app::{App, UiCommand, UiError, UiEvent, ViewSource};
+pub use app::App;
+pub use host::{InputRecorder, ModelCatalog, ModelSelection};
 
 mod terminal_title;

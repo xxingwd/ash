@@ -171,6 +171,33 @@ impl SearchPath {
     }
 }
 
+pub(crate) fn open_regular(
+    path: &Path,
+    operation: &str,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+) -> Result<std::fs::File, ToolError> {
+    ensure_running(cancellation, deadline)?;
+    let inspect = |error| ToolError::Execution(format!("cannot {operation} file: {error}"));
+    let reject = || ToolError::Execution(format!("{operation} path is not a regular file"));
+    if !std::fs::metadata(path).map_err(inspect)?.is_file() {
+        return Err(reject());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    ensure_running(cancellation, deadline)?;
+    let file = options.open(path).map_err(inspect)?;
+    if !file.metadata().map_err(inspect)?.is_file() {
+        return Err(reject());
+    }
+    Ok(file)
+}
+
 impl WorkspacePath {
     #[cfg(test)]
     pub(crate) fn new(root: &Path, requested: &str) -> Result<Self, ToolError> {
@@ -189,28 +216,7 @@ impl WorkspacePath {
         cancellation: &CancellationToken,
         deadline: Instant,
     ) -> Result<std::fs::File, ToolError> {
-        ensure_running(cancellation, deadline)?;
-        let inspect = |error| ToolError::Execution(format!("cannot {operation} file: {error}"));
-        let reject = || ToolError::Execution(format!("{operation} path is not a regular file"));
-        if !std::fs::metadata(&self.full_path)
-            .map_err(inspect)?
-            .is_file()
-        {
-            return Err(reject());
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-        }
-        ensure_running(cancellation, deadline)?;
-        let file = options.open(&self.full_path).map_err(inspect)?;
-        if !file.metadata().map_err(inspect)?.is_file() {
-            return Err(reject());
-        }
-        Ok(file)
+        open_regular(&self.full_path, operation, cancellation, deadline)
     }
 
     /// Resolve an existing target before reading and replacing it. Reject broken

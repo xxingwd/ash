@@ -1,18 +1,27 @@
-use std::{collections::HashMap, fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
-#[cfg(test)]
-use ash_core::SessionError;
+use ash_agent::Session;
+use ash_collab::AgentControl;
 use ash_core::{
-    AshError, CollaborationLifecycle, Conversation, Input, SessionEvent, SessionHistory, SessionId,
-    SessionPhase, SessionSummary, SessionView, TurnId,
+    AshError, CollaborationLifecycle, Conversation, SessionEvent, SessionHistory, SessionId,
+    SessionPhase, SessionView, TurnId,
 };
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
-use futures::StreamExt;
+use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use tokio::time::Instant;
 
 use crate::{
+    host::{
+        Action, ActionResult, InputRecorder, ModelCatalog, Operation, SessionHost, UiEvent,
+        ViewSource,
+    },
     inline::{BlockStore, RenderPlan, StatusState, TerminalUi},
     input::InputState,
     menu::ComposerMenuState,
@@ -66,101 +75,6 @@ impl RefreshSchedule {
     }
 }
 
-#[derive(Debug)]
-pub enum UiError {
-    Agent(AshError),
-    ControllerStopped,
-    CommandQueueFull,
-    InputDropped,
-}
-
-impl fmt::Display for UiError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Agent(error) => write!(formatter, "{error}"),
-            Self::ControllerStopped => formatter.write_str("session controller has stopped"),
-            Self::CommandQueueFull => formatter.write_str("session command queue is full"),
-            Self::InputDropped => formatter.write_str("session controller dropped the input"),
-        }
-    }
-}
-
-impl std::error::Error for UiError {}
-
-impl From<AshError> for UiError {
-    fn from(error: AshError) -> Self {
-        Self::Agent(error)
-    }
-}
-
-#[derive(Debug)]
-pub enum UiCommand {
-    ListModels,
-    SelectModel(String),
-    Submit {
-        input: String,
-        reply: tokio::sync::oneshot::Sender<Result<TurnId, UiError>>,
-    },
-    Cancel,
-    Undo,
-    Compact,
-    NewSession,
-    ListSessions,
-    ResumeSession(SessionId),
-    ForkSession(TurnId),
-    Exit,
-}
-
-#[derive(Debug, Clone)]
-pub enum UiEvent {
-    ModelsListed {
-        models: Vec<crate::ModelOption>,
-    },
-    ModelChanged {
-        model: String,
-        provider: String,
-        protocol: String,
-    },
-    Session {
-        session_id: SessionId,
-        event: SessionEvent,
-    },
-    SessionRecovered(SessionHistory),
-    ConversationChanged {
-        source: ViewSource,
-        conversation: Conversation,
-        input: Option<Input>,
-    },
-    CompactionCompleted {
-        changed: bool,
-        conversation: Conversation,
-    },
-    SessionsListed {
-        sessions: Vec<SessionSummary>,
-    },
-    CommandFailed(String),
-    Warning(String),
-}
-
-#[derive(Clone)]
-pub struct ViewSource(Arc<dyn Fn() -> SessionView + Send + Sync>);
-
-impl ViewSource {
-    pub fn new(query: impl Fn() -> SessionView + Send + Sync + 'static) -> Self {
-        Self(Arc::new(query))
-    }
-
-    fn read(&self) -> SessionView {
-        (self.0)()
-    }
-}
-
-impl fmt::Debug for ViewSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ViewSource")
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct TranscriptTurn {
     pub(crate) id: Option<TurnId>,
@@ -172,6 +86,7 @@ enum BackgroundAction {
     ListModels,
     SelectModel,
     ListSessions,
+    New,
     Resume,
     Fork,
     Compact,
@@ -216,40 +131,31 @@ enum LoopAction {
 struct PendingSubmission {
     input: String,
     policy: SubmissionPolicy,
-    result: tokio::sync::oneshot::Receiver<Result<TurnId, UiError>>,
+    result: BoxFuture<'static, Result<TurnId, AshError>>,
 }
 
 impl PendingSubmission {
-    fn send(
-        commands: &tokio::sync::mpsc::Sender<UiCommand>,
-        input: String,
-        policy: SubmissionPolicy,
-    ) -> Result<Self, UiError> {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        commands
-            .try_send(UiCommand::Submit {
-                input: input.clone(),
-                reply,
-            })
-            .map_err(|error| match error {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => UiError::CommandQueueFull,
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => UiError::ControllerStopped,
-            })?;
-        Ok(Self {
+    fn send(session: &Session, input: String, policy: SubmissionPolicy) -> Self {
+        let session = session.clone();
+        let submitted = input.clone();
+        Self {
             input,
             policy,
-            result,
-        })
+            result: Box::pin(async move {
+                session
+                    .submit(submitted)
+                    .await
+                    .map(|submission| submission.id())
+            }),
+        }
     }
 
-    async fn wait(&mut self) -> Result<TurnId, UiError> {
-        (&mut self.result)
-            .await
-            .map_err(|_| UiError::InputDropped)?
+    async fn wait(&mut self) -> Result<TurnId, AshError> {
+        (&mut self.result).await
     }
 }
 
-async fn submission_result(submission: &mut Option<PendingSubmission>) -> Result<TurnId, UiError> {
+async fn submission_result(submission: &mut Option<PendingSubmission>) -> Result<TurnId, AshError> {
     match submission {
         Some(submission) => submission.wait().await,
         None => std::future::pending().await,
@@ -295,7 +201,10 @@ impl AppState {
     }
 
     fn submission_policy(&self) -> Option<SubmissionPolicy> {
-        if self.pending_action.is_some() || self.suppressed_turn.is_some() {
+        if self.pending_action.is_some()
+            || self.suppressed_turn.is_some()
+            || self.submission.is_some()
+        {
             return None;
         }
         match self.phase() {
@@ -484,6 +393,17 @@ impl AppState {
         plan
     }
 
+    fn recover_history(&mut self, history: SessionHistory) -> RenderPlan {
+        self.refresh_view();
+        let mut plan = self.recover_session(history.conversation, &history.snapshot);
+        if let Some(active) = history.active {
+            for step in active.steps {
+                plan = plan.merge(self.commit_step(&step));
+            }
+        }
+        plan
+    }
+
     fn queue_input(&mut self, turn_id: TurnId, input: String) {
         self.inputs.insert(turn_id, input);
     }
@@ -596,23 +516,56 @@ impl App {
     /// alternate screen) fails and cannot be recovered.
     pub async fn run(
         mut self,
-        mut events: impl futures::Stream<Item = UiEvent> + Unpin,
-        commands: tokio::sync::mpsc::Sender<UiCommand>,
+        session: Session,
+        control: AgentControl,
+        models: Arc<dyn ModelCatalog>,
+        record_input: InputRecorder,
+    ) -> anyhow::Result<()> {
+        let mut host = SessionHost::new(session, control, models);
+        let result = self.run_terminal(&mut host, record_input).await;
+        host.finish(result).await
+    }
+
+    async fn run_terminal(
+        &mut self,
+        host: &mut SessionHost,
+        record_input: InputRecorder,
     ) -> anyhow::Result<()> {
         let mut terminal = TerminalUi::enter()?;
         let mut state = AppState::new(
             std::mem::take(&mut self.input_history),
-            self.protocol,
-            self.model,
-            self.working_dir,
+            std::mem::take(&mut self.protocol),
+            std::mem::take(&mut self.model),
+            std::mem::take(&mut self.working_dir),
         );
-        state.provider = self.provider;
+        state.provider = std::mem::take(&mut self.provider);
+        let mut events = host.session().events();
+        let mut events_open = true;
+        let mut recovering = false;
+        let mut commands = VecDeque::<Action>::new();
+        let mut operations = FuturesUnordered::<Operation>::new();
         let mut keys = EventStream::new();
         let mut refresh = RefreshSchedule::default();
+        let result = async {
+        let history = host.session().history().await?;
+        let initial = state.change_conversation(
+            host.view_source(),
+            history.conversation.clone(),
+        );
         let effect = state.welcome();
-        state.apply(&mut terminal, effect)?;
+        let recovery = if history.active.is_some() {
+            state.recover_history(history)
+        } else {
+            RenderPlan::None
+        };
+        state.apply(&mut terminal, effect.merge(initial).merge(recovery))?;
 
         loop {
+
+            if !events_open && operations.is_empty() && host.is_idle() { break; }
+            while let Some(command) = commands.pop_front() {
+                host.start(command, &mut operations);
+            }
             refresh.sync(
                 state.activity_header().is_some(),
                 state.needs_refresh(),
@@ -621,6 +574,19 @@ impl App {
             tokio::select! {
                 biased;
                 result = submission_result(&mut state.submission) => {
+                    if result.is_ok() {
+                        if let Some(submission) = &state.submission {
+                            let record = Arc::clone(&record_input);
+                            let input = submission.input.clone();
+                            operations.push(Box::pin(async move {
+                                let event = match record(input).await {
+                                    Ok(()) => return Ok(ActionResult::None),
+                                    Err(error) => UiEvent::Warning(format!("Cannot record input history: {error}")),
+                                };
+                                Ok(ActionResult::Event(event))
+                            }));
+                        }
+                    }
                     let (plan, action) = finish_submission(&mut state, result);
                     state.apply(&mut terminal, plan)?;
                     if action == LoopAction::ResetTimers {
@@ -630,7 +596,7 @@ impl App {
                 key = keys.next() => {
                     let Some(key) = key else { break };
                     let event = key?;
-                    match handle_terminal_event(&mut state, &mut terminal, &commands, event).await? {
+                    match handle_terminal_event(&mut state, &mut terminal, &mut commands, host.session(), event).await? {
                         LoopAction::Continue => {}
                         LoopAction::ResetTimers => refresh.reset_display(Instant::now()),
                         LoopAction::Exit => break,
@@ -645,20 +611,75 @@ impl App {
                         terminal.refresh_title(&state)?;
                     }
                 }
-                event = events.next() => {
-                    let Some(event) = event else { break };
-                    match handle_ui_event(&mut state, &mut terminal, event)? {
-                        LoopAction::Continue => {}
-                        LoopAction::ResetTimers => {
-                            refresh.reset_display(Instant::now());
+                completed = host.next(&mut operations), if !host.is_idle() || !operations.is_empty() => {
+                    match completed {
+                        Some(Ok(ActionResult::Changed { session, events: next_events, history, input, model })) => {
+                            events = next_events;
+                            events_open = true;
+                            recovering = false;
+                            host.adopt(session);
+                            state.select_session(host.view_source(), history.conversation.clone());
+                            state.pending_action = None;
+                            state.menu.close_picker();
+                            if let Some(input) = input { state.input.set_text(input.text()); }
+                            state.model = model.name;
+                            state.provider = model.provider;
+                            state.protocol = model.protocol;
+                            let recovery = state.recover_history(*history);
+                            state.apply(&mut terminal, recovery)?;
                         }
-                        LoopAction::Exit => break,
+                        Some(Ok(ActionResult::Rejected { session, error })) => {
+                            host.retire(session);
+                            handle_ui_event(&mut state, &mut terminal, UiEvent::CommandFailed(error.to_string()))?;
+                        }
+                        Some(Ok(ActionResult::Closed { session_id, result })) => {
+                            if let Some(warning) = host.finish_close(session_id, result) {
+                                handle_ui_event(&mut state, &mut terminal, UiEvent::Warning(warning))?;
+                            }
+                        }
+                        Some(Ok(ActionResult::Recovered { session_id, history })) => {
+                            if state.session_id() != Some(session_id) { continue; }
+                            recovering = false;
+                            match history {
+                                Ok(history) => {
+                                    let plan = state.recover_history(history);
+                                    state.apply(&mut terminal, plan)?;
+                                }
+                                Err(error) => { handle_ui_event(&mut state, &mut terminal, UiEvent::CommandFailed(error.to_string()))?; }
+                            }
+                        }
+                        Some(Ok(ActionResult::Event(event))) => { handle_ui_event(&mut state, &mut terminal, event)?; }
+                        Some(Ok(ActionResult::None)) | None => {}
+                        Some(Err(error)) => { handle_ui_event(&mut state, &mut terminal, UiEvent::CommandFailed(error.to_string()))?; }
                     }
                 }
+                event = events.next(), if events_open && !recovering => match event {
+                    Some(Ok(event)) => {
+                        state.refresh_view();
+                        if handle_session_event(&mut state, &mut terminal, event)? == LoopAction::ResetTimers {
+                            refresh.reset_display(Instant::now());
+                        }
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "session event receiver lagged");
+                        recovering = true;
+                        let session = host.session().clone();
+                        events = session.events();
+                        operations.push(Box::pin(async move {
+                            Ok(ActionResult::Recovered { session_id: session.id(), history: session.history().await })
+                        }));
+                    }
+                    None => events_open = false,
+                },
             }
         }
 
-        terminal.leave(&mut state)?;
+        Ok::<_, anyhow::Error>(()) }.await;
+        operations.clear();
+        state.submission = None;
+        let terminal_result = terminal.leave(&mut state);
+        result?;
+        terminal_result?;
         Ok(())
     }
 }
@@ -680,38 +701,20 @@ fn handle_ui_event(
             model,
             provider,
             protocol,
+            warning,
         } => {
             state.finish_background(BackgroundAction::SelectModel);
             state.model = model;
             state.provider = provider;
             state.protocol = protocol;
             state.refresh_view();
-            let effect = state.command_output(&format!("Model: {}", state.model));
+            let mut effect = state.command_output(&format!("Model: {}", state.model));
+            if let Some(warning) = warning {
+                effect = effect.merge(state.error(&warning));
+            }
             state.apply(terminal, effect)?;
             Ok(LoopAction::Continue)
         }
-        UiEvent::Session { session_id, event } if state.session_id() == Some(session_id) => {
-            if matches!(
-                event,
-                SessionEvent::Started { .. }
-                    | SessionEvent::StepCommitted { .. }
-                    | SessionEvent::ToolFinished { .. }
-                    | SessionEvent::Finished { .. }
-                    | SessionEvent::Discarded { .. }
-            ) {
-                state.refresh_view();
-            }
-            handle_session_event(state, terminal, event)
-        }
-        UiEvent::SessionRecovered(history)
-            if state.session_id() == Some(history.snapshot.identity.id()) =>
-        {
-            state.refresh_view();
-            let plan = state.recover_session(history.conversation, &history.snapshot);
-            state.apply(terminal, plan)?;
-            Ok(LoopAction::Continue)
-        }
-        UiEvent::Session { .. } | UiEvent::SessionRecovered(_) => Ok(LoopAction::Continue),
         UiEvent::CommandFailed(error) => {
             state.finish_command_failure();
             let plan = state.error(&error).merge(RenderPlan::Redraw);
@@ -736,20 +739,6 @@ fn handle_ui_event(
                 RenderPlan::None
             }
             .merge(state.finish_compaction(changed));
-            state.apply(terminal, effect)?;
-            Ok(LoopAction::Continue)
-        }
-        UiEvent::ConversationChanged {
-            source,
-            conversation,
-            input,
-        } => {
-            let effect = state.change_conversation(source, conversation);
-            state.menu.close_picker();
-            state.pending_action = None;
-            if let Some(input) = input {
-                state.input.set_text(input.text());
-            }
             state.apply(terminal, effect)?;
             Ok(LoopAction::Continue)
         }
@@ -814,7 +803,9 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
                 RenderPlan::None
             };
             state.track_turn(turn_id);
-            state.turn.committed_steps = 0;
+            if !already_tracked {
+                state.turn.committed_steps = 0;
+            }
             let effect = RenderPlan::Redraw.merge(input_effect);
             let action = if already_tracked {
                 LoopAction::Continue
@@ -904,7 +895,8 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
 async fn handle_terminal_event(
     state: &mut AppState,
     terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
+    commands: &mut VecDeque<Action>,
+    session: &Session,
     event: CrosstermEvent,
 ) -> anyhow::Result<LoopAction> {
     match event {
@@ -928,7 +920,7 @@ async fn handle_terminal_event(
         CrosstermEvent::Key(key)
             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
         {
-            handle_key(state, terminal, commands, key).await
+            handle_key(state, terminal, commands, session, key).await
         }
         _ => Ok(LoopAction::Continue),
     }
@@ -937,7 +929,8 @@ async fn handle_terminal_event(
 async fn handle_key(
     state: &mut AppState,
     terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
+    commands: &mut VecDeque<Action>,
+    session: &Session,
     key: KeyEvent,
 ) -> anyhow::Result<LoopAction> {
     if state.menu.picker_is_visible() {
@@ -975,7 +968,7 @@ async fn handle_key(
             state.apply(terminal, effect)?;
             return Ok(LoopAction::Continue);
         }
-        KeyCode::Enter => return submit_input(state, terminal, commands).await,
+        KeyCode::Enter => return submit_input(state, terminal, commands, session).await,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             match ctrl_c_action(state.input.is_empty(), state.can_cancel()) {
                 CtrlCAction::ClearInput => state.input.clear(),
@@ -986,7 +979,6 @@ async fn handle_key(
                     return cancel_turn(state, terminal, commands).await;
                 }
                 CtrlCAction::Exit => {
-                    let _ = commands.send(UiCommand::Exit).await;
                     return Ok(LoopAction::Exit);
                 }
             }
@@ -994,7 +986,6 @@ async fn handle_key(
         KeyCode::Char('d')
             if key.modifiers.contains(KeyModifiers::CONTROL) && state.input.is_empty() =>
         {
-            let _ = commands.send(UiCommand::Exit).await;
             return Ok(LoopAction::Exit);
         }
         KeyCode::Char(character) => state.input.insert(character),
@@ -1023,7 +1014,7 @@ async fn handle_key(
 async fn handle_picker_key(
     state: &mut AppState,
     terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
+    commands: &mut VecDeque<Action>,
     key: KeyEvent,
 ) -> anyhow::Result<LoopAction> {
     if edit_picker_input(&mut state.menu, key) {
@@ -1037,7 +1028,7 @@ async fn handle_picker_key(
                     action.map(|index| {
                         (
                             BackgroundAction::SelectModel,
-                            UiCommand::SelectModel(models.picker.items()[index].id.clone()),
+                            Action::SelectModel(models.picker.items()[index].id.clone()),
                         )
                     })
                 })
@@ -1047,7 +1038,7 @@ async fn handle_picker_key(
                     action.map(|index| {
                         (
                             BackgroundAction::Resume,
-                            UiCommand::ResumeSession(sessions.picker.items()[index].session_id),
+                            Action::ResumeSession(sessions.picker.items()[index].session_id),
                         )
                     })
                 }),
@@ -1056,7 +1047,7 @@ async fn handle_picker_key(
                     action.map(|index| {
                         (
                             BackgroundAction::Fork,
-                            UiCommand::ForkSession(points.picker.items()[index].turn_id),
+                            Action::ForkSession(points.picker.items()[index].turn_id),
                         )
                     })
                 }),
@@ -1079,9 +1070,7 @@ async fn handle_picker_key(
     };
     state.render(terminal)?;
     if let Some(command) = command {
-        if commands.send(command).await.is_err() {
-            return Ok(LoopAction::Exit);
-        }
+        commands.push_back(command);
     }
     Ok(LoopAction::Continue)
 }
@@ -1238,7 +1227,7 @@ const fn ctrl_c_action(input_is_empty: bool, can_cancel: bool) -> CtrlCAction {
 async fn cancel_turn(
     state: &mut AppState,
     terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
+    commands: &mut VecDeque<Action>,
 ) -> anyhow::Result<LoopAction> {
     state.refresh_view();
     state.prepare_cancellation();
@@ -1246,17 +1235,15 @@ async fn cancel_turn(
         return Ok(LoopAction::Continue);
     }
     state.render(terminal)?;
-    Ok(if commands.send(UiCommand::Cancel).await.is_err() {
-        LoopAction::Exit
-    } else {
-        LoopAction::Continue
-    })
+    commands.push_back(Action::Cancel);
+    Ok(LoopAction::Continue)
 }
 
 async fn submit_input(
     state: &mut AppState,
     terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
+    commands: &mut VecDeque<Action>,
+    session: &Session,
 ) -> anyhow::Result<LoopAction> {
     if state.submission.is_some() {
         return Ok(LoopAction::Continue);
@@ -1275,20 +1262,14 @@ async fn submit_input(
     }
     if slash_command::is_bare_exit(&input) {
         state.commit_exit(&input);
-        let _ = commands.send(UiCommand::Exit).await;
         return Ok(LoopAction::Exit);
     }
 
     match (policy, parsed) {
         (policy, ParsedInput::Message) => {
-            match PendingSubmission::send(commands, input.clone(), policy) {
-                Ok(submission) => {
-                    state.submission = Some(submission);
-                    state.apply(terminal, RenderPlan::Redraw)?;
-                    Ok(LoopAction::Continue)
-                }
-                Err(error) => reject_input(state, terminal, input, "submit", &error),
-            }
+            state.submission = Some(PendingSubmission::send(session, input, policy));
+            state.apply(terminal, RenderPlan::Redraw)?;
+            Ok(LoopAction::Continue)
         }
         (_, ParsedInput::Invalid(error)) => {
             let effect = state.command_error(&error);
@@ -1303,7 +1284,7 @@ async fn submit_input(
 
 fn finish_submission(
     state: &mut AppState,
-    result: Result<TurnId, UiError>,
+    result: Result<TurnId, AshError>,
 ) -> (RenderPlan, LoopAction) {
     let Some(PendingSubmission { input, policy, .. }) = state.submission.take() else {
         return (RenderPlan::None, LoopAction::Continue);
@@ -1343,23 +1324,10 @@ fn finish_submission(
     }
 }
 
-fn reject_input(
-    state: &mut AppState,
-    terminal: &mut TerminalUi,
-    input: String,
-    action: &str,
-    error: &UiError,
-) -> anyhow::Result<LoopAction> {
-    state.input.set_text(input);
-    let effect = state.error(&format!("Failed to {action} input: {error}"));
-    state.apply(terminal, effect)?;
-    Ok(LoopAction::Continue)
-}
-
 async fn run_command(
     state: &mut AppState,
     terminal: &mut TerminalUi,
-    commands: &tokio::sync::mpsc::Sender<UiCommand>,
+    commands: &mut VecDeque<Action>,
     command: SlashCommand,
     input: &str,
 ) -> anyhow::Result<LoopAction> {
@@ -1367,19 +1335,20 @@ async fn run_command(
     let outgoing = match command {
         SlashCommand::Model => {
             state.pending_action = Some(BackgroundAction::ListModels);
-            Some(UiCommand::ListModels)
+            Some(Action::ListModels)
         }
         SlashCommand::New | SlashCommand::Clear => {
             state.menu.close_picker();
-            Some(UiCommand::NewSession)
+            state.pending_action = Some(BackgroundAction::New);
+            Some(Action::NewSession)
         }
         SlashCommand::Resume => {
             state.pending_action = Some(BackgroundAction::ListSessions);
-            Some(UiCommand::ListSessions)
+            Some(Action::ListSessions)
         }
         SlashCommand::Undo => {
             state.pending_action = Some(BackgroundAction::Undo);
-            Some(UiCommand::Undo)
+            Some(Action::Undo)
         }
         SlashCommand::Fork => {
             let points = state
@@ -1404,7 +1373,7 @@ async fn run_command(
         SlashCommand::Compact => {
             state.refresh_view();
             state.pending_action = Some(BackgroundAction::Compact);
-            Some(UiCommand::Compact)
+            Some(Action::Compact)
         }
         SlashCommand::Status => {
             effect = effect.merge(state.show_session_status());
@@ -1412,15 +1381,12 @@ async fn run_command(
         }
         SlashCommand::Exit => {
             state.commit_exit(input);
-            let _ = commands.send(UiCommand::Exit).await;
             return Ok(LoopAction::Exit);
         }
     };
     state.apply(terminal, effect)?;
     if let Some(command) = outgoing {
-        if commands.send(command).await.is_err() {
-            return Ok(LoopAction::Exit);
-        }
+        commands.push_back(command);
     }
     Ok(LoopAction::Continue)
 }
@@ -1444,6 +1410,63 @@ fn inserts_newline(key: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash_core::Input;
+
+    #[test]
+    fn recovered_active_steps_survive_buffered_start_and_duplicate_commit_events() {
+        let identity = ash_core::SessionIdentity::root(SessionId::new());
+        let id = TurnId::new();
+        let input = Arc::new(ash_core::AcceptedInput {
+            id,
+            input: "question".into(),
+        });
+        let step = Arc::new(ash_core::Step {
+            items: vec![ash_core::Item::Text("committed".into())],
+        });
+        let mut snapshot = snapshot(identity);
+        snapshot.current_input = Some(input.clone());
+        snapshot.phase = SessionPhase::Running {
+            turn_id: id,
+            activity: Default::default(),
+        };
+        let mut state = test_state();
+        state.recover_history(SessionHistory {
+            conversation: Conversation::new(),
+            snapshot: Arc::new(snapshot),
+            active: Some(ash_core::ActiveTurn {
+                input,
+                steps: vec![step.clone()],
+            }),
+        });
+        assert_eq!(state.turn.committed_steps, 1);
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("question".into()),
+            },
+        );
+        update_session(
+            &mut state,
+            SessionEvent::StepCommitted {
+                turn_id: id,
+                index: 0,
+                step,
+            },
+        );
+        assert_eq!(state.turn.committed_steps, 1);
+        update_session(
+            &mut state,
+            SessionEvent::StepCommitted {
+                turn_id: id,
+                index: 1,
+                step: Arc::new(ash_core::Step {
+                    items: vec![ash_core::Item::Text("next".into())],
+                }),
+            },
+        );
+        assert_eq!(state.turn.committed_steps, 2);
+    }
 
     fn snapshot(identity: ash_core::SessionIdentity) -> ash_core::SessionSnapshot {
         ash_core::SessionSnapshot {
@@ -1608,10 +1631,10 @@ mod tests {
             collaboration: None,
         });
         assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Queue));
-        let (commands, _receiver) = tokio::sync::mpsc::channel(1);
-        state.submission = Some(
-            PendingSubmission::send(&commands, "next".into(), SubmissionPolicy::Queue).unwrap(),
-        );
+        state.submission = Some(PendingSubmission {
+            policy: SubmissionPolicy::Queue,
+            ..pending_submission("next")
+        });
         finish_submission(&mut state, Ok(TurnId::new()));
         assert_eq!(state.displayed_turn_id(), None);
         assert!(state.blocks.pending().is_empty());
@@ -1883,13 +1906,13 @@ mod tests {
                 result: Ok("contents".into()),
             })
         };
-        state.commit_step(&ash_core::Step {
+        state.commit_step(&Arc::new(ash_core::Step {
             items: vec![
                 read("router.rs"),
                 ash_core::Item::Text("\n\n".into()),
                 read("api.rs"),
             ],
-        });
+        }));
         let groups = crate::viewport::grouped_transcript(state.blocks.pending(), 79, false, None);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].buffer.area.height, 1);
@@ -2274,11 +2297,10 @@ mod tests {
         assert!(!state.should_notify_completion(&event));
         state.finish_turn(next);
 
-        let (commands, _receiver) = tokio::sync::mpsc::channel(1);
-        state.submission = Some(
-            PendingSubmission::send(&commands, "follow up".into(), SubmissionPolicy::Queue)
-                .unwrap(),
-        );
+        state.submission = Some(PendingSubmission {
+            policy: SubmissionPolicy::Queue,
+            ..pending_submission("follow up")
+        });
         assert!(!state.should_notify_completion(&event));
         state.submission = None;
 
@@ -2593,69 +2615,18 @@ mod tests {
         assert_eq!(state.input.text(), "/new");
     }
 
-    #[tokio::test]
-    async fn confirmed_input_returns_the_controller_rejection() {
-        let (commands, mut incoming) = tokio::sync::mpsc::channel(1);
-        let mut submission = PendingSubmission::send(
-            &commands,
-            "change direction".into(),
-            SubmissionPolicy::Start,
-        )
-        .unwrap();
-
-        let Some(UiCommand::Submit { input, reply }) = incoming.recv().await else {
-            panic!("expected submit command");
-        };
-        assert_eq!(input, "change direction");
-        reply
-            .send(Err(UiError::Agent(AshError::Session(
-                SessionError::InactiveTurn,
-            ))))
-            .unwrap();
-
-        let error = submission.wait().await.unwrap_err();
-        assert_eq!(error.to_string(), SessionError::InactiveTurn.to_string());
-    }
-
-    #[tokio::test]
-    async fn pending_submission_keeps_event_backpressure_from_blocking_confirmation() {
-        let (commands, mut incoming) = tokio::sync::mpsc::channel(1);
-        let (outgoing, mut events) = tokio::sync::mpsc::channel(1);
-        outgoing.send(()).await.unwrap();
-        let turn_id = TurnId::new();
-        let controller = tokio::spawn(async move {
-            outgoing.send(()).await.unwrap();
-            let Some(UiCommand::Submit { reply, .. }) = incoming.recv().await else {
-                panic!("expected submission");
-            };
-            reply.send(Ok(turn_id)).unwrap();
-        });
-        let mut submission = Some(
-            PendingSubmission::send(&commands, "hello".into(), SubmissionPolicy::Start).unwrap(),
-        );
-        let confirmed = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                tokio::select! {
-                    biased;
-                    result = submission_result(&mut submission) => break result.unwrap(),
-                    Some(()) = events.recv() => {}
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(confirmed, turn_id);
-        controller.await.unwrap();
+    fn pending_submission(input: &str) -> PendingSubmission {
+        PendingSubmission {
+            input: input.into(),
+            policy: SubmissionPolicy::Start,
+            result: Box::pin(std::future::pending()),
+        }
     }
 
     #[test]
     fn submission_confirmation_preserves_the_next_draft() {
-        let (commands, _incoming) = tokio::sync::mpsc::channel(1);
         let mut state = test_state();
-        state.submission = Some(
-            PendingSubmission::send(&commands, "submitted".into(), SubmissionPolicy::Start)
-                .unwrap(),
-        );
+        state.submission = Some(pending_submission("submitted"));
         state.input.set_text("next draft");
         let turn_id = TurnId::new();
         let (_, action) = finish_submission(&mut state, Ok(turn_id));
@@ -2668,12 +2639,8 @@ mod tests {
     #[test]
     fn late_submission_confirmation_does_not_repeat_started_or_finished_inputs() {
         for finished in [false, true] {
-            let (commands, _incoming) = tokio::sync::mpsc::channel(1);
             let mut state = test_state();
-            state.submission = Some(
-                PendingSubmission::send(&commands, "submitted".into(), SubmissionPolicy::Start)
-                    .unwrap(),
-            );
+            state.submission = Some(pending_submission("submitted"));
             let id = TurnId::new();
             update_session(
                 &mut state,
@@ -2700,16 +2667,6 @@ mod tests {
             assert_eq!(state.displayed_turn_id(), (!finished).then_some(id));
             assert_eq!(state.input(id), (!finished).then_some("submitted"));
         }
-    }
-
-    #[test]
-    fn submission_rejects_a_full_command_queue_without_waiting() {
-        let (commands, _incoming) = tokio::sync::mpsc::channel(1);
-        commands.try_send(UiCommand::Cancel).unwrap();
-        assert!(matches!(
-            PendingSubmission::send(&commands, "hello".into(), SubmissionPolicy::Start),
-            Err(UiError::CommandQueueFull)
-        ));
     }
 
     #[test]

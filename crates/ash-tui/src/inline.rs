@@ -1,4 +1,4 @@
-use std::{io, time::Instant};
+use std::{io, sync::Arc, time::Instant};
 
 use ash_core::{Item, Step, ToolCallId, Turn, TurnId, TurnResult};
 use crossterm::terminal;
@@ -411,7 +411,7 @@ impl AppState {
     }
 
     /// Replace the current preview with one durable step and move it into scrollback.
-    pub fn commit_step(&mut self, step: &Step) -> RenderPlan {
+    pub fn commit_step(&mut self, step: &Arc<Step>) -> RenderPlan {
         self.finish_live_output();
         if let Some(turn_id) = self.turn.id {
             self.blocks.remove_streamed_turn(Some(turn_id), turn_id);
@@ -651,18 +651,6 @@ impl AppState {
         self.push_block(LiveBlock::history(block));
     }
 
-    fn push_assistant_block(&mut self, source: String) {
-        self.push_block(LiveBlock::assistant(source));
-    }
-
-    fn push_thought_block(&mut self, source: String, elapsed_seconds: u64) {
-        self.push_block(LiveBlock::thought(source, elapsed_seconds));
-    }
-
-    fn push_tool_block(&mut self, name: String, arguments: Value, output: String, is_error: bool) {
-        self.push_block(LiveBlock::tool(name, arguments, output, is_error));
-    }
-
     /// Project one settled turn. Live input has already been committed by the
     /// composer, while restored input must be rendered here.
     fn push_turn(&mut self, turn: &Turn, render_input: bool) {
@@ -674,32 +662,14 @@ impl AppState {
         }
     }
 
-    fn push_step(&mut self, step: &Step) {
-        for item in &step.items {
-            match item {
-                Item::Text(text) if !text.trim().is_empty() => {
-                    self.push_assistant_block(text.clone());
-                }
-                Item::Thought {
-                    text,
-                    elapsed_seconds,
-                } if !text.trim().is_empty() => {
-                    self.push_thought_block(text.clone(), *elapsed_seconds);
-                }
-                Item::ToolCall(call) => {
-                    let (output, is_error) = match &call.result {
-                        Ok(output) => (output.text.clone(), false),
-                        Err(error) => (error.clone(), true),
-                    };
-                    self.push_tool_block(
-                        call.name.clone(),
-                        call.arguments.clone(),
-                        output,
-                        is_error,
-                    );
-                }
-                Item::Text(_) | Item::Thought { .. } => {}
+    fn push_step(&mut self, step: &Arc<Step>) {
+        for (index, item) in step.items.iter().enumerate() {
+            if matches!(item, Item::Text(text) | Item::Thought { text, .. } if text.trim().is_empty())
+                || matches!(item, Item::Continuation(_))
+            {
+                continue;
             }
+            self.push_block(LiveBlock::committed(Arc::clone(step), index));
         }
     }
 

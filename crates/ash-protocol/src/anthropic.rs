@@ -8,7 +8,7 @@ use crate::{
     pending_calls::{usage_event, PendingCall},
     sse,
 };
-use ash_core::{ModelEvent, ModelRequest};
+use ash_core::{ModelEvent, ModelRequestRef};
 
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
@@ -23,7 +23,7 @@ fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
     })
 }
 
-pub(crate) fn build_request(req: &ModelRequest) -> Value {
+pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut messages = Vec::new();
     if let Some(summary) = req.context.summary() {
         messages.push(json!({
@@ -31,7 +31,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Value {
             "content": [{"type": "text", "text": summary}],
         }));
     }
-    for (input, steps) in context_turns(&req.context) {
+    for (input, steps) in context_turns(req.context) {
         messages.push(json!({
             "role": "user",
             "content": input.content.iter().map(|content| match content {
@@ -42,7 +42,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Value {
             }).collect::<Vec<Value>>(),
         }));
         for step in steps {
-            push_step(&mut messages, step);
+            push_step(&mut messages, step, req.model.as_str());
         }
     }
 
@@ -74,19 +74,23 @@ pub(crate) fn build_request(req: &ModelRequest) -> Value {
     body
 }
 
-fn push_step(messages: &mut Vec<Value>, step: &Step) {
+fn push_step(messages: &mut Vec<Value>, step: &Step, model: &str) {
     let assistant = step
         .items
         .iter()
-        .map(|item| match item {
-            Item::Text(text) => json!({"type": "text", "text": text}),
-            Item::Thought { text, .. } => json!({"type": "thinking", "thinking": text}),
-            Item::ToolCall(call) => json!({
+        .filter_map(|item| match item {
+            Item::Text(text) => Some(json!({"type": "text", "text": text})),
+            Item::Thought { .. } => None,
+            Item::Continuation(data) if data.protocol == "anthropic" && data.model == model => {
+                Some(data.data.clone())
+            }
+            Item::Continuation(_) => None,
+            Item::ToolCall(call) => Some(json!({
                 "type": "tool_use",
                 "id": call.id.as_str(),
                 "name": call.name,
                 "input": call.arguments,
-            }),
+            })),
         })
         .collect::<Vec<_>>();
     if !assistant.is_empty() {
@@ -122,6 +126,8 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
 
 #[derive(Default)]
 pub(crate) struct AnthropicDecoder {
+    model: String,
+    thinking: BTreeMap<u64, Value>,
     calls: BTreeMap<u64, PendingCall>,
     /// Stop reason announced by `message_delta`; not yet a terminal state.
     announced_stop: Option<StopReason>,
@@ -130,6 +136,10 @@ pub(crate) struct AnthropicDecoder {
 }
 
 impl AnthropicDecoder {
+    pub(crate) fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_string();
+        self
+    }
     fn block_index(event: &Value) -> Result<u64, ProtocolError> {
         event["index"].as_u64().ok_or_else(|| {
             ProtocolError::InvalidResponse(
@@ -180,6 +190,13 @@ impl AnthropicDecoder {
 
     fn content_block_start(&mut self, event: &Value) -> Result<(), ProtocolError> {
         let block = &event["content_block"];
+        if matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        ) {
+            self.thinking
+                .insert(Self::block_index(event)?, block.clone());
+        }
         if block["type"].as_str() == Some("tool_use") {
             let index = Self::block_index(event)?;
             let id = block["id"].as_str().ok_or_else(|| {
@@ -207,8 +224,31 @@ impl AnthropicDecoder {
                     items.push(ModelEvent::Text(text.to_string()));
                 }
             }
+            Some("signature_delta") => {
+                let index = Self::block_index(event)?;
+                let block = self.thinking.get_mut(&index).ok_or_else(|| {
+                    ProtocolError::InvalidResponse(
+                        "signature references unknown thinking block".into(),
+                    )
+                })?;
+                let signature = delta["signature"].as_str().ok_or_else(|| {
+                    ProtocolError::InvalidResponse("signature delta is missing signature".into())
+                })?;
+                let mut value = block["signature"].as_str().unwrap_or_default().to_string();
+                value.push_str(signature);
+                block["signature"] = json!(value);
+            }
             Some("thinking_delta") => {
                 if let Some(text) = delta["thinking"].as_str() {
+                    let index = Self::block_index(event)?;
+                    let block = self.thinking.get_mut(&index).ok_or_else(|| {
+                        ProtocolError::InvalidResponse(
+                            "thinking delta references unknown block".into(),
+                        )
+                    })?;
+                    let mut value = block["thinking"].as_str().unwrap_or_default().to_string();
+                    value.push_str(text);
+                    block["thinking"] = json!(value);
                     items.push(ModelEvent::Reasoning(text.to_string()));
                 }
             }
@@ -237,6 +277,18 @@ impl AnthropicDecoder {
         items: &mut Vec<ModelEvent>,
     ) -> Result<(), ProtocolError> {
         let index = Self::block_index(event)?;
+        if let Some(data) = self.thinking.remove(&index) {
+            if data["type"] == "thinking" && data["signature"].as_str().is_none_or(str::is_empty) {
+                return Err(ProtocolError::InvalidResponse(
+                    "thinking block is missing signature".into(),
+                ));
+            }
+            items.push(ModelEvent::Continuation(ash_core::Continuation {
+                protocol: "anthropic".into(),
+                model: self.model.clone(),
+                data,
+            }));
+        }
         if let Some(call) = self.calls.remove(&index) {
             items.push(call.finish("Anthropic")?);
         }
@@ -260,7 +312,7 @@ impl AnthropicDecoder {
     }
 
     fn message_stop(&mut self) -> Result<(), ProtocolError> {
-        if !self.calls.is_empty() {
+        if !self.calls.is_empty() || !self.thinking.is_empty() {
             return Err(ProtocolError::InvalidResponse(
                 "Anthropic message stopped with an unfinished tool call".to_string(),
             ));
@@ -312,6 +364,57 @@ mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
     use ash_core::{Content, Item, ToolCallId};
+
+    #[test]
+    fn preserves_signed_and_redacted_thinking_from_streamed_blocks() {
+        let mut decoder = AnthropicDecoder::default().with_model("claude");
+        for event in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "checking"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "signed-"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "payload"}}),
+        ] {
+            decoder.decode(&event.to_string()).unwrap();
+        }
+        let sse::DecodeResult::Continue(events) = decoder
+            .decode(r#"{"type":"content_block_stop","index":0}"#)
+            .unwrap()
+        else {
+            panic!("expected continuation")
+        };
+        assert_eq!(
+            events,
+            vec![ModelEvent::Continuation(ash_core::Continuation {
+                protocol: "anthropic".into(),
+                model: "claude".into(),
+                data: json!({"type": "thinking", "thinking": "checking", "signature": "signed-payload"}),
+            })]
+        );
+        let redacted = json!({"type": "redacted_thinking", "data": "opaque"});
+        decoder
+            .decode(
+                &json!({"type": "content_block_start", "index": 1, "content_block": redacted})
+                    .to_string(),
+            )
+            .unwrap();
+        let sse::DecodeResult::Continue(events) = decoder
+            .decode(r#"{"type":"content_block_stop","index":1}"#)
+            .unwrap()
+        else {
+            panic!("expected continuation")
+        };
+        assert!(matches!(&events[0], ModelEvent::Continuation(value) if value.data == redacted));
+    }
+
+    #[test]
+    fn rejects_thinking_without_a_signature() {
+        let mut decoder = AnthropicDecoder::default();
+        decoder.decode(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"private"}}"#).unwrap();
+        assert!(matches!(
+            decoder.decode(r#"{"type":"content_block_stop","index":0}"#),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+    }
 
     #[test]
     fn aggregates_tool_arguments_and_preserves_provider_id() {
@@ -468,7 +571,7 @@ mod tests {
     fn uses_the_default_output_limit() {
         let request = test_support::request(Vec::new());
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["max_tokens"], DEFAULT_MAX_OUTPUT_TOKENS);
         assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
@@ -479,28 +582,46 @@ mod tests {
         let mut request = test_support::request(Vec::new());
         request.max_tokens = Some(1_024);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["max_tokens"], 1_024);
     }
 
     #[test]
-    fn includes_persisted_thoughts_in_anthropic_history() {
+    fn preserves_signed_thinking_and_redacted_blocks_in_history() {
+        let thinking = json!({"type": "thinking", "thinking": "private reasoning", "signature": "opaque-signature"});
+        let redacted = json!({"type": "redacted_thinking", "data": "opaque-data"});
         let request = test_support::request(vec![
             Item::Thought {
                 text: "private reasoning".into(),
                 elapsed_seconds: 2,
             },
+            Item::Continuation(ash_core::Continuation {
+                protocol: "anthropic".into(),
+                model: "test".into(),
+                data: thinking.clone(),
+            }),
+            Item::Continuation(ash_core::Continuation {
+                protocol: "anthropic".into(),
+                model: "test".into(),
+                data: redacted.clone(),
+            }),
             Item::Text("visible answer".into()),
         ]);
-
-        let body = build_request(&request);
-
+        let body = build_request(request.view());
         let content = &body["messages"][1]["content"];
-        assert_eq!(content[0]["type"], "thinking");
-        assert_eq!(content[0]["thinking"], "private reasoning");
-        assert_eq!(content[1]["type"], "text");
-        assert_eq!(content[1]["text"], "visible answer");
+        assert_eq!(content[0], thinking);
+        assert_eq!(content[1], redacted);
+        assert_eq!(content[2]["text"], "visible answer");
+        let mut switched = request;
+        switched.model = ash_core::ModelId::new("another-model");
+        assert_eq!(
+            build_request(switched.view())["messages"][1]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -510,7 +631,7 @@ mod tests {
             test_support::tool_result("call_2", Ok(test_support::output("second", Vec::new()))),
         ]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["messages"].as_array().unwrap().len(), 3);
         assert_eq!(body["messages"][2]["role"], "user");
@@ -526,7 +647,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
         let result = &body["messages"][2]["content"][0];
 
         assert_eq!(result["content"][0]["text"], "permission denied");
@@ -541,12 +662,12 @@ mod tests {
                 "Read image file [image/png]",
                 vec![Content::Image {
                     media_type: "image/png".into(),
-                    data: vec![1, 2, 3],
+                    data: vec![1, 2, 3].into(),
                 }],
             )),
         )]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(
             body["messages"][2]["content"][0]["content"][1]["type"],

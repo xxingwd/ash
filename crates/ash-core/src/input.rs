@@ -37,8 +37,13 @@ impl SessionInput {
 
     #[must_use]
     pub fn input(&self) -> Input {
+        self.model_input().into_owned()
+    }
+
+    pub fn model_input(&self) -> std::borrow::Cow<'_, Input> {
+        use std::borrow::Cow;
         match self {
-            Self::User { input } => input.clone(),
+            Self::User { input } => Cow::Borrowed(input),
             Self::Agent { sender, input } => {
                 let mut content = vec![crate::Content::Text(format!(
                     "<agent_message sender=\"{}\">",
@@ -46,12 +51,12 @@ impl SessionInput {
                 ))];
                 content.extend(input.content.iter().cloned());
                 content.push(crate::Content::Text("</agent_message>".into()));
-                Input { content }
+                Cow::Owned(Input { content })
             }
-            Self::ChildResult { .. } => Input::user(format!(
+            Self::ChildResult { .. } => Cow::Owned(Input::user(format!(
                 "<child_result>\n{}\n</child_result>",
                 serde_json::to_string(self).expect("child result is serializable")
-            )),
+            ))),
         }
     }
 
@@ -170,7 +175,7 @@ mod tests {
     fn agent_messages_preserve_images_and_keep_source_tags_out_of_display_text() {
         let image = Content::Image {
             media_type: "image/png".into(),
-            data: vec![1, 2, 3],
+            data: vec![1, 2, 3].into(),
         };
         let input = SessionInput::Agent {
             sender: SessionIdentity::root(SessionId::new()),

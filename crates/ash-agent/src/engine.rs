@@ -27,6 +27,7 @@ pub(crate) const COMPACTION_SYSTEM_PROMPT: &str = "You are an anchored context s
 
 #[derive(Clone, Debug)]
 enum ContentBlock {
+    Continuation(ash_core::Continuation),
     Text(String),
     Thought {
         text: String,
@@ -42,6 +43,7 @@ enum ContentBlock {
 impl ContentBlock {
     fn into_item(self, tools: &mut impl Iterator<Item = ToolCall>) -> Option<Item> {
         match self {
+            Self::Continuation(data) => Some(Item::Continuation(data)),
             Self::Text(text) => Some(Item::Text(text)),
             Self::Thought {
                 text,
@@ -156,12 +158,15 @@ pub(crate) async fn run_turn(
     channels: TurnChannels,
     context: ToolContext,
 ) -> EngineOutcome {
+    let input = input.into();
+    let model_input = Arc::new(input.input());
     TurnRunner {
         model,
         agent: agent.clone(),
         conversation,
         id,
-        input: Arc::new(input.into()),
+        input: Arc::new(input),
+        model_input,
         events: channels.events,
         committer: channels.committer,
         context,
@@ -180,6 +185,7 @@ struct TurnRunner<'a> {
     conversation: &'a Conversation,
     id: TurnId,
     input: Arc<ash_core::SessionInput>,
+    model_input: Arc<Input>,
     events: mpsc::Sender<SessionEvent>,
     committer: StepCommitter,
     context: ToolContext,
@@ -189,7 +195,7 @@ struct TurnRunner<'a> {
     last_context: Option<(u64, u64)>,
 }
 
-impl TurnRunner<'_> {
+impl<'a> TurnRunner<'a> {
     async fn run(mut self) -> EngineOutcome {
         let (result, error) = match self.run_loop().await {
             Ok(result) => (result, None),
@@ -220,7 +226,7 @@ impl TurnRunner<'_> {
             let mut retries = 0;
             let response = loop {
                 debug!(turn_id = %self.id, "calling model");
-                let response = match self.model.stream(request.clone()) {
+                let response = match request.stream() {
                     Ok(mut stream) => {
                         collect_response(
                             &mut stream,
@@ -297,12 +303,15 @@ impl TurnRunner<'_> {
                 || self.conversation.context(),
                 |summary| self.conversation.context_with_summary(summary),
             )
-            .with_current(self.input.input(), self.steps.clone())
+            .with_current(Arc::clone(&self.model_input), self.steps.clone())
     }
 
-    async fn prepare_request(&mut self) -> Result<ModelRequest, AshError> {
+    async fn prepare_request(&mut self) -> Result<ash_core::PreparedModelRequest<'a>, AshError> {
         let mut request = self.request();
-        let mut tokens = request_tokens(&request);
+        let mut prepared = self.model.prepare(request.clone())?;
+        let mut tokens = prepared
+            .estimated_tokens()
+            .unwrap_or_else(|| request_tokens(self.model, request.view()));
         if self.pending_summary.is_none()
             && needs_compaction(tokens, self.agent.max_context_tokens())
         {
@@ -316,14 +325,11 @@ impl TurnRunner<'_> {
             .await;
             self.record_stats(outcome.stats).await;
             if let Some(summary) = outcome.summary? {
-                let context = self
-                    .conversation
-                    .context_with_summary(&summary)
-                    .with_current(self.input.input(), self.steps.clone());
-                let compacted_tokens =
-                    estimate_request_tokens(request.system.as_deref(), &context, &request.tools);
-                if compacted_tokens < tokens {
+                if let Some((context, compacted_tokens)) =
+                    smaller_summary_context(self.model, &request, &summary)
+                {
                     request.context = context;
+                    prepared = self.model.prepare(request.clone())?;
                     tokens = compacted_tokens;
                     self.pending_summary = Some(summary);
                 }
@@ -331,7 +337,13 @@ impl TurnRunner<'_> {
         }
 
         self.publish_context(tokens).await;
-        Ok(request)
+        if tokens > self.agent.max_context_tokens() {
+            return Err(AshError::Config(format!(
+                "estimated request context {tokens} exceeds the {} token limit",
+                self.agent.max_context_tokens()
+            )));
+        }
+        Ok(prepared)
     }
 
     async fn publish_context(&mut self, tokens: usize) {
@@ -417,7 +429,9 @@ impl TurnRunner<'_> {
                 name,
                 arguments,
             } => Some((id.clone(), name.clone(), arguments.clone())),
-            ContentBlock::Text(_) | ContentBlock::Thought { .. } => None,
+            ContentBlock::Text(_)
+            | ContentBlock::Thought { .. }
+            | ContentBlock::Continuation(_) => None,
         });
         let mut pending = calls
             .map(|(id, name, arguments)| self.execute_tool_call(id, name, arguments))
@@ -487,7 +501,7 @@ impl TurnRunner<'_> {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        let Some(tool) = self.agent.tools().iter().find(|tool| tool.name() == name) else {
+        let Some(tool) = self.agent.tools().find(|tool| tool.name() == name) else {
             return Err(ToolError::Execution(format!("unknown tool: {name}")));
         };
         let timeout = match tool.timeout() {
@@ -509,8 +523,26 @@ impl TurnRunner<'_> {
     }
 }
 
-fn request_tokens(request: &ModelRequest) -> usize {
-    estimate_request_tokens(request.system.as_deref(), &request.context, &request.tools)
+fn request_tokens(model: &dyn ModelClient, request: ash_core::ModelRequestRef<'_>) -> usize {
+    model
+        .estimate_request_tokens(request)
+        .unwrap_or_else(|| estimate_request_tokens(request.system, request.context, request.tools))
+}
+
+pub(crate) fn smaller_summary_context(
+    model: &dyn ModelClient,
+    request: &ModelRequest,
+    summary: &str,
+) -> Option<(ash_core::ModelContext, usize)> {
+    let context = request.context.clone().with_summary(summary.to_string());
+    let after = request_tokens(
+        model,
+        ash_core::ModelRequestRef {
+            context: &context,
+            ..request.view()
+        },
+    );
+    (after < request_tokens(model, request.view())).then_some((context, after))
 }
 
 pub(crate) struct CompactionOutcome {
@@ -529,7 +561,7 @@ pub(crate) async fn compact(
         let Some(request) = compact_request(agent, conversation, session_id)? else {
             return Ok(None);
         };
-        let mut stream = model.stream(request)?;
+        let mut stream = model.prepare(request)?.stream()?;
         Ok(Some(
             collect_response(&mut stream, None, cancellation).await,
         ))
@@ -562,10 +594,9 @@ fn compact_request(
     if estimate_tokens(COMPACTION_SYSTEM_PROMPT).saturating_add(estimate_tokens(&prompt))
         > agent.max_context_tokens()
     {
-        return Err(ProtocolError::InvalidRequest(
+        return Err(AshError::Config(
             "conversation is too large to compact without dropping history".to_string(),
-        )
-        .into());
+        ));
     }
     Ok(Some(ModelRequest {
         model: agent.model().clone(),
@@ -590,6 +621,7 @@ fn summary_text(response: ModelResponse) -> Result<String, AshError> {
                     ContentBlock::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
                     ContentBlock::Text(_)
                     | ContentBlock::Thought { .. }
+                    | ContentBlock::Continuation(_)
                     | ContentBlock::ToolCall { .. } => None,
                 })
                 .collect::<Vec<_>>()
@@ -631,6 +663,9 @@ async fn collect_response(
             return accumulator.finish(ResponseEnd::Eof);
         };
         match item {
+            Ok(ModelEvent::Stop(reason)) => {
+                return accumulator.finish(ResponseEnd::Stopped(reason));
+            }
             Ok(item) => accumulator.apply(events, item).await,
             Err(error) => return accumulator.finish(ResponseEnd::Failed(error)),
         }
@@ -638,6 +673,7 @@ async fn collect_response(
 }
 
 enum ResponseEnd {
+    Stopped(StopReason),
     Eof,
     Cancelled,
     Failed(ProtocolError),
@@ -647,7 +683,6 @@ struct ResponseAccumulator {
     content: Vec<ContentBlock>,
     thought_started_at: Option<Instant>,
     first_output_at: Option<Instant>,
-    stop: Option<StopReason>,
     input_tokens: u64,
     output_tokens: u64,
 }
@@ -658,7 +693,6 @@ impl ResponseAccumulator {
             content: Vec::new(),
             thought_started_at: None,
             first_output_at: None,
-            stop: None,
             input_tokens: 0,
             output_tokens: 0,
         }
@@ -670,6 +704,10 @@ impl ResponseAccumulator {
         event: ModelEvent,
     ) {
         match event {
+            ModelEvent::Continuation(data) => {
+                self.finish_thought();
+                self.content.push(ContentBlock::Continuation(data));
+            }
             ModelEvent::Text(text) => {
                 self.first_output_at.get_or_insert_with(Instant::now);
                 self.finish_thought();
@@ -717,10 +755,7 @@ impl ResponseAccumulator {
                 self.input_tokens = self.input_tokens.max(input_tokens);
                 self.output_tokens = self.output_tokens.max(output_tokens);
             }
-            ModelEvent::Stop(reason) => {
-                self.finish_thought();
-                self.stop = Some(reason);
-            }
+            ModelEvent::Stop(_) => {}
         }
     }
 
@@ -730,21 +765,19 @@ impl ResponseAccumulator {
         match end {
             ResponseEnd::Cancelled => ModelResponse::Cancelled { stats },
             ResponseEnd::Failed(error) => ModelResponse::Failed { error, stats },
-            ResponseEnd::Eof => match self.stop {
-                Some(reason) => ModelResponse::Stopped {
-                    content: self.content,
-                    reason,
-                    stats,
-                },
-                None => {
-                    self.content
-                        .retain(|block| !matches!(block, ContentBlock::ToolCall { .. }));
-                    ModelResponse::Truncated {
-                        content: self.content,
-                        stats,
-                    }
-                }
+            ResponseEnd::Stopped(reason) => ModelResponse::Stopped {
+                content: self.content,
+                reason,
+                stats,
             },
+            ResponseEnd::Eof => {
+                self.content
+                    .retain(|block| !matches!(block, ContentBlock::ToolCall { .. }));
+                ModelResponse::Truncated {
+                    content: self.content,
+                    stats,
+                }
+            }
         }
     }
 
@@ -898,6 +931,62 @@ mod tests {
             result: TurnResult::Stopped(StopReason::EndTurn),
             stats: TurnStats::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn budget_checks_and_retries_reuse_one_prepared_request() {
+        struct PreparedOnly {
+            preparations: AtomicUsize,
+            streams: AtomicUsize,
+        }
+        impl ModelClient for PreparedOnly {
+            fn stream(&self, _: ModelRequest) -> Result<ash_core::ModelStream, ProtocolError> {
+                panic!("runtime must use the prepared request")
+            }
+            fn estimate_request_tokens(&self, _: ash_core::ModelRequestRef<'_>) -> Option<usize> {
+                panic!("runtime must use the prepared estimate")
+            }
+            fn prepare(
+                &self,
+                _: ModelRequest,
+            ) -> Result<ash_core::PreparedModelRequest<'_>, ProtocolError> {
+                self.preparations.fetch_add(1, Ordering::SeqCst);
+                Ok(ash_core::PreparedModelRequest::new(Some(10), move || {
+                    if self.streams.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(ProtocolError::Request("transient failure".into()));
+                    }
+                    Ok(Box::pin(futures::stream::iter([Ok(ModelEvent::Stop(
+                        StopReason::EndTurn,
+                    ))])))
+                }))
+            }
+        }
+        let model = PreparedOnly {
+            preparations: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+        };
+        let agent = Agent::new(ModelId::new("model"), Vec::new());
+        let (events, _) = mpsc::channel(64);
+        let outcome = run_turn(
+            &model,
+            &agent,
+            &Conversation::new(),
+            TurnId::new(),
+            Input::user("hello"),
+            TurnChannels::immediate(events),
+            ToolContext {
+                identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+                cancellation: CancellationToken::new(),
+                deadline: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome.turn.result,
+            TurnResult::Stopped(StopReason::EndTurn)
+        );
+        assert_eq!(model.preparations.load(Ordering::SeqCst), 1);
+        assert_eq!(model.streams.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

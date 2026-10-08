@@ -76,7 +76,8 @@ ash run -m gateway/your-model-id "inspect this project"
 
 模型上下文窗口默认是 1M token，可通过 YAML 中模型的 `context_window` 设置。
 Ash 使用每 4 个 UTF-8 字节约 1 token 的轻量估算，不引入 tokenizer
-依赖；该估算只用于模型调用前的 context preflight 和自动压缩判断。Turn 结束后的 `Worked`
+依赖；该估算用于模型调用前的 context preflight 和自动压缩判断。压缩后仍超过预算时，会保留
+已提交的步骤并结束当前 Turn，不再发送超预算的业务请求。Turn 结束后的 `Worked`
 行显示本轮所有模型请求返回的输入、输出 token、生成速度和实际工具调用数；服务端未返回
 usage 时不会用本地估算回填。
 
@@ -85,7 +86,8 @@ system prompt，在一次不带工具、未指定业务输出上限的独立请�
 正在运行的 input 和 steps 始终留在摘要外。再次压缩只发送旧摘要之后新增的 Turn。原始
 JSONL 和会话标题保持完整；内存 `Conversation` 在 checkpoint 落盘后立即释放其覆盖的 Turn，
 只保留摘要与之后的 Turn。摘要 prompt 会限制工具文本且不携带附件；工具刚执行完写入会话前
-仍有 64 KiB 的运行时上限。交互模式下可用 `/compact` 随时主动更新 checkpoint。
+仍有 64 KiB 的运行时上限。交互模式下可用 `/compact` 在空闲时主动更新 checkpoint；压缩
+等待期间仍可取消、关闭和查询历史。
 
 单次输出模式：
 

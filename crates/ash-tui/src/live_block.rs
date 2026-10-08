@@ -9,7 +9,7 @@ use ratatui::{
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use ash_core::{ToolCallId, TurnId};
+use ash_core::{Item, Step, ToolCallId, TurnId};
 
 use crate::{
     history_block::HistoryBlock,
@@ -42,6 +42,10 @@ struct RenderCache {
 
 #[derive(Clone, Debug)]
 enum LiveBlockKind {
+    Committed {
+        step: Arc<Step>,
+        index: usize,
+    },
     Welcome {
         working_dir: PathBuf,
         model: String,
@@ -77,6 +81,17 @@ enum ToolState {
 }
 
 impl LiveBlock {
+    pub(crate) fn committed(step: Arc<Step>, index: usize) -> Self {
+        Self::new(LiveBlockKind::Committed { step, index })
+    }
+
+    fn committed_item(&self) -> Option<&Item> {
+        match &self.kind {
+            LiveBlockKind::Committed { step, index } => step.items.get(*index),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn welcome(
         working_dir: PathBuf,
         model: String,
@@ -102,6 +117,7 @@ impl LiveBlock {
         })
     }
 
+    #[cfg(test)]
     pub(crate) const fn thought(source: String, elapsed_seconds: u64) -> Self {
         Self::new(LiveBlockKind::Reasoning {
             source,
@@ -118,6 +134,7 @@ impl LiveBlock {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn tool(name: String, arguments: Value, output: String, is_error: bool) -> Self {
         Self::new(LiveBlockKind::Tool {
             name,
@@ -277,6 +294,11 @@ impl LiveBlock {
     }
 
     pub(crate) fn grouped_tool_name(&self, expanded: bool) -> Option<&str> {
+        if let Some(Item::ToolCall(call)) = self.committed_item() {
+            return (call.result.is_ok()
+                && crate::tool_display::is_groupable_tool(&call.name, expanded))
+            .then_some(call.name.as_str());
+        }
         let LiveBlockKind::Tool { name, state, .. } = &self.kind else {
             return None;
         };
@@ -287,6 +309,11 @@ impl LiveBlock {
     }
 
     pub(crate) fn grouped_tool_detail(&self, expanded: bool) -> Option<(String, String)> {
+        if let Some(Item::ToolCall(call)) = self.committed_item() {
+            return self
+                .grouped_tool_name(expanded)
+                .map(|_| tool_call_summary(&call.name, &call.arguments));
+        }
         let LiveBlockKind::Tool {
             name, arguments, ..
         } = &self.kind
@@ -409,6 +436,29 @@ impl LiveBlock {
         working_dir: Option<&std::path::Path>,
     ) -> Buffer {
         match &self.kind {
+            LiveBlockKind::Committed { step, index } => match &step.items[*index] {
+                Item::Text(text) => render_markdown_block(text, Style::default(), width),
+                Item::Thought {
+                    text,
+                    elapsed_seconds,
+                } => render_thought(text, *elapsed_seconds, width, expanded),
+                Item::ToolCall(call) => {
+                    let (output, is_error) = match &call.result {
+                        Ok(output) => (output.text.as_str(), false),
+                        Err(error) => (error.as_str(), true),
+                    };
+                    render_tool(
+                        &call.name,
+                        &call.arguments,
+                        output,
+                        is_error,
+                        width,
+                        expanded,
+                        working_dir,
+                    )
+                }
+                Item::Continuation(_) => Buffer::empty(Rect::new(0, 0, width, 0)),
+            },
             LiveBlockKind::Welcome {
                 working_dir,
                 model,
@@ -1060,8 +1110,18 @@ fn render_edit_tool(
         if index > 0 {
             lines.push("@@".to_string());
         }
-        extend_change_lines(&mut lines, '-', &old_text);
-        extend_change_lines(&mut lines, '+', &new_text);
+        lines.extend(
+            similar::TextDiff::from_lines(&old_text, &new_text)
+                .iter_all_changes()
+                .map(|change| {
+                    let prefix = match change.tag() {
+                        similar::ChangeTag::Delete => '-',
+                        similar::ChangeTag::Insert => '+',
+                        similar::ChangeTag::Equal => ' ',
+                    };
+                    format!("{prefix}{}", change.value().trim_end_matches(['\r', '\n']))
+                }),
+        );
     }
     let (added, removed) = changed_line_counts(&lines);
     Some(render_file_change(
@@ -1077,12 +1137,23 @@ fn render_write_tool(
 ) -> Option<Buffer> {
     let path = workspace_tool_path(arguments, working_dir)?;
     let content = tool_argument(arguments, "content")?;
-    let mut lines = Vec::new();
-    extend_change_lines(&mut lines, '+', &content);
-    let added = lines.len();
-    Some(render_file_change(
-        "write", &path, added, 0, &lines, width, expanded,
-    ))
+    let title = render_hanging_lines(
+        [(
+            tool_title_prefix("write", Color::Green, true),
+            Line::from(format!("{path} ({} lines)", content.lines().count())),
+        )],
+        width,
+    );
+    if !expanded {
+        return Some(title);
+    }
+    let body = render_hanging_lines(
+        content
+            .lines()
+            .map(|line| (Line::from("  "), Line::from(line.to_string()))),
+        width,
+    );
+    Some(stack_rows(&[title, body], width))
 }
 
 fn workspace_tool_path(arguments: &Value, working_dir: Option<&std::path::Path>) -> Option<String> {
@@ -1094,10 +1165,6 @@ fn workspace_tool_path(arguments: &Value, working_dir: Option<&std::path::Path>)
 
 fn tool_argument(arguments: &Value, name: &str) -> Option<String> {
     arguments.get(name)?.as_str().map(sanitize_terminal_text)
-}
-
-fn extend_change_lines(lines: &mut Vec<String>, prefix: char, text: &str) {
-    lines.extend(text.lines().map(|line| format!("{prefix}{line}")));
 }
 
 fn render_file_change(
@@ -1608,7 +1675,10 @@ mod tests {
         .render(60, false);
 
         assert_eq!(row_text(&edit, 0), "• Edit /workspace/src/main.rs (+1 -1)");
-        assert_eq!(row_text(&write, 0), "• Write /workspace/src/new.rs (+2 -0)");
+        assert_eq!(
+            row_text(&write, 0),
+            "• Write /workspace/src/new.rs (2 lines)"
+        );
         assert_eq!(edit.area.height, 1);
         assert_eq!(write.area.height, 1);
 
@@ -1634,11 +1704,7 @@ mod tests {
             Some(Color::Red),
             "removed count should match deleted lines"
         );
-        assert_eq!(
-            cell_fg_at(&write, '+'),
-            Some(Color::Green),
-            "added count should match written lines"
-        );
+        assert!(!row_text(&write, 0).contains('+'));
 
         let expanded = LiveBlock::tool(
             "edit".to_string(),
@@ -1668,14 +1734,10 @@ mod tests {
         .render(60, true);
         assert_eq!(
             row_text(&expanded_write, 0),
-            "• Write /workspace/src/new.rs (+2 -0)"
+            "• Write /workspace/src/new.rs (2 lines)"
         );
-        assert_eq!(row_text(&expanded_write, 1), "  +one");
-        assert_eq!(row_text(&expanded_write, 2), "  +two");
-        assert_eq!(
-            expanded_write.cell((2, 1)).expect("written line").fg,
-            Color::Green
-        );
+        assert_eq!(row_text(&expanded_write, 1), "  one");
+        assert_eq!(row_text(&expanded_write, 2), "  two");
 
         let tiny = LiveBlock::tool(
             "write".to_string(),
@@ -1725,7 +1787,7 @@ mod tests {
 
         let collapsed = block.render(80, false);
         assert_eq!(collapsed.area.height, 1);
-        assert_eq!(row_text(&collapsed, 0), "• Write long.txt (+30 -0)");
+        assert_eq!(row_text(&collapsed, 0), "• Write long.txt (30 lines)");
 
         let expanded = block.render(80, true);
         assert_eq!(expanded.area.height, 31);

@@ -341,14 +341,18 @@ impl AgentControl {
 
     pub async fn restore(&self, identity: SessionIdentity) -> Result<(), ToolError> {
         let mut root = self.ensure_tree(identity).await?;
-        let failed = {
+        let requires_reload = {
             let tree = root.lock().await?;
             if tree.lifecycle == Lifecycle::Closing {
                 return Err(store::error("collaboration is closing"));
             }
             tree.delivery_error.is_some()
+                || tree
+                    .nodes
+                    .values()
+                    .any(|node| node.session.as_ref().is_none_or(Session::is_closed))
         };
-        if failed {
+        if requires_reload {
             self.close(root.id).await?;
             root = self.ensure_tree(identity).await?;
         }
@@ -402,7 +406,8 @@ impl AgentControl {
                 .await
                 .map_err(store::error)?;
             let name = names::next_agent_name(&tree);
-            tree.nodes.insert(
+            let mut candidate = tree.clone();
+            candidate.nodes.insert(
                 identity.id(),
                 Node {
                     identity,
@@ -411,15 +416,22 @@ impl AgentControl {
                     session: Some(session.clone()),
                 },
             );
-            if let Err(failure) = store::publish(&control.directory(), root.id, &tree).await {
+            if let Err(failure) = store::publish(&control.directory(), root.id, &candidate).await {
                 match failure {
                     store::SaveError::Unpublished(error) => {
-                        tree.nodes.remove(&identity.id());
-                        let _ = session.close().await;
-                        let _ = control.inner.runtime.delete_child_session(identity).await;
+                        let closed = session.close().await;
+                        let deleted = control.inner.runtime.delete_child_session(identity).await;
+                        if closed.is_err() || deleted.is_err() {
+                            tree.lifecycle = Lifecycle::Unavailable;
+                            root.publish(&tree);
+                            return Err(store::error(format!(
+                                "{error}; cleanup failed: close={closed:?}, delete={deleted:?}"
+                            )));
+                        }
                         return Err(error);
                     }
                     store::SaveError::Published(error) => {
+                        *tree = candidate;
                         tree.lifecycle = Lifecycle::Unavailable;
                         root.publish(&tree);
                         control.route(
@@ -435,6 +447,7 @@ impl AgentControl {
                     }
                 }
             }
+            *tree = candidate;
             root.publish(&tree);
             control.route(
                 &root,
@@ -541,28 +554,44 @@ impl AgentControl {
                 ));
             }
             session.close().await.map_err(store::error)?;
-            let mut node = tree
+            let mut candidate = tree.clone();
+            let node = candidate
                 .nodes
                 .remove(&args.agent_id)
                 .ok_or_else(|| store::error("child disappeared"))?;
-            match store::publish(&control.directory(), root.id, &tree).await {
-                Ok(()) => {}
+            match store::publish(&control.directory(), root.id, &candidate).await {
+                Ok(()) => *tree = candidate,
                 Err(store::SaveError::Unpublished(error)) => {
-                    node.session = control
+                    let restored = control
                         .inner
                         .runtime
                         .restore_children(&[node.identity])
-                        .await
-                        .map_err(store::error)?
-                        .pop();
-                    if let Some(session) = &node.session {
-                        control.route(&root, session.clone(), node.name.clone());
+                        .await;
+                    let current = tree
+                        .nodes
+                        .get_mut(&args.agent_id)
+                        .ok_or_else(|| store::error("child disappeared"))?;
+                    match restored {
+                        Ok(mut sessions) => {
+                            current.session = sessions.pop();
+                            if let Some(session) = &current.session {
+                                control.route(&root, session.clone(), current.name.clone());
+                            }
+                            root.publish(&tree);
+                            return Err(error);
+                        }
+                        Err(restore_error) => {
+                            current.session = None;
+                            tree.lifecycle = Lifecycle::Unavailable;
+                            root.publish(&tree);
+                            return Err(store::error(format!(
+                                "{error}; cannot restore child: {restore_error}"
+                            )));
+                        }
                     }
-                    tree.nodes.insert(args.agent_id, node);
-                    root.publish(&tree);
-                    return Err(error);
                 }
                 Err(store::SaveError::Published(error)) => {
+                    *tree = candidate;
                     tree.lifecycle = Lifecycle::Unavailable;
                     root.publish(&tree);
                     return Err(store::error(error));
@@ -775,11 +804,15 @@ impl AgentControl {
                 }
             };
             root.stop.cancel();
+            let mut failures = Vec::new();
             for session in sessions {
                 match session.close().await {
                     Ok(()) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
-                    Err(error) => return Err(store::error(error)),
+                    Err(error) => failures.push(error.to_string()),
                 }
+            }
+            if !failures.is_empty() {
+                return Err(store::error(failures.join("; ")));
             }
             *root.state.lock().await = RootState::Closed;
             let mut roots = control

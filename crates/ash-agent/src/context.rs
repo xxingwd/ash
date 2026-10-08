@@ -20,7 +20,7 @@ pub fn estimate_request_tokens(
     let history_bytes = context
         .turns()
         .iter()
-        .map(|turn| input_bytes(&turn.input.input()).saturating_add(steps_bytes(&turn.steps)))
+        .map(|turn| input_bytes(&turn.input.model_input()).saturating_add(steps_bytes(&turn.steps)))
         .chain(
             context
                 .current()
@@ -74,6 +74,7 @@ fn steps_bytes(steps: &[Arc<Step>]) -> usize {
         .iter()
         .flat_map(|step| &step.items)
         .map(|item| match item {
+            Item::Continuation(data) => data.data.to_string().len(),
             Item::Text(text) | Item::Thought { text, .. } => text.len(),
             Item::ToolCall(call) => {
                 let result = match &call.result {

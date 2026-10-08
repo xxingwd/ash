@@ -13,8 +13,8 @@ provider, persistence, and presentation details at their boundaries.
 | `ash-tools` | Filesystem, search, shell, editing, and web tools |
 | `ash-agent` | Agent definition, turn execution, sessions, compaction, and JSONL persistence |
 | `ash-collab` | Direct-child relationships and durable result routing |
-| `ash-tui` | Inline terminal state, rendering, and interaction |
-| `ash-cli` | Provider, prompt, tool, collaboration, and UI assembly |
+| `ash-tui` | Inline terminal state, rendering, and direct Session interaction |
+| `ash-cli` | Configuration, provider catalog, capabilities, and process assembly |
 
 Repository instruction discovery and filesystem reads stay in `ash-agent`; `ash-core` retains their
 shared data types. Protocol JSON stays in `ash-protocol`; terminal state stays in `ash-tui`;
@@ -36,7 +36,7 @@ Step
   ordered Item[]
 
 Item
-  Text | Thought | ToolCall(arguments + result)
+  Text | Thought | Continuation(protocol + model + opaque data) | ToolCall(arguments + result)
 ```
 
 `Conversation` contains only completed facts in the current memory window. Committing a checkpoint
@@ -54,6 +54,13 @@ Current input and committed steps are shared through `Arc`, so cloning a request
 copy tool outputs or image attachments. The CLI validates YAML model options into `ProviderConfig.model_config`; adapters apply this
 explicit configuration rather than reading process-global environment during translation.
 
+`Thought` is display text. `Continuation` retains the original signed thinking or encrypted reasoning
+item; only the originating protocol adapter interprets it, and only for the same API model.
+Anthropic and Responses replay this payload in its original position rather than fabricating provider
+reasoning from `Thought`. Older journals without continuation data still load, but their display-only
+thoughts are not sent as signed reasoning. Image contents share immutable `Arc<[u8]>` buffers;
+their serialized byte-array representation is unchanged.
+
 ## Model configuration
 
 The CLI loads only `ash.yaml` in the shared Ash data directory (`~/.ash/ash.yaml`),
@@ -68,8 +75,8 @@ and finally the first configured identity. Connection settings come only from YA
 variables supply credentials only through explicit references. Missing models are a configuration error.
 
 `Session::set_model` changes the model and context budget atomically at an idle actor boundary;
-conversation and installed capabilities remain intact. The TUI owns only searchable display entries
-and sends selection commands to the CLI. Recent selections live in `~/.ash/model.json`, separately
+conversation and installed capabilities remain intact. The TUI calls the Session directly; a small
+injected `ModelCatalog` resolves configuration and saves recent selections. Recent selections live in `~/.ash/model.json`, separately
 from the explicit YAML default. The selected model is part of the saved session configuration.
 Model changes are persisted before updating the running agent. Resume selects that model through
 the current provider catalog and refreshes its context budget. Child models remain independent of
@@ -79,6 +86,12 @@ Provider prompt caching is adapter-specific: Responses sends the request's root
 session ID as `prompt_cache_key`; Anthropic sends top-level
 `cache_control: {"type": "ephemeral"}` and does not consume the session ID.
 These request hints do not guarantee a cache hit.
+
+MCP connections discover and validate their tool catalog before publication. Server and remote tool
+names are nonempty ASCII letters, digits, underscores or hyphens. Exposed names use
+`mcp_<encoded-server>__<encoded-tool>`, escaping every underscore in a component as `_u` so the
+separator cannot collide with component contents. Duplicate remote tools and exposed names longer
+than 64 bytes reject the connection. Calls retain the original remote name.
 
 ## Runtime and session
 
@@ -100,7 +113,9 @@ profile-specific branches or general plugin lifecycle. Creation tools render the
 retain project file paths, directory scopes, and content. File tools do not discover rules in
 deeper directories. Each instruction file is read with a 64 KiB bound; IO failures remain explicit.
 
-The immutable Agent definition retains a registered tool catalog separately from its selected tools.
+The immutable Agent definition owns tool implementations once in its registered catalog and retains
+selected tool names. `Agent::tools()` resolves a borrowed iterator from that catalog, so profile changes
+and same-name replacements cannot leave selection and execution using different implementations.
 A Session owns its current definition snapshot. Skills add registered tools rather than intersecting
 profile tools. `ToolOutput` carries typed installed-tool effects; these fields are
 not sent as extra provider content. The session actor validates all effects against one candidate definition,
@@ -126,6 +141,9 @@ base configuration and skill assembly, then obtains its execution runtime from `
 its synchronous filesystem IO contract. Async creation, resume, child
 restoration and fork run initialization on blocking workers. The CLI uses `Runtime::start_async`;
 `start` and `start_at` remain synchronous initialization entry points for embedding callers.
+Sessions are registered before activation, and the actor runs activation exactly once before starting
+its queue. Async root start, resume, fork, and child creation wait for activation and propagate failures;
+the synchronous start APIs return a handle whose activation runs in the actor.
 That runtime receives both `AgentConfig` and `SessionIdentity` at every initialization boundary:
 root identities install collaboration tools, while child identities remove those capabilities from
 both the installed set and catalog. New, resumed, and forked sessions use the same policy.
@@ -157,7 +175,9 @@ Failed journal appends, including idle configuration and compaction writes, stop
 the writer and close the actor; reopening recovers durable inputs instead of retrying IO in a loop.
 Fork, undo, model changes and manual compaction require an empty queue and an idle boundary.
 
-`history()` returns committed conversation and snapshot at one actor boundary. `snapshot()` is a
+`history()` returns committed conversation, snapshot, and the active input's committed `Arc<Step>`s
+at one actor boundary. This lets a subscriber recover durable progress during a running turn.
+`snapshot()` is a
 synchronous memory read; `events()` is the sole presentation subscription. Runtime's weak session
 registry lets collaboration find the live parent without retaining it or restoring it during a query.
 The root activation hook restores child relationships before the root queue starts. Batch child
@@ -239,7 +259,10 @@ The session boundary turns a prefix into a new root and seeds its checkpoint bef
 records. A prefix with neither checkpoint nor turns remains in memory until it receives a turn. The
 title comes from the first copied turn, or from the selected input for a checkpoint-only prefix. The
 original session is unchanged. Fork uses the current session configuration and the common initializer;
-runtime skill/tool additions are not copied into the new session.
+runtime skill/tool additions are not copied into the new session. The source actor captures only an
+immutable fork plan at the idle boundary; initialization, journal seeding and activation run outside
+its command loop. History, cancellation and close remain responsive. Initialization or activation
+failure removes the incomplete fork journal without modifying the source.
 
 `undo` is `before(last_turn_id)`; it is not in-place rollback. Child sessions reject both operations.
 
@@ -266,7 +289,11 @@ need a runner. Both paths skip compaction when there is no uncovered history or 
 request is not smaller.
 `compact(cancellation)` accepts an explicit cancellation token. Dropping a compaction request
 cancels its model wait, but lets any checkpoint write already in progress settle before the actor
-handles the next command. The CLI drops that request when its UI event receiver closes.
+handles the next command. While waiting for the model, the actor continues serving history, cancel,
+close, and input acceptance. Accepted inputs queue behind compaction. On exit, the TUI restores
+the terminal, drops ordinary operation futures, and closes the current Session and collaboration
+control. It lets pending session changes finish initialization and closes their resulting session
+trees before returning; an unadopted restored session cannot outlive the UI's cleanup.
 
 Compaction is one independent model call with a fixed system prompt, no tools, and no business-level
 `max_tokens`. It receives only the previous summary and newly uncovered turns. Tool text is bounded
@@ -279,6 +306,7 @@ over-window input fail without writing a checkpoint.
 
 ## Stream integrity, stats, and cancellation
 
+The collector completes as soon as it receives a semantic stop; it does not wait for transport EOF.
 Provider EOF without a semantic stop is truncated. Truncated and retryable transport failures retry
 with cancellation-aware exponential backoff before any tool side effect. Each request's reported
 usage is added directly to the current `TurnStats`, including discarded retry attempts; missing usage
@@ -294,7 +322,15 @@ emits one snapshot with its updated count. Responses without usage stay silent. 
 updates its immutable snapshot before broadcasting each event; displays read the snapshot and never
 infer statistics from tool lifecycle events. The
 request preflight estimates the final outbound context after any compaction and emits a `Context`
-event only when that `(tokens, limit)` snapshot changes. Transient events are not persisted.
+event only when that `(tokens, limit)` snapshot changes. `ModelClient::prepare` returns a prepared
+request with an optional estimate and a repeatable stream factory. HTTP adapters serialize the wire
+body once, estimate those bytes and reuse them when starting or retrying a stream. Protocol JSON
+stays in the adapter. Catalogs route preparation and borrowed `ModelRequestRef` estimates using the
+same API model identity, without cloning request content to change that identity. Custom clients may
+keep the default preparation and provider-neutral fallback. If the final estimate exceeds the limit,
+the turn fails with a configuration error before another business model call, preserving committed
+tool results.
+Transient events are not persisted.
 `StepCommitted` is published only after its `TurnStep` is synced; the final `Turn` remains canonical
 and its tool-call count derives from `Turn.steps`.
 
@@ -361,7 +397,10 @@ no execution line, replacement queue, unread flag, receipt, or copy of child sta
 Creation persists the child's Init, atomically publishes its relationship, and then accepts the
 optional prompt into the child Session. Unpublished creation is rolled back. Uncertain directory
 durability retains the child without starting the prompt and pauses new business commands until
-restore confirms the saved state. Message submits directly to the same child FIFO and does not
+restore confirms the saved state. Relationship mutations publish a candidate tree before adopting it.
+If an unpublished removal cannot reopen its child, the original node stays visible and coordination
+becomes unavailable; explicit restoration reloads the persisted tree and child sessions.
+Message submits directly to the same child FIFO and does not
 interrupt existing work. List reads Session state. Remove requires an idle child with no queued inputs
 or pending results, closes its writer, publishes removal and deletes its personal journal.
 
@@ -424,12 +463,17 @@ so automatically resumed turns can display their input without a CLI-maintained 
 The TUI owns interaction and transcript state in `AppState`. Current preview turn tracking and the
 committed-step count live together in `TranscriptTurn`; activity, context and title come from Session snapshots. Live blocks own
 their streaming state; preview lookup needs no separate block IDs or allocation counter.
-CLI session selection first prepares a `SessionChange`; only success adopts it, replaces the event
-subscription and display query source, and clears turn tracking. Failed selections leave the current session intact.
+A small TUI session host owns the current Session, pending selections and retired session trees.
+It prepares the next session's history, subscription and model metadata, then the UI adopts them
+together before retiring the previous tree. Preparation failure leaves the current session intact;
+the host closes the unadopted candidate. Retirement failure warns without rolling back the adopted
+session, and the host retains the failed tree for another cleanup attempt at exit. Terminal entry,
+history loading, first rendering and the event loop all share the host's unconditional shutdown path.
+Render state contains presentation data, not live Session handles.
 Session events carry their owning session ID so queued events from a previous source are ignored. Events produce a small
 `RenderPlan` describing terminal IO. `TerminalUi` owns only the terminal surface. Rendering borrows
 state and never stores a second conversation, operation, menu, stats, or transcript copy. Each
-`StepCommitted` replaces the current preview with canonical blocks and moves them into native
+`StepCommitted` replaces the current preview with blocks borrowing the canonical `Arc<Step>` and moves them into native
 scrollback. On finish, only missed steps and the footer are appended. Resume and checkpoint rebuilds
 project the current `Conversation` into the existing history block model. Resize resets scrollback and
 replays those same in-memory blocks at the new dimensions; it has no separate persistence or session
@@ -437,9 +481,10 @@ loading path.
 
 Submission acknowledgements are pending UI state, polled by the main loop before live events.
 The UI continues draining events while waiting for acceptance, so a full event channel cannot
-deadlock submission. The controller runs durable submission in an owned task while continuing to drain commands and events. Cancellation targets the executing turn through the Session command
-queue rather than a controller-maintained list of completion handles. A lagged event receiver reads
-committed history and execution state at one actor boundary and corrects the preview without clearing
+deadlock submission. The TUI polls direct Session operation futures alongside keyboard and Session
+events; the CLI has no UI command channel, event forwarding, or interactive controller. Cancellation
+targets the executing turn through the Session command queue. A lagged event receiver resubscribes,
+reads committed history, active committed steps, and execution state at one actor boundary, and corrects the preview without clearing
 the composer's draft; delayed events and submission acknowledgements for already settled turns cannot duplicate it.
 Context tokens and their limit are stored as one optional value in the Session snapshot.
 The TUI queries display state every 350ms while the main operation, queued work or any child execution
@@ -483,8 +528,8 @@ There is no collaboration display broadcast or child-event forwarding task.
 `AgentControl::child_session(parent, child)` retrieves the already loaded direct child from that
 directory, checking its relationship to the caller. It reports unloaded, unrelated or unavailable
 children instead of restoring them. Observers can read its snapshot and events without adopting a
-new execution session or closing the root. Shared display types live in `ash-core`; the TUI depends
-on neither the agent runtime nor collaboration control. Consumers use `view()` and the individual
+new execution session or closing the root. Shared display types live in `ash-core`; the TUI uses
+the agent runtime and collaboration control directly. Consumers use `view()` and the individual
 Session's `events()`.
 
 TUI activity and command availability derive from SessionPhase. Its independent mutable state is
@@ -496,6 +541,9 @@ Markdown renders directly to ratatui `Line`/`Span`, sharing grapheme wrapping wi
 Prose uses word boundaries; code preserves whitespace. Callers retain their existing narrow-prefix
 rules. Output widths and truncation use grapheme clusters and ratatui cell widths. Terminal write
 failures propagate out of the UI; no partial-insertion retry state is maintained.
+Composer movement and deletion also operate on whole grapheme clusters. Edit previews use a line
+diff so unchanged context is not labelled as removed and added; write previews show the supplied
+content without claiming it is an addition to an existing file.
 
 Streaming Markdown retains its incremental cache and partial buffer updates. Assistant and reasoning
 share the cache-update path, and one iterator combines stable rows, the block separator and the tail.

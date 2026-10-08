@@ -6,6 +6,13 @@ use crate::{Conversation, SessionIdentity, SessionStats, TurnActivity, TurnId};
 pub struct SessionHistory {
     pub conversation: Conversation,
     pub snapshot: Arc<SessionSnapshot>,
+    pub active: Option<ActiveTurn>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveTurn {
+    pub input: Arc<crate::AcceptedInput>,
+    pub steps: Vec<Arc<crate::Step>>,
 }
 
 #[derive(Debug, Clone)]

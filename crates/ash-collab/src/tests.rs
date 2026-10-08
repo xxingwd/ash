@@ -358,7 +358,6 @@ async fn only_root_has_the_four_collaboration_tools() {
             .initialize(&config(), identity)
             .unwrap()
             .tools()
-            .iter()
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>()
     };
@@ -473,6 +472,66 @@ async fn published_creation_reports_uncertain_durability_without_starting_work()
         )
         .await
         .is_err());
+    shutdown(&control, &root).await;
+}
+
+#[tokio::test]
+async fn unpublished_removal_keeps_the_node_when_restoration_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let directory = TempDir::new().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let fail_init = fail.clone();
+    let runtime = Runtime::new(
+        Arc::new(Model {
+            requests: Default::default(),
+            gate: Arc::new(Semaphore::new(0)),
+        }),
+        directory.path(),
+        move |config, identity| {
+            if !identity.is_root() && fail_init.load(Ordering::SeqCst) {
+                return Err(ash_core::AshError::Config("restore failed".into()));
+            }
+            Agent::new(config.model.clone(), Vec::new()).configure(config)
+        },
+    );
+    let control = AgentControl::new(runtime, vec![config()]).unwrap();
+    let root = control.runtime().start_async(&config()).await.unwrap();
+    let child = child(&control, &root, None).await;
+    fail.store(true, Ordering::SeqCst);
+    crate::store::faults::fail_after(
+        directory.path(),
+        crate::store::faults::Phase::BeforePublish,
+        0,
+    );
+    let error = control
+        .remove(
+            context(&root),
+            RemoveArgs {
+                agent_id: child.id(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("restore failed"));
+    let saved = crate::store::load(directory.path(), root.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.nodes.contains_key(&child.id()));
+    let view = control.view(&root).collaboration.unwrap();
+    assert_eq!(
+        view.lifecycle,
+        ash_core::CollaborationLifecycle::Unavailable
+    );
+    assert_eq!(view.agents.len(), 1);
+    assert_eq!(view.agents[0].info.identity.id(), child.id());
+    assert!(control.child_session(root.identity(), child.id()).is_err());
+    fail.store(false, Ordering::SeqCst);
+    control.restore(root.identity()).await.unwrap();
+    assert!(!control
+        .child_session(root.identity(), child.id())
+        .unwrap()
+        .is_closed());
     shutdown(&control, &root).await;
 }
 

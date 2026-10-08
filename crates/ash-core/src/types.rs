@@ -94,7 +94,10 @@ impl std::str::FromStr for SessionId {
 #[serde(deny_unknown_fields)]
 pub enum Content {
     Text(String),
-    Image { media_type: String, data: Vec<u8> },
+    Image {
+        media_type: String,
+        data: std::sync::Arc<[u8]>,
+    },
 }
 
 impl Content {
@@ -104,5 +107,31 @@ impl Content {
             Self::Text(text) => text.clone(),
             Self::Image { media_type, .. } => format!("[image: {media_type}]"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_clones_share_bytes_and_keep_the_serialized_contract() {
+        let content = Content::Image {
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3].into(),
+        };
+        let cloned = content.clone();
+        let (Content::Image { data, .. }, Content::Image { data: copied, .. }) =
+            (&content, &cloned)
+        else {
+            unreachable!()
+        };
+        assert!(std::sync::Arc::ptr_eq(data, copied));
+        let expected = serde_json::json!({"Image": {"media_type": "image/png", "data": [1, 2, 3]}});
+        assert_eq!(serde_json::to_value(&content).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<Content>(expected).unwrap(),
+            content
+        );
     }
 }

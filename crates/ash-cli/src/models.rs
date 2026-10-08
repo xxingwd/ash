@@ -5,7 +5,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use ash_core::{ModelClient, ModelId, ModelRequest, ModelStream, ProtocolError};
+use ash_core::{
+    ModelClient, ModelId, ModelRequest, ModelRequestRef, ModelStream, PreparedModelRequest,
+    ProtocolError,
+};
 use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -166,17 +169,40 @@ impl Models {
         });
         choices
     }
-}
 
-impl ModelClient for Models {
-    fn stream(&self, mut request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+    fn route(&self, model: &ModelId) -> Result<(&dyn ModelClient, &ModelId), ProtocolError> {
         let entry = self
-            .entry(request.model.as_str())
+            .entry(model.as_str())
             .map_err(|error| ProtocolError::InvalidRequest(error.to_string()))?;
         let client = entry.client.get().ok_or_else(|| {
             ProtocolError::InvalidRequest("model connection has not been prepared".into())
         })?;
-        request.model = entry.model_id.clone();
+        Ok((client.as_ref(), &entry.model_id))
+    }
+
+    fn route_request(
+        &self,
+        mut request: ModelRequest,
+    ) -> Result<(&dyn ModelClient, ModelRequest), ProtocolError> {
+        let (client, model) = self.route(&request.model)?;
+        request.model = model.clone();
+        Ok((client, request))
+    }
+}
+
+impl ModelClient for Models {
+    fn estimate_request_tokens(&self, request: ModelRequestRef<'_>) -> Option<usize> {
+        let (client, model) = self.route(request.model).ok()?;
+        client.estimate_request_tokens(ModelRequestRef { model, ..request })
+    }
+
+    fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
+        let (client, request) = self.route_request(request)?;
+        client.prepare(request)
+    }
+
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let (client, request) = self.route_request(request)?;
         client.stream(request)
     }
 }
@@ -563,9 +589,46 @@ providers:
     }
 
     #[test]
+    fn routing_estimates_borrow_the_original_request() {
+        struct Borrowed;
+        impl ModelClient for Borrowed {
+            fn estimate_request_tokens(&self, request: ModelRequestRef<'_>) -> Option<usize> {
+                assert_eq!(request.model.as_str(), "api");
+                Some(request.context as *const ash_core::ModelContext as usize)
+            }
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                unreachable!()
+            }
+        }
+        let registered = entry("api", "test");
+        assert!(registered.client.set(Arc::new(Borrowed)).is_ok());
+        let models = Models {
+            entries: BTreeMap::from([("provider/api".into(), registered)]),
+        };
+        let request = ModelRequest {
+            model: ModelId::new("provider/api"),
+            session_id: None,
+            system: Some("prompt".into()),
+            context: Default::default(),
+            tools: Vec::new(),
+            max_tokens: None,
+        };
+        assert_eq!(
+            models.estimate_request_tokens(request.view()),
+            Some(&request.context as *const ash_core::ModelContext as usize)
+        );
+        assert_eq!(request.model.as_str(), "provider/api");
+    }
+
+    #[test]
     fn routes_identical_api_ids_to_distinct_clients() {
         struct Capture(std::sync::Mutex<Vec<String>>);
         impl ModelClient for Capture {
+            fn estimate_request_tokens(&self, request: ModelRequestRef<'_>) -> Option<usize> {
+                assert_eq!(request.model.as_str(), "actual/model");
+                Some(123)
+            }
+
             fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
                 self.0.lock().unwrap().push(request.model.to_string());
                 Ok(Box::pin(futures::stream::empty()))
@@ -584,16 +647,18 @@ providers:
             ]),
         };
         for id in ["a/actual/model", "b/actual/model", "a/actual/model"] {
-            let _stream = models
-                .stream(ModelRequest {
-                    model: ModelId::new(id),
-                    session_id: None,
-                    system: None,
-                    context: Default::default(),
-                    tools: vec![],
-                    max_tokens: None,
-                })
-                .unwrap();
+            let request = ModelRequest {
+                model: ModelId::new(id),
+                session_id: None,
+                system: None,
+                context: Default::default(),
+                tools: vec![],
+                max_tokens: None,
+            };
+            assert_eq!(models.estimate_request_tokens(request.view()), Some(123));
+            let prepared = ModelClient::prepare(&models, request).unwrap();
+            assert_eq!(prepared.estimated_tokens(), Some(123));
+            let _stream = prepared.stream().unwrap();
         }
         assert_eq!(*a.0.lock().unwrap(), ["actual/model", "actual/model"]);
         assert_eq!(*b.0.lock().unwrap(), ["actual/model"]);

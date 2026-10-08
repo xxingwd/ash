@@ -248,9 +248,7 @@ fn search_file(
     deadline: Instant,
 ) -> Result<SearchProgress, ToolError> {
     crate::path::ensure_running(cancellation, deadline)?;
-    let file = std::fs::File::open(path).map_err(|error| {
-        ToolError::Execution(format!("cannot read {}: {error}", path.display()))
-    })?;
+    let file = crate::path::open_regular(path, "read", cancellation, deadline)?;
     let mut reader = BufReader::new(file);
     let mut buffer = Vec::new();
     let mut line = 0;

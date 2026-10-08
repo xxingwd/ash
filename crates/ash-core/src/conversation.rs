@@ -70,12 +70,22 @@ pub struct ToolCall {
     pub result: Result<ToolOutput, String>,
 }
 
+/// Opaque continuation data. Only its originating protocol and model interpret it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Continuation {
+    pub protocol: String,
+    pub model: String,
+    pub data: serde_json::Value,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Item {
     Text(String),
     Thought { text: String, elapsed_seconds: u64 },
     ToolCall(ToolCall),
+    Continuation(Continuation),
 }
 
 impl Item {
@@ -83,7 +93,7 @@ impl Item {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
-            Self::Thought { .. } | Self::ToolCall(_) => None,
+            Self::Thought { .. } | Self::ToolCall(_) | Self::Continuation(_) => None,
         }
     }
 }
@@ -98,7 +108,7 @@ impl Step {
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
         self.items.iter().filter_map(|item| match item {
             Item::ToolCall(call) => Some(call),
-            Item::Text(_) | Item::Thought { .. } => None,
+            Item::Text(_) | Item::Thought { .. } | Item::Continuation(_) => None,
         })
     }
 }
@@ -344,6 +354,7 @@ impl Conversation {
                             prompt.push_str(text);
                             prompt.push('\n');
                         }
+                        Item::Continuation(_) => {}
                         Item::ToolCall(call) => {
                             prompt.push_str("[Tool call: ");
                             prompt.push_str(&call.name);
@@ -418,6 +429,14 @@ pub struct ModelContext {
 }
 
 impl ModelContext {
+    /// Replace completed history while retaining the current turn overlay.
+    #[must_use]
+    pub fn with_summary(mut self, summary: String) -> Self {
+        self.summary = Some(summary);
+        self.turns.clear();
+        self
+    }
+
     #[must_use]
     pub fn with_current(mut self, input: impl Into<Arc<Input>>, steps: Vec<Arc<Step>>) -> Self {
         self.current = Some((input.into(), steps));
@@ -610,7 +629,7 @@ mod tests {
                             output,
                             vec![Content::Image {
                                 media_type: "image/png".to_string(),
-                                data: vec![1, 2, 3],
+                                data: vec![1, 2, 3].into(),
                             }],
                         )),
                     })],

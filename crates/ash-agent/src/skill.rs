@@ -361,7 +361,10 @@ mod tests {
         let agent = install(base.clone(), vec![skill.clone()], Some(&skill)).unwrap();
         let prompt = agent.system_prompt().unwrap();
         assert_eq!(prompt.matches("specialized rules").count(), 1);
-        let output = agent.tools()[0]
+        let output = agent
+            .tools()
+            .next()
+            .unwrap()
             .execute(
                 ash_core::ToolContext {
                     identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
@@ -380,7 +383,11 @@ mod tests {
             .system_prompt()
             .is_none());
         assert!(base.system_prompt().is_none());
-        assert!(install(base, Vec::new(), None).unwrap().tools().is_empty());
+        assert!(install(base, Vec::new(), None)
+            .unwrap()
+            .tools()
+            .next()
+            .is_none());
     }
 
     #[test]

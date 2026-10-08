@@ -8,9 +8,9 @@ use crate::{
     pending_calls::{usage_event, PendingCall},
     sse, text_tool_result,
 };
-use ash_core::{ModelEvent, ModelRequest};
+use ash_core::{ModelEvent, ModelRequestRef};
 
-pub(crate) fn build_request(req: &ModelRequest) -> Value {
+pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut messages = Vec::new();
     if let Some(system) = &req.system {
         messages.push(json!({"role": "system", "content": system}));
@@ -18,7 +18,7 @@ pub(crate) fn build_request(req: &ModelRequest) -> Value {
     if let Some(summary) = req.context.summary() {
         messages.push(json!({"role": "assistant", "content": summary}));
     }
-    for (input, steps) in context_turns(&req.context) {
+    for (input, steps) in context_turns(req.context) {
         messages.push(json!({"role": "user", "content": chat_content(&input.content)}));
         for step in steps {
             push_step(&mut messages, step);
@@ -61,6 +61,7 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
     let mut calls = Vec::new();
     for item in &step.items {
         match item {
+            Item::Continuation(_) => {}
             Item::Text(value) => text.push_str(value),
             Item::Thought { text: value, .. } => reasoning.push_str(value),
             Item::ToolCall(call) => calls.push(json!({
@@ -328,7 +329,7 @@ mod tests {
             Item::Text("visible answer".into()),
         ]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["messages"][1]["role"], "assistant");
         assert_eq!(body["messages"][1]["content"], "visible answer");
@@ -356,7 +357,7 @@ mod tests {
             }),
         ]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         let message = &body["messages"][1];
         assert_eq!(message["role"], "assistant");
@@ -373,7 +374,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["messages"][2]["content"], "Error: permission denied");
     }
@@ -388,13 +389,13 @@ mod tests {
                     "second",
                     vec![Content::Image {
                         media_type: "image/png".into(),
-                        data: vec![1, 2, 3],
+                        data: vec![1, 2, 3].into(),
                     }],
                 )),
             ),
         ]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["messages"][2]["role"], "tool");
         assert_eq!(body["messages"][3]["role"], "tool");

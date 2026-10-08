@@ -5,13 +5,21 @@ edition.workspace = true
 
 [dependencies]
 ash-core = { workspace = true }
+ash-agent = { workspace = true }
+ash-collab = { workspace = true }
+tracing = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }
 futures = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
 unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
 pulldown-cmark = { workspace = true }
+similar = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 ansi-to-tui = "8.0.1"
+
+[dev-dependencies]
+tempfile = { workspace = true }

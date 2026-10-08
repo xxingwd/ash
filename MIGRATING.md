@@ -1,6 +1,43 @@
 # Rust API migration
 
-This update changes two Rust API contracts. JSON state strings and existing session journals remain compatible.
+Existing session journals still load, and image byte-array serialization is unchanged. New opaque
+continuation items require an updated reader; older binaries reject the new journal variant.
+
+| Previous API | Current API | Migration |
+| --- | --- | --- |
+| CLI-mediated TUI command/event channels | `App::run(Session, AgentControl, Arc<dyn ModelCatalog>, InputRecorder)` | Pass the live session and control directly. Supply model catalog and input-history callbacks from the embedding application. |
+| `Agent::tools() -> &[Arc<dyn Tool>]` | `Agent::tools() -> impl Iterator<Item = &Arc<dyn Tool>>` | Remove `.iter()`; use iterator operations or collect when a slice is required. |
+| `Content::Image.data: Vec<u8>` | `Content::Image.data: Arc<[u8]>` | Convert owned byte buffers with `.into()`; use `.as_ref()` when reading a slice. |
+| `SessionHistory { conversation, snapshot }` | `SessionHistory { conversation, snapshot, active }` | Include `active` when constructing history. Recover its committed steps before consuming buffered events. |
+| Exhaustive `Item` / `ModelEvent` matching | Additional `Continuation` variant | Preserve the opaque payload in durable steps; display and business text consumers may ignore it. |
+
+Async start, resume, fork, and child creation now wait for the actor's activation and return activation
+errors directly. Registration precedes activation, and resume no longer runs activation twice.
+Synchronous start APIs retain their asynchronous actor-activation behavior.
+
+`ModelClient::estimate_request_tokens` now takes `ModelRequestRef<'_>` by value; callers pass
+`request.view()`. Routing clients can replace the borrowed model field without copying context.
+`ModelClient::prepare(ModelRequest)` has a default implementation, so clients implementing only
+`stream` still work. Protocol adapters override preparation to return `PreparedModelRequest` with
+an estimate and a repeatable stream factory backed by one serialized body. Routers should forward
+preparation with the same API model mapping as `stream`. Clients returning `None` retain the
+runtime's generic estimate. Context budget failures now use `AshError::Config`.
+
+The TUI owns cleanup from terminal initialization through exit. Selection preparation preserves the
+current session; adoption precedes retirement, and retirement failures warn without reverting the
+selection. Exit waits for in-flight session initialization and closes unadopted and retired trees.
+Fork and undo initialization no longer block the source actor, and failed initialization or activation
+removes the newly allocated fork's journal.
+
+Anthropic thinking signatures, redacted blocks, and Responses encrypted reasoning items are retained
+with their protocol and API model. Display-only `Thought` text from older journals is not fabricated
+into signed reasoning blocks. MCP tools are exposed as `mcp_<encoded-server>__<encoded-tool>`;
+each component escapes `_` as `_u`. For example, server `a_` and tool `b` become `mcp_a_u__b`,
+while server `a` and tool `_b` become `mcp_a___ub`. Names without underscores keep their spelling.
+Connections reject invalid, duplicate or overlong tool names before exposing tools. Calls to the
+server retain the original remote name. Update explicitly selected MCP tool names accordingly.
+
+Earlier API migrations:
 
 | Previous API | Current API | Migration |
 | --- | --- | --- |

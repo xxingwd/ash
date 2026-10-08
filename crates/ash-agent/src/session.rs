@@ -13,7 +13,6 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::{
-    context::estimate_request_tokens,
     engine::{compact, run_turn, EngineOutcome, StepCommitter, TurnChannels},
     jsonl::{DeliveryCursor, OpenedSession, SessionWriter, TurnStart},
     Agent, AgentConfig, Runtime,
@@ -65,6 +64,75 @@ pub struct ForkedSession {
     pub input: Input,
 }
 
+/// An immutable history split captured at an idle actor boundary.
+struct ForkPlan {
+    config: AgentConfig,
+    runtime: Runtime,
+    conversation: Conversation,
+    input: Input,
+}
+
+impl ForkPlan {
+    async fn prepare(
+        self,
+        identity: SessionIdentity,
+    ) -> Result<(SessionActorState, Input), AshError> {
+        let agent = self
+            .runtime
+            .initialize_async(&self.config, identity)
+            .await?;
+        let mut state = SessionActorState::with_identity(agent, self.runtime, identity);
+        if self.conversation.summary().is_some() || !self.conversation.turns().is_empty() {
+            let title_input = self
+                .conversation
+                .turns()
+                .first()
+                .map_or_else(|| self.input.clone(), |turn| turn.input.input());
+            state.update_snapshot(|snapshot| {
+                snapshot.title = Some(crate::jsonl::input_title(&title_input))
+            });
+            if let Err(error) = state.writer().seed(&self.conversation, &title_input).await {
+                if let Some(writer) = state.writer.take() {
+                    if let Err(cleanup) = writer.discard().await {
+                        return Err(AshError::Config(format!(
+                            "{error}; failed to remove incomplete fork: {cleanup}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        }
+        state.conversation = self.conversation;
+        Ok((state, self.input))
+    }
+
+    async fn start(self) -> Result<ForkedSession, AshError> {
+        let identity = SessionIdentity::root(SessionId::new());
+        let runtime = self.runtime.clone();
+        let (state, input) = self.prepare(identity).await?;
+        let seeded = state.writer.is_some();
+        match Session::start(state).await {
+            Ok(session) => Ok(ForkedSession { session, input }),
+            Err(error) => {
+                if seeded {
+                    if let Err(cleanup) = runtime.session_store().discard_fork(identity.id()).await
+                    {
+                        return Err(AshError::Config(format!(
+                            "{error}; failed to remove incomplete fork: {cleanup}"
+                        )));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+enum Shutdown {
+    Failed,
+    Closing(oneshot::Sender<Result<(), AshError>>),
+}
+
 struct QueuedTurn {
     accepted: AcceptedInput,
     cancellation: CancellationToken,
@@ -90,10 +158,10 @@ enum Command {
         reply: oneshot::Sender<Result<(), AshError>>,
     },
     History(oneshot::Sender<Result<SessionHistory, AshError>>),
-    Undo(oneshot::Sender<Result<Option<ForkedSession>, AshError>>),
+    Undo(oneshot::Sender<Result<Option<ForkPlan>, AshError>>),
     Fork {
         turn_id: TurnId,
-        reply: oneshot::Sender<Result<Option<ForkedSession>, AshError>>,
+        reply: oneshot::Sender<Result<Option<ForkPlan>, AshError>>,
     },
     Compact {
         cancellation: CancellationToken,
@@ -111,7 +179,21 @@ impl Session {
             changes: Arc::downgrade(&self.changes),
         }
     }
+    pub(crate) async fn start(state: SessionActorState) -> Result<Self, AshError> {
+        let (ready, result) = oneshot::channel();
+        let session = Self::spawn_actor(state, Some(ready));
+        result.await.map_err(|_| closed())??;
+        Ok(session)
+    }
+
     pub(crate) fn spawn(state: SessionActorState) -> Self {
+        Self::spawn_actor(state, None)
+    }
+
+    fn spawn_actor(
+        mut state: SessionActorState,
+        ready: Option<oneshot::Sender<Result<(), AshError>>>,
+    ) -> Self {
         let identity = state.identity;
         state.settle();
         let snapshot = Arc::clone(&state.snapshot);
@@ -121,9 +203,17 @@ impl Session {
         let changes = Arc::clone(&state.changes);
         let actor_changes = Arc::clone(&changes);
         let runtime = state.runtime.clone();
+        let session = Self {
+            snapshot,
+            identity,
+            commands,
+            events: Arc::new(events),
+            changes,
+        };
+        runtime.register(&session);
         tokio::spawn(async move {
             let reply = match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                run_session(state, command_rx, &actor_events),
+                run_session(state, command_rx, &actor_events, ready),
             ))
             .await
             {
@@ -146,14 +236,6 @@ impl Session {
                 let _ = reply.send(Ok(()));
             }
         });
-        let session = Self {
-            snapshot,
-            identity,
-            commands,
-            events: Arc::new(events),
-            changes,
-        };
-        runtime.register(&session);
         session
     }
 
@@ -262,11 +344,19 @@ impl Session {
     }
 
     pub async fn undo(&self) -> Result<Option<ForkedSession>, AshError> {
-        self.ask(Command::Undo).await
+        self.start_fork(self.ask(Command::Undo).await?).await
     }
 
     pub async fn fork_at(&self, turn_id: TurnId) -> Result<Option<ForkedSession>, AshError> {
-        self.ask(|reply| Command::Fork { turn_id, reply }).await
+        self.start_fork(self.ask(|reply| Command::Fork { turn_id, reply }).await?)
+            .await
+    }
+
+    async fn start_fork(&self, plan: Option<ForkPlan>) -> Result<Option<ForkedSession>, AshError> {
+        match plan {
+            Some(plan) => plan.start().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     pub async fn compact(&self, cancellation: CancellationToken) -> Result<bool, AshError> {
@@ -310,29 +400,38 @@ async fn run_session(
     mut state: SessionActorState,
     mut commands: mpsc::Receiver<Command>,
     events: &broadcast::Sender<SessionEvent>,
+    ready: Option<oneshot::Sender<Result<(), AshError>>>,
 ) -> Option<oneshot::Sender<Result<(), AshError>>> {
     if let Err(error) = state.runtime.activate(state.identity).await {
         tracing::error!(%error, "session initialization failed");
+        drop(state);
+        if let Some(ready) = ready {
+            let _ = ready.send(Err(error));
+        }
         return None;
+    }
+    if let Some(ready) = ready {
+        let _ = ready.send(Ok(()));
     }
     let mut queue = std::mem::take(&mut state.restored_queue);
     loop {
         for _ in 0..64 {
-            if state.failed || state.closing.is_some() {
+            if state.shutdown.is_some() {
                 break;
             }
             let Ok(command) = commands.try_recv() else {
                 break;
             };
-            dispatch(command, &mut state, &mut queue, None).await;
+            dispatch_idle(command, &mut state, &mut queue, &mut commands).await;
         }
-        if let Some(reply) = state.closing.take() {
-            state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Closing);
-            drop(state);
-            return Some(reply);
-        }
-        if state.failed {
-            break;
+        match state.shutdown.take() {
+            Some(Shutdown::Closing(reply)) => {
+                state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Closing);
+                drop(state);
+                return Some(reply);
+            }
+            Some(Shutdown::Failed) => break,
+            None => {}
         }
         if let Some(turn) = queue.pop_front() {
             state.update_snapshot(|snapshot| {
@@ -349,7 +448,7 @@ async fn run_session(
         let Some(command) = commands.recv().await else {
             break;
         };
-        dispatch(command, &mut state, &mut queue, None).await;
+        dispatch_idle(command, &mut state, &mut queue, &mut commands).await;
     }
     None
 }
@@ -376,7 +475,7 @@ async fn run_queued_turn(
         })
         .await
     {
-        state.failed = true;
+        state.fail();
         state.update_snapshot(|snapshot| snapshot.queued_turns += 1);
         if let Some(completion) = completion {
             let _ = completion.send(Err(error));
@@ -411,6 +510,9 @@ async fn run_queued_turn(
     tokio::pin!(execution);
     let mut committed_steps = 0;
     let mut commit_error = None;
+    let mut commands_open = true;
+    let mut live_open = true;
+    let mut commits_open = true;
     let outcome = loop {
         tokio::select! {
             biased;
@@ -418,8 +520,9 @@ async fn run_queued_turn(
             () = cancellation.cancelled(), if matches!(state.snapshot().phase, SessionPhase::Running { .. }) => {
                 state.mark_cancelling();
             }
-            commit = commits.recv(), if commit_error.is_none() => {
+            commit = commits.recv(), if commits_open && commit_error.is_none() => {
                 let Some(commit) = commit else {
+                    commits_open = false;
                     continue;
                 };
                 while let Ok(event) = live_rx.try_recv() {
@@ -442,20 +545,23 @@ async fn run_queued_turn(
                         let _ = commit.reply.send(Ok(agent));
                     }
                     Err(error) => {
-                        state.failed = true;
+                        state.fail();
                         commit_error = Some(error.to_string());
                         cancellation.cancel();
                         let _ = commit.reply.send(Err(error));
                     }
                 }
             }
-            event = live_rx.recv() => {
+            event = live_rx.recv(), if live_open => {
                 if let Some(event) = event {
                     state.emit(events, event);
+                } else {
+                    live_open = false;
                 }
             }
-            command = commands.recv(), if !state.failed && state.closing.is_none() => {
+            command = commands.recv(), if commands_open && state.shutdown.is_none() => {
                 let Some(command) = command else {
+                    commands_open = false;
                     cancellation.cancel();
                     continue;
                 };
@@ -467,7 +573,7 @@ async fn run_queued_turn(
         state.emit(events, event);
     }
     for _ in 0..64 {
-        if state.failed || state.closing.is_some() {
+        if state.shutdown.is_some() {
             break;
         }
         let Ok(command) = commands.try_recv() else {
@@ -477,7 +583,7 @@ async fn run_queued_turn(
     }
 
     let result = if let Some(error) = commit_error {
-        state.failed = true;
+        state.fail();
         state.emit(
             events,
             SessionEvent::Discarded {
@@ -509,7 +615,7 @@ async fn commit_outcome(
     let turn = Arc::clone(&outcome.turn);
     let summary = outcome.summary;
     if let Err(error) = state.commit_turn(Arc::clone(&turn), summary.clone()).await {
-        state.failed = true;
+        state.fail();
         state.emit(
             events,
             SessionEvent::Discarded {
@@ -529,6 +635,57 @@ async fn commit_outcome(
     Ok(turn)
 }
 
+async fn dispatch_idle(
+    command: Command,
+    state: &mut SessionActorState,
+    queue: &mut VecDeque<QueuedTurn>,
+    commands: &mut mpsc::Receiver<Command>,
+) {
+    let Command::Compact {
+        cancellation,
+        mut reply,
+    } = command
+    else {
+        dispatch(command, state, queue, None).await;
+        return;
+    };
+    if !queue.is_empty() {
+        reject_busy(reply);
+        return;
+    }
+    state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Compacting);
+    let model = state.runtime.model_handle();
+    let agent = state.agent.clone();
+    let conversation = state.conversation.clone();
+    let operation = compact(
+        model.as_ref(),
+        &agent,
+        &conversation,
+        state.identity.root_id(),
+        &cancellation,
+    );
+    tokio::pin!(operation);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut operation => break outcome,
+            () = reply.closed(), if !cancellation.is_cancelled() => cancellation.cancel(),
+            command = commands.recv(), if state.shutdown.is_none() => {
+                match command {
+                    Some(command) => dispatch(command, state, queue, Some(&cancellation)).await,
+                    None => { cancellation.cancel(); break operation.await; }
+                }
+            }
+        }
+    };
+    let result = state.finish_compaction(outcome).await;
+    state.settle();
+    if state.writer.as_ref().is_some_and(SessionWriter::is_failed) {
+        state.fail();
+    }
+    let _ = reply.send(result);
+}
+
 async fn dispatch(
     command: Command,
     state: &mut SessionActorState,
@@ -537,7 +694,7 @@ async fn dispatch(
 ) {
     dispatch_command(command, state, queue, cancellation).await;
     if state.writer.as_ref().is_some_and(SessionWriter::is_failed) {
-        state.failed = true;
+        state.fail();
         if let Some(cancellation) = cancellation {
             cancellation.cancel();
         }
@@ -553,10 +710,10 @@ async fn dispatch_command(
     let busy = cancellation.is_some();
     match command {
         Command::Close(reply) => {
-            if state.closing.is_some() {
+            if state.shutdown.is_some() {
                 let _ = reply.send(Err(SessionError::Closed.into()));
             } else {
-                state.closing = Some(reply);
+                state.shutdown = Some(Shutdown::Closing(reply));
                 if let Some(cancellation) = cancellation {
                     cancellation.cancel();
                     state.mark_cancelling();
@@ -609,7 +766,7 @@ async fn dispatch_command(
                         Ok(())
                     }
                     Err(error) => {
-                        state.failed = true;
+                        state.fail();
                         Err(error)
                     }
                 }
@@ -623,49 +780,25 @@ async fn dispatch_command(
             let _ = reply.send(result);
         }
         Command::History(reply) => {
-            let _ = reply.send(Ok(SessionHistory {
-                conversation: state.conversation.clone(),
-                snapshot: state.snapshot(),
-            }));
+            let _ =
+                reply.send(Ok(SessionHistory {
+                    conversation: state.conversation.clone(),
+                    snapshot: state.snapshot(),
+                    active: state.snapshot().current_input.clone().map(|input| {
+                        ash_core::ActiveTurn {
+                            input,
+                            steps: state.active_steps.clone(),
+                        }
+                    }),
+                }));
         }
         Command::Undo(reply) => {
-            let result = state.undo().await.map(|fork| {
-                fork.map(|(state, input)| ForkedSession {
-                    session: Session::spawn(state),
-                    input,
-                })
-            });
-            let _ = reply.send(result);
+            let _ = reply.send(state.undo());
         }
         Command::Fork { turn_id, reply } => {
-            let result = state.fork_at(turn_id).await.map(|fork| {
-                fork.map(|(state, input)| ForkedSession {
-                    session: Session::spawn(state),
-                    input,
-                })
-            });
-            let _ = reply.send(result);
+            let _ = reply.send(state.fork_at(turn_id));
         }
-        Command::Compact {
-            cancellation,
-            mut reply,
-        } => {
-            state.update_snapshot(|snapshot| snapshot.phase = SessionPhase::Compacting);
-            let result = {
-                let operation = state.compact(&cancellation);
-                tokio::pin!(operation);
-                tokio::select! {
-                    biased;
-                    () = reply.closed() => {
-                        cancellation.cancel();
-                        operation.await
-                    }
-                    result = &mut operation => result,
-                }
-            };
-            state.settle();
-            let _ = reply.send(result);
-        }
+        Command::Compact { reply, .. } => reject_busy(reply),
     }
 }
 
@@ -676,8 +809,7 @@ async fn accept_input(
     turn: QueuedTurn,
     reply: oneshot::Sender<Result<(TurnId, CancellationToken), AshError>>,
 ) {
-    let busy = cancellation.is_some();
-    if state.closing.is_some() || state.failed {
+    if state.shutdown.is_some() {
         let _ = reply.send(Err(closed()));
         return;
     }
@@ -696,7 +828,7 @@ async fn accept_input(
         let _ = reply.send(Ok((id, token)));
         return;
     }
-    if queue.len() + usize::from(busy) >= MAX_PENDING_TURNS {
+    if queue.len() + usize::from(state.snapshot().current_input.is_some()) >= MAX_PENDING_TURNS {
         let _ = reply.send(Err(SessionError::QueueFull.into()));
         return;
     }
@@ -725,7 +857,7 @@ async fn accept_input(
             let _ = reply.send(Ok((id, token)));
         }
         Err(error) => {
-            state.failed = true;
+            state.fail();
             if let Some(cancellation) = cancellation {
                 cancellation.cancel();
             }
@@ -849,17 +981,24 @@ pub(crate) struct SessionActorState {
     agent: Agent,
     runtime: Runtime,
     conversation: Conversation,
+    active_steps: Vec<Arc<Step>>,
     writer: Option<SessionWriter>,
     restored_queue: VecDeque<QueuedTurn>,
     deliveries: HashMap<SessionId, DeliveryCursor>,
     outputs: VecDeque<SessionOutput>,
     waiters: HashMap<TurnId, Vec<TurnReply>>,
     changes: Arc<Notify>,
-    closing: Option<oneshot::Sender<Result<(), AshError>>>,
-    failed: bool,
+    shutdown: Option<Shutdown>,
 }
 
 impl SessionActorState {
+    fn fail(&mut self) {
+        if let Some(Shutdown::Closing(reply)) = self.shutdown.take() {
+            let _ = reply.send(Err(closed()));
+        }
+        self.shutdown = Some(Shutdown::Failed);
+    }
+
     async fn delivered_input(&self, id: DeliveryId) -> Result<Option<TurnId>, AshError> {
         let previous = self.deliveries.get(&id.session);
         match previous {
@@ -898,7 +1037,8 @@ impl SessionActorState {
         self.changes.notify_waiters();
     }
 
-    fn settle(&self) {
+    fn settle(&mut self) {
+        self.active_steps.clear();
         let stats = self.conversation.stats();
         let last_turn = self.conversation.turns().last().map(|turn| turn.id);
         self.update_snapshot(|snapshot| {
@@ -917,7 +1057,7 @@ impl SessionActorState {
         });
     }
 
-    fn emit(&self, events: &broadcast::Sender<SessionEvent>, event: SessionEvent) {
+    fn emit(&mut self, events: &broadcast::Sender<SessionEvent>, event: SessionEvent) {
         match &event {
             SessionEvent::Started { turn_id, .. } => self.update_snapshot(|snapshot| {
                 snapshot.phase = SessionPhase::Running {
@@ -961,6 +1101,7 @@ impl SessionActorState {
             agent,
             runtime,
             conversation: Conversation::new(),
+            active_steps: Vec::new(),
             snapshot: Arc::new(RwLock::new(Arc::new(SessionSnapshot {
                 identity,
                 title: None,
@@ -979,8 +1120,7 @@ impl SessionActorState {
             outputs: VecDeque::new(),
             waiters: HashMap::new(),
             changes: Arc::new(Notify::new()),
-            closing: None,
-            failed: false,
+            shutdown: None,
         }
     }
 
@@ -1079,29 +1219,16 @@ impl SessionActorState {
     async fn commit_step(&mut self, step: Arc<Step>) -> Result<Agent, AshError> {
         let mut candidate = self.agent.clone();
         candidate.apply_step(&step)?;
-        self.writer().commit_step(step).await?;
+        self.writer().commit_step(Arc::clone(&step)).await?;
+        self.active_steps.push(step);
         self.agent = candidate;
         Ok(self.agent.clone())
     }
 
-    async fn compact(&mut self, cancellation: &CancellationToken) -> Result<bool, AshError> {
-        if cancellation.is_cancelled() {
-            return Err(AshError::Cancelled);
-        }
-        let tools = self.agent.tool_definitions();
-        let before = estimate_request_tokens(
-            self.agent.system_prompt().as_deref(),
-            &self.conversation.context(),
-            &tools,
-        );
-        let outcome = compact(
-            self.runtime.model(),
-            &self.agent,
-            &self.conversation,
-            self.identity.root_id(),
-            cancellation,
-        )
-        .await;
+    async fn finish_compaction(
+        &mut self,
+        outcome: crate::engine::CompactionOutcome,
+    ) -> Result<bool, AshError> {
         let stats = outcome.stats;
         let summary = match outcome.summary {
             Ok(Some(summary)) => summary,
@@ -1110,12 +1237,21 @@ impl SessionActorState {
                 return result.map(|_| false);
             }
         };
-        let after = estimate_request_tokens(
-            self.agent.system_prompt().as_deref(),
-            &self.conversation.context_with_summary(&summary),
-            &tools,
-        );
-        if after >= before {
+        let request = ash_core::ModelRequest {
+            model: self.agent.model().clone(),
+            session_id: Some(self.identity.root_id()),
+            system: self.agent.system_prompt(),
+            context: self.conversation.context(),
+            tools: self.agent.tool_definitions(),
+            max_tokens: None,
+        };
+        if crate::engine::smaller_summary_context(
+            self.runtime.model_handle().as_ref(),
+            &request,
+            &summary,
+        )
+        .is_none()
+        {
             self.record_usage(stats).await?;
             return Ok(false);
         }
@@ -1139,41 +1275,29 @@ impl SessionActorState {
         Ok(())
     }
 
-    async fn undo(&self) -> Result<Option<(Self, Input)>, AshError> {
+    fn undo(&self) -> Result<Option<ForkPlan>, AshError> {
         if !self.identity.is_root() {
             return Err(SessionError::ChildSession.into());
         }
-        let Some(last) = self.conversation.turns().last() else {
-            return Ok(None);
-        };
-        self.fork_at(last.id).await
+        match self.conversation.turns().last() {
+            Some(last) => self.fork_at(last.id),
+            None => Ok(None),
+        }
     }
 
-    async fn fork_at(&self, turn_id: TurnId) -> Result<Option<(Self, Input)>, AshError> {
+    fn fork_at(&self, turn_id: TurnId) -> Result<Option<ForkPlan>, AshError> {
         if !self.identity.is_root() {
             return Err(SessionError::ChildSession.into());
         }
-        let Some((conversation, input)) = self.conversation.before(turn_id) else {
-            return Ok(None);
-        };
-        let identity = SessionIdentity::root(SessionId::new());
-        let agent = self
-            .runtime
-            .initialize_async(&self.agent.config(), identity)
-            .await?;
-        let mut state = Self::with_identity(agent, self.runtime.clone(), identity);
-        if conversation.summary().is_some() || !conversation.turns().is_empty() {
-            let title_input = conversation
-                .turns()
-                .first()
-                .map_or_else(|| input.clone(), |turn| turn.input.input());
-            state.update_snapshot(|snapshot| {
-                snapshot.title = Some(crate::jsonl::input_title(&title_input))
-            });
-            state.writer().seed(&conversation, &title_input).await?;
-        }
-        state.conversation = conversation;
-        Ok(Some((state, input)))
+        Ok(self
+            .conversation
+            .before(turn_id)
+            .map(|(conversation, input)| ForkPlan {
+                config: self.agent.config(),
+                runtime: self.runtime.clone(),
+                conversation,
+                input,
+            }))
     }
 
     fn writer(&mut self) -> &mut SessionWriter {
@@ -1209,13 +1333,165 @@ mod tests {
     };
 
     use ash_core::{
-        define_tool, ModelEvent, ModelId, ModelRequest, ModelStream, ProtocolError, StopReason,
-        TurnStats,
+        define_tool, ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream, ProtocolError,
+        StopReason, TurnStats,
     };
     use futures::StreamExt;
     use tempfile::TempDir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn fork_and_undo_leave_source_responsive_during_initialization_and_activation() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        for undo in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let pause = Arc::new(AtomicBool::new(false));
+            let initializing = Arc::new(Notify::new());
+            let activating = Arc::new(Notify::new());
+            let activated = Arc::new(Notify::new());
+            let (release_init, receiver) = std::sync::mpsc::channel();
+            let receiver = StdMutex::new(receiver);
+            let init_pause = Arc::clone(&pause);
+            let init_started = Arc::clone(&initializing);
+            let runtime = Runtime::new(
+                Arc::new(MockModel::new([response("one"), response("two")])),
+                directory.path(),
+                move |config, _| {
+                    if init_pause.load(Ordering::SeqCst) {
+                        init_started.notify_one();
+                        receiver
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    Agent::new(config.model.clone(), Vec::new()).configure(config)
+                },
+            );
+            let activation_pause = Arc::clone(&pause);
+            let activation_started = Arc::clone(&activating);
+            let activation_release = Arc::clone(&activated);
+            let runtime = runtime.with_activation(move |_| {
+                let paused = activation_pause.load(Ordering::SeqCst);
+                let started = Arc::clone(&activation_started);
+                let release = Arc::clone(&activation_release);
+                Box::pin(async move {
+                    if paused {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(())
+                })
+            });
+            let source = runtime.start_async(&agent().config()).await.unwrap();
+            source.submit("first").await.unwrap().wait().await.unwrap();
+            let selected = source.submit("second").await.unwrap().wait().await.unwrap();
+            pause.store(true, Ordering::SeqCst);
+            let original = source.clone();
+            let operation = tokio::spawn(async move {
+                if undo {
+                    original.undo().await
+                } else {
+                    original.fork_at(selected.id).await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), initializing.notified())
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), source.history())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .conversation
+                    .turns()
+                    .len(),
+                2
+            );
+            tokio::time::timeout(Duration::from_secs(1), source.cancel_current())
+                .await
+                .unwrap()
+                .unwrap();
+            release_init.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), activating.notified())
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), source.history())
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            tokio::time::timeout(Duration::from_secs(1), source.close())
+                .await
+                .unwrap()
+                .unwrap();
+            activated.notify_one();
+            let fork = operation.await.unwrap().unwrap().unwrap();
+            assert_eq!(
+                fork.session
+                    .history()
+                    .await
+                    .unwrap()
+                    .conversation
+                    .turns()
+                    .len(),
+                1
+            );
+            fork.session.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_fork_and_undo_activation_remove_the_seeded_journal() {
+        use std::sync::atomic::AtomicBool;
+        let directory = TempDir::new().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let activation_fail = Arc::clone(&fail);
+        let runtime = runtime(
+            Arc::new(MockModel::new([response("one"), response("two")])),
+            &directory,
+        )
+        .with_activation(move |_| {
+            let failed = activation_fail.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if failed {
+                    Err(AshError::Config("activation failed".into()))
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        let source = runtime.start_async(&agent().config()).await.unwrap();
+        source.submit("first").await.unwrap().wait().await.unwrap();
+        let selected = source.submit("second").await.unwrap().wait().await.unwrap();
+        let corrupt_path = directory.path().join(format!("{}.jsonl", SessionId::new()));
+        std::fs::write(&corrupt_path, "corrupt journal\n").unwrap();
+        fail.store(true, Ordering::SeqCst);
+        for undo in [false, true] {
+            let result = if undo {
+                source.undo().await
+            } else {
+                source.fork_at(selected.id).await
+            };
+            assert!(matches!(result, Err(AshError::Config(error)) if error == "activation failed"));
+            let roots = runtime.list_sessions(None).await.unwrap();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].session_id, source.id());
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+            assert_eq!(
+                std::fs::read_to_string(&corrupt_path).unwrap(),
+                "corrupt journal\n"
+            );
+            assert_eq!(
+                source.history().await.unwrap().conversation.turns().len(),
+                2
+            );
+        }
+        source.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn failed_manual_compaction_keeps_usage_after_reopening() {
@@ -1539,7 +1815,7 @@ mod tests {
                     .is_err());
             }
             assert!(state.commit_step(step).await.is_err());
-            assert!(state.agent.tools().is_empty());
+            assert!(state.agent.tools().next().is_none());
             assert!(!path.join(format!("{}.jsonl", state.identity.id())).exists());
         }
     }
@@ -2240,7 +2516,8 @@ mod tests {
     #[test]
     fn cancelling_preserves_activity_and_accepts_its_final_update() {
         let directory = TempDir::new().unwrap();
-        let state = SessionActorState::new(agent(), runtime(Arc::new(PendingModel), &directory));
+        let mut state =
+            SessionActorState::new(agent(), runtime(Arc::new(PendingModel), &directory));
         let (events, _) = broadcast::channel(1);
         let turn_id = TurnId::new();
         let activity = TurnActivity {
@@ -2381,6 +2658,232 @@ mod tests {
         assert_eq!(conversation.turns().len(), 1);
         assert!(conversation.summary().is_none());
         assert_eq!(session.snapshot().phase, SessionPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_serves_history_and_can_be_cancelled_or_closed() {
+        for close in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let runtime = runtime(Arc::new(PendingModel), &directory);
+            let mut state = SessionActorState::new(agent(), runtime);
+            state.conversation.push(
+                Arc::new(Turn {
+                    id: TurnId::new(),
+                    input: "history".into(),
+                    steps: Vec::new(),
+                    result: TurnResult::Stopped(StopReason::EndTurn),
+                    stats: Default::default(),
+                }),
+                None,
+            );
+            let session = Session::spawn(state);
+            let running = session.clone();
+            let operation =
+                tokio::spawn(async move { running.compact(CancellationToken::new()).await });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while session.snapshot().phase != SessionPhase::Compacting {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let history =
+                tokio::time::timeout(std::time::Duration::from_secs(1), session.history())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(history.conversation.turns().len(), 1);
+            if close {
+                tokio::time::timeout(std::time::Duration::from_secs(1), session.close())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                session.cancel_current().await.unwrap();
+            }
+            assert!(matches!(operation.await.unwrap(), Err(AshError::Cancelled)));
+            if !close {
+                session.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_includes_committed_steps_of_the_running_turn() {
+        let directory = TempDir::new().unwrap();
+        let tool = define_tool("test", "test", |_, _: serde_json::Value| async {
+            Ok("result")
+        })
+        .unwrap();
+        let runtime = Runtime::new(
+            Arc::new(StepThenPendingModel {
+                calls: AtomicUsize::new(0),
+            }),
+            directory.path(),
+            move |config, _| Agent::new(config.model.clone(), vec![tool.clone()]).configure(config),
+        );
+        let session = runtime.start_async(&agent().config()).await.unwrap();
+        let submission = session.submit("task").await.unwrap();
+        let history = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let history = session.history().await.unwrap();
+                if history
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| !active.steps.is_empty())
+                {
+                    break history;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let active = history.active.unwrap();
+        assert_eq!(active.input.id, submission.id());
+        assert_eq!(
+            active.steps[0]
+                .tool_calls()
+                .next()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .text,
+            "result"
+        );
+        submission.cancel();
+        let completed = submission.wait().await.unwrap();
+        assert!(Arc::ptr_eq(&active.steps[0], &completed.steps[0]));
+        assert!(session.history().await.unwrap().active.is_none());
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_stop_completes_without_waiting_for_stream_eof() {
+        struct StopThenPending;
+        impl ModelClient for StopThenPending {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                Ok(Box::pin(
+                    futures::stream::iter(response("done").into_iter().map(Ok))
+                        .chain(futures::stream::pending()),
+                ))
+            }
+        }
+        let directory = TempDir::new().unwrap();
+        let session = runtime(Arc::new(StopThenPending), &directory)
+            .start_async(&agent().config())
+            .await
+            .unwrap();
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.submit("hello").await.unwrap().wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(completed.result, TurnResult::Stopped(StopReason::EndTurn));
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protocol_estimate_allows_a_signed_reasoning_tool_continuation() {
+        struct ReasoningModel {
+            adapter: Arc<dyn ModelClient>,
+            calls: AtomicUsize,
+        }
+        impl ModelClient for ReasoningModel {
+            fn estimate_request_tokens(
+                &self,
+                request: ash_core::ModelRequestRef<'_>,
+            ) -> Option<usize> {
+                self.adapter.estimate_request_tokens(request)
+            }
+
+            fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                let events = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec![
+                        ModelEvent::Reasoning("x".repeat(8192)),
+                        ModelEvent::Continuation(ash_core::Continuation {
+                            protocol: "anthropic".into(),
+                            model: request.model.to_string(),
+                            data: serde_json::json!({
+                                "type": "thinking", "thinking": "x".repeat(8192), "signature": "sig",
+                            }),
+                        }),
+                        ModelEvent::ToolCall {
+                            id: Default::default(),
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ]
+                } else {
+                    response("done")
+                };
+                Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+            }
+        }
+        let directory = TempDir::new().unwrap();
+        let model = Arc::new(ReasoningModel {
+            adapter: ash_protocol::create_adapter(ash_protocol::ProviderConfig {
+                protocol: ash_protocol::Protocol::AnthropicMessages,
+                api_key: "test-key".into(),
+                base_url: None,
+                model_config: Default::default(),
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let tool =
+            define_tool("read", "read", |_, _: serde_json::Value| async { Ok("ok") }).unwrap();
+        let runtime = Runtime::new(model.clone(), directory.path(), move |config, _| {
+            Agent::new(config.model.clone(), vec![tool.clone()]).configure(config)
+        });
+        let session = runtime
+            .start_async(&agent().with_max_context_tokens(4096).config())
+            .await
+            .unwrap();
+        let turn = session.submit("task").await.unwrap().wait().await.unwrap();
+        assert_eq!(turn.result, TurnResult::Stopped(StopReason::EndTurn));
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(turn.steps.len(), 2);
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_an_over_budget_tool_continuation_without_calling_the_model() {
+        struct LargeOutputModel(AtomicUsize);
+        impl ModelClient for LargeOutputModel {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::ToolCall {
+                        id: Default::default(),
+                        name: "large".into(),
+                        arguments: "{}".into(),
+                    }),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ])))
+            }
+        }
+        let directory = TempDir::new().unwrap();
+        let tool = define_tool("large", "large output", |_, _: serde_json::Value| async {
+            Ok("x".repeat(8192))
+        })
+        .unwrap();
+        let runtime = Runtime::new(
+            Arc::new(LargeOutputModel(AtomicUsize::new(0))),
+            directory.path(),
+            move |config, _| Agent::new(config.model.clone(), vec![tool.clone()]).configure(config),
+        );
+        let config = agent().with_max_context_tokens(1024).config();
+        let session = runtime.start_async(&config).await.unwrap();
+        let completed = session.submit("hello").await.unwrap().wait().await.unwrap();
+        assert!(
+            matches!(&completed.result, TurnResult::Failed(error) if error.starts_with("config:") && error.contains("exceeds"))
+        );
+        assert_eq!(completed.steps.len(), 1);
+        session.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2565,7 +3068,13 @@ mod tests {
         });
         state.conversation.push(Arc::clone(&selected), None);
 
-        let (fork, input) = state.fork_at(selected.id).await.unwrap().unwrap();
+        let (fork, input) = state
+            .fork_at(selected.id)
+            .unwrap()
+            .unwrap()
+            .prepare(SessionIdentity::root(SessionId::new()))
+            .await
+            .unwrap();
         let fork_id = fork.identity.id();
 
         assert_eq!(input, selected.input.input());

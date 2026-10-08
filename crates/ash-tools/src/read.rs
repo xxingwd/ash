@@ -497,7 +497,7 @@ mod tests {
         assert!(matches!(
             output.attachments.as_slice(),
             [Content::Image { media_type, data }]
-                if media_type == "image/png" && data == &bytes
+                if media_type == "image/png" && data.as_ref() == bytes.as_slice()
         ));
     }
 

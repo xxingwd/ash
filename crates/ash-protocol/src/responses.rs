@@ -8,20 +8,20 @@ use crate::{
     pending_calls::{usage_event, PendingCall},
     sse, text_tool_result,
 };
-use ash_core::{ModelEvent, ModelRequest};
+use ash_core::{ModelEvent, ModelRequestRef};
 
-pub(crate) fn build_request(req: &ModelRequest) -> Value {
+pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut input = Vec::new();
     if let Some(summary) = req.context.summary() {
         input.push(json!({"role": "assistant", "content": summary}));
     }
-    for (turn_input, steps) in context_turns(&req.context) {
+    for (turn_input, steps) in context_turns(req.context) {
         input.push(json!({
             "role": "user",
             "content": responses_content(&turn_input.content),
         }));
         for step in steps {
-            push_step(&mut input, step);
+            push_step(&mut input, step, req.model.as_str());
         }
     }
 
@@ -57,28 +57,25 @@ pub(crate) fn build_request(req: &ModelRequest) -> Value {
     body
 }
 
-fn push_step(input: &mut Vec<Value>, step: &Step) {
+fn push_step(input: &mut Vec<Value>, step: &Step, model: &str) {
     let mut text = String::new();
-    let mut extra = Vec::new();
     for item in &step.items {
+        if let Item::Text(value) = item {
+            text.push_str(value);
+            continue;
+        }
+        if !text.is_empty() {
+            input.push(json!({"role": "assistant", "content": std::mem::take(&mut text)}));
+        }
         match item {
-            Item::Text(value) => text.push_str(value),
-            Item::Thought { text, .. } => extra.push(json!({
-                "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": text}],
-            })),
-            Item::ToolCall(call) => extra.push(json!({
-                "type": "function_call",
-                "call_id": call.id.as_str(),
-                "name": call.name,
-                "arguments": call.arguments.to_string(),
-            })),
+            Item::Continuation(data) if data.protocol == "responses" && data.model == model => input.push(data.data.clone()),
+            Item::ToolCall(call) => input.push(json!({"type": "function_call", "call_id": call.id.as_str(), "name": call.name, "arguments": call.arguments.to_string()})),
+            Item::Text(_) | Item::Thought { .. } | Item::Continuation(_) => {},
         }
     }
     if !text.is_empty() {
         input.push(json!({"role": "assistant", "content": text}));
     }
-    input.extend(extra);
 
     let mut attachments = Vec::new();
     for call in step.tool_calls() {
@@ -131,6 +128,7 @@ fn responses_content(contents: &[ash_core::Content]) -> Value {
 
 #[derive(Default)]
 pub struct ResponsesDecoder {
+    model: String,
     calls: BTreeMap<ResponseItemKey, PendingCall>,
     emitted_calls: BTreeSet<ResponseItemKey>,
     output_keys: BTreeMap<u64, ResponseItemKey>,
@@ -145,6 +143,10 @@ enum ResponseItemKey {
 }
 
 impl ResponsesDecoder {
+    pub fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_string();
+        self
+    }
     fn raw_key(event: &Value) -> Result<ResponseItemKey, ProtocolError> {
         if let Some(id) = event["item_id"].as_str() {
             return Ok(ResponseItemKey::Id(id.to_string()));
@@ -360,6 +362,13 @@ impl ResponsesDecoder {
         items: &mut Vec<ModelEvent>,
     ) -> Result<(), ProtocolError> {
         let item = &event["item"];
+        if item["type"].as_str() == Some("reasoning") {
+            items.push(ModelEvent::Continuation(ash_core::Continuation {
+                protocol: "responses".into(),
+                model: self.model.clone(),
+                data: item.clone(),
+            }));
+        }
         if item["type"].as_str() == Some("function_call") {
             let key = self.item_key(event)?;
             self.calls
@@ -438,6 +447,25 @@ mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
     use ash_core::{Content, Item, ToolCallId};
+
+    #[test]
+    fn completed_reasoning_preserves_encrypted_content_and_provenance() {
+        let mut decoder = ResponsesDecoder::default().with_model("o3");
+        let item = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"});
+        let event = json!({"type": "response.output_item.done", "output_index": 0, "item": item});
+        let sse::DecodeResult::Continue(events) = decoder.decode(&event.to_string()).unwrap()
+        else {
+            panic!("expected continuation")
+        };
+        assert_eq!(
+            events,
+            vec![ModelEvent::Continuation(ash_core::Continuation {
+                protocol: "responses".into(),
+                model: "o3".into(),
+                data: item
+            })]
+        );
+    }
 
     #[test]
     fn emits_one_call_for_many_argument_deltas() {
@@ -675,31 +703,44 @@ mod tests {
     }
 
     #[test]
-    fn includes_persisted_thoughts_in_responses_history() {
+    fn preserves_opaque_reasoning_items_and_their_order() {
+        let data = json!({"type": "reasoning", "id": "rs_123", "summary": [{"type": "summary_text", "text": "private reasoning"}], "encrypted_content": "opaque"});
         let request = test_support::request(vec![
             Item::Thought {
                 text: "private reasoning".into(),
                 elapsed_seconds: 2,
             },
+            Item::Continuation(ash_core::Continuation {
+                protocol: "responses".into(),
+                model: "test".into(),
+                data: data.clone(),
+            }),
             Item::Text("visible answer".into()),
         ]);
-
-        let body = build_request(&request);
-
-        assert_eq!(body["input"][1]["role"], "assistant");
-        assert_eq!(body["input"][1]["content"], "visible answer");
-        assert_eq!(body["input"][2]["type"], "reasoning");
-        assert_eq!(body["input"][2]["summary"][0]["text"], "private reasoning");
+        let body = build_request(request.view());
+        assert_eq!(body["input"][1], data);
+        assert_eq!(body["input"][2]["content"], "visible answer");
+        let mut switched = request;
+        switched.model = ash_core::ModelId::new("another-model");
+        assert_eq!(
+            build_request(switched.view())["input"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn routes_prompt_cache_by_session() {
         let mut request = test_support::request(Vec::new());
         let session_id = ash_core::SessionId::new();
-        assert!(build_request(&request).get("prompt_cache_key").is_none());
+        assert!(build_request(request.view())
+            .get("prompt_cache_key")
+            .is_none());
 
         request.session_id = Some(session_id);
-        let body = build_request(&request);
+        let body = build_request(request.view());
         assert_eq!(body["prompt_cache_key"], session_id.to_string());
     }
 
@@ -710,7 +751,7 @@ mod tests {
             Err("permission denied".into()),
         )]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["input"][2]["output"], "Error: permission denied");
     }
@@ -725,13 +766,13 @@ mod tests {
                     "second",
                     vec![Content::Image {
                         media_type: "image/png".into(),
-                        data: vec![1, 2, 3],
+                        data: vec![1, 2, 3].into(),
                     }],
                 )),
             ),
         ]);
 
-        let body = build_request(&request);
+        let body = build_request(request.view());
 
         assert_eq!(body["input"][3]["type"], "function_call_output");
         assert_eq!(body["input"][4]["type"], "function_call_output");

@@ -115,6 +115,7 @@ name = "ash-agent"
 version = "0.1.0"
 dependencies = [
  "ash-core",
+ "ash-protocol",
  "async-trait",
  "chrono",
  "directories",
@@ -152,7 +153,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "tokio-stream",
  "tracing",
  "tracing-subscriber",
 ]
@@ -237,13 +237,19 @@ version = "0.1.0"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
+ "ash-agent",
+ "ash-collab",
  "ash-core",
  "crossterm",
  "futures",
  "pulldown-cmark",
  "ratatui",
  "serde_json",
+ "similar",
+ "tempfile",
  "tokio",
+ "tokio-stream",
+ "tracing",
  "unicode-segmentation",
  "unicode-width",
 ]

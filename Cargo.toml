@@ -52,6 +52,7 @@ owo-colors = "4.3.0"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.13.3"
 pulldown-cmark = "0.13.4"
+similar = "2.7.0"
 
 # Type system
 strum = { version = "0.28.0", features = ["derive"] }

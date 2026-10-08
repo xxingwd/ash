@@ -38,7 +38,10 @@ pub fn tool_output(media_type: &str, bytes: &[u8]) -> Result<ToolOutput, ToolErr
             notes,
         } => Ok(ToolOutput::with_attachments(
             render_notes(&format!("Read image file [{media_type}]"), &notes),
-            vec![Content::Image { media_type, data }],
+            vec![Content::Image {
+                media_type,
+                data: data.into(),
+            }],
         )),
         PreparedImage::Omitted { reason } => {
             Ok(format!("Read image file [{media_type}]\n{reason}").into())
@@ -199,7 +202,7 @@ mod tests {
         assert!(matches!(
             output.attachments.as_slice(),
             [Content::Image { media_type, data }]
-                if media_type == "image/png" && data == &bytes
+                if media_type == "image/png" && data.as_ref() == bytes.as_slice()
         ));
     }
 

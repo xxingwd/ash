@@ -172,7 +172,11 @@ pub fn render_rows(rows: Vec<Line<'static>>, width: u16) -> Buffer {
         width.max(1),
         u16::try_from(rows.len()).unwrap_or(u16::MAX),
     ));
-    for (offset, row) in rows.into_iter().enumerate() {
+    for (offset, row) in rows
+        .into_iter()
+        .take(usize::from(buffer.area.height))
+        .enumerate()
+    {
         buffer.set_line(0, u16::try_from(offset).unwrap_or(u16::MAX), &row, width);
     }
     buffer

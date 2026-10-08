@@ -132,11 +132,12 @@ impl Runtime {
     pub async fn start_async(&self, config: &AgentConfig) -> Result<Session, AshError> {
         let identity = SessionIdentity::root(SessionId::new());
         let agent = self.initialize_async(config, identity).await?;
-        Ok(Session::spawn(SessionActorState::with_identity(
+        Session::start(SessionActorState::with_identity(
             agent,
             self.clone(),
             identity,
-        )))
+        ))
+        .await
     }
 
     /// Synchronously initialize a root session. Async callers should use `start_async`.
@@ -172,7 +173,7 @@ impl Runtime {
             identity,
         );
         state.initialize(title).await?;
-        Ok(Session::spawn(state))
+        Session::start(state).await
     }
 
     /// Open and initialize every child before any restored queue can execute.
@@ -205,10 +206,8 @@ impl Runtime {
         if !opened.session.identity.is_root() {
             return Err(SessionError::ChildSession.into());
         }
-        let identity = opened.session.identity;
         let state = SessionActorState::restore(self.clone(), opened).await?;
-        self.activate(identity).await?;
-        Ok(Some(Session::spawn(state)))
+        Session::start(state).await.map(Some)
     }
 
     /// List resumable root sessions, optionally excluding one session.
@@ -250,10 +249,6 @@ impl Runtime {
         self.session_store.delete_child(identity).await
     }
 
-    pub(crate) fn model(&self) -> &dyn ModelClient {
-        self.model.as_ref()
-    }
-
     pub(crate) fn model_handle(&self) -> Arc<dyn ModelClient> {
         Arc::clone(&self.model)
     }
@@ -277,6 +272,57 @@ mod tests {
                 StopReason::EndTurn,
             ))])))
         }
+    }
+
+    #[tokio::test]
+    async fn async_start_reports_activation_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(Arc::new(ReadyModel), directory.path(), |config, _| {
+            Agent::new(config.model.clone(), Vec::new()).configure(config)
+        })
+        .with_activation(|_| Box::pin(async { Err(AshError::Config("activation failed".into())) }));
+        let config = Agent::new(ash_core::ModelId::new("test"), Vec::new()).config();
+        assert!(
+            matches!(runtime.start_async(&config).await, Err(AshError::Config(error)) if error == "activation failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_runs_once_after_registration_for_start_resume_and_fork() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(Arc::new(ReadyModel), directory.path(), |config, _| {
+            Agent::new(config.model.clone(), Vec::new()).configure(config)
+        });
+        let sessions = Arc::downgrade(&runtime.sessions);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let runtime = runtime.with_activation(move |identity| {
+            let sessions = sessions.clone();
+            let observed = Arc::clone(&observed);
+            Box::pin(async move {
+                assert!(sessions
+                    .upgrade()
+                    .unwrap()
+                    .read()
+                    .unwrap()
+                    .get(&identity.id())
+                    .unwrap()
+                    .upgrade()
+                    .is_some());
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        let config = Agent::new(ash_core::ModelId::new("test"), Vec::new()).config();
+        let root = runtime.start_async(&config).await.unwrap();
+        let turn = root.submit("first").await.unwrap().wait().await.unwrap();
+        let fork = root.fork_at(turn.id).await.unwrap().unwrap().session;
+        fork.close().await.unwrap();
+        root.close().await.unwrap();
+        let resumed = runtime.resume(root.id()).await.unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        resumed.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

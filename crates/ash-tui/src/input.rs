@@ -1,6 +1,7 @@
 use std::ops::Range;
 
-use unicode_width::UnicodeWidthChar;
+use crate::text_width::cell_width;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Default)]
 pub struct InputState {
@@ -77,12 +78,14 @@ impl InputState {
     pub fn insert(&mut self, character: char) {
         self.buffer.insert(self.cursor, character);
         self.cursor += character.len_utf8();
+        self.align_cursor();
         self.goal_column = None;
     }
 
     pub fn insert_str(&mut self, value: &str) {
         self.buffer.insert_str(self.cursor, value);
         self.cursor += value.len();
+        self.align_cursor();
         self.goal_column = None;
     }
 
@@ -91,23 +94,40 @@ impl InputState {
     }
 
     pub fn backspace(&mut self) {
-        if let Some(previous) = self.buffer[..self.cursor].char_indices().next_back() {
-            self.buffer.remove(previous.0);
-            self.cursor = previous.0;
+        if let Some(previous) = self.buffer[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map(|(index, _)| index)
+        {
+            self.buffer.drain(previous..self.cursor);
+            self.cursor = previous;
+            self.align_cursor();
             self.goal_column = None;
         }
     }
 
+    fn align_cursor(&mut self) {
+        self.cursor = self
+            .buffer
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .find(|index| *index >= self.cursor)
+            .unwrap_or(self.buffer.len());
+    }
+
     pub fn delete(&mut self) {
         if self.cursor < self.buffer.len() {
-            self.buffer.remove(self.cursor);
+            if let Some(cluster) = self.buffer[self.cursor..].graphemes(true).next() {
+                self.buffer.drain(self.cursor..self.cursor + cluster.len());
+            }
+            self.align_cursor();
             self.goal_column = None;
         }
     }
 
     pub fn move_left(&mut self) {
         self.cursor = self.buffer[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(index, _)| index);
         self.goal_column = None;
@@ -116,7 +136,7 @@ impl InputState {
     pub fn move_right(&mut self) {
         if self.cursor < self.buffer.len() {
             self.cursor = self.buffer[self.cursor..]
-                .char_indices()
+                .grapheme_indices(true)
                 .nth(1)
                 .map_or(self.buffer.len(), |(index, _)| self.cursor + index);
         }
@@ -218,9 +238,9 @@ fn wrap_input(value: &str, cursor: usize, width: usize) -> WrappedInput {
     let mut line_width = 0;
     let mut cursor_position = None;
 
-    for (index, character) in value.char_indices() {
-        if character != '\n' {
-            let character_width = character.width().unwrap_or(0);
+    for (index, character) in value.grapheme_indices(true) {
+        if character != "\n" {
+            let character_width = cell_width(character);
             if index > start && line_width + character_width > width {
                 lines.push(start..index);
                 start = index;
@@ -232,12 +252,12 @@ fn wrap_input(value: &str, cursor: usize, width: usize) -> WrappedInput {
             cursor_position = Some((lines.len(), line_width));
         }
 
-        if character == '\n' {
+        if character == "\n" {
             lines.push(start..index);
-            start = index + character.len_utf8();
+            start = index + character.len();
             line_width = 0;
         } else {
-            line_width += character.width().unwrap_or(0);
+            line_width += cell_width(character);
         }
     }
 
@@ -266,8 +286,8 @@ fn line_end(value: &str, cursor: usize) -> usize {
 
 fn byte_index_at_column(value: &str, start: usize, end: usize, target: usize) -> usize {
     let mut column = 0;
-    for (offset, character) in value[start..end].char_indices() {
-        let next = column + character.width().unwrap_or(0);
+    for (offset, character) in value[start..end].grapheme_indices(true) {
+        let next = column + cell_width(character);
         if next > target {
             return start + offset;
         }
@@ -279,6 +299,53 @@ fn byte_index_at_column(value: &str, start: usize, end: usize, target: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_that_joins_neighbors_keeps_the_cursor_on_a_grapheme_boundary() {
+        let mut input = InputState::default();
+        input.set_text("🇦x🇧");
+        input.move_left();
+        input.move_left();
+        input.delete();
+        assert_eq!(input.text(), "🇦🇧");
+        assert_eq!(input.cursor(), input.text().len());
+        input.insert('z');
+        assert_eq!(input.text(), "🇦🇧z");
+    }
+
+    #[test]
+    fn edits_combining_marks_and_joined_emoji_as_whole_graphemes() {
+        let mut input = InputState::default();
+        input.set_text("a👩‍💻e\u{301}b");
+        input.move_left();
+        input.backspace();
+        assert_eq!(input.text(), "a👩‍💻b");
+        input.move_left();
+        assert_eq!(input.cursor(), 1);
+        input.delete();
+        assert_eq!(input.text(), "ab");
+        input.set_text("👩‍💻e\u{301}");
+        let view = input.view(2);
+        assert_eq!(view.lines, ["👩‍💻", "e\u{301}"]);
+        assert_eq!(view.cursor_column, 1);
+    }
+
+    #[test]
+    fn insertion_that_joins_neighbors_keeps_the_cursor_on_a_grapheme_boundary() {
+        let mut input = InputState::default();
+        input.set_text("👩💻");
+        input.move_left();
+        input.insert('\u{200d}');
+        assert_eq!(input.cursor(), input.text().len());
+        input.backspace();
+        assert!(input.is_empty());
+        input.set_text("\u{301}");
+        input.move_home();
+        input.insert('e');
+        assert_eq!(input.cursor(), input.text().len());
+        input.backspace();
+        assert!(input.is_empty());
+    }
 
     #[test]
     fn edits_unicode_at_character_boundaries() {
