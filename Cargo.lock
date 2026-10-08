@@ -215,9 +215,11 @@ name = "ash-tools"
 version = "0.1.0"
 dependencies = [
  "ash-core",
+ "base64 0.23.0",
  "htmd",
  "ignore",
  "image",
+ "markup5ever_rcdom",
  "regex",
  "reqwest",
  "rustix",
