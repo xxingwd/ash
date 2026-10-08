@@ -309,3 +309,5 @@ cargo test --workspace
 ```
 
 当前架构和约束见 [DESIGN.md](DESIGN.md)。
+
+Rust 嵌入 API 的兼容性影响和迁移方式见 [MIGRATING.md](MIGRATING.md)。

@@ -16,8 +16,9 @@ provider, persistence, and presentation details at their boundaries.
 | `ash-tui` | Inline terminal state, rendering, and interaction |
 | `ash-cli` | Provider, prompt, tool, collaboration, and UI assembly |
 
-Protocol JSON stays in `ash-protocol`; terminal state stays in `ash-tui`; collaboration is installed
-by an embedding application rather than built into the runtime.
+Repository instruction discovery and filesystem reads stay in `ash-agent`; `ash-core` retains their
+shared data types. Protocol JSON stays in `ash-protocol`; terminal state stays in `ash-tui`;
+collaboration is installed by an embedding application rather than built into the runtime.
 
 ## Conversation model
 
@@ -121,6 +122,10 @@ configuration. Environment and repository rules are reloaded during initializati
 `Agent` contains the assembled tools and prompt for a running session. `Runtime` owns the model
 client, JSONL store, and one initializer supplied by the embedding application. The CLI supplies
 base configuration and skill assembly, then obtains its execution runtime from `AgentControl::runtime()`.
+`Agent::configure` applies configuration and reloads environment and repository rules, preserving
+its synchronous filesystem IO contract. Async creation, resume, child
+restoration and fork run initialization on blocking workers. The CLI uses `Runtime::start_async`;
+`start` and `start_at` remain synchronous initialization entry points for embedding callers.
 That runtime receives both `AgentConfig` and `SessionIdentity` at every initialization boundary:
 root identities install collaboration tools, while child identities remove those capabilities from
 both the installed set and catalog. New, resumed, and forked sessions use the same policy.
@@ -148,7 +153,8 @@ Capacity is 64 unfinished inputs, including the active turn; a full queue return
 The actor writes `TurnStart` before invoking the model or tools. Cancellation settles only the current
 turn; queued inputs retain independent cancellation tokens. Close stops scheduling, cancels and
 settles the active turn, retains queued inputs, releases the writer, and then acknowledges shutdown.
-Storage failures stop scheduling; reopening recovers durable inputs instead of retrying IO in a loop.
+Failed journal appends, including idle configuration and compaction writes, stop scheduling, release
+the writer and close the actor; reopening recovers durable inputs instead of retrying IO in a loop.
 Fork, undo, model changes and manual compaction require an empty queue and an idle boundary.
 
 `history()` returns committed conversation and snapshot at one actor boundary. `snapshot()` is a
@@ -265,7 +271,9 @@ handles the next command. The CLI drops that request when its UI event receiver 
 Compaction is one independent model call with a fixed system prompt, no tools, and no business-level
 `max_tokens`. It receives only the previous summary and newly uncovered turns. Tool text is bounded
 while serializing this prompt and attachments are omitted. Prompt construction does not mutate the
-conversation; covered turns are released only after the checkpoint commits. Only non-empty text ending
+conversation; covered turns are released only after the checkpoint commits. Compaction outcomes
+retain reported usage independently of summary success; automatic compaction adds it to the turn
+and manual compaction persists it even on rejection or cancellation. Only non-empty text ending
 in `EndTurn` succeeds. Tool calls, other stops, truncation, cancellation, transport failure, and an
 over-window input fail without writing a checkpoint.
 
@@ -319,8 +327,10 @@ The working directory is a path-resolution base, not a filesystem sandbox. File 
 absolute paths and paths outside that directory; shell commands run with the host process's
 permissions. Isolation is an embedding or deployment concern, not a guarantee of the path types.
 
-`read` accepts regular files (including symlinks to them), rejecting directories,
-devices and FIFOs with `read path is not a regular file`. `edit` and `write` resolve
+`read` and `edit` accept regular files (including symlinks to them), rejecting directories,
+devices and FIFOs before reading. Their shared opener validates both the path and opened handle,
+and uses nonblocking open on Unix so a raced FIFO cannot trap a blocking worker or the edit/write
+mutex. `read` reports `read path is not a regular file` for these paths. `edit` and `write` resolve
 existing symlink targets for replacement while reporting the requested path.
 `bash` directs stdout and stderr to the same temporary file, preserving the order
 of writes received there without inserting separators or newlines. Program buffering
