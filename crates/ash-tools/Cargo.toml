@@ -18,7 +18,7 @@ ignore = { workspace = true }
 regex = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

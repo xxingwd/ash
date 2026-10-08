@@ -165,19 +165,7 @@ async fn read_file(
     let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
         crate::path::ensure_running(&cancellation, deadline)?;
-        let metadata = std::fs::metadata(path.full_path())
-            .map_err(|error| ToolError::Execution(format!("cannot read file: {error}")))?;
-        if !metadata.is_file() {
-            return Err(ToolError::Execution(
-                "read path is not a regular file".into(),
-            ));
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        crate::path::ensure_running(&cancellation, deadline)?;
-        let mut file = path
-            .open_with(&options)
-            .map_err(|error| ToolError::Execution(format!("cannot read file: {error}")))?;
+        let mut file = path.open_regular("read", &cancellation, deadline)?;
         if let Some(media_type) = image_media_type(path.full_path()) {
             let bytes = crate::path::read_limited(
                 &mut file,

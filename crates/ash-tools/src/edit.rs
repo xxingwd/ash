@@ -34,7 +34,7 @@ struct EditMatch {
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool(
         "edit",
-        "Edit one existing UTF-8 file using exact text replacements. Read the file first. Do not run an edit concurrently with other reads or writes of the same file. If any replacement fails, no changes are written; reread before retrying.",
+        "Edit one existing regular UTF-8 file using exact text replacements. Read the file first. Do not run an edit concurrently with other reads or writes of the same file. If any replacement fails, no changes are written; reread before retrying.",
         move |ctx, args: EditArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -71,12 +71,7 @@ async fn edit_file(
             .write_target()
             .map_err(|error| ToolError::Execution(format!("cannot edit file: {error}")))?;
         crate::path::ensure_running(&cancellation, deadline)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        crate::path::ensure_running(&cancellation, deadline)?;
-        let mut file = path
-            .open_with(&options)
-            .map_err(|error| ToolError::Execution(format!("cannot open file: {error}")))?;
+        let mut file = path.open_regular("open", &cancellation, deadline)?;
 
         let permissions = file
             .metadata()
@@ -244,6 +239,62 @@ fn replacement_line_ending(content: &str, start: usize, end: usize) -> &'static 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_and_releases_the_write_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            edit_file(
+                &workspace,
+                "pipe",
+                vec![replacement("a", "b")],
+                CancellationToken::new(),
+                Instant::now() + Duration::from_millis(100),
+            ),
+        )
+        .await;
+        // Release a blocking FIFO open if this regression ever returns.
+        if result.is_err() {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                .open(&fifo);
+        }
+        assert!(
+            matches!(result.unwrap(), Err(ToolError::Execution(message)) if message.contains("not a regular file"))
+        );
+        let write = crate::write::tool(workspace).unwrap();
+        let context = ash_core::ToolContext {
+            identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+            cancellation: CancellationToken::new(),
+            deadline: Some(Instant::now() + Duration::from_secs(1)),
+        };
+        context
+            .run(write.execute(
+                context.clone(),
+                serde_json::json!({"path":"ordinary", "content":"ok"}),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("ordinary")).unwrap(),
+            "ok"
+        );
+    }
 
     fn replacement(old_text: &str, new_text: &str) -> Replacement {
         Replacement {
