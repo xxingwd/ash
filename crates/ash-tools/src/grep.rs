@@ -17,6 +17,7 @@ use crate::path::{SearchPath, Workspace};
 const MAX_MATCHES: usize = 100;
 const MAX_LINE_CHARS: usize = 500;
 const MAX_SEARCH_LINE_BYTES: usize = 1024 * 1024;
+const CONTEXT_MARKER: char = '…';
 
 #[derive(Deserialize, JsonSchema)]
 struct GrepArgs {
@@ -276,13 +277,67 @@ fn search_file(
         if matches.len() == MAX_MATCHES {
             return Ok(SearchProgress::MatchLimitReached);
         }
-        let text = text.chars().take(MAX_LINE_CHARS).collect::<String>();
+        let text = render_match_line(&text, regex);
         matches.push(Match {
             path: search.relative(path),
             line,
             text,
         });
     }
+}
+
+fn render_match_line(text: &str, regex: &Regex) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= MAX_LINE_CHARS {
+        return text.to_string();
+    }
+
+    let Some(found) = regex.find(text) else {
+        return text.chars().take(MAX_LINE_CHARS).collect();
+    };
+    let match_start = text[..found.start()].chars().count();
+    let match_end = text[..found.end()].chars().count();
+    let window = match_window(total_chars, match_start..match_end);
+    let start = window.start;
+    let end = window.end;
+    let start_byte = text
+        .char_indices()
+        .nth(start)
+        .map_or(text.len(), |(byte, _)| byte);
+    let end_byte = text
+        .char_indices()
+        .nth(end)
+        .map_or(text.len(), |(byte, _)| byte);
+
+    let mut rendered = String::with_capacity(MAX_LINE_CHARS);
+    if start > 0 {
+        rendered.push(CONTEXT_MARKER);
+    }
+    rendered.push_str(&text[start_byte..end_byte]);
+    if end < total_chars {
+        rendered.push(CONTEXT_MARKER);
+    }
+    rendered
+}
+
+/// Select a character range, reserving space only for omitted-content markers.
+fn match_window(total: usize, matched: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let match_chars = matched.end - matched.start;
+    if match_chars >= MAX_LINE_CHARS - 2 {
+        let available = MAX_LINE_CHARS - usize::from(matched.start > 0);
+        let remaining = total - matched.start;
+        let shown = if remaining > available {
+            available - 1
+        } else {
+            remaining
+        };
+        return matched.start..matched.start + shown;
+    }
+
+    let context = MAX_LINE_CHARS - match_chars - 2;
+    let left = context / 2;
+    let right = context - left;
+    matched.start.saturating_sub(left)..(matched.end + right).min(total)
 }
 
 /// Reads one line into `output`, consuming it from `reader`. The line is fully
@@ -461,6 +516,56 @@ mod tests {
             .unwrap(),
             LineRead::EndOfFile
         );
+    }
+
+    #[test]
+    fn keeps_a_late_match_visible_in_a_long_line() {
+        let text = format!("{}needle{}", "prefix ".repeat(100), " suffix".repeat(100));
+        let rendered = render_match_line(&text, &Regex::new("needle").unwrap());
+
+        assert!(rendered.chars().count() <= MAX_LINE_CHARS);
+        assert!(rendered.contains("needle"));
+        assert!(rendered.starts_with(CONTEXT_MARKER));
+        assert!(rendered.ends_with(CONTEXT_MARKER));
+    }
+
+    #[test]
+    fn bounds_a_match_that_is_longer_than_the_display_limit() {
+        let text = "x".repeat(MAX_LINE_CHARS * 2);
+        let rendered = render_match_line(&text, &Regex::new("x+").unwrap());
+
+        assert_eq!(rendered.chars().count(), MAX_LINE_CHARS);
+        assert!(rendered.ends_with(CONTEXT_MARKER));
+    }
+
+    #[test]
+    fn marks_only_omitted_content_at_long_match_boundaries() {
+        for symbol in ["a", "界"] {
+            let regex = Regex::new(&format!("{symbol}+")).unwrap();
+            for length in [MAX_LINE_CHARS - 2, MAX_LINE_CHARS - 1, MAX_LINE_CHARS] {
+                let text = format!("xxx{}", symbol.repeat(length));
+                let rendered = render_match_line(&text, &regex);
+                let visible = rendered
+                    .chars()
+                    .filter(|char| *char != CONTEXT_MARKER)
+                    .count();
+                assert!(rendered.chars().count() <= MAX_LINE_CHARS);
+                assert!(rendered.starts_with(CONTEXT_MARKER));
+                assert_eq!(rendered.ends_with(CONTEXT_MARKER), visible < length);
+                assert_eq!(
+                    rendered,
+                    format!(
+                        "{CONTEXT_MARKER}{}{}",
+                        symbol.repeat(visible),
+                        if visible < length {
+                            CONTEXT_MARKER.to_string()
+                        } else {
+                            String::new()
+                        }
+                    )
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
