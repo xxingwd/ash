@@ -6,6 +6,7 @@ use crate::{Content, StopReason, ToolCallId, ToolOutput, TurnId};
 
 const MAX_COMPACT_TOOL_OUTPUT_CHARS: usize = 8 * 1024;
 const COMPACT_TOOL_OUTPUT_TRUNCATED: &str = "\n... tool output truncated ...";
+const COMPACT_TOOL_OUTPUT_TAIL_CHARS: usize = 2 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -386,11 +387,27 @@ impl Conversation {
 }
 
 fn push_compact_tool_output(prompt: &mut String, output: &str) {
-    let mut chars = output.chars();
-    prompt.extend(chars.by_ref().take(MAX_COMPACT_TOOL_OUTPUT_CHARS));
-    if chars.next().is_some() {
-        prompt.push_str(COMPACT_TOOL_OUTPUT_TRUNCATED);
+    let total_chars = output.chars().count();
+    if total_chars <= MAX_COMPACT_TOOL_OUTPUT_CHARS {
+        prompt.push_str(output);
+        return;
     }
+
+    let head_chars = MAX_COMPACT_TOOL_OUTPUT_CHARS
+        .saturating_sub(COMPACT_TOOL_OUTPUT_TAIL_CHARS)
+        .saturating_sub(COMPACT_TOOL_OUTPUT_TRUNCATED.chars().count());
+    let head_end = output
+        .char_indices()
+        .nth(head_chars)
+        .map_or(output.len(), |(byte, _)| byte);
+    let tail_start = output
+        .char_indices()
+        .nth(total_chars - COMPACT_TOOL_OUTPUT_TAIL_CHARS)
+        .map_or(0, |(byte, _)| byte);
+
+    prompt.push_str(&output[..head_end]);
+    prompt.push_str(COMPACT_TOOL_OUTPUT_TRUNCATED);
+    prompt.push_str(&output[tail_start..]);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -566,7 +583,19 @@ mod tests {
 
     #[test]
     fn compact_prompt_limits_tool_text_and_omits_attachments() {
-        let output = "x".repeat(MAX_COMPACT_TOOL_OUTPUT_CHARS + 1);
+        let output = format!(
+            "HEAD_START{}MIDDLE_START{}{}TAIL_END",
+            "h".repeat(MAX_COMPACT_TOOL_OUTPUT_CHARS),
+            "m".repeat(MAX_COMPACT_TOOL_OUTPUT_CHARS),
+            "t".repeat(MAX_COMPACT_TOOL_OUTPUT_CHARS)
+        );
+        let mut compacted = String::new();
+        push_compact_tool_output(&mut compacted, &output);
+        assert!(compacted.chars().count() <= MAX_COMPACT_TOOL_OUTPUT_CHARS);
+        assert!(compacted.contains("HEAD_START"));
+        assert!(compacted.contains("TAIL_END"));
+        assert!(!compacted.contains("MIDDLE_START"));
+
         let mut conversation = Conversation::new();
         conversation.push(
             Arc::new(Turn {
@@ -596,9 +625,8 @@ mod tests {
 
         assert!(prompt.contains(COMPACT_TOOL_OUTPUT_TRUNCATED));
         assert!(!prompt.contains("image/png"));
-        assert_eq!(
-            prompt.chars().filter(|character| *character == 'x').count(),
-            MAX_COMPACT_TOOL_OUTPUT_CHARS
-        );
+        assert!(prompt.contains("HEAD_START"));
+        assert!(prompt.contains("TAIL_END"));
+        assert!(!prompt.contains("MIDDLE_START"));
     }
 }
