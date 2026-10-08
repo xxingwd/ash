@@ -306,16 +306,16 @@ impl TurnRunner<'_> {
         if self.pending_summary.is_none()
             && needs_compaction(tokens, self.agent.max_context_tokens())
         {
-            if let Some((summary, stats)) = compact(
+            let outcome = compact(
                 self.model,
                 &self.agent,
                 self.conversation,
                 self.context.identity.root_id(),
                 &self.context.cancellation,
             )
-            .await?
-            {
-                self.record_stats(stats).await;
+            .await;
+            self.record_stats(outcome.stats).await;
+            if let Some(summary) = outcome.summary? {
                 let context = self
                     .conversation
                     .context_with_summary(&summary)
@@ -513,13 +513,49 @@ fn request_tokens(request: &ModelRequest) -> usize {
     estimate_request_tokens(request.system.as_deref(), &request.context, &request.tools)
 }
 
+pub(crate) struct CompactionOutcome {
+    pub(crate) stats: TurnStats,
+    pub(crate) summary: Result<Option<String>, AshError>,
+}
+
 pub(crate) async fn compact(
     model: &dyn ModelClient,
     agent: &Agent,
     conversation: &Conversation,
     session_id: ash_core::SessionId,
     cancellation: &CancellationToken,
-) -> Result<Option<(String, TurnStats)>, AshError> {
+) -> CompactionOutcome {
+    let response = async {
+        let Some(request) = compact_request(agent, conversation, session_id)? else {
+            return Ok(None);
+        };
+        let mut stream = model.stream(request)?;
+        Ok(Some(
+            collect_response(&mut stream, None, cancellation).await,
+        ))
+    }
+    .await;
+    match response {
+        Ok(Some(response)) => CompactionOutcome {
+            stats: response.stats(),
+            summary: summary_text(response).map(Some),
+        },
+        Ok(None) => CompactionOutcome {
+            stats: TurnStats::default(),
+            summary: Ok(None),
+        },
+        Err(error) => CompactionOutcome {
+            stats: TurnStats::default(),
+            summary: Err(error),
+        },
+    }
+}
+
+fn compact_request(
+    agent: &Agent,
+    conversation: &Conversation,
+    session_id: ash_core::SessionId,
+) -> Result<Option<ModelRequest>, AshError> {
     let Some(prompt) = conversation.compact_prompt() else {
         return Ok(None);
     };
@@ -531,19 +567,22 @@ pub(crate) async fn compact(
         )
         .into());
     }
-    let mut stream = model.stream(ModelRequest {
+    Ok(Some(ModelRequest {
         model: agent.model().clone(),
         session_id: Some(session_id),
         system: Some(COMPACTION_SYSTEM_PROMPT.to_string()),
         context: ash_core::ModelContext::default().with_current(Input::user(prompt), Vec::new()),
         tools: Vec::new(),
         max_tokens: None,
-    })?;
-    match collect_response(&mut stream, None, cancellation).await {
+    }))
+}
+
+fn summary_text(response: ModelResponse) -> Result<String, AshError> {
+    match response {
         ModelResponse::Stopped {
             content,
             reason: StopReason::EndTurn,
-            stats,
+            ..
         } if !has_tool_calls(&content) => {
             let summary = content
                 .iter()
@@ -561,7 +600,7 @@ pub(crate) async fn compact(
                 )
                 .into());
             }
-            Ok(Some((summary, stats)))
+            Ok(summary)
         }
         ModelResponse::Stopped { reason, .. } => Err(ProtocolError::InvalidResponse(format!(
             "compaction model stopped before completing the summary: {reason}"
@@ -1301,6 +1340,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compaction_transport_failure_keeps_reported_usage() {
+        let model = MockModel {
+            responses: StdMutex::new(VecDeque::from([vec![
+                Ok(ModelEvent::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                }),
+                Err(ProtocolError::Request("connection lost".into())),
+            ]])),
+            requests: StdMutex::new(Vec::new()),
+        };
+        let mut conversation = Conversation::new();
+        conversation.push(settled_turn("history"), None);
+        let outcome = compact(
+            &model,
+            &Agent::new(ModelId::new("model"), Vec::new()),
+            &conversation,
+            ash_core::SessionId::new(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            outcome.summary,
+            Err(AshError::Protocol(ProtocolError::Request(_)))
+        ));
+        assert_eq!(outcome.stats.input_tokens, 100);
+        assert_eq!(outcome.stats.output_tokens, 10);
+    }
+
+    #[tokio::test]
+    async fn cancelled_compaction_keeps_reported_usage() {
+        struct CancelAfterUsage(CancellationToken);
+        impl ModelClient for CancelAfterUsage {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                let token = self.0.clone();
+                Ok(Box::pin(
+                    futures::stream::iter([Ok(ModelEvent::Usage {
+                        input_tokens: 100,
+                        output_tokens: 10,
+                    })])
+                    .chain(futures::stream::once(async move {
+                        token.cancel();
+                        std::future::pending().await
+                    })),
+                ))
+            }
+        }
+        let cancellation = CancellationToken::new();
+        let mut conversation = Conversation::new();
+        conversation.push(settled_turn("history"), None);
+        let outcome = compact(
+            &CancelAfterUsage(cancellation.clone()),
+            &Agent::new(ModelId::new("model"), Vec::new()),
+            &conversation,
+            ash_core::SessionId::new(),
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(outcome.summary, Err(AshError::Cancelled)));
+        assert_eq!(outcome.stats.input_tokens, 100);
+        assert_eq!(outcome.stats.output_tokens, 10);
+    }
+
+    #[tokio::test]
     async fn compact_request_has_only_the_fixed_prompt() {
         let model = MockModel::new([
             ModelEvent::Text("summary".to_string()),
@@ -1320,12 +1423,10 @@ mod tests {
             &CancellationToken::new(),
         )
         .await
+        .summary
         .unwrap();
 
-        assert_eq!(
-            result.map(|(summary, _)| summary),
-            Some("summary".to_string())
-        );
+        assert_eq!(result, Some("summary".to_string()));
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
@@ -1363,6 +1464,7 @@ mod tests {
             &CancellationToken::new(),
         )
         .await
+        .summary
         .is_err());
         assert_eq!(model.requests.lock().unwrap().len(), 1);
     }

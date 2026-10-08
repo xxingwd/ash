@@ -7,7 +7,7 @@ use ash_core::{
     AcceptedInput, AshError, CancellationToken, ContextUsage, Conversation, DeliveryId, Input,
     SessionError, SessionEvent, SessionHistory, SessionId, SessionIdentity, SessionInput,
     SessionOutput, SessionPhase, SessionSnapshot, SessionStats, Step, Turn, TurnActivity, TurnId,
-    TurnResult,
+    TurnResult, TurnStats,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio_stream::wrappers::BroadcastStream;
@@ -1071,16 +1071,21 @@ impl SessionActorState {
             &self.conversation.context(),
             &tools,
         );
-        let Some((summary, stats)) = compact(
+        let outcome = compact(
             self.runtime.model(),
             &self.agent,
             &self.conversation,
             self.identity.root_id(),
             cancellation,
         )
-        .await?
-        else {
-            return Ok(false);
+        .await;
+        let stats = outcome.stats;
+        let summary = match outcome.summary {
+            Ok(Some(summary)) => summary,
+            result => {
+                self.record_usage(stats).await?;
+                return result.map(|_| false);
+            }
         };
         let after = estimate_request_tokens(
             self.agent.system_prompt().as_deref(),
@@ -1088,8 +1093,7 @@ impl SessionActorState {
             &tools,
         );
         if after >= before {
-            self.writer().record_usage(stats).await?;
-            self.conversation.record_usage(stats);
+            self.record_usage(stats).await?;
             return Ok(false);
         }
         let archived_stats = self.conversation.stats().saturating_add(SessionStats {
@@ -1102,6 +1106,14 @@ impl SessionActorState {
         self.conversation.record_usage(stats);
         self.conversation.compact(summary);
         Ok(true)
+    }
+
+    async fn record_usage(&mut self, stats: TurnStats) -> Result<(), AshError> {
+        if stats != TurnStats::default() {
+            self.writer().record_usage(stats).await?;
+            self.conversation.record_usage(stats);
+        }
+        Ok(())
     }
 
     async fn undo(&self) -> Result<Option<(Self, Input)>, AshError> {
@@ -1181,6 +1193,141 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn failed_manual_compaction_keeps_usage_after_reopening() {
+        let rejected = [
+            vec![
+                ModelEvent::Text("partial".into()),
+                ModelEvent::Stop(StopReason::MaxTokens),
+            ],
+            vec![ModelEvent::Text("partial".into())],
+            vec![
+                ModelEvent::Text("  ".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+            vec![
+                ModelEvent::ToolCall {
+                    id: ash_core::ToolCallId::new(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        ];
+        for mut events in rejected {
+            events.insert(
+                0,
+                ModelEvent::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                },
+            );
+            let directory = TempDir::new().unwrap();
+            let runtime = runtime(
+                Arc::new(MockModel::new([response("history"), events])),
+                &directory,
+            );
+            let session = runtime.start_async(&agent().config()).await.unwrap();
+            session.submit("first").await.unwrap().wait().await.unwrap();
+            assert!(session.compact(CancellationToken::new()).await.is_err());
+            let history = session.history().await.unwrap();
+            assert_eq!(history.conversation.turns().len(), 1);
+            assert!(history.conversation.summary().is_none());
+            assert_eq!(history.snapshot.stats.usage.input_tokens, 100);
+            assert_eq!(history.snapshot.stats.usage.output_tokens, 10);
+            assert_eq!(history.snapshot.phase, SessionPhase::Idle);
+            session.close().await.unwrap();
+            let resumed = runtime.resume(session.id()).await.unwrap().unwrap();
+            assert_eq!(resumed.snapshot().stats, history.snapshot.stats);
+            resumed.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_manual_compaction_persists_reported_usage() {
+        struct CancelSummary {
+            token: CancellationToken,
+            calls: AtomicUsize,
+        }
+        impl ash_core::ModelClient for CancelSummary {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(Box::pin(futures::stream::iter(
+                        response("history").into_iter().map(Ok),
+                    )));
+                }
+                let token = self.token.clone();
+                Ok(Box::pin(
+                    futures::stream::iter([Ok(ModelEvent::Usage {
+                        input_tokens: 100,
+                        output_tokens: 10,
+                    })])
+                    .chain(futures::stream::once(async move {
+                        token.cancel();
+                        std::future::pending().await
+                    })),
+                ))
+            }
+        }
+        let token = CancellationToken::new();
+        let directory = TempDir::new().unwrap();
+        let runtime = runtime(
+            Arc::new(CancelSummary {
+                token: token.clone(),
+                calls: AtomicUsize::new(0),
+            }),
+            &directory,
+        );
+        let session = runtime.start_async(&agent().config()).await.unwrap();
+        session.submit("first").await.unwrap().wait().await.unwrap();
+        assert!(matches!(
+            session.compact(token).await,
+            Err(AshError::Cancelled)
+        ));
+        assert_eq!(session.snapshot().phase, SessionPhase::Idle);
+        session.close().await.unwrap();
+        let resumed = runtime.resume(session.id()).await.unwrap().unwrap();
+        assert_eq!(resumed.snapshot().stats.usage.input_tokens, 100);
+        assert_eq!(resumed.snapshot().stats.usage.output_tokens, 10);
+        assert_eq!(resumed.snapshot().stats.turns, 1);
+        resumed.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_automatic_compaction_persists_usage_in_the_failed_turn() {
+        let directory = TempDir::new().unwrap();
+        let model = Arc::new(MockModel::new([
+            response(&"x".repeat(3200)),
+            vec![
+                ModelEvent::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                },
+                ModelEvent::Stop(StopReason::MaxTokens),
+            ],
+        ]));
+        let runtime = runtime(model.clone(), &directory);
+        let config = agent().with_max_context_tokens(1000).config();
+        let session = runtime.start_async(&config).await.unwrap();
+        session.submit("first").await.unwrap().wait().await.unwrap();
+        let failed = session
+            .submit("second")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(matches!(failed.result, TurnResult::Failed(_)));
+        assert_eq!(failed.stats.input_tokens, 100);
+        assert_eq!(failed.stats.output_tokens, 10);
+        assert!(model.responses.lock().unwrap().is_empty());
+        session.close().await.unwrap();
+        let resumed = runtime.resume(session.id()).await.unwrap().unwrap();
+        assert_eq!(resumed.snapshot().stats.usage.input_tokens, 100);
+        assert_eq!(resumed.snapshot().stats.usage.output_tokens, 10);
+        resumed.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn switching_models_preserves_history_and_changes_subsequent_requests() {
