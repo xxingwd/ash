@@ -318,6 +318,9 @@ async fn run_session(
     let mut queue = std::mem::take(&mut state.restored_queue);
     loop {
         for _ in 0..64 {
+            if state.failed || state.closing.is_some() {
+                break;
+            }
             let Ok(command) = commands.try_recv() else {
                 break;
             };
@@ -439,7 +442,9 @@ async fn run_queued_turn(
                         let _ = commit.reply.send(Ok(agent));
                     }
                     Err(error) => {
+                        state.failed = true;
                         commit_error = Some(error.to_string());
+                        cancellation.cancel();
                         let _ = commit.reply.send(Err(error));
                     }
                 }
@@ -449,7 +454,7 @@ async fn run_queued_turn(
                     state.emit(events, event);
                 }
             }
-            command = commands.recv() => {
+            command = commands.recv(), if !state.failed && state.closing.is_none() => {
                 let Some(command) = command else {
                     cancellation.cancel();
                     continue;
@@ -462,6 +467,9 @@ async fn run_queued_turn(
         state.emit(events, event);
     }
     for _ in 0..64 {
+        if state.failed || state.closing.is_some() {
+            break;
+        }
         let Ok(command) = commands.try_recv() else {
             break;
         };
@@ -522,6 +530,21 @@ async fn commit_outcome(
 }
 
 async fn dispatch(
+    command: Command,
+    state: &mut SessionActorState,
+    queue: &mut VecDeque<QueuedTurn>,
+    cancellation: Option<&CancellationToken>,
+) {
+    dispatch_command(command, state, queue, cancellation).await;
+    if state.writer.as_ref().is_some_and(SessionWriter::is_failed) {
+        state.failed = true;
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel();
+        }
+    }
+}
+
+async fn dispatch_command(
     command: Command,
     state: &mut SessionActorState,
     queue: &mut VecDeque<QueuedTurn>,
@@ -1327,6 +1350,66 @@ mod tests {
         assert_eq!(resumed.snapshot().stats.usage.input_tokens, 100);
         assert_eq!(resumed.snapshot().stats.usage.output_tokens, 10);
         resumed.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_idle_writes_close_the_actor_and_release_the_journal() {
+        for compact in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let model = Arc::new(MockModel::new([response("summary")]));
+            let runtime = runtime(model.clone(), &directory);
+            let mut state = SessionActorState::new(agent(), runtime.clone());
+            let turn = Arc::new(Turn {
+                id: TurnId::new(),
+                input: "history".into(),
+                steps: Vec::new(),
+                result: TurnResult::Stopped(StopReason::EndTurn),
+                stats: TurnStats::default(),
+            });
+            state.conversation.push(turn, None);
+            let history = state.conversation.clone();
+            state
+                .writer()
+                .seed(&history, &Input::user("first"))
+                .await
+                .unwrap();
+            state.writer().fail_next_append();
+            let session = Session::spawn(state);
+            let mut events = session.events();
+            let operation = async {
+                if compact {
+                    session.compact(CancellationToken::new()).await.map(|_| ())
+                } else {
+                    session.set_model(ModelId::new("other"), 1000).await
+                }
+            };
+            let (result, queued) =
+                tokio::join!(operation, session.compact(CancellationToken::new()));
+            assert!(matches!(
+                queued,
+                Err(AshError::Session(SessionError::Closed))
+            ));
+            assert!(matches!(result, Err(AshError::Storage(_))));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(session.snapshot().phase, SessionPhase::Closed);
+            assert!(matches!(
+                session.compact(CancellationToken::new()).await,
+                Err(AshError::Session(SessionError::Closed))
+            ));
+            assert_eq!(model.responses.lock().unwrap().len(), usize::from(!compact));
+            let resumed = runtime.resume(session.id()).await.unwrap().unwrap();
+            assert_eq!(
+                resumed.configuration().await.unwrap().model,
+                agent().model().clone()
+            );
+            assert_eq!(resumed.snapshot().stats.turns, 1);
+            resumed.close().await.unwrap();
+        }
     }
 
     #[tokio::test]

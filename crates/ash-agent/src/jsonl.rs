@@ -93,9 +93,20 @@ pub(crate) struct SessionWriter {
     identity: SessionIdentity,
     file: Option<tokio::fs::File>,
     failed: bool,
+    #[cfg(test)]
+    fail_next_append: bool,
 }
 
 impl SessionWriter {
+    #[cfg(test)]
+    pub(crate) fn fail_next_append(&mut self) {
+        self.fail_next_append = true;
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed
+    }
+
     fn new(
         directory: &Path,
         identity: SessionIdentity,
@@ -109,6 +120,8 @@ impl SessionWriter {
             identity,
             file: None,
             failed: false,
+            #[cfg(test)]
+            fail_next_append: false,
         }
     }
 
@@ -125,6 +138,8 @@ impl SessionWriter {
             identity,
             file: Some(file),
             failed: false,
+            #[cfg(test)]
+            fail_next_append: false,
         }
     }
 
@@ -307,6 +322,10 @@ impl SessionWriter {
         records: Vec<Record>,
         title: Option<&Input>,
     ) -> Result<(), ash_core::AshError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_append) {
+            return Err(StorageError::Io(std::io::Error::other("injected append failure")).into());
+        }
         let is_new = self.file.is_none();
         let directory = if is_new {
             Some(
