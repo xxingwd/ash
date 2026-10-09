@@ -194,12 +194,6 @@ fn render_matches(
     if matches.is_empty() {
         return Ok("No matches found".into());
     }
-    let mut matches = matches;
-    matches.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.line.cmp(&right.line))
-    });
     let mut output = format!(
         "Found {} matching lines{}",
         matches.len(),

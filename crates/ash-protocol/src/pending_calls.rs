@@ -90,12 +90,9 @@ impl PendingCall {
     }
 
     pub(crate) fn finish(self, protocol: &str) -> Result<ModelEvent, ProtocolError> {
-        let name = self
-            .name
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| {
-                ProtocolError::InvalidResponse(format!("{protocol} tool call is missing a name"))
-            })?;
+        let name = self.name.ok_or_else(|| {
+            ProtocolError::InvalidResponse(format!("{protocol} tool call is missing a name"))
+        })?;
         let id = self.id.map(ToolCallId::from_provider).unwrap_or_default();
         let arguments = if self.arguments.trim().is_empty() {
             "{}".to_string()

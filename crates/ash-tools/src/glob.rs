@@ -94,7 +94,6 @@ fn find_files_in_workspace(
             break;
         }
     }
-    files.sort();
     let truncated = files.len() > MAX_RESULTS;
     files.truncate(MAX_RESULTS);
     crate::path::ensure_running(cancellation, deadline)?;

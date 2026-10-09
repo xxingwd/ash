@@ -119,8 +119,9 @@ and same-name replacements cannot leave selection and execution using different 
 A Session owns its current definition snapshot. Skills add registered tools rather than intersecting
 profile tools. `ToolOutput` carries typed installed-tool effects; these fields are
 not sent as extra provider content. The session actor validates all effects against one candidate definition,
-persists the step before publishing the candidate definition in memory, then returns it to the runner.
-The runner uses this acknowledgement for the next request instead of applying the effects again.
+persists the step before publishing the candidate definition in memory, then acknowledges the commit.
+After acknowledgement, the runner applies the same effects to its turn-local definition for the next
+request. Both definitions use the same registered catalog, and configuration cannot change during a turn.
 Same-response tool calls use the previous snapshot. Invalid additions do not partially install;
 other sessions remain unchanged. Runtime skill reads do not change models. Startup skills retain
 existing explicit model overrides. Child definitions remove collab tools from both
@@ -506,7 +507,8 @@ the composer's draft; delayed events and submission acknowledgements for already
 Context tokens and their limit are stored as one optional value in the Session snapshot.
 The TUI queries display state every 350ms while the main operation, queued work or any child execution
 is active, including the child completion submission before it becomes idle. Activity and Context events
-do not force a redraw. Title animation runs every 100ms while the displayed main operation is active.
+refresh the view without forcing a redraw. Text and Thought fragments reuse the latest view; other
+session events refresh it before updating the display. Title animation runs every 100ms while the displayed main operation is active.
 The same loop waits for the earliest title or display deadline, coalesces due work, and skips missed
 frames. A title-only deadline does not redraw the transcript. Neither deadline remains armed while
 its work is idle. Partial deltas update the preview without terminal IO; newline, tool, step and

@@ -548,7 +548,7 @@ async fn run_queued_turn(
                     .commit_step(Arc::clone(&commit.step))
                     .await
                 {
-                    Ok(agent) => {
+                    Ok(()) => {
                         state.emit(
                             events,
                             SessionEvent::StepCommitted {
@@ -558,7 +558,7 @@ async fn run_queued_turn(
                             },
                         );
                         committed_steps += 1;
-                        let _ = commit.reply.send(Ok(agent));
+                        let _ = commit.reply.send(Ok(()));
                     }
                     Err(error) => {
                         state.fail();
@@ -762,7 +762,6 @@ async fn dispatch_command(
         Command::Undo(reply) | Command::Fork { reply, .. } if busy || !queue.is_empty() => {
             reject_busy(reply)
         }
-        Command::Compact { reply, .. } if busy || !queue.is_empty() => reject_busy(reply),
         Command::Submit { turn, reply } => {
             accept_input(state, queue, cancellation, turn, reply).await;
         }
@@ -796,10 +795,6 @@ async fn accept_input(
     turn: QueuedTurn,
     reply: oneshot::Sender<Result<(), AshError>>,
 ) {
-    if state.shutdown.is_some() {
-        let _ = reply.send(Err(closed()));
-        return;
-    }
     match state.writer().accept(turn.accepted.clone()).await {
         Ok(()) => {
             let title = state.snapshot().title.clone().or_else(|| {
@@ -1091,13 +1086,13 @@ impl SessionActorState {
         Ok(())
     }
 
-    async fn commit_step(&mut self, step: Arc<Step>) -> Result<Agent, AshError> {
+    async fn commit_step(&mut self, step: Arc<Step>) -> Result<(), AshError> {
         let mut candidate = self.agent.clone();
         candidate.apply_step(&step)?;
         self.writer().commit_step(Arc::clone(&step)).await?;
         self.active_steps.push(step);
         self.agent = candidate;
-        Ok(self.agent.clone())
+        Ok(())
     }
 
     async fn finish_compaction(

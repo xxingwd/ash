@@ -653,7 +653,6 @@ impl App {
                 }
                 event = events.next(), if events_open && !recovering => match event {
                     Some(Ok(event)) => {
-                        state.refresh_view();
                         if handle_session_event(&mut state, &mut terminal, event)? == LoopAction::ResetTimers {
                             refresh.reset_display(Instant::now());
                         }
@@ -771,6 +770,12 @@ fn handle_session_event(
 
 #[allow(clippy::too_many_lines)]
 fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, LoopAction) {
+    if !matches!(
+        event,
+        SessionEvent::Text { .. } | SessionEvent::Thought { .. }
+    ) {
+        state.refresh_view();
+    }
     match event {
         SessionEvent::Retrying { turn_id } if state.displayed_turn_id() == Some(turn_id) => {
             (state.reset_response(), LoopAction::Continue)
@@ -1498,6 +1503,60 @@ mod tests {
             "mock".to_string(),
             PathBuf::from("/tmp/ash"),
         )
+    }
+
+    #[test]
+    fn streaming_fragments_reuse_the_view_until_a_state_event() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let turn_id = TurnId::new();
+        let identity = ash_core::SessionIdentity::root(SessionId::new());
+        let mut state = test_state();
+        state.select_session(
+            ViewSource::new(move || {
+                let mut session = snapshot(identity);
+                session.title = Some(counter.fetch_add(1, Ordering::SeqCst).to_string());
+                SessionView {
+                    session: Arc::new(session),
+                    collaboration: None,
+                }
+            }),
+            Conversation::new(),
+        );
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id,
+                input: Arc::new("question".into()),
+            },
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        for event in [
+            SessionEvent::Thought {
+                turn_id,
+                text: "thinking".into(),
+            },
+            SessionEvent::Text {
+                turn_id,
+                text: "answer".into(),
+            },
+        ] {
+            update_session(&mut state, event);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(state.session_title(), Some("1"));
+        update_session(
+            &mut state,
+            SessionEvent::Context {
+                turn_id,
+                tokens: 10,
+                limit: 100,
+            },
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(state.session_title(), Some("2"));
     }
 
     #[test]

@@ -302,7 +302,7 @@ impl AgentControl {
         let weak = Arc::downgrade(&self.inner);
         let remove = define_tool_with_timeout(
             "remove",
-            "Delete an idle direct child with no queued inputs or undelivered results.",
+            "Delete an idle direct child with no queued inputs.",
             ToolTimeout::Disabled,
             move |ctx, args: names::RemoveArgs| {
                 let weak = weak.clone();

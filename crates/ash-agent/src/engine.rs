@@ -95,7 +95,7 @@ pub(crate) struct EngineOutcome {
 
 pub(crate) struct StepCommit {
     pub(crate) step: Arc<Step>,
-    pub(crate) reply: oneshot::Sender<Result<Agent, AshError>>,
+    pub(crate) reply: oneshot::Sender<Result<(), AshError>>,
 }
 
 #[derive(Clone)]
@@ -111,15 +111,11 @@ impl StepCommitter {
         (Self::Channel(sender), receiver)
     }
 
-    async fn commit(&self, step: Arc<Step>, _agent: &Agent) -> Result<Agent, AshError> {
+    async fn commit(&self, step: Arc<Step>) -> Result<(), AshError> {
         let sender = match self {
             Self::Channel(sender) => sender,
             #[cfg(test)]
-            Self::Immediate => {
-                let mut candidate = _agent.clone();
-                candidate.apply_step(&step)?;
-                return Ok(candidate);
-            }
+            Self::Immediate => return Ok(()),
         };
         let (reply, result) = oneshot::channel();
         sender
@@ -404,9 +400,6 @@ impl<'a> TurnRunner<'a> {
             .into_iter()
             .filter_map(|block| block.into_item(&mut std::iter::empty()))
             .collect::<Vec<_>>();
-        if items.is_empty() {
-            return Ok(());
-        }
         self.commit_step(Step { items }).await
     }
 
@@ -416,12 +409,9 @@ impl<'a> TurnRunner<'a> {
         }
         let has_tools = step.tool_calls().next().is_some();
         let step = Arc::new(step);
-        let candidate = self
-            .committer
-            .commit(Arc::clone(&step), &self.agent)
-            .await?;
+        self.committer.commit(Arc::clone(&step)).await?;
+        self.agent.apply_step(&step)?;
         self.steps.push(Arc::clone(&step));
-        self.agent = candidate;
         if has_tools {
             self.publish_activity().await;
         }
@@ -939,6 +929,97 @@ mod tests {
             result: TurnResult::Stopped(StopReason::EndTurn),
             stats: TurnStats::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn next_request_and_capabilities_wait_for_step_commit_acknowledgement() {
+        for accepted in [false, true] {
+            let activate = define_tool("activate", "activate", |_, _: serde_json::Value| async {
+                Ok(ToolOutput {
+                    installed_tools: vec!["extra".into()],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            let extra = define_tool("extra", "extra", |_, _: serde_json::Value| async {
+                Ok("extra")
+            })
+            .unwrap();
+            let profile =
+                crate::Profile::parse("test", "---\ndescription: test\ntools: activate\n---\ntest")
+                    .unwrap();
+            let agent = Agent::new(ModelId::new("model"), vec![activate, extra])
+                .with_profile(profile)
+                .unwrap();
+            let model = MockModel {
+                responses: StdMutex::new(VecDeque::from([
+                    vec![
+                        Ok(ModelEvent::ToolCall {
+                            id: ToolCallId::new(),
+                            name: "activate".into(),
+                            arguments: "{}".into(),
+                        }),
+                        Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                    ],
+                    vec![
+                        Ok(ModelEvent::Text("done".into())),
+                        Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                    ],
+                ])),
+                requests: StdMutex::new(Vec::new()),
+            };
+            let conversation = Conversation::new();
+            let (events, _event_rx) = mpsc::channel(64);
+            let (committer, mut commits) = StepCommitter::channel();
+            let execution = run_turn(
+                &model,
+                &agent,
+                &conversation,
+                TurnId::new(),
+                Input::user("activate"),
+                TurnChannels::new(events, committer),
+                ToolContext {
+                    identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+                    cancellation: CancellationToken::new(),
+                    deadline: None,
+                },
+            );
+            let acknowledgement = async {
+                let commit = commits.recv().await.unwrap();
+                {
+                    let requests = model.requests.lock().unwrap();
+                    assert_eq!(requests.len(), 1);
+                    assert!(!requests[0].tools.iter().any(|tool| tool.name == "extra"));
+                }
+                if accepted {
+                    commit.reply.send(Ok(())).unwrap();
+                    let final_step = commits.recv().await.unwrap();
+                    {
+                        let requests = model.requests.lock().unwrap();
+                        assert_eq!(requests.len(), 2);
+                        assert!(requests[1].tools.iter().any(|tool| tool.name == "extra"));
+                    }
+                    final_step.reply.send(Ok(())).unwrap();
+                } else {
+                    commit
+                        .reply
+                        .send(Err(ash_core::SessionError::Closed.into()))
+                        .unwrap();
+                }
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(execution, acknowledgement)
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.turn.steps.len(), if accepted { 2 } else { 0 });
+            assert_eq!(
+                model.requests.lock().unwrap().len(),
+                if accepted { 2 } else { 1 }
+            );
+            assert_eq!(outcome.error.is_none(), accepted);
+            assert!(!agent.tools().any(|tool| tool.name() == "extra"));
+        }
     }
 
     #[tokio::test]

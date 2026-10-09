@@ -46,8 +46,6 @@ pub enum SessionError {
     Busy,
     #[error("child sessions cannot be resumed, forked, or undone")]
     ChildSession,
-    #[error("the target turn is not active")]
-    InactiveTurn,
     #[error("session runtime has stopped")]
     Closed,
 }
