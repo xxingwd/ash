@@ -1,5 +1,4 @@
-use crate::{state::Tree, store};
-use ash_core::{SessionId, ToolError};
+use crate::state::Tree;
 use fake::locales::{Data, EN};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -41,7 +40,7 @@ fn unique_name(name: &str, used: &BTreeSet<&str>) -> String {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MessageArgs {
-    #[schemars(description = "Exact agent name returned by agent or list.")]
+    #[schemars(description = "Exact agent name returned by agent or agent_status.")]
     pub agent: String,
     pub message: String,
 }
@@ -56,20 +55,6 @@ pub(crate) struct RemoveArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListArgs {
     pub agent: Option<String>,
-}
-
-impl Tree {
-    pub(crate) fn agent_id(&self, name: &str) -> Result<SessionId, ToolError> {
-        self.nodes
-            .values()
-            .find(|node| node.name == name)
-            .map(|node| node.identity.id())
-            .ok_or_else(|| {
-                store::error(format!(
-                    "unknown agent: {name}; use list to inspect available agents"
-                ))
-            })
-    }
 }
 
 #[cfg(test)]

@@ -83,6 +83,13 @@ impl RepositoryInstruction {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TurnControl {
+    #[default]
+    Continue,
+    Yield,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolOutput {
@@ -90,6 +97,8 @@ pub struct ToolOutput {
     pub attachments: Vec<Content>,
     #[serde(skip)]
     pub installed_tools: Vec<String>,
+    #[serde(skip)]
+    pub turn_control: TurnControl,
 }
 
 impl ToolOutput {
@@ -359,12 +368,15 @@ mod tests {
     fn installation_effects_are_neither_serialized_nor_restored() {
         let output = ToolOutput {
             installed_tools: vec!["edit".into()],
+            turn_control: TurnControl::Yield,
             ..ToolOutput::default()
         };
         let mut record = serde_json::to_value(&output).unwrap();
         assert!(record.get("installed_tools").is_none());
         let restored: ToolOutput = serde_json::from_value(record.clone()).unwrap();
         assert!(restored.installed_tools.is_empty());
+        assert_eq!(restored.turn_control, TurnControl::Continue);
+        assert!(record.get("turn_control").is_none());
         record["installed_tools"] = serde_json::json!(["edit"]);
         assert!(serde_json::from_value::<ToolOutput>(record).is_err());
     }

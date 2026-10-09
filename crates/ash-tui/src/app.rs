@@ -341,9 +341,7 @@ impl AppState {
                         collaboration.lifecycle == CollaborationLifecycle::Closing
                             || collaboration.agents.iter().any(|agent| {
                                 agent.session.as_ref().is_some_and(|session| {
-                                    session.phase.is_active()
-                                        || session.queued_turns > 0
-                                        || session.pending_results > 0
+                                    session.phase.is_active() || session.queued_turns > 0
                                 })
                             })
                     })
@@ -375,14 +373,14 @@ impl AppState {
         self.turn = TranscriptTurn::default();
         let mut plan = self.restore_session();
         if let Some(turn_id) = active {
-            if let Some(input) = self.input(turn_id).map(str::to_string).or_else(|| {
-                snapshot
-                    .current_input
-                    .as_ref()
-                    .filter(|input| input.id == turn_id)
-                    .map(|input| input.input.text())
-            }) {
-                plan = plan.merge(self.commit_input(turn_id, &input));
+            if let Some(input) = snapshot
+                .current_input
+                .as_ref()
+                .filter(|input| input.id == turn_id)
+            {
+                plan = plan.merge(self.commit_session_input(turn_id, &input.input));
+            } else if let Some(text) = self.input(turn_id).map(str::to_string) {
+                plan = plan.merge(self.commit_input(turn_id, &text));
             } else {
                 self.track_turn(turn_id);
             }
@@ -794,11 +792,11 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             }
             let already_tracked = state.displayed_turn_id() == Some(turn_id);
             let input_effect = if !already_tracked {
-                let text = state
-                    .input(turn_id)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| input.text());
-                state.commit_input(turn_id, &text)
+                if let Some(text) = state.input(turn_id).map(str::to_string) {
+                    state.commit_input(turn_id, &text)
+                } else {
+                    state.commit_session_input(turn_id, &input)
+                }
             } else {
                 RenderPlan::None
             };
@@ -1476,7 +1474,7 @@ mod tests {
             last_turn: None,
             queued_turns: 0,
             current_input: None,
-            pending_results: 0,
+            queued_reports: Default::default(),
             last_result: None,
             phase: ash_core::SessionPhase::Idle,
             context: None,
@@ -2021,11 +2019,11 @@ mod tests {
     }
 
     #[test]
-    fn child_work_keeps_refreshing_after_the_root_finishes() {
+    fn child_work_refreshes_but_settled_turns_do_not() {
         let root = ash_core::SessionIdentity::root(SessionId::new());
         let mut state = test_state();
         let mut child = snapshot(root.child());
-        child.pending_results = 1;
+        child.stats.turns = 1;
         let mut view = SessionView {
             session: Arc::new(snapshot(root)),
             collaboration: Some(ash_core::CollaborationView {
@@ -2040,18 +2038,39 @@ mod tests {
                 }],
             }),
         };
-        state.view = Some(view.clone());
-        assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
-        assert!(state.needs_refresh());
-        Arc::make_mut(
-            view.collaboration.as_mut().unwrap().agents[0]
-                .session
-                .as_mut()
-                .unwrap(),
-        )
-        .pending_results = 0;
-        state.view = Some(view);
-        assert!(!state.needs_refresh());
+        for (lifecycle, phase, queued, refresh) in [
+            (CollaborationLifecycle::Open, SessionPhase::Idle, 0, false),
+            (
+                CollaborationLifecycle::Unavailable,
+                SessionPhase::Idle,
+                0,
+                false,
+            ),
+            (
+                CollaborationLifecycle::Unavailable,
+                SessionPhase::Idle,
+                1,
+                true,
+            ),
+            (
+                CollaborationLifecycle::Unavailable,
+                SessionPhase::Running {
+                    turn_id: TurnId::new(),
+                    activity: Default::default(),
+                },
+                0,
+                true,
+            ),
+        ] {
+            let collaboration = view.collaboration.as_mut().unwrap();
+            collaboration.lifecycle = lifecycle;
+            let child = Arc::make_mut(collaboration.agents[0].session.as_mut().unwrap());
+            child.phase = phase;
+            child.queued_turns = queued;
+            state.view = Some(view.clone());
+            assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
+            assert_eq!(state.needs_refresh(), refresh);
+        }
     }
 
     #[test]
@@ -2130,10 +2149,6 @@ mod tests {
         let input = Arc::new(ash_core::SessionInput::ChildResult {
             agent: "worker".into(),
             result: ash_core::SessionOutput::from_result(
-                ash_core::DeliveryId {
-                    session: identity.child().id(),
-                    sequence: 1,
-                },
                 TurnId::new(),
                 &ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn),
                 Some("completed task"),

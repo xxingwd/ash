@@ -1,14 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ExecutionStatus, Input, SessionId, SessionIdentity, Turn, TurnId, TurnResult};
-
-/// Stable across delivery retries; one completed child turn produces one result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeliveryId {
-    pub session: SessionId,
-    pub sequence: u64,
-}
+use crate::{ExecutionStatus, Input, SessionIdentity, Turn, TurnId, TurnResult};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
@@ -61,14 +53,6 @@ impl SessionInput {
     }
 
     #[must_use]
-    pub const fn delivery_id(&self) -> Option<DeliveryId> {
-        match self {
-            Self::ChildResult { result, .. } => Some(result.id),
-            Self::User { .. } | Self::Agent { .. } => None,
-        }
-    }
-
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         match self {
             Self::User { input } | Self::Agent { input, .. } => input.is_empty(),
@@ -95,9 +79,8 @@ pub struct AcceptedInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+// Older journals included delivery metadata; deserialize it as an unknown field.
 pub struct SessionOutput {
-    pub id: DeliveryId,
     pub turn: TurnId,
     pub status: ExecutionStatus,
     pub text: String,
@@ -105,50 +88,30 @@ pub struct SessionOutput {
 
 impl SessionOutput {
     #[must_use]
-    pub fn from_turn(session: SessionId, sequence: u64, turn: &Turn) -> Self {
+    pub fn from_turn(turn: &Turn) -> Self {
         let last = turn
             .items()
             .filter_map(crate::Item::text)
             .filter(|text| !text.trim().is_empty())
             .last();
-        Self::from_result(
-            DeliveryId { session, sequence },
-            turn.id,
-            &turn.result,
-            last,
-        )
+        Self::from_result(turn.id, &turn.result, last)
     }
 
     #[must_use]
-    pub fn from_result(
-        id: DeliveryId,
-        turn: TurnId,
-        result: &TurnResult,
-        last: Option<&str>,
-    ) -> Self {
-        let (status, diagnostic) = match result {
-            TurnResult::Stopped(crate::StopReason::MaxTokens) | TurnResult::Truncated => (
-                ExecutionStatus::Truncated,
-                Some("Agent output was truncated.".to_string()),
+    pub fn from_result(turn: TurnId, result: &TurnResult, last: Option<&str>) -> Self {
+        let diagnostic = match result {
+            TurnResult::Stopped(crate::StopReason::MaxTokens) | TurnResult::Truncated => {
+                Some("Agent output was truncated.".to_string())
+            }
+            TurnResult::Stopped(_) | TurnResult::Yielded => None,
+            TurnResult::Cancelled => {
+                Some("Agent was cancelled; existing side effects were not rolled back.".to_string())
+            }
+            TurnResult::Interrupted => Some(
+                "Agent execution was interrupted; existing side effects were not rolled back."
+                    .to_string(),
             ),
-            TurnResult::Stopped(_) => (ExecutionStatus::Stopped, None),
-            TurnResult::Cancelled => (
-                ExecutionStatus::Cancelled,
-                Some(
-                    "Agent was cancelled; existing side effects were not rolled back.".to_string(),
-                ),
-            ),
-            TurnResult::Interrupted => (
-                ExecutionStatus::Interrupted,
-                Some(
-                    "Agent execution was interrupted; existing side effects were not rolled back."
-                        .to_string(),
-                ),
-            ),
-            TurnResult::Failed(error) => (
-                ExecutionStatus::Failed,
-                Some(format!("Agent failed: {error}")),
-            ),
+            TurnResult::Failed(error) => Some(format!("Agent failed: {error}")),
         };
         let text = match (diagnostic, last) {
             (Some(diagnostic), Some(text)) => format!("{diagnostic}\nLast text: {text}"),
@@ -157,9 +120,8 @@ impl SessionOutput {
             (None, None) => "Agent stopped without a text message.".to_string(),
         };
         Self {
-            id,
             turn,
-            status,
+            status: result.into(),
             text,
         }
     }
@@ -168,7 +130,7 @@ impl SessionOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Content, Item, Step, StopReason};
+    use crate::{Content, Item, SessionId, Step, StopReason};
     use std::sync::Arc;
 
     #[test]
@@ -200,15 +162,7 @@ mod tests {
             },
             SessionInput::ChildResult {
                 agent: "worker".into(),
-                result: SessionOutput::from_result(
-                    DeliveryId {
-                        session: sender.child().id(),
-                        sequence: 1,
-                    },
-                    TurnId::new(),
-                    &TurnResult::Interrupted,
-                    None,
-                ),
+                result: SessionOutput::from_result(TurnId::new(), &TurnResult::Interrupted, None),
             },
         ] {
             let record = serde_json::to_value(&input).unwrap();
@@ -226,8 +180,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_result_ids_are_read_but_not_written() {
+        let output = SessionOutput::from_result(TurnId::new(), &TurnResult::Interrupted, None);
+        let mut stored = serde_json::to_value(&output).unwrap();
+        assert!(stored.get("id").is_none());
+        stored["id"] = serde_json::json!({"session": SessionId::new(), "sequence": 1});
+        assert_eq!(
+            serde_json::from_value::<SessionOutput>(stored).unwrap(),
+            output
+        );
+    }
+
+    #[test]
     fn settled_outputs_keep_last_committed_text_and_terminal_diagnostics() {
-        let session = SessionId::new();
         let mut turn = Turn {
             id: TurnId::new(),
             input: "task".into(),
@@ -241,7 +206,7 @@ mod tests {
             result: TurnResult::Stopped(StopReason::EndTurn),
             stats: Default::default(),
         };
-        assert_eq!(SessionOutput::from_turn(session, 1, &turn).text, "last");
+        assert_eq!(SessionOutput::from_turn(&turn).text, "last");
         for (result, status) in [
             (TurnResult::Cancelled, ExecutionStatus::Cancelled),
             (TurnResult::Interrupted, ExecutionStatus::Interrupted),
@@ -252,7 +217,7 @@ mod tests {
             ),
         ] {
             turn.result = result;
-            let output = SessionOutput::from_turn(session, 1, &turn);
+            let output = SessionOutput::from_turn(&turn);
             assert_eq!(output.status, status);
             assert!(output.text.ends_with("Last text: last"));
         }

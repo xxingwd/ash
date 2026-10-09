@@ -23,7 +23,7 @@ pub struct SessionSnapshot {
     pub last_turn: Option<TurnId>,
     pub queued_turns: usize,
     pub current_input: Option<Arc<crate::AcceptedInput>>,
-    pub pending_results: usize,
+    pub queued_reports: std::collections::BTreeMap<String, usize>,
     pub last_result: Option<ExecutionStatus>,
     pub phase: SessionPhase,
     pub context: Option<ContextUsage>,
@@ -125,6 +125,7 @@ pub struct ChildInfo {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStatus {
+    Yielded,
     Stopped,
     Failed,
     Cancelled,
@@ -135,6 +136,7 @@ pub enum ExecutionStatus {
 impl From<&crate::TurnResult> for ExecutionStatus {
     fn from(result: &crate::TurnResult) -> Self {
         match result {
+            crate::TurnResult::Yielded => Self::Yielded,
             crate::TurnResult::Stopped(crate::StopReason::MaxTokens)
             | crate::TurnResult::Truncated => Self::Truncated,
             crate::TurnResult::Stopped(_) => Self::Stopped,

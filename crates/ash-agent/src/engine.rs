@@ -276,9 +276,17 @@ impl<'a> TurnRunner<'a> {
                         return Ok(TurnResult::Stopped(reason));
                     }
                     let step = self.execute_tools(content).await;
+                    let yielding = step.tool_calls().any(|call| {
+                        call.result
+                            .as_ref()
+                            .is_ok_and(|output| output.turn_control == ash_core::TurnControl::Yield)
+                    });
                     self.commit_step(step).await?;
                     if self.context.cancellation.is_cancelled() {
                         return Ok(TurnResult::Cancelled);
+                    }
+                    if yielding {
+                        return Ok(TurnResult::Yielded);
                     }
                 }
             }

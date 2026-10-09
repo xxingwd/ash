@@ -83,7 +83,12 @@ fn tool_spec(name: &str) -> ToolSpec {
             args.get("profile")
                 .map_or_else(|| "default".into(), |_| string_argument(args, "profile"))
         }),
-        "message" | "list" | "remove" => {
+        "agent_status" | "list" => ToolSpec::new(GENERIC_SUMMARY, |args| {
+            args.get("agent")
+                .and_then(Value::as_str)
+                .map_or_else(|| "all agents".into(), sanitize_single_line)
+        }),
+        "wait" | "message" | "remove" => {
             ToolSpec::new(GENERIC_EXPANDABLE, |args| string_argument(args, "agent"))
         }
         _ => ToolSpec::new(GENERIC_PREVIEW, |_| String::new()),
@@ -108,7 +113,14 @@ pub fn tool_display_for_result(name: &str, is_error: bool) -> ToolDisplay {
 /// name; presentation (label casing, state colors) happens at the render
 /// layer.
 pub fn tool_call_summary(name: &str, arguments: &Value) -> (String, String) {
-    (name.to_string(), (tool_spec(name).detail)(arguments))
+    (
+        if matches!(name, "agent_status" | "list") {
+            "Agent status".into()
+        } else {
+            name.to_string()
+        },
+        (tool_spec(name).detail)(arguments),
+    )
 }
 
 /// Consecutive same-name tools join a group only when this tool's display
@@ -210,10 +222,69 @@ fn collapse_whitespace(value: &str) -> String {
         .join(" ")
 }
 
+/// Presentation-only projection; malformed results fall back to a visible preview.
+pub(crate) fn agent_status_summary(output: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(output).ok()?;
+    let (mut summary, agents) = if let Some(agents) = value.get("agents") {
+        let agents = agents.as_array()?;
+        let summary = match agents.len() {
+            0 => "No agents".into(),
+            1 => "1 agent".into(),
+            count => format!("{count} agents"),
+        };
+        (summary, agents.as_slice())
+    } else {
+        (
+            value.get("state")?.as_str()?.to_owned(),
+            std::slice::from_ref(&value),
+        )
+    };
+    let queued = agents
+        .iter()
+        .filter_map(|agent| agent.get("reports_queued").and_then(Value::as_u64))
+        .sum::<u64>();
+    if queued > 0 {
+        summary.push_str(&format!(" · {queued} reports queued in parent"));
+    }
+    if agents
+        .iter()
+        .any(|agent| agent.get("processing_report").and_then(Value::as_bool) == Some(true))
+    {
+        summary.push_str(" · parent processing report");
+    }
+    Some(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn status_summary_distinguishes_parent_backlog_and_invalid_output() {
+        assert_eq!(
+            agent_status_summary(r#"{"agents":[]}"#).as_deref(),
+            Some("No agents")
+        );
+        assert_eq!(
+            agent_status_summary(r#"{"agents":[{"state":"idle","reports_queued":2}]}"#).as_deref(),
+            Some("1 agent · 2 reports queued in parent")
+        );
+        assert_eq!(
+            agent_status_summary(r#"{"state":"idle","processing_report":true}"#).as_deref(),
+            Some("idle · parent processing report")
+        );
+        assert_eq!(
+            agent_status_summary(r#"{"state":"idle","pending_results":1}"#).as_deref(),
+            Some("idle")
+        );
+        assert!(agent_status_summary("malformed").is_none());
+        assert!(agent_status_summary(r#"{"agents":null}"#).is_none());
+        assert_eq!(
+            tool_call_summary("agent_status", &json!({})),
+            ("Agent status".into(), "all agents".into())
+        );
+    }
 
     #[test]
     fn labels_tools_by_name_with_argument_details() {
@@ -280,7 +351,7 @@ mod tests {
             ),
             ("message".into(), "Aaliyah, Aaron".into())
         );
-        for name in ["list", "message", "remove"] {
+        for name in ["message", "remove"] {
             assert_eq!(
                 tool_call_summary(name, &json!({"agent":"Aaron"})),
                 (name.into(), "Aaron".into())
@@ -385,10 +456,10 @@ mod tests {
             tool_display_for("read"),
             ToolDisplay::generic(OutputPresentation::Omitted, ToolGrouping::Always)
         );
-        for name in ["grep", "glob", "webfetch"] {
+        for name in ["grep", "glob", "webfetch", "list", "agent_status"] {
             assert_eq!(tool_display_for(name), GENERIC_SUMMARY, "{name}");
         }
-        for name in ["skill", "agent", "message", "list", "remove"] {
+        for name in ["skill", "agent", "message", "remove"] {
             assert_eq!(tool_display_for(name), GENERIC_EXPANDABLE, "{name}");
         }
         assert_eq!(tool_display_for("custom_tool"), GENERIC_PREVIEW);

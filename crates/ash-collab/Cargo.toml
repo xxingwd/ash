@@ -13,7 +13,8 @@ schemars = { workspace = true }
 tracing = { workspace = true }
 fake = { workspace = true }
 
-[dev-dependencies]
 futures = { workspace = true }
+
+[dev-dependencies]
 tempfile = { workspace = true }
 insta = { workspace = true }

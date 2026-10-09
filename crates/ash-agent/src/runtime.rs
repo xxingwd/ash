@@ -4,7 +4,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use ash_core::{AshError, ModelClient, SessionError, SessionId, SessionIdentity, SessionSummary};
+use ash_core::{
+    AshError, ModelClient, SessionError, SessionId, SessionIdentity, SessionSummary, Turn,
+};
 
 use crate::jsonl::JsonlSessionStore;
 use crate::{Agent, AgentConfig, Session, SessionActorState};
@@ -20,11 +22,15 @@ pub struct Runtime {
     session_store: Arc<JsonlSessionStore>,
     sessions: Arc<RwLock<BTreeMap<SessionId, crate::session::WeakSession>>>,
     activate: Option<Arc<SessionActivator>>,
+    completion: Option<Arc<SessionCompletion>>,
 }
 
 type SessionActivator = dyn Fn(SessionIdentity) -> futures::future::BoxFuture<'static, Result<(), AshError>>
     + Send
     + Sync;
+
+type SessionCompletion =
+    dyn Fn(SessionIdentity, Arc<Turn>) -> futures::future::BoxFuture<'static, ()> + Send + Sync;
 
 impl Runtime {
     /// Use the embedding application's session directory and agent initializer.
@@ -43,6 +49,7 @@ impl Runtime {
             session_store: Arc::new(JsonlSessionStore::new(session_directory)),
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             activate: None,
+            completion: None,
         }
     }
 
@@ -68,6 +75,26 @@ impl Runtime {
             activate(identity).await?;
         }
         Ok(())
+    }
+
+    /// Observe a durable turn before its session becomes idle or completes the submission.
+    /// The callback must not await commands to the same session actor.
+    #[must_use]
+    pub fn with_completion(
+        mut self,
+        completion: impl Fn(SessionIdentity, Arc<Turn>) -> futures::future::BoxFuture<'static, ()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.completion = Some(Arc::new(completion));
+        self
+    }
+
+    pub(crate) async fn completed(&self, identity: SessionIdentity, turn: Arc<Turn>) {
+        if let Some(completion) = &self.completion {
+            completion(identity, turn).await;
+        }
     }
 
     pub(crate) fn register(&self, session: &Session) {

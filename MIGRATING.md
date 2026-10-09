@@ -49,3 +49,27 @@ Earlier API migrations:
 Compaction now retains model-reported usage when a summary is rejected or cancelled. Manual compaction may therefore append a usage record without a checkpoint; all-zero usage is omitted. Token totals and generation time survive reopening. Consumers must not interpret the number of usage records as the number of model calls.
 
 `webfetch` preserves unfamiliar result layouts, featured answers, and reference links alongside recognized search results. Related-query text may appear in the returned Markdown. Navigation, footer, and image elements are omitted only when a recognized search result is present; ordinary pages and wholly unfamiliar search layouts keep their existing conversion behavior.
+
+## Collaboration and yielding
+
+- Model tool `list` is now `agent_status`; old list transcript entries remain displayable. No model
+  alias is installed. Root-only `wait {}` stays running until the inbox has an accepted input, then
+  yields the current turn; queued inputs create new turns. It observes without consuming, responds to
+  cancellation/closure, and uses ordinary tool rendering. With no input it keeps waiting.
+- Match the new `TurnResult::Yielded` and `ExecutionStatus::Yielded` variants. Older readers cannot
+  read the new terminal variant. ToolOutput adds ephemeral `turn_control`, omitted from serialization;
+  use `..Default::default()` in literals. Yielding tool steps are persisted before TurnEnd. A crash
+  between them follows existing Interrupted recovery without re-executing committed tools.
+- Session command and input mailboxes are unbounded. `SessionError::QueueFull` is removed.
+- `outputs()`, `acknowledge()`, `pending_results`, `DeliveryId`, result cursors and acceptance
+  positions are removed. `SessionOutput` retains only turn/status/text. Repeated reports are independent
+  FIFO inputs; there is no replay, deduplication or delivery guarantee across restarts.
+- `Runtime::with_completion` observes a persisted turn before its session becomes idle. Collaboration
+  submits live reports through this hook; the callback must not await commands to its own actor.
+  `close_idle()` checks execution and queue state atomically. There are no managed routing tasks.
+- Snapshot queued_reports counts reports by agent name; agent_status includes reports_queued and
+  processing_report, derived from the parent inbox and current input.
+- New journals omit TurnEnd.output and never write ResultDelivered. Old delivery metadata is ignored
+  on read, including SessionOutput.id; only SessionOutput allows these extra fields. Journal record
+  structure, FIFO input order and duplicate TurnId checks remain strict. Interrupted turns are recorded
+  on restoration without resending a report. Queued inputs still restore and execute normally.

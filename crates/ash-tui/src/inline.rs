@@ -219,7 +219,7 @@ impl AppState {
         for turn in self.conversation.turns().to_vec() {
             self.turn.id = Some(turn.id);
             self.push_turn(&turn, true);
-            self.push_history_block(restored_turn_footer(&turn));
+            self.push_history_block(turn_footer(&turn, None));
         }
         self.turn.id = None;
         self.blocks.mark_all_committed();
@@ -279,6 +279,18 @@ impl AppState {
         self.turn.id = Some(turn_id);
         self.scroll_top = None;
         self.commit_user_message(input)
+    }
+
+    pub(crate) fn commit_session_input(
+        &mut self,
+        turn_id: TurnId,
+        input: &ash_core::SessionInput,
+    ) -> RenderPlan {
+        self.turn.id = Some(turn_id);
+        self.scroll_top = None;
+        self.menu.close_picker();
+        self.push_block(LiveBlock::input(input));
+        RenderPlan::Redraw
     }
 
     pub fn commit_exit(&mut self, input: &str) {
@@ -425,7 +437,7 @@ impl AppState {
     pub fn commit_turn(&mut self, turn: &Turn) -> RenderPlan {
         self.finish_live_output();
         let elapsed_seconds = self.status.elapsed_seconds();
-        let footer = turn_footer(turn, elapsed_seconds);
+        let footer = turn_footer(turn, Some(elapsed_seconds));
         self.blocks.remove_streamed_turn(self.turn.id, turn.id);
         for step in turn.steps.iter().skip(self.turn.committed_steps) {
             self.push_step(step);
@@ -655,7 +667,7 @@ impl AppState {
     /// composer, while restored input must be rendered here.
     fn push_turn(&mut self, turn: &Turn, render_input: bool) {
         if render_input {
-            self.push_history_block(HistoryBlock::user(&turn.input.text()));
+            self.push_block(LiveBlock::input(&turn.input));
         }
         for step in &turn.steps {
             self.push_step(step);
@@ -708,23 +720,15 @@ fn terminal_size() -> io::Result<(u16, u16)> {
     Ok((width.max(1), height.max(1)))
 }
 
-fn turn_footer(turn: &Turn, elapsed_seconds: u64) -> HistoryBlock {
+fn turn_footer(turn: &Turn, elapsed_seconds: Option<u64>) -> HistoryBlock {
     match &turn.result {
         TurnResult::Cancelled | TurnResult::Interrupted => HistoryBlock::interrupted(),
-        TurnResult::Stopped(_) | TurnResult::Truncated => HistoryBlock::worked(
-            format_elapsed(elapsed_seconds),
-            turn.stats,
-            turn.completed_tool_calls(),
-        ),
-        TurnResult::Failed(error) => HistoryBlock::error(error),
-    }
-}
-
-fn restored_turn_footer(turn: &Turn) -> HistoryBlock {
-    match &turn.result {
-        TurnResult::Cancelled | TurnResult::Interrupted => HistoryBlock::interrupted(),
-        TurnResult::Stopped(_) | TurnResult::Truncated => {
-            HistoryBlock::restored(turn.stats, turn.completed_tool_calls())
+        TurnResult::Stopped(_) | TurnResult::Truncated | TurnResult::Yielded => {
+            HistoryBlock::worked(
+                elapsed_seconds.map(format_elapsed),
+                turn.stats,
+                turn.completed_tool_calls(),
+            )
         }
         TurnResult::Failed(error) => HistoryBlock::error(error),
     }
@@ -858,12 +862,12 @@ mod tests {
                 generation_ms: 100,
             },
         };
-        let footer = turn_footer(&turn, 3);
+        let footer = turn_footer(&turn, Some(3));
 
         assert_eq!(
             footer,
             HistoryBlock::worked(
-                "3s".to_string(),
+                Some("3s".to_string()),
                 ash_core::TurnStats {
                     input_tokens: 10,
                     output_tokens: 2,
@@ -883,8 +887,8 @@ mod tests {
             result: TurnResult::Cancelled,
             stats: ash_core::TurnStats::default(),
         };
-        assert_eq!(turn_footer(&turn, 3), HistoryBlock::interrupted());
-        assert_eq!(restored_turn_footer(&turn), HistoryBlock::interrupted());
+        assert_eq!(turn_footer(&turn, Some(3)), HistoryBlock::interrupted());
+        assert_eq!(turn_footer(&turn, None), HistoryBlock::interrupted());
     }
 
     #[test]
@@ -897,7 +901,7 @@ mod tests {
             stats: ash_core::TurnStats::default(),
         };
         assert_eq!(
-            turn_footer(&turn, 3),
+            turn_footer(&turn, Some(3)),
             HistoryBlock::error("invalid response")
         );
     }
@@ -917,18 +921,21 @@ mod tests {
             generation_ms: 100,
         };
         assert_eq!(
-            restored_turn_footer(&turn(
-                TurnResult::Stopped(ash_core::StopReason::EndTurn),
-                stats,
-            )),
-            HistoryBlock::restored(stats, 0)
+            turn_footer(
+                &turn(TurnResult::Stopped(ash_core::StopReason::EndTurn), stats,),
+                None
+            ),
+            HistoryBlock::worked(None, stats, 0)
         );
         assert_eq!(
-            restored_turn_footer(&turn(TurnResult::Failed("invalid response".into()), stats,)),
+            turn_footer(
+                &turn(TurnResult::Failed("invalid response".into()), stats),
+                None
+            ),
             HistoryBlock::error("invalid response")
         );
         assert_eq!(
-            restored_turn_footer(&turn(TurnResult::Cancelled, stats)),
+            turn_footer(&turn(TurnResult::Cancelled, stats), None),
             HistoryBlock::interrupted()
         );
     }

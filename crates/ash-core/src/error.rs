@@ -44,8 +44,6 @@ pub enum StorageError {
 pub enum SessionError {
     #[error("session is busy; cancel and wait for the active turn before retrying")]
     Busy,
-    #[error("session turn queue is full")]
-    QueueFull,
     #[error("child sessions cannot be resumed, forked, or undone")]
     ChildSession,
     #[error("the target turn is not active")]

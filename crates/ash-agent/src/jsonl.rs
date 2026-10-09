@@ -1,13 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use ash_core::{
-    AcceptedInput, Conversation, DeliveryId, Input, SessionId, SessionIdentity, SessionInput,
-    SessionOutput, SessionStats, SessionSummary, Step, StorageError, Turn, TurnId, TurnResult,
-    TurnStats,
+    AcceptedInput, Conversation, Input, SessionId, SessionIdentity, SessionInput, SessionStats,
+    SessionSummary, Step, StorageError, Turn, TurnId, TurnResult, TurnStats,
 };
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,8 +22,6 @@ pub(crate) struct StoredSession {
     pub(crate) identity: SessionIdentity,
     pub(crate) conversation: Conversation,
     pub(crate) queue: VecDeque<AcceptedInput>,
-    pub(crate) deliveries: HashMap<SessionId, DeliveryCursor>,
-    pub(crate) outputs: VecDeque<SessionOutput>,
     pub(crate) last_turn: Option<(TurnId, ash_core::ExecutionStatus)>,
 }
 
@@ -34,12 +31,6 @@ pub(crate) struct OpenedSession {
     pub(crate) writer: SessionWriter,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DeliveryCursor {
-    pub(crate) sequence: u64,
-    pub(crate) turn: TurnId,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
@@ -47,7 +38,8 @@ enum Record {
         accepted: AcceptedInput,
     },
     ResultDelivered {
-        id: DeliveryId,
+        #[serde(skip_serializing, rename = "id")]
+        legacy_id: serde::de::IgnoredAny,
     },
     Config {
         config: crate::AgentConfig,
@@ -69,7 +61,8 @@ enum Record {
         result: TurnResult,
         stats: TurnStats,
         summary: Option<String>,
-        output: Option<DeliveryId>,
+        #[serde(default, skip_serializing, rename = "output")]
+        legacy_output: serde::de::IgnoredAny,
     },
     Usage {
         stats: TurnStats,
@@ -168,38 +161,13 @@ impl SessionWriter {
         self.append(vec![Record::from(start)]).await
     }
 
-    pub(crate) async fn delivered(&mut self, id: DeliveryId) -> Result<(), ash_core::AshError> {
-        self.append(vec![Record::ResultDelivered { id }]).await
-    }
-
     #[cfg(test)]
     async fn commit_turn(
         &mut self,
         turn: Arc<Turn>,
         summary: Option<String>,
     ) -> Result<(), ash_core::AshError> {
-        let mut records = turn_records(turn.as_ref(), summary);
-        if !self.identity.is_root() {
-            let sequence = match &mut self.file {
-                Some(file) => {
-                    replay_file(file, &self.path)
-                        .await?
-                        .session
-                        .conversation
-                        .stats()
-                        .turns
-                        + 1
-                }
-                None => 1,
-            };
-            if let Some(Record::TurnEnd { output, .. }) = records.last_mut() {
-                *output = Some(DeliveryId {
-                    session: self.identity.id(),
-                    sequence,
-                });
-            }
-        }
-        self.append(records).await
+        self.append(turn_records(turn.as_ref(), summary)).await
     }
 
     pub(crate) async fn commit_step(&mut self, step: Arc<Step>) -> Result<(), ash_core::AshError> {
@@ -211,13 +179,12 @@ impl SessionWriter {
         result: TurnResult,
         stats: TurnStats,
         summary: Option<String>,
-        output: Option<DeliveryId>,
     ) -> Result<(), ash_core::AshError> {
         self.append(vec![Record::TurnEnd {
             result,
             stats,
             summary,
-            output,
+            legacy_output: serde::de::IgnoredAny,
         }])
         .await
     }
@@ -430,7 +397,7 @@ fn turn_records(turn: &Turn, summary: Option<String>) -> Vec<Record> {
         result: turn.result.clone(),
         stats: turn.stats,
         summary,
-        output: None,
+        legacy_output: serde::de::IgnoredAny,
     }))
     .collect()
 }
@@ -457,70 +424,6 @@ impl JsonlSessionStore {
         title: Option<String>,
     ) -> SessionWriter {
         SessionWriter::new(&self.directory, identity, config, title)
-    }
-
-    pub(crate) async fn turn(
-        &self,
-        session: SessionId,
-        id: TurnId,
-    ) -> Result<Option<Arc<Turn>>, ash_core::AshError> {
-        let path = self.directory.join(session_filename(session));
-        let file = tokio::fs::File::open(&path)
-            .await
-            .map_err(StorageError::from)?;
-        let mut reader = BufReader::new(file);
-        read_init_record(&mut reader, &path).await?;
-        let mut line = Vec::new();
-        let mut active = None::<OpenTurn>;
-        while read_complete_line(&mut reader, &mut line).await?.is_some() {
-            match decode(&line, &path)? {
-                Record::TurnStart { id: turn_id, input } if turn_id == id => {
-                    active = Some(OpenTurn {
-                        id,
-                        input,
-                        steps: Vec::new(),
-                    });
-                }
-                Record::TurnStep { step } => {
-                    if let Some(active) = &mut active {
-                        active.steps.push(step);
-                    }
-                }
-                Record::TurnEnd { result, stats, .. } => {
-                    if let Some(active) = active.take() {
-                        return Ok(Some(active.finish(result, stats)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(None)
-    }
-
-    pub(crate) async fn delivery_turn(
-        &self,
-        session: SessionId,
-        id: DeliveryId,
-    ) -> Result<Option<TurnId>, ash_core::AshError> {
-        let path = self.directory.join(session_filename(session));
-        let file = tokio::fs::File::open(&path)
-            .await
-            .map_err(StorageError::from)?;
-        let mut reader = BufReader::new(file);
-        read_init_record(&mut reader, &path).await?;
-        let mut line = Vec::new();
-        while read_complete_line(&mut reader, &mut line).await?.is_some() {
-            if let Record::InputAccepted { accepted } = decode(&line, &path)? {
-                if accepted.input.delivery_id() == Some(id) {
-                    return Ok(Some(accepted.id));
-                }
-            }
-        }
-        Err(corrupt_at(
-            &path,
-            "accepted delivery is missing from journal",
-            None,
-        ))
     }
 
     pub(crate) async fn open(
@@ -553,31 +456,9 @@ impl JsonlSessionStore {
             file,
         );
         if let Some(turn) = replay.interrupted {
-            let output = if replay.session.identity.is_root() {
-                None
-            } else {
-                let sequence = replay
-                    .session
-                    .conversation
-                    .stats()
-                    .turns
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        corrupt_at(&writer.path, "child result sequence exhausted", None)
-                    })?;
-                Some(SessionOutput::from_turn(session_id, sequence, &turn))
-            };
             writer
-                .finish_turn(
-                    turn.result.clone(),
-                    turn.stats,
-                    None,
-                    output.as_ref().map(|output| output.id),
-                )
+                .finish_turn(turn.result.clone(), turn.stats, None)
                 .await?;
-            if let Some(output) = output {
-                replay.session.outputs.push_back(output);
-            }
             replay.session.last_turn = Some((turn.id, (&turn.result).into()));
             replay.session.conversation.push(turn, None);
         }
@@ -779,8 +660,6 @@ struct SessionScan {
     replay_offset: u64,
     archived_stats: SessionStats,
     queue: VecDeque<AcceptedInput>,
-    deliveries: HashMap<SessionId, DeliveryCursor>,
-    outputs: VecDeque<SessionOutput>,
     last_turn: Option<(TurnId, ash_core::ExecutionStatus)>,
 }
 
@@ -848,8 +727,6 @@ async fn replay_file(
             identity: scan.init.identity,
             conversation,
             queue: scan.queue,
-            deliveries: scan.deliveries,
-            outputs: scan.outputs,
             last_turn: scan.last_turn,
         },
         valid_len: scan.valid_len,
@@ -862,7 +739,6 @@ struct ScanTurn {
     start: u64,
     id: TurnId,
     tool_calls: u64,
-    last_text: Option<String>,
 }
 
 struct ScanState {
@@ -959,8 +835,6 @@ impl ScanState {
                 replay_offset: valid_len,
                 archived_stats: SessionStats::ZERO,
                 queue: VecDeque::new(),
-                deliveries: HashMap::new(),
-                outputs: VecDeque::new(),
                 last_turn: None,
             },
             ids: HashSet::new(),
@@ -983,17 +857,12 @@ impl ScanState {
             self.scan.archived_stats = self.totals;
         }
         match record {
-            Record::InputAccepted { accepted } => self.accept(accepted, path)?,
-            Record::ResultDelivered { id } => self.acknowledge(id, path)?,
+            Record::InputAccepted { accepted } => self.scan.queue.push_back(accepted),
+            Record::ResultDelivered { .. } => {}
             Record::Config { config } => self.scan.init.config = config,
             Record::TurnStart { id, input } => self.start_turn(id, input, path)?,
             Record::TurnStep { step } => self.push_step(&step, path)?,
-            Record::TurnEnd {
-                stats,
-                output,
-                result,
-                ..
-            } => self.finish_turn(stats, output, result, path)?,
+            Record::TurnEnd { stats, result, .. } => self.finish_turn(stats, result, path)?,
             Record::Usage { stats } => self.totals.usage = self.totals.usage.saturating_add(stats),
             Record::Checkpoint { archived_stats, .. } => {
                 self.totals = archived_stats;
@@ -1008,23 +877,6 @@ impl ScanState {
             }
         }
         self.scan.valid_len += read as u64;
-        Ok(())
-    }
-
-    fn acknowledge(&mut self, id: DeliveryId, path: &Path) -> Result<(), ash_core::AshError> {
-        let front = self
-            .scan
-            .outputs
-            .front()
-            .ok_or_else(|| corrupt_at(path, "delivery acknowledgement without result", None))?;
-        if front.id != id {
-            return Err(corrupt_at(
-                path,
-                "results must be acknowledged in order",
-                None,
-            ));
-        }
-        self.scan.outputs.pop_front();
         Ok(())
     }
 
@@ -1043,7 +895,6 @@ impl ScanState {
             start: self.scan.valid_len,
             id,
             tool_calls: 0,
-            last_text: None,
         });
         Ok(())
     }
@@ -1053,80 +904,22 @@ impl ScanState {
             .current
             .as_mut()
             .ok_or_else(|| corrupt_at(path, "turn step appears outside a turn", None))?;
-        if !self.scan.init.identity.is_root() {
-            if let Some(text) = step
-                .items
-                .iter()
-                .filter_map(ash_core::Item::text)
-                .rfind(|text| !text.trim().is_empty())
-            {
-                current.last_text = Some(text.to_string());
-            }
-        }
         current.tool_calls = current
             .tool_calls
             .saturating_add(step.tool_calls().count() as u64);
         Ok(())
     }
 
-    fn accept(&mut self, accepted: AcceptedInput, path: &Path) -> Result<(), ash_core::AshError> {
-        if let Some(id) = accepted.input.delivery_id() {
-            let previous = self
-                .scan
-                .deliveries
-                .get(&id.session)
-                .map_or(0, |cursor| cursor.sequence);
-            if Some(id.sequence) != previous.checked_add(1) {
-                return Err(corrupt_at(
-                    path,
-                    "result delivery is duplicate or out of order",
-                    None,
-                ));
-            }
-            self.scan.deliveries.insert(
-                id.session,
-                DeliveryCursor {
-                    sequence: id.sequence,
-                    turn: accepted.id,
-                },
-            );
-        }
-        self.scan.queue.push_back(accepted);
-        Ok(())
-    }
-
     fn finish_turn(
         &mut self,
         stats: TurnStats,
-        output: Option<DeliveryId>,
         result: TurnResult,
         path: &Path,
     ) -> Result<(), ash_core::AshError> {
-        let identity = self.scan.init.identity;
-        if output.is_some() == identity.is_root() {
-            return Err(corrupt_at(
-                path,
-                "terminal output must match session role",
-                None,
-            ));
-        }
         let current = self
             .current
             .take()
             .ok_or_else(|| corrupt_at(path, "missing result turn", None))?;
-        if let Some(output) = output {
-            if output.session != identity.id()
-                || Some(output.sequence) != self.totals.turns.checked_add(1)
-            {
-                return Err(corrupt_at(path, "invalid child result identity", None));
-            }
-            self.scan.outputs.push_back(SessionOutput::from_result(
-                output,
-                current.id,
-                &result,
-                current.last_text.as_deref(),
-            ));
-        }
         self.scan.last_turn = Some((current.id, (&result).into()));
         self.totals = self.totals.saturating_add(SessionStats {
             turns: 1,
@@ -2314,56 +2107,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_child_result_is_reconstructed_across_checkpoints_and_acknowledged_durably() {
+    async fn legacy_delivery_metadata_is_ignored_across_checkpoints() {
         let directory = TempDir::new().unwrap();
         let store = JsonlSessionStore::new(directory.path());
         let identity = SessionIdentity::root(SessionId::new()).child();
-        let accepted = AcceptedInput {
-            id: TurnId::new(),
-            input: "task".into(),
-        };
-        let delivery = DeliveryId {
-            session: identity.id(),
-            sequence: 1,
-        };
+        let expected = turn(0, "full result");
         let mut writer = store.new_writer(identity, test_config(), None);
-        writer.accept(accepted.clone()).await.unwrap();
-        writer
-            .start(TurnStart {
-                id: accepted.id,
-                input: accepted.input,
-            })
-            .await
-            .unwrap();
-        writer
-            .commit_step(Arc::new(Step {
-                items: vec![Item::Text("full result".into())],
-            }))
-            .await
-            .unwrap();
-        writer
-            .finish_turn(
-                TurnResult::Stopped(StopReason::EndTurn),
-                TurnStats::default(),
-                None,
-                Some(delivery),
-            )
-            .await
-            .unwrap();
+        writer.commit_turn(expected.clone(), None).await.unwrap();
         writer.checkpoint("summary".into(), stats(1)).await.unwrap();
         drop(writer);
-        let mut opened = store.open(identity.id()).await.unwrap().unwrap();
-        assert!(opened.session.conversation.turns().is_empty());
-        assert_eq!(opened.session.outputs[0].id, delivery);
-        assert_eq!(opened.session.outputs[0].text, "full result");
-        opened.writer.delivered(delivery).await.unwrap();
-        drop(opened);
+        let path = directory.path().join(session_filename(identity.id()));
+        let journal = tokio::fs::read_to_string(&path).await.unwrap();
+        let mut records = journal
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let terminal = records
+            .iter_mut()
+            .find(|record| record["type"] == "turn_end")
+            .unwrap();
+        assert!(terminal.get("output").is_none());
+        terminal["output"] = serde_json::json!({"session": identity.id(), "sequence": 1});
+        let acknowledgement = serde_json::json!({
+            "type": "result_delivered",
+            "id": {"session": SessionId::new(), "sequence": 99}
+        });
+        records.extend([acknowledgement.clone(), acknowledgement]);
+        let journal = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
+        tokio::fs::write(&path, journal).await.unwrap();
         let opened = store.open(identity.id()).await.unwrap().unwrap();
-        assert!(opened.session.outputs.is_empty());
+        assert!(opened.session.conversation.turns().is_empty());
         assert_eq!(opened.session.conversation.stats().turns, 1);
         assert_eq!(
             opened.session.last_turn,
-            Some((accepted.id, ash_core::ExecutionStatus::Stopped))
+            Some((expected.id, ash_core::ExecutionStatus::Stopped))
         );
     }
 

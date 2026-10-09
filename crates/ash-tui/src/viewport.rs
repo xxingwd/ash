@@ -470,6 +470,7 @@ fn child_label(child: &ChildView) -> String {
         None
     } else {
         match session.last_result {
+            Some(ExecutionStatus::Yielded) => Some("yielded"),
             Some(ExecutionStatus::Failed) => Some("failed"),
             Some(ExecutionStatus::Cancelled) => Some("cancelled"),
             Some(ExecutionStatus::Truncated) => Some("truncated"),
@@ -481,9 +482,7 @@ fn child_label(child: &ChildView) -> String {
     if session.queued_turns > 0 {
         flags.push(format!("{} queued", session.queued_turns));
     }
-    if session.pending_results > 0 {
-        flags.push(format!("{} pending", session.pending_results));
-    }
+
     if flags.is_empty() {
         name
     } else {
@@ -961,7 +960,7 @@ mod tests {
                 last_turn: None,
                 queued_turns: 0,
                 current_input: None,
-                pending_results: 0,
+                queued_reports: Default::default(),
                 last_result: None,
                 phase: if active {
                     ash_core::SessionPhase::Running {
@@ -998,10 +997,7 @@ mod tests {
         Arc::make_mut(&mut agent.info).profile = "review".into();
         Arc::make_mut(agent.session.as_mut().unwrap()).last_result = Some(ExecutionStatus::Failed);
         assert_eq!(child_label(&agent), "review Ada [failed]");
-        Arc::make_mut(agent.session.as_mut().unwrap()).pending_results = 1;
-        assert_eq!(child_label(&agent), "review Ada [failed, 1 pending]");
         Arc::make_mut(agent.session.as_mut().unwrap()).last_result = Some(ExecutionStatus::Stopped);
-        Arc::make_mut(agent.session.as_mut().unwrap()).pending_results = 0;
         Arc::make_mut(agent.session.as_mut().unwrap()).queued_turns = 2;
         assert_eq!(child_label(&agent), "review Ada [2 queued]");
     }

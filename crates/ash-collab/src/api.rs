@@ -2,6 +2,10 @@ use ash_core::SessionId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WaitArgs {}
+
 fn default_profile() -> String {
     "default".into()
 }
@@ -70,7 +74,8 @@ pub struct AgentInfo {
     pub profile: String,
     pub state: AgentState,
     pub queued: usize,
-    pub pending_results: usize,
+    pub reports_queued: usize,
+    pub processing_report: bool,
 }
 
 #[derive(Debug, Serialize)]

@@ -53,6 +53,10 @@ enum LiveBlockKind {
         protocol: String,
     },
     History(HistoryBlock),
+    AgentResult {
+        agent: String,
+        result: ash_core::SessionOutput,
+    },
     Assistant {
         source: String,
         streaming: bool,
@@ -104,6 +108,18 @@ impl LiveBlock {
             provider,
             protocol,
         })
+    }
+
+    pub(crate) fn input(input: &ash_core::SessionInput) -> Self {
+        match input {
+            ash_core::SessionInput::ChildResult { agent, result } => {
+                Self::new(LiveBlockKind::AgentResult {
+                    agent: agent.clone(),
+                    result: result.clone(),
+                })
+            }
+            _ => Self::history(HistoryBlock::user(&input.text())),
+        }
     }
 
     pub(crate) const fn history(block: HistoryBlock) -> Self {
@@ -466,6 +482,32 @@ impl LiveBlock {
                 protocol,
             } => render_welcome(width, working_dir, model, provider, protocol),
             LiveBlockKind::History(block) => block.render(width),
+            LiveBlockKind::AgentResult { agent, result } => {
+                let status = match result.status {
+                    ash_core::ExecutionStatus::Stopped => "",
+                    ash_core::ExecutionStatus::Yielded => " · yielded",
+                    ash_core::ExecutionStatus::Failed => " · failed",
+                    ash_core::ExecutionStatus::Cancelled => " · cancelled",
+                    ash_core::ExecutionStatus::Interrupted => " · interrupted",
+                    ash_core::ExecutionStatus::Truncated => " · truncated",
+                };
+                let failed = result.status == ash_core::ExecutionStatus::Failed;
+                let title = render_tool_title(
+                    "Agent result",
+                    &format!("{}{status}", crate::scrollback::sanitize_single_line(agent)),
+                    failed,
+                    width,
+                );
+                let presentation = if failed {
+                    OutputPresentation::Summary
+                } else {
+                    OutputPresentation::Expandable
+                };
+                match render_presented_tool_output(&result.text, presentation, width, expanded) {
+                    Some(output) => stack_rows(&[title, output], width),
+                    None => title,
+                }
+            }
             LiveBlockKind::Assistant { source, .. } => {
                 render_markdown_block(source, Style::default(), width)
             }
@@ -833,6 +875,16 @@ fn render_tool(
         return title;
     }
     let mut rows = vec![title];
+    let (summary, output_presentation) =
+        if matches!(name, "agent_status" | "list") && !is_error && !expanded {
+            match crate::tool_display::agent_status_summary(output) {
+                Some(summary) => (Some(summary), OutputPresentation::Summary),
+                None => (None, OutputPresentation::Preview),
+            }
+        } else {
+            (None, output_presentation)
+        };
+    let output = summary.as_deref().unwrap_or(output);
     if let Some(output) = render_presented_tool_output(output, output_presentation, width, expanded)
     {
         rows.push(output);
@@ -1235,6 +1287,62 @@ fn change_line_style(line: &str) -> Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_results_summarize_valid_json_and_preview_malformed_output() {
+        let output = r#"{"agents":[{"state":"idle","reports_queued":2}]}"#;
+        let status = LiveBlock::tool(
+            "agent_status".into(),
+            serde_json::json!({}),
+            output.into(),
+            false,
+        );
+        assert!(row_text(&status.render(80, false), 1).contains("2 reports queued in parent"));
+        assert!(row_text(&status.render(80, true), 1).contains("reports_queued"));
+        let malformed = LiveBlock::tool(
+            "agent_status".into(),
+            serde_json::json!({}),
+            "invalid result\nvisible diagnostic".into(),
+            false,
+        );
+        let preview = malformed.render(80, false);
+        assert!(row_text(&preview, 1).contains("invalid result"));
+        assert!(row_text(&preview, 2).contains("visible diagnostic"));
+    }
+
+    #[test]
+    fn child_reports_expand_without_changing_payload_and_status_stays_visible() {
+        let text = "First line\nSecond line\nLast line";
+        let report = |status| ash_core::SessionInput::ChildResult {
+            agent: "Aaron".into(),
+            result: ash_core::SessionOutput {
+                turn: TurnId::new(),
+                status,
+                text: text.into(),
+            },
+        };
+        let input = report(ash_core::ExecutionStatus::Stopped);
+        let block = LiveBlock::input(&input);
+        assert_eq!(block.render(80, false).area.height, 1);
+        let expanded = block.render(80, true);
+        let rows = (0..expanded.area.height)
+            .map(|y| row_text(&expanded, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("First line") && rows.contains("Last line"));
+        assert_eq!(block.render(80, false).area.height, 1);
+        let mut failed_input = report(ash_core::ExecutionStatus::Failed);
+        if let ash_core::SessionInput::ChildResult { result, .. } = &mut failed_input {
+            result.text = format!("Agent failed: request timed out\nLast text: {text}");
+        }
+        let failed = LiveBlock::input(&failed_input);
+        let buffer = failed.render(80, false);
+        assert!(row_text(&buffer, 0).contains("failed"));
+        assert!(row_text(&buffer, 1).contains("request timed out"));
+        for width in [1, 2, 8, 20] {
+            assert!(block.render(width, true).area.height > 0);
+        }
+    }
+
     #[test]
     #[ignore = "manual release-mode rendering benchmark"]
     fn benchmark_streaming_markdown() {

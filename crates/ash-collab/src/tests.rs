@@ -48,7 +48,7 @@ fn config() -> AgentConfig {
         .config()
 }
 
-async fn setup(
+pub(crate) async fn setup(
     permits: usize,
 ) -> (
     TempDir,
@@ -73,7 +73,7 @@ async fn setup(
     (directory, control, session, gate, requests)
 }
 
-fn context(session: &Session) -> ToolContext {
+pub(crate) fn context(session: &Session) -> ToolContext {
     ToolContext {
         identity: session.identity(),
         cancellation: CancellationToken::new(),
@@ -81,7 +81,7 @@ fn context(session: &Session) -> ToolContext {
     }
 }
 
-async fn child(control: &AgentControl, root: &Session, prompt: Option<&str>) -> Session {
+pub(crate) async fn child(control: &AgentControl, root: &Session, prompt: Option<&str>) -> Session {
     let created = control
         .create(
             context(root),
@@ -106,9 +106,105 @@ async fn drain(control: &AgentControl, root: &Session) {
         .unwrap();
 }
 
-async fn shutdown(control: &AgentControl, root: &Session) {
+pub(crate) async fn shutdown(control: &AgentControl, root: &Session) {
     root.close().await.unwrap();
     control.close(root.id()).await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_observes_the_inbox_without_consuming_messages_and_can_be_cancelled() {
+    let (_directory, control, root, _, _) = setup(0).await;
+    let active = root
+        .submit(SessionInput::Agent {
+            sender: root.identity(),
+            input: "blocked".into(),
+        })
+        .await
+        .unwrap();
+    let tools = control.tools().unwrap();
+    let wait = tools.iter().find(|tool| tool.name() == "wait").unwrap();
+    let ctx = context(&root);
+    let cancellation = ctx.cancellation.clone();
+    let operation = wait.execute(ctx, serde_json::json!({}));
+    tokio::pin!(operation);
+    assert!(futures::poll!(&mut operation).is_pending());
+    cancellation.cancel();
+    assert!(matches!(
+        operation.await,
+        Err(ash_core::ToolError::Cancelled)
+    ));
+    assert!(root.snapshot().phase.is_active());
+    assert_eq!(root.snapshot().queued_turns, 0);
+
+    let operation = wait.execute(context(&root), serde_json::json!({}));
+    tokio::pin!(operation);
+    assert!(futures::poll!(&mut operation).is_pending());
+    root.submit("next input").await.unwrap();
+    let output = operation.await.unwrap();
+    assert_eq!(output.turn_control, ash_core::TurnControl::Yield);
+    assert_eq!(root.snapshot().queued_turns, 1);
+    // Already accepted input completes wait immediately without consuming it.
+    assert_eq!(
+        wait.execute(context(&root), serde_json::json!({}))
+            .await
+            .unwrap()
+            .turn_control,
+        ash_core::TurnControl::Yield
+    );
+    assert_eq!(root.snapshot().queued_turns, 1);
+    active.cancel();
+    drain(&control, &root).await;
+    let closing_wait = wait.execute(context(&root), serde_json::json!({}));
+    tokio::pin!(closing_wait);
+    assert!(futures::poll!(&mut closing_wait).is_pending());
+    root.close().await.unwrap();
+    assert!(closing_wait.await.is_err());
+    control.close(root.id()).await.unwrap();
+}
+
+#[tokio::test]
+async fn waiting_tool_finishes_before_the_next_input_starts_its_own_turn() {
+    struct WaitModel(std::sync::atomic::AtomicUsize);
+    impl ModelClient for WaitModel {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let event = if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ModelEvent::ToolCall {
+                    id: ash_core::ToolCallId::from_provider("wait-1"),
+                    name: "wait".into(),
+                    arguments: "{}".into(),
+                }
+            } else {
+                ModelEvent::Text("next input handled".into())
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(event),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+    let directory = TempDir::new().unwrap();
+    let model = Arc::new(WaitModel(std::sync::atomic::AtomicUsize::new(0)));
+    let runtime = Runtime::new(model.clone(), directory.path(), |config, _| {
+        Agent::new(config.model.clone(), Vec::new()).configure(config)
+    });
+    let control = AgentControl::new(runtime, vec![config()]).unwrap();
+    let root = control.runtime().start(&config()).unwrap();
+    let mut events = root.events();
+    let first = root.submit("wait for the next input").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(events.next().await, Some(Ok(ash_core::SessionEvent::ToolStarted { name, .. })) if name == "wait") {}
+    }).await.unwrap();
+    assert!(root.snapshot().phase.is_active());
+    assert_eq!(root.snapshot().stats.turns, 0);
+    let second = root.submit("report").await.unwrap();
+    assert_ne!(first.id(), second.id());
+    let first_turn = first.wait().await.unwrap();
+    assert_eq!(first_turn.result, ash_core::TurnResult::Yielded);
+    assert!(first_turn.tool_calls().next().unwrap().result.is_ok());
+    let second_turn = second.wait().await.unwrap();
+    assert_eq!(second_turn.input.text(), "report");
+    assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    shutdown(&control, &root).await;
 }
 
 #[tokio::test]
@@ -121,7 +217,10 @@ async fn child_result_automatically_starts_an_idle_parent() {
     let SessionInput::ChildResult { agent, result } = &history.conversation.turns()[0].input else {
         panic!("child result input");
     };
-    assert_eq!(result.id.session, child.id());
+    assert_eq!(
+        result.turn,
+        child.history().await.unwrap().conversation.turns()[0].id
+    );
     assert_eq!(
         agent,
         &control.view(&root).collaboration.unwrap().agents[0]
@@ -129,13 +228,39 @@ async fn child_result_automatically_starts_an_idle_parent() {
             .name
     );
     assert!(result.text.contains("inspect"));
-    assert_eq!(child.snapshot().pending_results, 0);
     assert_eq!(history.snapshot.stats.turns, 1);
     shutdown(&control, &root).await;
 }
 
 #[tokio::test]
-async fn full_parent_queue_retains_the_child_result_until_capacity_returns() {
+async fn identical_child_reports_are_delivered_as_separate_turns() {
+    let (_directory, control, root, _, _) = setup(1).await;
+    let child = child(&control, &root, None).await;
+    let first = child.submit("same").await.unwrap();
+    let second = child.submit("same").await.unwrap();
+    let first = first.wait().await.unwrap();
+    let second = second.wait().await.unwrap();
+    drain(&control, &root).await;
+    let history = root.history().await.unwrap();
+    let reports = history
+        .conversation
+        .turns()
+        .iter()
+        .map(|turn| {
+            let SessionInput::ChildResult { result, .. } = &turn.input else {
+                panic!("report");
+            };
+            result
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].text, reports[1].text);
+    assert_eq!((reports[0].turn, reports[1].turn), (first.id, second.id));
+    shutdown(&control, &root).await;
+}
+
+#[tokio::test]
+async fn busy_parent_accepts_child_results_beyond_the_old_capacity() {
     let (_directory, control, root, _gate, _) = setup(0).await;
     let active = root
         .submit(SessionInput::Agent {
@@ -145,7 +270,7 @@ async fn full_parent_queue_retains_the_child_result_until_capacity_returns() {
         .await
         .unwrap();
     root.history().await.unwrap();
-    for index in 0..63 {
+    for index in 0..130 {
         root.submit(format!("queued {index}")).await.unwrap();
     }
     let child = child(&control, &root, None).await;
@@ -156,12 +281,38 @@ async fn full_parent_queue_retains_the_child_result_until_capacity_returns() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(child.snapshot().pending_results, 1);
-    assert_eq!(root.snapshot().queued_turns, 63);
+    assert_eq!(child.snapshot().stats.turns, 1);
+    assert!(root.snapshot().queued_turns >= 130);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let changes = root.changes();
+            let changed = changes.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let Listing::Agent(info) = control
+                .list(
+                    context(&root),
+                    ListArgs {
+                        agent_id: Some(child.id()),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("one agent");
+            };
+            if info.reports_queued == 1 {
+                assert!(!info.processing_report);
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .unwrap();
     active.cancel();
     drain(&control, &root).await;
-    assert_eq!(child.snapshot().pending_results, 0);
-    assert_eq!(root.snapshot().stats.turns, 65);
+    assert_eq!(root.snapshot().stats.turns, 132);
     let history = root.history().await.unwrap();
     assert_eq!(
         history
@@ -220,7 +371,7 @@ async fn messages_use_the_child_fifo_and_never_replace_running_work() {
 }
 
 #[tokio::test]
-async fn closed_parent_retains_results_until_explicit_resume() {
+async fn failed_delivery_remains_in_child_history_without_replaying_on_resume() {
     let (_directory, control, root, gate, _) = setup(0).await;
     root.submit("initial").await.unwrap().wait().await.unwrap();
     let child = child(&control, &root, Some("finish later")).await;
@@ -233,7 +384,7 @@ async fn closed_parent_retains_results_until_explicit_resume() {
             let changed = changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if child.snapshot().pending_results == 1 {
+            if child.snapshot().stats.turns == 1 {
                 break;
             }
             changed.await;
@@ -242,11 +393,28 @@ async fn closed_parent_retains_results_until_explicit_resume() {
     .await
     .unwrap();
     assert_eq!(root.snapshot().stats.turns, 1);
+    assert!(control.drain(&root).await.is_err());
+    assert!(control
+        .list(context(&root), ListArgs { agent_id: None })
+        .await
+        .is_err());
+    control.close(id).await.unwrap();
     let resumed = control.runtime().resume(id).await.unwrap().unwrap();
     resumed.history().await.unwrap();
     drain(&control, &resumed).await;
-    assert_eq!(resumed.snapshot().stats.turns, 2);
-    assert_eq!(child.snapshot().pending_results, 0);
+    assert_eq!(resumed.snapshot().stats.turns, 1);
+    assert_eq!(
+        control
+            .child_session(resumed.identity(), child.id())
+            .unwrap()
+            .history()
+            .await
+            .unwrap()
+            .conversation
+            .turns()
+            .len(),
+        1
+    );
     shutdown(&control, &resumed).await;
 }
 
@@ -315,7 +483,7 @@ async fn shutdown_keeps_queued_child_work_for_restore() {
         .input
         .text()
         .contains("second"));
-    assert_eq!(resumed.snapshot().stats.turns, 3);
+    assert_eq!(resumed.snapshot().stats.turns, 2);
     shutdown(&control, &resumed).await;
 }
 
@@ -349,7 +517,7 @@ async fn remove_rejects_queued_or_undelivered_work() {
 }
 
 #[tokio::test]
-async fn only_root_has_the_four_collaboration_tools() {
+async fn only_root_has_collaboration_and_wait_tools() {
     let (_directory, control, root, _gate, _) = setup(1).await;
     let child = child(&control, &root, None).await;
     let runtime = control.runtime();
@@ -363,7 +531,7 @@ async fn only_root_has_the_four_collaboration_tools() {
     };
     assert_eq!(
         names(root.identity()),
-        ["agent", "message", "list", "remove"]
+        ["wait", "agent", "message", "agent_status", "remove"]
     );
     assert!(names(child.identity()).is_empty());
     assert!(control
@@ -409,7 +577,7 @@ async fn dropping_control_closes_child_actors_and_releases_writers() {
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(restored.snapshot().pending_results, 1);
+    assert_eq!(restored.snapshot().stats.turns, 1);
     restored.close().await.unwrap();
 }
 

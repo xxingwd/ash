@@ -556,7 +556,15 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(names(&requests[1]), names(&requests[2]));
-            for name in ["read", "skill", "agent", "message", "list", "remove"] {
+            for name in [
+                "read",
+                "skill",
+                "agent",
+                "message",
+                "agent_status",
+                "remove",
+                "wait",
+            ] {
                 assert!(
                     requests[1].tools.iter().any(|tool| tool.name == name),
                     "missing {name}"

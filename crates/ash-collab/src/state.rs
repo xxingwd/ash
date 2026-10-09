@@ -10,8 +10,6 @@ pub(crate) use ash_core::CollaborationLifecycle as Lifecycle;
 pub(crate) struct Tree {
     #[serde(skip)]
     pub lifecycle: Lifecycle,
-    #[serde(skip)]
-    pub delivery_error: Option<String>,
     pub nodes: BTreeMap<SessionId, Node>,
 }
 

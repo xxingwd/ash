@@ -178,6 +178,7 @@ impl From<&Turn> for SessionStats {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnResult {
+    Yielded,
     Stopped(StopReason),
     Cancelled,
     Interrupted,

@@ -48,20 +48,12 @@ impl HistoryBlock {
     }
 
     pub(crate) const fn worked(
-        elapsed: String,
+        elapsed: Option<String>,
         stats: TurnStats,
         completed_tool_calls: u64,
     ) -> Self {
         Self::Worked(Worked {
-            elapsed: Some(elapsed),
-            stats,
-            completed_tool_calls,
-        })
-    }
-
-    pub(crate) const fn restored(stats: TurnStats, completed_tool_calls: u64) -> Self {
-        Self::Worked(Worked {
-            elapsed: None,
+            elapsed,
             stats,
             completed_tool_calls,
         })
@@ -267,7 +259,7 @@ mod tests {
             output_tokens: 345,
             generation_ms: 1_500,
         };
-        let buffer = HistoryBlock::worked("2m 05s".to_string(), stats, 2).render(64);
+        let buffer = HistoryBlock::worked(Some("2m 05s".to_string()), stats, 2).render(64);
         let separator = row_text(&buffer, 0);
 
         assert!(separator.starts_with("─ Worked for 2m 05s · 1.2k / 345 · 230/s · 2 tools"));
@@ -279,7 +271,7 @@ mod tests {
             .contains(Modifier::DIM));
         assert_eq!(
             row_text(
-                &HistoryBlock::worked("0s".to_string(), TurnStats::default(), 0).render(10),
+                &HistoryBlock::worked(Some("0s".to_string()), TurnStats::default(), 0).render(10),
                 0
             ),
             "─ Worked f"
