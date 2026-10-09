@@ -900,20 +900,20 @@ async fn deliver_report(
             () = published => {}
         }
     };
-    let parent = runtime.session(root.id);
-    let result = match parent {
-        Some(parent) => tokio::select! {
-            biased;
-            () = root.stop.cancelled() => return,
-            result = parent.submit(SessionInput::ChildResult {
-                agent,
-                result: ash_core::SessionOutput::from_turn(&turn),
-            }) => result.map(|_| ()),
-        },
-        None => Err(ash_core::AshError::Config("parent unavailable".into())),
+    let Some(parent) = runtime.session(root.id) else {
+        return;
     };
-    if let Err(error) = result {
-        root.delivery_failed(error);
+    let result = tokio::select! {
+        biased;
+        () = root.stop.cancelled() => return,
+        result = parent.submit(SessionInput::ChildResult {
+            agent,
+            result: ash_core::SessionOutput::from_turn(&turn),
+        }) => result,
+    };
+    match result {
+        Ok(_) | Err(ash_core::AshError::Session(ash_core::SessionError::Closed)) => {}
+        Err(error) => root.delivery_failed(error),
     }
 }
 

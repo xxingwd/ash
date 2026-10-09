@@ -442,7 +442,7 @@ async fn messages_use_the_child_fifo_and_never_replace_running_work() {
 }
 
 #[tokio::test]
-async fn failed_delivery_remains_in_child_history_without_replaying_on_resume() {
+async fn closed_parent_drops_reports_without_marking_collaboration_unavailable() {
     let (_directory, control, root, gate, _) = setup(0).await;
     root.submit("initial").await.unwrap().wait().await.unwrap();
     let child = child(&control, &root, Some("finish later")).await;
@@ -455,7 +455,9 @@ async fn failed_delivery_remains_in_child_history_without_replaying_on_resume() 
             let changed = changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if child.snapshot().stats.turns == 1 {
+            if child.snapshot().stats.turns == 1
+                && child.snapshot().phase == ash_core::SessionPhase::Idle
+            {
                 break;
             }
             changed.await;
@@ -465,10 +467,14 @@ async fn failed_delivery_remains_in_child_history_without_replaying_on_resume() 
     .unwrap();
     assert_eq!(root.snapshot().stats.turns, 1);
     assert!(control.drain(&root).await.is_err());
+    assert_eq!(
+        control.view(&root).collaboration.unwrap().lifecycle,
+        ash_core::CollaborationLifecycle::Open
+    );
     assert!(control
         .list(context(&root), ListArgs { agent_id: None })
         .await
-        .is_err());
+        .is_ok());
     control.close(id).await.unwrap();
     let resumed = control.runtime().resume(id).await.unwrap().unwrap();
     resumed.history().await.unwrap();
@@ -487,6 +493,26 @@ async fn failed_delivery_remains_in_child_history_without_replaying_on_resume() 
         1
     );
     shutdown(&control, &resumed).await;
+}
+
+#[tokio::test]
+async fn report_persistence_failure_still_marks_collaboration_unavailable() {
+    let (directory, control, root, _, _) = setup(1).await;
+    let child = child(&control, &root, None).await;
+    // The parent's first accepted input must fail to open its journal.
+    std::fs::create_dir(directory.path().join(format!("{}.jsonl", root.id()))).unwrap();
+    let turn = child.submit("finish").await.unwrap().wait().await.unwrap();
+    assert!(matches!(turn.result, ash_core::TurnResult::Stopped(_)));
+    assert_eq!(
+        control.view(&root).collaboration.unwrap().lifecycle,
+        ash_core::CollaborationLifecycle::Unavailable
+    );
+    assert!(control
+        .list(context(&root), ListArgs { agent_id: None })
+        .await
+        .is_err());
+    assert!(control.drain(&root).await.is_err());
+    control.close(root.id()).await.unwrap();
 }
 
 #[tokio::test]

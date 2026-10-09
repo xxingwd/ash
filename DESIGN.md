@@ -429,9 +429,11 @@ journal reader, retry or replay of completed reports. Child execution history an
 inputs remain durable personal history; they do not form a cross-session delivery transaction.
 A crash or closure between the two appends can lose a report. Repeated submissions are independent
 inputs. Restoring an interrupted turn settles its history without sending a synthetic report;
-restored queued inputs execute normally and produce new live reports. Delivery errors remain visible
-in the collaboration directory and are returned by queries and drain, without turning a successful
-child execution into a failed turn. Error publication does not acquire the relationship mutex.
+restored queued inputs execute normally and produce new live reports. Reports to an absent or closed
+parent are dropped without marking collaboration unavailable. Other delivery errors, including
+persistence failures, remain visible in the collaboration directory and are returned by queries and
+drain, without turning a successful child execution into a failed turn. Error publication does not
+acquire the relationship mutex.
 
 `wait {}` is a root-only control tool. Its successful ToolOutput carries an ephemeral typed
 `TurnControl::Yield`; after the entire tool batch is committed, the engine persists
