@@ -154,8 +154,17 @@ SessionIdentity。`history()` 返回同一执行边界的会话历史与快照�
 ### Skills
 
 项目 Skill 使用 `.agents/skills/<name>/SKILL.md`，用户 Skill 使用
-`~/.agents/skills/<name>/SKILL.md`。项目 Skill 优先于同名用户 Skill，更深目录中的项目
-Skill 优先于上层目录中的同名 Skill：
+`~/.agents/skills/<name>/SKILL.md`。发现顺序是内置 Skill、用户 Skill、最近 Git 根到 cwd
+整条祖先链各目录中的项目 Skill；无 Git 根时仅扫描 cwd 的项目 Skill。后加载的同名
+Skill 覆盖先加载的，因而 cwd 优先级最高。每个 Skill 目录只读取一层子目录里的
+`SKILL.md`，不递归发现 Skill，也不读取散落的 `.md` 文件。
+
+内置 `skill-creator` 用于创建或更新可复用 Skill，通过 `include_str!` 随二进制发布，
+按需调用 `skill({"name":"skill-creator"})` 加载正文。它没有磁盘基础目录或资源文件；
+磁盘上的同名 Skill 可以覆盖它。CLI 在启动时发现 Skill，新建或编辑后需重新启动 Ash；
+同一进程中新建、恢复或 fork 会话不刷新目录。
+
+Skill 格式示例：
 
 ```markdown
 ---

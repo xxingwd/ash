@@ -114,7 +114,7 @@ mod tests {
             tools: None,
             model: None,
             instructions: instructions.to_string(),
-            source_path: path.to_path_buf(),
+            source: crate::skill::SkillSource::File(path.to_path_buf()),
         }
     }
 
