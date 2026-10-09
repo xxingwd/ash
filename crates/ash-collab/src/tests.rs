@@ -233,6 +233,77 @@ async fn child_result_automatically_starts_an_idle_parent() {
 }
 
 #[tokio::test]
+async fn failed_child_execution_is_reported_and_parent_can_continue() {
+    struct FailureModel;
+
+    impl ModelClient for FailureModel {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let input = request.context.current().unwrap().0.text();
+            if input == "fail child" {
+                return Ok(Box::pin(futures::stream::iter([Err(
+                    ProtocolError::InvalidRequest("child model failed".into()),
+                )])));
+            }
+            let text = if input.contains("<child_result>") {
+                "parent received the child failure"
+            } else {
+                "parent continued after the child failure"
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text(text.into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+
+    let directory = TempDir::new().unwrap();
+    let runtime = Runtime::new(Arc::new(FailureModel), directory.path(), |config, _| {
+        Agent::new(config.model.clone(), Vec::new()).configure(config)
+    });
+    let control = AgentControl::new(runtime, vec![config()]).unwrap();
+    let root = control.runtime().start(&config()).unwrap();
+    let child = child(&control, &root, None).await;
+
+    let failed = child
+        .submit("fail child")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(
+        failed.result,
+        ash_core::TurnResult::Failed(ref error) if error.contains("child model failed")
+    ));
+
+    drain(&control, &root).await;
+    let history = root.history().await.unwrap();
+    assert_eq!(history.conversation.turns().len(), 1);
+    assert!(history.conversation.turns()[0]
+        .items()
+        .filter_map(ash_core::Item::text)
+        .any(|text| text.contains("parent received the child failure")));
+    let SessionInput::ChildResult { result, .. } = &history.conversation.turns()[0].input else {
+        panic!("parent should receive a child result");
+    };
+    assert_eq!(result.status, ash_core::ExecutionStatus::Failed);
+    assert!(result.text.contains("Agent failed:") && result.text.contains("child model failed"));
+
+    let continued = root
+        .submit("continue after failure")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(continued
+        .items()
+        .filter_map(ash_core::Item::text)
+        .any(|text| text.contains("parent continued after the child failure")));
+    shutdown(&control, &root).await;
+}
+
+#[tokio::test]
 async fn identical_child_reports_are_delivered_as_separate_turns() {
     let (_directory, control, root, _, _) = setup(1).await;
     let child = child(&control, &root, None).await;
