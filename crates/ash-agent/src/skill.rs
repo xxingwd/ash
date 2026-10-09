@@ -47,7 +47,7 @@ pub struct Skill {
 }
 
 impl Skill {
-    /// Discover embedded, user, and repository-root-to-working-directory skills.
+    /// Discover embedded, user, and working-directory skills.
     /// Later scopes override earlier skills with the same name.
     ///
     /// # Errors
@@ -77,9 +77,7 @@ impl Skill {
         if let Some(directory) = user_skills {
             load(directory)?;
         }
-        for directory in crate::repository::project_directories(working_dir) {
-            load(&directory.join(".agents/skills"))?;
-        }
+        load(&working_dir.join(".agents/skills"))?;
         Ok(skills.into_values().collect())
     }
 
@@ -143,6 +141,21 @@ impl Skill {
         let (frontmatter, body) = parse_frontmatter(content)?;
         let metadata: SkillFrontmatter = serde_yaml::from_str(&frontmatter)
             .map_err(|e| ash_core::AshError::Config(format!("invalid skill frontmatter: {e}")))?;
+        if metadata.name.trim().is_empty() {
+            return Err(ash_core::AshError::Config(
+                "skill name must not be empty".into(),
+            ));
+        }
+        if metadata.description.trim().is_empty() {
+            return Err(ash_core::AshError::Config(
+                "skill description must not be empty".into(),
+            ));
+        }
+        if metadata.description.chars().count() > 1024 {
+            return Err(ash_core::AshError::Config(
+                "skill description must not exceed 1024 characters".into(),
+            ));
+        }
         Ok(Self {
             name: metadata.name,
             description: metadata.description,
@@ -404,18 +417,25 @@ mod tests {
     }
 
     #[test]
-    fn user_and_nearer_project_skills_override_the_embedded_creator() {
+    fn user_and_working_directory_skills_override_the_embedded_creator() {
         let root = tempfile::tempdir().unwrap();
         let home_skills = root.path().join("home/.agents/skills");
         let project = root.path().join("project");
         let nested = project.join("src/module");
         std::fs::create_dir_all(&nested).unwrap();
-        // Git worktrees use a .git file rather than a directory.
         std::fs::write(project.join(".git"), "gitdir: elsewhere").unwrap();
+        write_skill(
+            &project.join(".agents/skills"),
+            "skill-creator",
+            "ignored root creator",
+        );
+        write_skill(
+            &project.join("src/.agents/skills"),
+            "skill-creator",
+            "ignored parent creator",
+        );
         for (directory, instructions) in [
             (home_skills.clone(), "user creator"),
-            (project.join(".agents/skills"), "project creator"),
-            (project.join("src/.agents/skills"), "module creator"),
             (nested.join(".agents/skills"), "cwd creator"),
         ] {
             write_skill(&directory, "skill-creator", instructions);
@@ -511,11 +531,11 @@ mod tests {
     }
 
     #[test]
-    fn discovers_user_and_project_skills_with_nearest_project_override() {
+    fn discovers_only_user_and_working_directory_skills() {
         let root = tempfile::tempdir().unwrap();
         let home_skills = root.path().join("home/.agents/skills");
         let project = root.path().join("project");
-        let nested = project.join("src");
+        let nested = project.join("src/module");
         std::fs::create_dir_all(project.join(".git")).unwrap();
         std::fs::create_dir_all(&nested).unwrap();
         write_skill(&home_skills, "review", "user review");
@@ -523,6 +543,11 @@ mod tests {
             &project.join(".agents/skills"),
             "release",
             "project release",
+        );
+        write_skill(
+            &project.join("src/.agents/skills"),
+            "parent",
+            "parent instructions",
         );
         write_skill(&nested.join(".agents/skills"), "review", "project review");
 
@@ -533,9 +558,77 @@ mod tests {
                 .iter()
                 .map(|skill| skill.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["release", "review", "skill-creator"]
+            vec!["review", "skill-creator"]
         );
-        assert_eq!(skills[1].instructions(), "project review");
+        assert_eq!(skills[0].instructions(), "project review");
+    }
+
+    #[test]
+    fn rejects_missing_or_blank_required_metadata() {
+        for metadata in [
+            "description: useful",
+            "name: example",
+            "name: ''\ndescription: useful",
+            "name: '  '\ndescription: useful",
+            "name: example\ndescription: ''",
+            "name: example\ndescription: '  '",
+        ] {
+            let error = Skill::from_markdown(
+                Path::new("example/SKILL.md"),
+                &format!("---\n{metadata}\n---\nInstructions"),
+            )
+            .unwrap_err();
+            assert!(matches!(error, ash_core::AshError::Config(_)), "{metadata}");
+        }
+    }
+
+    #[test]
+    fn limits_description_by_characters_rather_than_bytes() {
+        for (length, accepted) in [(1024, true), (1025, false)] {
+            let content = format!(
+                "---\nname: example\ndescription: {}\n---\nInstructions",
+                "字".repeat(length)
+            );
+            let result = Skill::from_markdown(Path::new("example/SKILL.md"), &content);
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                assert_eq!(result.unwrap().description.chars().count(), length);
+            }
+        }
+    }
+
+    #[test]
+    fn loads_existing_names_without_requiring_directory_match() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "directory-name", "compatible instructions");
+        std::fs::write(
+            root.path().join("directory-name/SKILL.md"),
+            "---\nname: Legacy_Name\ndescription: useful\n---\nInstructions",
+        )
+        .unwrap();
+        let skills = Skill::load_from_dir(root.path()).unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "Legacy_Name");
+        assert!(load_skill(&skills, "Legacy_Name", false)
+            .unwrap()
+            .contains("Instructions"));
+    }
+
+    #[test]
+    fn invalid_disk_skills_do_not_block_discovery_or_override_valid_skills() {
+        let root = tempfile::tempdir().unwrap();
+        let skills_dir = root.path().join(".agents/skills");
+        write_skill(&skills_dir, "skill-creator", "invalid creator");
+        std::fs::write(
+            skills_dir.join("skill-creator/SKILL.md"),
+            "---\nname: skill-creator\ndescription: '  '\n---\ninvalid creator",
+        )
+        .unwrap();
+        write_skill(&skills_dir, "review", "valid review");
+        let skills = Skill::discover_from(root.path(), None).unwrap();
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].instructions(), "valid review");
+        assert!(matches!(skills[1].source, SkillSource::Embedded));
     }
 
     #[test]

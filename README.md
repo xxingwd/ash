@@ -154,10 +154,10 @@ SessionIdentity。`history()` 返回同一执行边界的会话历史与快照�
 ### Skills
 
 项目 Skill 使用 `.agents/skills/<name>/SKILL.md`，用户 Skill 使用
-`~/.agents/skills/<name>/SKILL.md`。发现顺序是内置 Skill、用户 Skill、最近 Git 根到 cwd
-整条祖先链各目录中的项目 Skill；无 Git 根时仅扫描 cwd 的项目 Skill。后加载的同名
-Skill 覆盖先加载的，因而 cwd 优先级最高。每个 Skill 目录只读取一层子目录里的
-`SKILL.md`，不递归发现 Skill，也不读取散落的 `.md` 文件。
+`~/.agents/skills/<name>/SKILL.md`。发现顺序是内置 Skill、home 用户 Skill、cwd 的
+Skill；不扫描父目录或自动定位 Git 根。后加载的同名 Skill 覆盖先加载的，因而 cwd
+优先级最高。每个 Skill 目录只读取一层子目录里的 `SKILL.md`，不递归发现 Skill，
+也不读取散落的 `.md` 文件。
 
 内置 `skill-creator` 用于创建或更新可复用 Skill，通过 `include_str!` 随二进制发布，
 按需调用 `skill({"name":"skill-creator"})` 加载正文。它没有磁盘基础目录或资源文件；
@@ -176,6 +176,9 @@ tools:
 ---
 Review the relevant code and report concrete findings.
 ```
+
+`name` 和 `description` 必填且不能全为空白，`description` 最多 1024 个字符。
+无效的磁盘 Skill 会告警并跳过，不阻断其他 Skill 的发现。
 
 使用 `--skill review` 会在启动时加载完整 Skill 指令，并保留可选的模型覆盖行为。
 Skill 的 `tools` 现在是对角色初始工具集的追加，不再限制已有工具；省略或空列表不增加工具，

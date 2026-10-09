@@ -134,9 +134,11 @@ through the current `skill` tool. Explicit startup skills are installed from the
 configuration. Environment and repository rules are reloaded during initialization.
 
 The CLI discovers skills once at startup: embedded definitions, `~/.agents/skills`, then
-`.agents/skills` in each directory from the nearest Git root to cwd. Without a Git root, only cwd
-contributes project skills. Later definitions override earlier skills with the same name; each
-location scans only immediate child directories containing `SKILL.md`. The initializer reuses this
+`cwd/.agents/skills`. Skill discovery does not walk ancestors or locate a Git root. Later definitions
+override earlier skills with the same name; each location scans only immediate child directories
+containing `SKILL.md`. Names and descriptions must be nonblank, and descriptions must not exceed
+1024 Unicode characters. Invalid disk skills are warned about and skipped; compatible names remain
+usable without enforcing spelling or directory-name equality. The initializer reuses this
 catalog for roots, children, resumed and forked sessions. Adding or editing a skill requires restarting
 the CLI. The single-file `skill-creator` is embedded with `include_str!`, so it needs no installation,
 extraction or dependency. Skill sources distinguish embedded content from filesystem paths; only

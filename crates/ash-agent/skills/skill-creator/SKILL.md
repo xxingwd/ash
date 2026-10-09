@@ -8,12 +8,12 @@ Use this skill when the user asks to create or update a reusable skill. Follow t
 
 ## Choose a location
 
-- Project or module: `<directory>/.agents/skills/<name>/SKILL.md`, where the directory is the project root or an ancestor of the working directory up to that root, including the working directory itself.
+- Current working directory: `<cwd>/.agents/skills/<name>/SKILL.md`.
 - Across projects: `~/.agents/skills/<name>/SKILL.md`.
 
-Ash discovers embedded skills, then user skills, then project directories from the nearest Git root to the working directory. A deeper directory overrides an earlier skill with the same name. Without a Git root, only the working directory contributes project skills. Each skills directory is scanned one level deep for `<name>/SKILL.md`; loose Markdown files are ignored.
+Ash discovers embedded skills, then user skills, then skills in the current working directory. Later definitions override earlier skills with the same name. Parent directories are not scanned. Each skills directory is scanned one level deep for `<name>/SKILL.md`; loose Markdown files are ignored.
 
-Inspect an existing destination before updating it. Prefer project scope for repository-specific workflows and user scope only when requested. This embedded skill has no filesystem base directory; resolve output paths from the actual project or working directory.
+Inspect an existing destination before updating it. Prefer the current working directory for repository-specific workflows and user scope only when requested. This embedded skill has no filesystem base directory; resolve output paths from the actual working directory or user home.
 
 ## Write the skill
 
