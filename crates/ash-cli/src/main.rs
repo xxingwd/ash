@@ -1,5 +1,4 @@
 mod input_history;
-mod models;
 mod modes;
 
 use clap::{Parser, Subcommand};

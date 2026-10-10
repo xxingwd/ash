@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct WaitArgs {}
+pub struct WaitArgs {
+    pub agents: Option<Vec<String>>,
+}
 
 fn default_profile() -> String {
     "default".into()
@@ -25,7 +27,7 @@ pub struct AgentArgs {
 #[serde(deny_unknown_fields)]
 pub struct MessageArgs {
     pub agent_id: SessionId,
-    pub message: String,
+    pub message: ash_core::Input,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -67,15 +69,12 @@ impl From<ash_core::SessionPhase> for AgentState {
 
 #[derive(Debug, Serialize)]
 pub struct AgentInfo {
-    #[serde(skip)]
     pub id: SessionId,
     pub agent: String,
     pub parent: Option<String>,
     pub profile: String,
     pub state: AgentState,
     pub queued: usize,
-    pub reports_queued: usize,
-    pub processing_report: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,7 +89,7 @@ pub struct CreatedAgent {
 #[derive(Debug, Serialize)]
 pub struct MessageAccepted {
     pub agent: String,
-    pub input_id: ash_core::TurnId,
+    pub accepted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,4 +106,20 @@ pub enum Listing {
         parent: Option<String>,
         agents: Vec<AgentInfo>,
     },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    Received,
+    NoMessages,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentWaitResult {
+    pub id: SessionId,
+    pub agent: String,
+    pub state: AgentState,
+    pub last_result: Option<ash_core::ExecutionStatus>,
+    pub message_status: MessageStatus,
 }

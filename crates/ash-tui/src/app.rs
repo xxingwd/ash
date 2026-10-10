@@ -6,7 +6,6 @@ use std::{
 };
 
 use ash_agent::Session;
-use ash_collab::AgentControl;
 use ash_core::{
     AshError, CollaborationLifecycle, Conversation, SessionEvent, SessionHistory, SessionId,
     SessionPhase, SessionView, TurnId,
@@ -18,10 +17,7 @@ use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use tokio::time::Instant;
 
 use crate::{
-    host::{
-        Action, ActionResult, InputRecorder, ModelCatalog, Operation, SessionHost, UiEvent,
-        ViewSource,
-    },
+    host::{Action, ActionResult, InputRecorder, Operation, SessionHost, UiEvent, ViewSource},
     inline::{BlockStore, RenderPlan, StatusState, TerminalUi},
     input::InputState,
     menu::ComposerMenuState,
@@ -130,32 +126,25 @@ enum LoopAction {
 
 struct PendingSubmission {
     input: String,
-    policy: SubmissionPolicy,
-    result: BoxFuture<'static, Result<TurnId, AshError>>,
+    result: BoxFuture<'static, Result<(), AshError>>,
 }
 
 impl PendingSubmission {
-    fn send(session: &Session, input: String, policy: SubmissionPolicy) -> Self {
+    fn send(session: &Session, input: String) -> Self {
         let session = session.clone();
         let submitted = input.clone();
         Self {
             input,
-            policy,
-            result: Box::pin(async move {
-                session
-                    .submit(submitted)
-                    .await
-                    .map(|submission| submission.id())
-            }),
+            result: Box::pin(async move { session.submit(submitted).await.map(|_| ()) }),
         }
     }
 
-    async fn wait(&mut self) -> Result<TurnId, AshError> {
+    async fn wait(&mut self) -> Result<(), AshError> {
         (&mut self.result).await
     }
 }
 
-async fn submission_result(submission: &mut Option<PendingSubmission>) -> Result<TurnId, AshError> {
+async fn submission_result(submission: &mut Option<PendingSubmission>) -> Result<(), AshError> {
     match submission {
         Some(submission) => submission.wait().await,
         None => std::future::pending().await,
@@ -402,6 +391,7 @@ impl AppState {
         plan
     }
 
+    #[cfg(test)]
     fn queue_input(&mut self, turn_id: TurnId, input: String) {
         self.inputs.insert(turn_id, input);
     }
@@ -515,11 +505,11 @@ impl App {
     pub async fn run(
         mut self,
         session: Session,
-        control: AgentControl,
-        models: Arc<dyn ModelCatalog>,
+        app: Arc<ash_app::App>,
+        project: ash_app::Project,
         record_input: InputRecorder,
     ) -> anyhow::Result<()> {
-        let mut host = SessionHost::new(session, control, models);
+        let mut host = SessionHost::new(session, app, project);
         let result = self.run_terminal(&mut host, record_input).await;
         host.finish(result).await
     }
@@ -537,7 +527,8 @@ impl App {
             std::mem::take(&mut self.working_dir),
         );
         state.provider = std::mem::take(&mut self.provider);
-        let mut events = host.session().events();
+        let observed = host.session().observe().await?;
+        let mut events = observed.events;
         let mut events_open = true;
         let mut recovering = false;
         let mut commands = VecDeque::<Action>::new();
@@ -545,7 +536,7 @@ impl App {
         let mut keys = EventStream::new();
         let mut refresh = RefreshSchedule::default();
         let result = async {
-        let history = host.session().history().await?;
+        let history = observed.history;
         let initial = state.change_conversation(
             host.view_source(),
             history.conversation.clone(),
@@ -625,15 +616,6 @@ impl App {
                             state.protocol = model.protocol;
                             let recovery = state.recover_history(*history);
                             state.apply(&mut terminal, recovery)?;
-                        }
-                        Some(Ok(ActionResult::Rejected { session, error })) => {
-                            host.retire(session);
-                            handle_ui_event(&mut state, &mut terminal, UiEvent::CommandFailed(error.to_string()))?;
-                        }
-                        Some(Ok(ActionResult::Closed { session_id, result })) => {
-                            if let Some(warning) = host.finish_close(session_id, result) {
-                                handle_ui_event(&mut state, &mut terminal, UiEvent::Warning(warning))?;
-                            }
                         }
                         Some(Ok(ActionResult::Recovered { session_id, history })) => {
                             if state.session_id() != Some(session_id) { continue; }
@@ -1269,8 +1251,8 @@ async fn submit_input(
     }
 
     match (policy, parsed) {
-        (policy, ParsedInput::Message) => {
-            state.submission = Some(PendingSubmission::send(session, input, policy));
+        (_, ParsedInput::Message) => {
+            state.submission = Some(PendingSubmission::send(session, input));
             state.apply(terminal, RenderPlan::Redraw)?;
             Ok(LoopAction::Continue)
         }
@@ -1287,33 +1269,16 @@ async fn submit_input(
 
 fn finish_submission(
     state: &mut AppState,
-    result: Result<TurnId, AshError>,
+    result: Result<(), AshError>,
 ) -> (RenderPlan, LoopAction) {
-    let Some(PendingSubmission { input, policy, .. }) = state.submission.take() else {
+    let Some(PendingSubmission { input, .. }) = state.submission.take() else {
         return (RenderPlan::None, LoopAction::Continue);
     };
     match result {
-        Ok(turn_id) => {
+        Ok(()) => {
             state.refresh_view();
-            let settled = state
-                .conversation
-                .turns()
-                .iter()
-                .any(|turn| turn.id == turn_id);
-            if !settled {
-                state.queue_input(turn_id, input.clone());
-            }
-            let (effect, action) = match policy {
-                SubmissionPolicy::Start if !settled && state.displayed_turn_id().is_none() => {
-                    let effect = state.commit_input(turn_id, &input);
-                    (effect, LoopAction::ResetTimers)
-                }
-                SubmissionPolicy::Start | SubmissionPolicy::Queue => {
-                    (RenderPlan::Redraw, LoopAction::Continue)
-                }
-            };
             state.input.record_submission(&input);
-            (effect, action)
+            (RenderPlan::Redraw, LoopAction::Continue)
         }
         Err(error) => {
             if state.input.is_empty() {
@@ -1479,7 +1444,7 @@ mod tests {
             last_turn: None,
             queued_turns: 0,
             current_input: None,
-            queued_reports: Default::default(),
+
             last_result: None,
             phase: ash_core::SessionPhase::Idle,
             context: None,
@@ -1689,10 +1654,9 @@ mod tests {
         });
         assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Queue));
         state.submission = Some(PendingSubmission {
-            policy: SubmissionPolicy::Queue,
             ..pending_submission("next")
         });
-        finish_submission(&mut state, Ok(TurnId::new()));
+        finish_submission(&mut state, Ok(()));
         assert_eq!(state.displayed_turn_id(), None);
         assert!(state.blocks.pending().is_empty());
     }
@@ -2372,7 +2336,6 @@ mod tests {
         state.finish_turn(next);
 
         state.submission = Some(PendingSubmission {
-            policy: SubmissionPolicy::Queue,
             ..pending_submission("follow up")
         });
         assert!(!state.should_notify_completion(&event));
@@ -2692,7 +2655,6 @@ mod tests {
     fn pending_submission(input: &str) -> PendingSubmission {
         PendingSubmission {
             input: input.into(),
-            policy: SubmissionPolicy::Start,
             result: Box::pin(std::future::pending()),
         }
     }
@@ -2703,10 +2665,20 @@ mod tests {
         state.submission = Some(pending_submission("submitted"));
         state.input.set_text("next draft");
         let turn_id = TurnId::new();
-        let (_, action) = finish_submission(&mut state, Ok(turn_id));
-        assert_eq!(action, LoopAction::ResetTimers);
+        let (_, action) = finish_submission(&mut state, Ok(()));
+        assert_eq!(action, LoopAction::Continue);
         assert_eq!(state.input.text(), "next draft");
-        assert_eq!(state.input(turn_id), Some("submitted"));
+        assert_eq!(state.displayed_turn_id(), None);
+        assert!(state.blocks.pending().is_empty());
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id,
+                input: Arc::new("submitted".into()),
+            },
+        );
+        assert_eq!(state.displayed_turn_id(), Some(turn_id));
+        assert!(!state.blocks.pending().is_empty());
         assert!(state.submission.is_none());
     }
 
@@ -2734,12 +2706,12 @@ mod tests {
             }
             state.input.set_text("next draft");
             let blocks = state.blocks.pending().len();
-            let (_, action) = finish_submission(&mut state, Ok(id));
+            let (_, action) = finish_submission(&mut state, Ok(()));
             assert_eq!(action, LoopAction::Continue);
             assert_eq!(state.blocks.pending().len(), blocks);
             assert_eq!(state.input.text(), "next draft");
             assert_eq!(state.displayed_turn_id(), (!finished).then_some(id));
-            assert_eq!(state.input(id), (!finished).then_some("submitted"));
+            assert_eq!(state.input(id), None);
         }
     }
 

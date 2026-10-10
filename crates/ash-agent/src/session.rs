@@ -1,12 +1,13 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, RwLock, Weak},
 };
 
 use ash_core::{
-    AcceptedInput, AshError, CancellationToken, ContextUsage, Conversation, Input, SessionError,
-    SessionEvent, SessionHistory, SessionId, SessionIdentity, SessionInput, SessionPhase,
-    SessionSnapshot, SessionStats, Step, Turn, TurnActivity, TurnId, TurnResult, TurnStats,
+    AcceptedInput, AcceptedMessage, AshError, CancellationToken, ContextUsage, Conversation, Input,
+    MessageId, SessionError, SessionEvent, SessionHistory, SessionId, SessionIdentity,
+    SessionInput, SessionPhase, SessionSnapshot, SessionStats, Step, SubmissionId, ToolOutput,
+    Turn, TurnActivity, TurnId, TurnResult, TurnStats,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio_stream::wrappers::BroadcastStream;
@@ -52,9 +53,15 @@ impl WeakSession {
 }
 
 pub struct Submission {
-    id: TurnId,
+    id: MessageId,
     cancellation: CancellationToken,
     completion: oneshot::Receiver<Result<Arc<Turn>, AshError>>,
+}
+
+/// History and a subscription captured at the same actor command boundary.
+pub struct SessionObservation {
+    pub history: SessionHistory,
+    pub events: BroadcastStream<SessionEvent>,
 }
 
 pub struct ForkedSession {
@@ -131,20 +138,12 @@ enum Shutdown {
     Closing(oneshot::Sender<Result<(), AshError>>),
 }
 
-struct QueuedTurn {
-    accepted: AcceptedInput,
+struct QueuedMessage {
+    accepted: AcceptedMessage,
+    legacy_turn: Option<TurnId>,
+    order: usize,
     cancellation: CancellationToken,
     completion: Option<TurnReply>,
-}
-
-fn queued_reports(queue: &VecDeque<QueuedTurn>) -> std::collections::BTreeMap<String, usize> {
-    let mut reports = std::collections::BTreeMap::new();
-    for turn in queue {
-        if let SessionInput::ChildResult { agent, .. } = &turn.accepted.input {
-            *reports.entry(agent.clone()).or_default() += 1;
-        }
-    }
-    reports
 }
 
 enum Command {
@@ -158,9 +157,14 @@ enum Command {
         reply: oneshot::Sender<Result<(), AshError>>,
     },
     Submit {
-        turn: QueuedTurn,
-        reply: oneshot::Sender<Result<(), AshError>>,
+        turn: QueuedMessage,
+        reply: oneshot::Sender<Result<MessageId, AshError>>,
     },
+    Drain {
+        targets: Vec<SessionId>,
+        reply: oneshot::Sender<Result<ToolOutput, AshError>>,
+    },
+    Observe(oneshot::Sender<Result<SessionObservation, AshError>>),
     History(oneshot::Sender<Result<SessionHistory, AshError>>),
     Undo(oneshot::Sender<Result<Option<ForkPlan>, AshError>>),
     Fork {
@@ -204,6 +208,7 @@ impl Session {
         let actor_snapshot = Arc::clone(&snapshot);
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (actor_events, events) = broadcast::channel(256);
+        state.events = Some(actor_events.clone());
         let changes = Arc::clone(&state.changes);
         let actor_changes = Arc::clone(&changes);
         let runtime = state.runtime.clone();
@@ -294,12 +299,18 @@ impl Session {
         if input.is_empty() {
             return Err(AshError::Config(EMPTY_INPUT_ERROR.into()));
         }
-        let id = TurnId::new();
+        let id = MessageId::new();
         let cancellation = CancellationToken::new();
         let (completion_tx, completion) = oneshot::channel();
         self.ask(|reply| Command::Submit {
-            turn: QueuedTurn {
-                accepted: AcceptedInput { id, input },
+            turn: QueuedMessage {
+                accepted: AcceptedMessage {
+                    id,
+                    message: input,
+                    submission_id: None,
+                },
+                legacy_turn: None,
+                order: 0,
                 cancellation: cancellation.clone(),
                 completion: Some(completion_tx),
             },
@@ -311,6 +322,44 @@ impl Session {
             cancellation,
             completion,
         })
+    }
+
+    /// Durable idempotent acceptance. Retries return the same message identity.
+    pub async fn submit_once(
+        &self,
+        key: SubmissionId,
+        input: impl Into<SessionInput>,
+    ) -> Result<MessageId, AshError> {
+        let message = input.into();
+        if key.0.trim().is_empty() || message.is_empty() {
+            return Err(AshError::Config(
+                "submission id and message must be nonempty".into(),
+            ));
+        }
+        self.ask(|reply| Command::Submit {
+            turn: QueuedMessage {
+                accepted: AcceptedMessage {
+                    id: MessageId::new(),
+                    message,
+                    submission_id: Some(key),
+                },
+                legacy_turn: None,
+                order: 0,
+                cancellation: CancellationToken::new(),
+                completion: None,
+            },
+            reply,
+        })
+        .await
+    }
+
+    /// Reserve matching pending messages for the running tool batch. Commit confirms consumption.
+    pub async fn take_messages(&self, targets: Vec<SessionId>) -> Result<ToolOutput, AshError> {
+        self.ask(|reply| Command::Drain { targets, reply }).await
+    }
+
+    pub async fn observe(&self) -> Result<SessionObservation, AshError> {
+        self.ask(Command::Observe).await
     }
 
     /// Business wake-up only. Display clients use `events()` and `snapshot()`.
@@ -397,7 +446,7 @@ impl Session {
 
 impl Submission {
     #[must_use]
-    pub const fn id(&self) -> TurnId {
+    pub const fn id(&self) -> MessageId {
         self.id
     }
 
@@ -449,15 +498,6 @@ async fn run_session(
             None => {}
         }
         if let Some(turn) = queue.pop_front() {
-            state.update_snapshot(|snapshot| {
-                snapshot.queued_turns = queue.len();
-                snapshot.queued_reports = queued_reports(&queue);
-                snapshot.current_input = Some(Arc::new(turn.accepted.clone()));
-                snapshot.phase = SessionPhase::Running {
-                    turn_id: turn.accepted.id,
-                    activity: TurnActivity::default(),
-                };
-            });
             run_queued_turn(&mut state, turn, &mut queue, &mut commands, events).await;
             continue;
         }
@@ -471,26 +511,43 @@ async fn run_session(
 
 async fn run_queued_turn(
     state: &mut SessionActorState,
-    queued: QueuedTurn,
-    queue: &mut VecDeque<QueuedTurn>,
+    queued: QueuedMessage,
+    queue: &mut VecDeque<QueuedMessage>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &broadcast::Sender<SessionEvent>,
 ) {
-    let QueuedTurn {
+    let QueuedMessage {
         accepted,
         cancellation,
         completion,
+        legacy_turn,
+        order: _,
     } = queued;
-    let id = accepted.id;
-    let input = accepted.input.clone();
-    if let Err(error) = state
-        .writer()
-        .start(TurnStart {
+    let id = legacy_turn.unwrap_or_default();
+    let input = accepted.message.clone();
+    state.update_snapshot(|snapshot| {
+        snapshot.queued_turns = queue.len();
+        snapshot.current_input = Some(Arc::new(AcceptedInput {
             id,
             input: input.clone(),
-        })
-        .await
-    {
+        }));
+        snapshot.phase = SessionPhase::Running {
+            turn_id: id,
+            activity: TurnActivity::default(),
+        };
+    });
+    let started = if legacy_turn.is_some() {
+        state
+            .writer()
+            .start(TurnStart {
+                id,
+                input: input.clone(),
+            })
+            .await
+    } else {
+        state.writer().start_message(id, &accepted).await
+    };
+    if let Err(error) = started {
         state.fail();
         state.update_snapshot(|snapshot| snapshot.queued_turns += 1);
         if let Some(completion) = completion {
@@ -502,7 +559,7 @@ async fn run_queued_turn(
         events,
         SessionEvent::Started {
             turn_id: id,
-            input: Arc::new(accepted.input),
+            input: Arc::new(accepted.message),
         },
     );
     let (live_tx, mut live_rx) = mpsc::channel(64);
@@ -549,6 +606,7 @@ async fn run_queued_turn(
                     .await
                 {
                     Ok(()) => {
+                        state.rollback_messages(queue);
                         state.emit(
                             events,
                             SessionEvent::StepCommitted {
@@ -598,6 +656,7 @@ async fn run_queued_turn(
         dispatch(command, state, queue, Some(&cancellation)).await;
     }
 
+    state.rollback_messages(queue);
     let result = if let Some(error) = commit_error {
         state.fail();
         state.emit(
@@ -651,12 +710,12 @@ async fn commit_outcome(
 async fn dispatch_idle(
     command: Command,
     state: &mut SessionActorState,
-    queue: &mut VecDeque<QueuedTurn>,
+    queue: &mut VecDeque<QueuedMessage>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) {
     let Command::Compact {
         cancellation,
-        mut reply,
+        reply,
     } = command
     else {
         dispatch(command, state, queue, None).await;
@@ -682,7 +741,6 @@ async fn dispatch_idle(
         tokio::select! {
             biased;
             outcome = &mut operation => break outcome,
-            () = reply.closed(), if !cancellation.is_cancelled() => cancellation.cancel(),
             command = commands.recv(), if state.shutdown.is_none() => {
                 match command {
                     Some(command) => dispatch(command, state, queue, Some(&cancellation)).await,
@@ -702,7 +760,7 @@ async fn dispatch_idle(
 async fn dispatch(
     command: Command,
     state: &mut SessionActorState,
-    queue: &mut VecDeque<QueuedTurn>,
+    queue: &mut VecDeque<QueuedMessage>,
     cancellation: Option<&CancellationToken>,
 ) {
     dispatch_command(command, state, queue, cancellation).await;
@@ -717,7 +775,7 @@ async fn dispatch(
 async fn dispatch_command(
     command: Command,
     state: &mut SessionActorState,
-    queue: &mut VecDeque<QueuedTurn>,
+    queue: &mut VecDeque<QueuedMessage>,
     cancellation: Option<&CancellationToken>,
 ) {
     let busy = cancellation.is_some();
@@ -765,6 +823,56 @@ async fn dispatch_command(
         Command::Submit { turn, reply } => {
             accept_input(state, queue, cancellation, turn, reply).await;
         }
+        Command::Drain { targets, reply } => {
+            let result = if !busy || cancellation.is_some_and(CancellationToken::is_cancelled) {
+                Err(SessionError::Busy.into())
+            } else {
+                let receipt = MessageId::new();
+                let (taken, remaining): (VecDeque<_>, VecDeque<_>) =
+                    queue.drain(..).partition(|entry| {
+                        entry
+                            .accepted
+                            .message
+                            .sender_id()
+                            .is_some_and(|id| targets.contains(&id))
+                    });
+                *queue = remaining;
+                let output = ToolOutput {
+                    messages: taken
+                        .iter()
+                        .map(|entry| entry.accepted.message.clone())
+                        .collect(),
+                    inbox_receipt: Some(receipt),
+                    ..Default::default()
+                };
+                state
+                    .pending_messages
+                    .insert(receipt, taken.into_iter().collect());
+                state.update_snapshot(|snapshot| snapshot.queued_turns = queue.len());
+                Ok(output)
+            };
+            let _ = reply.send(result);
+        }
+        Command::Observe(reply) => {
+            let result = state
+                .events
+                .as_ref()
+                .map(|events| SessionObservation {
+                    events: BroadcastStream::new(events.subscribe()),
+                    history: SessionHistory {
+                        conversation: state.conversation.clone(),
+                        snapshot: state.snapshot(),
+                        active: state.snapshot().current_input.clone().map(|input| {
+                            ash_core::ActiveTurn {
+                                input,
+                                steps: state.active_steps.clone(),
+                            }
+                        }),
+                    },
+                })
+                .ok_or_else(closed);
+            let _ = reply.send(result);
+        }
         Command::History(reply) => {
             let _ =
                 reply.send(Ok(SessionHistory {
@@ -790,25 +898,41 @@ async fn dispatch_command(
 
 async fn accept_input(
     state: &mut SessionActorState,
-    queue: &mut VecDeque<QueuedTurn>,
+    queue: &mut VecDeque<QueuedMessage>,
     cancellation: Option<&CancellationToken>,
-    turn: QueuedTurn,
-    reply: oneshot::Sender<Result<(), AshError>>,
+    mut turn: QueuedMessage,
+    reply: oneshot::Sender<Result<MessageId, AshError>>,
 ) {
-    match state.writer().accept(turn.accepted.clone()).await {
+    if let Some(key) = &turn.accepted.submission_id {
+        if let Some(previous) = state.submissions.get(key) {
+            let result = if previous.message == turn.accepted.message {
+                Ok(previous.id)
+            } else {
+                Err(SessionError::SubmissionConflict.into())
+            };
+            let _ = reply.send(result);
+            return;
+        }
+    }
+    match state.writer().accept_message(turn.accepted.clone()).await {
         Ok(()) => {
             let title = state.snapshot().title.clone().or_else(|| {
                 Some(crate::jsonl::input_title(&Input::user(
-                    turn.accepted.input.text(),
+                    turn.accepted.message.text(),
                 )))
             });
+            let id = turn.accepted.id;
+            if let Some(key) = &turn.accepted.submission_id {
+                state.submissions.insert(key.clone(), turn.accepted.clone());
+            }
+            turn.order = state.next_message_order;
+            state.next_message_order += 1;
             queue.push_back(turn);
             state.update_snapshot(|snapshot| {
                 snapshot.title = title;
                 snapshot.queued_turns = queue.len();
-                snapshot.queued_reports = queued_reports(queue);
             });
-            let _ = reply.send(Ok(()));
+            let _ = reply.send(Ok(id));
         }
         Err(error) => {
             state.fail();
@@ -904,7 +1028,11 @@ pub(crate) struct SessionActorState {
     conversation: Conversation,
     active_steps: Vec<Arc<Step>>,
     writer: Option<SessionWriter>,
-    restored_queue: VecDeque<QueuedTurn>,
+    restored_queue: VecDeque<QueuedMessage>,
+    pending_messages: HashMap<MessageId, Vec<QueuedMessage>>,
+    submissions: HashMap<SubmissionId, AcceptedMessage>,
+    next_message_order: usize,
+    events: Option<broadcast::Sender<SessionEvent>>,
     changes: Arc<Notify>,
     shutdown: Option<Shutdown>,
 }
@@ -1008,13 +1136,16 @@ impl SessionActorState {
                 last_turn: None,
                 queued_turns: 0,
                 current_input: None,
-                queued_reports: Default::default(),
                 last_result: None,
                 phase: SessionPhase::Idle,
                 context: None,
             }))),
             writer: None,
             restored_queue: VecDeque::new(),
+            pending_messages: HashMap::new(),
+            submissions: HashMap::new(),
+            next_message_order: 0,
+            events: None,
             changes: Arc::new(Notify::new()),
             shutdown: None,
         }
@@ -1037,16 +1168,20 @@ impl SessionActorState {
             .session
             .queue
             .into_iter()
-            .map(|accepted| QueuedTurn {
-                accepted,
+            .enumerate()
+            .map(|(order, stored)| QueuedMessage {
+                accepted: stored.accepted,
+                legacy_turn: stored.legacy_turn,
+                order,
                 completion: None,
                 cancellation: CancellationToken::new(),
             })
             .collect();
         state.update_snapshot(|snapshot| {
             snapshot.queued_turns = state.restored_queue.len();
-            snapshot.queued_reports = queued_reports(&state.restored_queue);
         });
+        state.next_message_order = state.restored_queue.len();
+        state.submissions = opened.session.submissions;
         state.writer = Some(opened.writer);
         Ok(state)
     }
@@ -1089,10 +1224,62 @@ impl SessionActorState {
     async fn commit_step(&mut self, step: Arc<Step>) -> Result<(), AshError> {
         let mut candidate = self.agent.clone();
         candidate.apply_step(&step)?;
-        self.writer().commit_step(Arc::clone(&step)).await?;
+        let mut consumed = Vec::new();
+        let mut receipts = Vec::new();
+        for output in step
+            .tool_calls()
+            .filter_map(|call| call.result.as_ref().ok())
+        {
+            if let Some(receipt) = output.inbox_receipt {
+                if receipts.contains(&receipt) {
+                    return Err(AshError::Config("duplicate inbox receipt".into()));
+                }
+                let batch = self
+                    .pending_messages
+                    .get(&receipt)
+                    .ok_or_else(|| AshError::Config("unknown inbox receipt".into()))?;
+                if !batch
+                    .iter()
+                    .map(|entry| &entry.accepted.message)
+                    .eq(output.messages.iter())
+                {
+                    return Err(AshError::Config(
+                        "tool result changed reserved inbox messages".into(),
+                    ));
+                }
+                consumed.extend(batch.iter().map(|entry| entry.accepted.id));
+                receipts.push(receipt);
+            } else if !output.messages.is_empty() {
+                return Err(AshError::Config(
+                    "received messages require an inbox reservation".into(),
+                ));
+            }
+        }
+        self.writer()
+            .commit_inbox_step(Arc::clone(&step), consumed)
+            .await?;
+        for receipt in receipts {
+            if let Some(batch) = self.pending_messages.remove(&receipt) {
+                for entry in batch {
+                    if let Some(reply) = entry.completion {
+                        let _ = reply.send(Err(SessionError::MessageConsumed.into()));
+                    }
+                }
+            }
+        }
         self.active_steps.push(step);
         self.agent = candidate;
         Ok(())
+    }
+
+    fn rollback_messages(&mut self, queue: &mut VecDeque<QueuedMessage>) {
+        let mut restored = queue
+            .drain(..)
+            .chain(self.pending_messages.drain().flat_map(|(_, batch)| batch))
+            .collect::<Vec<_>>();
+        restored.sort_by_key(|entry| entry.order);
+        *queue = restored.into();
+        self.update_snapshot(|snapshot| snapshot.queued_turns = queue.len());
     }
 
     async fn finish_compaction(
@@ -2039,14 +2226,13 @@ mod tests {
         let identity = SessionIdentity::root(SessionId::new()).child();
         let child = runtime.start_at(&agent().config(), identity).unwrap();
         let submission = child.submit("task").await.unwrap();
-        let turn_id = submission.id();
         let (completed_identity, completed_turn) =
             tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
                 .await
                 .unwrap()
                 .unwrap();
         assert_eq!(completed_identity, identity);
-        assert_eq!(completed_turn.id, turn_id);
+        let turn_id = completed_turn.id;
         assert_eq!(completed_turn.visible_text().as_deref(), Some("report"));
         let snapshot = child.snapshot();
         assert!(
@@ -2470,6 +2656,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_compaction_survives_caller_disconnect_until_explicit_cancellation() {
+        let directory = TempDir::new().unwrap();
+        let runtime = runtime(Arc::new(PendingModel), &directory);
+        let mut state = SessionActorState::new(agent(), runtime);
+        state.conversation.push(
+            Arc::new(Turn {
+                id: TurnId::new(),
+                input: "history".into(),
+                steps: Vec::new(),
+                result: TurnResult::Stopped(StopReason::EndTurn),
+                stats: Default::default(),
+            }),
+            None,
+        );
+        let session = Session::spawn(state);
+        let running = session.clone();
+        let caller = tokio::spawn(async move { running.compact(CancellationToken::new()).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while session.snapshot().phase != SessionPhase::Compacting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        caller.abort();
+        let _ = caller.await;
+        let history = session.history().await.unwrap();
+        assert_eq!(history.snapshot.phase, SessionPhase::Compacting);
+        assert_eq!(history.conversation.turns().len(), 1);
+        session.cancel_current().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if session.history().await.unwrap().snapshot.phase == SessionPhase::Idle {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn manual_compaction_serves_history_and_can_be_cancelled_or_closed() {
         for close in [false, true] {
             let directory = TempDir::new().unwrap();
@@ -2549,7 +2779,7 @@ mod tests {
         .await
         .unwrap();
         let active = history.active.unwrap();
-        assert_eq!(active.input.id, submission.id());
+        assert_eq!(active.input.input.text(), "task");
         assert_eq!(
             active.steps[0]
                 .tool_calls()
@@ -2967,15 +3197,18 @@ mod tests {
             .turns()
             .is_empty());
         assert_eq!(session.snapshot().queued_turns, 1);
-        assert!(
-            matches!(session.snapshot().phase, SessionPhase::Running { turn_id, .. } if turn_id == first.id())
-        );
+        assert!(matches!(
+            session.snapshot().phase,
+            SessionPhase::Running { .. }
+        ));
         assert!(matches!(
             session.undo().await,
             Err(AshError::Session(SessionError::Busy))
         ));
         assert!(matches!(
-            session.fork_at(first.id()).await,
+            session
+                .fork_at(session.snapshot().phase.current_turn().unwrap().0)
+                .await,
             Err(AshError::Session(SessionError::Busy))
         ));
         assert!(matches!(
@@ -3046,7 +3279,10 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["type"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(types, ["init", "input_accepted", "turn_start", "turn_step"]);
+        assert_eq!(
+            types,
+            ["init", "message_accepted", "message_start", "inbox_step"]
+        );
 
         handle.cancel();
         let turn = handle.wait().await.unwrap();
@@ -3065,5 +3301,400 @@ mod tests {
                 ["type"],
             "turn_end"
         );
+    }
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+    use ash_core::{
+        AgentSender, Content, Item, ModelClient, ModelEvent, ModelRequest, ModelStream,
+        ProtocolError, StopReason, ToolCall, ToolCallId,
+    };
+
+    struct Model;
+    impl ModelClient for Model {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text("done".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+
+    fn runtime(directory: &std::path::Path) -> Runtime {
+        Runtime::new(Arc::new(Model), directory, |config, _| {
+            Agent::new(config.model.clone(), Vec::new()).configure(config)
+        })
+    }
+
+    fn from_agent(id: SessionId, text: &str) -> SessionInput {
+        SessionInput::Agent {
+            sender: AgentSender {
+                session_id: id,
+                name: "worker".into(),
+            },
+            input: text.into(),
+        }
+    }
+
+    async fn accept(
+        state: &mut SessionActorState,
+        queue: &mut VecDeque<QueuedMessage>,
+        message: SessionInput,
+    ) -> MessageId {
+        let (reply, result) = oneshot::channel();
+        accept_input(
+            state,
+            queue,
+            None,
+            QueuedMessage {
+                accepted: AcceptedMessage {
+                    id: MessageId::new(),
+                    message,
+                    submission_id: None,
+                },
+                legacy_turn: None,
+                order: 0,
+                cancellation: CancellationToken::new(),
+                completion: None,
+            },
+            reply,
+        )
+        .await;
+        result.await.unwrap().unwrap()
+    }
+
+    async fn active(directory: &std::path::Path) -> (SessionActorState, VecDeque<QueuedMessage>) {
+        let agent = Agent::new(ash_core::ModelId::new("test"), Vec::new());
+        let mut state = SessionActorState::new(agent, runtime(directory));
+        let mut queue = VecDeque::new();
+        accept(&mut state, &mut queue, "main".into()).await;
+        let input = queue.pop_front().unwrap().accepted;
+        let id = TurnId::new();
+        state.writer().start_message(id, &input).await.unwrap();
+        state.update_snapshot(|snapshot| {
+            snapshot.phase = SessionPhase::Running {
+                turn_id: id,
+                activity: TurnActivity::default(),
+            };
+            snapshot.queued_turns = 0;
+        });
+        (state, queue)
+    }
+
+    async fn take(
+        state: &mut SessionActorState,
+        queue: &mut VecDeque<QueuedMessage>,
+        targets: Vec<SessionId>,
+    ) -> ToolOutput {
+        let (reply, result) = oneshot::channel();
+        dispatch_command(
+            Command::Drain { targets, reply },
+            state,
+            queue,
+            Some(&CancellationToken::new()),
+        )
+        .await;
+        result.await.unwrap().unwrap()
+    }
+
+    fn step(outputs: Vec<ToolOutput>) -> Arc<Step> {
+        Arc::new(Step {
+            items: outputs
+                .into_iter()
+                .map(|output| {
+                    Item::ToolCall(ToolCall {
+                        id: ToolCallId::new(),
+                        name: "wait_agent".into(),
+                        arguments: serde_json::json!({}),
+                        result: Ok(output),
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    #[tokio::test]
+    async fn targeted_batch_keeps_sources_images_and_unselected_queue_order_after_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, mut queue) = active(directory.path()).await;
+        let a = SessionId::new();
+        let b = SessionId::new();
+        let image = Content::Image {
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3].into(),
+        };
+        let mut message = from_agent(a, "same");
+        if let SessionInput::Agent { input, .. } = &mut message {
+            input.content.push(image);
+        }
+        let selected = vec![
+            message.clone(),
+            SessionInput::System {
+                agent: AgentSender {
+                    session_id: a,
+                    name: "removed name".into(),
+                },
+                status: ash_core::ExecutionStatus::Failed,
+                diagnostic: "failed".into(),
+            },
+        ];
+        accept(&mut state, &mut queue, "user first".into()).await;
+        accept(&mut state, &mut queue, selected[0].clone()).await;
+        accept(&mut state, &mut queue, from_agent(b, "other")).await;
+        accept(&mut state, &mut queue, selected[1].clone()).await;
+        accept(&mut state, &mut queue, "user last".into()).await;
+        let output = take(&mut state, &mut queue, vec![a]).await;
+        assert_eq!(output.messages, selected);
+        let remaining = queue
+            .iter()
+            .map(|entry| entry.accepted.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|entry| entry.message.text())
+                .collect::<Vec<_>>(),
+            ["user first", "other", "user last"]
+        );
+        assert!(take(&mut state, &mut queue, vec![a])
+            .await
+            .messages
+            .is_empty());
+        let committed = step(vec![output]);
+        state.commit_step(committed.clone()).await.unwrap();
+        state.rollback_messages(&mut queue);
+        assert_eq!(queue.len(), 3);
+        let id = state.identity.id();
+        drop(state);
+        let opened = runtime(directory.path())
+            .session_store()
+            .open(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            opened
+                .session
+                .queue
+                .iter()
+                .map(|entry| entry.accepted.clone())
+                .collect::<Vec<_>>(),
+            remaining
+        );
+        let restored = opened.session.conversation.turns().last().unwrap();
+        assert_eq!(restored.result, TurnResult::Interrupted);
+        assert_eq!(
+            restored.steps[0]
+                .tool_calls()
+                .next()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .messages,
+            selected
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_reservations_roll_back_in_original_acceptance_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, mut queue) = active(directory.path()).await;
+        let a = SessionId::new();
+        let b = SessionId::new();
+        for message in [
+            from_agent(a, "a1"),
+            "user".into(),
+            from_agent(b, "b1"),
+            from_agent(a, "a2"),
+        ] {
+            accept(&mut state, &mut queue, message).await;
+        }
+        let first = take(&mut state, &mut queue, vec![a]).await;
+        let second = take(&mut state, &mut queue, vec![a, b]).await;
+        assert_eq!(first.messages.len(), 2);
+        assert_eq!(second.messages.len(), 1);
+        accept(&mut state, &mut queue, "later".into()).await;
+        state.rollback_messages(&mut queue);
+        assert_eq!(
+            queue
+                .iter()
+                .map(|entry| entry.accepted.message.text())
+                .collect::<Vec<_>>(),
+            ["a1", "user", "b1", "a2", "later"]
+        );
+        assert!(state.pending_messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_tool_step_restores_reserved_messages_in_memory_and_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, mut queue) = active(directory.path()).await;
+        let a = SessionId::new();
+        accept(&mut state, &mut queue, "before".into()).await;
+        let id = accept(&mut state, &mut queue, from_agent(a, "message")).await;
+        accept(&mut state, &mut queue, "after".into()).await;
+        let output = take(&mut state, &mut queue, vec![a]).await;
+        state.writer().fail_next_append();
+        assert!(state.commit_step(step(vec![output])).await.is_err());
+        state.rollback_messages(&mut queue);
+        assert_eq!(
+            queue
+                .iter()
+                .map(|entry| entry.accepted.message.text())
+                .collect::<Vec<_>>(),
+            ["before", "message", "after"]
+        );
+        let session_id = state.identity.id();
+        drop(state);
+        let stored = runtime(directory.path())
+            .session_store()
+            .open(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.session.queue.len(), 3);
+        assert_eq!(stored.session.queue[1].accepted.id, id);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_drain_restores_messages_after_writer_loss() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, mut queue) = active(directory.path()).await;
+        let a = SessionId::new();
+        for message in ["before".into(), from_agent(a, "reserved"), "after".into()] {
+            accept(&mut state, &mut queue, message).await;
+        }
+        let _output = take(&mut state, &mut queue, vec![a]).await;
+        assert_eq!(queue.len(), 2);
+        let id = state.identity.id();
+        drop(state);
+        let stored = runtime(directory.path())
+            .session_store()
+            .open(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .session
+                .queue
+                .iter()
+                .map(|entry| entry.accepted.message.text())
+                .collect::<Vec<_>>(),
+            ["before", "reserved", "after"]
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_reservation_and_changed_payload_are_rejected_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, mut queue) = active(directory.path()).await;
+        let a = SessionId::new();
+        accept(&mut state, &mut queue, from_agent(a, "original")).await;
+        let output = take(&mut state, &mut queue, vec![a]).await;
+        assert!(state
+            .commit_step(step(vec![output.clone(), output.clone()]))
+            .await
+            .is_err());
+        let mut changed = output.clone();
+        changed.messages[0] = from_agent(a, "changed");
+        assert!(state.commit_step(step(vec![changed])).await.is_err());
+        assert!(state.active_steps.is_empty());
+        state.commit_step(step(vec![output])).await.unwrap();
+        state.rollback_messages(&mut queue);
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_consuming_the_same_message_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, mut queue) = active(directory.path()).await;
+        let a = SessionId::new();
+        let id = accept(&mut state, &mut queue, from_agent(a, "original")).await;
+        let output = take(&mut state, &mut queue, vec![a]).await;
+        let recorded = step(vec![output]);
+        state.commit_step(recorded.clone()).await.unwrap();
+        // Bypass the actor's reservation validation to exercise corrupt-journal rejection.
+        state
+            .writer()
+            .commit_inbox_step(recorded, vec![id])
+            .await
+            .unwrap();
+        let session_id = state.identity.id();
+        drop(state);
+        assert!(runtime(directory.path())
+            .session_store()
+            .open(session_id)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn submission_keys_survive_restart_and_reject_changed_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = runtime(directory.path());
+        let config = Agent::new(ash_core::ModelId::new("test"), Vec::new()).config();
+        let session = runtime.start_async(&config).await.unwrap();
+        let key = SubmissionId("request-1".into());
+        let (first, second) = tokio::join!(
+            session.submit_once(key.clone(), "same"),
+            session.submit_once(key.clone(), "same")
+        );
+        assert_eq!(first.unwrap(), second.unwrap());
+        session.history().await.unwrap();
+        session.close().await.unwrap();
+        let restored = runtime.resume(session.id()).await.unwrap().unwrap();
+        let turns = restored.snapshot().stats.turns;
+        restored.submit_once(key.clone(), "same").await.unwrap();
+        assert_eq!(restored.snapshot().queued_turns, 0);
+        assert_eq!(restored.snapshot().stats.turns, turns);
+        assert!(restored.submit_once(key, "different").await.is_err());
+        restored.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actor_observation_covers_subsequent_commits_without_a_subscription_gap() {
+        use futures::StreamExt;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = runtime(directory.path());
+        let session = runtime
+            .start_async(&Agent::new(ash_core::ModelId::new("test"), Vec::new()).config())
+            .await
+            .unwrap();
+        let mut observed = session.observe().await.unwrap();
+        assert!(observed.history.conversation.turns().is_empty());
+        let turn = session.submit("next").await.unwrap().wait().await.unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(Ok(SessionEvent::Finished { turn, .. })) = observed.events.next().await
+                {
+                    break turn;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(event.id, turn.id);
+        session.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod inbox_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn old_agent_identity_and_legacy_reports_remain_readable_without_inferred_senders() {
+        let sender = SessionIdentity::root(SessionId::new()).child();
+        let legacy =
+            serde_json::json!({"source":"agent", "sender":sender, "input":Input::user("old")});
+        let message: SessionInput = serde_json::from_value(legacy).unwrap();
+        assert_eq!(message.sender_id(), Some(sender.id()));
+        let result: SessionInput = serde_json::from_value(serde_json::json!({"source":"child_result", "agent":"same name", "result":{"turn":TurnId::new(), "status":"stopped", "text":"old report"}})).unwrap();
+        assert_eq!(result.sender_id(), None);
+        assert!(result.display_text().contains("same name"));
     }
 }

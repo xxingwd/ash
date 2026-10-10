@@ -95,6 +95,11 @@ pub enum TurnControl {
 pub struct ToolOutput {
     pub text: String,
     pub attachments: Vec<Content>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<crate::Message>,
+    /// Actor-owned reservation. Never serialized or sent to the model.
+    #[serde(skip)]
+    pub inbox_receipt: Option<crate::MessageId>,
     #[serde(skip)]
     pub installed_tools: Vec<String>,
     #[serde(skip)]
@@ -102,6 +107,25 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
+    /// Model projection shared by all providers. Received messages keep content boundaries.
+    pub fn model_input(&self) -> crate::Input {
+        let mut content = vec![Content::Text(self.text.clone())];
+        content.extend(self.attachments.iter().cloned());
+        for message in &self.messages {
+            content.push(Content::Text("\n<received_message>".into()));
+            content.extend(message.model_input().content.iter().cloned());
+            content.push(Content::Text("</received_message>".into()));
+        }
+        crate::Input { content }
+    }
+
+    pub fn display_text(&self) -> String {
+        std::iter::once(self.text.clone())
+            .chain(self.messages.iter().map(crate::Message::display_text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn with_attachments(text: impl Into<String>, attachments: Vec<Content>) -> Self {
         Self {
             text: text.into(),

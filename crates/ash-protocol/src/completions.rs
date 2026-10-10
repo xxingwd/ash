@@ -86,21 +86,21 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
     for call in step.tool_calls() {
         let (output, is_error) = match &call.result {
             Ok(output) => {
-                attachments.extend(output.attachments.iter());
-                (output.text.as_str(), false)
+                attachments.extend(crate::tool_attachments(output, &call.id));
+                (output.model_input().text(), false)
             }
-            Err(error) => (error.as_str(), true),
+            Err(error) => (error.clone(), true),
         };
         messages.push(json!({
             "role": "tool",
             "tool_call_id": call.id.as_str(),
-            "content": text_tool_result(output, is_error),
+            "content": text_tool_result(&output, is_error),
         }));
     }
     if !attachments.is_empty() {
         messages.push(json!({
             "role": "user",
-            "content": chat_attachments(&attachments),
+            "content": chat_attachments(&attachments.iter().collect::<Vec<_>>()),
         }));
     }
 }

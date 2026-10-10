@@ -1,6 +1,53 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ExecutionStatus, Input, SessionIdentity, Turn, TurnId, TurnResult};
+use crate::{
+    ExecutionStatus, Input, MessageId, SessionId, SessionIdentity, SubmissionId, Turn, TurnId,
+    TurnResult,
+};
+
+/// Stable sender identity and the name used when the message was accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentSender {
+    pub session_id: SessionId,
+    pub name: String,
+}
+
+impl From<SessionIdentity> for AgentSender {
+    fn from(identity: SessionIdentity) -> Self {
+        Self {
+            session_id: identity.id(),
+            name: if identity.is_root() {
+                "root".into()
+            } else {
+                identity.id().to_string()
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentSender {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Current {
+            session_id: SessionId,
+            name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Current(Current),
+            Legacy(SessionIdentity),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Current(current) => Self {
+                session_id: current.session_id,
+                name: current.name,
+            },
+            Stored::Legacy(identity) => identity.into(),
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
@@ -9,12 +56,18 @@ pub enum SessionInput {
         input: Input,
     },
     Agent {
-        sender: SessionIdentity,
+        sender: AgentSender,
         input: Input,
     },
+    /// Readable legacy result; its missing sender identity is never inferred.
     ChildResult {
         agent: String,
         result: SessionOutput,
+    },
+    System {
+        agent: AgentSender,
+        status: ExecutionStatus,
+        diagnostic: String,
     },
 }
 
@@ -23,7 +76,17 @@ impl SessionInput {
     pub fn text(&self) -> String {
         match self {
             Self::User { input } | Self::Agent { input, .. } => input.text(),
-            Self::ChildResult { agent, result } => format!("Agent {agent}:\n{}", result.text),
+            Self::ChildResult { agent, result } => {
+                format!("Legacy agent {agent}:\n{}", result.text)
+            }
+            Self::System {
+                agent,
+                status,
+                diagnostic,
+            } => format!(
+                "System notification for {} [{}] ({status:?}):\n{diagnostic}",
+                agent.name, agent.session_id
+            ),
         }
     }
 
@@ -38,8 +101,8 @@ impl SessionInput {
             Self::User { input } => Cow::Borrowed(input),
             Self::Agent { sender, input } => {
                 let mut content = vec![crate::Content::Text(format!(
-                    "<agent_message sender=\"{}\">",
-                    sender.id()
+                    "<agent_message sender={}>",
+                    serde_json::to_string(sender).unwrap_or_default()
                 ))];
                 content.extend(input.content.iter().cloned());
                 content.push(crate::Content::Text("</agent_message>".into()));
@@ -47,8 +110,34 @@ impl SessionInput {
             }
             Self::ChildResult { .. } => Cow::Owned(Input::user(format!(
                 "<child_result>\n{}\n</child_result>",
-                serde_json::to_string(self).expect("child result is serializable")
+                serde_json::to_string(self).expect("legacy result is serializable")
             ))),
+            Self::System { .. } => Cow::Owned(Input::user(format!(
+                "<system_notification>\n{}\n</system_notification>",
+                serde_json::to_string(self).expect("system notification is serializable")
+            ))),
+        }
+    }
+
+    /// Identity used for targeted inbox consumption; legacy reports have none.
+    pub fn sender_id(&self) -> Option<SessionId> {
+        match self {
+            Self::Agent { sender, .. } => Some(sender.session_id),
+            Self::System { agent, .. } => Some(agent.session_id),
+            Self::User { .. } | Self::ChildResult { .. } => None,
+        }
+    }
+
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::User { .. } => self.text(),
+            Self::Agent { sender, .. } => format!(
+                "Agent {} [{}]:\n{}",
+                sender.name,
+                sender.session_id,
+                self.text()
+            ),
+            Self::ChildResult { .. } | Self::System { .. } => self.text(),
         }
     }
 
@@ -59,6 +148,7 @@ impl SessionInput {
             Self::ChildResult { agent, result } => {
                 agent.trim().is_empty() || result.text.trim().is_empty()
             }
+            Self::System { diagnostic, .. } => diagnostic.trim().is_empty(),
         }
     }
 }
@@ -69,6 +159,18 @@ impl<T: Into<Input>> From<T> for SessionInput {
             input: input.into(),
         }
     }
+}
+
+/// The communication payload. SessionInput remains the history API name.
+pub type Message = SessionInput;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedMessage {
+    pub id: MessageId,
+    pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<SubmissionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +242,7 @@ mod tests {
             data: vec![1, 2, 3].into(),
         };
         let input = SessionInput::Agent {
-            sender: SessionIdentity::root(SessionId::new()),
+            sender: SessionIdentity::root(SessionId::new()).into(),
             input: Input {
                 content: vec![Content::Text("inspect".into()), image.clone()],
             },
@@ -157,7 +259,7 @@ mod tests {
         for input in [
             SessionInput::from("user input"),
             SessionInput::Agent {
-                sender,
+                sender: sender.into(),
                 input: "task".into(),
             },
             SessionInput::ChildResult {

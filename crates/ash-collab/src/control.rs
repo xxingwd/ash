@@ -97,7 +97,12 @@ impl Root {
         let error = current
             .as_ref()
             .and_then(|directory| directory.error.clone());
+        let in_flight = current
+            .as_ref()
+            .map(|directory| directory.in_flight.clone())
+            .unwrap_or_default();
         let directory = Directory {
+            in_flight,
             lifecycle: if tree.lifecycle == Lifecycle::Open && error.is_some() {
                 Lifecycle::Unavailable
             } else {
@@ -123,6 +128,25 @@ impl Root {
         self.settled.notify_waiters();
     }
 
+    fn begin_delivery(self: &Arc<Self>, sender: SessionId) -> Result<DeliveryGuard, ToolError> {
+        let mut directory = self
+            .directory
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = directory
+            .as_mut()
+            .ok_or_else(|| store::error("collaboration is not loaded"))?;
+        *Arc::make_mut(directory)
+            .in_flight
+            .entry(sender)
+            .or_default() += 1;
+        self.settled.notify_waiters();
+        Ok(DeliveryGuard {
+            root: self.clone(),
+            sender,
+        })
+    }
+
     fn delivery_error(&self) -> Option<String> {
         self.directory
             .read()
@@ -132,7 +156,7 @@ impl Root {
     }
 
     fn delivery_failed(&self, error: ash_core::AshError) {
-        tracing::error!(root = %self.id, %error, "child report delivery failed");
+        tracing::error!(root = %self.id, %error, "agent message delivery failed");
         if let Some(directory) = self
             .directory
             .write()
@@ -147,14 +171,42 @@ impl Root {
     }
 }
 
+/// Tracks an owned acceptance operation, including after the calling tool is cancelled.
+struct DeliveryGuard {
+    root: Arc<Root>,
+    sender: SessionId,
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        if let Some(directory) = self
+            .root
+            .directory
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            let directory = Arc::make_mut(directory);
+            if let Some(count) = directory.in_flight.get_mut(&self.sender) {
+                *count -= 1;
+                if *count == 0 {
+                    directory.in_flight.remove(&self.sender);
+                }
+            }
+        }
+        self.root.settled.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 struct Directory {
+    in_flight: BTreeMap<SessionId, usize>,
     lifecycle: CollaborationLifecycle,
     error: Option<String>,
     agents: Vec<(Arc<ChildInfo>, Option<Session>)>,
 }
 
-const COLLAB_TOOLS: &[&str] = &["agent", "message", "agent_status", "remove", "wait"];
+const COLLAB_TOOLS: &[&str] = &["agent", "message", "agent_status", "remove", "wait_agent"];
 
 impl AgentControl {
     pub fn new(runtime: Runtime, definitions: Vec<AgentConfig>) -> Result<Self, ToolError> {
@@ -188,7 +240,13 @@ impl AgentControl {
                             let control = upgrade(&tools)?;
                             Ok(agent.installing_tools(control.tools()?)?)
                         } else {
-                            Ok(agent)
+                            let control = upgrade(&tools)?;
+                            Ok(agent.installing_tools(
+                                control
+                                    .tools()?
+                                    .into_iter()
+                                    .filter(|tool| tool.name() == "message"),
+                            )?)
                         }
                     })
                     .with_activation(move |identity| {
@@ -208,7 +266,7 @@ impl AgentControl {
                     })
                     .with_completion(move |identity, turn| {
                         let weak = completion.clone();
-                        Box::pin(deliver_report(weak, identity, turn))
+                        Box::pin(notify_failure(weak, identity, turn))
                     });
                 ControlInner {
                     runtime,
@@ -256,12 +314,12 @@ impl AgentControl {
             .collect::<Vec<_>>()
             .join("\n");
         let agent = with_tool_instructions(agent, format!(
-            "Children execute their queued inputs in order. Their results arrive automatically as new inputs to this session. Only the root manages children.\n\nAvailable profiles (default: default):\n{profiles}"
+            "Children execute their queued messages in order. Use message to send progress, questions or results; normal completion does not send a report. Only the root manages children.\n\nAvailable profiles (default: default):\n{profiles}"
         ));
         let weak = Arc::downgrade(&self.inner);
         let message = define_tool_with_timeout(
             "message",
-            "Queue a message for a direct child by name.",
+            "Send a message to a direct child by name or ID, or to parent from a child. Returns after durable acceptance.",
             ToolTimeout::Disabled,
             move |ctx, args: names::MessageArgs| {
                 let weak = weak.clone();
@@ -274,7 +332,7 @@ impl AgentControl {
                                 ctx,
                                 MessageArgs {
                                     agent_id,
-                                    message: args.message,
+                                    message: args.message.into(),
                                 },
                             )
                             .await?,
@@ -315,24 +373,12 @@ impl AgentControl {
         )?;
         let weak = Arc::downgrade(&self.inner);
         let wait = define_tool_with_timeout(
-            "wait",
-            "Wait for an input in this session's inbox, then end this turn so the next input runs in a separate turn. Does not consume messages or wait for all children.",
+            "wait_agent",
+            "Wait until the selected direct children have stopped, then receive their pending messages in this tool result. Omit agents for all current children; an empty array is invalid.",
             ToolTimeout::Disabled,
-            move |ctx, _: WaitArgs| {
+            move |ctx, args: WaitArgs| {
                 let weak = weak.clone();
-                async move {
-                    if !ctx.identity.is_root() {
-                        return Err(ToolError::Execution("only the root can wait".into()));
-                    }
-                    let session = upgrade(&weak)?.inner.runtime.session(ctx.identity.id())
-                        .ok_or_else(|| store::error("session unavailable"))?;
-                    ctx.run(session.wait_for_input()).await?.map_err(store::error)?;
-                    Ok(ash_core::ToolOutput {
-                        text: "Input queued.".into(),
-                        turn_control: ash_core::TurnControl::Yield,
-                        ..Default::default()
-                    })
-                }
+                async move { upgrade(&weak)?.wait_agents(ctx, args).await }
             },
         )?;
         Ok(vec![
@@ -433,13 +479,19 @@ impl AgentControl {
 
     fn named_agent(&self, identity: SessionIdentity, name: &str) -> Result<SessionId, ToolError> {
         if !identity.is_root() {
-            return Err(store::error("only the root queries children"));
+            return if name == "parent" {
+                identity
+                    .parent_id()
+                    .ok_or_else(|| store::error("parent unavailable"))
+            } else {
+                Err(store::error("children may address only parent"))
+            };
         }
         self.read_directory(identity.id())
             .ok_or_else(|| store::error("collaboration is not loaded"))?
             .agents
             .iter()
-            .find(|(info, _)| info.name == name)
+            .find(|(info, _)| info.name == name || info.identity.id().to_string() == name)
             .map(|(info, _)| info.identity.id())
             .ok_or_else(|| {
                 store::error(format!(
@@ -512,7 +564,10 @@ impl AgentControl {
                 (Some(error), _) => Some(error),
                 (None, Some(prompt)) => session
                     .submit(SessionInput::Agent {
-                        sender: context.identity,
+                        sender: ash_core::AgentSender {
+                            session_id: context.identity.id(),
+                            name: "root".into(),
+                        },
                         input: prompt.into(),
                     })
                     .await
@@ -535,32 +590,212 @@ impl AgentControl {
         args: MessageArgs,
     ) -> Result<MessageAccepted, ToolError> {
         let control = self.clone();
-        run_command(async move {
-            nonempty(&args.message)?;
-            let root = control.ensure_tree(context.identity).await?;
-            let tree = root.lock().await?;
-            require_open(&root, &tree, &context)?;
-            let node = tree
-                .nodes
-                .get(&args.agent_id)
+        if args.message.is_empty() {
+            return Err(store::error("message cannot be empty"));
+        }
+        if context.cancellation.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let directory = control
+            .read_directory(context.identity.root_id())
+            .ok_or_else(|| store::error("collaboration is not loaded"))?;
+        if directory.lifecycle != Lifecycle::Open {
+            return Err(store::error("collaboration is unavailable"));
+        }
+        let (sender, recipient, agent) = if context.identity.is_root() {
+            let (info, session) = directory
+                .agents
+                .iter()
+                .find(|(info, _)| info.identity.id() == args.agent_id)
                 .ok_or_else(|| store::error("unknown direct child"))?;
-            let session = node
-                .session
-                .as_ref()
-                .ok_or_else(|| store::error("child session is unavailable"))?;
-            let submission = session
+            (
+                ash_core::AgentSender {
+                    session_id: context.identity.id(),
+                    name: "root".into(),
+                },
+                session
+                    .clone()
+                    .ok_or_else(|| store::error("child session unavailable"))?,
+                info.name.clone(),
+            )
+        } else {
+            let (info, _) = directory
+                .agents
+                .iter()
+                .find(|(info, _)| info.identity == context.identity)
+                .ok_or_else(|| store::error("sender is not a current direct child"))?;
+            if context.identity.parent_id() != Some(args.agent_id) {
+                return Err(store::error("children may send only to parent"));
+            }
+            (
+                ash_core::AgentSender {
+                    session_id: info.identity.id(),
+                    name: info.name.clone(),
+                },
+                control
+                    .inner
+                    .runtime
+                    .session(args.agent_id)
+                    .ok_or_else(|| store::error("parent unavailable"))?,
+                "parent".into(),
+            )
+        };
+        let root = control
+            .loaded_root(context.identity.root_id())
+            .ok_or_else(|| store::error("collaboration unavailable"))?;
+        let delivery = root.begin_delivery(context.identity.id())?;
+        run_command(async move {
+            let _delivery = delivery;
+            if let Err(error) = recipient
                 .submit(SessionInput::Agent {
-                    sender: context.identity,
-                    input: args.message.into(),
+                    sender,
+                    input: args.message,
                 })
                 .await
-                .map_err(store::error)?;
+            {
+                let message = error.to_string();
+                if !root.stop.is_cancelled() {
+                    root.delivery_failed(error);
+                }
+                return Err(store::error(message));
+            }
             Ok(MessageAccepted {
-                agent: node.name.clone(),
-                input_id: submission.id(),
+                agent,
+                accepted: true,
             })
         })
         .await
+    }
+
+    pub async fn wait_agents(
+        &self,
+        context: ToolContext,
+        args: WaitArgs,
+    ) -> Result<ash_core::ToolOutput, ToolError> {
+        if !context.identity.is_root() {
+            return Err(store::error("only the root waits for children"));
+        }
+        if args.agents.as_ref().is_some_and(Vec::is_empty) {
+            return Err(store::error("agents cannot be empty"));
+        }
+        let root = self
+            .loaded_root(context.identity.id())
+            .ok_or_else(|| store::error("collaboration is not loaded"))?;
+        let directory = self
+            .read_directory(root.id)
+            .ok_or_else(|| store::error("collaboration is not loaded"))?;
+        let target_ids = match args.agents {
+            Some(names) => names
+                .iter()
+                .map(|name| self.named_agent(context.identity, name))
+                .collect::<Result<BTreeSet<_>, _>>()?,
+            None => directory
+                .agents
+                .iter()
+                .map(|(info, _)| info.identity.id())
+                .collect(),
+        };
+        let parent = self
+            .inner
+            .runtime
+            .session(context.identity.id())
+            .ok_or_else(|| store::error("parent unavailable"))?;
+        let waiting = async {
+            loop {
+                let relationship_changed = root.settled.notified();
+                tokio::pin!(relationship_changed);
+                relationship_changed.as_mut().enable();
+                let directory = self
+                    .read_directory(root.id)
+                    .ok_or_else(|| store::error("collaboration unavailable"))?;
+                if directory.lifecycle != Lifecycle::Open {
+                    return Err(store::error(
+                        directory
+                            .error
+                            .as_deref()
+                            .unwrap_or("collaboration unavailable"),
+                    ));
+                }
+                let targets = target_ids
+                    .iter()
+                    .map(|id| {
+                        let (info, session) = directory
+                            .agents
+                            .iter()
+                            .find(|(info, _)| info.identity.id() == *id)
+                            .ok_or_else(|| store::error("wait target was removed"))?;
+                        let session = session
+                            .clone()
+                            .ok_or_else(|| store::error("wait target unavailable"))?;
+                        Ok((info.clone(), session))
+                    })
+                    .collect::<Result<Vec<_>, ToolError>>()?;
+                let changes = targets
+                    .iter()
+                    .map(|(_, session)| session.changes())
+                    .collect::<Vec<_>>();
+                let changed = changes
+                    .iter()
+                    .map(|notify| {
+                        let mut notified = Box::pin(notify.notified());
+                        notified.as_mut().enable();
+                        notified
+                    })
+                    .collect::<Vec<_>>();
+                let snapshots = targets
+                    .iter()
+                    .map(|(_, session)| session.snapshot())
+                    .collect::<Vec<_>>();
+                // A sender may begin an owned delivery and become idle during these reads.
+                // Recheck the directory so that its guard cannot hide in an older snapshot.
+                if !self
+                    .read_directory(root.id)
+                    .is_some_and(|current| Arc::ptr_eq(&directory, &current))
+                {
+                    continue;
+                }
+                let delivery_finished = target_ids
+                    .iter()
+                    .all(|id| !directory.in_flight.contains_key(id));
+                let stopped = snapshots.iter().all(|snapshot| {
+                    matches!(snapshot.phase, ash_core::SessionPhase::Closed)
+                        || !busy_snapshot(snapshot)
+                });
+                if delivery_finished && stopped {
+                    let mut output = parent
+                        .take_messages(target_ids.iter().copied().collect())
+                        .await
+                        .map_err(store::error)?;
+                    let agents = targets
+                        .iter()
+                        .zip(snapshots)
+                        .map(|((info, _), snapshot)| AgentWaitResult {
+                            id: info.identity.id(),
+                            agent: info.name.clone(),
+                            state: snapshot.phase.into(),
+                            last_result: snapshot.last_result,
+                            message_status: if output
+                                .messages
+                                .iter()
+                                .any(|message| message.sender_id() == Some(info.identity.id()))
+                            {
+                                MessageStatus::Received
+                            } else {
+                                MessageStatus::NoMessages
+                            },
+                        })
+                        .collect::<Vec<_>>();
+                    output.text = encode(serde_json::json!({"agents": agents}))?;
+                    return Ok(output);
+                }
+                tokio::select! {
+                    _ = futures::future::select_all(changed), if !changed.is_empty() => {}
+                    () = relationship_changed => {}
+                    () = root.stop.cancelled() => return Err(store::error("collaboration closed")),
+                }
+            }
+        };
+        context.run(waiting).await?
     }
 
     pub async fn list(&self, context: ToolContext, args: ListArgs) -> Result<Listing, ToolError> {
@@ -578,30 +813,14 @@ impl AgentControl {
                     .unwrap_or("collaboration is unavailable"),
             ));
         }
-        let parent = self
-            .inner
-            .runtime
-            .session(context.identity.id())
-            .ok_or_else(|| store::error("parent unavailable"))?
-            .snapshot();
         let describe = |(metadata, session): &(Arc<ChildInfo>, Option<Session>)| {
             let snapshot = session.as_ref().map(Session::snapshot);
-            let mut info = describe_agent(
+            describe_agent(
                 metadata.identity,
                 &metadata.name,
                 &metadata.profile,
                 snapshot.as_deref(),
-            );
-            info.reports_queued = parent
-                .queued_reports
-                .get(&metadata.name)
-                .copied()
-                .unwrap_or(0);
-            info.processing_report = parent
-                .current_input
-                .as_ref()
-                .is_some_and(|input| matches!(&input.input, SessionInput::ChildResult { agent, .. } if agent == &metadata.name));
-            info
+            )
         };
         match args.agent_id {
             Some(id) => directory
@@ -690,7 +909,7 @@ impl AgentControl {
         .await
     }
 
-    /// Wait for executing inputs and their live report submissions to settle.
+    /// Wait for executing messages, queues and owned deliveries to settle.
     pub async fn drain(&self, session: &Session) -> Result<(), ToolError> {
         let root = self.ensure_tree(session.identity()).await?;
         loop {
@@ -723,7 +942,10 @@ impl AgentControl {
             }
             let snapshots = sessions.iter().map(Session::snapshot).collect::<Vec<_>>();
             // Completion handlers finish while the child is still active.
-            if snapshots.iter().all(|snapshot| !busy_snapshot(snapshot))
+            if self
+                .read_directory(root.id)
+                .is_some_and(|directory| directory.in_flight.is_empty())
+                && snapshots.iter().all(|snapshot| !busy_snapshot(snapshot))
                 && sessions
                     .iter()
                     .zip(&snapshots)
@@ -858,12 +1080,18 @@ impl AgentControl {
     }
 }
 
-async fn deliver_report(
+async fn notify_failure(
     weak: Weak<ControlInner>,
     identity: SessionIdentity,
     turn: Arc<ash_core::Turn>,
 ) {
-    if identity.is_root() {
+    if identity.is_root()
+        || matches!(
+            turn.result,
+            ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn)
+                | ash_core::TurnResult::Yielded
+        )
+    {
         return;
     }
     let Some(inner) = weak.upgrade() else {
@@ -906,9 +1134,10 @@ async fn deliver_report(
     let result = tokio::select! {
         biased;
         () = root.stop.cancelled() => return,
-        result = parent.submit(SessionInput::ChildResult {
-            agent,
-            result: ash_core::SessionOutput::from_turn(&turn),
+        result = parent.submit(SessionInput::System {
+            agent: ash_core::AgentSender { session_id: identity.id(), name: agent },
+            status: (&turn.result).into(),
+            diagnostic: ash_core::SessionOutput::from_turn(&turn).text,
         }) => result,
     };
     match result {
@@ -950,8 +1179,6 @@ fn describe_agent(
         profile: profile.into(),
         state: snapshot.map_or(AgentState::Unavailable, |snapshot| snapshot.phase.into()),
         queued: snapshot.map_or(0, |snapshot| snapshot.queued_turns),
-        reports_queued: 0,
-        processing_report: false,
     }
 }
 
@@ -1040,12 +1267,102 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(result.text.contains("reports_queued"));
+        assert!(result.text.contains("queued"));
         assert_eq!(
             control.named_agent(root.identity(), &name).unwrap(),
             child.id()
         );
         drop(_guard);
+        shutdown(&control, &root).await;
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+    use crate::tests::{child, context, setup, shutdown};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stopped_targets_wait_for_owned_delivery_to_finish() {
+        let (_directory, control, root, _, _) = setup(0).await;
+        let active = root.submit("hold parent").await.unwrap();
+        let target = child(&control, &root, None).await;
+        let relationship = control.loaded_root(root.id()).unwrap();
+        let delivery = relationship.begin_delivery(target.id()).unwrap();
+        // A relationship update must retain an outstanding delivery's lifetime.
+        let _other = child(&control, &root, None).await;
+        let operation = control.wait_agents(
+            context(&root),
+            WaitArgs {
+                agents: Some(vec![target.id().to_string()]),
+            },
+        );
+        tokio::pin!(operation);
+        assert!(futures::poll!(&mut operation).is_pending());
+        assert!(relationship
+            .directory
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .in_flight
+            .contains_key(&target.id()));
+        drop(delivery);
+        let output = tokio::time::timeout(Duration::from_secs(2), operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.messages.is_empty());
+        assert!(output.text.contains("no_messages"));
+        active.cancel();
+        active.wait().await.unwrap();
+        shutdown(&control, &root).await;
+    }
+
+    #[tokio::test]
+    async fn removing_a_wait_target_wakes_waiters_and_does_not_consume_messages() {
+        let (_directory, control, root, _, _) = setup(0).await;
+        let active = root.submit("hold parent").await.unwrap();
+        let target = child(&control, &root, None).await;
+        control
+            .message(
+                context(&target),
+                MessageArgs {
+                    agent_id: root.id(),
+                    message: "saved".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let relationship = control.loaded_root(root.id()).unwrap();
+        let delivery = relationship.begin_delivery(target.id()).unwrap();
+        let operation = control.wait_agents(
+            context(&root),
+            WaitArgs {
+                agents: Some(vec![target.id().to_string()]),
+            },
+        );
+        tokio::pin!(operation);
+        assert!(futures::poll!(&mut operation).is_pending());
+        control
+            .remove(
+                context(&root),
+                RemoveArgs {
+                    agent_id: target.id(),
+                },
+            )
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), operation)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("removed"));
+        assert_eq!(root.snapshot().queued_turns, 1);
+        drop(delivery);
+        active.cancel();
+        active.wait().await.unwrap();
         shutdown(&control, &root).await;
     }
 }

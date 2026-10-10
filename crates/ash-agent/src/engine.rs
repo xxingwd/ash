@@ -481,7 +481,7 @@ impl<'a> TurnRunner<'a> {
                 id: id.clone(),
                 result: result
                     .as_ref()
-                    .map(|output| output.text.clone())
+                    .map(|output| output.display_text())
                     .map_err(Clone::clone),
             },
         )

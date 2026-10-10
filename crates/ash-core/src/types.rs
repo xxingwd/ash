@@ -50,6 +50,32 @@ impl Default for TurnId {
     }
 }
 
+/// A durable inbox identity, independent of an execution turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, From, Into, Display)]
+pub struct MessageId(Uuid);
+
+impl MessageId {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    #[must_use]
+    pub fn from_legacy_turn(id: TurnId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl Default for MessageId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Client-provided idempotency key. Its scope is one recipient session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SubmissionId(pub String);
+
 #[derive(
     Debug,
     Clone,
@@ -90,7 +116,7 @@ impl std::str::FromStr for SessionId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub enum Content {
     Text(String),

@@ -81,21 +81,21 @@ fn push_step(input: &mut Vec<Value>, step: &Step, model: &str) {
     for call in step.tool_calls() {
         let (output, is_error) = match &call.result {
             Ok(output) => {
-                attachments.extend(output.attachments.iter());
-                (output.text.as_str(), false)
+                attachments.extend(crate::tool_attachments(output, &call.id));
+                (output.model_input().text(), false)
             }
-            Err(error) => (error.as_str(), true),
+            Err(error) => (error.clone(), true),
         };
         input.push(json!({
             "type": "function_call_output",
             "call_id": call.id.as_str(),
-            "output": text_tool_result(output, is_error),
+            "output": text_tool_result(&output, is_error),
         }));
     }
     if !attachments.is_empty() {
         input.push(json!({
             "role": "user",
-            "content": responses_attachments(&attachments),
+            "content": responses_attachments(&attachments.iter().collect::<Vec<_>>()),
         }));
     }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "ash-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ash-core.workspace = true
+ash-agent.workspace = true
+ash-collab.workspace = true
+ash-protocol.workspace = true
+ash-tools.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+secrecy.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tracing.workspace = true

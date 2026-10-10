@@ -5,8 +5,9 @@ use std::{
 };
 
 use ash_core::{
-    AcceptedInput, Conversation, Input, SessionId, SessionIdentity, SessionInput, SessionStats,
-    SessionSummary, Step, StorageError, Turn, TurnId, TurnResult, TurnStats,
+    AcceptedInput, AcceptedMessage, Conversation, Input, MessageId, SessionId, SessionIdentity,
+    SessionInput, SessionStats, SessionSummary, Step, StorageError, SubmissionId, Turn, TurnId,
+    TurnResult, TurnStats,
 };
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,28 @@ pub(crate) struct StoredSession {
     pub(crate) config: crate::AgentConfig,
     pub(crate) identity: SessionIdentity,
     pub(crate) conversation: Conversation,
-    pub(crate) queue: VecDeque<AcceptedInput>,
+    pub(crate) queue: VecDeque<StoredMessage>,
+    pub(crate) submissions: std::collections::HashMap<SubmissionId, AcceptedMessage>,
     pub(crate) last_turn: Option<(TurnId, ash_core::ExecutionStatus)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredMessage {
+    pub(crate) accepted: AcceptedMessage,
+    pub(crate) legacy_turn: Option<TurnId>,
+}
+
+impl From<AcceptedInput> for StoredMessage {
+    fn from(input: AcceptedInput) -> Self {
+        Self {
+            accepted: AcceptedMessage {
+                id: MessageId::from_legacy_turn(input.id),
+                message: input.input,
+                submission_id: None,
+            },
+            legacy_turn: Some(input.id),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -34,6 +55,18 @@ pub(crate) struct OpenedSession {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
+    MessageAccepted {
+        accepted: AcceptedMessage,
+    },
+    MessageStart {
+        id: TurnId,
+        message_id: MessageId,
+        input: SessionInput,
+    },
+    InboxStep {
+        step: Arc<Step>,
+        consumed: Vec<MessageId>,
+    },
     InputAccepted {
         accepted: AcceptedInput,
     },
@@ -148,12 +181,44 @@ impl SessionWriter {
         self.append_with_title(Vec::new(), Some(title)).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn accept(
         &mut self,
         accepted: AcceptedInput,
     ) -> Result<(), ash_core::AshError> {
         let title = Input::user(accepted.input.text());
         self.append_with_title(vec![Record::InputAccepted { accepted }], Some(&title))
+            .await
+    }
+
+    pub(crate) async fn accept_message(
+        &mut self,
+        accepted: AcceptedMessage,
+    ) -> Result<(), ash_core::AshError> {
+        let title = Input::user(accepted.message.text());
+        self.append_with_title(vec![Record::MessageAccepted { accepted }], Some(&title))
+            .await
+    }
+
+    pub(crate) async fn start_message(
+        &mut self,
+        id: TurnId,
+        accepted: &AcceptedMessage,
+    ) -> Result<(), ash_core::AshError> {
+        self.append(vec![Record::MessageStart {
+            id,
+            message_id: accepted.id,
+            input: accepted.message.clone(),
+        }])
+        .await
+    }
+
+    pub(crate) async fn commit_inbox_step(
+        &mut self,
+        step: Arc<Step>,
+        consumed: Vec<MessageId>,
+    ) -> Result<(), ash_core::AshError> {
+        self.append(vec![Record::InboxStep { step, consumed }])
             .await
     }
 
@@ -170,6 +235,7 @@ impl SessionWriter {
         self.append(turn_records(turn.as_ref(), summary)).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn commit_step(&mut self, step: Arc<Step>) -> Result<(), ash_core::AshError> {
         self.append(vec![Record::TurnStep { step }]).await
     }
@@ -322,12 +388,16 @@ impl SessionWriter {
             let first_input = records
                 .iter()
                 .find_map(|record| match record {
-                    Record::TurnStart { input, .. } => Some(input.input()),
+                    Record::TurnStart { input, .. } | Record::MessageStart { input, .. } => {
+                        Some(input.input())
+                    }
                     Record::Config { .. }
                     | Record::InputAccepted { .. }
+                    | Record::MessageAccepted { .. }
                     | Record::ResultDelivered { .. }
                     | Record::Init { .. }
                     | Record::TurnStep { .. }
+                    | Record::InboxStep { .. }
                     | Record::TurnEnd { .. }
                     | Record::Usage { .. }
                     | Record::Checkpoint { .. } => None,
@@ -659,7 +729,8 @@ struct SessionScan {
     valid_len: u64,
     replay_offset: u64,
     archived_stats: SessionStats,
-    queue: VecDeque<AcceptedInput>,
+    queue: VecDeque<StoredMessage>,
+    submissions: std::collections::HashMap<SubmissionId, AcceptedMessage>,
     last_turn: Option<(TurnId, ash_core::ExecutionStatus)>,
 }
 
@@ -682,6 +753,7 @@ async fn replay_file(
         match decode(&line, path)? {
             Record::Config { .. }
             | Record::InputAccepted { .. }
+            | Record::MessageAccepted { .. }
             | Record::ResultDelivered { .. } => {}
             Record::Init { .. } => {
                 return Err(corrupt_at(
@@ -690,14 +762,14 @@ async fn replay_file(
                     None,
                 ));
             }
-            Record::TurnStart { id, input } => {
+            Record::TurnStart { id, input } | Record::MessageStart { id, input, .. } => {
                 open = Some(OpenTurn {
                     id,
                     input,
                     steps: Vec::new(),
                 });
             }
-            Record::TurnStep { step, .. } => {
+            Record::TurnStep { step, .. } | Record::InboxStep { step, .. } => {
                 let active = open
                     .as_mut()
                     .ok_or_else(|| corrupt_at(path, "turn step appears outside a turn", None))?;
@@ -727,6 +799,7 @@ async fn replay_file(
             identity: scan.init.identity,
             conversation,
             queue: scan.queue,
+            submissions: scan.submissions,
             last_turn: scan.last_turn,
         },
         valid_len: scan.valid_len,
@@ -745,6 +818,7 @@ struct ScanState {
     scan: SessionScan,
     ids: HashSet<TurnId>,
     accepted: HashSet<TurnId>,
+    message_ids: HashSet<MessageId>,
     totals: SessionStats,
     current: Option<ScanTurn>,
 }
@@ -757,8 +831,26 @@ impl ScanState {
         path: &Path,
     ) -> Result<Option<u64>, ash_core::AshError> {
         match record {
+            Record::MessageAccepted { accepted } => {
+                if accepted.message.is_empty() || !self.message_ids.insert(accepted.id) {
+                    return Err(corrupt_at(
+                        path,
+                        "invalid or duplicate accepted message",
+                        None,
+                    ));
+                }
+                if let Some(key) = &accepted.submission_id {
+                    if key.0.trim().is_empty() || self.scan.submissions.contains_key(key) {
+                        return Err(corrupt_at(path, "invalid or duplicate submission id", None));
+                    }
+                }
+                Ok(None)
+            }
             Record::InputAccepted { accepted } => {
                 if accepted.input.is_empty()
+                    || !self
+                        .message_ids
+                        .insert(MessageId::from_legacy_turn(accepted.id))
                     || self.ids.contains(&accepted.id)
                     || !self.accepted.insert(accepted.id)
                 {
@@ -782,7 +874,7 @@ impl ScanState {
                 "Init record appears after the first line",
                 None,
             )),
-            Record::TurnStart { id, .. } => {
+            Record::TurnStart { id, .. } | Record::MessageStart { id, .. } => {
                 if self.current.is_some() {
                     return Err(corrupt_at(
                         path,
@@ -795,7 +887,7 @@ impl ScanState {
                 }
                 Ok(None)
             }
-            Record::TurnStep { .. } => {
+            Record::TurnStep { .. } | Record::InboxStep { .. } => {
                 if self.current.is_none() {
                     return Err(corrupt_at(path, "turn step appears outside a turn", None));
                 }
@@ -835,10 +927,12 @@ impl ScanState {
                 replay_offset: valid_len,
                 archived_stats: SessionStats::ZERO,
                 queue: VecDeque::new(),
+                submissions: Default::default(),
                 last_turn: None,
             },
             ids: HashSet::new(),
             accepted: HashSet::new(),
+            message_ids: HashSet::new(),
             totals: SessionStats::ZERO,
             current: None,
         }
@@ -857,10 +951,28 @@ impl ScanState {
             self.scan.archived_stats = self.totals;
         }
         match record {
-            Record::InputAccepted { accepted } => self.scan.queue.push_back(accepted),
+            Record::MessageAccepted { accepted } => {
+                if let Some(key) = &accepted.submission_id {
+                    self.scan.submissions.insert(key.clone(), accepted.clone());
+                }
+                self.scan.queue.push_back(StoredMessage {
+                    accepted,
+                    legacy_turn: None,
+                });
+            }
+            Record::InputAccepted { accepted } => self.scan.queue.push_back(accepted.into()),
             Record::ResultDelivered { .. } => {}
             Record::Config { config } => self.scan.init.config = config,
-            Record::TurnStart { id, input } => self.start_turn(id, input, path)?,
+            Record::TurnStart { id, input } => self.start_turn(id, None, input, path)?,
+            Record::MessageStart {
+                id,
+                message_id,
+                input,
+            } => self.start_turn(id, Some(message_id), input, path)?,
+            Record::InboxStep { step, consumed } => {
+                self.consume_messages(&step, &consumed, path)?;
+                self.push_step(&step, path)?;
+            }
             Record::TurnStep { step } => self.push_step(&step, path)?,
             Record::TurnEnd { stats, result, .. } => self.finish_turn(stats, result, path)?,
             Record::Usage { stats } => self.totals.usage = self.totals.usage.saturating_add(stats),
@@ -883,19 +995,61 @@ impl ScanState {
     fn start_turn(
         &mut self,
         id: TurnId,
+        message_id: Option<MessageId>,
         input: SessionInput,
         path: &Path,
     ) -> Result<(), ash_core::AshError> {
         if let Some(accepted) = self.scan.queue.pop_front() {
-            if accepted.id != id || accepted.input != input {
+            if accepted.accepted.message != input
+                || match message_id {
+                    Some(message_id) => accepted.accepted.id != message_id,
+                    None => accepted.legacy_turn != Some(id),
+                }
+            {
                 return Err(corrupt_at(path, "turn starts out of input order", None));
             }
+        } else if message_id.is_some() {
+            return Err(corrupt_at(path, "message starts without acceptance", None));
         }
         self.current = Some(ScanTurn {
             start: self.scan.valid_len,
             id,
             tool_calls: 0,
         });
+        Ok(())
+    }
+
+    fn consume_messages(
+        &mut self,
+        step: &Step,
+        ids: &[MessageId],
+        path: &Path,
+    ) -> Result<(), ash_core::AshError> {
+        let messages = step
+            .tool_calls()
+            .filter_map(|call| call.result.as_ref().ok())
+            .flat_map(|output| &output.messages)
+            .collect::<Vec<_>>();
+        if messages.len() != ids.len() {
+            return Err(corrupt_at(
+                path,
+                "inbox consumption does not match tool messages",
+                None,
+            ));
+        }
+        let mut seen = HashSet::new();
+        for (id, message) in ids.iter().zip(messages) {
+            let position = self
+                .scan
+                .queue
+                .iter()
+                .position(|queued| queued.accepted.id == *id)
+                .ok_or_else(|| corrupt_at(path, "consumed message was not pending", None))?;
+            if !seen.insert(*id) || self.scan.queue[position].accepted.message != *message {
+                return Err(corrupt_at(path, "invalid inbox consumption", None));
+            }
+            self.scan.queue.remove(position);
+        }
         Ok(())
     }
 
@@ -1011,9 +1165,12 @@ fn init_from_record(record: Record, path: &Path) -> Result<Init, ash_core::AshEr
         Record::Init { .. } => Err(corrupt_at(path, "Init.title cannot be empty", None)),
         Record::Config { .. }
         | Record::InputAccepted { .. }
+        | Record::MessageAccepted { .. }
         | Record::ResultDelivered { .. }
         | Record::TurnStart { .. }
+        | Record::MessageStart { .. }
         | Record::TurnStep { .. }
+        | Record::InboxStep { .. }
         | Record::TurnEnd { .. }
         | Record::Usage { .. }
         | Record::Checkpoint { .. } => Err(corrupt_at(path, "first record is not Init", None)),
@@ -2078,14 +2235,17 @@ mod tests {
         writer.accept(second.clone()).await.unwrap();
         drop(writer);
         let opened = store.open(identity.id()).await.unwrap().unwrap();
-        assert_eq!(opened.session.queue, VecDeque::from([second.clone()]));
+        assert_eq!(
+            opened.session.queue,
+            VecDeque::from([second.clone().into()])
+        );
         let turn = &opened.session.conversation.turns()[0];
         assert_eq!(turn.id, first.id);
         assert_eq!(turn.result, TurnResult::Interrupted);
         assert_eq!(turn.completed_tool_calls(), 1);
         drop(opened);
         let opened = store.open(identity.id()).await.unwrap().unwrap();
-        assert_eq!(opened.session.queue, VecDeque::from([second]));
+        assert_eq!(opened.session.queue, VecDeque::from([second.into()]));
         assert_eq!(opened.session.conversation.turns().len(), 1);
     }
 
@@ -2102,7 +2262,7 @@ mod tests {
         writer.accept(accepted.clone()).await.unwrap();
         drop(writer);
         let opened = store.open(identity.id()).await.unwrap().unwrap();
-        assert_eq!(opened.session.queue, VecDeque::from([accepted]));
+        assert_eq!(opened.session.queue, VecDeque::from([accepted.into()]));
         assert!(opened.session.conversation.turns().is_empty());
     }
 

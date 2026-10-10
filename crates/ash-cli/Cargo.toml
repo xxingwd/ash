@@ -8,11 +8,8 @@ name = "ash"
 path = "src/main.rs"
 
 [dependencies]
+ash-app.workspace = true
 ash-core = { workspace = true }
-ash-protocol = { workspace = true }
-ash-tools = { workspace = true }
-ash-agent = { workspace = true }
-ash-collab = { workspace = true }
 ash-tui = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -21,9 +18,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 owo-colors = { workspace = true }
-secrecy = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-sha2 = { workspace = true }
-tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

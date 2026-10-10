@@ -133,7 +133,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ash-cli"
+name = "ash-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -142,15 +142,29 @@ dependencies = [
  "ash-core",
  "ash-protocol",
  "ash-tools",
- "ash-tui",
- "clap",
  "futures",
- "owo-colors",
  "secrecy",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ash-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash-app",
+ "ash-core",
+ "ash-tui",
+ "clap",
+ "futures",
+ "owo-colors",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -236,6 +250,7 @@ dependencies = [
  "ansi-to-tui",
  "anyhow",
  "ash-agent",
+ "ash-app",
  "ash-collab",
  "ash-core",
  "crossterm",

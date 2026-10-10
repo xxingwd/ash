@@ -23,7 +23,6 @@ pub struct SessionSnapshot {
     pub last_turn: Option<TurnId>,
     pub queued_turns: usize,
     pub current_input: Option<Arc<crate::AcceptedInput>>,
-    pub queued_reports: std::collections::BTreeMap<String, usize>,
     pub last_result: Option<ExecutionStatus>,
     pub phase: SessionPhase,
     pub context: Option<ContextUsage>,

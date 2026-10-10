@@ -1,11 +1,13 @@
 # Rust API migration
 
-Existing session journals still load, and image byte-array serialization is unchanged. New opaque
-continuation items require an updated reader; older binaries reject the new journal variant.
+Existing session journals still load, including old accepted inputs, Agent sender identities and
+ChildResult history. Image byte-array serialization is unchanged. New MessageAccepted, MessageStart
+and InboxStep records, System messages and opaque continuations require an updated reader; older
+binaries cannot read journals after new writes.
 
 | Previous API | Current API | Migration |
 | --- | --- | --- |
-| CLI-mediated TUI command/event channels | `App::run(Session, AgentControl, Arc<dyn ModelCatalog>, InputRecorder)` | Pass the live session and control directly. Supply model catalog and input-history callbacks from the embedding application. |
+| TUI-owned runtime/control and session-tree lifecycle | `ash_tui::App::run(Session, Arc<ash_app::App>, Project, InputRecorder)` | Load `ash_app::AppConfig`, register a project, create/resume through App, and pass the shared App. Custom runtimes use `App::with_runtime` and `attach_session`. |
 | `Agent::tools() -> &[Arc<dyn Tool>]` | `Agent::tools() -> impl Iterator<Item = &Arc<dyn Tool>>` | Remove `.iter()`; use iterator operations or collect when a slice is required. |
 | `Content::Image.data: Vec<u8>` | `Content::Image.data: Arc<[u8]>` | Convert owned byte buffers with `.into()`; use `.as_ref()` when reading a slice. |
 | `SessionHistory { conversation, snapshot }` | `SessionHistory { conversation, snapshot, active }` | Include `active` when constructing history. Recover its committed steps before consuming buffered events. |
@@ -23,9 +25,14 @@ an estimate and a repeatable stream factory backed by one serialized body. Route
 preparation with the same API model mapping as `stream`. Clients returning `None` retain the
 runtime's generic estimate. Context budget failures now use `AshError::Config`.
 
-The TUI owns cleanup from terminal initialization through exit. Selection preparation preserves the
-current session; adoption precedes retirement, and retirement failures warn without reverting the
-selection. Exit waits for in-flight session initialization and closes unadopted and retired trees.
+App owns roots and per-project execution assembly. ModelCatalog, ModelOption and ModelSelection are
+interface-neutral ash-app types; the TUI converts display options. New roots use application defaults,
+resume uses the saved model, and fork uses the source configuration. Switching selection leaves the
+previous root alive. `App::resume_session` reuses an active root and writer. TUI exit waits for pending
+initialization and calls `App::shutdown`; embedding callers should explicitly await shutdown.
+`App::list_sessions` reads metadata without creating actors or preparing provider credentials.
+`Session::observe` returns history and events at one actor boundary. `history` remains the current
+model-memory window, not a complete-history browsing API.
 Fork and undo initialization no longer block the source actor, and failed initialization or activation
 removes the newly allocated fork's journal.
 
@@ -50,26 +57,42 @@ Compaction now retains model-reported usage when a summary is rejected or cancel
 
 `webfetch` preserves unfamiliar result layouts, featured answers, and reference links alongside recognized search results. Related-query text may appear in the returned Markdown. Navigation, footer, and image elements are omitted only when a recognized search result is present; ordinary pages and wholly unfamiliar search layouts keep their existing conversion behavior.
 
-## Collaboration and yielding
+## Inbox and collaboration
 
-- Model tool `list` is now `agent_status`; old list transcript entries remain displayable. No model
-  alias is installed. Root-only `wait {}` stays running until the inbox has an accepted input, then
-  yields the current turn; queued inputs create new turns. It observes without consuming, responds to
-  cancellation/closure, and uses ordinary tool rendering. With no input it keeps waiting.
-- Match the new `TurnResult::Yielded` and `ExecutionStatus::Yielded` variants. Older readers cannot
-  read the new terminal variant. ToolOutput adds ephemeral `turn_control`, omitted from serialization;
-  use `..Default::default()` in literals. Yielding tool steps are persisted before TurnEnd. A crash
-  between them follows existing Interrupted recovery without re-executing committed tools.
-- Session command and input mailboxes are unbounded. `SessionError::QueueFull` is removed.
-- `outputs()`, `acknowledge()`, `pending_results`, `DeliveryId`, result cursors and acceptance
-  positions are removed. `SessionOutput` retains only turn/status/text. Repeated reports are independent
-  FIFO inputs; there is no replay, deduplication or delivery guarantee across restarts.
-- `Runtime::with_completion` observes a persisted turn before its session becomes idle. Collaboration
-  submits live reports through this hook; the callback must not await commands to its own actor.
-  `close_idle()` checks execution and queue state atomically. There are no managed routing tasks.
-- Snapshot queued_reports counts reports by agent name; agent_status includes reports_queued and
-  processing_report, derived from the parent inbox and current input.
-- New journals omit TurnEnd.output and never write ResultDelivered. Old delivery metadata is ignored
-  on read, including SessionOutput.id; only SessionOutput allows these extra fields. Journal record
-  structure, FIFO input order and duplicate TurnId checks remain strict. Interrupted turns are recorded
-  on restoration without resending a report. Queued inputs still restore and execute normally.
+- `Submission::id()` is now `MessageId`, not TurnId. TurnId is allocated when ordinary FIFO execution
+  starts. Use Started / Finished events or the completed Turn for execution correlation. `submit`
+  still acknowledges only durable acceptance; dropping its handle does not cancel work.
+- `Session::submit_once(SubmissionId, input)` persists session-scoped idempotency. Matching retries
+  return the original message ID after restart; changed content fails with SubmissionConflict.
+  Unkeyed messages remain independent. A Submission consumed by a tool returns MessageConsumed.
+- `SessionInput::Agent.sender` is `AgentSender { session_id, name }`. Use `.into()` to convert a
+  SessionIdentity when no collaboration display name is available. System notifications have an
+  explicit agent/status/diagnostic variant. Legacy ChildResult remains readable without inferred ID.
+- `ToolOutput.messages` stores received typed content; ordinary outputs default to empty. Its
+  `inbox_receipt` is ephemeral and validated by the actor, never serialized or shown to a model.
+  Use `..Default::default()` in literals. Messages and their consumed IDs commit together in InboxStep.
+  Uncommitted or failed reservations restore acceptance order; interrupted committed turns retain
+  consumed messages in history and do not replay them.
+- Model tool `wait` is replaced by `wait_agent { agents?: string[] }`. Omission selects all existing
+  children at invocation, empty arrays reject, duplicates deduplicate, and unknown targets fail.
+  It waits for all chosen targets to stop and their owned deliveries to settle, then returns only
+  their pending Agent/System messages. User and other-agent inputs stay queued. Each target returns
+  received/no_messages plus state and last result; stopped targets without messages return immediately.
+  It continues the same turn after ordinary Step commit. TurnControl::Yield and Yielded stay readable
+  for legacy/custom tools but are no longer collaboration behavior. No `wait` model alias is installed.
+- Both parent and child have `message`; children address `parent` and cannot create/remove/wait on
+  agents. The model can send a text string or structured Input, but cannot provide sender identity.
+  The public control MessageArgs now takes Input. Accepted results contain no execution/inbox IDs.
+- Successful child turns no longer automatically send ChildResult. Models choose whether to send
+  messages; completion hooks send abnormal System diagnostics only. Cross-session delivery remains
+  best-effort with no replay/transaction. Owned acceptance tasks finish after caller cancellation;
+  wait/drain observe transient in-flight deliveries as well as Session snapshots.
+- SessionSnapshot removes queued_reports. AgentInfo adds stable id and removes reports_queued and
+  processing_report. Queue counts and execution state come only from actors. Status display keeps
+  legacy tool transcript fallbacks.
+- Session command/inbox mailboxes are unbounded; QueueFull stays removed. Earlier delivery cursors,
+  acknowledge/outputs APIs and ResultDelivered writes remain removed. Old delivery fields are read
+  only in supported legacy output records. Unknown fields and duplicate consumption remain errors.
+- Accepted compaction is owned by the actor even if its caller disconnects; use the explicit token,
+  Session cancellation or close to cancel it. App shutdown closes all roots, including unselected
+  or unadopted sessions; removing a project changes only persisted navigation.

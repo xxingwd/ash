@@ -42,6 +42,10 @@ pub enum StorageError {
 /// Session lifecycle failures that callers already branch on.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum SessionError {
+    #[error("submission id reused with different input")]
+    SubmissionConflict,
+    #[error("message was consumed by wait_agent instead of starting an execution")]
+    MessageConsumed,
     #[error("session is busy; cancel and wait for the active turn before retrying")]
     Busy,
     #[error("child sessions cannot be resumed, forked, or undone")]

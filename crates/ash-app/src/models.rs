@@ -13,8 +13,73 @@ use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use crate::Cli;
+use crate::config::AppConfig;
 use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
+
+#[derive(Debug, Clone)]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+    pub current: bool,
+    pub recent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelSelection {
+    pub name: String,
+    pub provider: String,
+    pub protocol: String,
+    pub context_window: usize,
+}
+
+pub trait ModelCatalog: Send + Sync {
+    fn choices(&self, current: &str) -> Vec<ModelOption>;
+    fn resolve(&self, id: &str) -> Result<ModelSelection>;
+    fn remember(&self, id: String) -> futures::future::BoxFuture<'static, Result<()>>;
+}
+
+pub(crate) struct Catalog {
+    pub models: Arc<Models>,
+    pub recent: Arc<tokio::sync::Mutex<()>>,
+    pub values: Arc<std::sync::RwLock<Vec<String>>>,
+    pub data_dir: PathBuf,
+}
+
+impl ModelCatalog for Catalog {
+    fn choices(&self, current: &str) -> Vec<ModelOption> {
+        self.models.choices(
+            current,
+            &self
+                .values
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+    fn resolve(&self, id: &str) -> Result<ModelSelection> {
+        self.models.prepare(id)?;
+        Ok(ModelSelection {
+            name: self.models.display_name(id)?,
+            provider: self.models.provider_name(id)?,
+            protocol: self.models.protocol(id)?,
+            context_window: self.models.context_window(id)?,
+        })
+    }
+    fn remember(&self, id: String) -> futures::future::BoxFuture<'static, Result<()>> {
+        let gate = self.recent.clone();
+        let values = self.values.clone();
+        let data_dir = self.data_dir.clone();
+        Box::pin(async move {
+            let _guard = gate.lock().await;
+            let mut recent = values
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let result = remember_at(&mut recent, &id, data_dir).await;
+            *values.write().unwrap_or_else(|error| error.into_inner()) = recent;
+            result
+        })
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,13 +121,13 @@ pub struct Models {
 }
 
 impl Models {
-    pub fn load(cli: &Cli) -> Result<(Arc<Self>, String, Vec<String>)> {
-        let path = config_path();
-        let config = read_config(&path)?;
-        let recent = read_recent(&ash_core::ash_data_dir().join("model.json"))?;
-        let explicit = cli.model.clone();
-        let default = config.model.clone();
-        let models = Self::from_config(config)
+    pub fn load(config: &AppConfig) -> Result<(Arc<Self>, String, Vec<String>)> {
+        let path = config.data_dir.join("ash.yaml");
+        let loaded = read_config(&path)?;
+        let recent = read_recent(&config.data_dir.join("model.json"))?;
+        let explicit = config.model.clone();
+        let default = loaded.model.clone();
+        let models = Self::from_config(loaded)
             .with_context(|| format!("invalid configuration: {}", path.display()))?;
         let selected = select_model(explicit, default, &recent, &models.entries)?;
         Ok((Arc::new(models), selected, recent))
@@ -147,11 +212,11 @@ impl Models {
         Ok(self.entry(id)?.provider.protocol.to_string())
     }
 
-    pub fn choices(&self, current: &str, recent: &[String]) -> Vec<ash_tui::ModelOption> {
+    pub fn choices(&self, current: &str, recent: &[String]) -> Vec<ModelOption> {
         let mut choices = self
             .entries
             .iter()
-            .map(|(id, entry)| ash_tui::ModelOption {
+            .map(|(id, entry)| ModelOption {
                 id: id.clone(),
                 name: entry.name.clone(),
                 current: id == current,
@@ -241,6 +306,7 @@ fn resolve_key(value: &str) -> Result<SecretString> {
     Ok(SecretString::from(key))
 }
 
+#[cfg(test)]
 fn config_path() -> PathBuf {
     ash_core::ash_data_dir().join("ash.yaml")
 }
@@ -263,14 +329,13 @@ fn read_recent(path: &Path) -> Result<Vec<String>> {
     }
 }
 
-pub async fn remember(recent: &mut Vec<String>, id: &str) -> Result<()> {
+async fn remember_at(recent: &mut Vec<String>, id: &str, directory: PathBuf) -> Result<()> {
     recent.retain(|item| item != id);
     recent.insert(0, id.to_owned());
     recent.truncate(10);
     let bytes = serde_json::to_vec(recent)?;
     tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::Write;
-        let directory = ash_core::ash_data_dir();
         std::fs::create_dir_all(&directory)?;
         let mut file = tempfile::NamedTempFile::new_in(&directory)?;
         file.write_all(&bytes)?;

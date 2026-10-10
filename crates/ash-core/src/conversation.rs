@@ -8,7 +8,7 @@ const MAX_COMPACT_TOOL_OUTPUT_CHARS: usize = 8 * 1024;
 const COMPACT_TOOL_OUTPUT_TRUNCATED: &str = "\n... tool output truncated ...";
 const COMPACT_TOOL_OUTPUT_TAIL_CHARS: usize = 2 * 1024;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub content: Vec<Content>,
@@ -339,8 +339,8 @@ impl Conversation {
             prompt.push_str("\n\n");
         }
         for turn in &self.turns {
-            prompt.push_str("[User]\n");
-            prompt.push_str(&turn.input.text());
+            prompt.push_str("[Input]\n");
+            prompt.push_str(&turn.input.display_text());
             prompt.push('\n');
             for step in &turn.steps {
                 for item in &step.items {
@@ -363,7 +363,13 @@ impl Conversation {
                             prompt.push_str(&call.arguments.to_string());
                             prompt.push_str("\nResult: ");
                             match &call.result {
-                                Ok(output) => push_compact_tool_output(&mut prompt, &output.text),
+                                Ok(output) => {
+                                    push_compact_tool_output(&mut prompt, &output.text);
+                                    for message in &output.messages {
+                                        prompt.push_str("\n[Received message]\n");
+                                        prompt.push_str(&message.display_text());
+                                    }
+                                }
                                 Err(error) => push_compact_tool_output(&mut prompt, error),
                             }
                             prompt.push('\n');
@@ -599,6 +605,56 @@ mod tests {
         assert_eq!(conversation.turns(), &[Arc::clone(&second)]);
         assert_eq!(context.summary(), Some("summary"));
         assert_eq!(context.turns(), &[second]);
+    }
+
+    #[test]
+    fn compaction_keeps_received_message_sources_when_tool_text_is_truncated() {
+        use crate::{AgentSender, ExecutionStatus, SessionId, SessionInput};
+        let sender = AgentSender {
+            session_id: SessionId::new(),
+            name: "same name".into(),
+        };
+        let message = SessionInput::Agent {
+            sender: sender.clone(),
+            input: "original agent content".into(),
+        };
+        let notification = SessionInput::System {
+            agent: sender.clone(),
+            status: ExecutionStatus::Failed,
+            diagnostic: "runtime diagnostic".into(),
+        };
+        let mut conversation = Conversation::new();
+        conversation.push(
+            Arc::new(Turn {
+                id: TurnId::new(),
+                input: message.clone(),
+                steps: vec![Arc::new(Step {
+                    items: vec![Item::ToolCall(ToolCall {
+                        id: ToolCallId::new(),
+                        name: "wait_agent".into(),
+                        arguments: serde_json::json!({}),
+                        result: Ok(ToolOutput {
+                            text: "large tool header".repeat(MAX_COMPACT_TOOL_OUTPUT_CHARS),
+                            messages: vec![message, notification],
+                            ..Default::default()
+                        }),
+                    })],
+                })],
+                result: TurnResult::Stopped(StopReason::EndTurn),
+                stats: Default::default(),
+            }),
+            None,
+        );
+        let prompt = conversation.compact_prompt().unwrap();
+        assert!(!prompt.contains("[User]"));
+        assert!(prompt.contains(COMPACT_TOOL_OUTPUT_TRUNCATED));
+        assert!(prompt.contains(&format!("Agent same name [{}]", sender.session_id)));
+        assert!(prompt.contains(&format!(
+            "System notification for same name [{}]",
+            sender.session_id
+        )));
+        assert!(prompt.contains("original agent content") && prompt.contains("runtime diagnostic"));
+        assert_eq!(prompt.matches("[Received message]").count(), 2);
     }
 
     #[test]

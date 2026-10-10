@@ -960,7 +960,7 @@ mod tests {
                 last_turn: None,
                 queued_turns: 0,
                 current_input: None,
-                queued_reports: Default::default(),
+
                 last_result: None,
                 phase: if active {
                     ash_core::SessionPhase::Running {

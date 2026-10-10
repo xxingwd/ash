@@ -8,6 +8,7 @@ members = [
     "crates/ash-collab",
     "crates/ash-tui",
     "crates/ash-cli",
+    "crates/ash-app",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal
+ash-app = { path = "crates/ash-app" }
 ash-core = { path = "crates/ash-core" }
 ash-protocol = { path = "crates/ash-protocol" }
 ash-tools = { path = "crates/ash-tools" }

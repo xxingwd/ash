@@ -40,9 +40,11 @@ fn unique_name(name: &str, used: &BTreeSet<&str>) -> String {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MessageArgs {
-    #[schemars(description = "Exact agent name returned by agent or agent_status.")]
+    #[schemars(
+        description = "Direct child name or session ID; children address their parent as parent."
+    )]
     pub agent: String,
-    pub message: String,
+    pub message: MessageBody,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -77,5 +79,22 @@ mod tests {
     fn new_trees_draw_names_from_the_dictionary() {
         let name = next_agent_name(&Tree::default());
         assert!(EN::NAME_FIRST_NAME.contains(&name.as_str()));
+    }
+}
+
+/// Text is convenient for model calls; structured Input preserves images when needed.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum MessageBody {
+    Text(String),
+    Content(ash_core::Input),
+}
+
+impl From<MessageBody> for ash_core::Input {
+    fn from(message: MessageBody) -> Self {
+        match message {
+            MessageBody::Text(text) => text.into(),
+            MessageBody::Content(input) => input,
+        }
     }
 }

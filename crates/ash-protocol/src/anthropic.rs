@@ -100,17 +100,20 @@ fn push_step(messages: &mut Vec<Value>, step: &Step, model: &str) {
     let results = step
         .tool_calls()
         .map(|call| {
-            let (text, attachments, is_error) = match &call.result {
-                Ok(output) => (output.text.as_str(), output.attachments.as_slice(), false),
-                Err(error) => (error.as_str(), &[][..], true),
+            let (projection, is_error) = match &call.result {
+                Ok(output) => (output.model_input(), false),
+                Err(error) => (ash_core::Input::user(error), true),
             };
-            let mut content = vec![json!({"type": "text", "text": text})];
-            content.extend(attachments.iter().map(|attachment| match attachment {
-                ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
-                ash_core::Content::Image { media_type, data } => {
-                    anthropic_image_block(media_type, data)
-                }
-            }));
+            let content = projection
+                .content
+                .iter()
+                .map(|attachment| match attachment {
+                    ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
+                    ash_core::Content::Image { media_type, data } => {
+                        anthropic_image_block(media_type, data)
+                    }
+                })
+                .collect::<Vec<_>>();
             json!({
                 "type": "tool_result",
                 "tool_use_id": call.id.as_str(),

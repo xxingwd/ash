@@ -88,7 +88,7 @@ fn tool_spec(name: &str) -> ToolSpec {
                 .and_then(Value::as_str)
                 .map_or_else(|| "all agents".into(), sanitize_single_line)
         }),
-        "wait" | "message" | "remove" => {
+        "wait" | "wait_agent" | "message" | "remove" => {
             ToolSpec::new(GENERIC_EXPANDABLE, |args| string_argument(args, "agent"))
         }
         _ => ToolSpec::new(GENERIC_PREVIEW, |_| String::new()),

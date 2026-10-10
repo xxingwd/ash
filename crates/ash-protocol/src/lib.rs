@@ -219,6 +219,24 @@ pub(crate) fn context_turns(
         )
 }
 
+/// Text-only tool-result protocols carry images in a following user content block.
+/// Keep the originating tool call and each message envelope beside its content.
+fn tool_attachments(output: &ash_core::ToolOutput, id: &ash_core::ToolCallId) -> Vec<Content> {
+    let mut content = output.attachments.clone();
+    if !output.messages.is_empty() {
+        content.push(Content::Text(format!(
+            "Received message content for tool call {id}:"
+        )));
+        content.extend(
+            output
+                .messages
+                .iter()
+                .flat_map(|message| message.model_input().content.clone()),
+        );
+    }
+    content
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use ash_core::{
@@ -260,6 +278,83 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use ash_core::Content;
+
+    #[test]
+    fn received_messages_preserve_provenance_and_image_boundaries_in_every_protocol() {
+        use ash_core::{
+            AgentSender, ExecutionStatus, MessageId, SessionId, SessionInput, ToolOutput,
+        };
+        let a = SessionId::new();
+        let b = SessionId::new();
+        let receipt = MessageId::new();
+        let sender = |id, name: &str| AgentSender {
+            session_id: id,
+            name: name.into(),
+        };
+        let output = ToolOutput {
+            text: "wait status".into(),
+            messages: vec![
+                SessionInput::Agent {
+                    sender: sender(a, "Alice"),
+                    input: Input {
+                        content: vec![
+                            Content::Text("image from Alice".into()),
+                            Content::Image {
+                                media_type: "image/png".into(),
+                                data: vec![1, 2, 3].into(),
+                            },
+                        ],
+                    },
+                },
+                SessionInput::System {
+                    agent: sender(b, "Bob"),
+                    status: ExecutionStatus::Failed,
+                    diagnostic: "runtime failure".into(),
+                },
+            ],
+            inbox_receipt: Some(receipt),
+            ..Default::default()
+        };
+        let request =
+            test_support::request(vec![test_support::tool_result("wait-call", Ok(output))]);
+        for body in [
+            anthropic::build_request(request.view()),
+            completions::build_request(request.view()),
+            responses::build_request(request.view()),
+        ] {
+            let wire = body.to_string();
+            assert!(wire.contains(&a.to_string()));
+            assert!(wire.contains(&b.to_string()));
+            assert!(wire.contains("Alice") && wire.contains("Bob"));
+            assert!(wire.contains("system_notification") && wire.contains("runtime failure"));
+            assert!(!wire.contains(&receipt.to_string()));
+            let blocks = if body.get("input").is_some() {
+                &body["input"][3]["content"]
+            } else if body["messages"][2]["role"] == "tool" {
+                &body["messages"][3]["content"]
+            } else {
+                &body["messages"][2]["content"][0]["content"]
+            };
+            let blocks = blocks.as_array().unwrap();
+            let image = blocks
+                .iter()
+                .position(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("image" | "image_url" | "input_image")
+                    )
+                })
+                .unwrap();
+            assert!(blocks[image - 1].to_string().contains("image from Alice"));
+            assert!(blocks[..image]
+                .iter()
+                .any(|block| block.to_string().contains("Alice")));
+            assert!(blocks[image].to_string().contains("AQID"));
+            assert!(blocks[image + 1..]
+                .iter()
+                .any(|block| block.to_string().contains("Bob")));
+        }
+    }
 
     #[test]
     fn protocol_display_uses_the_stable_configuration_names() {

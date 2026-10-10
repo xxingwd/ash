@@ -20,7 +20,10 @@ impl ModelClient for Model {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let text = request.context.current().unwrap().0.text();
         self.requests.lock().unwrap().push(text.clone());
-        let child = text.starts_with("<agent_message");
+        if text == "hold parent" {
+            return Ok(Box::pin(futures::stream::pending()));
+        }
+        let child = text.starts_with("<agent_message") && text.contains("\"name\":\"root\"");
         let gate = self.gate.clone();
         Ok(Box::pin(
             futures::stream::once(async move {
@@ -112,69 +115,77 @@ pub(crate) async fn shutdown(control: &AgentControl, root: &Session) {
 }
 
 #[tokio::test]
-async fn wait_observes_the_inbox_without_consuming_messages_and_can_be_cancelled() {
-    let (_directory, control, root, _, _) = setup(0).await;
-    let active = root
-        .submit(SessionInput::Agent {
-            sender: root.identity(),
-            input: "blocked".into(),
-        })
-        .await
-        .unwrap();
+async fn wait_observes_targets_instead_of_parent_messages_and_can_be_cancelled() {
+    let (_directory, control, root, gate, _) = setup(0).await;
+    let active = root.submit("hold parent").await.unwrap();
+    let child = child(&control, &root, Some("work")).await;
     let tools = control.tools().unwrap();
-    let wait = tools.iter().find(|tool| tool.name() == "wait").unwrap();
+    let wait = tools
+        .iter()
+        .find(|tool| tool.name() == "wait_agent")
+        .unwrap();
+    for args in [
+        serde_json::json!({"agents":[]}),
+        serde_json::json!({"agents":["unknown"]}),
+    ] {
+        assert!(wait.execute(context(&root), args).await.is_err());
+    }
     let ctx = context(&root);
-    let cancellation = ctx.cancellation.clone();
+    let cancelled = ctx.cancellation.clone();
     let operation = wait.execute(ctx, serde_json::json!({}));
     tokio::pin!(operation);
     assert!(futures::poll!(&mut operation).is_pending());
-    cancellation.cancel();
+    root.submit("ordinary input").await.unwrap();
+    assert!(futures::poll!(&mut operation).is_pending());
+    cancelled.cancel();
     assert!(matches!(
         operation.await,
         Err(ash_core::ToolError::Cancelled)
     ));
-    assert!(root.snapshot().phase.is_active());
-    assert_eq!(root.snapshot().queued_turns, 0);
-
+    assert_eq!(root.snapshot().queued_turns, 1);
     let operation = wait.execute(context(&root), serde_json::json!({}));
     tokio::pin!(operation);
     assert!(futures::poll!(&mut operation).is_pending());
-    root.submit("next input").await.unwrap();
-    let output = operation.await.unwrap();
-    assert_eq!(output.turn_control, ash_core::TurnControl::Yield);
-    assert_eq!(root.snapshot().queued_turns, 1);
-    // Already accepted input completes wait immediately without consuming it.
-    assert_eq!(
-        wait.execute(context(&root), serde_json::json!({}))
-            .await
-            .unwrap()
-            .turn_control,
-        ash_core::TurnControl::Yield
-    );
+    gate.add_permits(1);
+    let output = tokio::time::timeout(Duration::from_secs(5), operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.messages.is_empty());
+    let result: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+    assert_eq!(result["agents"][0]["message_status"], "no_messages");
+    assert_eq!(result["agents"][0]["id"], child.id().to_string());
+    assert_eq!(output.turn_control, ash_core::TurnControl::Continue);
     assert_eq!(root.snapshot().queued_turns, 1);
     active.cancel();
     drain(&control, &root).await;
-    let closing_wait = wait.execute(context(&root), serde_json::json!({}));
-    tokio::pin!(closing_wait);
-    assert!(futures::poll!(&mut closing_wait).is_pending());
-    root.close().await.unwrap();
-    assert!(closing_wait.await.is_err());
-    control.close(root.id()).await.unwrap();
+    shutdown(&control, &root).await;
 }
 
 #[tokio::test]
-async fn waiting_tool_finishes_before_the_next_input_starts_its_own_turn() {
+async fn wait_tool_commits_messages_and_continues_the_same_turn() {
     struct WaitModel(std::sync::atomic::AtomicUsize);
     impl ModelClient for WaitModel {
-        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
-            let event = if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let index = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if index == 1 {
+                let output = request.context.current().unwrap().1[0]
+                    .tool_calls()
+                    .next()
+                    .unwrap()
+                    .result
+                    .as_ref()
+                    .unwrap();
+                assert!(output.text.contains("no_messages"));
+            }
+            let event = if index == 0 {
                 ModelEvent::ToolCall {
                     id: ash_core::ToolCallId::from_provider("wait-1"),
-                    name: "wait".into(),
+                    name: "wait_agent".into(),
                     arguments: "{}".into(),
                 }
             } else {
-                ModelEvent::Text("next input handled".into())
+                ModelEvent::Text("continued".into())
             };
             Ok(Box::pin(futures::stream::iter([
                 Ok(event),
@@ -189,46 +200,38 @@ async fn waiting_tool_finishes_before_the_next_input_starts_its_own_turn() {
     });
     let control = AgentControl::new(runtime, vec![config()]).unwrap();
     let root = control.runtime().start(&config()).unwrap();
-    let mut events = root.events();
-    let first = root.submit("wait for the next input").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !matches!(events.next().await, Some(Ok(ash_core::SessionEvent::ToolStarted { name, .. })) if name == "wait") {}
-    }).await.unwrap();
-    assert!(root.snapshot().phase.is_active());
-    assert_eq!(root.snapshot().stats.turns, 0);
-    let second = root.submit("report").await.unwrap();
-    assert_ne!(first.id(), second.id());
-    let first_turn = first.wait().await.unwrap();
-    assert_eq!(first_turn.result, ash_core::TurnResult::Yielded);
-    assert!(first_turn.tool_calls().next().unwrap().result.is_ok());
-    let second_turn = second.wait().await.unwrap();
-    assert_eq!(second_turn.input.text(), "report");
+    let _child = child(&control, &root, None).await;
+    let turn = root
+        .submit("wait for stopped child")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.result,
+        ash_core::TurnResult::Stopped(StopReason::EndTurn)
+    );
+    assert_eq!(turn.steps.len(), 2);
+    assert_eq!(turn.visible_text().as_deref(), Some("continued"));
+    assert_eq!(root.snapshot().stats.turns, 1);
     assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     shutdown(&control, &root).await;
 }
 
 #[tokio::test]
-async fn child_result_automatically_starts_an_idle_parent() {
-    let (_directory, control, root, _gate, _) = setup(1).await;
-    let child = child(&control, &root, Some("inspect")).await;
+async fn ordinary_child_completion_sends_no_automatic_report() {
+    let (_directory, control, root, _, _) = setup(1).await;
+    let _child = child(&control, &root, Some("inspect")).await;
     drain(&control, &root).await;
-    let history = root.history().await.unwrap();
-    assert_eq!(history.conversation.turns().len(), 1);
-    let SessionInput::ChildResult { agent, result } = &history.conversation.turns()[0].input else {
-        panic!("child result input");
-    };
-    assert_eq!(
-        result.turn,
-        child.history().await.unwrap().conversation.turns()[0].id
-    );
-    assert_eq!(
-        agent,
-        &control.view(&root).collaboration.unwrap().agents[0]
-            .info
-            .name
-    );
-    assert!(result.text.contains("inspect"));
-    assert_eq!(history.snapshot.stats.turns, 1);
+    assert_eq!(root.snapshot().stats.turns, 0);
+    assert!(root
+        .history()
+        .await
+        .unwrap()
+        .conversation
+        .turns()
+        .is_empty());
     shutdown(&control, &root).await;
 }
 
@@ -244,7 +247,7 @@ async fn failed_child_execution_is_reported_and_parent_can_continue() {
                     ProtocolError::InvalidRequest("child model failed".into()),
                 )])));
             }
-            let text = if input.contains("<child_result>") {
+            let text = if input.contains("<system_notification>") {
                 "parent received the child failure"
             } else {
                 "parent continued after the child failure"
@@ -283,11 +286,17 @@ async fn failed_child_execution_is_reported_and_parent_can_continue() {
         .items()
         .filter_map(ash_core::Item::text)
         .any(|text| text.contains("parent received the child failure")));
-    let SessionInput::ChildResult { result, .. } = &history.conversation.turns()[0].input else {
-        panic!("parent should receive a child result");
+    let SessionInput::System {
+        agent,
+        status,
+        diagnostic,
+    } = &history.conversation.turns()[0].input
+    else {
+        panic!("parent should receive a system diagnostic");
     };
-    assert_eq!(result.status, ash_core::ExecutionStatus::Failed);
-    assert!(result.text.contains("Agent failed:") && result.text.contains("child model failed"));
+    assert_eq!(*status, ash_core::ExecutionStatus::Failed);
+    assert_eq!(agent.session_id, child.id());
+    assert!(diagnostic.contains("Agent failed:") && diagnostic.contains("child model failed"));
 
     let continued = root
         .submit("continue after failure")
@@ -304,96 +313,62 @@ async fn failed_child_execution_is_reported_and_parent_can_continue() {
 }
 
 #[tokio::test]
-async fn identical_child_reports_are_delivered_as_separate_turns() {
+async fn identical_explicit_messages_wake_the_parent_as_independent_inputs() {
     let (_directory, control, root, _, _) = setup(1).await;
     let child = child(&control, &root, None).await;
-    let first = child.submit("same").await.unwrap();
-    let second = child.submit("same").await.unwrap();
-    let first = first.wait().await.unwrap();
-    let second = second.wait().await.unwrap();
+    for _ in 0..2 {
+        control
+            .message(
+                context(&child),
+                MessageArgs {
+                    agent_id: root.id(),
+                    message: "same".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
     drain(&control, &root).await;
     let history = root.history().await.unwrap();
-    let reports = history
-        .conversation
-        .turns()
-        .iter()
-        .map(|turn| {
-            let SessionInput::ChildResult { result, .. } = &turn.input else {
-                panic!("report");
-            };
-            result
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(reports.len(), 2);
-    assert_eq!(reports[0].text, reports[1].text);
-    assert_eq!((reports[0].turn, reports[1].turn), (first.id, second.id));
+    assert_eq!(history.conversation.turns().len(), 2);
+    assert_ne!(
+        history.conversation.turns()[0].id,
+        history.conversation.turns()[1].id
+    );
+    for turn in history.conversation.turns() {
+        let SessionInput::Agent { sender, input } = &turn.input else {
+            panic!("agent message");
+        };
+        assert_eq!(sender.session_id, child.id());
+        assert_eq!(input.text(), "same");
+    }
     shutdown(&control, &root).await;
 }
 
 #[tokio::test]
-async fn busy_parent_accepts_child_results_beyond_the_old_capacity() {
-    let (_directory, control, root, _gate, _) = setup(0).await;
-    let active = root
-        .submit(SessionInput::Agent {
-            sender: root.identity(),
-            input: "blocked".into(),
-        })
-        .await
-        .unwrap();
+async fn busy_parent_accepts_explicit_messages_beyond_the_old_capacity() {
+    let (_directory, control, root, _, _) = setup(0).await;
+    let active = root.submit("hold parent").await.unwrap();
     root.history().await.unwrap();
     for index in 0..130 {
         root.submit(format!("queued {index}")).await.unwrap();
     }
     let child = child(&control, &root, None).await;
-    child
-        .submit("finished")
-        .await
-        .unwrap()
-        .wait()
+    let accepted = control
+        .message(
+            context(&child),
+            MessageArgs {
+                agent_id: root.id(),
+                message: "finished".into(),
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(child.snapshot().stats.turns, 1);
-    assert!(root.snapshot().queued_turns >= 130);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let changes = root.changes();
-            let changed = changes.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let Listing::Agent(info) = control
-                .list(
-                    context(&root),
-                    ListArgs {
-                        agent_id: Some(child.id()),
-                    },
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("one agent");
-            };
-            if info.reports_queued == 1 {
-                assert!(!info.processing_report);
-                break;
-            }
-            changed.await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(accepted.accepted);
+    assert_eq!(root.snapshot().queued_turns, 131);
     active.cancel();
     drain(&control, &root).await;
     assert_eq!(root.snapshot().stats.turns, 132);
-    let history = root.history().await.unwrap();
-    assert_eq!(
-        history
-            .conversation
-            .turns()
-            .iter()
-            .filter(|turn| matches!(turn.input, SessionInput::ChildResult { .. }))
-            .count(),
-        1
-    );
     shutdown(&control, &root).await;
 }
 
@@ -501,8 +476,11 @@ async fn report_persistence_failure_still_marks_collaboration_unavailable() {
     let child = child(&control, &root, None).await;
     // The parent's first accepted input must fail to open its journal.
     std::fs::create_dir(directory.path().join(format!("{}.jsonl", root.id()))).unwrap();
-    let turn = child.submit("finish").await.unwrap().wait().await.unwrap();
-    assert!(matches!(turn.result, ash_core::TurnResult::Stopped(_)));
+    let active = child.submit("hold parent").await.unwrap();
+    child.history().await.unwrap();
+    active.cancel();
+    let turn = active.wait().await.unwrap();
+    assert_eq!(turn.result, ash_core::TurnResult::Cancelled);
     assert_eq!(
         control.view(&root).collaboration.unwrap().lifecycle,
         ash_core::CollaborationLifecycle::Unavailable
@@ -542,7 +520,7 @@ async fn cancellation_settles_only_the_current_child_input() {
         history.conversation.turns()[1].result,
         ash_core::TurnResult::Stopped(_)
     ));
-    assert_eq!(root.snapshot().stats.turns, 2);
+    assert_eq!(root.snapshot().stats.turns, 1);
     shutdown(&control, &root).await;
 }
 
@@ -580,7 +558,7 @@ async fn shutdown_keeps_queued_child_work_for_restore() {
         .input
         .text()
         .contains("second"));
-    assert_eq!(resumed.snapshot().stats.turns, 2);
+    assert_eq!(resumed.snapshot().stats.turns, 1);
     shutdown(&control, &resumed).await;
 }
 
@@ -628,9 +606,9 @@ async fn only_root_has_collaboration_and_wait_tools() {
     };
     assert_eq!(
         names(root.identity()),
-        ["wait", "agent", "message", "agent_status", "remove"]
+        ["wait_agent", "agent", "message", "agent_status", "remove"]
     );
-    assert!(names(child.identity()).is_empty());
+    assert_eq!(names(child.identity()), ["message"]);
     assert!(control
         .list(context(&child), ListArgs { agent_id: None })
         .await
@@ -844,4 +822,156 @@ async fn independent_roots_progress_while_another_root_is_saving() {
     task.await.unwrap().unwrap();
     shutdown(&control, &first).await;
     shutdown(&control, &second).await;
+}
+
+#[tokio::test]
+async fn default_wait_fixes_targets_and_consumes_only_their_messages_in_order() {
+    let (_directory, control, root, gate, _) = setup(0).await;
+    let active = root.submit("hold parent").await.unwrap();
+    let first = child(&control, &root, Some("first")).await;
+    let second = child(&control, &root, Some("second")).await;
+    let operation = control.wait_agents(context(&root), crate::WaitArgs { agents: None });
+    tokio::pin!(operation);
+    assert!(futures::poll!(&mut operation).is_pending());
+    let later = child(&control, &root, Some("later")).await;
+    for (sender, message) in [
+        (&first, "first message"),
+        (&later, "unselected"),
+        (&second, "second message"),
+    ] {
+        control
+            .message(
+                context(sender),
+                MessageArgs {
+                    agent_id: root.id(),
+                    message: message.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    root.submit("user input").await.unwrap();
+    assert!(futures::poll!(&mut operation).is_pending());
+    gate.add_permits(2);
+    let output = tokio::time::timeout(Duration::from_secs(5), operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output
+            .messages
+            .iter()
+            .map(SessionInput::text)
+            .collect::<Vec<_>>(),
+        ["first message", "second message"]
+    );
+    assert_eq!(root.snapshot().queued_turns, 2);
+    let states: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+    assert_eq!(states["agents"].as_array().unwrap().len(), 2);
+    assert!(states["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|agent| agent["message_status"] == "received"));
+    assert!(later.snapshot().phase.is_active());
+    let repeated = control
+        .wait_agents(
+            context(&root),
+            crate::WaitArgs {
+                agents: Some(vec![first.id().to_string(), first.id().to_string()]),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(repeated.messages.is_empty());
+    let states: serde_json::Value = serde_json::from_str(&repeated.text).unwrap();
+    assert_eq!(states["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(states["agents"][0]["message_status"], "no_messages");
+    // These direct calls have no committed tool Step: cancellation restores reservations.
+    active.cancel();
+    gate.add_permits(1);
+    drain(&control, &root).await;
+    assert_eq!(root.snapshot().stats.turns, 5);
+    shutdown(&control, &root).await;
+}
+
+#[tokio::test]
+async fn closed_targets_return_their_terminal_state_without_waiting_for_messages() {
+    let (_directory, control, root, _, _) = setup(0).await;
+    let active = root.submit("hold parent").await.unwrap();
+    let child = child(&control, &root, None).await;
+    child.close().await.unwrap();
+    let output = control
+        .wait_agents(context(&root), crate::WaitArgs { agents: None })
+        .await
+        .unwrap();
+    let states: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+    assert_eq!(states["agents"][0]["state"], "closed");
+    assert_eq!(states["agents"][0]["message_status"], "no_messages");
+    active.cancel();
+    active.wait().await.unwrap();
+    shutdown(&control, &root).await;
+}
+
+#[tokio::test]
+async fn waiting_deadline_leaves_pending_messages_untouched() {
+    let (_directory, control, root, _, _) = setup(0).await;
+    let active = root.submit("hold parent").await.unwrap();
+    let child = child(&control, &root, Some("work")).await;
+    control
+        .message(
+            context(&child),
+            MessageArgs {
+                agent_id: root.id(),
+                message: "pending".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut ctx = context(&root);
+    ctx.deadline = Some(std::time::Instant::now());
+    assert!(matches!(
+        control
+            .wait_agents(ctx, crate::WaitArgs { agents: None })
+            .await,
+        Err(ash_core::ToolError::DeadlineExceeded)
+    ));
+    assert_eq!(root.snapshot().queued_turns, 1);
+    active.cancel();
+    active.wait().await.unwrap();
+    shutdown(&control, &root).await;
+}
+
+#[tokio::test]
+async fn child_message_tool_uses_parent_address_and_retains_its_stable_sender() {
+    let (_directory, control, root, _, _) = setup(1).await;
+    let child = child(&control, &root, None).await;
+    let runtime = control.runtime();
+    let agent = runtime
+        .initialize(&child.configuration().await.unwrap(), child.identity())
+        .unwrap();
+    let message = agent.tools().find(|tool| tool.name() == "message").unwrap();
+    let accepted = message
+        .execute(
+            context(&child),
+            serde_json::json!({"agent":"parent", "message":"hello"}),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&accepted.text).unwrap();
+    assert_eq!(value, serde_json::json!({"agent":"parent","accepted":true}));
+    assert!(message
+        .execute(
+            context(&child),
+            serde_json::json!({"agent":"other", "message":"no"})
+        )
+        .await
+        .is_err());
+    drain(&control, &root).await;
+    let history = root.history().await.unwrap();
+    let SessionInput::Agent { sender, .. } = &history.conversation.turns()[0].input else {
+        panic!("agent message");
+    };
+    assert_eq!(sender.session_id, child.id());
+    shutdown(&control, &root).await;
 }

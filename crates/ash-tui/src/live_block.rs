@@ -118,7 +118,7 @@ impl LiveBlock {
                     result: result.clone(),
                 })
             }
-            _ => Self::history(HistoryBlock::user(&input.text())),
+            _ => Self::history(HistoryBlock::user(&input.display_text())),
         }
     }
 
@@ -460,13 +460,13 @@ impl LiveBlock {
                 } => render_thought(text, *elapsed_seconds, width, expanded),
                 Item::ToolCall(call) => {
                     let (output, is_error) = match &call.result {
-                        Ok(output) => (output.text.as_str(), false),
-                        Err(error) => (error.as_str(), true),
+                        Ok(output) => (output.display_text(), false),
+                        Err(error) => (error.clone(), true),
                     };
                     render_tool(
                         &call.name,
                         &call.arguments,
-                        output,
+                        &output,
                         is_error,
                         width,
                         expanded,
