@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Ash · Agent workspace</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳到主内容</a>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">A</div>
+          <div>
+            <strong>Ash</strong>
+            <span>agent workspace</span>
+          </div>
+        </div>
+        <div class="workspace-path">
+          <span class="eyebrow">PROJECT</span>
+          <span>/home/xxing/workspace/ash</span>
+        </div>
+        <div class="topbar-actions">
+          <span class="connection"><span class="status-dot online"></span>本地运行中</span>
+          <button class="icon-button" type="button" aria-label="打开设置" title="设置">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path d="m19.4 15 .1.1a1.8 1.8 0 0 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3.1 1.3v.2a1.8 1.8 0 0 1-3.6 0v-.2a1.8 1.8 0 0 0-3.1-1.3l-.1.1a1.8 1.8 0 0 1-2.5-2.5l.1-.1A1.8 1.8 0 0 0 4.1 12a1.8 1.8 0 0 0-1.3-3.1h-.2a1.8 1.8 0 0 1 0-3.6h.2A1.8 1.8 0 0 0 4.1 2.2L4 2.1a1.8 1.8 0 0 1 2.5-2.5l.1.1A1.8 1.8 0 0 0 9.7-1.6V-2a1.8 1.8 0 0 1 3.6 0v.2a1.8 1.8 0 0 0 3.1 1.3l.1-.1A1.8 1.8 0 0 1 19 1.9l-.1.1A1.8 1.8 0 0 0 20.2 5h.2a1.8 1.8 0 0 1 0 3.6h-.2a1.8 1.8 0 0 0-1.3 3.1l.5.3Z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace-grid">
+        <aside class="left-rail" aria-label="项目与会话导航">
+          <div class="rail-heading">
+            <span class="eyebrow">WORKSPACES</span>
+            <button class="quiet-button" type="button" aria-label="添加项目" title="添加项目">+</button>
+          </div>
+          <section class="project-group">
+            <button class="project-heading" type="button" aria-expanded="true">
+              <span class="chevron">⌄</span><span class="folder-icon">◆</span><span class="project-name">ash</span>
+              <span class="project-count">3</span>
+            </button>
+            <div class="session-list">
+              <button class="session-row selected" type="button">
+                <span class="session-icon">◌</span><span class="session-title">收件箱与 Web 规划</span><span class="session-state running"></span>
+              </button>
+              <button class="session-row" type="button">
+                <span class="session-icon">◌</span><span class="session-title">协议回归检查</span><span class="session-state idle"></span>
+              </button>
+              <button class="session-row" type="button">
+                <span class="session-icon">◌</span><span class="session-title">TUI 会话切换</span><span class="session-state idle"></span>
+              </button>
+              <button class="new-session" type="button"><span>＋</span> 新建会话</button>
+            </div>
+          </section>
+          <section class="project-group collapsed">
+            <button class="project-heading" type="button" aria-expanded="false">
+              <span class="chevron">›</span><span class="folder-icon muted">◆</span><span class="project-name">sandbox</span>
+              <span class="project-count">0</span>
+            </button>
+          </section>
+          <div class="left-rail-footer">
+            <button class="rail-link" type="button"><span class="rail-symbol">⌕</span>搜索会话</button>
+            <button class="rail-link" type="button"><span class="rail-symbol">≡</span>全部项目</button>
+          </div>
+        </aside>
+
+        <main id="main-content" class="conversation-pane">
+          <div class="conversation-header">
+            <div>
+              <div class="breadcrumbs"><span>ash</span><span>/</span><strong>收件箱与 Web 规划</strong></div>
+              <div class="conversation-meta"><span class="status-dot active"></span>正在执行 · 运行 01:42 <span class="meta-separator">·</span> default</div>
+            </div>
+            <div class="conversation-actions">
+              <button class="secondary-button" type="button">压缩</button>
+              <button class="stop-button" type="button"><span class="stop-square"></span>停止</button>
+              <button class="icon-button" type="button" aria-label="更多操作" title="更多操作">•••</button>
+            </div>
+          </div>
+          <div class="conversation-scroll">
+            <article class="message user-message">
+              <div class="avatar user-avatar">你</div>
+              <div class="message-body"><div class="message-label">你 <time>10:42</time></div><p>分析当前 Web 规划，并把 agent 的执行状态和消息流转展示清楚。</p></div>
+            </article>
+            <article class="message assistant-message">
+              <div class="avatar ash-avatar">A</div>
+              <div class="message-body"><div class="message-label">Ash <time>10:42</time></div><p>我会先梳理项目与会话，再把代理状态放进右侧面板。等待结果时，消息会明确显示是已接受、排队、执行中还是已消费。</p>
+                <div class="tool-card">
+                  <div class="tool-card-header"><span class="tool-icon">⌁</span><strong>wait_agent</strong><span class="tool-status running">执行中</span><span class="tool-time">01:07</span></div>
+                  <div class="tool-card-body"><span class="pulse-line"></span><span>等待 2 个代理停止，并读取它们的消息</span></div>
+                </div>
+              </div>
+            </article>
+            <article class="message system-message">
+              <div class="system-rule"></div><div class="system-copy"><span class="system-icon">i</span><span>已接受 2 条消息 · 1 条仍在队列中</span><time>刚刚</time></div><div class="system-rule"></div>
+            </article>
+            <article class="message assistant-message latest-message">
+              <div class="avatar ash-avatar">A</div>
+              <div class="message-body"><div class="message-label">Ash <span class="typing-label">正在输入</span></div><p class="typing-copy">侧边栏会把当前根会话、直属代理和每条消息的状态放在一起，点击代理可查看完整流转记录。</p><span class="typing-cursor"></span></div>
+            </article>
+          </div>
+          <form class="composer" id="composer">
+            <textarea aria-label="向 Ash 发送消息" placeholder="继续输入…" rows="1"></textarea>
+            <div class="composer-footer"><div class="composer-hints"><span>Enter 发送</span><span>Shift + Enter 换行</span></div><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-3 14-4-5-7-2Z"/><path d="m12 14 7-9"/></svg></button></div>
+          </form>
+        </main>
+
+        <aside class="right-rail" aria-label="代理执行与消息状态">
+          <div class="rail-tabs" role="tablist" aria-label="代理侧边栏视图"><button class="rail-tab active" type="button" role="tab" aria-selected="true" data-tab="agents">Agents <span class="tab-count">3</span></button><button class="rail-tab" type="button" role="tab" aria-selected="false" data-tab="messages">消息流 <span class="tab-count attention">2</span></button></div>
+          <section class="agent-view" data-view="agents">
+            <div class="side-section-heading"><span>执行状态</span><button class="quiet-button" type="button" aria-label="刷新状态">↻</button></div>
+            <div class="agent-tree">
+              <button class="agent-row root-agent selected" type="button" data-agent="root"><span class="agent-chevron">⌄</span><span class="agent-avatar root">A</span><span class="agent-info"><strong>root</strong><small>当前会话</small></span><span class="state-badge running">运行中</span></button>
+              <div class="child-agents">
+                <button class="agent-row" type="button" data-agent="alice"><span class="agent-branch"></span><span class="agent-avatar violet">A</span><span class="agent-info"><strong>Alice</strong><small>review · 00:58</small></span><span class="state-badge idle">空闲</span></button>
+                <button class="agent-row" type="button" data-agent="bob"><span class="agent-branch"></span><span class="agent-avatar amber">B</span><span class="agent-info"><strong>Bob</strong><small>explore · 01:12</small></span><span class="state-badge running">运行中</span></button>
+              </div>
+            </div>
+            <div class="side-divider"></div>
+            <div class="side-section-heading"><span>消息流转</span><span class="live-label"><span class="status-dot online"></span>实时</span></div>
+            <div class="flow-summary"><div><strong>4</strong><span>已接受</span></div><div><strong>1</strong><span>排队中</span></div><div><strong>2</strong><span>已消费</span></div></div>
+            <div class="flow-list"><div class="flow-item"><span class="flow-icon accepted">✓</span><div><strong>来自 Alice</strong><p>审查结果已接受</p></div><time>10:43:08</time></div><div class="flow-item"><span class="flow-icon queued">⋯</span><div><strong>来自 Bob</strong><p>问题：需要确认 API 边界</p></div><time>10:43:21</time></div><div class="flow-item"><span class="flow-icon consumed">↓</span><div><strong>来自 Alice</strong><p>已被 wait_agent 消费</p></div><time>10:42:55</time></div></div>
+          </section>
+          <section class="agent-view hidden" data-view="messages">
+            <div class="side-section-heading"><span>消息收件箱</span><span class="inbox-count">2 待处理</span></div>
+            <div class="message-filter"><button class="filter-chip active" type="button">全部</button><button class="filter-chip" type="button">Agent</button><button class="filter-chip" type="button">System</button></div>
+            <div class="inbox-list"><article class="inbox-card"><div class="inbox-card-head"><span class="agent-avatar amber small">B</span><div><strong>Bob</strong><small>Agent message · 10:43:21</small></div><span class="inbox-state queued">排队中</span></div><p>问题：需要确认 API 边界</p><div class="inbox-card-foot"><span>Message accepted</span><button type="button">发送回复</button></div></article><article class="inbox-card consumed-card"><div class="inbox-card-head"><span class="agent-avatar violet small">A</span><div><strong>Alice</strong><small>Agent message · 10:42:55</small></div><span class="inbox-state consumed">已消费</span></div><p>审查结果已接受，协议字段保持兼容。</p><div class="inbox-card-foot"><span>wait_agent · received</span><button type="button">查看上下文</button></div></article><article class="inbox-card system-card"><div class="inbox-card-head"><span class="agent-avatar system small">!</span><div><strong>Bob</strong><small>System notification · 10:41:49</small></div><span class="inbox-state system">异常</span></div><p>工具执行被取消，未提交的消息已恢复到原队列位置。</p></article></div>
+          </section>
+          <div class="agent-detail" id="agent-detail"><div class="detail-heading"><span class="agent-avatar amber">B</span><div><strong>Bob</strong><small>explore · Session active</small></div><button class="icon-button" type="button" aria-label="关闭代理详情">×</button></div><div class="detail-stats"><div><span>状态</span><strong class="text-running">运行中</strong></div><div><span>队列</span><strong>1 条消息</strong></div><div><span>最后结果</span><strong>—</strong></div></div><div class="timeline"><div class="timeline-item complete"><span class="timeline-dot"></span><div><strong>消息已接受</strong><small>根会话 → Bob · 10:42:16</small></div></div><div class="timeline-item complete"><span class="timeline-dot"></span><div><strong>进入队列</strong><small>FIFO position #2 · 10:42:16</small></div></div><div class="timeline-item active"><span class="timeline-dot"></span><div><strong>执行中</strong><small>explore profile · 01:12</small></div></div><div class="timeline-item pending"><span class="timeline-dot"></span><div><strong>等待消费</strong><small>完成后由 wait_agent 读取</small></div></div></div></div>
+        </aside>
+      </div>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -232,6 +232,21 @@ Ash。`/resume` 会用所选 JSONL 的最新摘要和之后的消息重建内存
 `/model`、`/resume` 和 `/fork` 共用一行一个选项的选择菜单。筛选词显示在现有输入框位置，支持键入、粘贴、左右移动和删除；方向键选择，Enter 确认，Esc 或 Ctrl+C 退出。无匹配时可继续编辑，退出后保留原输入草稿。输入框的跨进程
 历史单独保存在 `~/.ash/history.jsonl`。
 
+## Web 交互原型
+
+`web/` 保存 Web 第一版的静态交互原型。三栏布局对应项目/会话导航、对话轨迹和 Agent
+状态侧边栏；右侧可以在 Agents 与消息流之间切换，并查看单个代理的状态、队列和
+“已接受 → 排队 → 执行 → 消费”时间线。原型直接采用 SessionPhase、AgentState、queued、
+message_status 和 wait_agent 等现有协议词汇，方便后续接入 HTTP/SSE。
+
+```bash
+python3 -m http.server 8080 --directory web
+```
+
+当前页面使用本地 mock 数据。后续 Web 服务应通过 `ash-app` 提供项目、会话、快照和事件
+接口；断线重连先替换基线快照，再应用 SSE 增量，不取消已经接受的提交。具体接口边界见
+[`web/README.md`](web/README.md)。
+
 ## 协作
 
 根会话按任务需要创建独立子代理、派发任务并交换消息。
