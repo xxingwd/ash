@@ -2,7 +2,7 @@
 
 ## 项目结构与模块组织
 
-Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责会话、提示词、技能与 MCP；`ash-collab` 实现子代理协调与结果接收；`ash-tui` 实现内联 UI；`ash-cli` 构建可执行二进制。测试与被测模块放在一起，序列化契约的回归测试主要位于 `ash-core` 与持久化模块中。架构约束记录在 `DESIGN.md` 中。
+Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责会话、提示词、技能与 MCP；`ash-collab` 实现子代理协调与消息投递；`ash-app` 负责配置、模型、项目登记和会话生命周期；`ash-tui` 实现内联 UI；`ash-cli` 构建可执行二进制。测试与被测模块放在一起，序列化契约的回归测试主要位于 `ash-core` 与持久化模块中。架构约束记录在 `DESIGN.md` 中；协作契约见 `COLLABORATION.md`，Rust API 迁移见 `MIGRATING.md`。
 
 ## 构建、测试与开发命令
 
@@ -42,11 +42,11 @@ Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类�
 
 ## 测试指南
 
-单元测试一般与模块放在一起；在被修改代码附近添加有针对性的 `#[test]` 或 `#[tokio::test]` 用例。按可观察行为命名测试，例如 `rejects_path_outside_workdir`。对稳定的序列化契约使用 `insta::assert_json_snapshot!`；审查变更后的 `.snap` 文件，不要机械地接受它们。新的默认路径行为应有回归测试。
+单元测试一般与模块放在一起；在被修改代码附近添加有针对性的 `#[test]` 或 `#[tokio::test]` 用例。按可观察行为命名测试，例如 `edits_files_outside_the_workspace`。对稳定的序列化契约使用 `insta::assert_json_snapshot!`（内联快照）；审查变更后的快照内容，不要机械地接受它们。新的默认路径行为应有回归测试。
 
 ## 提交与 Pull Request 规范
 
-使用简洁的祈使句主题，可选加 crate 作用域，例如 `ash-tools: reject symlink escapes`。保持提交聚焦。Pull Request 应说明行为变更、指出受影响的 crate、关联相关 issue，并列出验证命令。对可见的 TUI 变更附上终端截图，并说明配置或协议兼容性影响。
+使用简洁的祈使句主题，可选加 crate 作用域，例如 `ash-tools: reject special files without blocking writes`。保持提交聚焦。Pull Request 应说明行为变更、指出受影响的 crate、关联相关 issue，并列出验证命令。对可见的 TUI 变更附上终端截图，并说明配置或协议兼容性影响。
 
 ## 安全与配置
 

@@ -81,8 +81,9 @@ fn push_step(input: &mut Vec<Value>, step: &Step, model: &str) {
     for call in step.tool_calls() {
         let (output, is_error) = match &call.result {
             Ok(output) => {
-                attachments.extend(crate::tool_attachments(output, &call.id));
-                (output.model_input().text(), false)
+                let (text, content) = crate::split_tool_output(output, &call.id);
+                attachments.extend(content);
+                (text, false)
             }
             Err(error) => (error.clone(), true),
         };
@@ -133,6 +134,7 @@ pub struct ResponsesDecoder {
     emitted_calls: BTreeSet<ResponseItemKey>,
     output_keys: BTreeMap<u64, ResponseItemKey>,
     streamed_reasoning_summaries: BTreeSet<u64>,
+    refusal_parts: BTreeSet<(u64, u64)>,
     completed: Option<StopReason>,
 }
 
@@ -233,6 +235,8 @@ impl sse::Decoder for ResponsesDecoder {
         })?;
         match event_type {
             "response.output_text.delta" => Self::output_text_delta(&event, &mut items),
+            "response.refusal.delta" => self.refusal_delta(&event, &mut items)?,
+            "response.refusal.done" => self.refusal_done(&event, &mut items)?,
             "response.reasoning_summary_text.delta" => {
                 self.reasoning_summary_delta(&event, &mut items)?;
             }
@@ -279,6 +283,42 @@ impl sse::Decoder for ResponsesDecoder {
 }
 
 impl ResponsesDecoder {
+    fn refusal_key(event: &Value) -> Result<(u64, u64), ProtocolError> {
+        let index = |field: &str| {
+            event[field].as_u64().ok_or_else(|| {
+                ProtocolError::InvalidResponse(format!(
+                    "Responses refusal event is missing {field}"
+                ))
+            })
+        };
+        Ok((index("output_index")?, index("content_index")?))
+    }
+
+    fn refusal_delta(
+        &mut self,
+        event: &Value,
+        items: &mut Vec<ModelEvent>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(delta) = event["delta"].as_str().filter(|text| !text.is_empty()) {
+            self.refusal_parts.insert(Self::refusal_key(event)?);
+            items.push(ModelEvent::Text(delta.to_string()));
+        }
+        Ok(())
+    }
+
+    fn refusal_done(
+        &mut self,
+        event: &Value,
+        items: &mut Vec<ModelEvent>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(refusal) = event["refusal"].as_str().filter(|text| !text.is_empty()) {
+            if self.refusal_parts.insert(Self::refusal_key(event)?) {
+                items.push(ModelEvent::Text(refusal.to_string()));
+            }
+        }
+        Ok(())
+    }
+
     fn output_text_delta(event: &Value, items: &mut Vec<ModelEvent>) {
         if let Some(delta) = event["delta"].as_str() {
             items.push(ModelEvent::Text(delta.to_string()));
@@ -447,6 +487,84 @@ mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
     use ash_core::{Content, Item, ToolCallId};
+
+    #[test]
+    fn streams_refusal_once_and_finishes_normally() {
+        let mut decoder = ResponsesDecoder::default();
+        let mut events = Vec::new();
+        for (event_type, text) in [
+            ("response.refusal.delta", "I cannot "),
+            ("response.refusal.delta", "help with that request."),
+            ("response.refusal.done", "I cannot help with that request."),
+        ] {
+            let field = if event_type.ends_with("delta") {
+                "delta"
+            } else {
+                "refusal"
+            };
+            let event = json!({
+                "type": event_type,
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                field: text,
+            });
+            let sse::DecodeResult::Continue(items) = decoder.decode(&event.to_string()).unwrap()
+            else {
+                panic!("expected the stream to continue");
+            };
+            events.extend(items);
+        }
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::Text("I cannot ".into()),
+                ModelEvent::Text("help with that request.".into()),
+            ]
+        );
+        assert!(matches!(
+            decoder
+                .decode(r#"{"type":"response.completed","response":{"output":[]}}"#)
+                .unwrap(),
+            sse::DecodeResult::Close(_)
+        ));
+        assert_eq!(
+            decoder.finalize().unwrap(),
+            (Vec::new(), Some(StopReason::EndTurn))
+        );
+    }
+
+    #[test]
+    fn refusal_done_fallback_is_independent_for_each_content_part() {
+        let mut decoder = ResponsesDecoder::default();
+        let mut events = Vec::new();
+        for (output_index, content_index, refusal) in [
+            (0, 0, "First refusal"),
+            (0, 0, "First refusal"),
+            (0, 1, "Second refusal"),
+            (1, 0, "Third refusal"),
+        ] {
+            let event = json!({
+                "type": "response.refusal.done",
+                "output_index": output_index,
+                "content_index": content_index,
+                "refusal": refusal,
+            });
+            let sse::DecodeResult::Continue(items) = decoder.decode(&event.to_string()).unwrap()
+            else {
+                panic!("expected the stream to continue");
+            };
+            events.extend(items);
+        }
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::Text("First refusal".into()),
+                ModelEvent::Text("Second refusal".into()),
+                ModelEvent::Text("Third refusal".into()),
+            ]
+        );
+    }
 
     #[test]
     fn completed_reasoning_preserves_encrypted_content_and_provenance() {
@@ -778,7 +896,7 @@ mod tests {
         assert_eq!(body["input"][4]["type"], "function_call_output");
         assert_eq!(body["input"][5]["role"], "user");
         assert_eq!(
-            body["input"][5]["content"][0]["image_url"],
+            body["input"][5]["content"][1]["image_url"],
             "data:image/png;base64,AQID"
         );
     }

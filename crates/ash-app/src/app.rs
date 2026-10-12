@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::Future,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,7 +12,7 @@ use anyhow::{Context, Result};
 use ash_agent::{AgentConfig, ForkedSession, Session};
 use ash_collab::AgentControl;
 use ash_core::{SessionId, SessionSummary, SessionView, TurnId};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     canonical_working_dir,
@@ -32,14 +33,19 @@ pub struct App {
     models: Option<Arc<Models>>,
     default_model: String,
     catalog: Arc<dyn ModelCatalog>,
-    projects: Mutex<Vec<Project>>,
+    projects: Arc<Mutex<Vec<Project>>>,
     environments: Mutex<HashMap<PathBuf, Arc<Environment>>>,
+    sessions: Arc<Sessions>,
+}
+
+#[derive(Default)]
+struct Sessions {
     roots: RwLock<HashMap<SessionId, ManagedSession>>,
     lifecycle: Mutex<()>,
     stopping: AtomicBool,
 }
 
-impl Drop for App {
+impl Drop for Sessions {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         let roots = self
@@ -92,22 +98,22 @@ impl App {
             models: Some(models),
             default_model,
             catalog,
-            projects: Mutex::new(projects),
+            projects: Arc::new(Mutex::new(projects)),
             environments: Mutex::new(HashMap::new()),
-            roots: RwLock::new(HashMap::new()),
-            lifecycle: Mutex::new(()),
-            stopping: AtomicBool::new(false),
+            sessions: Arc::default(),
         })
     }
 
     /// Embed an already assembled runtime, including custom model clients.
+    /// The project must resolve to an existing directory.
     pub fn with_runtime(
         project: Project,
         control: AgentControl,
         config: AgentConfig,
         catalog: Arc<dyn ModelCatalog>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let project = project.canonicalize()?;
+        Ok(Self {
             config: AppConfig {
                 data_dir: control.runtime().session_directory(),
                 ..Default::default()
@@ -115,15 +121,13 @@ impl App {
             models: None,
             default_model: config.model.as_str().into(),
             catalog,
-            projects: Mutex::new(vec![project.clone()]),
+            projects: Arc::new(Mutex::new(vec![project.clone()])),
             environments: Mutex::new(HashMap::from([(
                 project.directory,
                 Arc::new(Environment { control, config }),
             )])),
-            roots: RwLock::new(HashMap::new()),
-            lifecycle: Mutex::new(()),
-            stopping: AtomicBool::new(false),
-        }
+            sessions: Arc::default(),
+        })
     }
 
     pub fn catalog(&self) -> Arc<dyn ModelCatalog> {
@@ -140,7 +144,7 @@ impl App {
         directory: PathBuf,
         name: Option<String>,
     ) -> Result<Project> {
-        self.require_open()?;
+        self.sessions.require_open()?;
         let directory = tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&directory).with_context(|| {
                 format!("cannot create project directory: {}", directory.display())
@@ -148,7 +152,7 @@ impl App {
             canonical_working_dir(directory)
         })
         .await??;
-        let mut projects = self.projects.lock().await;
+        let projects = self.projects.clone().lock_owned().await;
         if let Some(project) = projects
             .iter()
             .find(|project| project.directory == directory)
@@ -158,13 +162,12 @@ impl App {
         let project = Project { directory, name };
         let mut candidate = projects.clone();
         candidate.push(project.clone());
-        self.save_projects(&candidate).await?;
-        *projects = candidate;
+        self.save_projects(projects, candidate).await?;
         Ok(project)
     }
 
     pub async fn rename_project(&self, project: &Project, name: Option<String>) -> Result<Project> {
-        let mut projects = self.projects.lock().await;
+        let projects = self.projects.clone().lock_owned().await;
         let mut candidate = projects.clone();
         let entry = candidate
             .iter_mut()
@@ -172,27 +175,30 @@ impl App {
             .context("project is not registered")?;
         entry.name = name;
         let renamed = entry.clone();
-        self.save_projects(&candidate).await?;
-        *projects = candidate;
+        self.save_projects(projects, candidate).await?;
         Ok(renamed)
     }
 
     /// Remove navigation only. Code, history and active sessions retain their lifetimes.
     pub async fn remove_project(&self, project: &Project) -> Result<()> {
-        let mut projects = self.projects.lock().await;
+        let projects = self.projects.clone().lock_owned().await;
         let candidate = projects
             .iter()
             .filter(|entry| entry.directory != project.directory)
             .cloned()
             .collect::<Vec<_>>();
-        self.save_projects(&candidate).await?;
-        *projects = candidate;
+        self.save_projects(projects, candidate).await?;
         Ok(())
     }
 
-    async fn save_projects(&self, projects: &[Project]) -> Result<()> {
-        let bytes = serde_json::to_vec(projects)?;
+    async fn save_projects(
+        &self,
+        mut projects: OwnedMutexGuard<Vec<Project>>,
+        candidate: Vec<Project>,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&candidate)?;
         let directory = self.config.data_dir.clone();
+        // The worker owns the lock through publication, even if the caller disconnects.
         tokio::task::spawn_blocking(move || -> Result<()> {
             use std::io::Write;
             std::fs::create_dir_all(&directory)?;
@@ -200,6 +206,7 @@ impl App {
             file.write_all(&bytes)?;
             file.as_file().sync_all()?;
             file.persist(directory.join("projects.json"))?;
+            *projects = candidate;
             std::fs::File::open(directory)?.sync_all()?;
             Ok(())
         })
@@ -210,10 +217,6 @@ impl App {
     async fn environment(&self, project: &Project) -> Result<Arc<Environment>> {
         let mut environments = self.environments.lock().await;
         if let Some(environment) = environments.get(&project.directory) {
-            anyhow::ensure!(
-                tokio::fs::metadata(&project.directory).await?.is_dir(),
-                "project directory is not a directory"
-            );
             return Ok(environment.clone());
         }
         let config = self.config.clone();
@@ -235,23 +238,28 @@ impl App {
     }
 
     pub async fn new_session(&self, project: &Project) -> Result<Session> {
-        let _guard = self.lifecycle.lock().await;
-        self.require_open()?;
-        let environment = self.environment(project).await?;
-        let session = environment
-            .control
-            .runtime()
-            .start_async(&environment.config)
-            .await?;
-        self.retain(project, session.clone(), environment.control.clone());
-        if let Err(error) = self
-            .catalog
-            .remember(environment.config.model.as_str().into())
+        self.sessions.require_open()?;
+        let project = resolve_project(project).await?;
+        let environment = self.environment(&project).await?;
+        let catalog = self.catalog.clone();
+        self.sessions
+            .run(move |sessions| async move {
+                sessions.require_open()?;
+                let session = environment
+                    .control
+                    .runtime()
+                    .start_async(&environment.config)
+                    .await?;
+                sessions.retain(&project, session.clone(), environment.control.clone());
+                if let Err(error) = catalog
+                    .remember(environment.config.model.as_str().into())
+                    .await
+                {
+                    tracing::warn!(%error, "cannot save recent models");
+                }
+                Ok(session)
+            })
             .await
-        {
-            tracing::warn!(%error, "cannot save recent models");
-        }
-        Ok(session)
     }
 
     /// Reuse an active root instead of opening another persistence writer.
@@ -260,28 +268,33 @@ impl App {
         project: &Project,
         id: SessionId,
     ) -> Result<Option<Session>> {
-        let _guard = self.lifecycle.lock().await;
-        self.require_open()?;
-        if let Some(session) = self
-            .roots
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&id)
-        {
-            anyhow::ensure!(
-                session.directory == project.directory,
-                "session belongs to another project"
-            );
-            if !session.session.is_closed() {
-                return Ok(Some(session.session.clone()));
-            }
-        }
-        let environment = self.environment(project).await?;
-        let Some(session) = environment.control.runtime().resume(id).await? else {
-            return Ok(None);
-        };
-        self.retain(project, session.clone(), environment.control.clone());
-        Ok(Some(session))
+        self.sessions.require_open()?;
+        let project = resolve_project(project).await?;
+        let environment = self.environment(&project).await?;
+        self.sessions
+            .run(move |sessions| async move {
+                sessions.require_open()?;
+                if let Some(root) = sessions
+                    .roots
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&id)
+                {
+                    anyhow::ensure!(
+                        root.directory == project.directory,
+                        "session belongs to another project"
+                    );
+                    if !root.session.is_closed() {
+                        return Ok(Some(root.session.clone()));
+                    }
+                }
+                let Some(session) = environment.control.runtime().resume(id).await? else {
+                    return Ok(None);
+                };
+                sessions.retain(&project, session.clone(), environment.control.clone());
+                Ok(Some(session))
+            })
+            .await
     }
 
     pub async fn fork_session(
@@ -289,68 +302,71 @@ impl App {
         session: &Session,
         turn: Option<TurnId>,
     ) -> Result<Option<ForkedSession>> {
-        let _guard = self.lifecycle.lock().await;
-        self.require_open()?;
-        let (control, project) = {
-            let roots = self.roots.read().unwrap_or_else(|error| error.into_inner());
-            let root = roots
-                .get(&session.id())
-                .context("session is not managed by this application")?;
-            (
-                root.control.clone(),
-                Project {
-                    directory: root.directory.clone(),
-                    name: None,
-                },
-            )
-        };
-        let fork = match turn {
-            Some(turn) => session.fork_at(turn).await?,
-            None => session.undo().await?,
-        };
-        if let Some(fork) = &fork {
-            self.retain(&project, fork.session.clone(), control);
-        }
-        Ok(fork)
+        let session = session.clone();
+        self.sessions
+            .run(move |sessions| async move {
+                sessions.require_open()?;
+                let (control, project) = {
+                    let roots = sessions
+                        .roots
+                        .read()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let root = roots
+                        .get(&session.id())
+                        .context("session is not managed by this application")?;
+                    anyhow::ensure!(
+                        root.session.same_actor(&session),
+                        "session is not managed by this application"
+                    );
+                    (
+                        root.control.clone(),
+                        Project {
+                            directory: root.directory.clone(),
+                            name: None,
+                        },
+                    )
+                };
+                let fork = match turn {
+                    Some(turn) => session.fork_at(turn).await?,
+                    None => session.undo().await?,
+                };
+                if let Some(fork) = &fork {
+                    sessions.retain(&project, fork.session.clone(), control);
+                }
+                Ok(fork)
+            })
+            .await
     }
 
     /// Retain a root created by an embedding application's registered runtime.
     pub async fn attach_session(&self, project: &Project, session: Session) -> Result<()> {
-        let _guard = self.lifecycle.lock().await;
-        self.require_open()?;
+        self.sessions.require_open()?;
+        let project = resolve_project(project).await?;
         anyhow::ensure!(
             session.identity().is_root(),
             "only root sessions are managed by App"
         );
-        let environment = self.environment(project).await?;
-        anyhow::ensure!(
-            environment
-                .control
-                .runtime()
-                .session(session.id())
-                .is_some(),
-            "session belongs to another runtime"
-        );
-        self.retain(project, session, environment.control.clone());
-        Ok(())
-    }
-
-    fn retain(&self, project: &Project, session: Session, control: AgentControl) {
-        self.roots
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                session.id(),
-                ManagedSession {
-                    session,
-                    control,
-                    directory: project.directory.clone(),
-                },
-            );
+        let environment = self.environment(&project).await?;
+        self.sessions
+            .run(move |sessions| async move {
+                sessions.require_open()?;
+                anyhow::ensure!(
+                    environment
+                        .control
+                        .runtime()
+                        .session(session.id())
+                        .is_some_and(|registered| registered.same_actor(&session)),
+                    "session belongs to another runtime"
+                );
+                sessions.retain(&project, session, environment.control.clone());
+                Ok(())
+            })
+            .await
     }
 
     pub fn view(&self, session: &Session) -> SessionView {
-        self.roots
+        self.sessions
+            .roots
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .get(&session.id())
@@ -365,6 +381,7 @@ impl App {
 
     pub async fn drain(&self, session: &Session) -> Result<()> {
         let control = self
+            .sessions
             .roots
             .read()
             .unwrap_or_else(|error| error.into_inner())
@@ -395,6 +412,7 @@ impl App {
         project: &Project,
         excluded: Option<SessionId>,
     ) -> Result<Vec<SessionSummary>> {
+        let project = resolve_project(project).await?;
         let environment = self
             .environments
             .lock()
@@ -421,8 +439,50 @@ impl App {
     }
 
     pub async fn close_session(&self, id: SessionId) -> Result<()> {
-        let _guard = self.lifecycle.lock().await;
-        self.close_root(id).await
+        self.sessions
+            .run(move |sessions| async move { sessions.close_root(id).await })
+            .await
+    }
+
+    /// Stop new roots and finish accepted lifecycle operations before closing every tree.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.sessions.stopping.store(true, Ordering::Release);
+        self.sessions
+            .run(|sessions| async move { sessions.shutdown().await })
+            .await
+    }
+}
+
+impl Sessions {
+    /// Keep the operation and its serialization guard alive after caller disconnect.
+    async fn run<T, F>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(Arc<Self>) -> F + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let sessions = self.clone();
+        tokio::spawn(async move {
+            let _guard = sessions.lifecycle.lock().await;
+            operation(sessions.clone()).await
+        })
+        .await?
+    }
+
+    fn retain(&self, project: &Project, session: Session, control: AgentControl) {
+        self.roots
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                session.id(),
+                ManagedSession {
+                    session,
+                    control,
+                    directory: project.directory.clone(),
+                },
+            );
     }
 
     async fn close_root(&self, id: SessionId) -> Result<()> {
@@ -449,10 +509,7 @@ impl App {
         Ok(())
     }
 
-    /// Stop new roots and close all retained trees, including unselected sessions.
-    pub async fn shutdown(&self) -> Result<()> {
-        self.stopping.store(true, Ordering::Release);
-        let _guard = self.lifecycle.lock().await;
+    async fn shutdown(&self) -> Result<()> {
         let roots = self
             .roots
             .read()
@@ -483,11 +540,158 @@ impl App {
     }
 }
 
+async fn resolve_project(project: &Project) -> Result<Project> {
+    let project = project.clone();
+    tokio::task::spawn_blocking(move || project.canonicalize()).await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, StopReason};
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
+
+    #[tokio::test]
+    async fn shutdown_waits_for_cancelled_resume_and_closes_restored_children() {
+        use std::sync::Mutex as StdMutex;
+        let directory = tempfile::tempdir().unwrap();
+        let (initial, project) = embedded(directory.path());
+        let root = initial.new_session(&project).await.unwrap();
+        root.submit("seed").await.unwrap().wait().await.unwrap();
+        let control = initial
+            .environments
+            .lock()
+            .await
+            .get(&project.directory)
+            .unwrap()
+            .control
+            .clone();
+        let created = control
+            .create(
+                ash_core::ToolContext {
+                    identity: root.identity(),
+                    cancellation: ash_core::CancellationToken::new(),
+                    deadline: None,
+                },
+                ash_collab::AgentArgs {
+                    profile: "default".into(),
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let child = control
+            .child_session(root.identity(), created.info.id)
+            .unwrap();
+        child.submit("hold").await.unwrap();
+        child.history().await.unwrap();
+        child.submit("hold").await.unwrap();
+        initial.shutdown().await.unwrap();
+        let root_id = root.id();
+        drop(initial);
+        drop(control);
+        let config = ash_agent::Agent::new(ash_core::ModelId::new("test"), Vec::new())
+            .with_profile(ash_agent::Profile::builtin("default").unwrap())
+            .unwrap()
+            .config();
+        let (entered, enter_rx) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(StdMutex::new(Some(entered)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(StdMutex::new(release_rx));
+        let runtime = ash_agent::Runtime::new(
+            Arc::new(TestModels),
+            directory.path().join("journals"),
+            move |config, identity| {
+                if !identity.is_root() {
+                    entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                }
+                ash_agent::Agent::new(config.model.clone(), Vec::new()).configure(config)
+            },
+        );
+        let control = AgentControl::new(runtime, vec![config.clone()]).unwrap();
+        let app = Arc::new(
+            App::with_runtime(
+                project.clone(),
+                control.clone(),
+                config,
+                Arc::new(TestModels),
+            )
+            .unwrap(),
+        );
+        let caller = {
+            let app = app.clone();
+            let project = project.clone();
+            tokio::spawn(async move { app.resume_session(&project, root_id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), enter_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        let _ = caller.await;
+        let mut shutdown = Box::pin(app.shutdown());
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control
+            .runtime()
+            .session(created.info.id)
+            .is_none_or(|child| child.is_closed()));
+        assert!(control.view(&root).collaboration.is_none());
+        assert!(app.sessions.roots.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_and_shutdown_callers_do_not_abandon_cleanup() {
+        for shutdown in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (app, project) = embedded(directory.path());
+            let first = app.new_session(&project).await.unwrap();
+            first.submit("hold").await.unwrap();
+            first.history().await.unwrap();
+            let second = app.new_session(&project).await.unwrap();
+            let guard = app.sessions.lifecycle.lock().await;
+            let mut operation: futures::future::BoxFuture<'_, Result<()>> = if shutdown {
+                Box::pin(app.shutdown())
+            } else {
+                Box::pin(app.close_session(first.id()))
+            };
+            assert!(futures::poll!(operation.as_mut()).is_pending());
+            drop(operation);
+            drop(guard);
+
+            tokio::time::timeout(Duration::from_secs(2), wait_closed(&first))
+                .await
+                .unwrap();
+            if shutdown {
+                tokio::time::timeout(Duration::from_secs(2), wait_closed(&second))
+                    .await
+                    .unwrap();
+                assert!(app.new_session(&project).await.is_err());
+            } else {
+                assert!(!second.is_closed());
+            }
+            app.shutdown().await.unwrap();
+            assert!(app.sessions.roots.read().unwrap().is_empty());
+        }
+    }
+
+    async fn wait_closed(session: &Session) {
+        let changes = session.changes();
+        loop {
+            let changed = changes.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if session.snapshot().phase == ash_core::SessionPhase::Closed {
+                return;
+            }
+            changed.await;
+        }
+    }
 
     struct TestModels;
     impl ModelClient for TestModels {
@@ -520,7 +724,7 @@ mod tests {
 
     fn embedded(directory: &Path) -> (Arc<App>, Project) {
         let project = Project {
-            directory: directory.canonicalize().unwrap(),
+            directory: directory.into(),
             name: None,
         };
         let config = ash_agent::Agent::new(ash_core::ModelId::new("test"), Vec::new())
@@ -534,12 +738,9 @@ mod tests {
         );
         let control = AgentControl::new(runtime, vec![config.clone()]).unwrap();
         (
-            Arc::new(App::with_runtime(
-                project.clone(),
-                control,
-                config,
-                Arc::new(TestModels),
-            )),
+            Arc::new(
+                App::with_runtime(project.clone(), control, config, Arc::new(TestModels)).unwrap(),
+            ),
             project,
         )
     }
@@ -557,6 +758,116 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn cancelled_project_saves_keep_disk_and_memory_consistent() {
+        use futures::FutureExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let app = loaded(directory.path()).await;
+            let project = app
+                .create_project(directory.path().join("project"), Some("old".into()))
+                .await
+                .unwrap();
+
+            for remove in [false, true] {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                started_rx.await.unwrap();
+
+                // Queue the save behind the only blocking worker, then drop its caller.
+                let pending = if remove {
+                    app.remove_project(&project).now_or_never().is_none()
+                } else {
+                    app.rename_project(&project, Some("new".into()))
+                        .now_or_never()
+                        .is_none()
+                };
+                let locked = app.projects.try_lock().is_err();
+                release_tx.send(()).unwrap();
+                blocker.await.unwrap();
+
+                let projects = app.projects().await;
+                let saved: Vec<Project> = serde_json::from_slice(
+                    &tokio::fs::read(directory.path().join("projects.json"))
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(pending && locked);
+                assert_eq!(projects, saved);
+                if remove {
+                    assert!(projects.is_empty());
+                } else {
+                    assert_eq!(projects[0].name.as_deref(), Some("new"));
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn failed_project_save_preserves_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = loaded(directory.path()).await;
+        let project = app
+            .create_project(directory.path().join("project"), Some("old".into()))
+            .await
+            .unwrap();
+        let path = directory.path().join("projects.json");
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::create_dir(&path).await.unwrap();
+
+        assert!(app
+            .rename_project(&project, Some("new".into()))
+            .await
+            .is_err());
+        assert_eq!(app.projects().await, [project]);
+    }
+
+    #[tokio::test]
+    async fn foreign_actor_with_same_id_cannot_replace_or_fork_a_managed_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let foreign_directory = tempfile::tempdir().unwrap();
+        let (app, project) = embedded(directory.path());
+        let original = app.new_session(&project).await.unwrap();
+        let config = original.configuration().await.unwrap();
+        let foreign_runtime = ash_agent::Runtime::new(
+            Arc::new(TestModels),
+            foreign_directory.path(),
+            |config, _| ash_agent::Agent::new(config.model.clone(), Vec::new()).configure(config),
+        );
+        let foreign = foreign_runtime
+            .start_at(&config, original.identity())
+            .unwrap();
+        foreign.history().await.unwrap();
+
+        assert!(original.same_actor(&original.clone()));
+        assert!(!original.same_actor(&foreign));
+        app.attach_session(&project, original.clone())
+            .await
+            .unwrap();
+        let attachment = app.attach_session(&project, foreign.clone()).await;
+        let fork = app.fork_session(&foreign, None).await;
+        app.shutdown().await.unwrap();
+        let original_closed = original.is_closed();
+        let foreign_closed = foreign.is_closed();
+        foreign.close().await.unwrap();
+
+        assert!(attachment.is_err());
+        assert!(fork.is_err());
+        assert!(original_closed);
+        assert!(!foreign_closed);
     }
 
     #[tokio::test]
@@ -590,6 +901,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_aliases_share_one_execution_environment_and_active_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = loaded(directory.path()).await;
+        let project = app
+            .create_project(directory.path().join("code"), None)
+            .await
+            .unwrap();
+        let alias = Project {
+            directory: project.directory.join("..").join("code"),
+            name: Some("alias".into()),
+        };
+        assert_ne!(alias.directory, project.directory);
+        let first = app.new_session(&project).await.unwrap();
+        let second = app.new_session(&alias).await.unwrap();
+        let resumed = app
+            .resume_session(&alias, first.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.snapshot(), &resumed.snapshot()));
+        assert_eq!(app.environments.lock().await.len(), 1);
+        app.shutdown().await.unwrap();
+        assert!(second.is_closed());
+    }
+
+    #[tokio::test]
+    async fn embedded_directory_aliases_use_the_same_environment_for_execution_and_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("code")).unwrap();
+        let (app, alias) = embedded(&directory.path().join("code/.."));
+        let project = Project {
+            directory: directory.path().canonicalize().unwrap(),
+            name: None,
+        };
+        assert_ne!(alias.directory, project.directory);
+        assert_eq!(
+            app.projects().await.as_slice(),
+            std::slice::from_ref(&project)
+        );
+        let session = app.new_session(&alias).await.unwrap();
+        session.submit("seed").await.unwrap().wait().await.unwrap();
+        let resumed = app
+            .resume_session(&project, session.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&session.snapshot(), &resumed.snapshot()));
+        let sessions = app.list_sessions(&project, None).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, session.id());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn listing_history_does_not_prepare_models_or_start_sessions() {
         let directory = tempfile::tempdir().unwrap();
         let app = loaded(directory.path()).await;
@@ -599,7 +964,7 @@ mod tests {
             .unwrap();
         assert!(app.list_sessions(&project, None).await.unwrap().is_empty());
         assert!(app.environments.lock().await.is_empty());
-        assert!(app.roots.read().unwrap().is_empty());
+        assert!(app.sessions.roots.read().unwrap().is_empty());
         tokio::fs::remove_dir(&project.directory).await.unwrap();
         assert!(app
             .resume_session(&project, SessionId::new())
@@ -699,5 +1064,60 @@ mod tests {
         );
         app.shutdown().await.unwrap();
         assert!(first.is_closed() && next.is_closed() && fork.session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn resume_only_requires_saved_model_credentials() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("ash.yaml"),
+            r#"
+model: unavailable/model
+providers:
+  unavailable:
+    api_key: '{env:ASH_TEST_MISSING_DEFAULT_KEY_141DA69F}'
+    models: {model: {protocol: openai}}
+  saved:
+    api_key: test-key
+    models: {model: {protocol: openai}}
+"#,
+        )
+        .unwrap();
+        let project = Project {
+            directory: work.path().canonicalize().unwrap(),
+            name: None,
+        };
+        let config = ash_agent::Agent::new(ash_core::ModelId::new("saved/model"), Vec::new())
+            .with_profile(ash_agent::Profile::builtin("default").unwrap())
+            .unwrap()
+            .config();
+        let runtime = ash_agent::Runtime::new(
+            Arc::new(TestModels),
+            workspace_session_directory(data.path(), &project.directory).unwrap(),
+            |config, _| ash_agent::Agent::new(config.model.clone(), Vec::new()).configure(config),
+        );
+        let saved = runtime.start_async(&config).await.unwrap();
+        saved.submit("seed").await.unwrap().wait().await.unwrap();
+        let id = saved.id();
+        saved.close().await.unwrap();
+
+        let app = App::load(AppConfig {
+            data_dir: data.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let resumed = app.resume_session(&project, id).await;
+        let new_session = app.new_session(&project).await;
+        app.shutdown().await.unwrap();
+
+        let resumed = resumed.unwrap().unwrap();
+        assert_eq!(resumed.id(), id);
+        assert_eq!(resumed.snapshot().stats.turns, 1);
+        assert!(
+            new_session.is_err(),
+            "new sessions still require default credentials"
+        );
     }
 }

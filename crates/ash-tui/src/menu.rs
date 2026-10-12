@@ -1,4 +1,4 @@
-use crate::{input::InputState, model_picker::ModelOption};
+use crate::{input::InputState, ModelOption};
 use ash_core::SessionSummary;
 
 use crate::{

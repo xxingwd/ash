@@ -18,6 +18,17 @@ pub struct Project {
     pub name: Option<String>,
 }
 
+impl Project {
+    pub(crate) fn canonicalize(mut self) -> Result<Self> {
+        self.directory = canonical_working_dir(self.directory)?;
+        anyhow::ensure!(
+            std::fs::metadata(&self.directory)?.is_dir(),
+            "project directory is not a directory"
+        );
+        Ok(self)
+    }
+}
+
 pub(crate) struct Environment {
     pub control: ash_collab::AgentControl,
     pub config: AgentConfig,
@@ -43,7 +54,6 @@ pub(crate) fn build_environment(
     if let Some(skill) = &active_skill {
         base = skill.apply_overrides(base);
     }
-    models.prepare(base.model().as_str())?;
     let context_window = models.context_window(base.model().as_str())?;
     base = base.with_max_context_tokens(context_window);
     let definitions = profile_configs(&base)?;

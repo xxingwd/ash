@@ -26,13 +26,21 @@ preparation with the same API model mapping as `stream`. Clients returning `None
 runtime's generic estimate. Context budget failures now use `AshError::Config`.
 
 App owns roots and per-project execution assembly. ModelCatalog, ModelOption and ModelSelection are
-interface-neutral ash-app types; the TUI converts display options. New roots use application defaults,
-resume uses the saved model, and fork uses the source configuration. Switching selection leaves the
-previous root alive. `App::resume_session` reuses an active root and writer. TUI exit waits for pending
-initialization and calls `App::shutdown`; embedding callers should explicitly await shutdown.
+interface-neutral ash-app types; the TUI reuses display options directly. New roots use application
+defaults, resume uses the saved model, and fork uses the source configuration. Switching selection
+leaves the previous root alive. `App::resume_session` reuses an active root and writer. TUI exit waits
+for pending initialization and calls `App::shutdown`; embedding callers should explicitly await shutdown.
+Accepted root lifecycle operations finish after caller disconnect. Shutdown waits for pending
+initialization and registration before closing roots and children; dropping its awaiting future does
+not abandon the cleanup.
 `App::list_sessions` reads metadata without creating actors or preparing provider credentials.
+`App::with_runtime` returns `Result<App>` and resolves the supplied project directory before caching
+its environment. Project execution and listing resolve directory aliases to the same canonical identity.
 `Session::observe` returns history and events at one actor boundary. `history` remains the current
 model-memory window, not a complete-history browsing API.
+`Session::same_actor` compares running actor instances independently of durable session IDs.
+`App::close_session(id)` closes one root by ID, and `App::drain(session)` settles a session's
+in-flight collaboration deliveries.
 Fork and undo initialization no longer block the source actor, and failed initialization or activation
 removes the newly allocated fork's journal.
 
@@ -72,7 +80,11 @@ Compaction now retains model-reported usage when a summary is rejected or cancel
   `inbox_receipt` is ephemeral and validated by the actor, never serialized or shown to a model.
   Use `..Default::default()` in literals. Messages and their consumed IDs commit together in InboxStep.
   Uncommitted or failed reservations restore acceptance order; interrupted committed turns retain
-  consumed messages in history and do not replay them.
+  consumed messages in history and do not replay them. `Session::take_messages(targets)` reserves
+  a target's pending messages and returns them as a `ToolOutput` for the running tool batch;
+  `wait_agent` uses it once targets stop. On the wire, protocol adapters send a text-only tool result
+  once; when an output also carries images, its attachments and received messages move into a
+  following user block labelled with the tool call ID, and the tool result keeps only its own text.
 - Model tool `wait` is replaced by `wait_agent { agents?: string[] }`. Omission selects all existing
   children at invocation, empty arrays reject, duplicates deduplicate, and unknown targets fail.
   It waits for all chosen targets to stop and their owned deliveries to settle, then returns only

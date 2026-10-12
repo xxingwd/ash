@@ -61,6 +61,10 @@ reasoning from `Thought`. Older journals without continuation data still load, b
 thoughts are not sent as signed reasoning. Image contents share immutable `Arc<[u8]>` buffers;
 their serialized byte-array representation is unchanged.
 
+OpenAI refusal text is projected to ordinary assistant text for display and persistence. Responses
+streams refusal deltas and uses the completed refusal only when that content part has no deltas;
+refusals complete normally and do not trigger transport retries.
+
 ## Model configuration
 
 The App loads only `ash.yaml` in the shared Ash data directory (`~/.ash/ash.yaml`),
@@ -69,8 +73,9 @@ protocol, so one provider can expose multiple wire APIs. Typed provider/model en
 `ModelClient`. Requests carry the configured `provider/model` identity until the App router selects
 an adapter and substitutes the model map key as the API model ID. The optional model `name` is
 display-only; there is no separate API ID override. Adapters keep native protocol options and never read
-process environment. Connections are prepared only when selected, so unused provider credentials
-are not required. Model selection uses `-m/--model`, then the YAML default, recent valid selections,
+process environment. Environment assembly does not prepare connections; the session initializer
+prepares the model from the resolved session configuration, so resume requires only the saved model's
+credentials. Model selection uses `-m/--model`, then the YAML default, recent valid selections,
 and finally the first configured identity. Connection settings come only from YAML; environment
 variables supply credentials only through explicit references. Missing models are a configuration error.
 
@@ -166,11 +171,20 @@ The capability initializer and installed tools hold weak references to control, 
 App retains application defaults and caches per-project execution environments. New roots use those
 defaults; resume uses the saved Session configuration, and fork uses the source configuration.
 App retains live roots until explicit close or shutdown and serializes create/resume/fork/close so
-concurrent root resumes reuse one actor and writer. TUI selection changes do not close roots.
+concurrent root resumes reuse one actor and writer. Actor lifecycle operations run in owned tasks,
+holding the serialization guard through initialization, registration and tree closure even after caller
+disconnect. Shutdown rejects new roots, waits for those operations, then closes every retained tree.
+The root owner outlives pending operations and closes retained trees when its last owner is dropped.
+TUI selection changes do not close roots.
+Project registry writes hold their owned lock through disk publication and the matching in-memory
+update on a blocking worker, even after caller disconnect. Attaching or forking a managed root
+checks the actor instance, not only its durable session ID.
 Projects save canonical absolute directories and optional names in `projects.json`; removing a
-project removes navigation only. Metadata listing reads journals without assembling resources or
-starting actors. No operation changes the process working directory. Tools, rules, skills and session
-storage use the supplied project directory, with the previous directory hash mapping unchanged.
+project removes navigation only. Execution environments and managed roots use canonical directory
+identities, including embedded runtimes and callers supplying directory aliases. Metadata listing
+reads journals without assembling resources or starting actors. No operation changes the process
+working directory. Tools, rules, skills and session storage use the supplied project directory, with
+the previous directory hash mapping unchanged.
 
 ```text
 start(config)                       -> new root session
@@ -219,8 +233,9 @@ before any child queue executes.
 `SessionIdentity` contains `id`, `root_id`, and `parent_id`, and validates those relationships during
 construction and deserialization. Collaboration uses instance IDs internally. Model-facing tools resolve stable
 agent names within the root session, then apply direct-parent checks.
-Agent names are drawn at random from the `fake` English first-name dictionary; an occupied name probes to the
-next free entry, and an exhausted dictionary falls back to numeric suffixes. Names are persisted on nodes,
+Agent names are drawn at random from the `fake` English first-name dictionary. Collisions trigger another
+random draw, up to the dictionary size; if all draws collide, the first dictionary name gets a unique numeric suffix.
+Names are persisted on nodes,
 while events, execution state and storage paths retain IDs. Only structured identity metadata
 is projected to names; message bodies and history cursor IDs are left intact. Controller methods return
 typed results with resolved names. Tools serialize them once at the model boundary; no serialized
@@ -501,6 +516,8 @@ Every child Session has its own row labelled with its profile and stable name. R
 collaboration directory and the child's Session snapshot; child events are not forwarded.
 Business routing is independent of these display events. A started event includes the typed input,
 so automatically resumed turns can display their input without a CLI-maintained submission handle.
+The TUI retains user text from Started and active snapshots. Discarding a turn with no committed
+steps restores that text only when the composer is empty; incoming agent messages never become drafts.
 
 The TUI owns interaction and transcript state in `AppState`. Current preview turn tracking and the
 committed-step count live together in `TranscriptTurn`; activity, context and title come from Session snapshots. Live blocks own
@@ -510,8 +527,9 @@ It prepares atomic Session observation and model metadata, then adopts them toge
 failure preserves the current selection; candidates remain owned by App. Previous roots remain alive
 until explicit close or shutdown. Terminal entry, history loading, rendering and the event loop share
 unconditional shutdown: finish pending initialization, then close every App-owned tree.
-Render state contains presentation data, not live Session handles.
-Session events carry their owning session ID so queued events from a previous source are ignored. Events produce a small
+Render state contains presentation data; a retained Session handle only observes snapshots and views.
+Session event sources are isolated by receiver ownership; transient events carry the owning turn ID.
+Session selection adopts its history and receiver together. Events produce a small
 `RenderPlan` describing terminal IO. `TerminalUi` owns only the terminal surface. Rendering borrows
 state and never stores a second conversation, operation, menu, stats, or transcript copy. Each
 `StepCommitted` replaces the current preview with blocks borrowing the canonical `Arc<Step>` and moves them into native
@@ -521,12 +539,13 @@ replays those same in-memory blocks at the new dimensions; it has no separate pe
 loading path.
 
 Submission acknowledgements are pending UI state, polled by the main loop before live events.
+Submission clears the composer; later command results append output without clearing a new draft.
 The UI continues draining events while waiting for acceptance, so a full event channel cannot
 deadlock submission. The TUI polls direct Session operation futures alongside keyboard and Session
 events; the CLI has no UI command channel, event forwarding, or interactive controller. Cancellation
-targets the executing turn through the Session command queue. A lagged event receiver resubscribes,
-reads committed history, active committed steps, and execution state at one actor boundary, and corrects the preview without clearing
-the composer's draft; delayed events and submission acknowledgements for already settled turns cannot duplicate it.
+targets the executing turn through the Session command queue. Lag recovery preserves the composer's
+draft, but currently subscribes to events before separately reading history. It still needs to adopt
+`Session::observe()` so history, active steps, execution state, and the new receiver share one actor boundary.
 Context tokens and their limit are stored as one optional value in the Session snapshot.
 The TUI queries display state every 350ms while the main operation, queued work or any child execution
 is active, including the child completion submission before it becomes idle. Activity and Context events
@@ -604,7 +623,10 @@ Existing symlink targets are resolved before reading and replacing; links are re
 links are rejected explicitly. Tool cancellation and deadlines also apply while waiting for the mutex.
 
 Agent and System inputs and received tool messages preserve provenance in model requests, transcript
-and compaction. Legacy child-result transcript blocks preserve their original provenance and status. They default to a title, with
+and compaction. Text-only tool-result protocols send text once. If an output contains images, its
+attachments and received messages move together into a following user block labelled with the tool
+call ID; the tool result retains only its own text. Message order, captions and envelopes stay intact.
+Legacy child-result transcript blocks preserve their original provenance and status. They default to a title, with
 a failed-result preview, and share the global Ctrl-O expansion and render cache. Live, restored and
 active-turn recovery all project SessionInput through the same function. agent_status (and legacy
 list history) uses a structured summary with a visible fallback for malformed output. Live status has no queued_reports or processing_report fields; it reads Session queue counts and

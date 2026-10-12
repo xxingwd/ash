@@ -219,22 +219,27 @@ pub(crate) fn context_turns(
         )
 }
 
-/// Text-only tool-result protocols carry images in a following user content block.
-/// Keep the originating tool call and each message envelope beside its content.
-fn tool_attachments(output: &ash_core::ToolOutput, id: &ash_core::ToolCallId) -> Vec<Content> {
-    let mut content = output.attachments.clone();
-    if !output.messages.is_empty() {
-        content.push(Content::Text(format!(
-            "Received message content for tool call {id}:"
-        )));
-        content.extend(
-            output
-                .messages
-                .iter()
-                .flat_map(|message| message.model_input().content.clone()),
-        );
+/// Text-only tool results move multimodal attachments and messages into a following
+/// user block, preserving their order and envelopes without duplicating their text.
+fn split_tool_output(
+    output: &ash_core::ToolOutput,
+    id: &ash_core::ToolCallId,
+) -> (String, Vec<Content>) {
+    let projection = output.model_input();
+    if !projection
+        .content
+        .iter()
+        .any(|content| matches!(content, Content::Image { .. }))
+    {
+        return (projection.text(), Vec::new());
     }
-    content
+    // The tool result keeps output.text; the remaining content stays beside its images.
+    let content = std::iter::once(Content::Text(format!(
+        "Attachments and received messages for tool call {id}:"
+    )))
+    .chain(projection.content.into_iter().skip(1))
+    .collect();
+    (output.text.clone(), content)
 }
 
 #[cfg(test)]
@@ -323,10 +328,19 @@ mod tests {
             responses::build_request(request.view()),
         ] {
             let wire = body.to_string();
-            assert!(wire.contains(&a.to_string()));
-            assert!(wire.contains(&b.to_string()));
-            assert!(wire.contains("Alice") && wire.contains("Bob"));
-            assert!(wire.contains("system_notification") && wire.contains("runtime failure"));
+            for text in [
+                a.to_string(),
+                b.to_string(),
+                "Bob".into(),
+                "wait status".into(),
+                "image from Alice".into(),
+                "runtime failure".into(),
+                "AQID".into(),
+            ] {
+                assert_eq!(wire.matches(text.as_str()).count(), 1, "{text}: {wire}");
+            }
+            assert!(wire.contains("Alice"));
+            assert!(wire.contains("system_notification"));
             assert!(!wire.contains(&receipt.to_string()));
             let blocks = if body.get("input").is_some() {
                 &body["input"][3]["content"]
@@ -353,6 +367,35 @@ mod tests {
             assert!(blocks[image + 1..]
                 .iter()
                 .any(|block| block.to_string().contains("Bob")));
+        }
+    }
+
+    #[test]
+    fn text_tool_messages_and_attachments_are_sent_once_without_a_following_user_block() {
+        let output = ash_core::ToolOutput {
+            text: "tool status".into(),
+            attachments: vec![Content::Text("attachment text".into())],
+            messages: vec![ash_core::SessionInput::Agent {
+                sender: ash_core::AgentSender {
+                    session_id: ash_core::SessionId::new(),
+                    name: "sender".into(),
+                },
+                input: "received text".into(),
+            }],
+            ..Default::default()
+        };
+        let request = test_support::request(vec![test_support::tool_result("call", Ok(output))]);
+        for body in [
+            completions::build_request(request.view()),
+            responses::build_request(request.view()),
+        ] {
+            let wire = body.to_string();
+            for text in ["tool status", "attachment text", "received text"] {
+                assert_eq!(wire.matches(text).count(), 1, "{wire}");
+            }
+            let items = body.get("messages").or_else(|| body.get("input")).unwrap();
+            assert_eq!(items.as_array().unwrap().len(), 3);
+            assert_ne!(items[2]["role"], "user");
         }
     }
 

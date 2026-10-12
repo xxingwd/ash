@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `agent` | `profile="default"`、`prompt?` | 根创建子会话，可选任务进入输入队列 |
 | `message` | `agent`、`message` | 根向直属子名称 / ID 投递；子向 `parent` 投递；正文支持字符串或结构化 Input |
-| `agent_status` | `agent?` | 根查询子状态、排队数和最后执行状态 |
+| `agent_status` | `agent?` | 根查询子状态与排队数 |
 | `wait_agent` | `agents?: string[]` | 根等所选目标全部停止，收取这些目标的待处理消息，继续当前 turn |
 | `remove` | `agent` | 根删除空闲且无排队输入的直属子会话 |
 

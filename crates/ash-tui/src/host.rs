@@ -129,11 +129,7 @@ pub(crate) async fn run_action(
             return Ok(ActionResult::None);
         }
         Action::ListModels => UiEvent::ModelsListed {
-            models: models
-                .choices(session.configuration().await?.model.as_str())
-                .into_iter()
-                .map(crate::ModelOption::from)
-                .collect(),
+            models: models.choices(session.configuration().await?.model.as_str()),
         },
         Action::SelectModel(id) => {
             let changed = app.select_model(&session, id).await?;
@@ -304,12 +300,15 @@ mod tests {
             |config, _| ash_agent::Agent::new(config.model.clone(), Vec::new()).configure(config),
         );
         let control = ash_collab::AgentControl::new(runtime, vec![config.clone()]).unwrap();
-        let app = Arc::new(App::with_runtime(
-            project.clone(),
-            control,
-            config,
-            Arc::new(Models { unavailable }),
-        ));
+        let app = Arc::new(
+            App::with_runtime(
+                project.clone(),
+                control,
+                config,
+                Arc::new(Models { unavailable }),
+            )
+            .unwrap(),
+        );
         let session = app.new_session(&project).await.unwrap();
         (directory, app, project, session)
     }

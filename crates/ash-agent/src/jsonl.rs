@@ -817,7 +817,6 @@ struct ScanTurn {
 struct ScanState {
     scan: SessionScan,
     ids: HashSet<TurnId>,
-    accepted: HashSet<TurnId>,
     message_ids: HashSet<MessageId>,
     totals: SessionStats,
     current: Option<ScanTurn>,
@@ -852,7 +851,6 @@ impl ScanState {
                         .message_ids
                         .insert(MessageId::from_legacy_turn(accepted.id))
                     || self.ids.contains(&accepted.id)
-                    || !self.accepted.insert(accepted.id)
                 {
                     return Err(corrupt_at(
                         path,
@@ -931,7 +929,6 @@ impl ScanState {
                 last_turn: None,
             },
             ids: HashSet::new(),
-            accepted: HashSet::new(),
             message_ids: HashSet::new(),
             totals: SessionStats::ZERO,
             current: None,

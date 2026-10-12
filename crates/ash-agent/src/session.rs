@@ -269,6 +269,12 @@ impl Session {
         self.identity
     }
 
+    /// Compare running actor instances, independently of their durable session IDs.
+    #[must_use]
+    pub fn same_actor(&self, other: &Self) -> bool {
+        self.commands.same_channel(&other.commands)
+    }
+
     #[must_use]
     pub fn events(&self) -> BroadcastStream<SessionEvent> {
         BroadcastStream::new(self.events.resubscribe())
@@ -366,25 +372,6 @@ impl Session {
     #[must_use]
     pub fn changes(&self) -> Arc<Notify> {
         Arc::clone(&self.changes)
-    }
-
-    /// Observe pending input without consuming it. The active turn owns execution.
-    pub async fn wait_for_input(&self) -> Result<(), AshError> {
-        loop {
-            let changed = self.changes.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let snapshot = self.snapshot();
-            if self.is_closed()
-                || matches!(snapshot.phase, SessionPhase::Closing | SessionPhase::Closed)
-            {
-                return Err(closed());
-            }
-            if snapshot.queued_turns > 0 {
-                return Ok(());
-            }
-            changed.await;
-        }
     }
 
     /// Change subsequent requests without replacing conversation or tool state.
@@ -2983,7 +2970,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_manual_compaction_cancels_the_model_wait() {
+    async fn history_remains_readable_after_compaction_caller_disconnect() {
         let directory = TempDir::new().unwrap();
         let runtime = runtime(Arc::new(PendingModel), &directory);
         let mut state = SessionActorState::new(agent(), runtime);

@@ -417,13 +417,28 @@ async fn messages_use_the_child_fifo_and_never_replace_running_work() {
 }
 
 #[tokio::test]
-async fn closed_parent_drops_reports_without_marking_collaboration_unavailable() {
-    let (_directory, control, root, gate, _) = setup(0).await;
+async fn closed_parent_drops_failure_notifications_without_marking_collaboration_unavailable() {
+    let (_directory, control, root, _, _) = setup(0).await;
     root.submit("initial").await.unwrap().wait().await.unwrap();
-    let child = child(&control, &root, Some("finish later")).await;
+    let child = child(&control, &root, Some("hold parent")).await;
+    let observed = child.observe().await.unwrap();
+    if observed.history.snapshot.phase.current_turn().is_none() {
+        let mut events = observed.events;
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.next().await {
+                if matches!(event, Ok(ash_core::SessionEvent::Started { .. })) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(started);
+    }
     let id = root.id();
     root.close().await.unwrap();
-    gate.add_permits(1);
+    child.cancel_current().await.unwrap();
     let changes = child.changes();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -440,6 +455,10 @@ async fn closed_parent_drops_reports_without_marking_collaboration_unavailable()
     })
     .await
     .unwrap();
+    assert_eq!(
+        child.snapshot().last_result,
+        Some(ash_core::ExecutionStatus::Cancelled)
+    );
     assert_eq!(root.snapshot().stats.turns, 1);
     assert!(control.drain(&root).await.is_err());
     assert_eq!(

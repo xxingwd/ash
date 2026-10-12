@@ -86,8 +86,9 @@ fn push_step(messages: &mut Vec<Value>, step: &Step) {
     for call in step.tool_calls() {
         let (output, is_error) = match &call.result {
             Ok(output) => {
-                attachments.extend(crate::tool_attachments(output, &call.id));
-                (output.model_input().text(), false)
+                let (text, content) = crate::split_tool_output(output, &call.id);
+                attachments.extend(content);
+                (text, false)
             }
             Err(error) => (error.clone(), true),
         };
@@ -190,6 +191,12 @@ impl sse::Decoder for CompletionsDecoder {
         {
             items.push(ModelEvent::Text(content.to_string()));
         }
+        if let Some(refusal) = delta["refusal"]
+            .as_str()
+            .filter(|refusal| !refusal.is_empty())
+        {
+            items.push(ModelEvent::Text(refusal.to_string()));
+        }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for call in calls {
                 let entry = self.calls.entry(Self::tool_call_index(call)?).or_default();
@@ -270,6 +277,28 @@ mod tests {
         assert_eq!(
             decoder.finalize().unwrap().1,
             Some(StopReason::Other("content_filter".to_string()))
+        );
+    }
+
+    #[test]
+    fn refusal_is_visible_and_finishes_without_a_transport_error() {
+        let mut decoder = CompletionsDecoder::default();
+        let result = decoder
+            .decode(
+                r#"{"choices":[{"delta":{"content":null,"refusal":"I cannot help with that request."},"finish_reason":"stop"}]}"#,
+            )
+            .unwrap();
+
+        let sse::DecodeResult::Continue(items) = result else {
+            panic!("expected the stream to continue");
+        };
+        assert_eq!(
+            items,
+            vec![ModelEvent::Text("I cannot help with that request.".into())]
+        );
+        assert_eq!(
+            decoder.finalize().unwrap(),
+            (Vec::new(), Some(StopReason::EndTurn))
         );
     }
 
@@ -400,8 +429,12 @@ mod tests {
         assert_eq!(body["messages"][2]["role"], "tool");
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["messages"][4]["role"], "user");
+        assert!(body["messages"][4]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("second"));
         assert_eq!(
-            body["messages"][4]["content"][0]["image_url"]["url"],
+            body["messages"][4]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AQID"
         );
     }

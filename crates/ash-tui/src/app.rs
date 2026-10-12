@@ -21,6 +21,7 @@ use crate::{
     inline::{BlockStore, RenderPlan, StatusState, TerminalUi},
     input::InputState,
     menu::ComposerMenuState,
+    paste_burst::PasteBurst,
     picker::PickerState,
     slash_command::{self, ParsedInput, SlashCommand},
 };
@@ -106,6 +107,7 @@ pub(crate) struct AppState {
     pub(crate) provider: String,
     pub(crate) working_dir: PathBuf,
     pub(crate) input: InputState,
+    paste_burst: PasteBurst,
     pending_action: Option<BackgroundAction>,
     pub(crate) menu: ComposerMenuState,
     pub(crate) conversation: Conversation,
@@ -252,6 +254,7 @@ impl AppState {
             provider: String::new(),
             working_dir,
             input: InputState::with_history(input_history),
+            paste_burst: PasteBurst::default(),
             pending_action: None,
             menu: ComposerMenuState::default(),
             conversation: Conversation::new(),
@@ -367,6 +370,7 @@ impl AppState {
                 .as_ref()
                 .filter(|input| input.id == turn_id)
             {
+                self.remember_input(turn_id, &input.input);
                 plan = plan.merge(self.commit_session_input(turn_id, &input.input));
             } else if let Some(text) = self.input(turn_id).map(str::to_string) {
                 plan = plan.merge(self.commit_input(turn_id, &text));
@@ -394,6 +398,12 @@ impl AppState {
     #[cfg(test)]
     fn queue_input(&mut self, turn_id: TurnId, input: String) {
         self.inputs.insert(turn_id, input);
+    }
+
+    fn remember_input(&mut self, turn_id: TurnId, input: &ash_core::SessionInput) {
+        if let ash_core::SessionInput::User { input } = input {
+            self.inputs.entry(turn_id).or_insert_with(|| input.text());
+        }
     }
 
     fn input(&self, turn_id: TurnId) -> Option<&str> {
@@ -429,6 +439,7 @@ impl AppState {
     }
 
     fn paste(&mut self, text: &str) {
+        self.paste_burst.reset();
         if let Some(input) = self.menu.search_input_mut() {
             input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
             self.menu.filter();
@@ -787,6 +798,7 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
             } else {
                 RenderPlan::None
             };
+            state.remember_input(turn_id, &input);
             state.track_turn(turn_id);
             if !already_tracked {
                 state.turn.committed_steps = 0;
@@ -854,7 +866,7 @@ fn update_session(state: &mut AppState, event: SessionEvent) -> (RenderPlan, Loo
         SessionEvent::Discarded { turn_id, error } if state.owns_turn(turn_id) => {
             let input = state.finish_turn(turn_id);
             let has_committed_steps = state.turn.committed_steps > 0;
-            if !has_committed_steps {
+            if !has_committed_steps && state.input.is_empty() {
                 if let Some(input) = input {
                     state.input.restore_submission(input);
                 }
@@ -891,6 +903,7 @@ async fn handle_terminal_event(
         }
         CrosstermEvent::FocusLost => {
             state.terminal_focused = false;
+            state.paste_burst.reset();
             Ok(LoopAction::Continue)
         }
         CrosstermEvent::Resize(width, height) => {
@@ -919,7 +932,13 @@ async fn handle_key(
     key: KeyEvent,
 ) -> anyhow::Result<LoopAction> {
     if state.menu.picker_is_visible() {
+        state.paste_burst.reset();
         return handle_picker_key(state, terminal, commands, key).await;
+    }
+    if state.paste_burst.inserts_newline(key, Instant::now()) {
+        state.input.insert('\n');
+        state.render(terminal)?;
+        return Ok(LoopAction::Continue);
     }
     if is_cancel_key(state, &key) {
         return cancel_turn(state, terminal, commands).await;
@@ -1379,6 +1398,24 @@ fn inserts_newline(key: &KeyEvent) -> bool {
 mod tests {
     use super::*;
     use ash_core::Input;
+
+    #[test]
+    fn command_results_preserve_the_new_draft_and_cursor() {
+        let mut state = test_state();
+        state.input.set_text("/compact");
+        assert_eq!(state.input.submit(), "/compact");
+        state.input.insert_str("new draft");
+        state.input.move_left();
+        let cursor = state.input.cursor();
+
+        state.command_output("Model updated");
+        state.command_error("Command failed");
+        state.restore_session();
+        state.finish_compaction(true);
+
+        assert_eq!(state.input.text(), "new draft");
+        assert_eq!(state.input.cursor(), cursor);
+    }
 
     #[test]
     fn recovered_active_steps_survive_buffered_start_and_duplicate_commit_events() {
@@ -2532,7 +2569,6 @@ mod tests {
     fn discarded_turn_does_not_restore_input_after_a_step_was_committed() {
         let mut state = test_state();
         let id = TurnId::new();
-        state.queue_input(id, "do not retry".to_string());
         update_session(
             &mut state,
             SessionEvent::Started {
@@ -2585,8 +2621,16 @@ mod tests {
     fn discarded_storage_failure_restores_input_and_surfaces_the_error() {
         let mut state = test_state();
         let id = TurnId::new();
-        state.queue_input(id, "retry this".to_string());
-        state.track_turn(id);
+        state.submission = Some(pending_submission("retry this"));
+        finish_submission(&mut state, Ok(()));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("retry this".into()),
+            },
+        );
+        state.blocks.mark_all_committed();
         let (plan, action) = update_session(
             &mut state,
             SessionEvent::Discarded {
@@ -2599,6 +2643,85 @@ mod tests {
         assert_eq!(plan, RenderPlan::Rebuild.merge(RenderPlan::Commit));
         assert_eq!(state.input.text(), "retry this");
         assert_eq!(state.submission_policy(), Some(SubmissionPolicy::Start));
+    }
+
+    #[test]
+    fn discarded_turn_preserves_the_next_draft_and_submission_history() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        state.submission = Some(pending_submission("submitted"));
+        finish_submission(&mut state, Ok(()));
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new("submitted".into()),
+            },
+        );
+        state.input.set_text("next draft");
+        update_session(
+            &mut state,
+            SessionEvent::Discarded {
+                turn_id: id,
+                error: None,
+            },
+        );
+        assert_eq!(state.input.text(), "next draft");
+        state.input.history_previous();
+        assert_eq!(state.input.text(), "submitted");
+        state.input.history_next();
+        assert_eq!(state.input.text(), "next draft");
+    }
+
+    #[test]
+    fn discarded_recovered_user_input_returns_to_the_composer() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        let mut session = snapshot(ash_core::SessionIdentity::root(SessionId::new()));
+        session.phase = SessionPhase::Running {
+            turn_id: id,
+            activity: Default::default(),
+        };
+        session.current_input = Some(Arc::new(ash_core::AcceptedInput {
+            id,
+            input: "recovered".into(),
+        }));
+        state.recover_session(Conversation::new(), &session);
+        update_session(
+            &mut state,
+            SessionEvent::Discarded {
+                turn_id: id,
+                error: None,
+            },
+        );
+        assert_eq!(state.input.text(), "recovered");
+    }
+
+    #[test]
+    fn discarded_agent_message_does_not_enter_the_composer() {
+        let mut state = test_state();
+        let id = TurnId::new();
+        update_session(
+            &mut state,
+            SessionEvent::Started {
+                turn_id: id,
+                input: Arc::new(ash_core::SessionInput::Agent {
+                    sender: ash_core::AgentSender {
+                        session_id: SessionId::new(),
+                        name: "child".into(),
+                    },
+                    input: "child message".into(),
+                }),
+            },
+        );
+        update_session(
+            &mut state,
+            SessionEvent::Discarded {
+                turn_id: id,
+                error: None,
+            },
+        );
+        assert!(state.input.is_empty());
     }
 
     #[test]
@@ -2711,8 +2834,26 @@ mod tests {
             assert_eq!(state.blocks.pending().len(), blocks);
             assert_eq!(state.input.text(), "next draft");
             assert_eq!(state.displayed_turn_id(), (!finished).then_some(id));
-            assert_eq!(state.input(id), None);
+            assert_eq!(state.input(id), (!finished).then_some("submitted"));
         }
+    }
+
+    #[test]
+    fn bracketed_paste_clears_enter_suppression_and_preserves_line_breaks() {
+        let mut state = test_state();
+        let now = Instant::now();
+        for (index, character) in "abcdefgh".chars().enumerate() {
+            state.paste_burst.inserts_newline(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                now + Duration::from_millis(index as u64),
+            );
+        }
+        state.paste("one\r\ntwo\n");
+        assert_eq!(state.input.text(), "one\ntwo\n");
+        assert!(!state.paste_burst.inserts_newline(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            now + Duration::from_millis(8),
+        ));
     }
 
     #[test]

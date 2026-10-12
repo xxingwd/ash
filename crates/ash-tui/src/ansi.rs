@@ -179,12 +179,11 @@ impl<'a> BashLineHighlight<'a> {
                 }
             }
         } else {
-            for (_, c) in self.chars.by_ref() {
-                if c.is_ascii_alphanumeric() || c == '_' {
-                    content.push(c);
-                } else {
-                    break;
-                }
+            while let Some((_, c)) = self
+                .chars
+                .next_if(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                content.push(c);
             }
         }
         styled_span(content, bash_palette::VARIABLE)
@@ -373,6 +372,30 @@ mod highlight_tests {
             .map(|span| span.content.to_string())
             .collect();
         assert_eq!(content, "echo \"oops");
+    }
+
+    #[test]
+    fn variable_highlighting_preserves_all_command_characters() {
+        for command in [
+            "echo $HOME/file",
+            "echo $HOME && rm file",
+            "echo $HOME;echo next",
+            "echo $? $$ $1 ${HOME}/file",
+            "echo $HOME/目录",
+            "echo $HOME\nprintf '%s' ${USER}",
+        ] {
+            let highlighted = highlight_bash_command(command)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| span.content.into_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(highlighted, command);
+        }
     }
 }
 

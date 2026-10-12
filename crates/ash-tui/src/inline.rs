@@ -170,7 +170,6 @@ impl AppState {
     }
 
     pub fn command_output(&mut self, message: &str) -> RenderPlan {
-        self.input.clear();
         self.scroll_top = None;
         self.push_history_block(HistoryBlock::info(message));
         RenderPlan::Commit
@@ -188,7 +187,6 @@ impl AppState {
     }
 
     pub fn command_error(&mut self, message: &str) -> RenderPlan {
-        self.input.clear();
         self.scroll_top = None;
         self.push_history_block(HistoryBlock::error(message));
         RenderPlan::Commit
