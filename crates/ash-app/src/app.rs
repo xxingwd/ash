@@ -17,7 +17,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::{
     canonical_working_dir,
     models::Catalog,
+    persistence::replace_file,
     project::{build_environment, Environment},
+    state::{AppState, StateStore},
     workspace_session_directory, AppConfig, ModelCatalog, Models, Project,
 };
 
@@ -31,7 +33,8 @@ struct ManagedSession {
 pub struct App {
     config: AppConfig,
     models: Option<Arc<Models>>,
-    default_model: String,
+    initial_model: String,
+    state: Arc<StateStore>,
     catalog: Arc<dyn ModelCatalog>,
     projects: Arc<Mutex<Vec<Project>>>,
     environments: Mutex<HashMap<PathBuf, Arc<Environment>>>,
@@ -69,8 +72,11 @@ impl Drop for Sessions {
 impl App {
     pub async fn load(config: AppConfig) -> Result<Self> {
         let options = config.clone();
-        let (models, default_model, recent, projects) = tokio::task::spawn_blocking(move || {
-            let (models, selected, recent) = Models::load(&options)?;
+        let (models, initial_model, state, projects) = tokio::task::spawn_blocking(move || {
+            let models = Models::load(&options)?;
+            let mut state = AppState::load(&options.data_dir)?;
+            let selected = models.select(options.model.as_deref(), state.model.as_deref())?;
+            state.model = Some(selected.clone());
             let path = options.data_dir.join("projects.json");
             let projects = match std::fs::read(&path) {
                 Ok(bytes) => serde_json::from_slice::<Vec<Project>>(&bytes)
@@ -84,19 +90,19 @@ impl App {
                     .all(|project| project.directory.is_absolute()),
                 "project registry contains a relative directory"
             );
-            Ok::<_, anyhow::Error>((models, selected, recent, projects))
+            Ok::<_, anyhow::Error>((models, selected, state, projects))
         })
         .await??;
+        let state = StateStore::new(state, Some(config.data_dir.clone()));
         let catalog = Arc::new(Catalog {
             models: models.clone(),
-            recent: Arc::new(Mutex::new(())),
-            values: Arc::new(RwLock::new(recent)),
-            data_dir: config.data_dir.clone(),
+            state: state.clone(),
         });
         Ok(Self {
             config,
             models: Some(models),
-            default_model,
+            initial_model,
+            state,
             catalog,
             projects: Arc::new(Mutex::new(projects)),
             environments: Mutex::new(HashMap::new()),
@@ -119,7 +125,14 @@ impl App {
                 ..Default::default()
             },
             models: None,
-            default_model: config.model.as_str().into(),
+            initial_model: config.model.as_str().into(),
+            state: StateStore::new(
+                AppState {
+                    model: Some(config.model.as_str().into()),
+                    ..Default::default()
+                },
+                None,
+            ),
             catalog,
             projects: Arc::new(Mutex::new(vec![project.clone()])),
             environments: Mutex::new(HashMap::from([(
@@ -200,12 +213,7 @@ impl App {
         let directory = self.config.data_dir.clone();
         // The worker owns the lock through publication, even if the caller disconnects.
         tokio::task::spawn_blocking(move || -> Result<()> {
-            use std::io::Write;
-            std::fs::create_dir_all(&directory)?;
-            let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-            file.write_all(&bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(directory.join("projects.json"))?;
+            replace_file(&directory.join("projects.json"), &bytes)?;
             *projects = candidate;
             std::fs::File::open(directory)?.sync_all()?;
             Ok(())
@@ -225,7 +233,7 @@ impl App {
             .models
             .clone()
             .context("embedded application has no environment for this project")?;
-        let model = self.default_model.clone();
+        let model = self.initial_model.clone();
         let directory = project.directory.clone();
         let environment = Arc::new(
             tokio::task::spawn_blocking(move || {
@@ -242,20 +250,24 @@ impl App {
         let project = resolve_project(project).await?;
         let environment = self.environment(&project).await?;
         let catalog = self.catalog.clone();
+        let state = self.state.clone();
         self.sessions
             .run(move |sessions| async move {
                 sessions.require_open()?;
-                let session = environment
-                    .control
-                    .runtime()
-                    .start_async(&environment.config)
-                    .await?;
-                sessions.retain(&project, session.clone(), environment.control.clone());
-                if let Err(error) = catalog
-                    .remember(environment.config.model.as_str().into())
-                    .await
+                let mut config = environment.config.clone();
+                if let Some(model) = state
+                    .snapshot()
+                    .model
+                    .clone()
+                    .filter(|model| model != config.model.as_str())
                 {
-                    tracing::warn!(%error, "cannot save recent models");
+                    config.max_context_tokens = catalog.resolve(&model)?.context_window;
+                    config.model = ash_core::ModelId::new(model);
+                }
+                let session = environment.control.runtime().start_async(&config).await?;
+                sessions.retain(&project, session.clone(), environment.control.clone());
+                if let Err(error) = state.remember(config.model.as_str().into()).await {
+                    tracing::warn!(%error, "cannot save application state");
                 }
                 Ok(session)
             })
@@ -392,18 +404,23 @@ impl App {
         Ok(())
     }
 
+    /// Switch an idle session and remember its model for new roots and future launches.
     pub async fn select_model(&self, session: &Session, id: String) -> Result<crate::ModelChange> {
         let selected = self.catalog.resolve(&id)?;
-        session
-            .set_model(ash_core::ModelId::new(id.clone()), selected.context_window)
-            .await?;
-        let warning = self
-            .catalog
-            .remember(id)
+        let session = session.clone();
+        let state = self.state.clone();
+        self.sessions
+            .run(move |sessions| async move {
+                sessions.require_open()?;
+                session
+                    .set_model(ash_core::ModelId::new(id.clone()), selected.context_window)
+                    .await?;
+                let warning = state.remember(id).await.err().map(|error| {
+                    format!("Model switched, but cannot remember it for next launch: {error:#}")
+                });
+                Ok(crate::ModelChange { selected, warning })
+            })
             .await
-            .err()
-            .map(|error| format!("Model switched, but cannot save recent models: {error}"));
-        Ok(crate::ModelChange { selected, warning })
     }
 
     /// Read metadata without creating actors, tools or model connections.
@@ -716,9 +733,6 @@ mod tests {
                 protocol: "test".into(),
                 context_window: 8192,
             })
-        }
-        fn remember(&self, _: String) -> futures::future::BoxFuture<'static, Result<()>> {
-            Box::pin(async { Ok(()) })
         }
     }
 
@@ -1045,14 +1059,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fork_is_retained_and_new_sessions_use_application_defaults() {
+    async fn fork_is_retained_and_new_sessions_use_the_selected_model() {
         let directory = tempfile::tempdir().unwrap();
         let (app, project) = embedded(directory.path());
         let first = app.new_session(&project).await.unwrap();
         let turn = first.submit("seed").await.unwrap().wait().await.unwrap();
         app.select_model(&first, "other".into()).await.unwrap();
         let next = app.new_session(&project).await.unwrap();
-        assert_eq!(next.configuration().await.unwrap().model.as_str(), "test");
+        assert_eq!(next.configuration().await.unwrap().model.as_str(), "other");
         let fork = app
             .fork_session(&first, Some(turn.id))
             .await
@@ -1067,15 +1081,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_state_uses_the_first_model_even_with_yaml_default_and_legacy_history() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("ash.yaml"),
+            "model: test/second\nproviders:\n  test:\n    api_key: test-key\n    models:\n      second: {protocol: openai}\n      first: {protocol: openai}\n",
+        ).unwrap();
+        std::fs::write(data.path().join("model.json"), r#"["test/second"]"#).unwrap();
+        assert!(!data.path().join("state.json").exists());
+        let app = App::load(AppConfig {
+            data_dir: data.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let project = app.create_project(work.path().into(), None).await.unwrap();
+        let session = app.new_session(&project).await.unwrap();
+
+        assert_eq!(
+            session.configuration().await.unwrap().model.as_str(),
+            "test/first"
+        );
+        let state = AppState::load(data.path()).unwrap();
+        assert_eq!(state.model.as_deref(), Some("test/first"));
+        assert_eq!(state.recent_models, ["test/first", "test/second"]);
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_switch_is_shared_by_new_sessions_and_remembered_after_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let yaml = "model: test/first\nproviders:\n  test:\n    api_key: test-key\n    models:\n      first: {protocol: openai, context_window: 8192}\n      second: {protocol: openai, context_window: 16384}\n";
+        std::fs::write(data.path().join("ash.yaml"), yaml).unwrap();
+        let options = AppConfig {
+            data_dir: data.path().into(),
+            ..Default::default()
+        };
+        let app = App::load(options.clone()).await.unwrap();
+        let project = app.create_project(work.path().into(), None).await.unwrap();
+        let original = app.new_session(&project).await.unwrap();
+        let changed = app
+            .select_model(&original, "test/second".into())
+            .await
+            .unwrap();
+        assert!(changed.warning.is_none());
+
+        let next = app.new_session(&project).await.unwrap();
+        let config = next.configuration().await.unwrap();
+        assert_eq!(config.model.as_str(), "test/second");
+        assert_eq!(config.max_context_tokens, 16384);
+        let another_project = app
+            .create_project(work.path().join("another"), None)
+            .await
+            .unwrap();
+        let another = app.new_session(&another_project).await.unwrap();
+        assert_eq!(
+            another.configuration().await.unwrap().model.as_str(),
+            "test/second"
+        );
+        app.shutdown().await.unwrap();
+
+        let reopened = App::load(options.clone()).await.unwrap();
+        let session = reopened.new_session(&project).await.unwrap();
+        assert_eq!(
+            session.configuration().await.unwrap().model.as_str(),
+            "test/second"
+        );
+        reopened.shutdown().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("ash.yaml")).unwrap(),
+            yaml
+        );
+
+        let overridden = App::load(AppConfig {
+            model: Some("test/first".into()),
+            ..options
+        })
+        .await
+        .unwrap();
+        let session = overridden.new_session(&project).await.unwrap();
+        assert_eq!(
+            session.configuration().await.unwrap().model.as_str(),
+            "test/first"
+        );
+        overridden.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_model_switch_preserves_the_remembered_default() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let app = loaded(data.path()).await;
+        let project = app.create_project(work.path().into(), None).await.unwrap();
+        let session = app.new_session(&project).await.unwrap();
+        let path = data.path().join("state.json");
+        let remembered = std::fs::read(&path).unwrap();
+
+        assert!(app
+            .select_model(&session, "test/missing".into())
+            .await
+            .is_err());
+
+        assert_eq!(std::fs::read(path).unwrap(), remembered);
+        let next = app.new_session(&project).await.unwrap();
+        assert_eq!(
+            next.configuration().await.unwrap().model.as_str(),
+            "test/model"
+        );
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_switch_caller_does_not_abandon_preferences_or_use_a_stale_default() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("ash.yaml"),
+            "providers: {test: {api_key: test-key, models: {first: {protocol: openai}, other: {protocol: openai}}}}\n",
+        ).unwrap();
+        let app = App::load(AppConfig {
+            data_dir: directory.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let project = app
+            .create_project(directory.path().into(), None)
+            .await
+            .unwrap();
+        let session = app.new_session(&project).await.unwrap();
+        let guard = app.sessions.lifecycle.lock().await;
+        let mut switch = Box::pin(app.select_model(&session, "test/other".into()));
+        assert!(futures::poll!(switch.as_mut()).is_pending());
+        drop(switch);
+        drop(guard);
+
+        let next = app.new_session(&project).await.unwrap();
+        assert_eq!(
+            session.configuration().await.unwrap().model.as_str(),
+            "test/other"
+        );
+        assert_eq!(
+            next.configuration().await.unwrap().model.as_str(),
+            "test/other"
+        );
+        assert_eq!(app.state.snapshot().model.as_deref(), Some("test/other"));
+        assert_eq!(
+            AppState::load(directory.path()).unwrap().model.as_deref(),
+            Some("test/other")
+        );
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn resume_only_requires_saved_model_credentials() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         std::fs::write(
             data.path().join("ash.yaml"),
             r#"
-model: unavailable/model
 providers:
-  unavailable:
+  a-unavailable:
     api_key: '{env:ASH_TEST_MISSING_DEFAULT_KEY_141DA69F}'
     models: {model: {protocol: openai}}
   saved:

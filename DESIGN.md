@@ -75,14 +75,31 @@ an adapter and substitutes the model map key as the API model ID. The optional m
 display-only; there is no separate API ID override. Adapters keep native protocol options and never read
 process environment. Environment assembly does not prepare connections; the session initializer
 prepares the model from the resolved session configuration, so resume requires only the saved model's
-credentials. Model selection uses `-m/--model`, then the YAML default, recent valid selections,
-and finally the first configured identity. Connection settings come only from YAML; environment
-variables supply credentials only through explicit references. Missing models are a configuration error.
+credentials. Model selection uses `-m/--model`, then the valid saved model, and finally the first
+configured identity in sorted provider/model order. Recent history only affects picker presentation.
+The former YAML default field is accepted for compatibility but does not participate in selection.
+Connection settings come only from YAML; environment variables supply credentials only through explicit
+references. An unknown explicit model is a configuration error; a removed saved model falls back to the first identity.
 
 `Session::set_model` changes the model and context budget atomically at an idle actor boundary;
-conversation and installed capabilities remain intact. `App::select_model` resolves configuration, calls the Session, and saves recent selections through its
-interface-neutral `ModelCatalog`. Recent selections live in `~/.ash/model.json`, separately
-from the explicit YAML default. The selected model is part of the saved session configuration.
+conversation and installed capabilities remain intact. `ModelCatalog` only lists and resolves models;
+`App::select_model` owns switching and preference persistence. Typed application preferences live in
+`~/.ash/state.json`, separately from the explicit YAML configuration. `model` is the selected default;
+`recent_models` is a bounded, ordered history for the picker. App and its catalog share immutable
+`Arc<AppState>` snapshots from one state store.
+Both terminal and Web entry points use these preferences. New root creation and model switches run
+as serialized, owned application operations, so disconnected callers do not abandon accepted changes,
+and new roots read the selection at execution time. Existing sessions retain their own configurations;
+child profile defaults use the initial application model independently of root switches.
+App retains its operation lock through state publication and saving; the state store needs no second
+write queue. Its blocking worker owns disk and memory publication. State and project registry saves
+share the atomic file replacement helper, while each caller controls its memory publication and
+directory synchronization. Failed preference saves retain the live selection and report a warning.
+If state.json is absent, legacy model.json supplies only recent history, and startup chooses the first
+configured identity unless the CLI specifies a model. The next save writes only
+state.json and retains the old file. Corrupt or unreadable state fails startup without falling back or
+overwriting it. Embedded runtimes retain in-memory preferences without writing application state.
+The selected model is also part of the saved session configuration.
 Model changes are persisted before updating the running agent. Resume selects that model through
 the current provider catalog and refreshes its context budget. Child models remain independent of
 interactive root-session switches.

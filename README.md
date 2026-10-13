@@ -14,8 +14,6 @@ Ash 是一个 Rust 编写的命令行 coding agent。目前主链路包括：
 全局配置位于 `~/.ash/ash.yaml`，会话存于其下按工作目录划分的 `sessions/`，历史记录在 `~/.ash/history.jsonl`。不读取项目配置。示例：
 
 ```yaml
-model: gateway/your-model-id
-
 providers:
   gateway:
     base_url: https://api.example.com
@@ -39,8 +37,9 @@ providers:
 密钥支持完整字符串形式的 `{env:VARIABLE}` 引用；仅选中的模型要求对应变量存在。
 未知配置字段、无效协议、空模型 ID、非正上下文窗口和受保护的请求参数会报错。
 
-启动模型依次取 `-m/--model` > YAML 的 `model` > 最近使用的有效模型 >
-按完整标识排序的第一个模型。显式指定但不存在的模型会报错，不会静默回退。
+启动模型依次取 `-m/--model` > `state.json` 的有效 `model` > 按完整标识排序的第一个模型。
+没有状态或保存的模型已删除时，默认选择列表第一个。最近记录仅用于列表展示，不参与默认选择。
+旧 YAML 顶层的 `model` 字段仍可读取，但不再参与选择。命令行显式指定不存在的模型会报错。
 使用 YAML 模型目录时，配置和命令行均使用完整的 `provider/model`：
 
 ```bash
@@ -52,10 +51,22 @@ cargo run -p ash-cli -- --model gateway/your-model-id
 ↑/↓ 或 Ctrl+P/Ctrl+N 选择，Enter 确认，Esc 取消。输入 `/mo` 可使用现有 Tab 命令补全。
 列表标记当前模型和最近使用的模型；无匹配时可以继续修改搜索词。
 切换仅在空闲时允许，保留当前会话历史，同时更新后续请求的连接、参数和上下文窗口。
-`/new` 使用应用启动时解析的默认模型；`/resume` 使用会话保存的最新配置，
-只要求该会话实际使用的模型凭据有效。独立子代理继续使用启动时的角色模型。
-最近使用记录单独保存在 `~/.ash/model.json`，不改写 YAML 中的默认模型。
-文件不存在时使用空记录；读取或解析失败会使启动失败，不会用空列表覆盖原文件。
+切换成功后，`/new` 和 Web 新建会话沿用所选模型；`/resume` 使用会话保存的最新配置，
+只要求该会话实际使用的模型凭据有效。独立子代理的角色默认模型使用应用启动时的选择，不随根会话切换。
+终端与 Web 共用 `~/.ash/state.json` 中的运行时偏好，不改写 YAML。当前状态格式为：
+
+```json
+{
+  "model": "gateway/your-model-id",
+  "recent_models": ["gateway/your-model-id"]
+}
+```
+
+`model` 用于下次启动与新建会话，`recent_models` 用于选择列表排序，最多保存十个模型。
+保存的模型已从配置删除时默认选择列表第一个。尚无 `state.json` 时仅从旧 `model.json` 导入最近记录，
+下一次新建会话或切换模型时写入新文件；旧文件保留，新文件存在后不再读取旧文件。
+两者都不存在时使用空偏好；读取或解析失败会使启动失败，不覆盖原文件。
+保存采用临时文件、同步与原子替换；保存失败时当前切换仍生效，并提示无法记住下次启动的选择。
 
 模型相关 CLI 参数只保留 `-m/--model`，可放在 `run` 前或后。协议、地址、上下文窗口和请求参数
 统一在 YAML 中配置；不再读取 `ASH_MODEL`、`ASH_PROTOCOL`、`ASH_BASE_URL`、`ASH_API_KEY`、
@@ -68,7 +79,7 @@ cargo run -p ash-cli -- --model gateway/your-model-id
 
 ```bash
 ash                                  # 使用默认模型
-ash -m gateway/your-model-id                 # 临时切换模型
+ash -m gateway/your-model-id                 # 指定启动模型
 ash run -m gateway/your-model-id "inspect this project"
 ```
 

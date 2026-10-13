@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, OnceLock},
 };
 
@@ -13,7 +13,7 @@ use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use crate::config::AppConfig;
+use crate::{config::AppConfig, state::StateStore};
 use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
 
 #[derive(Debug, Clone)]
@@ -35,25 +35,17 @@ pub struct ModelSelection {
 pub trait ModelCatalog: Send + Sync {
     fn choices(&self, current: &str) -> Vec<ModelOption>;
     fn resolve(&self, id: &str) -> Result<ModelSelection>;
-    fn remember(&self, id: String) -> futures::future::BoxFuture<'static, Result<()>>;
 }
 
 pub(crate) struct Catalog {
     pub models: Arc<Models>,
-    pub recent: Arc<tokio::sync::Mutex<()>>,
-    pub values: Arc<std::sync::RwLock<Vec<String>>>,
-    pub data_dir: PathBuf,
+    pub state: Arc<StateStore>,
 }
 
 impl ModelCatalog for Catalog {
     fn choices(&self, current: &str) -> Vec<ModelOption> {
-        self.models.choices(
-            current,
-            &self
-                .values
-                .read()
-                .unwrap_or_else(|error| error.into_inner()),
-        )
+        self.models
+            .choices(current, &self.state.snapshot().recent_models)
     }
     fn resolve(&self, id: &str) -> Result<ModelSelection> {
         self.models.prepare(id)?;
@@ -64,27 +56,14 @@ impl ModelCatalog for Catalog {
             context_window: self.models.context_window(id)?,
         })
     }
-    fn remember(&self, id: String) -> futures::future::BoxFuture<'static, Result<()>> {
-        let gate = self.recent.clone();
-        let values = self.values.clone();
-        let data_dir = self.data_dir.clone();
-        Box::pin(async move {
-            let _guard = gate.lock().await;
-            let mut recent = values
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            let result = remember_at(&mut recent, &id, data_dir).await;
-            *values.write().unwrap_or_else(|error| error.into_inner()) = recent;
-            result
-        })
-    }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    model: Option<String>,
+    // Accept the former YAML default for compatibility; selection belongs to AppState.
+    #[serde(rename = "model")]
+    _model: Option<String>,
     #[serde(default)]
     providers: BTreeMap<String, Provider>,
 }
@@ -121,16 +100,21 @@ pub struct Models {
 }
 
 impl Models {
-    pub fn load(config: &AppConfig) -> Result<(Arc<Self>, String, Vec<String>)> {
+    pub fn load(config: &AppConfig) -> Result<Arc<Self>> {
         let path = config.data_dir.join("ash.yaml");
         let loaded = read_config(&path)?;
-        let recent = read_recent(&config.data_dir.join("model.json"))?;
-        let explicit = config.model.clone();
-        let default = loaded.model.clone();
         let models = Self::from_config(loaded)
             .with_context(|| format!("invalid configuration: {}", path.display()))?;
-        let selected = select_model(explicit, default, &recent, &models.entries)?;
-        Ok((Arc::new(models), selected, recent))
+        Ok(Arc::new(models))
+    }
+
+    pub(crate) fn select(&self, explicit: Option<&str>, saved: Option<&str>) -> Result<String> {
+        let selected = explicit
+            .or_else(|| saved.filter(|id| self.entries.contains_key(*id)))
+            .or_else(|| self.entries.keys().next().map(String::as_str))
+            .context("no models configured")?;
+        self.entry(selected)?;
+        Ok(selected.to_owned())
     }
 
     fn from_config(config: Config) -> Result<Self> {
@@ -272,27 +256,6 @@ impl ModelClient for Models {
     }
 }
 
-fn select_model(
-    explicit: Option<String>,
-    default: Option<String>,
-    recent: &[String],
-    entries: &BTreeMap<String, Entry>,
-) -> Result<String> {
-    if let Some(id) = explicit.or(default) {
-        anyhow::ensure!(
-            entries.contains_key(&id),
-            "unknown model '{id}'; use a configured provider/model"
-        );
-        return Ok(id);
-    }
-    recent
-        .iter()
-        .find(|id| entries.contains_key(*id))
-        .cloned()
-        .or_else(|| entries.keys().next().cloned())
-        .context("no models configured")
-}
-
 fn resolve_key(value: &str) -> Result<SecretString> {
     let key = if let Some(name) = value
         .strip_prefix("{env:")
@@ -307,7 +270,7 @@ fn resolve_key(value: &str) -> Result<SecretString> {
 }
 
 #[cfg(test)]
-fn config_path() -> PathBuf {
+fn config_path() -> std::path::PathBuf {
     ash_core::ash_data_dir().join("ash.yaml")
 }
 
@@ -318,32 +281,6 @@ fn read_config(path: &Path) -> Result<Config> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
     }
-}
-
-fn read_recent(path: &Path) -> Result<Vec<String>> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid recent models: {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
-    }
-}
-
-async fn remember_at(recent: &mut Vec<String>, id: &str, directory: PathBuf) -> Result<()> {
-    recent.retain(|item| item != id);
-    recent.insert(0, id.to_owned());
-    recent.truncate(10);
-    let bytes = serde_json::to_vec(recent)?;
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(&directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(&bytes)?;
-        file.persist(directory.join("model.json"))?;
-        Ok(())
-    })
-    .await??;
-    Ok(())
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -590,45 +527,28 @@ providers:
     }
 
     #[test]
-    fn recent_models_preserve_order_and_allow_a_missing_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.json");
-        assert!(read_recent(&path).unwrap().is_empty());
-        std::fs::write(&path, r#"["b/m", "a/m"]"#).unwrap();
-        assert_eq!(read_recent(&path).unwrap(), ["b/m", "a/m"]);
+    fn missing_or_removed_selection_uses_the_first_model() {
+        let models = Models {
+            entries: BTreeMap::from([
+                ("a/m".into(), entry("m", "test")),
+                ("b/m".into(), entry("m", "test")),
+            ]),
+        };
+        assert_eq!(models.select(None, Some("removed/m")).unwrap(), "a/m");
+        assert_eq!(models.select(None, None).unwrap(), "a/m");
+        assert!(models.select(Some("m"), None).is_err());
     }
 
     #[test]
-    fn recent_models_reject_invalid_data_and_read_failures() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.json");
-        for data in ["not-json", "", "{}", r#""a/m""#, r#"["a/m", 1]"#] {
-            std::fs::write(&path, data).unwrap();
-            assert!(read_recent(&path).is_err());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
-        }
-        assert!(read_recent(directory.path()).is_err());
-    }
-
-    #[test]
-    fn explicit_then_default_then_valid_recent_then_sorted_fallback() {
-        let entries = BTreeMap::from([
-            ("a/m".into(), entry("m", "test")),
-            ("b/m".into(), entry("m", "test")),
-        ]);
-        let recent = vec!["removed/m".into(), "b/m".into()];
-        assert_eq!(
-            select_model(Some("a/m".into()), Some("b/m".into()), &recent, &entries).unwrap(),
-            "a/m"
-        );
-        assert_eq!(
-            select_model(None, Some("a/m".into()), &recent, &entries).unwrap(),
-            "a/m"
-        );
-        assert_eq!(select_model(None, None, &recent, &entries).unwrap(), "b/m");
-        assert_eq!(select_model(None, None, &[], &entries).unwrap(), "a/m");
-        assert!(select_model(Some("m".into()), None, &recent, &entries).is_err());
-        assert!(select_model(None, Some("missing/m".into()), &recent, &entries).is_err());
+    fn explicit_selection_then_saved_selection_then_first_model() {
+        let models = Models {
+            entries: BTreeMap::from([
+                ("a/m".into(), entry("m", "test")),
+                ("b/m".into(), entry("m", "test")),
+            ]),
+        };
+        assert_eq!(models.select(Some("a/m"), Some("b/m")).unwrap(), "a/m");
+        assert_eq!(models.select(None, Some("b/m")).unwrap(), "b/m");
     }
 
     #[test]

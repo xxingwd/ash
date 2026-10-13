@@ -33,6 +33,14 @@ for pending initialization and calls `App::shutdown`; embedding callers should e
 Accepted root lifecycle operations finish after caller disconnect. Shutdown waits for pending
 initialization and registration before closing roots and children; dropping its awaiting future does
 not abandon the cleanup.
+`ModelCatalog::remember` is removed: catalogs only list and resolve models, while App owns runtime
+preferences and writes `~/.ash/state.json`. Custom catalog implementations should remove that method.
+`Models::load` now returns `Arc<Models>`; it only loads the model catalog and no longer reads preferences
+or resolves a startup selection. Entry points should use `App::load` to select the CLI model, valid saved
+model, or first configured identity in sorted provider/model order. The former YAML `model` field is
+accepted but ignored; recent history only affects picker presentation. `App::with_runtime` uses in-memory
+preferences. A successful model switch becomes the default for subsequent new roots; resume and fork
+still use their own saved/source configuration.
 `App::list_sessions` reads metadata without creating actors or preparing provider credentials.
 `App::with_runtime` returns `Result<App>` and resolves the supplied project directory before caching
 its environment. Project execution and listing resolve directory aliases to the same canonical identity.

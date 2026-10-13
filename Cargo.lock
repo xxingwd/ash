@@ -143,6 +143,7 @@ dependencies = [
  "ash-protocol",
  "ash-tools",
  "futures",
+ "insta",
  "secrecy",
  "serde",
  "serde_json",

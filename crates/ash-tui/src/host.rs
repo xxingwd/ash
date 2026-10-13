@@ -280,9 +280,6 @@ mod tests {
                 context_window: 8192,
             })
         }
-        fn remember(&self, _: String) -> BoxFuture<'static, anyhow::Result<()>> {
-            Box::pin(async { Ok(()) })
-        }
     }
     async fn setup(unavailable: bool) -> (tempfile::TempDir, Arc<App>, Project, Session) {
         let directory = tempfile::tempdir().unwrap();
