@@ -1,0 +1,72 @@
+name: Release main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_DIR: ${{ github.workspace }}/release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools cmake
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target x86_64-unknown-linux-musl
+          rustup default stable
+
+      - name: Check
+        run: |
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build and package
+        run: |
+          bash scripts/release.sh
+          mkdir -p "$RELEASE_DIR"
+          tar -czf "$RELEASE_DIR/ash-linux-x86_64.tar.gz" -C target/x86_64-unknown-linux-musl/release ash
+          cd "$RELEASE_DIR"
+          printf '%s\n' "$GITHUB_SHA" > version.txt
+          sha256sum ash-linux-x86_64.tar.gz version.txt > SHA256SUMS
+
+      - name: Publish main release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current_main=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [[ "$current_main" != "$GITHUB_SHA" ]]; then
+            echo 'main has advanced; skip this older build.'
+            exit 0
+          fi
+
+          git tag --force main "$GITHUB_SHA"
+          git push --force origin refs/tags/main:refs/tags/main
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Rolling build from the main branch.
+
+          Commit: https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA
+          Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          EOF
+
+          if gh release view main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload main "$RELEASE_DIR/"* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit main --repo "$GITHUB_REPOSITORY" --title 'main' --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          else
+            gh release create main "$RELEASE_DIR/"* --repo "$GITHUB_REPOSITORY" --verify-tag --title 'main' --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          fi

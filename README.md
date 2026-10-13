@@ -9,6 +9,32 @@ Ash 是一个 Rust 编写的命令行 coding agent。目前主链路包括：
 - 独立子 Agent 的并行委派、结果接收与恢复
 - 保留终端原生 scrollback 的 inline TUI
 
+## 下载与发布
+
+[`main` Release](https://github.com/xxingwd/ash/releases/tag/main) 跟随 `main` 分支滚动更新。
+推送分支或在 Actions 中手动运行 `Release main` 后，CI 完成检查和构建，再将
+`refs/tags/main` 移到构建的 commit，并创建或更新同一个 Release，无需手动打 tag。
+
+目前提供 Linux x86_64 静态 musl 二进制：
+
+```bash
+curl -fL https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz -o ash-linux-x86_64.tar.gz
+curl -fL https://github.com/xxingwd/ash/releases/download/main/version.txt -o version.txt
+curl -fL https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS -o SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf ash-linux-x86_64.tar.gz
+install -Dm755 ash "$HOME/.cargo/bin/ash"
+```
+
+`version.txt` 是此次构建的完整 commit SHA，可通过固定地址查询最新发布的版本：
+
+```bash
+curl -fsSL https://github.com/xxingwd/ash/releases/download/main/version.txt
+```
+
+分支和 tag 都叫 `main`；手动操作 Git 时使用 `refs/heads/main` 或 `refs/tags/main`
+明确引用。仓库的 Release 必须允许修改，关联 tag 的规则也需允许 CI 更新该 tag。
+
 ## 模型配置
 
 全局配置位于 `~/.ash/ash.yaml`，会话存于其下按工作目录划分的 `sessions/`，历史记录在 `~/.ash/history.jsonl`。不读取项目配置。示例：
