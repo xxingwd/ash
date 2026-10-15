@@ -1,0 +1,70 @@
+import { Select } from '@kobalte/core/select';
+import { createMemo, Show } from 'solid-js';
+import { actions } from '../actions';
+import { header, ui } from '../store';
+import type { ModelOption } from '../types';
+import { Icon, Spinner } from './icon';
+
+export function ModelSelect() {
+  const state = createMemo(() => {
+    header.version();
+    return {
+      models: ui.models,
+      busy: ui.modelBusy,
+      disabled:
+        ui.modelBusy ||
+        ui.sending ||
+        ui.navigationBusy ||
+        (!ui.draft && (!ui.ready || ui.view?.phase !== 'idle' || !!ui.view.queued_turns)),
+    };
+  });
+  const choices = () => state().models?.choices ?? [];
+  const selected = () => choices().find((choice) => choice.id === state().models?.current);
+  return (
+    <Show when={choices().length}>
+      <Select<ModelOption>
+        options={choices()}
+        value={selected()}
+        optionValue="id"
+        optionTextValue="name"
+        disabled={state().disabled}
+        onChange={(choice) => {
+          if (choice && choice.id !== state().models?.current) actions.selectModel(choice.id);
+        }}
+        placement="top-start"
+        gutter={8}
+        itemComponent={(props) => (
+          <Select.Item item={props.item} class="model-option">
+            <div class="model-option-text">
+              <Select.ItemLabel class="model-option-name" title={props.item.rawValue.name}>
+                {props.item.rawValue.name}
+              </Select.ItemLabel>
+              <Select.ItemDescription class="model-option-provider" title={props.item.rawValue.provider}>
+                {props.item.rawValue.provider}
+              </Select.ItemDescription>
+            </div>
+            <Select.ItemIndicator class="model-option-indicator">
+              <Icon name="check" />
+            </Select.ItemIndicator>
+          </Select.Item>
+        )}
+      >
+        <Select.Trigger
+          class="model-trigger"
+          aria-label="切换模型"
+          title={state().disabled ? '执行结束后可切换模型' : selected()?.name}
+        >
+          <Select.Value<ModelOption>>{(value) => value.selectedOption()?.name ?? '选择模型'}</Select.Value>
+          <Show when={state().busy}>
+            <Spinner />
+          </Show>
+        </Select.Trigger>
+        <Select.Portal>
+          <Select.Content class="model-menu">
+            <Select.Listbox aria-label="可用模型" />
+          </Select.Content>
+        </Select.Portal>
+      </Select>
+    </Show>
+  );
+}

@@ -9,6 +9,7 @@ members = [
     "crates/ash-tui",
     "crates/ash-cli",
     "crates/ash-app",
+    "crates/ash-web",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ ash-tools = { path = "crates/ash-tools" }
 ash-agent = { path = "crates/ash-agent" }
 ash-collab = { path = "crates/ash-collab" }
 ash-tui = { path = "crates/ash-tui" }
+ash-web = { path = "crates/ash-web" }
 
 # Async
 tokio = { version = "1.53.1", features = ["full"] }
@@ -36,6 +38,7 @@ async-stream = "0.3.6"
 # HTTP
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "stream", "rustls"] }
 eventsource-stream = "0.2.3"
+axum = "0.8.9"
 
 # Serialization
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -43,6 +46,7 @@ serde_json = "1.0.151"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10.0" }
 
 # CLI / TUI
+cli-updater = { git = "https://github.com/xxingwd/cli-updater", rev = "5f01181a3c8a3bfffd419d63fca7725683acbf7d" }
 clap = { version = "4.6.4", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 ratatui = { version = "0.30.2", default-features = false, features = [

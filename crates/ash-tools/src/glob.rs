@@ -13,7 +13,7 @@ const MAX_RESULTS: usize = 100;
 struct GlobArgs {
     /// Glob pattern used to match files
     pattern: String,
-    /// Directory to search; defaults to the working directory
+    /// Directory to search. Defaults to the current directory.
     path: Option<String>,
 }
 

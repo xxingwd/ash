@@ -1,0 +1,140 @@
+import { Portal } from 'solid-js/web';
+import { Button } from '@kobalte/core/button';
+import { actions } from '../actions';
+import { createRenderEffect, createSignal, For, onCleanup } from 'solid-js';
+import { markdown } from '../format';
+import type { CodeHighlighter } from '../highlight';
+import { inspect } from '../inspector';
+
+// Only rich-text HTML needs a DOM patcher. Solid owns the shell, messages and controls.
+// Appending text suffixes preserves a selection in an already rendered prefix.
+function patch(node: Node, desired: Node): Node {
+  if (node.nodeName !== desired.nodeName) {
+    node.parentNode?.replaceChild(desired, node);
+    return desired;
+  }
+  if (node instanceof Text && desired instanceof Text) {
+    if (node.data === desired.data) return node;
+    let prefix = 0;
+    while (prefix < node.length && prefix < desired.length && node.data[prefix] === desired.data[prefix])
+      prefix++;
+    if (prefix < node.length) node.deleteData(prefix, node.length - prefix);
+    node.appendData(desired.data.slice(prefix));
+    return node;
+  }
+  if (!(node instanceof Element) || !(desired instanceof Element)) return node;
+  for (const attribute of [...node.attributes])
+    if (!desired.hasAttribute(attribute.name)) node.removeAttribute(attribute.name);
+  for (const attribute of desired.attributes)
+    if (node.getAttribute(attribute.name) !== attribute.value)
+      node.setAttribute(attribute.name, attribute.value);
+  if (node.hasAttribute('data-code-actions')) return node;
+  const children = [...desired.childNodes];
+  children.forEach((child, index) => {
+    if (node.childNodes[index]) patch(node.childNodes[index], child);
+    else node.append(child);
+  });
+  while (node.childNodes.length > children.length) node.lastChild?.remove();
+  return node;
+}
+export function Markdown(props: { text: string; streaming?: boolean; directory?: string }) {
+  let host!: HTMLDivElement;
+  const [toolbars, setToolbars] = createSignal<HTMLElement[]>([]);
+  const view = (
+    <div
+      class="markdown-host"
+      ref={host}
+      onClick={(event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        const element = (event.target as Element).closest('a');
+        if (
+          element instanceof HTMLAnchorElement &&
+          /^https?:\/\//i.test(element.getAttribute('href') ?? '')
+        ) {
+          event.preventDefault();
+          inspect({ kind: 'url', url: element.href });
+        } else if (props.directory && element && !element.closest('pre')) {
+          const path = element.getAttribute('data-resource-path');
+          if (path) {
+            event.preventDefault();
+            inspect({
+              kind: 'file',
+              directory: props.directory,
+              path,
+              line: Number(element.getAttribute('data-resource-line')) || undefined,
+            });
+          }
+        }
+      }}
+    />
+  );
+  let generation = 0,
+    disposed = false;
+  const highlighted = new WeakMap<HTMLElement, { source: string; html: string }>();
+  const highlighters = new WeakMap<HTMLElement, Promise<CodeHighlighter>>();
+  createRenderEffect(() => {
+    const html = markdown(props.text, props.streaming),
+      current = ++generation;
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const next = template.content.firstElementChild!;
+    const previous = [...host.querySelectorAll<HTMLElement>('code[data-language]')];
+    [...next.querySelectorAll<HTMLElement>('code[data-language]')].forEach((code, index) => {
+      const cached = highlighted.get(previous[index]);
+      if (cached?.source === code.textContent && code.dataset.language === previous[index]?.dataset.language)
+        code.innerHTML = cached.html;
+    });
+    if (host.firstElementChild) patch(host.firstElementChild, next);
+    else host.append(next);
+    setToolbars([...host.querySelectorAll<HTMLElement>('[data-code-actions]')]);
+    if (!host.querySelector('code[data-language]')) return;
+    // A local Vite chunk contains the highlighter, selected grammars and both themes.
+    import('../highlight')
+      .then(async ({ createCodeHighlighter }) => {
+        if (disposed || generation !== current) return;
+        for (const code of host.querySelectorAll<HTMLElement>('code[data-language]')) {
+          const source = code.textContent ?? '';
+          if (highlighted.get(code)?.source === source) continue;
+          if (!highlighters.has(code))
+            highlighters.set(code, createCodeHighlighter(code.dataset.language ?? 'text'));
+          const render = await highlighters.get(code)!;
+          const result = await render(source);
+          if (disposed || generation !== current || !code.isConnected) return;
+          const template = document.createElement('template');
+          template.innerHTML = result;
+          const desired = code.cloneNode(false) as HTMLElement;
+          desired.append(template.content);
+          patch(code, desired);
+          highlighted.set(code, { source, html: result });
+        }
+      })
+      .catch(() => {
+        /* Unknown languages or unavailable chunks remain readable plain code. */
+      });
+  });
+  onCleanup(() => {
+    disposed = true;
+    generation++;
+  });
+  return (
+    <>
+      {view}
+      <For each={toolbars()}>
+        {(toolbar) => (
+          <Portal mount={toolbar}>
+            <Button
+              class="copy-button"
+              data-copy-code
+              aria-label="复制代码"
+              onClick={() =>
+                actions.copyText(toolbar.closest('.code-card')?.querySelector('code')?.textContent ?? '')
+              }
+            >
+              复制代码
+            </Button>
+          </Portal>
+        )}
+      </For>
+    </>
+  );
+}

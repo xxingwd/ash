@@ -7,7 +7,7 @@ use crate::persistence::replace_file;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Shared runtime preferences. Provider configuration remains in ash.yaml.
+/// Shared runtime preferences. Provider configuration remains in model.yaml.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AppState {
@@ -23,15 +23,7 @@ impl AppState {
                 .and_then(|fields| serde_json::from_value(serde_json::Value::Object(fields)))
                 .with_context(|| format!("invalid application state: {}", path.display()));
         }
-        let recent_models: Vec<String> = read_optional(&directory.join("model.json"))?
-            .map(|bytes| serde_json::from_slice(&bytes))
-            .transpose()
-            .context("invalid recent models: model.json")?
-            .unwrap_or_default();
-        Ok(Self {
-            model: None,
-            recent_models,
-        })
+        Ok(Self::default())
     }
 
     fn remember(mut self, model: String) -> Self {
@@ -114,16 +106,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_recent_models_are_migrated_on_the_next_save() {
+    async fn state_file_remembers_selection_and_recent_models() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.json");
-        let legacy = r#"["b/m", "a/m"]"#;
-        std::fs::write(&path, legacy).unwrap();
-        let state = AppState::load(directory.path()).unwrap();
-        assert!(state.model.is_none());
-        assert_eq!(state.recent_models, ["b/m", "a/m"]);
-
-        let store = StateStore::new(state, Some(directory.path().into()));
+        let store = StateStore::new(AppState::default(), Some(directory.path().into()));
+        store.remember("b/m".into()).await.unwrap();
         store.remember("a/m".into()).await.unwrap();
         let saved = AppState::load(directory.path()).unwrap();
         insta::assert_json_snapshot!(saved, @r#"
@@ -136,11 +122,11 @@ mod tests {
         }
         "#);
         assert!(directory.path().join("state.json").is_file());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), legacy);
+        assert!(!directory.path().join("model.json").exists());
     }
 
     #[test]
-    fn state_file_takes_priority_over_legacy_records() {
+    fn state_file_is_independent_of_model_json() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("model.json"), "invalid legacy data").unwrap();
         std::fs::write(directory.path().join("state.json"), r#"{"model":"a/m"}"#).unwrap();
@@ -150,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_state_does_not_fall_back_to_legacy_or_overwrite_files() {
+    fn invalid_state_is_reported_without_overwriting_files() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("model.json"), r#"["a/m"]"#).unwrap();
         let path = directory.path().join("state.json");
@@ -172,17 +158,36 @@ mod tests {
     }
 
     #[test]
-    fn invalid_legacy_records_are_not_replaced_with_empty_preferences() {
+    fn empty_state_does_not_import_legacy_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("model.json"), r#"["a/m"]"#).unwrap();
+        std::fs::write(directory.path().join("state.json"), "{}").unwrap();
+        let state = AppState::load(directory.path()).unwrap();
+        assert!(state.model.is_none() && state.recent_models.is_empty());
+    }
+
+    #[test]
+    fn missing_state_does_not_read_model_json() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("model.json");
-        for data in ["not-json", "", "{}", r#""a/m""#, r#"["a/m",1]"#] {
-            std::fs::write(&path, data).unwrap();
-            assert!(AppState::load(directory.path()).is_err());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        for contents in [
+            r#"["b/m", "a/m"]"#,
+            "not-json",
+            "",
+            "{}",
+            r#""a/m""#,
+            r#"["a/m",1]"#,
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let state = AppState::load(directory.path()).unwrap();
+            assert!(state.model.is_none() && state.recent_models.is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+            assert!(!directory.path().join("state.json").exists());
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(AppState::load(directory.path()).is_err());
+        let state = AppState::load(directory.path()).unwrap();
+        assert!(state.model.is_none() && state.recent_models.is_empty());
     }
 
     #[test]

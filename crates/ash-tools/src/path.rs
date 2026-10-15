@@ -112,6 +112,9 @@ pub fn read_all(
     read_limited(reader, usize::MAX, cancellation, deadline)
 }
 
+/// Read at most `max_bytes`, checking cancellation and the deadline between chunks.
+///
+/// Returns an error for cancelled, expired, oversized or failed reads.
 pub fn read_limited(
     reader: &mut impl Read,
     max_bytes: usize,
@@ -171,7 +174,10 @@ impl SearchPath {
     }
 }
 
-pub(crate) fn open_regular(
+/// Open a regular file without blocking on special files, honoring cancellation and a deadline.
+///
+/// Returns an error for non-regular paths, cancelled or expired operations, and failed opens.
+pub fn open_regular(
     path: &Path,
     operation: &str,
     cancellation: &CancellationToken,

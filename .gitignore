@@ -9,3 +9,7 @@
 /index.html
 /*-todo.md
 *.pending-snap
+
+/web/node_modules/
+
+/web/dist/

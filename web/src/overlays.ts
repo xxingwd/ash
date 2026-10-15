@@ -1,0 +1,52 @@
+import { createSignal } from 'solid-js';
+
+export type DrawerName = 'projects' | 'agents';
+export const [drawer, setDrawer] = createSignal<DrawerName | null>(null);
+export const [projectDialogOpen, setProjectDialogOpen] = createSignal(false);
+export type SettingsTab = 'appearance' | 'shortcuts' | 'models' | 'extensions';
+export const [settingsOpen, setSettingsOpen] = createSignal(false);
+export const [settingsTab, setSettingsTab] = createSignal<SettingsTab>('appearance');
+export const [commandPaletteOpen, setCommandPaletteOpen] = createSignal(false);
+export function openSettings(tab: SettingsTab = 'appearance') {
+  closeDrawer(false);
+  setSettingsTab(tab);
+  setSettingsOpen(true);
+}
+export function openCommandPalette() {
+  closeDrawer(false);
+  setCommandPaletteOpen(true);
+}
+export function modalOpen() {
+  return projectDialogOpen() || settingsOpen() || commandPaletteOpen();
+}
+export const [notice, setNotice] = createSignal('');
+let restoreDrawerFocus = true;
+export function closeDrawer(restoreFocus = true) {
+  restoreDrawerFocus = restoreFocus;
+  setDrawer(null);
+}
+export function shouldRestoreDrawerFocus() {
+  return restoreDrawerFocus;
+}
+export function openDrawer(name: DrawerName) {
+  restoreDrawerFocus = true;
+  setDrawer(drawer() === name ? null : name);
+}
+export function openProjectDialog() {
+  setProjectDialogOpen(true);
+}
+
+export function restoreOverlayFocus(previous: HTMLElement | null) {
+  if (modalOpen()) return;
+  const candidates = [
+    previous,
+    document.getElementById('message-input'),
+    document.getElementById('show-settings'),
+    document.getElementById('toggle-projects'),
+  ];
+  const target = candidates.find(
+    (element) =>
+      element?.checkVisibility() && !element.closest('[inert]') && !element.hasAttribute('disabled'),
+  );
+  target?.focus({ preventScroll: true });
+}

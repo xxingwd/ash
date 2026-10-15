@@ -13,6 +13,8 @@ Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类�
 
 ## 编码风格与命名约定
 
+新增或修改 TUI 应用及其命令行入口、版本、发布和自动更新接入时，读取并遵守全局 [`tui-app-standard`](../../.agents/skills/tui-app-standard/SKILL.md) Skill（`~/.agents/skills/tui-app-standard/SKILL.md`）。修改终端样式时读取 [`terminal-theme`](../../.agents/skills/terminal-theme/SKILL.md) Skill（`~/.agents/skills/terminal-theme/SKILL.md`）；Web 样式不受终端主题规则约束。
+
 ### 工程原则
 
 - 坚持“少即是多”：不以大量代码、抽象或配置换取边际收益；优先能解决当前问题的最小完整设计。

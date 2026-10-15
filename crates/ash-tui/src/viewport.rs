@@ -1042,6 +1042,7 @@ mod tests {
         let models = [crate::ModelOption {
             id: "gateway/coding".into(),
             name: "Coding".into(),
+            provider: "test".into(),
             current: true,
             recent: true,
         }];

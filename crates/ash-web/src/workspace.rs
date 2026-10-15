@@ -1,0 +1,436 @@
+//! Read-only project resources. Paths retain the same semantics as Ash file tools.
+use super::{registered_project, ApiError, WebState};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{io::AsyncReadExt, process::Command};
+
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResourceRequest {
+    pub directory: PathBuf,
+    #[serde(default)]
+    pub path: PathBuf,
+}
+impl ResourceRequest {
+    pub async fn resolve(self, state: &WebState) -> Result<(PathBuf, PathBuf), ApiError> {
+        let project = registered_project(&state.app, self.directory).await?;
+        let path = project.directory.join(self.path);
+        Ok((project.directory, path))
+    }
+}
+#[derive(Serialize)]
+pub(super) struct Entry {
+    name: String,
+    path: PathBuf,
+    directory: bool,
+    symlink: bool,
+}
+#[derive(Serialize)]
+pub(super) struct Tree {
+    path: PathBuf,
+    entries: Vec<Entry>,
+    truncated: bool,
+}
+#[derive(Serialize)]
+pub(super) struct PathInfo {
+    path: PathBuf,
+    directory: bool,
+}
+pub(super) async fn path_info(
+    State(state): State<WebState>,
+    Query(query): Query<ResourceRequest>,
+) -> Result<Json<PathInfo>, ApiError> {
+    let (_, path) = query.resolve(&state).await?;
+    tokio::select! {
+        result = tokio::fs::metadata(&path) => {
+            let metadata = result.map_err(read_error)?;
+            Ok(Json(PathInfo { path, directory: metadata.is_dir() }))
+        },
+        _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
+        _ = tokio::time::sleep(DEADLINE) => Err(read_error("路径读取超时")),
+    }
+}
+pub(super) async fn tree(
+    State(state): State<WebState>,
+    Query(query): Query<ResourceRequest>,
+) -> Result<Json<Tree>, ApiError> {
+    let (_, path) = query.resolve(&state).await?;
+    tokio::select! {
+        result = read_tree(path) => result.map(Json),
+        _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
+        _ = tokio::time::sleep(DEADLINE) => Err(read_error("目录读取超时")),
+    }
+}
+async fn read_tree(path: PathBuf) -> Result<Tree, ApiError> {
+    let mut reader = tokio::fs::read_dir(&path).await.map_err(read_error)?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    while let Some(entry) = reader.next_entry().await.map_err(read_error)? {
+        if entries.len() == 1000 {
+            truncated = true;
+            break;
+        }
+        let kind = entry.file_type().await.map_err(read_error)?;
+        let directory = if kind.is_symlink() {
+            tokio::fs::metadata(entry.path())
+                .await
+                .is_ok_and(|m| m.is_dir())
+        } else {
+            kind.is_dir()
+        };
+        entries.push(Entry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: entry.path(),
+            directory,
+            symlink: kind.is_symlink(),
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(Tree {
+        path,
+        entries,
+        truncated,
+    })
+}
+fn read_error(error: impl std::fmt::Display) -> ApiError {
+    ApiError::BadRequest(format!("无法预览：{error}"))
+}
+
+async fn read_bytes(state: &WebState, path: PathBuf) -> Result<Vec<u8>, ApiError> {
+    let cancellation = state.shutdown.child_token();
+    let _guard = cancellation.clone().drop_guard();
+    let worker = cancellation.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + DEADLINE;
+        let mut file =
+            ash_tools::open_regular(&path, "preview", &worker, deadline).map_err(read_error)?;
+        ash_tools::read_limited(&mut file, MAX_BYTES, &worker, deadline).map_err(read_error)
+    });
+    tokio::select! {
+        value = task => value.map_err(ApiError::internal)?,
+        _ = state.shutdown.cancelled() => { cancellation.cancel(); Err(read_error("服务正在关闭")) },
+        _ = tokio::time::sleep(DEADLINE) => { cancellation.cancel(); Err(read_error("读取超时")) },
+    }
+}
+#[derive(Serialize)]
+pub(super) struct FilePreview {
+    path: PathBuf,
+    text: Option<String>,
+    image: Option<String>,
+    binary: bool,
+}
+pub(super) async fn file(
+    State(state): State<WebState>,
+    Query(query): Query<ResourceRequest>,
+) -> Result<Json<FilePreview>, ApiError> {
+    let (_, path) = query.resolve(&state).await?;
+    let bytes = read_bytes(&state, path.clone()).await?;
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    };
+    let image = mime.map(|mime| format!("data:{mime};base64,{}", STANDARD.encode(&bytes)));
+    let text = if image.is_none() && !bytes.contains(&0) {
+        String::from_utf8(bytes).ok()
+    } else {
+        None
+    };
+    let binary = text.is_none() && image.is_none();
+    Ok(Json(FilePreview {
+        path,
+        text,
+        image,
+        binary,
+    }))
+}
+
+async fn git(
+    state: &WebState,
+    directory: &Path,
+    args: &[&str],
+    path: Option<&Path>,
+) -> Result<Vec<u8>, ApiError> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(directory)
+        .args(["--no-pager", "-c", "color.ui=false"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(path) = path {
+        command.arg("--").arg(path);
+    }
+    let mut child = command.spawn().map_err(read_error)?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| read_error("Git 没有输出管道"))?
+        .take((MAX_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+    let operation = async {
+        output.read_to_end(&mut bytes).await.map_err(read_error)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(read_error("Git 输出超过 2 MiB"));
+        }
+        let status = child.wait().await.map_err(read_error)?;
+        if !status.success() {
+            return Err(read_error("当前目录不是 Git 仓库，或 Git 查询失败"));
+        }
+        Ok(bytes)
+    };
+    tokio::select! {
+        result = operation => result,
+        _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
+        _ = tokio::time::sleep(DEADLINE) => Err(read_error("Git 查询超时")),
+    }
+}
+#[derive(Serialize)]
+pub(super) struct GitFile {
+    path: String,
+    previous: Option<String>,
+    index: String,
+    worktree: String,
+}
+#[derive(Serialize)]
+pub(super) struct GitStatus {
+    root: PathBuf,
+    files: Vec<GitFile>,
+}
+async fn git_root(state: &WebState, directory: &Path) -> Result<PathBuf, ApiError> {
+    let output = git(state, directory, &["rev-parse", "--show-toplevel"], None).await?;
+    Ok(PathBuf::from(
+        String::from_utf8_lossy(&output).trim_end_matches('\n'),
+    ))
+}
+// Deleted directories still have a diff; start Git in their nearest existing ancestor.
+async fn existing_directory(state: &WebState, path: &Path) -> Result<PathBuf, ApiError> {
+    let operation = async {
+        let mut current = path;
+        loop {
+            match tokio::fs::metadata(current).await {
+                Ok(metadata) if metadata.is_dir() => return Ok(current.to_path_buf()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(read_error(error)),
+            }
+            current = current
+                .parent()
+                .ok_or_else(|| read_error("找不到 Git 差异所在目录"))?;
+        }
+    };
+    tokio::select! {
+        result = operation => result,
+        _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
+        _ = tokio::time::sleep(DEADLINE) => Err(read_error("Git 目录读取超时")),
+    }
+}
+fn parse_status(bytes: &[u8]) -> Vec<GitFile> {
+    let mut records = bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    let mut files = Vec::new();
+    while let Some(record) = records.next() {
+        if record.len() < 4 {
+            continue;
+        }
+        let renamed = record[..2].iter().any(|byte| matches!(byte, b'R' | b'C'));
+        files.push(GitFile {
+            path: String::from_utf8_lossy(&record[3..]).into_owned(),
+            previous: if renamed {
+                records
+                    .next()
+                    .map(|record| String::from_utf8_lossy(record).into_owned())
+            } else {
+                None
+            },
+            index: (record[0] as char).to_string(),
+            worktree: (record[1] as char).to_string(),
+        });
+    }
+    files
+}
+pub(super) async fn git_status(
+    State(state): State<WebState>,
+    Query(query): Query<ResourceRequest>,
+) -> Result<Json<GitStatus>, ApiError> {
+    let (_, directory) = query.resolve(&state).await?;
+    let root = git_root(&state, &directory).await?;
+    let output = git(
+        &state,
+        &directory,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        None,
+    )
+    .await?;
+    Ok(Json(GitStatus {
+        root,
+        files: parse_status(&output),
+    }))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GitDiffRequest {
+    directory: PathBuf,
+    path: PathBuf,
+    #[serde(default)]
+    staged: bool,
+}
+#[derive(Serialize)]
+pub(super) struct DiffPreview {
+    pub path: PathBuf,
+    pub diff: String,
+}
+pub(super) async fn git_diff(
+    State(state): State<WebState>,
+    Query(query): Query<GitDiffRequest>,
+) -> Result<Json<DiffPreview>, ApiError> {
+    let (_, path) = ResourceRequest {
+        directory: query.directory,
+        path: query.path,
+    }
+    .resolve(&state)
+    .await?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| read_error("无效的 Git 差异路径"))?;
+    let parent = existing_directory(&state, parent).await?;
+    let root = git_root(&state, &parent).await?;
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|_| read_error("Git 差异路径需位于当前仓库中"))?;
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--unified=3"];
+    if query.staged {
+        args.push("--cached");
+    }
+    let output = git(&state, &root, &args, Some(relative)).await?;
+    let mut diff = String::from_utf8_lossy(&output).into_owned();
+    if diff.is_empty() && !query.staged {
+        let status = git(
+            &state,
+            &root,
+            &["status", "--porcelain=v1", "-z"],
+            Some(relative),
+        )
+        .await?;
+        if status.starts_with(b"?? ") {
+            let bytes = read_bytes(&state, path.clone()).await?;
+            if let Ok(text) = String::from_utf8(bytes) {
+                diff = make_diff(
+                    &state,
+                    vec![Edit {
+                        old_text: String::new(),
+                        new_text: text,
+                    }],
+                    relative.to_string_lossy().into_owned(),
+                )
+                .await?;
+            } else {
+                diff = "Binary file added".into();
+            }
+        }
+    }
+    Ok(Json(DiffPreview { path, diff }))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Edit {
+    #[serde(rename = "oldText")]
+    old_text: String,
+    #[serde(rename = "newText")]
+    new_text: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EditRequest {
+    directory: PathBuf,
+    path: PathBuf,
+    edits: Vec<Edit>,
+}
+fn patch(before: &str, after: &str, path: &str, deadline: Instant) -> String {
+    similar::TextDiff::configure()
+        .deadline(deadline)
+        .diff_lines(before, after)
+        .unified_diff()
+        .header(&format!("a/{path}"), &format!("b/{path}"))
+        .to_string()
+}
+async fn make_diff(state: &WebState, edits: Vec<Edit>, name: String) -> Result<String, ApiError> {
+    let cancellation = state.shutdown.child_token();
+    let _guard = cancellation.clone().drop_guard();
+    let worker = cancellation.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + DEADLINE;
+        edits
+            .iter()
+            .map(|edit| {
+                if worker.is_cancelled() || Instant::now() >= deadline {
+                    return Err(read_error("差异计算已取消或超时"));
+                }
+                Ok(patch(&edit.old_text, &edit.new_text, &name, deadline))
+            })
+            .collect::<Result<Vec<_>, ApiError>>()
+            .map(|parts| parts.join("\n"))
+    });
+    tokio::select! {
+        value = task => value.map_err(ApiError::internal)?,
+        _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
+        _ = tokio::time::sleep(DEADLINE) => Err(read_error("差异计算超时")),
+    }
+}
+pub(super) async fn edit_diff(
+    State(state): State<WebState>,
+    Json(query): Json<EditRequest>,
+) -> Result<Json<DiffPreview>, ApiError> {
+    let (directory, path) = ResourceRequest {
+        directory: query.directory,
+        path: query.path,
+    }
+    .resolve(&state)
+    .await?;
+    let name = path
+        .strip_prefix(&directory)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .into_owned();
+    let diff = make_diff(&state, query.edits, name).await?;
+    Ok(Json(DiffPreview { path, diff }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_renames_and_paths_with_spaces() {
+        let files = parse_status(b"R  new name\0old name\0 M next\0?? untracked\0");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path, "new name");
+        assert_eq!(files[0].previous.as_deref(), Some("old name"));
+        assert_eq!(files[1].worktree, "M");
+    }
+}

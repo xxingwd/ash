@@ -9,7 +9,7 @@ use crate::truncate::{self, LimitKind, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
-    /// File path, relative to the working directory or absolute
+    /// File path, relative to the current directory or absolute
     path: String,
     /// First line to read (1-indexed)
     offset: Option<NonZeroUsize>,

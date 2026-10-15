@@ -23,7 +23,7 @@ const CONTEXT_MARKER: char = '…';
 struct GrepArgs {
     /// Regular expression used to search file contents
     pattern: String,
-    /// File or directory to search; defaults to the working directory
+    /// File or directory to search. Defaults to the current directory.
     path: Option<String>,
     /// Glob pattern used to include files, such as *.rs or *.{ts,tsx}
     include: Option<String>,

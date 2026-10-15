@@ -1,0 +1,550 @@
+.settings-dialog {
+  width: min(820px, calc(100vw - 32px));
+  height: min(640px, calc(100dvh - 48px));
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.settings-heading h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.settings-layout {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.settings-nav {
+  width: 156px;
+  flex-shrink: 0;
+  padding: 8px;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+.settings-nav button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px var(--control-inset);
+  border: 0;
+  border-radius: 6px;
+  text-align: left;
+  background: transparent;
+}
+.settings-nav button:is(:hover, :focus-visible),
+.settings-nav button[data-selected] {
+  background: var(--surface-3);
+}
+.settings-panels {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.settings-panel {
+  padding: 16px;
+}
+.settings-panel[data-hidden] {
+  display: none;
+}
+.settings-panel h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.settings-description {
+  color: var(--muted);
+  margin: 4px 0 16px;
+}
+.settings-dialog fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.settings-dialog legend {
+  font-weight: 500;
+  padding: 0;
+  margin-bottom: 8px;
+}
+.settings-dialog select,
+.settings-dialog textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--text);
+}
+.settings-dialog textarea {
+  resize: vertical;
+  font-family: var(--font-family);
+  min-height: 80px;
+}
+.settings-dialog input,
+.settings-dialog select {
+  min-height: 36px;
+}
+.settings-dialog label {
+  color: var(--text);
+}
+.settings-dialog label > input,
+.settings-dialog label > select,
+.settings-dialog label > textarea {
+  display: block;
+  margin-top: 6px;
+}
+.appearance-settings {
+  display: grid;
+  gap: 12px;
+  max-width: 520px;
+  margin-top: 16px;
+}
+.settings-dialog .appearance-field {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+}
+.settings-dialog .appearance-label {
+  margin: 0;
+}
+.font-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 3px 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--canvas);
+}
+.font-control:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.font-values {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.font-value,
+.font-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text);
+}
+.font-value {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  font-size: 12px;
+}
+.font-value svg,
+.font-trigger svg,
+.font-option svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.font-trigger {
+  width: 28px;
+  background: transparent;
+}
+.font-trigger svg {
+  transform: rotate(90deg);
+}
+.font-value:hover,
+.font-trigger:hover {
+  background: var(--surface-2);
+}
+.settings-dialog .font-search {
+  flex: 1 1 40px;
+  width: 0;
+  min-width: 32px;
+  min-height: 28px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+}
+.font-menu {
+  z-index: 65;
+  width: var(--kb-popper-anchor-width);
+  max-width: calc(100vw - 24px);
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.font-menu ul {
+  max-height: min(240px, 50dvh);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  outline: none;
+}
+.font-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  outline: none;
+  font-size: 13px;
+}
+.font-option[data-highlighted] {
+  background: var(--surface-2);
+}
+.font-empty {
+  margin: 0;
+  padding: 8px;
+  color: var(--subtle);
+  font-size: 13px;
+}
+.settings-dialog .settings-check input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--text);
+}
+.skill-setting strong {
+  display: block;
+  font-weight: 500;
+}
+.skill-setting small {
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+  font-size: 12px;
+}
+.settings-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px;
+  margin: 8px 0;
+  min-width: 0;
+}
+.settings-card-heading,
+.settings-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-card-heading strong {
+  overflow-wrap: anywhere;
+}
+.settings-section-title {
+  margin-top: 16px;
+}
+.settings-section-title h4 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+.settings-section-title > span {
+  color: var(--subtle);
+}
+.settings-card summary {
+  min-height: 36px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  padding: 8px var(--control-inset);
+  border-radius: var(--control-radius);
+}
+.settings-card summary:is(:hover, :focus-visible) {
+  background: var(--surface);
+}
+.settings-card summary small {
+  color: var(--muted);
+  margin-left: 12px;
+}
+.settings-inline {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.settings-grow {
+  flex: 1;
+  min-width: 0;
+}
+.settings-inline label {
+  margin-bottom: 0;
+}
+.settings-dialog .secondary-button,
+.settings-dialog .primary-button {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.settings-dialog .quiet-button {
+  min-height: 36px;
+  padding: 8px;
+}
+.danger-text {
+  color: var(--danger);
+}
+.settings-note {
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.settings-empty {
+  color: var(--muted);
+  padding: 16px 0;
+  overflow-wrap: anywhere;
+}
+.settings-loading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 0;
+  color: var(--muted);
+}
+.settings-loading .form-error {
+  width: 100%;
+}
+.settings-success {
+  color: var(--success);
+}
+.settings-save {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line);
+}
+.remote-models {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+}
+.remote-model-list {
+  max-height: 240px;
+  overflow: auto;
+}
+.remote-model-list > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 4px var(--control-inset);
+  border-radius: var(--control-radius);
+}
+.remote-model-list > div:is(:hover, :focus-within),
+.skill-setting:has(input:enabled):is(:hover, :focus-within) {
+  background: var(--surface);
+}
+.remote-model-list span {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.settings-dialog .settings-check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  min-height: 36px;
+  cursor: pointer;
+}
+.settings-dialog .skill-setting {
+  padding: 8px var(--control-inset);
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--control-radius);
+}
+.skill-setting span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.skill-setting strong {
+  color: var(--skill);
+}
+.command-palette {
+  width: min(620px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.command-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.command-search input {
+  border: 0;
+  min-width: 0;
+  background: transparent;
+  padding: 10px 0;
+}
+.command-search input:focus-visible {
+  outline-offset: 0;
+}
+.command-results {
+  padding: 8px;
+  max-height: min(420px, 55dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.command-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 8px var(--control-inset);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.command-option[aria-selected='true'] {
+  background: var(--surface-2);
+}
+.command-option[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.command-option > div {
+  min-width: 0;
+}
+.command-option span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.command-option small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+.command-option kbd {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.command-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  padding: 8px 12px;
+  color: var(--subtle);
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.command-footer kbd {
+  margin-right: 4px;
+}
+@media (max-width: 600px) {
+  .settings-dialog .appearance-field {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .settings-dialog {
+    width: calc(100vw - 16px);
+    height: calc(100dvh - 24px);
+  }
+  .settings-heading {
+    padding: 12px 16px;
+  }
+  .settings-layout {
+    flex-direction: column;
+  }
+  .settings-nav {
+    display: flex;
+    width: 100%;
+    padding: 8px;
+    gap: 2px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-nav button {
+    flex-direction: column;
+    justify-content: center;
+    flex: 1;
+    padding: 8px 4px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .settings-panel {
+    padding: 16px;
+  }
+  .settings-inline {
+    flex-wrap: wrap;
+  }
+  .settings-inline .settings-grow {
+    flex-basis: 100%;
+  }
+  .settings-dialog textarea,
+  .settings-dialog select,
+  .settings-dialog input:not([type='checkbox']):not([type='radio']) {
+    font-size: 16px;
+  }
+  .command-option {
+    gap: 8px;
+  }
+  .command-option kbd {
+    font-size: 10px;
+  }
+}
+
+@media (pointer: coarse), (max-width: 1050px) {
+  .font-value,
+  .font-trigger,
+  .font-option {
+    min-height: 44px;
+  }
+  .font-trigger {
+    min-width: 44px;
+  }
+  .settings-nav button,
+  .settings-card summary,
+  .settings-dialog :is(input, select, .secondary-button, .primary-button, .quiet-button, .settings-check) {
+    min-height: 44px;
+  }
+  .settings-dialog .settings-check input {
+    min-height: 0;
+  }
+}

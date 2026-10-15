@@ -51,6 +51,7 @@ impl Action {
 
 #[derive(Debug, Clone)]
 pub(crate) enum UiEvent {
+    UpdateAvailable(String),
     ModelsListed {
         models: Vec<crate::ModelOption>,
     },

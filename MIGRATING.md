@@ -37,10 +37,21 @@ not abandon the cleanup.
 preferences and writes `~/.ash/state.json`. Custom catalog implementations should remove that method.
 `Models::load` now returns `Arc<Models>`; it only loads the model catalog and no longer reads preferences
 or resolves a startup selection. Entry points should use `App::load` to select the CLI model, valid saved
-model, or first configured identity in sorted provider/model order. The former YAML `model` field is
-accepted but ignored; recent history only affects picker presentation. `App::with_runtime` uses in-memory
+model, or first configured identity in sorted provider/model order. Rename `~/.ash/ash.yaml` to
+`~/.ash/model.yaml` and remove its top-level `model` field. Runtime selection and recent-model history
+belong to `state.json`. App does not read the old files or migrate them automatically at startup.
+To retain old recent history, copy the `model.json` array into `state.json`'s `recent_models` field;
+the current model belongs in its `model` field. Delete obsolete files after updating the configuration.
+`ModelOption` now includes the provider name so interfaces can display
+the model name and provider without parsing its identity. Custom catalogs should supply this field.
+Recent history only affects picker presentation. `App::with_runtime` uses in-memory
 preferences. A successful model switch becomes the default for subsequent new roots; resume and fork
-still use their own saved/source configuration.
+still use their own saved/source configuration. If its model identity was removed from the catalog,
+initialization uses the first configured identity and its context window. This also covers child
+restoration, fork/undo and stale startup-skill model overrides. Empty providers no longer prevent
+loading other configured models; at least one model is still required. The model catalog is loaded
+at startup, so edits require a process restart. Explicit invalid model
+arguments and credential failures still report errors.
 `App::list_sessions` reads metadata without creating actors or preparing provider credentials.
 `App::with_runtime` returns `Result<App>` and resolves the supplied project directory before caching
 its environment. Project execution and listing resolve directory aliases to the same canonical identity.

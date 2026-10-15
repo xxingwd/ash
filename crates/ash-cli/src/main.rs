@@ -2,12 +2,20 @@ mod input_history;
 mod modes;
 
 use clap::{Parser, Subcommand};
+use cli_updater::{Config, StartAction, Updater};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "ash", about = "AI coding agent", version)]
+#[command(name = "ash", about = "AI coding agent", version = env!("CLI_BUILD_VERSION"))]
 struct Cli {
-    /// Model to use (provider/model from ash.yaml)
+    /// Check and install the newest published build, then exit
+    #[arg(long, global = true)]
+    update: bool,
+
+    /// Install without asking for confirmation
+    #[arg(long, global = true, requires = "update")]
+    yes: bool,
+    /// Model to use (provider/model from model.yaml)
     #[arg(short, long, global = true)]
     model: Option<String>,
 
@@ -37,13 +45,70 @@ enum Command {
         #[arg(long)]
         log: bool,
     },
+    /// Serve the local web interface and API
+    Web {
+        /// Address to bind, such as 127.0.0.1 or 0.0.0.0
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+
+        /// TCP port; use 0 to let the operating system select one
+        #[arg(short, long, default_value_t = 8080)]
+        port: u16,
+    },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+impl Cli {
+    fn validate(&self) -> Result<(), clap::Error> {
+        if self.update && self.command.is_some() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--update cannot be combined with a business subcommand",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Err(error) = cli.validate() {
+        error.exit();
+    }
+    let updater = updater();
+    if cli.update {
+        updater?.update_with_prompt(cli.yes)?;
+        return Ok(());
+    }
+    let updater = if cli.command.is_none() && !env!("CLI_BUILD_COMMIT").is_empty() {
+        match updater {
+            Ok(updater) => match updater.before_start() {
+                Ok(StartAction::RestartRequired) => return Ok(()),
+                Ok(StartAction::Continue) => Some(updater),
+                Err(error) => {
+                    eprintln!("Update failed: {error}; continuing with the installed build.");
+                    Some(updater)
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     init_logging(run_with_logs(&cli));
-    modes::run(cli).await
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(modes::run(cli, updater))
+}
+
+fn updater() -> Result<Updater, cli_updater::Error> {
+    let mut config = Config::new(
+        "ash",
+        Some(env!("CLI_BUILD_COMMIT")),
+        "https://github.com/xxingwd/ash/releases/download/main/update.json",
+    );
+    config.target = env!("CLI_BUILD_TARGET").into();
+    Updater::new(config)
 }
 
 const fn run_with_logs(cli: &Cli) -> bool {
@@ -70,6 +135,32 @@ fn init_logging(enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_requires_explicit_yes_and_excludes_business_subcommands() {
+        assert!(Cli::try_parse_from(["ash", "--yes"]).is_err());
+        let cli = Cli::try_parse_from(["ash", "--update", "--yes"]).unwrap();
+        assert!(cli.update && cli.yes && cli.validate().is_ok());
+        for args in [
+            vec!["ash", "--update", "run", "inspect"],
+            vec!["ash", "web", "--update"],
+        ] {
+            assert!(Cli::try_parse_from(args).unwrap().validate().is_err());
+        }
+    }
+
+    #[test]
+    fn help_and_version_exit_during_argument_parsing() {
+        for (flag, kind) in [
+            ("--help", clap::error::ErrorKind::DisplayHelp),
+            ("--version", clap::error::ErrorKind::DisplayVersion),
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(["ash", flag]).err().unwrap().kind(),
+                kind
+            );
+        }
+    }
 
     #[test]
     fn model_selection_works_before_and_after_run() {
@@ -118,5 +209,11 @@ mod tests {
                 log: false
             })
         ));
+    }
+
+    #[test]
+    fn web_subcommand_defaults_to_all_interfaces_and_accepts_dynamic_port() {
+        let cli = Cli::try_parse_from(["ash", "web", "--port", "0"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Web { host, port: 0 }) if host == "0.0.0.0"));
     }
 }

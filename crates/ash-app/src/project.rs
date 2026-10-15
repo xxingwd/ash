@@ -34,28 +34,48 @@ pub(crate) struct Environment {
     pub config: AgentConfig,
 }
 
-pub(crate) fn build_environment(
+#[cfg(test)]
+fn build_environment(
     options: &AppConfig,
     models: Arc<Models>,
     model: &str,
     project: &Project,
 ) -> Result<Environment> {
-    let max_context_tokens = models.context_window(model)?;
+    build_environment_with_tools(
+        options,
+        models,
+        model,
+        project,
+        Vec::new(),
+        &Default::default(),
+    )
+}
+
+pub(crate) fn build_environment_with_tools(
+    options: &AppConfig,
+    models: Arc<Models>,
+    model: &str,
+    project: &Project,
+    extra_tools: Vec<Arc<dyn ash_core::Tool>>,
+    extensions: &crate::ExtensionConfiguration,
+) -> Result<Environment> {
     let working_dir = canonical_working_dir(project.directory.clone())?;
-    let skills = Skill::discover(&working_dir)?;
+    let skills = Skill::discover(&working_dir)?
+        .into_iter()
+        .filter(|skill| !extensions.disabled_skills.contains(&skill.name))
+        .collect::<Vec<_>>();
     let active_skill = resolve_active_skill(options, &skills)?;
     let profile = Profile::builtin(&options.profile)?;
-    let tools = ash_tools::tools(working_dir.clone())?;
+    let mut tools = ash_tools::tools(working_dir.clone())?;
+    tools.extend(extra_tools);
 
     let mut base = Agent::new(ModelId::new(model), tools)
         .with_system_prompt(BASE_INSTRUCTIONS)
-        .with_prompt_context(PromptContext::load(&working_dir)?)
-        .with_max_context_tokens(max_context_tokens);
+        .with_prompt_context(PromptContext::load(&working_dir)?);
     if let Some(skill) = &active_skill {
         base = skill.apply_overrides(base);
     }
-    let context_window = models.context_window(base.model().as_str())?;
-    base = base.with_max_context_tokens(context_window);
+    base = models.configure_agent(base)?;
     let definitions = profile_configs(&base)?;
     let config = definitions
         .iter()
@@ -65,15 +85,14 @@ pub(crate) fn build_environment(
     let initializer_models = models.clone();
     let session_directory = workspace_session_directory(&options.data_dir, &working_dir)?;
     let runtime = Runtime::new(models.clone(), session_directory, move |config, _| {
-        let agent = base.clone().configure(config)?;
+        let agent = initializer_models
+            .configure_agent(base.clone().configure(config)?)
+            .map_err(|error| ash_core::AshError::Config(error.to_string()))?;
         initializer_models
             .prepare(agent.model().as_str())
             .map_err(|error| ash_core::AshError::Config(error.to_string()))?;
-        let limit = initializer_models
-            .context_window(agent.model().as_str())
-            .map_err(|error| ash_core::AshError::Config(error.to_string()))?;
         Ok(install_skills(
-            agent.with_max_context_tokens(limit),
+            agent,
             skills.clone(),
             active_skill.as_ref(),
         )?)
@@ -130,6 +149,103 @@ mod tests {
         _: ash_core::SessionIdentity,
     ) -> Result<Agent, ash_core::AshError> {
         Agent::new(ModelId::new("test"), Vec::new()).configure(config)
+    }
+
+    #[tokio::test]
+    async fn globally_disabled_skills_cannot_be_selected_at_startup() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let skill_path = work.path().join(".agents/skills/fixture");
+        std::fs::create_dir_all(&skill_path).unwrap();
+        std::fs::write(
+            skill_path.join("SKILL.md"),
+            "---\nname: fixture\ndescription: fixture skill\n---\nDo fixture work",
+        )
+        .unwrap();
+        std::fs::write(
+            data.path().join("model.yaml"),
+            "providers: {p: {api_key: key, models: {model: {protocol: openai}}}}",
+        )
+        .unwrap();
+        let options = AppConfig {
+            data_dir: data.path().into(),
+            skill: Some("fixture".into()),
+            ..Default::default()
+        };
+        let models = Models::load(&options).unwrap();
+        let project = Project {
+            directory: work.path().into(),
+            name: None,
+        };
+        let enabled = build_environment(&options, models.clone(), "p/model", &project).unwrap();
+        let disabled = crate::ExtensionConfiguration {
+            disabled_skills: ["fixture".into()].into_iter().collect(),
+            ..Default::default()
+        };
+        let result = build_environment_with_tools(
+            &options,
+            models,
+            "p/model",
+            &project,
+            Vec::new(),
+            &disabled,
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("skill not found: fixture"));
+        drop(enabled);
+    }
+
+    #[test]
+    fn removed_startup_and_skill_models_use_the_first_configured_model() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let skill_dir = work.path().join(".agents/skills/old-model");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: old-model\ndescription: Test\nmodel: removed/skill\n---\nkeep these instructions",
+        )
+        .unwrap();
+        std::fs::write(
+            data.path().join("model.yaml"),
+            "providers: {p: {api_key: test-key, models: {first: {protocol: openai, context_window: 8192}}}}",
+        )
+        .unwrap();
+        let options = AppConfig {
+            data_dir: data.path().into(),
+            skill: Some("old-model".into()),
+            ..Default::default()
+        };
+        let environment = build_environment(
+            &options,
+            Models::load(&options).unwrap(),
+            "removed/startup",
+            &Project {
+                directory: work.path().into(),
+                name: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(environment.config.model.as_str(), "p/first");
+        assert_eq!(environment.config.max_context_tokens, 8192);
+        let identity = ash_core::SessionIdentity::root(ash_core::SessionId::new());
+        let mut saved = environment.config.clone();
+        saved.model = ModelId::new("removed/session");
+        saved.max_context_tokens = 1024;
+        let agent = environment
+            .control
+            .runtime()
+            .initialize(&saved, identity)
+            .unwrap();
+        assert_eq!(agent.model().as_str(), "p/first");
+        assert_eq!(agent.config().max_context_tokens, 8192);
+        assert!(agent
+            .system_prompt()
+            .unwrap()
+            .contains("keep these instructions"));
     }
 
     #[cfg(unix)]

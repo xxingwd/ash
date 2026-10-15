@@ -15,6 +15,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::path::Workspace;
 
+pub use path::{open_regular, read_limited};
+
 /// Build the default tool set for the given working directory.
 ///
 /// # Errors
@@ -84,6 +86,35 @@ mod tests {
         assert_eq!(required_names(&definitions["edit"]), ["edits", "path"]);
         assert_eq!(required_names(&definitions["write"]), ["content", "path"]);
         assert_eq!(required_names(&definitions["webfetch"]), ["url"]);
+
+        assert_eq!(
+            definitions["read"].parameters_schema["properties"]["path"]["description"],
+            "File path, relative to the current directory or absolute"
+        );
+        assert_eq!(
+            definitions["write"].parameters_schema["properties"]["path"]["description"],
+            "File path, relative to the current directory or absolute"
+        );
+        assert_eq!(
+            definitions["edit"].parameters_schema["properties"]["path"]["description"],
+            "File path, relative to the current directory or absolute"
+        );
+        assert_eq!(
+            definitions["glob"].parameters_schema["properties"]["path"]["description"],
+            "Directory to search. Defaults to the current directory."
+        );
+        assert_eq!(
+            definitions["grep"].parameters_schema["properties"]["path"]["description"],
+            "File or directory to search. Defaults to the current directory."
+        );
+        assert_eq!(
+            definitions["bash"].parameters_schema["properties"]["cwd"]["description"],
+            "Directory to run in. Defaults to the current directory."
+        );
+        assert!(definitions["bash"]
+            .description
+            .contains("Each call starts in the current directory."));
+        assert!(!definitions["bash"].description.contains("`cd`"));
 
         let edit_schema = &definitions["edit"].parameters_schema;
         assert!(edit_schema.get("$defs").is_none());

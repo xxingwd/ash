@@ -480,6 +480,7 @@ pub struct App {
     provider: String,
     working_dir: PathBuf,
     input_history: Vec<String>,
+    updater: Option<cli_updater::Updater>,
 }
 
 impl App {
@@ -491,6 +492,7 @@ impl App {
             provider: String::new(),
             working_dir,
             input_history: Vec::new(),
+            updater: None,
         }
     }
 
@@ -503,6 +505,13 @@ impl App {
     #[must_use]
     pub fn with_input_history(mut self, input_history: Vec<String>) -> Self {
         self.input_history = input_history;
+        self
+    }
+
+    /// Enable background update notifications; installation happens before this TUI starts.
+    #[must_use]
+    pub fn with_updater(mut self, updater: Option<cli_updater::Updater>) -> Self {
+        self.updater = updater;
         self
     }
 
@@ -531,6 +540,11 @@ impl App {
         record_input: InputRecorder,
     ) -> anyhow::Result<()> {
         let mut terminal = TerminalUi::enter()?;
+        let background = self
+            .updater
+            .as_ref()
+            .and_then(|updater| updater.check_in_background().ok());
+        let mut update_poll = tokio::time::interval(Duration::from_millis(250));
         let mut state = AppState::new(
             std::mem::take(&mut self.input_history),
             std::mem::take(&mut self.protocol),
@@ -573,6 +587,15 @@ impl App {
             );
             tokio::select! {
                 biased;
+                _ = update_poll.tick(), if background.is_some() => {
+                    if let Some(background) = &background {
+                        for event in background.events.try_iter() {
+                            if let cli_updater::UpdateEvent::NewVersion(release) = event {
+                                handle_ui_event(&mut state, &mut terminal, UiEvent::UpdateAvailable(release.commit))?;
+                            }
+                        }
+                    }
+                }
                 result = submission_result(&mut state.submission) => {
                     if result.is_ok() {
                         if let Some(submission) = &state.submission {
@@ -680,6 +703,13 @@ fn handle_ui_event(
     event: UiEvent,
 ) -> anyhow::Result<LoopAction> {
     match event {
+        UiEvent::UpdateAvailable(commit) => {
+            let plan = state.command_output(&format!(
+                "新版本 {commit} 可用，下次启动可更新（或退出后运行 ash --update）"
+            ));
+            state.apply(terminal, plan)?;
+            Ok(LoopAction::Continue)
+        }
         UiEvent::ModelsListed { models } => {
             state.finish_background(BackgroundAction::ListModels);
             state.menu =
@@ -1861,6 +1891,7 @@ mod tests {
             ComposerMenuState::Models(SearchPicker::new(vec![crate::ModelOption {
                 id: "gateway/alpha".into(),
                 name: "中文 Alpha".into(),
+                provider: "test".into(),
                 current: true,
                 recent: false,
             }])),

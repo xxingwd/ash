@@ -1,6 +1,6 @@
 # Ash Design
 
-Ash is an embeddable agent runtime. The shared App assembles execution resources; CLI and TUI select entry points and presentation. Workspace crates own
+Ash is an embeddable agent runtime. The shared App assembles execution resources; CLI, TUI and Web select entry points and presentation. Workspace crates own
 reusable execution semantics. The design keeps one owner for each piece of mutable state and keeps
 provider, persistence, and presentation details at their boundaries.
 
@@ -15,11 +15,37 @@ provider, persistence, and presentation details at their boundaries.
 | `ash-collab` | Direct-child relationships, bidirectional messages, and targeted waiting |
 | `ash-app` | Configuration, model catalog, projects, execution assembly, and root-session lifetimes |
 | `ash-tui` | Inline terminal state, rendering, and direct Session interaction |
+| `ash-web` | Local HTTP commands, SSE history/events, state projections, and embedded frontend assets |
 | `ash-cli` | Arguments, logging, input history, and process entry points |
 
 Repository instruction discovery and filesystem reads stay in `ash-agent`; `ash-core` retains their
 shared data types. Protocol JSON stays in `ash-protocol`; terminal state stays in `ash-tui`;
 collaboration is installed by an embedding application rather than built into the runtime.
+
+The Web transport shares `App` root lifetimes with the CLI and TUI. `Session::observe` captures the
+history baseline and event subscription at one actor boundary. Reconnect replaces the browser's
+projection; event lag requests a new baseline instead of replaying incomplete deltas. Browser
+disconnect does not cancel accepted input. Root events stream directly; child state currently comes
+from periodic `App::view` projections. Transport DTOs and browser state remain in `ash-web` and `web/`.
+The browser uses SolidJS/TypeScript and Vite; `ash-web` builds and embeds the complete static
+output, including fonts and lazy syntax-highlighting chunks. Runtime resources are same-origin
+and need neither Node nor a filesystem asset directory. Typed replay remains independent of
+component rendering; HTTP/SSE and focus/scroll effects stay at the browser boundary.
+Workspace previews are independent of session actors: `ash-web::workspace` serves bounded,
+cancellable file/tree reads and read-only Git status/diffs for registered projects, reusing
+`ash-tools` regular-file checks. Browser layout, preview targets and resource views have separate
+owners and communicate through typed targets and plain project paths. Preview targets are retained
+as individually closable tabs; terminal tab state belongs to a separate bottom dock beneath the
+conversation, with no dependency on the inspector or session actors. `ash-web::terminal` owns
+connection-scoped PTYs over same-origin WebSockets; xterm.js/addons are local embedded chunks.
+Hiding a pane preserves its socket; disconnect or project switching ends and reaps that shell.
+PTY EOF sends an explicit `exit` control message before closing the socket, so shell exit removes
+its tab while transport failures remain retryable. Terminal lifetimes do not change persistent App
+session lifetimes.
+Web new-conversation navigation opens a per-project browser draft without allocating a Session.
+The first nonempty send creates the actor, transfers the draft to that Session, then submits input.
+Browser navigation detaches its subscription without closing the actor. Close is a runtime lifecycle
+operation, not a Web navigation control; manual compaction belongs to the session context menu.
 
 ## Conversation model
 
@@ -67,17 +93,25 @@ refusals complete normally and do not trigger transport retries.
 
 ## Model configuration
 
-The App loads only `ash.yaml` in the shared Ash data directory (`~/.ash/ash.yaml`),
-alongside sessions and history. Providers share endpoint and credentials; each model declares its own
+The App loads only `model.yaml` in the shared Ash data directory (`~/.ash/model.yaml`).
+Read, parse or validation errors fail startup. The configuration file is not rewritten.
+The catalog is loaded once per process; file edits take effect after restart. Empty providers
+are ignored, but the complete catalog must contain at least one model.
+Providers share endpoint and credentials; each model declares its own
 protocol, so one provider can expose multiple wire APIs. Typed provider/model entries resolve to a model catalog implementing
 `ModelClient`. Requests carry the configured `provider/model` identity until the App router selects
 an adapter and substitutes the model map key as the API model ID. The optional model `name` is
 display-only; there is no separate API ID override. Adapters keep native protocol options and never read
 process environment. Environment assembly does not prepare connections; the session initializer
 prepares the model from the resolved session configuration, so resume requires only the saved model's
-credentials. Model selection uses `-m/--model`, then the valid saved model, and finally the first
+credentials. Environment assembly and every root/child initializer share model reconciliation:
+removed session, source or startup-skill identities use the first configured identity and its
+context budget. Resume, child restoration, fork and undo preserve their histories; existing model
+identities also receive their current context budget. New roots reconcile their saved preference
+before resolving connections and remember the actual initialized model.
+Model selection uses `-m/--model`, then the valid saved model, and finally the first
 configured identity in sorted provider/model order. Recent history only affects picker presentation.
-The former YAML default field is accepted for compatibility but does not participate in selection.
+The YAML catalog rejects the top-level `model` field; selection belongs to application state.
 Connection settings come only from YAML; environment variables supply credentials only through explicit
 references. An unknown explicit model is a configuration error; a removed saved model falls back to the first identity.
 
@@ -95,9 +129,9 @@ App retains its operation lock through state publication and saving; the state s
 write queue. Its blocking worker owns disk and memory publication. State and project registry saves
 share the atomic file replacement helper, while each caller controls its memory publication and
 directory synchronization. Failed preference saves retain the live selection and report a warning.
-If state.json is absent, legacy model.json supplies only recent history, and startup chooses the first
-configured identity unless the CLI specifies a model. The next save writes only
-state.json and retains the old file. Corrupt or unreadable state fails startup without falling back or
+If state.json is absent, preferences start empty. App does not read ash.yaml or model.json.
+Recent history does not select a default model. Saves write only state.json.
+Corrupt or unreadable state fails startup without falling back or
 overwriting it. Embedded runtimes retain in-memory preferences without writing application state.
 The selected model is also part of the saved session configuration.
 Model changes are persisted before updating the running agent. Resume selects that model through

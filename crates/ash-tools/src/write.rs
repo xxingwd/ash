@@ -8,7 +8,7 @@ use crate::path::Workspace;
 
 #[derive(Deserialize, JsonSchema)]
 struct WriteArgs {
-    /// File path, relative to the working directory or absolute
+    /// File path, relative to the current directory or absolute
     path: String,
     /// Complete file content
     content: String,

@@ -19,7 +19,7 @@ struct Replacement {
 
 #[derive(Deserialize, JsonSchema)]
 struct EditArgs {
-    /// File path, relative to the working directory or absolute
+    /// File path, relative to the current directory or absolute
     path: String,
     /// Non-overlapping replacements matched against the original file, not incrementally.
     /// Merge overlapping changes into one replacement.

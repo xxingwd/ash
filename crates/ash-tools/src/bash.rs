@@ -21,8 +21,7 @@ use std::path::Path;
 struct BashArgs {
     /// Bash command to execute
     command: String,
-    /// Working directory for the command, relative to the session working
-    /// directory or absolute; defaults to the session working directory
+    /// Directory to run in. Defaults to the current directory.
     cwd: Option<String>,
     /// Timeout in seconds; omitted means no tool-specific timeout
     timeout: Option<f64>,
@@ -31,7 +30,7 @@ struct BashArgs {
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool(
         "bash",
-        "Execute a bash command in the working directory. Set `cwd` to run in a different directory instead of prefixing the command with `cd`. Returns stdout and stderr. Output keeps the last 2000 lines or 50KB; truncated output is saved to a temporary file.",
+        "Execute a bash command. Each call starts in the current directory. Pass `cwd` only to run in a different directory; do not change directories inside the command. Returns stdout and stderr. Output keeps the last 2000 lines or 50KB; truncated output is saved to a temporary file.",
         move |ctx, args: BashArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();

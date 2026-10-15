@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+cli-updater.workspace = true
 ash-app.workspace = true
 ash-core = { workspace = true }
 ash-agent = { workspace = true }

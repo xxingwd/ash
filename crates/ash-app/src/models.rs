@@ -11,7 +11,7 @@ use ash_core::{
 };
 use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{config::AppConfig, state::StateStore};
 use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
@@ -20,6 +20,7 @@ use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
 pub struct ModelOption {
     pub id: String,
     pub name: String,
+    pub provider: String,
     pub current: bool,
     pub recent: bool,
 }
@@ -58,32 +59,29 @@ impl ModelCatalog for Catalog {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    // Accept the former YAML default for compatibility; selection belongs to AppState.
-    #[serde(rename = "model")]
-    _model: Option<String>,
+pub struct Config {
     #[serde(default)]
-    providers: BTreeMap<String, Provider>,
+    pub providers: BTreeMap<String, Provider>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Provider {
-    base_url: Option<String>,
-    api_key: Option<String>,
-    models: BTreeMap<String, Model>,
+pub struct Provider {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub models: BTreeMap<String, Model>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Model {
-    protocol: Protocol,
-    name: Option<String>,
-    context_window: Option<usize>,
+pub struct Model {
+    pub protocol: Protocol,
+    pub name: Option<String>,
+    pub context_window: Option<usize>,
     #[serde(default)]
-    options: serde_json::Map<String, serde_json::Value>,
+    pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 struct Entry {
@@ -101,7 +99,7 @@ pub struct Models {
 
 impl Models {
     pub fn load(config: &AppConfig) -> Result<Arc<Self>> {
-        let path = config.data_dir.join("ash.yaml");
+        let path = config.data_dir.join("model.yaml");
         let loaded = read_config(&path)?;
         let models = Self::from_config(loaded)
             .with_context(|| format!("invalid configuration: {}", path.display()))?;
@@ -114,19 +112,30 @@ impl Models {
             .or_else(|| self.entries.keys().next().map(String::as_str))
             .context("no models configured")?;
         self.entry(selected)?;
+        if let Some(saved) = saved.filter(|saved| explicit.is_none() && *saved != selected) {
+            tracing::warn!(
+                saved,
+                selected,
+                "saved model no longer exists; using first configured model"
+            );
+        }
         Ok(selected.to_owned())
     }
 
-    fn from_config(config: Config) -> Result<Self> {
+    pub(crate) fn configure_agent(&self, agent: ash_agent::Agent) -> Result<ash_agent::Agent> {
+        let model = self.select(None, Some(agent.model().as_str()))?;
+        let limit = self.context_window(&model)?;
+        Ok(agent
+            .with_model(ModelId::new(model))
+            .with_max_context_tokens(limit))
+    }
+
+    pub(crate) fn from_config(config: Config) -> Result<Self> {
         let mut entries = BTreeMap::new();
         for (provider_id, provider) in config.providers {
             anyhow::ensure!(
                 !provider_id.trim().is_empty() && !provider_id.contains('/'),
                 "provider names must be nonempty and cannot contain '/'"
-            );
-            anyhow::ensure!(
-                !provider.models.is_empty(),
-                "provider {provider_id} has no models"
             );
             for (id, model) in provider.models {
                 anyhow::ensure!(!id.trim().is_empty(), "model names cannot be empty");
@@ -154,7 +163,7 @@ impl Models {
         }
         anyhow::ensure!(
             !entries.is_empty(),
-            "no models configured; add providers and models to ash.yaml"
+            "no models configured; add providers and models to model.yaml"
         );
         Ok(Self { entries })
     }
@@ -186,10 +195,7 @@ impl Models {
 
     pub fn provider_name(&self, id: &str) -> Result<String> {
         self.entry(id)?;
-        Ok(id
-            .split_once('/')
-            .map_or("", |(provider, _)| provider)
-            .to_string())
+        Ok(provider_id(id).to_owned())
     }
 
     pub fn protocol(&self, id: &str) -> Result<String> {
@@ -203,6 +209,7 @@ impl Models {
             .map(|(id, entry)| ModelOption {
                 id: id.clone(),
                 name: entry.name.clone(),
+                provider: provider_id(id).to_owned(),
                 current: id == current,
                 recent: recent.contains(id),
             })
@@ -256,7 +263,11 @@ impl ModelClient for Models {
     }
 }
 
-fn resolve_key(value: &str) -> Result<SecretString> {
+fn provider_id(id: &str) -> &str {
+    id.split_once('/').map_or("", |(provider, _)| provider)
+}
+
+pub(crate) fn resolve_key(value: &str) -> Result<SecretString> {
     let key = if let Some(name) = value
         .strip_prefix("{env:")
         .and_then(|value| value.strip_suffix('}'))
@@ -271,10 +282,10 @@ fn resolve_key(value: &str) -> Result<SecretString> {
 
 #[cfg(test)]
 fn config_path() -> std::path::PathBuf {
-    ash_core::ash_data_dir().join("ash.yaml")
+    ash_core::ash_data_dir().join("model.yaml")
 }
 
-fn read_config(path: &Path) -> Result<Config> {
+pub(crate) fn read_config(path: &Path) -> Result<Config> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_yaml::from_str(&text)
             .with_context(|| format!("invalid configuration: {}", path.display())),
@@ -495,6 +506,7 @@ providers:
             models.choices("p/vendor/model", &[])[0].name,
             "vendor/model"
         );
+        assert_eq!(models.choices("p/vendor/model", &[])[0].provider, "p");
         assert!(serde_yaml::from_str::<Config>(
             "providers: {p: {models: {m: {protocol: openai, model_id: other}}}}"
         )
@@ -506,15 +518,102 @@ providers:
 
     #[test]
     fn global_config_lives_alongside_session_and_history_data() {
-        assert_eq!(config_path(), ash_core::ash_data_dir().join("ash.yaml"));
+        assert_eq!(config_path(), ash_core::ash_data_dir().join("model.yaml"));
+    }
+
+    #[test]
+    fn loads_only_model_yaml_without_preparing_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("ash.yaml"),
+            "invalid old configuration",
+        )
+        .unwrap();
+        let path = directory.path().join("model.yaml");
+        let config = AppConfig {
+            data_dir: directory.path().into(),
+            ..Default::default()
+        };
+        assert!(Models::load(&config).is_err());
+        std::fs::write(
+            path,
+            "providers: {gateway: {models: {vendor/model: {protocol: openai, name: Coding}}}}",
+        )
+        .unwrap();
+        let models = Models::load(&config).unwrap();
+        let choices = models.choices("gateway/vendor/model", &[]);
+        assert_eq!(choices[0].id, "gateway/vendor/model");
+        assert_eq!(choices[0].name, "Coding");
+        assert_eq!(choices[0].provider, "gateway");
+        assert!(models.entries["gateway/vendor/model"]
+            .client
+            .get()
+            .is_none());
+    }
+
+    #[test]
+    fn model_yaml_rejects_the_runtime_selection_field() {
+        assert!(serde_yaml::from_str::<Config>(
+            "model: gateway/coding\nproviders: {gateway: {models: {coding: {protocol: openai}}}}"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn missing_model_yaml_does_not_read_ash_yaml() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ash.yaml");
+        let old = "providers: {gateway: {models: {coding: {protocol: openai}}}}";
+        std::fs::write(&path, old).unwrap();
+        let error = Models::load(&AppConfig {
+            data_dir: directory.path().into(),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("model.yaml"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    }
+
+    #[test]
+    fn invalid_model_yaml_never_falls_back_to_legacy_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("ash.yaml"),
+            "providers: {old: {models: {m: {protocol: openai}}}}",
+        )
+        .unwrap();
+        let path = directory.path().join("model.yaml");
+        let config = AppConfig {
+            data_dir: directory.path().into(),
+            ..Default::default()
+        };
+        for contents in [
+            "providers: [",
+            "providers: {}",
+            "providers: {new: {models: {m: {protocol: typo}}}}",
+            "providers: {new: {models: {m: {protocol: openai, context_window: 0}}}}",
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let error = Models::load(&config).err().unwrap();
+            assert!(error.to_string().contains("model.yaml"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(Models::load(&config)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("model.yaml"));
     }
 
     #[test]
     fn reads_yaml_comments_native_options_and_rejects_typos() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("ash.yaml");
+        let path = directory.path().join("model.yaml");
         assert!(read_config(&path).unwrap().providers.is_empty());
-        std::fs::write(&path, "model: gateway/coding\nproviders:\n  gateway:\n    api_key: '{env:TEST_KEY}' # resolved only when selected\n    models:\n      coding:\n        protocol: openai-responses\n        name: Coding Display\n        options:\n          reasoning: {effort: high}\n").unwrap();
+        std::fs::write(&path, "providers:\n  gateway:\n    api_key: '{env:TEST_KEY}' # resolved only when selected\n    models:\n      coding:\n        protocol: openai-responses\n        name: Coding Display\n        options:\n          reasoning: {effort: high}\n").unwrap();
         let config = read_config(&path).unwrap();
         assert_eq!(
             config.providers["gateway"].models["coding"].options["reasoning"]["effort"],
@@ -549,6 +648,31 @@ providers:
         };
         assert_eq!(models.select(Some("a/m"), Some("b/m")).unwrap(), "a/m");
         assert_eq!(models.select(None, Some("b/m")).unwrap(), "b/m");
+    }
+
+    #[test]
+    fn deleting_a_providers_last_model_does_not_hide_other_providers() {
+        let config: Config = serde_yaml::from_str(
+            "providers: {old: {models: {}}, new: {models: {m: {protocol: openai}}}}",
+        )
+        .unwrap();
+        let models = Models::from_config(config).unwrap();
+        assert_eq!(models.select(None, Some("old/m")).unwrap(), "new/m");
+        let empty = serde_yaml::from_str("providers: {old: {models: {}}}").unwrap();
+        assert!(Models::from_config(empty).is_err());
+    }
+
+    #[test]
+    fn configuring_an_existing_model_refreshes_its_context_window() {
+        let models = Models {
+            entries: BTreeMap::from([("p/m".into(), entry("m", "test"))]),
+        };
+        let agent =
+            ash_agent::Agent::new(ModelId::new("p/m"), Vec::new()).with_max_context_tokens(1024);
+        let config = models.configure_agent(agent).unwrap().config();
+        assert_eq!(config.model.as_str(), "p/m");
+        assert_eq!(config.max_context_tokens, 200_000);
+        assert!(models.entries["p/m"].client.get().is_none());
     }
 
     #[test]

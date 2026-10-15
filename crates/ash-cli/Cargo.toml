@@ -8,9 +8,11 @@ name = "ash"
 path = "src/main.rs"
 
 [dependencies]
+cli-updater.workspace = true
 ash-app.workspace = true
 ash-core = { workspace = true }
 ash-tui = { workspace = true }
+ash-web = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 clap = { workspace = true }

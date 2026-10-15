@@ -15,7 +15,7 @@ Ash 是一个 Rust 编写的命令行 coding agent。目前主链路包括：
 推送分支或在 Actions 中手动运行 `Release main` 后，CI 完成检查和构建，再将
 `refs/tags/main` 移到构建的 commit，并创建或更新同一个 Release，无需手动打 tag。
 
-目前提供 Linux x86_64 静态 musl 二进制：
+目前提供 Linux x86_64 静态 musl 二进制，Web 界面随二进制内嵌：
 
 ```bash
 curl -fL https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz -o ash-linux-x86_64.tar.gz
@@ -35,9 +35,17 @@ curl -fsSL https://github.com/xxingwd/ash/releases/download/main/version.txt
 分支和 tag 都叫 `main`；手动操作 Git 时使用 `refs/heads/main` 或 `refs/tags/main`
 明确引用。仓库的 Release 必须允许修改，关联 tag 的规则也需允许 CI 更新该 tag。
 
+`ash --help`、`ash --version` 无需模型配置。`--version` 显示包版本和构建 commit，本地开发构建显示 `dev`。
+`ash --update` 强制检查并询问安装；非交互安装使用 `ash --update --yes`，更新参数不能与 `run`、`web` 混用。
+正常 TUI 启动只读缓存，后台默认每 24 小时检查；发现更新显示提示，下次启动在进入终端前询问。
+选择稍后延后 24 小时，检查失败不打断使用；更新成功后退出，重新启动运行新版本。
+自动更新使用 `update.json` 的完整 commit、target 和 SHA-256，清单引用带 commit 的产物；普通开发构建不自动检查。
+当前更新库固定依赖 Git commit，未来发布到 crates.io 后可以切换为版本依赖。
+
 ## 模型配置
 
-全局配置位于 `~/.ash/ash.yaml`，会话存于其下按工作目录划分的 `sessions/`，历史记录在 `~/.ash/history.jsonl`。不读取项目配置。示例：
+全局模型配置位于 `~/.ash/model.yaml`，运行时偏好位于 `~/.ash/state.json`。
+会话存于其下按工作目录划分的 `sessions/`，历史记录在 `~/.ash/history.jsonl`。不读取项目配置。示例：
 
 ```yaml
 providers:
@@ -65,7 +73,10 @@ providers:
 
 启动模型依次取 `-m/--model` > `state.json` 的有效 `model` > 按完整标识排序的第一个模型。
 没有状态或保存的模型已删除时，默认选择列表第一个。最近记录仅用于列表展示，不参与默认选择。
-旧 YAML 顶层的 `model` 字段仍可读取，但不再参与选择。命令行显式指定不存在的模型会报错。
+模型目录在进程启动时加载，修改 `model.yaml` 后需重启服务；运行中的请求继续使用已加载的配置。
+空供应商（`models: {}`）会被跳过；整个目录至少需要一个模型。
+`model.yaml` 只保存供应商与模型定义，不接受顶层的 `model` 字段。
+命令行显式指定不存在的模型会报错。配置解析或校验失败时直接报错。
 使用 YAML 模型目录时，配置和命令行均使用完整的 `provider/model`：
 
 ```bash
@@ -78,7 +89,9 @@ cargo run -p ash-cli -- --model gateway/your-model-id
 列表标记当前模型和最近使用的模型；无匹配时可以继续修改搜索词。
 切换仅在空闲时允许，保留当前会话历史，同时更新后续请求的连接、参数和上下文窗口。
 切换成功后，`/new` 和 Web 新建会话沿用所选模型；`/resume` 使用会话保存的最新配置，
-只要求该会话实际使用的模型凭据有效。独立子代理的角色默认模型使用应用启动时的选择，不随根会话切换。
+会话、子代理或启动 Skill 引用的模型已被删除时，统一回退到排序后的第一个模型并更新上下文窗口，保留会话历史；
+分叉和撤销也使用这一规则。仅修改已有模型的上下文窗口时，恢复会话会使用新窗口；
+只要求实际使用的模型凭据有效。独立子代理的角色默认模型使用应用启动时的选择，不随根会话切换。
 终端与 Web 共用 `~/.ash/state.json` 中的运行时偏好，不改写 YAML。当前状态格式为：
 
 ```json
@@ -89,9 +102,9 @@ cargo run -p ash-cli -- --model gateway/your-model-id
 ```
 
 `model` 用于下次启动与新建会话，`recent_models` 用于选择列表排序，最多保存十个模型。
-保存的模型已从配置删除时默认选择列表第一个。尚无 `state.json` 时仅从旧 `model.json` 导入最近记录，
-下一次新建会话或切换模型时写入新文件；旧文件保留，新文件存在后不再读取旧文件。
-两者都不存在时使用空偏好；读取或解析失败会使启动失败，不覆盖原文件。
+保存的模型已从配置删除时默认选择列表第一个。尚无 `state.json` 时使用空偏好，
+下一次新建会话或切换模型时写入状态文件。应用不读取 `ash.yaml` 或 `model.json`。
+读取或解析状态失败会使启动失败，不覆盖原文件。
 保存采用临时文件、同步与原子替换；保存失败时当前切换仍生效，并提示无法记住下次启动的选择。
 
 模型相关 CLI 参数只保留 `-m/--model`，可放在 `run` 前或后。协议、地址、上下文窗口和请求参数
@@ -101,7 +114,7 @@ cargo run -p ash-cli -- --model gateway/your-model-id
 
 ## 运行
 
-配置好 `ash.yaml` 并设置其中引用的密钥变量后：
+配置好 `model.yaml` 并设置其中引用的密钥变量后：
 
 ```bash
 ash                                  # 使用默认模型
@@ -269,20 +282,28 @@ Ash。`/resume` 会用所选 JSONL 的最新摘要和之后的消息重建内存
 `/model`、`/resume` 和 `/fork` 共用一行一个选项的选择菜单。筛选词显示在现有输入框位置，支持键入、粘贴、左右移动和删除；方向键选择，Enter 确认，Esc 或 Ctrl+C 退出。无匹配时可继续编辑，退出后保留原输入草稿。输入框的跨进程
 历史单独保存在 `~/.ash/history.jsonl`。
 
-## Web 交互原型
-
-`web/` 保存 Web 第一版的静态交互原型。三栏布局对应项目/会话导航、对话轨迹和 Agent
-状态侧边栏；右侧可以在 Agents 与消息流之间切换，并查看单个代理的状态、队列和
-“已接受 → 排队 → 执行 → 消费”时间线。原型直接采用 SessionPhase、AgentState、queued、
-message_status 和 wait_agent 等现有协议词汇，方便后续接入 HTTP/SSE。
+## Web 界面
 
 ```bash
-python3 -m http.server 8080 --directory web
+cargo run -p ash-cli -- web --port 8080
 ```
 
-当前页面使用本地 mock 数据。后续 Web 服务应通过 `ash-app` 提供项目、会话、快照和事件
-接口；断线重连先替换基线快照，再应用 SSE 增量，不取消已经接受的提交。具体接口边界见
-[`web/README.md`](web/README.md)。
+默认监听 `0.0.0.0:8080`，本机访问 `http://127.0.0.1:8080`，其他机器通过服务器 IP 访问。
+`--port 0` 可自动分配端口。Web 与 CLI/TUI 复用 `ash-app` 和同一套 Session 运行时；
+前端使用 SolidJS、TypeScript 和 Vite，编译时需要 Node/npm；运行时页面、图标、字体与代码高亮资源全部嵌入二进制，无 CDN 依赖。Web 项目列表初始为空，手动打开服务器上的已有目录；
+列表保存在当前浏览器，不自动导入 CLI 项目。移出列表不会删除文件、历史或停止任务。
+
+界面已接入真实 API：左侧登记项目与创建/恢复会话；中间显示历史、思考、流式回复和
+可展开的工具参数/结果，并支持排队发送、停止及会话右键菜单中的压缩；右侧显示根会话与直属 Agent 的
+实时状态、队列和当前输入。消息流从会话输入与已提交工具结果提取事实，不根据空闲状态推断消息消费。
+对话、导航和状态面板各自限制在视口内；阅读历史时保留滚动位置，“回到底部”恢复跟随。
+默认主题跟随系统，支持手动选择亮色/暗色并保存偏好；系统主题变化会实时生效。
+项目名旁的 `+` 打开本地草稿，首次发送非空消息时才创建会话；草稿按项目保留，刷新不创建空会话。
+项目与会话支持右键、长按及 `Shift+F10` 菜单。浏览器切换页面保留服务端执行，不需要关闭会话。
+
+SSE 重连先替换历史基线，再应用增量事件。浏览器断线不取消已接受的消息，发送结果不确定时
+重试相同消息会复用提交 ID。被其他进程占用的会话返回明确提示，重连最多尝试三次。子 Agent 的完整执行轨迹、Explorer 与 Git 面板尚未接入。
+接口与前端验证方式见 [`web/README.md`](web/README.md)。
 
 ## 协作
 

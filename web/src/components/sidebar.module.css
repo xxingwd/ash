@@ -1,0 +1,145 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  padding: 0 8px 8px;
+}
+:where(.root) :global(.project-group) {
+  margin-bottom: 8px;
+}
+:where(.root) :global(.project-heading) {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 6px;
+  transition: background-color 0.15s;
+}
+:where(.root) :global(.project-heading:hover),
+:where(.root) :global(.project-heading:focus-within),
+:where(.root) :global(.project-heading[data-menu-open]) {
+  background: var(--surface-2);
+}
+:where(.root) :global(.project-label) {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 6px 40px 6px var(--control-inset);
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-size: 0.875rem;
+}
+:where(.root) :global(.project-name) {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+:where(.root) :global(.session-list) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+:where(.root) :global(.session-list[hidden]) {
+  display: none;
+}
+:where(.root) :global(.session-row) {
+  display: flex;
+  align-items: center;
+  gap: var(--control-gap);
+  min-height: 32px;
+  padding: 4px var(--control-inset);
+  border-radius: 6px;
+  color: var(--muted);
+}
+:where(.root) :global(.session-row:hover),
+:where(.root) :global(.session-row:focus-visible),
+:where(.root) :global(.session-row[data-menu-open]),
+:where(.root) :global(.rail-link:hover) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+:where(.root) :global(.session-row.selected) {
+  background: var(--surface-3);
+  color: var(--text);
+  font-weight: 500;
+}
+:where(.root) :global(.session-row.selected:hover),
+:where(.root) :global(.session-row.selected[data-menu-open]) {
+  background: var(--surface-3);
+}
+:where(.root) :global(.session-title) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.875rem;
+}
+:where(.root) :global(.session-state) {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--muted);
+}
+:where(.root) :global(.session-state svg) {
+  width: 14px;
+  height: 14px;
+}
+:where(.root) :global(.unread-dot) {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+:where(.root) :global(.session-state.loading) {
+  color: var(--amber);
+}
+:where(.root) :global(.new-session) {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 5px;
+  flex-shrink: 0;
+  color: var(--subtle);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+:where(.root) :global(.project-heading:hover .new-session),
+:where(.root) :global(.project-heading:focus-within .new-session),
+:where(.root) :global(.project-heading[data-menu-open] .new-session) {
+  color: var(--text);
+  opacity: 1;
+}
+:where(.root) :global(.project-heading .new-session:hover) {
+  background: var(--surface-3);
+}
+:where(.root) :global(.more-sessions) {
+  min-height: 30px;
+  padding: 6px var(--control-inset);
+  border-radius: 6px;
+  color: var(--quiet);
+  font-size: 0.8125rem;
+}
+:where(.root) :global(.more-sessions:is(:hover, :focus-visible)) {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+:where(.root) :global(.project-error) {
+  padding: 0 8px;
+  color: var(--danger);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}

@@ -1,0 +1,161 @@
+import { createEffect, onCleanup, type JSX } from 'solid-js';
+import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
+import { useMenuContext } from '@kobalte/core/menu';
+import { actions } from '../actions';
+import { ui, header, projects } from '../store';
+import type { Project } from '../types';
+import { modalOpen } from '../overlays';
+
+let activeMenu: ((restoreFocus?: boolean) => void) | null = null;
+export function isMenuOpen() {
+  return activeMenu !== null;
+}
+export function closeContextMenu(restoreFocus = true) {
+  activeMenu?.(restoreFocus);
+}
+export function MenuTrigger(props: {
+  focus: { restore: boolean };
+  children: JSX.Element;
+  class?: string;
+  ref?: (element: HTMLDivElement) => void;
+  onTarget?: (target: EventTarget | null) => void;
+}) {
+  const menu = useMenuContext();
+  const context = useContextMenuContext();
+  let trigger!: HTMLDivElement;
+  let held = false;
+  const close = (restoreFocus = true) => {
+    props.focus.restore = restoreFocus;
+    menu.close();
+  };
+  createEffect(() => {
+    if (menu.isOpen()) {
+      activeMenu?.(false);
+      props.focus.restore = true;
+      activeMenu = close;
+    } else if (activeMenu === close) activeMenu = null;
+  });
+  onCleanup(() => {
+    if (activeMenu === close) activeMenu = null;
+  });
+  return (
+    <ContextMenu.Trigger
+      ref={(element: HTMLDivElement) => {
+        trigger = element;
+        props.ref?.(element);
+      }}
+      class={props.class ?? 'row-menu-trigger'}
+      data-menu-open={menu.isOpen() ? '' : undefined}
+      onContextMenu={(event: MouseEvent) => props.onTarget?.(event.target)}
+      onKeyDown={(event: KeyboardEvent) => {
+        if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+        event.preventDefault();
+        props.onTarget?.(event.target);
+        const bounds = trigger.getBoundingClientRect();
+        context.setAnchorRect({ x: bounds.left + 16, y: bounds.bottom });
+        menu.open(true);
+      }}
+      onPointerDown={(event: PointerEvent) => {
+        props.onTarget?.(event.target);
+        held = event.pointerType === 'touch' || event.pointerType === 'pen';
+      }}
+      onClickCapture={(event: MouseEvent) => {
+        if (held && menu.isOpen()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        held = false;
+      }}
+    >
+      {props.children}
+    </ContextMenu.Trigger>
+  );
+}
+export function RowMenu(props: { project: Project; session?: string; children: JSX.Element }) {
+  let trigger!: HTMLDivElement;
+  const focus = { restore: true };
+  const busy = () => {
+    projects.version();
+    header.version();
+    return ui.navigationBusy || !!props.project.error;
+  };
+  const compactDisabled = () => {
+    header.version();
+    return (
+      busy() || !!ui.actionBusy || (props.session === ui.session && (!ui.ready || ui.view?.phase !== 'idle'))
+    );
+  };
+  return (
+    <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>
+      <div ref={trigger} class="row-menu-anchor">
+        <MenuTrigger focus={focus}>{props.children}</MenuTrigger>
+      </div>
+      <ContextMenu.Portal>
+        <ContextMenu.Content
+          id="context-menu"
+          class="context-menu"
+          aria-label={props.session ? '会话操作' : '项目操作'}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (focus.restore && !modalOpen())
+              trigger.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+          }}
+        >
+          {props.session && (
+            <ContextMenu.Item
+              as="button"
+              type="button"
+              data-menu-action="open"
+              disabled={busy()}
+              onSelect={() => actions.navigate(props.project, props.session!)}
+            >
+              打开会话
+            </ContextMenu.Item>
+          )}
+          <ContextMenu.Item
+            as="button"
+            type="button"
+            data-menu-action="new"
+            disabled={busy()}
+            onSelect={() => actions.newDraft(props.project)}
+          >
+            新建会话
+          </ContextMenu.Item>
+          {props.session && (
+            <ContextMenu.Item
+              as="button"
+              type="button"
+              data-menu-action="compact"
+              disabled={compactDisabled()}
+              onSelect={async () => {
+                if (ui.session !== props.session) await actions.navigate(props.project, props.session!);
+                if (ui.session === props.session) await actions.sessionAction('compact');
+              }}
+            >
+              压缩历史
+            </ContextMenu.Item>
+          )}
+          <ContextMenu.Item
+            as="button"
+            type="button"
+            data-menu-action={props.session ? 'copy-id' : 'copy-path'}
+            onSelect={() => actions.copyText(props.session ?? props.project.directory)}
+          >
+            {props.session ? '复制会话 ID' : '复制项目路径'}
+          </ContextMenu.Item>
+          {!props.session && (
+            <ContextMenu.Item
+              as="button"
+              type="button"
+              data-menu-action="remove"
+              disabled={busy()}
+              onSelect={() => actions.removeProject(props.project.directory)}
+            >
+              移出项目列表
+            </ContextMenu.Item>
+          )}
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu>
+  );
+}

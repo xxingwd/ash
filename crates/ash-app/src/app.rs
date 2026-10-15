@@ -18,7 +18,7 @@ use crate::{
     canonical_working_dir,
     models::Catalog,
     persistence::replace_file,
-    project::{build_environment, Environment},
+    project::{build_environment_with_tools, Environment},
     state::{AppState, StateStore},
     workspace_session_directory, AppConfig, ModelCatalog, Models, Project,
 };
@@ -143,6 +143,11 @@ impl App {
         })
     }
 
+    /// Directory containing global model and extension configuration.
+    pub fn data_directory(&self) -> &std::path::Path {
+        &self.config.data_dir
+    }
+
     pub fn catalog(&self) -> Arc<dyn ModelCatalog> {
         self.catalog.clone()
     }
@@ -235,9 +240,24 @@ impl App {
             .context("embedded application has no environment for this project")?;
         let model = self.initial_model.clone();
         let directory = project.directory.clone();
+        let extensions = self.extension_configuration().await?;
+        let mut mcp = ash_agent::McpManager::new();
+        for extension in extensions
+            .mcp_servers
+            .iter()
+            .filter(|server| server.enabled)
+        {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                mcp.connect(extension.config.clone()),
+            )
+            .await
+            .context("MCP connection timed out")??;
+        }
+        let tools = mcp.discover_tools().await;
         let environment = Arc::new(
             tokio::task::spawn_blocking(move || {
-                build_environment(&config, models, &model, &project)
+                build_environment_with_tools(&config, models, &model, &project, tools, &extensions)
             })
             .await??,
         );
@@ -250,6 +270,7 @@ impl App {
         let project = resolve_project(project).await?;
         let environment = self.environment(&project).await?;
         let catalog = self.catalog.clone();
+        let models = self.models.clone();
         let state = self.state.clone();
         self.sessions
             .run(move |sessions| async move {
@@ -261,12 +282,17 @@ impl App {
                     .clone()
                     .filter(|model| model != config.model.as_str())
                 {
+                    let model = match &models {
+                        Some(models) => models.select(None, Some(&model))?,
+                        None => model,
+                    };
                     config.max_context_tokens = catalog.resolve(&model)?.context_window;
                     config.model = ash_core::ModelId::new(model);
                 }
                 let session = environment.control.runtime().start_async(&config).await?;
                 sessions.retain(&project, session.clone(), environment.control.clone());
-                if let Err(error) = state.remember(config.model.as_str().into()).await {
+                let model = session.configuration().await?.model;
+                if let Err(error) = state.remember(model.as_str().into()).await {
                     tracing::warn!(%error, "cannot save application state");
                 }
                 Ok(session)
@@ -391,6 +417,28 @@ impl App {
             )
     }
 
+    /// Return an active root session retained by this application.
+    pub fn session(&self, id: SessionId) -> Option<Session> {
+        self.sessions
+            .roots
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)
+            .map(|root| root.session.clone())
+    }
+
+    /// Active roots in a registered project's canonical directory, including empty sessions.
+    pub fn active_sessions(&self, project: &Project) -> Vec<Session> {
+        self.sessions
+            .roots
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .filter(|root| root.directory == project.directory)
+            .map(|root| root.session.clone())
+            .collect()
+    }
+
     pub async fn drain(&self, session: &Session) -> Result<()> {
         let control = self
             .sessions
@@ -404,6 +452,27 @@ impl App {
         Ok(())
     }
 
+    /// Current preference for new sessions, shared by every application frontend.
+    pub fn current_model(&self) -> String {
+        self.state
+            .snapshot()
+            .model
+            .clone()
+            .unwrap_or_else(|| self.initial_model.clone())
+    }
+
+    /// Select a model for a draft without creating a session or persistence writer.
+    pub async fn select_default_model(&self, id: String) -> Result<crate::ModelChange> {
+        let selected = self.catalog.resolve(&id)?;
+        let state = self.state.clone();
+        self.sessions
+            .run(move |sessions| async move {
+                sessions.require_open()?;
+                Ok(Self::remember_model(state, id, selected).await)
+            })
+            .await
+    }
+
     /// Switch an idle session and remember its model for new roots and future launches.
     pub async fn select_model(&self, session: &Session, id: String) -> Result<crate::ModelChange> {
         let selected = self.catalog.resolve(&id)?;
@@ -415,12 +484,20 @@ impl App {
                 session
                     .set_model(ash_core::ModelId::new(id.clone()), selected.context_window)
                     .await?;
-                let warning = state.remember(id).await.err().map(|error| {
-                    format!("Model switched, but cannot remember it for next launch: {error:#}")
-                });
-                Ok(crate::ModelChange { selected, warning })
+                Ok(Self::remember_model(state, id, selected).await)
             })
             .await
+    }
+
+    async fn remember_model(
+        state: Arc<StateStore>,
+        id: String,
+        selected: crate::ModelSelection,
+    ) -> crate::ModelChange {
+        let warning = state.remember(id).await.err().map(|error| {
+            format!("Model switched, but cannot remember it for next launch: {error:#}")
+        });
+        crate::ModelChange { selected, warning }
     }
 
     /// Read metadata without creating actors, tools or model connections.
@@ -761,7 +838,7 @@ mod tests {
 
     async fn loaded(directory: &Path) -> App {
         tokio::fs::write(
-            directory.join("ash.yaml"),
+            directory.join("model.yaml"),
             "providers: {test: {api_key: test-key, models: {model: {protocol: openai}}}}\n",
         )
         .await
@@ -1081,14 +1158,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_state_uses_the_first_model_even_with_yaml_default_and_legacy_history() {
+    async fn new_configuration_ignores_old_files_and_stores_selection_in_state() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
+        let yaml = "model: test/second\nproviders:\n  test:\n    api_key: test-key\n    models:\n      second: {protocol: openai}\n      first: {protocol: openai}\n";
+        let recent = r#"["test/second"]"#;
+        std::fs::write(data.path().join("ash.yaml"), yaml).unwrap();
+        std::fs::write(data.path().join("model.json"), recent).unwrap();
         std::fs::write(
-            data.path().join("ash.yaml"),
-            "model: test/second\nproviders:\n  test:\n    api_key: test-key\n    models:\n      second: {protocol: openai}\n      first: {protocol: openai}\n",
-        ).unwrap();
-        std::fs::write(data.path().join("model.json"), r#"["test/second"]"#).unwrap();
+            data.path().join("model.yaml"),
+            yaml.strip_prefix("model: test/second\n").unwrap(),
+        )
+        .unwrap();
         assert!(!data.path().join("state.json").exists());
         let app = App::load(AppConfig {
             data_dir: data.path().into(),
@@ -1105,7 +1186,16 @@ mod tests {
         );
         let state = AppState::load(data.path()).unwrap();
         assert_eq!(state.model.as_deref(), Some("test/first"));
-        assert_eq!(state.recent_models, ["test/first", "test/second"]);
+        assert_eq!(state.recent_models, ["test/first"]);
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("ash.yaml")).unwrap(),
+            yaml
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("model.json")).unwrap(),
+            recent
+        );
+        assert!(data.path().join("state.json").exists());
         app.shutdown().await.unwrap();
     }
 
@@ -1113,8 +1203,8 @@ mod tests {
     async fn model_switch_is_shared_by_new_sessions_and_remembered_after_restart() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
-        let yaml = "model: test/first\nproviders:\n  test:\n    api_key: test-key\n    models:\n      first: {protocol: openai, context_window: 8192}\n      second: {protocol: openai, context_window: 16384}\n";
-        std::fs::write(data.path().join("ash.yaml"), yaml).unwrap();
+        let yaml = "providers:\n  test:\n    api_key: test-key\n    models:\n      first: {protocol: openai, context_window: 8192}\n      second: {protocol: openai, context_window: 16384}\n";
+        std::fs::write(data.path().join("model.yaml"), yaml).unwrap();
         let options = AppConfig {
             data_dir: data.path().into(),
             ..Default::default()
@@ -1151,7 +1241,7 @@ mod tests {
         );
         reopened.shutdown().await.unwrap();
         assert_eq!(
-            std::fs::read_to_string(data.path().join("ash.yaml")).unwrap(),
+            std::fs::read_to_string(data.path().join("model.yaml")).unwrap(),
             yaml
         );
 
@@ -1197,7 +1287,7 @@ mod tests {
     async fn cancelled_switch_caller_does_not_abandon_preferences_or_use_a_stale_default() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
-            directory.path().join("ash.yaml"),
+            directory.path().join("model.yaml"),
             "providers: {test: {api_key: test-key, models: {first: {protocol: openai}, other: {protocol: openai}}}}\n",
         ).unwrap();
         let app = App::load(AppConfig {
@@ -1235,11 +1325,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_with_removed_model_uses_first_model_and_preserves_history() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("model.yaml"),
+            "providers:\n  a:\n    api_key: test-key\n    models: {first: {protocol: openai, context_window: 8192}}\n  b:\n    api_key: test-key\n    models: {default: {protocol: openai, context_window: 16384}}\n",
+        )
+        .unwrap();
+        std::fs::write(data.path().join("state.json"), r#"{"model":"b/default"}"#).unwrap();
+        let project = Project {
+            directory: work.path().canonicalize().unwrap(),
+            name: None,
+        };
+        let config = ash_agent::Agent::new(ash_core::ModelId::new("gateway/ds"), Vec::new())
+            .with_profile(ash_agent::Profile::builtin("default").unwrap())
+            .unwrap()
+            .config();
+        let runtime = ash_agent::Runtime::new(
+            Arc::new(TestModels),
+            workspace_session_directory(data.path(), &project.directory).unwrap(),
+            |config, _| ash_agent::Agent::new(config.model.clone(), Vec::new()).configure(config),
+        );
+        let saved = runtime.start_async(&config).await.unwrap();
+        saved.submit("seed").await.unwrap().wait().await.unwrap();
+        let id = saved.id();
+        saved.close().await.unwrap();
+
+        let app = App::load(AppConfig {
+            data_dir: data.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let resumed = app.resume_session(&project, id).await.unwrap().unwrap();
+        let restored = resumed.configuration().await.unwrap();
+        assert_eq!(restored.model.as_str(), "a/first");
+        assert_eq!(restored.max_context_tokens, 8192);
+        assert_eq!(resumed.id(), id);
+        assert_eq!(resumed.snapshot().stats.turns, 1);
+        assert_eq!(app.current_model(), "b/default");
+        app.close_session(id).await.unwrap();
+        let reopened = app.resume_session(&project, id).await.unwrap().unwrap();
+        assert_eq!(
+            reopened.configuration().await.unwrap().model.as_str(),
+            "a/first"
+        );
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn resume_only_requires_saved_model_credentials() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         std::fs::write(
-            data.path().join("ash.yaml"),
+            data.path().join("model.yaml"),
             r#"
 providers:
   a-unavailable:
@@ -1286,5 +1426,133 @@ providers:
             new_session.is_err(),
             "new sessions still require default credentials"
         );
+    }
+
+    #[tokio::test]
+    async fn removed_models_do_not_block_child_restoration_forks_or_new_sessions() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let project = Project {
+            directory: work.path().canonicalize().unwrap(),
+            name: None,
+        };
+        let config = ash_agent::Agent::new(ash_core::ModelId::new("removed/model"), Vec::new())
+            .with_profile(ash_agent::Profile::builtin("default").unwrap())
+            .unwrap()
+            .config();
+        let runtime = ash_agent::Runtime::new(
+            Arc::new(TestModels),
+            workspace_session_directory(data.path(), &project.directory).unwrap(),
+            |config, _| ash_agent::Agent::new(config.model.clone(), Vec::new()).configure(config),
+        );
+        let control = AgentControl::new(runtime, vec![config.clone()]).unwrap();
+        let root = control.runtime().start_async(&config).await.unwrap();
+        root.submit("first").await.unwrap().wait().await.unwrap();
+        let second = root.submit("second").await.unwrap().wait().await.unwrap();
+        let context = ash_core::ToolContext {
+            identity: root.identity(),
+            cancellation: ash_core::CancellationToken::new(),
+            deadline: None,
+        };
+        let created = control
+            .create(
+                context.clone(),
+                ash_collab::AgentArgs {
+                    profile: "default".into(),
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let child = control
+            .child_session(root.identity(), created.info.id)
+            .unwrap();
+        child
+            .submit("child history")
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        root.close().await.unwrap();
+        control.close(root.id()).await.unwrap();
+        drop(control);
+
+        std::fs::write(
+            data.path().join("model.yaml"),
+            "providers: {removed: {models: {}}, new: {api_key: test-key, models: {model: {protocol: openai, context_window: 8192}}}}",
+        )
+        .unwrap();
+        std::fs::write(
+            data.path().join("state.json"),
+            r#"{"model":"removed/model","recent_models":["removed/model"]}"#,
+        )
+        .unwrap();
+        let app = App::load(AppConfig {
+            data_dir: data.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let resumed = app
+            .resume_session(&project, root.id())
+            .await
+            .unwrap()
+            .unwrap();
+        let environment = app.environment(&project).await.unwrap();
+        let restored_child = environment
+            .control
+            .child_session(resumed.identity(), child.id())
+            .unwrap();
+        assert_eq!(resumed.snapshot().stats.turns, 2);
+        assert_eq!(restored_child.snapshot().stats.turns, 1);
+        assert_eq!(app.catalog().choices(&app.current_model()).len(), 1);
+
+        // Fork/undo must also reconcile their source configuration, independently of resume.
+        resumed
+            .set_model(ash_core::ModelId::new("removed/source"), 1024)
+            .await
+            .unwrap();
+        let fork = app
+            .fork_session(&resumed, Some(second.id))
+            .await
+            .unwrap()
+            .unwrap();
+        let undo = app.fork_session(&resumed, None).await.unwrap().unwrap();
+        assert_eq!(fork.session.snapshot().stats.turns, 1);
+        assert_eq!(undo.session.snapshot().stats.turns, 1);
+        app.state.remember("removed/default".into()).await.unwrap();
+        let next = app.new_session(&project).await.unwrap();
+        let created = environment
+            .control
+            .create(
+                context,
+                ash_collab::AgentArgs {
+                    profile: "default".into(),
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let new_child = environment
+            .control
+            .child_session(resumed.identity(), created.info.id)
+            .unwrap();
+        for session in [
+            &restored_child,
+            &fork.session,
+            &undo.session,
+            &next,
+            &new_child,
+        ] {
+            let config = session.configuration().await.unwrap();
+            assert_eq!(config.model.as_str(), "new/model");
+            assert_eq!(config.max_context_tokens, 8192);
+        }
+        assert_eq!(
+            AppState::load(data.path()).unwrap().model.as_deref(),
+            Some("new/model")
+        );
+        app.shutdown().await.unwrap();
     }
 }

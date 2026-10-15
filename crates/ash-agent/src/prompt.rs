@@ -74,7 +74,9 @@ fn environment_context(working_dir: &Path) -> String {
     format!(
         "<environment_context>\n  <cwd>{}</cwd>\n  <shell>{}</shell>\n  \
          <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <os>{}</os>\n  \
-         <arch>{}</arch>\n</environment_context>",
+         <arch>{}</arch>\n  The current directory is the path in <cwd>. Relative paths \
+         resolve against it. Bash starts there on every call. Omit a directory parameter \
+         to use it. Do not change directories inside a command.\n</environment_context>",
         escape_xml(&working_dir.to_string_lossy()),
         escape_xml(&shell),
         now.format("%Y-%m-%d"),
@@ -179,6 +181,8 @@ mod tests {
             .unwrap();
 
         assert!(prompt.contains("<environment_context>"));
+        assert!(prompt.contains("The current directory is the path in <cwd>."));
+        assert!(prompt.contains("Do not change directories inside a command."));
         assert!(prompt.contains("project rules"));
         assert!(prompt.contains("nested rules"));
         assert!(!prompt.contains("outside rules"));

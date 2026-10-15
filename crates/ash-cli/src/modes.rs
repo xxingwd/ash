@@ -6,7 +6,7 @@ use owo_colors::OwoColorize;
 use std::{io::Write, sync::Arc};
 use tokio::io::AsyncBufReadExt;
 
-pub async fn run(mut cli: Cli) -> Result<()> {
+pub async fn run(mut cli: Cli, updater: Option<cli_updater::Updater>) -> Result<()> {
     let command = cli.command.take();
     let app = Arc::new(
         ash_app::App::load(ash_app::AppConfig {
@@ -17,12 +17,25 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         })
         .await?,
     );
-    let project = app.create_project(std::env::current_dir()?, None).await?;
     let result = match command {
-        Some(Command::Run { prompt, .. }) => run_print(app.clone(), project, prompt).await,
-        None => run_interactive(app.clone(), project).await,
+        Some(Command::Web { host, port }) => run_web(app.clone(), host, port).await,
+        Some(Command::Run { prompt, .. }) => {
+            let project = app.create_project(std::env::current_dir()?, None).await?;
+            run_print(app.clone(), project, prompt).await
+        }
+        None => {
+            let project = app.create_project(std::env::current_dir()?, None).await?;
+            run_interactive(app.clone(), project, updater).await
+        }
     };
     result.and(app.shutdown().await)
+}
+
+async fn run_web(app: Arc<ash_app::App>, host: String, port: u16) -> Result<()> {
+    let address = ash_web::local_addr(&host, port)?;
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    println!("Ash web interface: http://{}", listener.local_addr()?);
+    ash_web::serve(app, listener).await
 }
 
 async fn run_print(
@@ -155,7 +168,11 @@ fn write_turn(
     Ok(())
 }
 
-async fn run_interactive(app: Arc<ash_app::App>, project: ash_app::Project) -> Result<()> {
+async fn run_interactive(
+    app: Arc<ash_app::App>,
+    project: ash_app::Project,
+    updater: Option<cli_updater::Updater>,
+) -> Result<()> {
     let session = app.new_session(&project).await?;
     let catalog = app.catalog();
     let model = session.configuration().await?.model;
@@ -163,7 +180,8 @@ async fn run_interactive(app: Arc<ash_app::App>, project: ash_app::Project) -> R
     let history = InputHistory::default();
     let tui = ash_tui::App::new(selected.protocol, selected.name, project.directory.clone())
         .with_provider(selected.provider)
-        .with_input_history(history.load().await?);
+        .with_input_history(history.load().await?)
+        .with_updater(updater);
     tui.run(
         session,
         app,
