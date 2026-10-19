@@ -8,17 +8,20 @@
 
 执行身份就是正在执行的 assistant Message 的 MessageId。取消、流式更新、工具授权、Agent 来源和统计都指向同一个身份。运行时可以有一个私有 ActiveExecution 保存取消 token、模型客户端和当前临时内容，但它不进入数据库和协议。
 
-数据库可以把 Part 单独存表以便增量写入；这是存储实现，不是第二种领域实体。协议使用嵌套的 Message.parts，客户端只维护一张 messages 表。
+历史是一棵同 Session 内的 Message 树，parent_id 是真正的上下文前驱，reply_to/source 仅表示回复和来源。Branch 只持有 fork_message_id、head_message_id；Session 记录 selected_branch_id。前端仍平铺渲染选中分支的 Message 路径，不渲染树形交互层。
+
+数据库把 Part 单独存表以便增量写入；协议使用嵌套的 Message.parts，客户端按 MessageId 保存消息。公共历史前缀只有一份，不为 Fork 复制 Message、Part、图片或统计。
 
 ## 核心类型
 
     struct Message {
         id: MessageId,
         session_id: SessionId,
+        branch_id: BranchId,                // 创建/入队所属分支，不代表公共前缀独占
+        parent_id: Option<MessageId>,       // 历史前驱，领取时确定后不可修改
         role: Role,                         // user | assistant | system
         kind: MessageKind,                  // normal | compaction
         parts: Vec<Part>,
-        history_seq: Option<HistorySeq>,   // 已进入模型历史后才有
         queue_order: Option<QueueOrder>,   // user Message 固定的入队序号
         queue: Option<Delivery>,            // 仅 user Message 使用
         execution: Option<Execution>,      // assistant / compaction 使用
@@ -52,6 +55,7 @@
         Stopped(StopReason),
         Cancelled,
         Interrupted,
+        Truncated,                         // 保留现有上游 EOF 截断结果
         Failed { message: String },
     }
 
@@ -69,7 +73,7 @@
             name: String,
             progress: ToolProgress,
         },
-        Summary { text: String, covered_through: HistorySeq },
+        Summary { text: String, covered_through: MessageId },
     }
 
     enum ToolProgress {
@@ -94,8 +98,8 @@ queue 和 execution 都是可选字段，但由角色和数据库约束保证合
 
 需要抽象 Queue，但它只负责“哪个 user Message 现在可以领取”，不拥有消息内容，也不拥有执行生命周期：
 
-    struct SessionQueue {
-        session_id: SessionId,
+    struct BranchQueue {
+        branch_id: BranchId,
         mode: QueueMode,
         // ready sessions 的轮转顺序由 Runtime 持有
     }
@@ -113,24 +117,26 @@ queue 和 execution 都是可选字段，但由角色和数据库约束保证合
 - Delivery::Consumed { by } 表示 Agent 输入已被某个工具调用消费。
 - Delivery::Withdrawn 表示未领取输入被撤回。
 
-Runtime 的 Queue 只维护可调度 Session 的轮转和 Enabled/Paused 模式；Store 提供三个原子操作：enqueue(message)、peek_head(session)、claim_head(session)。claim_head 必须再次在事务内校验 FIFO 头、没有活动执行、消息未撤回且未被消费，然后同时创建 assistant Message 和设置 Claimed。这样即使 Runtime 重复唤醒或进程在领取后崩溃，也不会重复执行。
+Runtime 的 Queue 维护选中分支的 FIFO 和 Enabled/Paused 模式，跨 Session 公平调度；Store 提供 enqueue(message)、peek_head(branch)、claim_head(branch)。claim_head 在事务内校验分支仍被选中、该 Session 没有活动执行、FIFO 头未被预留/撤回/消费，然后把 user.parent_id 设置为 Branch.head_message_id，创建以 user 为 parent 的 assistant，并推进同一 Branch 的 head_message_id、设置 Claimed。这样即使 Runtime 重复唤醒或进程在领取后崩溃，也不会重复执行。
 
-Agent 发送的 user Message 和用户发送的 user Message 完全进入同一条 SessionQueue、使用同一个 queue_order 和同一个 FIFO 规则。Agent 来源只影响 source、权限和展示，不影响排队。wait_agent 的临时 reservation 不改变 Delivery；Queue 遇到被 reservation 的头部时暂不领取，也不绕过它领取后面的消息，reservation 取消或工具提交后重新唤醒 Queue，进程重启时所有 reservation 自动消失。
+Agent 发送的 user Message 和用户发送的 user Message 完全进入同一条分支队列、使用同一分支内同一个 queue_order 和同一个 FIFO 规则。Agent 来源只影响 source、权限和展示，不影响排队。wait_agent 的临时 reservation 不改变 Delivery；Queue 遇到被 reservation 的头部时暂不领取，也不绕过它领取后面的消息，reservation 取消或工具提交后重新唤醒 Queue，进程重启时所有 reservation 自动消失。
 
-Queue 不需要定时扫描。以下事件统一调用 wake(session_id)：
+队列项记录自己的 branch_id；切分支不会改写或转移它。非选中分支的队列保留，不自动执行。Agent 新消息发到目标 Session 当前选中分支，并在投递事务中固定归属；已投递消息不会跟随之后的分支切换。
+
+Queue 不需要定时扫描。以下事件统一调用 wake(branch_id)：
 
 - 新 user 或 Agent Message 入队；
 - assistant 执行正常结束或取消；
 - reservation 被确认或释放；
 - resume 打开 QueueMode。
 
-wake 只设置一个调度标记；Runtime 在下一轮检查 peek_head，没有头部时移除 ready 标记。调度和数据变更在同一个 Runtime 顺序边界内完成，不允许漏掉唤醒。读取、Snapshot、订阅、重连都只恢复客户端数据，绝不启用队列。进程启动时所有 Session 的 QueueMode 初始为 Paused；复制出来的会话也初始为 Paused。
+wake 只设置一个调度标记；Runtime 在下一轮检查 peek_head，没有头部时移除 ready 标记。调度和数据变更在同一个 Runtime 顺序边界内完成，不允许漏掉唤醒。读取、Snapshot、订阅、重连都只恢复客户端数据，绝不启用队列。进程启动时所有分支的 QueueMode 初始为 Paused；新 Fork 分支和复制出来的会话也初始为 Paused。
 
-Failed 和 Interrupted 后暂停该 Session 的 Queue，保留后面的输入，避免配置错误导致整条队列逐条失败。resume 或真正的新消息入队可以重新启用调度；重复确认同一个 MessageId 不能启用调度。reservation 释放只唤醒已经 Enabled 的 Session，不能越过 stop 或失败留下的暂停。
+Failed 和 Interrupted 后暂停所属分支的 Queue，保留后面的输入，避免配置错误导致整条队列逐条失败。resume 或真正的新消息入队可以重新启用调度；重复确认同一个 MessageId 不能启用调度。reservation 释放只唤醒已选中且 Enabled 的分支，不能越过 stop 或失败留下的暂停。
 
 取消和暂停必须是两个不同的命令：
 
-- session/cancel { message_id } 只取消这个活动 assistant Message。QueueMode 不变，执行结束后自动 wake(session_id)，所以后面的 queued Message 会继续执行。
+- session/cancel { message_id } 只取消这个活动 assistant Message。所属分支 QueueMode 不变，执行结束后自动 wake(branch_id)，所以同一分支后面的 queued Message 会继续执行。
 - session/stop { root_id } 暂停 root 及子 Session 的 Queue，取消活动执行但保留所有 queued Message。stop 完成后，session/resume 或新的有效提交才可以重新启用；stop 正在收尾时拒绝新提交。
 
 此前 Web 的取消按钮误用 session/stop，导致“两条消息，取消第一条后第二条不触发”；当前已改为 session/cancel。重构保留这个修复。暂停整个 Agent 树的操作继续使用 session/stop。回归测试覆盖：取消第一条后第二条自动领取；stop 后第二条保持排队；resume 后第二条领取；失败后第二条保持排队。
@@ -139,14 +145,14 @@ Failed 和 Interrupted 后暂停该 Session 的 Queue，保留后面的输入，
 
 一次普通提交产生两个 Message：
 
-1. 客户端先创建 user Message，并以其 MessageId 作为幂等提交 ID。
-2. 调度器领取后，在同一事务中创建 assistant Message，设置 user 的 Claimed，并让 assistant 的 reply_to 指向 user。
+1. 客户端提交当前 branch_id 和新 user MessageId 作为幂等身份；queued user 暂不进入历史，parent_id 为空。排队后到领取前，图片和正文已持久化。
+2. 调度器领取后，在同一事务中把 user 接到分支 head，再创建以 user 为 parent 的 assistant，更新分支 head 和 user 的 Claimed；assistant.reply_to 仍指向 user。不得在后续消息间插入或重写已有 parent。
 3. assistant 的所有文本、思考和工具调用按输出顺序追加到同一个 Message.parts 数组。
 4. 结束时只更新 assistant 的 Execution；不再创建 Output、Summary 或 Preview 实体。
 
 未领取的 user Message 没有 assistant Message，因此它自然是队列项。取消或中断一个没有任何 Part 的执行，仍保留一个有结束结果的 assistant Message；前端渲染结果行，但因为没有可操作 Part，不显示空 action bar。
 
-history_seq 仍然和 queue_order 分开。排队中的输入没有 history_seq，领取时才进入模型历史；前端可按现有规则把排队输入显示在历史之后。它们分别是持久历史顺序和 FIFO 顺序，与 Part 编号无关。
+历史顺序由 parent_id 路径决定，depth 只作为数据库内部字段用于排序和祖先校验，不再把会话全局 history_seq 当成上下文顺序。queue_order 是分支队列不可变的 FIFO 序号，领取前没有历史 parent；队列显示在当前分支历史之后。Part 不增加顺序字段。
 
 Part 顺序只由数组位置表达，不增加 seq、response_seq、Step 或响应分组实体。Provider 适配器也按此顺序转换：遇到 Tool Part 时写出该调用及其结果，再处理下一个 Part；只做目标协议要求的相邻内容封装。不再尝试恢复旧 Step 的批量工具调用分组，也不增加工具依赖图。这是本次明确接受的请求重建方式变化，需要用各 Provider 的工具请求构造用例验证；不能声称与旧请求逐字等价。
 
@@ -160,6 +166,7 @@ Running Message 可以同时有已确认前缀和临时尾部；不能由 Runnin
 - 模型重试、取消或失败时撤掉尚未确认的尾部，保留已确认前缀，并发布完整的 message_upsert。已执行过的外部工具副作用不能因此自动重放。
 - 客户端收到 message_upsert 后，以服务端给出的完整 parts 数组为准：缺失 Part 删除，保留 Part 按 ID 更新。不能只追加，也不能只合并已存在的 ID。
 - Snapshot 与 Change 共用同一顺序发布边界；旧连接的事件不得污染新 Snapshot。终结后忽略该执行的迟到流式事件。
+- 上游 EOF 的重试耗尽时保留现有 Truncated 行为：将最后一次尝试中可读的文本、思考和已闭合的私有块显式确认，再结束为 Truncated；未完成工具调用不执行、不提交。重试期间仍撤掉失败尝试的尾部。Truncated 是结束原因，不新增运行状态，也不自动暂停队列。
 - 崩溃后临时尾部自然丢弃，保留确认内容，Running 结束为 Interrupted。
 
 因此不需要逐 Part 的 streaming/confirmed 状态，也不需要额外公开确认水位。工具的 Preparing/Running 是内容反馈；进入持久历史的工具必须有完整调用及结果。确认、尾部撤销与 DOM 身份复用分别由 Store、Runtime 和客户端负责。
@@ -179,7 +186,7 @@ Running Message 可以同时有已确认前缀和临时尾部；不能由 Runnin
 
 私有 block 挂在其对应的 Reasoning 或其他 Part 上，按 Parts 顺序重建；只有私有载荷而没有可读文本时，保留不可见的 Reasoning Part。它没有 UI 操作，不生成空文本或操作栏。不再按模型响应分组保存。
 
-确认 Part 时一起保存私有载荷。失败尝试的私有数据随临时尾部一起丢弃。续接只使用 route/protocol/model 匹配且上下文前缀未改变的数据；摘要替换前缀后，旧前缀产生的续接数据全部失效。切模型或提供商时清除上下文中的旧续接数据，不能切回后自动复用。Copy/Fork 不复制私有载荷，只从可读历史重建上下文；不能用 Reasoning.text 伪造签名或加密块。正常重启可以使用匹配的已确认载荷，不能一概当临时缓存丢弃。
+确认 Part 时一起保存私有载荷。失败尝试的私有数据随临时尾部一起丢弃。续接只使用 route/protocol/model 匹配且上下文前缀未改变的数据；摘要替换前缀后，旧前缀产生的续接数据全部失效。切模型或提供商时清除上下文中的旧续接数据，不能切回后自动复用。Fork 不修改公共前缀上的私有载荷；新分支使用继承前缀时不带入其续接数据，只从可读历史重建上下文，新分支自产生的载荷正常使用。Copy 不复制私有载荷；不能用 Reasoning.text 伪造签名或加密块。正常重启可以使用匹配的已确认载荷，不能一概当临时缓存丢弃。
 
 ## 统计和状态渲染
 
@@ -231,27 +238,48 @@ Agent 不再引用 Turn 或 Entry：
 
 发送、回复、等待、取消、失败、消费和冷会话唤醒的行为不变。跨 Session 的 MessageRef 是历史引用；来源 Session 删除后仍能展示引用 ID，不能因外键级联而破坏目标会话。
 
-## Copy、Fork 和摘要
+## Fork、重新开始与撤回编辑
 
-Fork 只接受 Message 边界，不提供 Part 或旧 Output 边界参数。这是明确的能力取舍，不再为精确到执行中间的 Fork 增加字段。普通 Copy 仍复制全部持久历史、排队和撤回事实；来源有活动执行时返回 Busy，不复制临时尾部。
+Fork 是在当前会话的消息树上建立一个分支游标，不创建新 Session，不复制历史。保留最小 Branch：
 
-- 用户 Message 的“从这里分支”：复制该用户输入之前的完整历史，打开新 Session，把该输入恢复为可编辑草稿；点击发送后才执行。
-- assistant 的“重新生成”：复用同一个分支实现，复制其关联 user Message 之前的历史，把原用户输入（包含图片）作为新 Message 入队，然后执行。旧 Session 和原回答保留。
-- 重新生成按钮使用刷新图标，指向明确的 user Message；没有对应输入的 system/compaction Message 不提供此操作。重试请求复用同一个新 SessionId 和提交 MessageId，避免重复分支和重复入队。
-- 普通 Fork 不启用调度；重新生成包含用户明确发起的新提交，因此可以启用新 Session 的队列。
+    struct Branch {
+        id: BranchId,
+        session_id: SessionId,
+        fork_message_id: Option<MessageId>, // 公共前缀末端；空表示会话起点
+        head_message_id: Option<MessageId>, // 新分支开始时等于 fork_message_id
+    }
 
-复制过程中为每个 Message 和 Part 分配新 ID，并完整重映射 reply_to、source、消费关系、工具结果中的结构化消息引用和摘要覆盖范围。不能全局替换任意工具参数或正文中的 ID 字符串。引用没有被复制的 Message 时保留历史来源；不能留下指向不存在本地执行的 Claimed 关系。选取前缀时一并保留其中工具结果已消费的输入消息。
+同一个操作只用一个事务创建 Branch 并选择它；后续发送只向新分支追加消息。Branch 不保存执行生命周期、Parts、统计或副作用，不是新的 Turn。根分支的 fork_message_id 为空。
 
-摘要是 kind=compaction 的 system Message，或当前 assistant Message 中的 Summary Part。两者都必须记录 covered_through，确认后才能替换模型上下文前缀。浏览器历史不会因为摘要而删除原始 Message。
+历史操作共用“定位父消息 → fork → 可选入队”路径：
 
-Copy 保留完整 assistant Message 的实际结束结果、已确认 Parts 和统计。Fork 不从 assistant 中间截断，因此不新增 Truncated 路径；任何已取消或失败的 Message 仍按其实际结果复制。摘要只有在其插入点及覆盖前缀都位于复制范围内时才保留。
+- 从消息 M 分支：新 Branch 的 fork_message_id/head_message_id 都为 M；暂不调用模型。
+- assistant 重新生成/刷新：定位其触发 user U，从 U.parent_id 分出新 Branch，把 U 的原输入（含图片）作为新 user Message 入队。公共历史不复制，只创建本次重发的输入和回答。原回答仍在旧分支。
+- 已发送用户消息的撤回编辑：从 U.parent_id 分出新 Branch，原输入恢复为本地草稿；用户调整后再发送。旧 U、旧回答、旧工具副作用都保留，不删除或逆转历史。
+- 尚未领取的输入撤回：维持原有 Delivery::Withdrawn，只操作队列并恢复草稿，不必创建历史分支。
+
+Fork 的请求携带新 branch_id、选中分支的 expected_revision 和目标 MessageId；重复请求校验固定的分叉来源，不能重复创建分支或把正在使用的 head 重置回起点。重新开始的重发还携带固定的新 input_message_id，以一个事务完成分支建立和入队；重复确认不重新启用队列。
+
+分叉目标必须在原选中路径上，不能跨 Session。空起点、没有回答的 user、取消/失败的 assistant 都能作为合法的 Message 边界；不支持 Part Fork。切换或建立分支前先取消并等待同 Session 的活动执行结束，保留已确认内容、释放预留，再用事务切换。Runtime 在开始取消前校验 expected_revision，并在收尾期间阻止该 Session 的新提交、切分支和配置修改；取消确认引起的内部 revision 增加由该操作承接，最终 Store CAS 使用收尾后的 revision，不能拿取消前的旧值必然冲突，也不能无条件刷新版本掩盖外部修改。迟到的结束事件必须按实际 branch_id 归属收尾，不能推进或唤醒新分支。单个 Session 仍最多一个活动执行。
+
+查看其他分支时读取不启动执行；显式切换到另一个分支也保持 Paused，继续或新提交才启用。旧分支的待执行输入保留在旧队列，切回后可继续；不会被改接到新分支。CLI 新会话使用根分支，已有会话默认使用当前选中分支，Agent 权限仍属于 Session，不从 Branch 推导。
+
+统计按实际 assistant Message 记账一次；Fork 不重复记账公共前缀，Session 总用量包含所有分支实际执行的用量。当前分支用量由其路径聚合，不能将两者混成一个数字。
+
+“复制会话”是单独的产品操作，仍可生成独立 Session 并复制数据；Fork/重新开始/撤回编辑绝不调用 Copy 的实现。删除 Session 删除其全部分支和自有消息；本阶段不提供会误删公共前缀的分支物理删除。
+
+## 摘要与上下文
+
+上下文只来自 selected Branch 的 parent 路径，绝不按 Session 全局插入顺序扫描消息。Summary.covered_through 改用 MessageId，并校验它是该路径上已确认的祖先边界；Part 仍不提供中间覆盖边界。
+
+手动压缩追加 system Message，自动压缩可以确认当前 assistant 的 Summary Part。选取路径上最近的适用摘要及覆盖点之后的原始消息，确认摘要后才能替换模型上下文。共享前缀上的摘要可继承，其他分支新生成的摘要不可见。分叉到摘要之前自然不会选到该摘要；原路径不会因此改变。
 
 ## SQLite 设计
 
 消息相关表只有一套事实源；项目、设置等无关表保持原职责：
 
     messages(
-      id, session_id, role, kind, history_seq, reply_to, source,
+      id, session_id, branch_id, parent_id, depth, role, kind, reply_to, source,
       queue_order, delivery_kind, delivery_by, delivery_at,
       execution_kind, started_at, finished_at, result, usage,
       created_at
@@ -259,7 +287,10 @@ Copy 保留完整 assistant Message 的实际结束结果、已确认 Parts 和�
     message_parts(
       id, message_id, position, kind, payload, provider, covered_through
     )
-    sessions(...)
+    branches(id, session_id, fork_message_id, head_message_id, next_queue, request)
+    sessions(..., selected_branch_id)
+
+next_queue 和 request 仅为 Store 的分配计数及幂等请求指纹，不进入 Branch DTO。request 区分普通 Fork、重新生成（原 assistant + 新输入 ID）和撤回编辑（原 user），避免同一个 branch_id 被另一种操作误用。
 
 position 只用于数据库恢复数组顺序，不进入核心 Part 或公开 DTO，不承载响应分组、执行阶段或 Fork 边界。provider 只供内部载荷读写，查询公开 DTO 时不读取它。实现可以把 Delivery 和 Execution 拆成内部列或约束表，但协议和核心仍只暴露一个 Message。不要保留 turns、entries、previews 三套并行事实源，也不要把所有 Parts 塞进一个可整体替换的 JSON 字段。
 
@@ -267,11 +298,31 @@ position 只用于数据库恢复数组顺序，不进入核心 Part 或公开 D
 
 - 每个 Session 最多一个 Execution::Running 的 assistant 或 compaction Message。
 - Part(message_id, position) 和 PartId 唯一。
-- history_seq、queue_order、时间和用量单调。
+- 历史 parent 一经确认不可修改；depth=parent.depth+1，父消息已存在且属于同 Session，新消息 ID 不得等于父 ID，因此不能成环。
+- queue_order 在同分支唯一且不可变，时间和用量单调。
 - Claimed、Consumed 的引用目标存在且不可跨 Session 误用。
 - 终结 Message 不再接受 Part 或用量写入。
 
 启动时把所有 Running Message 一次性改为 Interrupted；不恢复模型调用，也不重放外部工具副作用。删除 Session 时先取消并等待 ActiveExecution，再原子删除消息和 Parts；其他 Session 的历史 MessageRef 保留为不可执行引用。
+
+## 查询与写入性能
+
+只维护邻接表及必要索引，不建立全量祖先闭包表、不复制公共前缀、不因 Fork 更新祖先计数。一次分支创建只新增一个 Branch、更新 Session 选择游标；额外成本与历史长度无关。取消等待与权限/目标路径校验单独计入耗时，不把整个操作虚称 O(1)。
+
+必要索引：
+
+- messages(id) 主键：沿 parent 向上每一步索引查找。
+- messages(session_id, parent_id, id)：查询某个消息的直接后继/分支选择，不扫描整树。
+- messages(branch_id, queue_order) WHERE delivery_kind='queued'：分支队头读取和计数。
+- branches(session_id, id)：分支列表与归属验证。
+- message_parts(message_id, position)：批量装配顺序 Parts；kind='summary' 的部分索引支持摘要定位。
+- messages(session_id) WHERE execution_kind='running' 唯一：跨分支仍限制同 Session 一个活动执行。
+
+读取路径用 WITH RECURSIVE 从 Branch.head 沿主键/parent 回溯，结束于根或指定已知祖先；只能访问选中路径。普通页面重连完整恢复当前路径需要 O(当前路径长度+实际内容量)，与未选中分支数无关。浏览历史窗口可以从已知锚点向父节点继续读取；不使用 OFFSET 扫描，不强制每次从最远祖先遍历全树。完整订阅数据仍保留，DOM 窗口不等于服务端丢弃历史。
+
+祖先定位先用 Session 归属和 depth 排除不可能目标，再从 head 回溯到目标 depth 验证，复杂度与两点距离有关；不能只比较 depth 就认定祖先。模型上下文从 head 回溯，在最近有效 Summary 的覆盖边界停止；不读取别的分支，也不加载摘要前的图片或工具正文。先批量拿路径 headers，再批量拿所需 Parts，禁止按消息逐条发 SQL 造成 N+1。
+
+性能验证使用独立 SQLite fixture：长单链、深处分叉、大量兄弟分支、图片和排队消息。用 EXPLAIN QUERY PLAN 验证主键、parent、队列和 Part 索引；记录读取路径行数、Parts 行数、SQL 次数及耗时。重点验证固定路径长度时，新增无关分支不会增加路径读取数量；重复 Fork 不新增公共前缀数据。计时只报告实测环境结果，不承诺凭空的固定毫秒目标。
 
 ## Runtime 和协议
 
@@ -279,6 +330,7 @@ Runtime 只维护：
 
     struct ActiveExecution {
         message_id: MessageId,
+        branch_id: BranchId,
         cancel: CancellationToken,
         model: ModelClient,
         temporary_parts: Vec<Part>,
@@ -287,22 +339,24 @@ Runtime 只维护：
 执行循环只有一条主路径：
 
     领取 user Message
-    → 创建 assistant Message(Execution::Running)
+    → 接入 user，创建 assistant Message(Execution::Running)，推进所属 Branch.head
     → 准备上下文
     → 请求模型
     → 确认 Text/Reasoning 或 Tool Part
     → 继续下一轮或结束 Execution
 
-取消只触发 token；当前模型或工具退出后统一写入 Finished { result: Cancelled }，然后唤醒同一 SessionQueue。stop 禁止新的领取并取消现有执行，resume 重新启用调度；Pending user Message 不丢失。cancel 和 stop 不能共用前端入口或后端命令。
+取消只触发 token；当前模型或工具退出后统一写入 Finished { result: Cancelled }，然后唤醒同一 BranchQueue。stop 禁止新的领取并取消现有执行，resume 重新启用调度；Pending user Message 不丢失。cancel 和 stop 不能共用前端入口或后端命令。
 
-Snapshot 直接返回 messages；消息 Change 只保留 message_upsert 和 message_delete，不设计 Part delta 协议。message_upsert 携带该 Message 的完整当前状态，流式期间按现有批处理节奏合并发布；无需重发整个会话。已存在的项目、Session 元数据与删除通知继续保留。完整 Snapshot 永远可以恢复客户端，不依赖之前收到的流式事件，也不改变服务端调度状态。
+Snapshot 返回选中分支的完整路径 messages、分支游标和当前队列；消息 Change 只保留 message_upsert 和 message_delete，不设计 Part delta 协议。message_upsert 携带该 Message 的完整当前状态，流式期间按现有批处理节奏合并发布；无需重发整个会话。已存在的项目、Session 元数据与删除通知继续保留。完整 Snapshot 永远可以恢复客户端，不依赖之前收到的流式事件，也不改变服务端调度状态。
 
 请求边界同步改为：
 
-- session/send { message_id, parts, in_reply_to }
+- session/send { branch_id, message_id, parts, in_reply_to }
 - session/cancel { message_id }
-- fork { message_id }
-- regenerate { assistant_message_id, destination_session_id, input_message_id }
+- fork { session_id, branch_id, after_message_id, expected_revision }
+- regenerate { assistant_message_id, branch_id, input_message_id, expected_revision }
+- edit { user_message_id, branch_id, expected_revision }：分叉并返回原输入，恢复草稿
+- branch/select { branch_id, expected_revision }：切换并暂停，不启动执行；目标已选中时幂等确认，不打断现有执行
 - Agent 工具参数使用 MessageRef
 
 本次不提供旧数据库、旧协议的兼容层；新版本只使用新 schema 和 DTO。遇到旧 schema 明确拒绝打开，要求使用新的 data-dir；不自动删除或覆盖原数据库。协议文档、CLI 和前端在最终交付中一起切换，不保留长期双写或双读。
@@ -316,16 +370,16 @@ Snapshot 直接返回 messages；消息 Change 只保留 message_upsert 和 mess
 3. 重写 Store：领取、提交、取消、恢复、消费和用量确认全部以 MessageId/PartId 为参数，并删除 Turn/Entry 查询。
 4. 重写 Runtime/Engine/Committer/ToolContext/Reservation，保留一个 ActiveExecution，所有提交保持原子事务。
 5. 重写 Web DTO、RPC 协议和前端 Store；客户端只维护 Map<MessageId, Message>，组件直接渲染 Message。
-6. 实现 Message 级 Copy/Fork 和重新生成，切换 CLI、Provider 和 Agent 上下文，并更新协作文档；图片 Composer 单独验收。
+6. 实现消息树 Fork、重新生成和撤回编辑，并保持 Copy 为独立功能，切换 CLI、Provider 和 Agent 上下文，并更新协作文档；图片 Composer 单独验收。
 7. 删除旧类型、旧事件和查询分支，运行完整测试与 Web 回归；最终使用新 data-dir 启动验收，再整体交付。
 
-重构期间不新增通用事件回放、JSON Patch、Operation、Run、InteractionView 或消息总线。每个抽象都必须直接解决当前的持久化、调度、协作或渲染问题。
+重构期间不新增通用事件回放、JSON Patch、Operation、Run、InteractionView 或消息总线；Branch 仅承担已有消息树的游标与队列作用域。每个抽象都必须直接解决当前的持久化、调度、协作或渲染问题。
 
 ## 不变量和验收
 
 - 同一个 user MessageId 重试只确认同一提交；内容变化返回冲突。
 - user Message 在领取前没有 assistant Message；领取与创建 assistant 是一个事务。
-- 用户和 Agent Message 共用同一 SessionQueue；没有第二条 Agent 队列。
+- 用户和 Agent Message 共用目标分支的 FIFO；没有第二条 Agent 队列，旧分支排队输入不会流入新分支。
 - cancel 当前 assistant 后，FIFO 中下一条消息自动执行；stop 后队列保持暂停，resume 后继续。
 - Failed/Interrupted 后后续输入保留排队；读取、订阅和重连不恢复调度，重启后 QueueMode 为 Paused。
 - 一个 Session 同时最多一个 Running assistant/compaction Message。
@@ -337,11 +391,30 @@ Snapshot 直接返回 messages；消息 Change 只保留 message_upsert 和 mess
 - 摘要、切模型和 Copy/Fork 正确失效私有 continuation；恢复匹配的正常历史时不丢失已确认载荷。
 - Agent 发送、等待、回复、消费、取消释放和冷会话恢复保持现有语义。
 - Copy/Fork、删除、重连、启动恢复和失败不会丢失消息、图片或历史引用。
-- Fork 只有 Message 边界；重新生成复用分支流程，保留原会话，不提供 Part Fork。
+- Fork 只新增 Branch 游标、不复制消息；重新开始/撤回编辑共用它，历史与原工具副作用保持。
+- 分支隔离、并发切换冲突、重复请求、迟到提交、摘要归属和查询计划都有回归测试。
 - 图片选择、粘贴、拖拽、Provider 转换和不支持错误均可见且不丢数据。
 - cargo test --workspace
 - cargo fmt --all -- --check
 - cargo clippy --workspace --all-targets -- -D warnings
 - Web typecheck、构建、消息渲染、队列、稳定 DOM、图片和协作回归测试。
 
-这份设计的边界很窄：Message 是历史身份，Part 是内容，Delivery 是输入投递事实，Execution 是 assistant 的运行结果，ActiveExecution 是运行时句柄。除此之外不再引入一层代表“这次交互”的对象。
+这份设计的边界很窄：Message + parent 是历史，Part 是内容，Branch 是路径游标及队列作用域，Delivery 是投递事实，Execution 是 assistant 的运行结果，ActiveExecution 是运行时句柄。前端仍只按消息平铺渲染。
+
+## 实施进度（2026-10-19）
+
+- 基线已提交为 `673fdf4`，现有 Runtime、Web 功能和取消后继续队列的修复保留。
+- 已增加目标 Message / Part / Branch 核心类型及状态转换测试；Message 用 parent_id 连接历史，Part 没有顺序字段，queue_order 在领取、消费或撤回后不变。
+- 新消息树 SQL 和事务已在独立临时库实现并验证：Fork 共享前缀、分支队列隔离、领取、确认及消费原子性、取消结果、恢复中断、重新生成与撤回编辑、请求幂等、版本冲突、摘要路径、图片 BLOB 和会话级联删除。
+- 新 Store 目前通过 `storage::messages` 的测试模块编译，不接管当前 Runtime 或业务数据库。它是整体切换前的准备代码，不是已上线功能；Engine / Runtime / 协作引用 / Provider 转换 / DTO / 前端的替换仍待完成。
+- 全量测试发现并修复旧 Store 的关库竞态：子进程在 fork 到 exec 之间继承文件描述符时，仅关闭父进程描述符不能立即释放目录锁。现在先关 SQLite，再显式解锁，最后确认关闭；有确定性回归用例。
+
+已执行的 release 性能 fixture 使用 SQLite 内存数据库：当前路径 2,002 条 Message、2,001 个 Part、一张 1 MiB 图片。先创建 2,000 个空分支，确认 Message / Part / 图片存储量完全不变；再加入 1,000 个带新输出及排队输入的兄弟分支，总分支数为 3,002。
+
+读取同一条路径前后均为 **3 条 SQL、4,004 行结果、0 次 full-scan step**；本机一次实测完整读取约 **15.5 ms / 15.0 ms**，创建前述 2,000 个空分支约 **122 ms**。SQL VM step 为 214,244 / 214,245，随索引规模出现微小差异；不把固定路径的读取行数误说成索引查找绝对零成本。该结果不代表文件数据库的磁盘同步耗时，也不代表完整 Runtime 的请求延迟。
+
+复现命令：
+
+    cargo test -p ash-app --release storage::messages::tests::unrelated_branches_do_not_increase_path_reads_or_copy_large_images --lib -- --ignored --nocapture
+
+当前验证通过：`cargo test --workspace`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、Web typecheck / build。后续整体切换后仍需补全新协议与浏览器行为验收，不能以这批独立 Store 测试替代。

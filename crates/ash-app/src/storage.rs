@@ -1,3 +1,7 @@
+// The new schema is exercised independently until the Runtime/DTO atomic cutover.
+#[cfg(test)]
+mod messages;
+
 use crate::{ForkPoint, Origin, Project, Session};
 use ash_core::{
     AppError, AshError, Entry, EntryBody, EntryId, HistorySeq, Input, InputProcessing, InputSource,

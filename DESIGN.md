@@ -4,6 +4,10 @@ Status: implemented and validated locally on 2026-10-16, including Copy/Fork, co
 subscriptions and removal of Undo. [todo.md](todo.md) records acceptance coverage.
 This is a breaking schema/API replacement; see [MIGRATING.md](MIGRATING.md).
 
+The Message/Part replacement and shared message-tree Fork are being implemented in
+[todo2.md](todo2.md). The runtime described below remains active until that atomic cutover;
+the new storage is currently exercised in isolated fixtures.
+
 Ash has one execution host per data directory. SQLite owns durable facts; one private Runtime
 orders business changes. A Session has no resident actor. An Agent and its model context exist
 while a Turn runs. Web and CLI use App; a future TUI is a normal RPC client.

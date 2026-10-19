@@ -1,3 +1,5 @@
+mod message;
+pub use message::*;
 mod domain;
 pub use domain::*;
 mod conversation;

@@ -1,0 +1,112 @@
+CREATE TABLE branches (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    fork_message_id TEXT,
+    head_message_id TEXT,
+    request TEXT NOT NULL,
+    next_queue INTEGER NOT NULL DEFAULT 1 CHECK(next_queue>0),
+    UNIQUE(id,session_id),
+    FOREIGN KEY(fork_message_id,session_id) REFERENCES messages(id,session_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY(head_message_id,session_id) REFERENCES messages(id,session_id)
+        DEFERRABLE INITIALLY DEFERRED
+);
+CREATE INDEX branches_session ON branches(session_id,id);
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    branch_id TEXT NOT NULL,
+    parent_id TEXT,
+    depth INTEGER CHECK(depth>=0),
+    role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+    kind TEXT NOT NULL CHECK(kind IN ('normal','compaction')),
+    reply_to TEXT,
+    source TEXT,
+    queue_order INTEGER CHECK(queue_order>0),
+    delivery_kind TEXT CHECK(delivery_kind IN ('queued','claimed','consumed','withdrawn')),
+    delivery_by TEXT,
+    delivery_part TEXT,
+    delivery_at TEXT,
+    execution_kind TEXT CHECK(execution_kind IN ('running','finished')),
+    started_at TEXT,
+    finished_at TEXT,
+    result TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens>=0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens>=0),
+    generation_ms INTEGER NOT NULL DEFAULT 0 CHECK(generation_ms>=0),
+    created_at TEXT NOT NULL,
+    UNIQUE(id,session_id),
+    UNIQUE(branch_id,queue_order),
+    FOREIGN KEY(branch_id,session_id) REFERENCES branches(id,session_id),
+    FOREIGN KEY(parent_id,session_id) REFERENCES messages(id,session_id),
+    FOREIGN KEY(delivery_by,session_id) REFERENCES messages(id,session_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    CHECK(parent_id IS NULL OR parent_id!=id),
+    CHECK((depth IS NULL AND parent_id IS NULL) OR depth IS NOT NULL),
+    CHECK((role='user' AND kind='normal' AND queue_order IS NOT NULL
+            AND delivery_kind IS NOT NULL AND execution_kind IS NULL)
+        OR (role='assistant' AND queue_order IS NULL AND delivery_kind IS NULL
+            AND execution_kind IS NOT NULL AND depth IS NOT NULL)
+        OR (role='system' AND kind='compaction' AND queue_order IS NULL
+            AND delivery_kind IS NULL AND execution_kind IS NOT NULL AND depth IS NOT NULL)),
+    CHECK((delivery_kind IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NULL)
+        OR (delivery_kind IS 'queued' AND depth IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NULL)
+        OR (delivery_kind IS 'claimed' AND depth IS NOT NULL AND delivery_by IS NOT NULL AND delivery_part IS NULL AND delivery_at IS NULL)
+        OR (delivery_kind IS 'consumed' AND depth IS NULL AND source IS NOT NULL AND delivery_by IS NOT NULL AND delivery_part IS NOT NULL AND delivery_at IS NULL)
+        OR (delivery_kind IS 'withdrawn' AND depth IS NULL AND source IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NOT NULL)),
+    CHECK((execution_kind IS NULL AND started_at IS NULL AND finished_at IS NULL AND result IS NULL
+            AND input_tokens=0 AND output_tokens=0 AND generation_ms=0)
+        OR (execution_kind IS 'running' AND started_at IS NOT NULL AND finished_at IS NULL AND result IS NULL)
+        OR (execution_kind IS 'finished' AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at>=started_at AND result IS NOT NULL))
+);
+CREATE INDEX messages_children ON messages(session_id,parent_id,id);
+CREATE INDEX messages_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued';
+CREATE UNIQUE INDEX messages_active ON messages(session_id) WHERE execution_kind='running';
+CREATE INDEX messages_source ON messages(json_extract(source,'$.message_id'),branch_id,queue_order)
+    WHERE source IS NOT NULL;
+CREATE TABLE message_parts (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK(position>=0),
+    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary')),
+    payload TEXT NOT NULL,
+    image BLOB,
+    provider TEXT,
+    covered_through TEXT REFERENCES messages(id),
+    UNIQUE(message_id,position),
+    CHECK((kind='image')=(image IS NOT NULL)),
+    CHECK((kind='summary')=(covered_through IS NOT NULL))
+);
+CREATE INDEX message_summaries ON message_parts(message_id,position) WHERE kind='summary';
+CREATE TRIGGER message_parent_insert BEFORE INSERT ON messages WHEN NEW.depth IS NOT NULL BEGIN
+    SELECT CASE WHEN NOT (
+        (NEW.parent_id IS NULL AND NEW.depth=0)
+        OR EXISTS(SELECT 1 FROM messages p WHERE p.id=NEW.parent_id
+            AND p.session_id=NEW.session_id AND p.depth=NEW.depth-1)
+    ) THEN RAISE(ABORT,'invalid message parent') END;
+END;
+CREATE TRIGGER message_parent_update BEFORE UPDATE OF parent_id,depth ON messages BEGIN
+    SELECT CASE WHEN (OLD.depth IS NOT NULL AND
+        (NEW.parent_id IS NOT OLD.parent_id OR NEW.depth IS NOT OLD.depth))
+        OR (NEW.depth IS NOT NULL AND NOT (
+            (NEW.parent_id IS NULL AND NEW.depth=0)
+            OR EXISTS(SELECT 1 FROM messages p WHERE p.id=NEW.parent_id
+                AND p.session_id=NEW.session_id AND p.depth=NEW.depth-1)
+        )) THEN RAISE(ABORT,'immutable or invalid message parent') END;
+END;
+CREATE TRIGGER message_identity_update BEFORE UPDATE ON messages BEGIN
+    SELECT CASE WHEN NEW.id!=OLD.id OR NEW.session_id!=OLD.session_id OR NEW.branch_id!=OLD.branch_id
+        OR NEW.role!=OLD.role OR NEW.kind!=OLD.kind OR NEW.created_at!=OLD.created_at
+        OR NEW.queue_order IS NOT OLD.queue_order OR NEW.reply_to IS NOT OLD.reply_to OR NEW.source IS NOT OLD.source
+        OR OLD.execution_kind IS 'finished'
+        OR NEW.input_tokens<OLD.input_tokens OR NEW.output_tokens<OLD.output_tokens OR NEW.generation_ms<OLD.generation_ms
+        THEN RAISE(ABORT,'immutable message or decreasing usage') END;
+END;
+CREATE TRIGGER message_part_insert BEFORE INSERT ON message_parts BEGIN
+    SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=NEW.message_id
+        AND (m.execution_kind IS 'running' OR (m.role='user' AND m.delivery_kind IS 'queued')))
+        THEN RAISE(ABORT,'message does not accept parts') END;
+END;
+CREATE TRIGGER message_part_update BEFORE UPDATE ON message_parts BEGIN
+    SELECT RAISE(ABORT,'confirmed parts are immutable');
+END;
