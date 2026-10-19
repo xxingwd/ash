@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use ash_core::{Item, ProtocolError, Step, StopReason};
+use ash_core::{Item, ProtocolError, StopReason, ToolCall};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use crate::{
-    content_value, context_turns, image_data_url,
+    content_value, context_messages, image_data_url,
     pending_calls::{usage_event, PendingCall},
-    sse, text_tool_result,
+    sse,
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
@@ -18,11 +19,9 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     if let Some(summary) = req.context.summary() {
         messages.push(json!({"role": "assistant", "content": summary}));
     }
-    for (input, steps) in context_turns(req.context) {
+    for (input, items) in context_messages(req.context) {
         messages.push(json!({"role": "user", "content": chat_content(&input.content)}));
-        for step in steps {
-            push_step(&mut messages, step);
-        }
+        push_items(&mut messages, items);
     }
 
     let tools: Vec<Value> = req
@@ -55,72 +54,48 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     body
 }
 
-fn push_step(messages: &mut Vec<Value>, step: &Step) {
+fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>]) {
     let mut text = String::new();
     let mut reasoning = String::new();
-    let mut calls = Vec::new();
-    for item in &step.items {
-        match item {
-            Item::Continuation(_) => {}
+    for item in items {
+        match item.as_ref() {
             Item::Text(value) => text.push_str(value),
             Item::Thought { text: value, .. } => reasoning.push_str(value),
-            Item::ToolCall(call) => calls.push(json!({
-                "id": call.id.as_str(),
-                "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments.to_string()},
-            })),
+            Item::Continuation(_) => {}
+            Item::ToolCall(call) => {
+                push_assistant(messages, &mut text, &mut reasoning, Some(call));
+                let (output, attachments) = crate::split_tool_output(call);
+                messages.push(json!({
+                    "role": "tool", "tool_call_id": call.id.as_str(), "content": output,
+                }));
+                if !attachments.is_empty() {
+                    messages.push(json!({"role": "user", "content": chat_content(&attachments)}));
+                }
+            }
         }
     }
-    let mut assistant = json!({"role": "assistant", "content": text});
-    if !reasoning.is_empty() {
-        assistant["reasoning_content"] = json!(reasoning);
-    }
-    if !calls.is_empty() {
-        assistant["tool_calls"] = json!(calls);
-    }
-    if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
-        messages.push(assistant);
-    }
-
-    let mut attachments = Vec::new();
-    for call in step.tool_calls() {
-        let (output, is_error) = match &call.result {
-            Ok(output) => {
-                let (text, content) = crate::split_tool_output(output, &call.id);
-                attachments.extend(content);
-                (text, false)
-            }
-            Err(error) => (error.clone(), true),
-        };
-        messages.push(json!({
-            "role": "tool",
-            "tool_call_id": call.id.as_str(),
-            "content": text_tool_result(&output, is_error),
-        }));
-    }
-    if !attachments.is_empty() {
-        messages.push(json!({
-            "role": "user",
-            "content": chat_attachments(&attachments.iter().collect::<Vec<_>>()),
-        }));
-    }
+    push_assistant(messages, &mut text, &mut reasoning, None);
 }
-
-fn chat_attachments(contents: &[&ash_core::Content]) -> Value {
-    Value::Array(
-        contents
-            .iter()
-            .map(|content| match content {
-                ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
-                ash_core::Content::Image { media_type, data } => json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": image_data_url(media_type, data),
-                    }
-                }),
-            })
-            .collect(),
-    )
+fn push_assistant(
+    messages: &mut Vec<Value>,
+    text: &mut String,
+    reasoning: &mut String,
+    call: Option<&ToolCall>,
+) {
+    if text.is_empty() && reasoning.is_empty() && call.is_none() {
+        return;
+    }
+    let mut assistant = json!({"role": "assistant", "content": std::mem::take(text)});
+    if !reasoning.is_empty() {
+        assistant["reasoning_content"] = json!(std::mem::take(reasoning));
+    }
+    if let Some(call) = call {
+        assistant["tool_calls"] = json!([{
+            "id": call.id.as_str(), "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments.to_string()},
+        }]);
+    }
+    messages.push(assistant);
 }
 
 fn chat_content(contents: &[ash_core::Content]) -> Value {
@@ -409,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_tool_images_after_all_chat_completion_tool_results() {
+    fn sends_tool_image_after_its_chat_completion_result() {
         let request = test_support::request(vec![
             test_support::tool_result("first", Ok(test_support::output("first", Vec::new()))),
             test_support::tool_result(
@@ -427,14 +402,15 @@ mod tests {
         let body = build_request(request.view());
 
         assert_eq!(body["messages"][2]["role"], "tool");
-        assert_eq!(body["messages"][3]["role"], "tool");
-        assert_eq!(body["messages"][4]["role"], "user");
-        assert!(body["messages"][4]["content"][0]["text"]
+        assert_eq!(body["messages"][3]["tool_calls"][0]["id"], "second");
+        assert_eq!(body["messages"][4]["role"], "tool");
+        assert_eq!(body["messages"][5]["role"], "user");
+        assert!(body["messages"][5]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("second"));
         assert_eq!(
-            body["messages"][4]["content"][1]["image_url"]["url"],
+            body["messages"][5]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AQID"
         );
     }

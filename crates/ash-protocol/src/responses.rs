@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ash_core::{Item, ProtocolError, Step, StopReason};
+use ash_core::{Item, ProtocolError, StopReason};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use crate::{
-    content_value, context_turns, image_data_url,
+    content_value, context_messages, image_data_url,
     pending_calls::{usage_event, PendingCall},
-    sse, text_tool_result,
+    sse,
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
@@ -15,14 +16,12 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     if let Some(summary) = req.context.summary() {
         input.push(json!({"role": "assistant", "content": summary}));
     }
-    for (turn_input, steps) in context_turns(req.context) {
+    for (message_input, items) in context_messages(req.context) {
         input.push(json!({
             "role": "user",
-            "content": responses_content(&turn_input.content),
+            "content": responses_content(&message_input.content),
         }));
-        for step in steps {
-            push_step(&mut input, step, req.model.as_str());
-        }
+        push_items(&mut input, items, req.model.as_str());
     }
 
     let tools: Vec<Value> = req
@@ -57,65 +56,39 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     body
 }
 
-fn push_step(input: &mut Vec<Value>, step: &Step, model: &str) {
+fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
     let mut text = String::new();
-    for item in &step.items {
-        if let Item::Text(value) = item {
+    for item in items {
+        if let Item::Text(value) = item.as_ref() {
             text.push_str(value);
             continue;
         }
         if !text.is_empty() {
             input.push(json!({"role": "assistant", "content": std::mem::take(&mut text)}));
         }
-        match item {
-            Item::Continuation(data) if data.protocol == "responses" && data.model == model => input.push(data.data.clone()),
-            Item::ToolCall(call) => input.push(json!({"type": "function_call", "call_id": call.id.as_str(), "name": call.name, "arguments": call.arguments.to_string()})),
-            Item::Text(_) | Item::Thought { .. } | Item::Continuation(_) => {},
+        match item.as_ref() {
+            Item::Continuation(data) if data.protocol == "responses" && data.model == model => {
+                input.push(data.data.clone())
+            }
+            Item::ToolCall(call) => {
+                input.push(json!({
+                    "type": "function_call", "call_id": call.id.as_str(),
+                    "name": call.name, "arguments": call.arguments.to_string(),
+                }));
+                let (output, attachments) = crate::split_tool_output(call);
+                input.push(json!({
+                    "type": "function_call_output", "call_id": call.id.as_str(), "output": output,
+                }));
+                if !attachments.is_empty() {
+                    input.push(json!({"role": "user", "content": responses_content(&attachments)}));
+                }
+            }
+            Item::Text(_) | Item::Thought { .. } | Item::Continuation(_) => {}
         }
     }
     if !text.is_empty() {
         input.push(json!({"role": "assistant", "content": text}));
     }
-
-    let mut attachments = Vec::new();
-    for call in step.tool_calls() {
-        let (output, is_error) = match &call.result {
-            Ok(output) => {
-                let (text, content) = crate::split_tool_output(output, &call.id);
-                attachments.extend(content);
-                (text, false)
-            }
-            Err(error) => (error.clone(), true),
-        };
-        input.push(json!({
-            "type": "function_call_output",
-            "call_id": call.id.as_str(),
-            "output": text_tool_result(&output, is_error),
-        }));
-    }
-    if !attachments.is_empty() {
-        input.push(json!({
-            "role": "user",
-            "content": responses_attachments(&attachments.iter().collect::<Vec<_>>()),
-        }));
-    }
-}
-
-fn responses_attachments(contents: &[&ash_core::Content]) -> Value {
-    Value::Array(
-        contents
-            .iter()
-            .map(|content| match content {
-                ash_core::Content::Text(text) => {
-                    json!({"type": "input_text", "text": text})
-                }
-                ash_core::Content::Image { media_type, data } => json!({
-                    "type": "input_image",
-                    "image_url": image_data_url(media_type, data),
-                }),
-            })
-            .collect(),
-    )
 }
 
 fn responses_content(contents: &[ash_core::Content]) -> Value {
@@ -875,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_tool_images_after_all_response_function_outputs() {
+    fn sends_tool_image_after_its_function_output() {
         let request = test_support::request(vec![
             test_support::tool_result("first", Ok(test_support::output("first", Vec::new()))),
             test_support::tool_result(
@@ -892,7 +865,8 @@ mod tests {
 
         let body = build_request(request.view());
 
-        assert_eq!(body["input"][3]["type"], "function_call_output");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["input"][3]["type"], "function_call");
         assert_eq!(body["input"][4]["type"], "function_call_output");
         assert_eq!(body["input"][5]["role"], "user");
         assert_eq!(

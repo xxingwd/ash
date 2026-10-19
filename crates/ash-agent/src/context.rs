@@ -1,4 +1,4 @@
-use ash_core::{Content, Input, Item, ModelContext, Step, ToolDefinition};
+use ash_core::{Content, Input, Item, ModelContext, ToolDefinition};
 use std::sync::Arc;
 
 use crate::agent::COMPACTION_TRIGGER_PERCENT;
@@ -31,19 +31,19 @@ pub fn estimate_request_tokens(
         .saturating_add(context_bytes(context))
         .saturating_add(tool_bytes)
         .div_ceil(BYTES_PER_TOKEN)
-        .saturating_add(context.turns().len().saturating_mul(MESSAGE_OVERHEAD))
+        .saturating_add(context.history().len().saturating_mul(MESSAGE_OVERHEAD))
         .saturating_add(usize::from(context.current().is_some()) * MESSAGE_OVERHEAD)
 }
 
 pub(crate) fn context_bytes(context: &ModelContext) -> usize {
     context
-        .turns()
+        .history()
         .iter()
-        .map(|(input, steps)| input_bytes(input).saturating_add(steps_bytes(steps)))
+        .map(|(input, items)| input_bytes(input).saturating_add(items_bytes(items)))
         .chain(
             context
                 .current()
-                .map(|(input, steps)| input_bytes(input).saturating_add(steps_bytes(steps))),
+                .map(|(input, items)| input_bytes(input).saturating_add(items_bytes(items))),
         )
         .fold(0, usize::saturating_add)
         .saturating_add(context.summary().map_or(0, str::len))
@@ -72,11 +72,10 @@ fn content_bytes(content: &Content) -> usize {
     }
 }
 
-fn steps_bytes(steps: &[Arc<Step>]) -> usize {
-    steps
+fn items_bytes(items: &[Arc<Item>]) -> usize {
+    items
         .iter()
-        .flat_map(|step| &step.items)
-        .map(|item| match item {
+        .map(|item| match item.as_ref() {
             Item::Continuation(data) => data.data.to_string().len(),
             Item::Text(text) | Item::Thought { text, .. } => text.len(),
             Item::ToolCall(call) => {

@@ -665,7 +665,11 @@ struct Collaborative {
 impl ModelClient for Collaborative {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let (input, steps) = request.context.current().unwrap();
+        let (input, items) = request.context.current().unwrap();
+        let calls = items
+            .iter()
+            .filter_map(|item| item.tool_call())
+            .collect::<Vec<_>>();
         let text = input.text();
         let tool = |name: &str, args: serde_json::Value| ModelEvent::ToolCall {
             id: ash_core::ToolCallId::new(),
@@ -684,7 +688,7 @@ impl ModelClient for Collaborative {
                 .as_deref()
                 .unwrap()
                 .contains(&self.parent.lock().unwrap().unwrap().to_string()));
-            if steps.is_empty() {
+            if calls.is_empty() {
                 tool(
                     "message",
                     serde_json::json!({ "session_id":*self.parent.lock().unwrap(),"message":"child reply"}),
@@ -692,7 +696,7 @@ impl ModelClient for Collaborative {
             } else {
                 ModelEvent::Text("child done".into())
             }
-        } else if steps.is_empty() {
+        } else if calls.is_empty() {
             *self.parent.lock().unwrap() = request.session_id;
             events.push(tool(
                 "agent",
@@ -702,9 +706,9 @@ impl ModelClient for Collaborative {
                 "agent",
                 serde_json::json!({ "message":"child-work","profile":"review"}),
             )
-        } else if steps.len() == 1 {
-            let children = steps[0]
-                .tool_calls()
+        } else if calls.iter().all(|call| call.name == "agent") {
+            let children = calls
+                .iter()
                 .map(|call| {
                     let output = call.result.as_ref().unwrap();
                     let spawned: serde_json::Value = serde_json::from_str(&output.text).unwrap();
@@ -720,12 +724,17 @@ impl ModelClient for Collaborative {
                 tool("wait_agent", serde_json::json!({"session_ids":children}))
             }
         } else if text == "remove child" {
-            assert!(steps[1].tool_calls().all(|call| call.result.is_ok()));
+            assert!(calls
+                .iter()
+                .find(|call| call.name == "remove_agent")
+                .unwrap()
+                .result
+                .is_ok());
             ModelEvent::Text("child removed".into())
         } else {
-            let output = steps[1]
-                .tool_calls()
-                .next()
+            let output = calls
+                .iter()
+                .find(|call| call.name == "wait_agent")
                 .unwrap()
                 .result
                 .as_ref()
@@ -1018,7 +1027,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     assert_eq!(
         context
             .model
-            .turns()
+            .history()
             .iter()
             .map(|(input, _)| input.text())
             .collect::<Vec<_>>(),
@@ -1027,7 +1036,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     let plan = context.compaction.unwrap();
     assert_eq!(plan.covered_through, HistorySeq(4));
     assert_eq!(plan.prefix.summary(), Some("first summary"));
-    assert_eq!(plan.retained.turns()[0].0.text(), "latest");
+    assert_eq!(plan.retained.history()[0].0.text(), "latest");
     let second = store.claim(session, None).await.unwrap();
     store
         .commit(
@@ -1044,7 +1053,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
         .unwrap();
     let context = crate::context::load(&store, session, None).await.unwrap();
     assert_eq!(context.model.summary(), Some("second summary"));
-    assert_eq!(context.model.turns()[0].0.text(), "latest");
+    assert_eq!(context.model.history()[0].0.text(), "latest");
     let latest = store
         .entries(session)
         .await
@@ -1065,7 +1074,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
         .unwrap();
     let context = crate::context::load(&store, branch, None).await.unwrap();
     assert_eq!(context.model.summary(), None);
-    assert_eq!(context.model.turns().len(), 2);
+    assert_eq!(context.model.history().len(), 2);
     assert_eq!(
         crate::context::load(&store, session, None)
             .await

@@ -4,9 +4,9 @@ use crate::{
 };
 use ash_core::{
     AppError, AshError, CancellationToken, Entry, EntryId, HistorySeq, Input, Item, ModelClient,
-    ModelContext, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId, Step,
-    StopReason, ToolCall, ToolCallId, ToolContext, ToolError, ToolOutput, ToolTimeout, TurnId,
-    TurnKind, TurnResult, TurnStats,
+    ModelContext, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId, StopReason,
+    ToolCall, ToolCallId, ToolContext, ToolError, ToolOutput, ToolTimeout, TurnId, TurnKind,
+    TurnResult, TurnStats,
 };
 use futures::{future::join_all, StreamExt};
 use std::{
@@ -369,14 +369,13 @@ impl Runner {
             .into_iter()
             .filter_map(|v| v.into_item(&mut calls))
             .collect::<Vec<_>>();
-        let step = Arc::new(Step { items });
-        let yielded = step.tool_calls().any(|c| {
+        let yielded = items.iter().filter_map(Item::tool_call).any(|c| {
             c.result
                 .as_ref()
                 .is_ok_and(|v| v.turn_control == ash_core::TurnControl::Yield)
         });
-        if !step.items.is_empty() {
-            if serde_json::to_vec(&step)
+        if !items.is_empty() {
+            if serde_json::to_vec(&items)
                 .map_err(|e| AshError::Storage(e.to_string()))?
                 .len()
                 > MAX_OUTPUT_BYTES
@@ -387,13 +386,15 @@ impl Runner {
                 .commit(
                     self.entry_id,
                     Commit::Output {
-                        items: step.items.clone(),
+                        items: items.clone(),
                     },
                     self.usage,
                 )
                 .await?;
-            self.agent.apply_step(&step)?;
-            self.context.model.append_current(step)?;
+            self.agent.apply_items(&items)?;
+            self.context
+                .model
+                .append_current(items.into_iter().map(Arc::new))?;
             if context_bytes(&self.context.model) > MAX_OUTPUT_BYTES {
                 return Err(AppError::PayloadTooLarge.into());
             }

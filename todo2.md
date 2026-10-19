@@ -406,7 +406,8 @@ Snapshot 返回选中分支的完整路径 messages、分支游标和当前队�
 - 基线已提交为 `673fdf4`，现有 Runtime、Web 功能和取消后继续队列的修复保留。
 - 已增加目标 Message / Part / Branch 核心类型及状态转换测试；Message 用 parent_id 连接历史，Part 没有顺序字段，queue_order 在领取、消费或撤回后不变。
 - 新消息树 SQL 和事务已在独立临时库实现并验证：Fork 共享前缀、分支队列隔离、领取、确认及消费原子性、取消结果、恢复中断、重新生成与撤回编辑、请求幂等、版本冲突、摘要路径、图片 BLOB 和会话级联删除。
-- 新 Store 目前通过 `storage::messages` 的测试模块编译，不接管当前 Runtime 或业务数据库。它是整体切换前的准备代码，不是已上线功能；Engine / Runtime / 协作引用 / Provider 转换 / DTO / 前端的替换仍待完成。
+- 新 Store 目前通过 `storage::messages` 的测试模块编译，不接管当前 Runtime 或业务数据库。它是整体切换前的准备代码，不是已上线功能；Engine / Runtime / 协作引用 / DTO / 前端的 Message 身份替换仍待完成。
+- 已移除核心 Step 类型、Engine 包装、上下文重建中的响应分组和 Provider 二次结果扫描；模型上下文直接保存有序 Item，三个 Provider 都按调用→结果→下一项转换。多工具、调用间文本、工具图片、错误、私有 reasoning 与 Agent 协作回归通过；只改变已接受的请求重建方式，不把历史消息重放为工具执行。
 - 全量测试发现并修复旧 Store 的关库竞态：子进程在 fork 到 exec 之间继承文件描述符时，仅关闭父进程描述符不能立即释放目录锁。现在先关 SQLite，再显式解锁，最后确认关闭；有确定性回归用例。
 
 已执行的 release 性能 fixture 使用 SQLite 内存数据库：当前路径 2,002 条 Message、2,001 个 Part、一张 1 MiB 图片。先创建 2,000 个空分支，确认 Message / Part / 图片存储量完全不变；再加入 1,000 个带新输出及排队输入的兄弟分支，总分支数为 3,002。

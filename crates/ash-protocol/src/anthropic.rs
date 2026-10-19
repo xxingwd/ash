@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use ash_core::{Item, ProtocolError, Step, StopReason};
+use ash_core::{Item, ProtocolError, StopReason};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use crate::{
-    base64_image, context_turns,
+    base64_image, context_messages,
     pending_calls::{usage_event, PendingCall},
     sse,
 };
@@ -31,7 +32,7 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
             "content": [{"type": "text", "text": summary}],
         }));
     }
-    for (input, steps) in context_turns(req.context) {
+    for (input, items) in context_messages(req.context) {
         messages.push(json!({
             "role": "user",
             "content": input.content.iter().map(|content| match content {
@@ -41,9 +42,7 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
                 }
             }).collect::<Vec<Value>>(),
         }));
-        for step in steps {
-            push_step(&mut messages, step, req.model.as_str());
-        }
+        push_items(&mut messages, items, req.model.as_str());
     }
 
     let tools: Vec<Value> = req
@@ -74,56 +73,48 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     body
 }
 
-fn push_step(messages: &mut Vec<Value>, step: &Step, model: &str) {
-    let assistant = step
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Text(text) => Some(json!({"type": "text", "text": text})),
-            Item::Thought { .. } => None,
+fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
+    let mut assistant = Vec::new();
+    for item in items {
+        match item.as_ref() {
+            Item::Text(text) => assistant.push(json!({"type": "text", "text": text})),
             Item::Continuation(data) if data.protocol == "anthropic" && data.model == model => {
-                Some(data.data.clone())
+                assistant.push(data.data.clone())
             }
-            Item::Continuation(_) => None,
-            Item::ToolCall(call) => Some(json!({
-                "type": "tool_use",
-                "id": call.id.as_str(),
-                "name": call.name,
-                "input": call.arguments,
-            })),
-        })
-        .collect::<Vec<_>>();
+            Item::Thought { .. } | Item::Continuation(_) => {}
+            Item::ToolCall(call) => {
+                assistant.push(json!({
+                    "type": "tool_use", "id": call.id.as_str(),
+                    "name": call.name, "input": call.arguments,
+                }));
+                messages.push(json!({
+                    "role": "assistant", "content": std::mem::take(&mut assistant),
+                }));
+                let (projection, is_error) = match &call.result {
+                    Ok(output) => (output.model_input(), false),
+                    Err(error) => (ash_core::Input::user(error), true),
+                };
+                let content = projection
+                    .content
+                    .iter()
+                    .map(|attachment| match attachment {
+                        ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
+                        ash_core::Content::Image { media_type, data } => {
+                            anthropic_image_block(media_type, data)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                messages.push(json!({
+                    "role": "user", "content": [{
+                        "type": "tool_result", "tool_use_id": call.id.as_str(),
+                        "content": content, "is_error": is_error,
+                    }],
+                }));
+            }
+        }
+    }
     if !assistant.is_empty() {
         messages.push(json!({"role": "assistant", "content": assistant}));
-    }
-
-    let results = step
-        .tool_calls()
-        .map(|call| {
-            let (projection, is_error) = match &call.result {
-                Ok(output) => (output.model_input(), false),
-                Err(error) => (ash_core::Input::user(error), true),
-            };
-            let content = projection
-                .content
-                .iter()
-                .map(|attachment| match attachment {
-                    ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
-                    ash_core::Content::Image { media_type, data } => {
-                        anthropic_image_block(media_type, data)
-                    }
-                })
-                .collect::<Vec<_>>();
-            json!({
-                "type": "tool_result",
-                "tool_use_id": call.id.as_str(),
-                "content": content,
-                "is_error": is_error,
-            })
-        })
-        .collect::<Vec<_>>();
-    if !results.is_empty() {
-        messages.push(json!({"role": "user", "content": results}));
     }
 }
 
@@ -628,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_consecutive_tool_results_into_one_user_message() {
+    fn keeps_each_tool_result_next_to_its_own_call() {
         let request = test_support::request(vec![
             test_support::tool_result("call_1", Ok(test_support::output("first", Vec::new()))),
             test_support::tool_result("call_2", Ok(test_support::output("second", Vec::new()))),
@@ -636,11 +627,13 @@ mod tests {
 
         let body = build_request(request.view());
 
-        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 5);
         assert_eq!(body["messages"][2]["role"], "user");
-        assert_eq!(body["messages"][2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(body["messages"][3]["content"][0]["id"], "call_2");
+        assert_eq!(body["messages"][4]["role"], "user");
+        assert_eq!(body["messages"][2]["content"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "call_1");
-        assert_eq!(body["messages"][2]["content"][1]["tool_use_id"], "call_2");
+        assert_eq!(body["messages"][4]["content"][0]["tool_use_id"], "call_2");
     }
 
     #[test]

@@ -55,8 +55,8 @@ ForkPoint 为 Before / Through(EntryId)。新会话独立，源会话不截断�
 完整公共投影，entry 用于单条事实确认；不依赖 history / pending / content 的分页补读。
 不把查询循环用于观察，drain 等执行完成，退出显式 await shutdown。
 
-ModelClient、模型流式适配和文件 / 进程工具仍可嵌入。ModelContext 是执行投影，Step 是执行
-缓冲，不能拿其内部 serde 当作网络协议。DTO 见 [PROTOCOL.md](PROTOCOL.md)。
+ModelClient、模型流式适配和文件 / 进程工具仍可嵌入。ModelContext 是输入与有序输出 Item 的执行
+投影，已移除 Step 响应分组；不能拿其内部 serde 当作网络协议。DTO 见 [PROTOCOL.md](PROTOCOL.md)。
 
 ## 2026-10-17 本地数据重置
 

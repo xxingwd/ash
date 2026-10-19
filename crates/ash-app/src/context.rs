@@ -1,8 +1,6 @@
 use crate::storage::Store;
 use ash_agent::engine::{Compaction, Context};
-use ash_core::{
-    AshError, Content, Entry, EntryBody, Input, InputSource, ModelContext, Step, TurnId,
-};
+use ash_core::{AshError, Content, Entry, EntryBody, Input, InputSource, ModelContext, TurnId};
 use std::sync::Arc;
 
 /// Context is a pure projection of committed entries; pending inputs never enter it.
@@ -56,7 +54,7 @@ fn projection(entries: &[Arc<Entry>], current: Option<TurnId>) -> ModelContext {
         .any(|entry| matches!(entry.body, EntryBody::Summary { .. }));
     let mut result = ModelContext::default();
     let mut input: Option<Input> = None;
-    let mut steps = Vec::new();
+    let mut output = Vec::new();
     let mut turn = None;
     for entry in entries {
         match &entry.body {
@@ -70,7 +68,7 @@ fn projection(entries: &[Arc<Entry>], current: Option<TurnId>) -> ModelContext {
                 ..
             } => {
                 if let Some(previous) = input.take() {
-                    result.push(previous, std::mem::take(&mut steps));
+                    result.push(previous, std::mem::take(&mut output));
                 }
                 let mut next = next.clone();
                 if let InputSource::Agent {
@@ -94,16 +92,16 @@ fn projection(entries: &[Arc<Entry>], current: Option<TurnId>) -> ModelContext {
                     .iter()
                     .filter(|item| !has_summary || !matches!(item, ash_core::Item::Continuation(_)))
                     .cloned()
-                    .collect();
-                steps.push(Arc::new(Step { items: filtered }));
+                    .map(Arc::new);
+                output.extend(filtered);
             }
         }
     }
     if let Some(input) = input {
         if turn == current && current.is_some() {
-            result = result.with_current(input, steps);
+            result = result.with_current(input, output);
         } else {
-            result.push(input, steps);
+            result.push(input, output);
         }
     }
     result

@@ -143,8 +143,8 @@ impl Agent {
         Ok(())
     }
 
-    pub(crate) fn apply_step(&mut self, step: &ash_core::Step) -> Result<(), ToolError> {
-        for call in step.tool_calls() {
+    pub(crate) fn apply_items(&mut self, items: &[ash_core::Item]) -> Result<(), ToolError> {
+        for call in items.iter().filter_map(ash_core::Item::tool_call) {
             if let Ok(output) = &call.result {
                 self.apply_output(output)?;
             }

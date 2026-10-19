@@ -85,27 +85,18 @@ pub enum Item {
 }
 
 impl Item {
+    pub fn tool_call(&self) -> Option<&ToolCall> {
+        match self {
+            Self::ToolCall(call) => Some(call),
+            _ => None,
+        }
+    }
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
             Self::Thought { .. } | Self::ToolCall(_) | Self::Continuation(_) => None,
         }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Step {
-    pub items: Vec<Item>,
-}
-
-impl Step {
-    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        self.items.iter().filter_map(|item| match item {
-            Item::ToolCall(call) => Some(call),
-            Item::Text(_) | Item::Thought { .. } | Item::Continuation(_) => None,
-        })
     }
 }
 
@@ -134,38 +125,31 @@ impl TurnStats {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelContext {
     summary: Option<String>,
-    history: Vec<(Arc<Input>, Vec<Arc<Step>>)>,
-    current: Option<(Arc<Input>, Vec<Arc<Step>>)>,
+    history: Vec<(Arc<Input>, Vec<Arc<Item>>)>,
+    current: Option<(Arc<Input>, Vec<Arc<Item>>)>,
 }
 impl ModelContext {
     /// A changed context prefix invalidates opaque provider continuations.
     pub fn with_summary(mut self, summary: String) -> Self {
         self.summary = Some(summary);
-        for (_, steps) in self.history.iter_mut().chain(self.current.iter_mut()) {
-            for step in steps {
-                if step
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, Item::Continuation(_)))
-                {
-                    Arc::make_mut(step)
-                        .items
-                        .retain(|item| !matches!(item, Item::Continuation(_)));
-                }
-            }
+        for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
+            items.retain(|item| !matches!(item.as_ref(), Item::Continuation(_)));
         }
         self
     }
-    pub fn with_current(mut self, input: impl Into<Arc<Input>>, steps: Vec<Arc<Step>>) -> Self {
-        self.current = Some((input.into(), steps));
+    pub fn with_current(mut self, input: impl Into<Arc<Input>>, items: Vec<Arc<Item>>) -> Self {
+        self.current = Some((input.into(), items));
         self
     }
-    pub fn push(&mut self, input: Input, steps: Vec<Arc<Step>>) {
-        self.history.push((Arc::new(input), steps));
+    pub fn push(&mut self, input: Input, items: Vec<Arc<Item>>) {
+        self.history.push((Arc::new(input), items));
     }
-    pub fn append_current(&mut self, step: Arc<Step>) -> Result<(), crate::AshError> {
-        let (_, steps) = self.current.as_mut().ok_or(crate::AppError::Conflict)?;
-        steps.push(step);
+    pub fn append_current(
+        &mut self,
+        items: impl IntoIterator<Item = Arc<Item>>,
+    ) -> Result<(), crate::AshError> {
+        let (_, output) = self.current.as_mut().ok_or(crate::AppError::Conflict)?;
+        output.extend(items);
         Ok(())
     }
     pub fn without_current(mut self) -> Self {
@@ -175,13 +159,13 @@ impl ModelContext {
     pub fn summary(&self) -> Option<&str> {
         self.summary.as_deref()
     }
-    pub fn turns(&self) -> &[(Arc<Input>, Vec<Arc<Step>>)] {
+    pub fn history(&self) -> &[(Arc<Input>, Vec<Arc<Item>>)] {
         &self.history
     }
-    pub fn current(&self) -> Option<(&Input, &[Arc<Step>])> {
+    pub fn current(&self) -> Option<(&Input, &[Arc<Item>])> {
         self.current
             .as_ref()
-            .map(|(input, steps)| (input.as_ref(), steps.as_slice()))
+            .map(|(input, items)| (input.as_ref(), items.as_slice()))
     }
     pub fn compact_prompt(&self) -> Result<Option<String>, serde_json::Error> {
         if self.history.is_empty() {
@@ -190,8 +174,8 @@ impl ModelContext {
         let history = self
             .history
             .iter()
-            .map(|(input, steps)| {
-                let outputs = steps.iter().map(|step| summary_step(step)).collect::<Vec<_>>();
+            .map(|(input, items)| {
+                let outputs = summary_items(items);
                 serde_json::json!({"input": Input {content: summary_content(&input.content)}, "outputs": outputs})
             })
             .collect::<Vec<_>>();
@@ -214,11 +198,10 @@ fn summary_content(content: &[Content]) -> Vec<Content> {
         .collect()
 }
 
-fn summary_step(step: &Step) -> Step {
-    let items = step
-        .items
+fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
+    items
         .iter()
-        .filter_map(|item| match item {
+        .filter_map(|item| match item.as_ref() {
             Item::Continuation(_) => None,
             Item::ToolCall(call) => {
                 let mut call = call.clone();
@@ -232,8 +215,7 @@ fn summary_step(step: &Step) -> Step {
             }
             item => Some(item.clone()),
         })
-        .collect();
-    Step { items }
+        .collect()
 }
 
 #[cfg(test)]
@@ -250,28 +232,19 @@ mod tests {
 
     #[test]
     fn a_changed_summary_preserves_exchanges_but_invalidates_provider_continuations() {
-        let step = Arc::new(Step {
-            items: vec![Item::Text("retained answer".into()), continuation()],
-        });
+        let items = vec![
+            Arc::new(Item::Text("retained answer".into())),
+            Arc::new(continuation()),
+        ];
         let mut context =
-            ModelContext::default().with_current(Input::user("current input"), vec![step.clone()]);
-        context.push("previous input".into(), vec![step.clone()]);
+            ModelContext::default().with_current(Input::user("current input"), items.clone());
+        context.push("previous input".into(), items.clone());
         let context = context.with_summary("new summary".into());
-        assert_eq!(context.turns()[0].0.text(), "previous input");
+        assert_eq!(context.history()[0].0.text(), "previous input");
         assert_eq!(context.current().unwrap().0.text(), "current input");
-        assert_eq!(
-            context.turns()[0].1[0].items,
-            vec![Item::Text("retained answer".into())]
-        );
-        assert_eq!(
-            context.current().unwrap().1[0].items,
-            context.turns()[0].1[0].items
-        );
-        assert_eq!(
-            step.items.len(),
-            2,
-            "the original shared step remains immutable"
-        );
+        assert_eq!(context.history()[0].1, vec![items[0].clone()]);
+        assert_eq!(context.current().unwrap().1, context.history()[0].1);
+        assert_eq!(items.len(), 2, "the original shared items remain immutable");
     }
 
     #[test]
@@ -285,26 +258,24 @@ mod tests {
             Input {
                 content: vec![image.clone()],
             },
-            vec![Arc::new(Step {
-                items: vec![
-                    continuation(),
-                    Item::ToolCall(ToolCall {
-                        id: ToolCallId::from_provider("call"),
-                        name: "read".into(),
-                        arguments: serde_json::json!({"path":"picture.png"}),
-                        result: Ok(ToolOutput {
-                            text: "tool result".into(),
-                            attachments: vec![image],
-                            ..Default::default()
-                        }),
+            vec![
+                Arc::new(continuation()),
+                Arc::new(Item::ToolCall(ToolCall {
+                    id: ToolCallId::from_provider("call"),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path":"picture.png"}),
+                    result: Ok(ToolOutput {
+                        text: "tool result".into(),
+                        attachments: vec![image],
+                        ..Default::default()
                     }),
-                ],
-            })],
+                })),
+            ],
         );
         let prompt = context.compact_prompt().unwrap().unwrap();
         assert!(prompt.contains("picture.png") && prompt.contains("tool result"));
         assert!(prompt.contains("Image omitted from summary: image/png"));
         assert!(!prompt.contains("huge-base64-image") && !prompt.contains("private-token"));
-        assert_eq!(context.turns()[0].1[0].items.len(), 2);
+        assert_eq!(context.history()[0].1.len(), 2);
     }
 }

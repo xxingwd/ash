@@ -54,8 +54,8 @@ event bus, operation registry, per-session actor or second lifecycle manager.
   one unfinished Turn per Session. Preparation belongs to that Turn.
 - Entry is Input, Output or Summary. Pending Input belongs to a Session before it has a Turn.
   An Input may instead be consumed by a confirmed Output/tool call.
-- Step is an execution buffer, not a durable entity. No Branch, Message, Receipt or Operation
-  entity is added for this design.
+- ModelContext is an execution-local projection of inputs and ordered output Items, without
+  response groups. Providers write each tool call and result before the next Item.
 
 `SessionId`, `TurnId`, `EntryId`, `QueueOrder` and `HistorySeq` remain distinct Rust types.
 Queue order and committed history order are different: Pending has no history sequence.

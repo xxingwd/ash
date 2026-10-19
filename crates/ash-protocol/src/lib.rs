@@ -5,9 +5,9 @@ mod pending_calls;
 mod responses;
 mod sse;
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
-use ash_core::{Content, Input, ModelContext, Step};
+use ash_core::{Content, Input, Item, ModelContext};
 use base64::Engine;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -96,14 +96,6 @@ pub(crate) fn content_value(
             Content::Image { media_type, data } => image_block(media_type, data),
         })
         .collect::<Vec<_>>())
-}
-
-pub(crate) fn text_tool_result(output: &str, is_error: bool) -> Cow<'_, str> {
-    if is_error {
-        format!("Error: {output}").into()
-    } else {
-        output.into()
-    }
 }
 
 /// Provider-neutral model client and stream vocabulary.
@@ -205,26 +197,24 @@ impl ModelClient for HttpAdapter {
     }
 }
 
-pub(crate) fn context_turns(
+pub(crate) fn context_messages(
     context: &ModelContext,
-) -> impl Iterator<Item = (Cow<'_, Input>, &[Arc<Step>])> {
+) -> impl Iterator<Item = (&Input, &[Arc<Item>])> {
     context
-        .turns()
+        .history()
         .iter()
-        .map(|(input, steps)| (Cow::Borrowed(input.as_ref()), steps.as_slice()))
-        .chain(
-            context
-                .current()
-                .map(|(input, steps)| (Cow::Borrowed(input), steps)),
-        )
+        .map(|(input, items)| (input.as_ref(), items.as_slice()))
+        .chain(context.current())
 }
 
 /// Text-only tool results move multimodal attachments and messages into a following
 /// user block, preserving their order and envelopes without duplicating their text.
-fn split_tool_output(
-    output: &ash_core::ToolOutput,
-    id: &ash_core::ToolCallId,
-) -> (String, Vec<Content>) {
+fn split_tool_output(call: &ash_core::ToolCall) -> (String, Vec<Content>) {
+    let output = match &call.result {
+        Ok(output) => output,
+        Err(error) => return (format!("Error: {error}"), Vec::new()),
+    };
+    let id = &call.id;
     let projection = output.model_input();
     if !projection
         .content
@@ -245,17 +235,19 @@ fn split_tool_output(
 #[cfg(test)]
 pub(crate) mod test_support {
     use ash_core::{
-        Content, Input, Item, ModelContext, ModelId, ModelRequest, Step, ToolCall, ToolCallId,
-        ToolOutput,
+        Content, Input, Item, ModelContext, ModelId, ModelRequest, ToolCall, ToolCallId, ToolOutput,
     };
+    use std::sync::Arc;
 
     pub fn request(items: Vec<Item>) -> ModelRequest {
         ModelRequest {
             model: ModelId::new("test"),
             session_id: None,
             system: None,
-            context: ModelContext::default()
-                .with_current(Input::user("question"), vec![Step { items }.into()]),
+            context: ModelContext::default().with_current(
+                Input::user("question"),
+                items.into_iter().map(Arc::new).collect(),
+            ),
             tools: Vec::new(),
             max_tokens: None,
         }
@@ -283,6 +275,107 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use ash_core::Content;
+
+    #[test]
+    fn adjacent_tools_are_serialized_as_ordered_call_result_pairs() {
+        use test_support::{request, tool_result};
+        let request = request(vec![
+            tool_result("call-a", Ok("result alpha".into())),
+            tool_result("call-b", Err("error beta".into())),
+        ]);
+        let chat = completions::build_request(request.view());
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 5);
+        for (call, result, id) in [(1, 2, "call-a"), (3, 4, "call-b")] {
+            assert_eq!(chat["messages"][call]["tool_calls"][0]["id"], id);
+            assert_eq!(chat["messages"][result]["tool_call_id"], id);
+            assert_eq!(
+                chat["messages"][call]["tool_calls"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let anthropic = anthropic::build_request(request.view());
+        assert_eq!(anthropic["messages"].as_array().unwrap().len(), 5);
+        for (call, result, id) in [(1, 2, "call-a"), (3, 4, "call-b")] {
+            assert_eq!(anthropic["messages"][call]["content"][0]["id"], id);
+            assert_eq!(
+                anthropic["messages"][result]["content"][0]["tool_use_id"],
+                id
+            );
+            assert_eq!(
+                anthropic["messages"][call]["content"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let responses = responses::build_request(request.view());
+        assert_eq!(responses["input"].as_array().unwrap().len(), 5);
+        for (call, result, id) in [(1, 2, "call-a"), (3, 4, "call-b")] {
+            assert_eq!(responses["input"][call]["type"], "function_call");
+            assert_eq!(responses["input"][result]["type"], "function_call_output");
+            assert_eq!(responses["input"][call]["call_id"], id);
+            assert_eq!(responses["input"][result]["call_id"], id);
+        }
+    }
+
+    #[test]
+    fn text_between_tools_stays_after_the_first_result_and_before_the_next_call() {
+        use ash_core::Item;
+        use test_support::{request, tool_result};
+        let request = request(vec![
+            Item::Text("text before".into()),
+            tool_result("call-a", Ok("result alpha".into())),
+            Item::Text("text between".into()),
+            tool_result("call-b", Ok("result beta".into())),
+            Item::Text("text after".into()),
+        ]);
+        for body in [
+            completions::build_request(request.view()),
+            anthropic::build_request(request.view()),
+            responses::build_request(request.view()),
+        ] {
+            let wire = body.to_string();
+            let ordered = [
+                "text before",
+                "result alpha",
+                "text between",
+                "result beta",
+                "text after",
+            ]
+            .map(|text| wire.find(text).unwrap());
+            assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]), "{wire}");
+        }
+    }
+
+    #[test]
+    fn tool_images_stay_with_each_result_before_the_next_call() {
+        use test_support::{output, request, tool_result};
+        let image = |data: &[u8]| Content::Image {
+            media_type: "image/png".into(),
+            data: data.into(),
+        };
+        let request = request(vec![
+            tool_result("call-alpha", Ok(output("result alpha", vec![image(b"ab")]))),
+            tool_result("call-beta", Ok(output("result beta", vec![image(b"cd")]))),
+        ]);
+        for body in [
+            completions::build_request(request.view()),
+            anthropic::build_request(request.view()),
+            responses::build_request(request.view()),
+        ] {
+            let wire = body.to_string();
+            let ordered =
+                ["call-alpha", "YWI=", "call-beta", "Y2Q="].map(|text| wire.find(text).unwrap());
+            assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]), "{wire}");
+            for text in ["result alpha", "result beta", "YWI=", "Y2Q="] {
+                assert_eq!(wire.matches(text).count(), 1, "{wire}");
+            }
+        }
+    }
 
     #[test]
     fn received_messages_preserve_provenance_and_image_boundaries_in_every_protocol() {
