@@ -174,6 +174,46 @@ fn regeneration_and_editing_fork_before_the_triggering_user_message() {
 }
 
 #[test]
+fn regeneration_reads_do_not_grow_with_the_original_assistant_body() {
+    let rows = |part_count| {
+        let (mut c, root) = fixture();
+        let input = submit(&mut c, root.id, "question");
+        let (_, assistant) = claim(&mut c, root.id);
+        confirm(
+            &mut c,
+            assistant.id,
+            (0..part_count).map(|_| Part::text("output")).collect(),
+            TurnStats::default(),
+            &[],
+        )
+        .unwrap();
+        finish(
+            &mut c,
+            assistant.id,
+            MessageResult::Yielded,
+            TIME.into(),
+            TurnStats::default(),
+        )
+        .unwrap();
+        let rev = revision(&c, root.session_id);
+        let ((_, submitted), _, stats) = measure(&mut c, |c| {
+            regenerate(
+                c,
+                assistant.id,
+                BranchId::new(),
+                MessageId::new(),
+                rev,
+                TIME.into(),
+            )
+            .unwrap()
+        });
+        assert_eq!(submitted.message.input_content(), input.input_content());
+        stats.rows
+    };
+    assert_eq!(rows(1), rows(256));
+}
+
+#[test]
 fn regeneration_rolls_back_branch_creation_when_input_identity_conflicts() {
     let (mut c, root) = fixture();
     let (input, assistant) = complete(&mut c, root.id, "original");
@@ -724,7 +764,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
         TurnStats::default(),
     )
     .unwrap();
-    let (projected, _, stats) = measure(&c, |c| context(c, root.id).unwrap());
+    let (projected, _, stats) = measure(&mut c, |c| context(c, root.id).unwrap());
     assert_eq!(stats.statements, 3);
     assert_eq!(projected.len(), 2);
     assert!(projected
@@ -790,6 +830,31 @@ fn history_queue_and_parts_queries_use_indexes() {
     );
 }
 
+#[test]
+fn deleting_messages_and_branches_uses_indexes_for_incoming_references() {
+    let (mut c, root) = fixture();
+    let (_, head) = complete(&mut c, root.id, "answer");
+    let messages = plan(
+        &c,
+        "DELETE FROM messages WHERE id=?1",
+        [head.id.to_string()],
+    );
+    for index in [
+        "branches_fork",
+        "branches_head",
+        "messages_delivery_by",
+        "message_coverage",
+    ] {
+        assert!(messages.contains(index), "{messages}");
+    }
+    let branches = plan(
+        &c,
+        "DELETE FROM branches WHERE id=?1",
+        [root.id.to_string()],
+    );
+    assert!(!branches.contains("SCAN sessions"), "{branches}");
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct QueryStats {
     statements: usize,
@@ -799,8 +864,8 @@ struct QueryStats {
 }
 thread_local! {static QUERY_STATS: std::cell::Cell<QueryStats> = const {std::cell::Cell::new(QueryStats{statements:0,rows:0,fullscan_steps:0,vm_steps:0})};}
 fn measure<T>(
-    c: &Connection,
-    read: impl FnOnce(&Connection) -> T,
+    c: &mut Connection,
+    read: impl FnOnce(&mut Connection) -> T,
 ) -> (T, std::time::Duration, QueryStats) {
     use rusqlite::trace::TraceEventCodes;
     QUERY_STATS.set(QueryStats::default());
@@ -869,7 +934,7 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
         complete(&mut c, root.id, "long shared prefix");
     }
     let head = branch(&c, root.id).unwrap().head_message_id.unwrap();
-    let (baseline, read_before, stats_before) = measure(&c, |c| history(c, root.id).unwrap());
+    let (baseline, read_before, stats_before) = measure(&mut c, |c| history(c, root.id).unwrap());
     let before = (count(&c, "messages"), count(&c, "message_parts"));
     let start = Instant::now();
     for _ in 0..2000 {
@@ -884,7 +949,7 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
     }
     fork_at(&mut c, root.session_id, Some(head));
     let current = selected(&c, root.session_id).unwrap().0;
-    let (after, read_after, stats_after) = measure(&c, |c| history(c, current).unwrap());
+    let (after, read_after, stats_after) = measure(&mut c, |c| history(c, current).unwrap());
     assert_eq!(
         (
             stats_before.statements,

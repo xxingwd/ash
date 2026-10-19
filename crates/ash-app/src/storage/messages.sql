@@ -12,6 +12,8 @@ CREATE TABLE branches (
         DEFERRABLE INITIALLY DEFERRED
 );
 CREATE INDEX branches_session ON branches(session_id,id);
+CREATE INDEX branches_fork ON branches(fork_message_id,session_id);
+CREATE INDEX branches_head ON branches(head_message_id,session_id);
 CREATE TABLE messages (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -60,6 +62,7 @@ CREATE TABLE messages (
         OR (execution_kind IS 'finished' AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at>=started_at AND result IS NOT NULL))
 );
 CREATE INDEX messages_children ON messages(session_id,parent_id,id);
+CREATE INDEX messages_delivery_by ON messages(delivery_by,session_id);
 CREATE INDEX messages_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued';
 CREATE UNIQUE INDEX messages_active ON messages(session_id) WHERE execution_kind='running';
 CREATE INDEX messages_source ON messages(json_extract(source,'$.message_id'),branch_id,queue_order)
@@ -78,6 +81,7 @@ CREATE TABLE message_parts (
     CHECK((kind='summary')=(covered_through IS NOT NULL))
 );
 CREATE INDEX message_summaries ON message_parts(message_id,position) WHERE kind='summary';
+CREATE INDEX message_coverage ON message_parts(covered_through);
 CREATE TRIGGER message_parent_insert BEFORE INSERT ON messages WHEN NEW.depth IS NOT NULL BEGIN
     SELECT CASE WHEN NOT (
         (NEW.parent_id IS NULL AND NEW.depth=0)

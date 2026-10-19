@@ -162,17 +162,18 @@ pub(super) fn branch(c: &Connection, id: BranchId) -> Result<Branch> {
     .map_err(db)?
     .ok_or_else(|| AppError::NotFound.into())
 }
+fn message_header(c: &Connection, id: MessageId) -> Result<Message> {
+    c.query_row(
+        "SELECT * FROM messages WHERE id=?1",
+        [id.to_string()],
+        message_row,
+    )
+    .optional()
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound.into())
+}
 pub(super) fn message(c: &Connection, id: MessageId) -> Result<Message> {
-    let header = c
-        .query_row(
-            "SELECT * FROM messages WHERE id=?1",
-            [id.to_string()],
-            message_row,
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or(AppError::NotFound)?;
-    load_parts(c, vec![header])?
+    load_parts(c, vec![message_header(c, id)?])?
         .pop()
         .ok_or_else(|| AppError::NotFound.into())
 }
@@ -350,7 +351,7 @@ pub(super) fn regenerate(
     at: String,
 ) -> Result<(Branch, Enqueued)> {
     let tx = c.transaction().map_err(db)?;
-    let output = message(&tx, assistant)?;
+    let output = message_header(&tx, assistant)?;
     if output.role != Role::Assistant || output.kind != MessageKind::Normal {
         return Err(AppError::Conflict.into());
     }
@@ -768,7 +769,7 @@ pub(super) fn confirm(
         {
             return Err(AppError::Conflict.into());
         }
-        let mut input = message(&tx, item.input)?;
+        let mut input = message_header(&tx, item.input)?;
         if input.branch_id != value.branch_id {
             return Err(AppError::Conflict.into());
         }

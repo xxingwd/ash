@@ -189,8 +189,9 @@ impl Part {
             _ => None,
         }
     }
-    /// The existing provider model contract remains an execution-local projection.
-    pub fn model_items(&self) -> Vec<Item> {
+    /// Project into a provider request after invalidating changed context prefixes.
+    /// Opaque data must never cross a route, protocol or model boundary.
+    pub fn model_items(&self, route: &str, protocol: &str, model: &str) -> Vec<Item> {
         let mut items = match &self.body {
             PartBody::Text { text } => vec![Item::Text(text.clone())],
             PartBody::Reasoning {
@@ -203,7 +204,11 @@ impl Part {
             PartBody::Tool { .. } => self.tool_call().map(Item::ToolCall).into_iter().collect(),
             _ => Vec::new(),
         };
-        if let Some(data) = &self.provider {
+        if let Some(data) = self
+            .provider
+            .as_ref()
+            .filter(|data| data.route == route && data.protocol == protocol && data.model == model)
+        {
             items.push(Item::Continuation(crate::Continuation {
                 protocol: data.protocol.clone(),
                 model: data.model.clone(),
@@ -723,11 +728,21 @@ mod tests {
         });
         let restored: Part = serde_json::from_value(serde_json::to_value(&part).unwrap()).unwrap();
         assert_eq!(restored, part);
-        let items = restored.model_items();
+        let items = restored.model_items("provider/model", "anthropic", "api-model");
         assert!(matches!(&items[0], Item::Thought { text, .. } if text == "displayed reasoning"));
         assert!(
             matches!(&items[1], Item::Continuation(data) if data.data["signature"] == "private-signature")
         );
+        for (route, protocol, model) in [
+            ("other-provider/model", "anthropic", "api-model"),
+            ("provider/model", "responses", "api-model"),
+            ("provider/model", "anthropic", "other-model"),
+        ] {
+            let items = restored.model_items(route, protocol, model);
+            assert!(
+                matches!(items.as_slice(), [Item::Thought { text, .. }] if text == "displayed reasoning")
+            );
+        }
     }
 
     #[test]
