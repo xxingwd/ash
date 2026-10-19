@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 pub use tokio_util::sync::CancellationToken;
 
-use crate::{error::ToolError, Content, SessionIdentity};
+use crate::{error::ToolError, Content, EntryId, SessionId, ToolCallId, TurnId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolTimeout {
@@ -22,7 +22,10 @@ pub struct ToolDefinition {
 
 #[derive(Clone)]
 pub struct ToolContext {
-    pub identity: SessionIdentity,
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub entry_id: EntryId,
+    pub tool_call_id: ToolCallId,
     pub cancellation: CancellationToken,
     pub deadline: Option<std::time::Instant>,
 }
@@ -96,10 +99,7 @@ pub struct ToolOutput {
     pub text: String,
     pub attachments: Vec<Content>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub messages: Vec<crate::Message>,
-    /// Actor-owned reservation. Never serialized or sent to the model.
-    #[serde(skip)]
-    pub inbox_receipt: Option<crate::MessageId>,
+    pub messages: Vec<crate::ReceivedInput>,
     #[serde(skip)]
     pub installed_tools: Vec<String>,
     #[serde(skip)]
@@ -121,7 +121,7 @@ impl ToolOutput {
 
     pub fn display_text(&self) -> String {
         std::iter::once(self.text.clone())
-            .chain(self.messages.iter().map(crate::Message::display_text))
+            .chain(self.messages.iter().map(crate::ReceivedInput::display_text))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -386,7 +386,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SessionId;
 
     #[test]
     fn installation_effects_are_neither_serialized_nor_restored() {
@@ -410,7 +409,10 @@ mod tests {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         let context = ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: crate::SessionId::new(),
+            turn_id: crate::TurnId::new(),
+            entry_id: crate::EntryId::new(),
+            tool_call_id: crate::ToolCallId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now()),
         };
@@ -547,7 +549,10 @@ mod tests {
         assert_eq!(schema["properties"]["limit"]["minimum"], 1);
         assert_eq!(schema["required"], serde_json::json!(["path"]));
         let context = ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: crate::SessionId::new(),
+            turn_id: crate::TurnId::new(),
+            entry_id: crate::EntryId::new(),
+            tool_call_id: crate::ToolCallId::new(),
             cancellation: CancellationToken::new(),
             deadline: None,
         };
@@ -647,7 +652,10 @@ mod tests {
             definition
         );
         let context = ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: crate::SessionId::new(),
+            turn_id: crate::TurnId::new(),
+            entry_id: crate::EntryId::new(),
+            tool_call_id: crate::ToolCallId::new(),
             cancellation: CancellationToken::new(),
             deadline: None,
         };

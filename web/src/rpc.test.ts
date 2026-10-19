@@ -1,0 +1,91 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RpcClient } from './rpc';
+import type { Snapshot } from './protocol';
+
+class Socket {
+  static OPEN = 1;
+  static instances: Socket[] = [];
+  readyState = 1;
+  sent: { id: string; method: string }[] = [];
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  constructor() {
+    Socket.instances.push(this);
+  }
+  send(text: string) {
+    this.sent.push(JSON.parse(text));
+  }
+  close() {
+    this.readyState = 3;
+  }
+  receive(value: object) {
+    this.onmessage?.({ data: JSON.stringify(value) });
+  }
+  respond(result: unknown) {
+    this.receive({ jsonrpc: '2.0', id: this.sent.at(-1)!.id, result });
+  }
+}
+async function connect(client: RpcClient) {
+  const connected = client.connect();
+  const socket = Socket.instances.at(-1)!;
+  socket.onopen?.();
+  await Promise.resolve();
+  socket.respond({ protocol_version: 1 });
+  await connected;
+  return socket;
+}
+beforeEach(() => {
+  Socket.instances = [];
+  vi.stubGlobal('WebSocket', Socket);
+  vi.stubGlobal('location', { href: 'http://localhost/' });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe('RPC connection boundaries', () => {
+  it('installs the snapshot before the next notification can arrive', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const seen: string[] = [];
+    const snapshot: Snapshot = {
+      scope: { kind: 'projects' },
+      projects: [],
+      sessions: [],
+      turns: [],
+      entries: [],
+      previews: [],
+    };
+    const subscription = client.subscribe(
+      snapshot.scope,
+      () => seen.push('snapshot'),
+      () => seen.push('change'),
+    );
+    socket.respond({ subscription_id: '1', snapshot });
+    socket.receive({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { subscription_id: '1', event: { kind: 'preferences', model: 'model' } },
+    });
+    expect(seen).toEqual(['snapshot', 'change']);
+    expect(await subscription).toBe('1');
+    client.disconnect();
+  });
+
+  it('reports an unknown outcome on disconnect and ignores the replaced socket without retrying work', async () => {
+    const client = new RpcClient();
+    const old = await connect(client);
+    const request = client.call('session/send', { entry_id: 'fixed-input' });
+    const rejected = expect(request).rejects.toMatchObject({ kind: 'OutcomeUnknown' });
+    client.disconnect();
+    await rejected;
+    const current = await connect(client);
+    old.onclose?.();
+    old.respond(null);
+    expect(client.connected).toBe(true);
+    expect(current.sent.map((call) => call.method)).toEqual(['initialize']);
+    const next = client.call('model/list');
+    current.respond({ current: 'model' });
+    expect(await next).toEqual({ current: 'model' });
+    client.disconnect();
+  });
+});

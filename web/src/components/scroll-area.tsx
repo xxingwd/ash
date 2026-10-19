@@ -1,26 +1,52 @@
 import { createSignal, onCleanup, onMount, splitProps, type JSX } from 'solid-js';
 
 /** A native scrollport with a draggable vertical thumb that takes no layout space. */
-export function ScrollArea(props: JSX.HTMLAttributes<HTMLDivElement>) {
-  const [local, attributes] = splitProps(props, ['children', 'class', 'ref']);
+export function ScrollArea(
+  props: JSX.HTMLAttributes<HTMLDivElement> & { onScrollDragChange?: (dragging: boolean) => void },
+) {
+  const [local, attributes] = splitProps(props, ['children', 'class', 'ref', 'onScrollDragChange']);
   let viewport!: HTMLDivElement;
   let track!: HTMLDivElement;
   const [metrics, setMetrics] = createSignal({ height: 0, top: 0, overflow: false });
   const [active, setActive] = createSignal(false);
   const [dragging, setDragging] = createSignal(false);
-  let drag: { pointer: number; y: number; top: number } | undefined;
+  let drag: { pointer: number; y: number; pendingY?: number } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let frame = 0;
   const measure = () => {
-    frame = 0;
     const height = viewport.clientHeight;
-    const range = viewport.scrollHeight - height;
-    const thumb = Math.min(height, Math.max(28, (height * height) / Math.max(viewport.scrollHeight, 1)));
+    const contentHeight = viewport.scrollHeight;
+    const range = contentHeight - height;
+    const thumb = Math.min(height, Math.max(28, (height * height) / Math.max(contentHeight, 1)));
+    const travel = height - thumb;
+    if (drag?.pendingY !== undefined) {
+      // Continue from the current position if content or its reading anchor changed.
+      const y = drag.pendingY;
+      drag.pendingY = undefined;
+      if (travel > 0 && range > 0) {
+        const requested = viewport.scrollTop + ((y - drag.y) / travel) * range;
+        const top = Math.max(0, Math.min(range, requested));
+        viewport.scrollTop = top;
+        // Keep overshoot until the pointer returns to the track, as a native thumb does.
+        drag.y = y - ((requested - top) / range) * travel;
+      } else drag.y = y;
+    }
     const progress = range > 0 ? viewport.scrollTop / range : 0;
     setMetrics({ height: thumb, top: progress * (height - thumb), overflow: range > 1 });
   };
   const schedule = () => {
-    if (!frame) frame = requestAnimationFrame(measure);
+    if (!frame)
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        measure();
+      });
+  };
+  const finishDrag = () => {
+    if (!drag) return;
+    measure();
+    drag = undefined;
+    setDragging(false);
+    local.onScrollDragChange?.(false);
   };
   const scroll = () => {
     schedule();
@@ -71,31 +97,32 @@ export function ScrollArea(props: JSX.HTMLAttributes<HTMLDivElement>) {
         hidden={!metrics().overflow}
         aria-hidden="true"
         onPointerDown={(event) => {
-          if (event.button !== 0) return;
+          if (event.button !== 0 || drag) return;
           event.preventDefault();
+          measure();
+          local.onScrollDragChange?.(true);
           const travel = viewport.clientHeight - metrics().height;
           if (event.target === track && travel > 0) {
             const y = event.clientY - track.getBoundingClientRect().top - metrics().height / 2;
             viewport.scrollTop = (y / travel) * (viewport.scrollHeight - viewport.clientHeight);
             measure();
           }
-          drag = { pointer: event.pointerId, y: event.clientY, top: viewport.scrollTop };
+          drag = { pointer: event.pointerId, y: event.clientY };
           setDragging(true);
           track.setPointerCapture(event.pointerId);
         }}
         onPointerMove={(event) => {
           if (!drag || drag.pointer !== event.pointerId) return;
-          const travel = viewport.clientHeight - metrics().height;
-          if (travel > 0)
-            viewport.scrollTop =
-              drag.top +
-              ((event.clientY - drag.y) / travel) * (viewport.scrollHeight - viewport.clientHeight);
+          drag.pendingY = event.clientY;
+          schedule();
         }}
-        onLostPointerCapture={() => {
-          drag = undefined;
-          setDragging(false);
+        onLostPointerCapture={finishDrag}
+        onPointerCancel={finishDrag}
+        onPointerUp={(event) => {
+          if (drag?.pointer !== event.pointerId) return;
+          finishDrag();
+          if (track.hasPointerCapture(event.pointerId)) track.releasePointerCapture(event.pointerId);
         }}
-        onPointerUp={(event) => track.releasePointerCapture(event.pointerId)}
       >
         <div
           class="scroll-thumb"

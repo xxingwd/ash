@@ -1,390 +1,252 @@
-import { ScrollArea } from './scroll-area';
-import { Separator } from '@kobalte/core/separator';
-import { Meter } from '@kobalte/core/meter';
-import { ToggleButton } from '@kobalte/core/toggle-button';
+import { ResourceHeader } from './resource-header';
+import { createMemo, createSignal, For, Show } from 'solid-js';
 import { Button } from '@kobalte/core/button';
+import { ScrollArea } from './scroll-area';
+import { AshLogo } from './brand';
+import { Icon, Spinner } from './icon';
+import { facts, agents, messages, ui, phaseLabel } from '../store';
 import { actions } from '../actions';
-import { createMemo, createEffect, createSignal, For, Show, type Accessor } from 'solid-js';
-import { phaseLabel, statusLabel } from '../store';
-import type { Agent, SessionView, Transcript, Pending, MessageFact } from '../types';
-import { inputText, senderName, messageFacts } from '../state';
+import { rpc } from '../rpc';
+import { openPanel } from '../panels';
+import type { Entry } from '../protocol';
+import { inputText } from '../state';
+import { Markdown } from './markdown';
 import { shortNumber } from '../format';
-import { Icon } from './icon';
+import { setNotice } from '../overlays';
 
-export type AgentPanelProps = {
-  view: SessionView | null;
-  agent?: Agent;
-  transcript?: Transcript;
-  pending?: Pending[];
-  revision?: number;
-  fixed?: boolean;
-  refresh: () => void;
-  openAgent?: (agent: Agent) => void;
-  jumpToTurn?: (id: string) => void;
-};
-export function AgentPanel(props: AgentPanelProps) {
-  const [selectedId, setSelectedId] = createSignal('');
-  const [filter, setFilter] = createSignal('all');
-  const domId = (name: string) => (props.fixed ? name : undefined);
+export function AgentPanel(props: { sessionId?: string }) {
+  const session = createMemo(() => {
+    agents.version();
+    return facts.sessions.get(props.sessionId ?? ui.session ?? '');
+  });
   const list = createMemo(() => {
-    props.revision;
-    return props.agent
-      ? [props.agent]
-      : props.view
-        ? [{ ...props.view, name: 'root', profile: '当前会话' }, ...(props.view.collaboration?.agents ?? [])]
-        : [];
+    agents.version();
+    const root = session()?.root_id;
+    return [...facts.sessions.values()].filter((s) => s.root_id === root).map((s) => s.id);
   });
-  createEffect(() => {
-    if (!list().some((agent) => agent.id === selectedId())) setSelectedId(list()[0]?.id ?? '');
+  const entries = createMemo(() => {
+    messages.version();
+    agents.version();
+    return [...facts.entries.values()]
+      .filter(
+        (e) =>
+          e.body.kind === 'input' &&
+          e.body.source.kind === 'agent' &&
+          (e.session_id === session()?.id ||
+            facts.turns.get(e.body.source.turn_id)?.session_id === session()?.id),
+      )
+      .map((entry) => entry.id);
   });
-  const selected = () => list().find((agent) => agent.id === selectedId());
-  const view = () => props.view;
-  const facts = createMemo(() => {
-    props.revision;
-    return [
-      ...(props.transcript ? messageFacts(props.transcript) : []),
-      ...(props.pending ?? []).map((pending) => ({
-        id: pending.id,
-        message: pending.input,
-        status:
-          pending.status === 'accepted' ? '已接受' : pending.status === 'uncertain' ? '待确认' : '发送中',
-        tool: undefined,
-      })),
-    ];
-  });
-  const count = () => facts().length;
+  const [resuming, setResuming] = createSignal(false);
+  const resume = async () => {
+    if (resuming() || !session()) return;
+    setResuming(true);
+    try {
+      await rpc.call('session/resume', { root_id: session()!.root_id });
+    } catch (e) {
+      setNotice(String(e));
+    } finally {
+      setResuming(false);
+    }
+  };
   return (
     <div class="agent-info-panel resource-pane">
-      <div class="resource-toolbar">
-        <span class="resource-path">
-          Agent{' '}
-          <span class="tab-count" id={domId('agent-count')}>
-            {list().length}
-          </span>
-        </span>
-        <Button
-          onClick={props.refresh}
-          id={domId('refresh-status')}
-          class="icon-button"
-          type="button"
-          aria-label="刷新状态"
-          title="刷新状态"
-        >
-          <Icon name="refresh" />
-        </Button>
-      </div>
+      <ResourceHeader
+        actions={
+          <Button
+            class="icon-button"
+            aria-label="刷新状态"
+            title="刷新状态"
+            onClick={() => actions.refreshStatus()}
+          >
+            <Icon name="refresh" />
+          </Button>
+        }
+      >
+        <span class="resource-path">会话概览</span>
+      </ResourceHeader>
       <ScrollArea class="agent-info-body resource-scroll" tabIndex={0} aria-label="会话信息">
-        <section id={domId('agents-panel')} class="agent-view" aria-label="Agent 状态">
-          <div class="side-section-heading">
-            <span>执行状态</span>
-          </div>
-          <Activity
-            view={props.view}
-            transcript={props.transcript}
-            revision={props.revision}
-            fixed={props.fixed}
-          />
-          <div id={domId('agent-tree')} class="agent-tree">
-            <For
-              each={list().map((agent) => agent.id)}
-              fallback={<p class="empty-copy">选择会话后查看 Agent 状态。</p>}
-            >
-              {(id) => {
-                const agent = () => list().find((agent) => agent.id === id)!;
-                const root = () => id === view()?.id;
-                const isSelected = () => id === selectedId();
-                return (
-                  <Button
-                    class="agent-row"
-                    classList={{ selected: isSelected() }}
-                    type="button"
-                    onClick={() => {
-                      setSelectedId(id);
-                    }}
-                    data-agent={id}
-                    aria-pressed={isSelected()}
-                  >
-                    <span class={`agent-avatar ${root() ? 'root' : 'violet'}`}>
-                      <Show when={root()} fallback={agent().name.slice(0, 1)}>
-                        <Icon name="spark" />
+        <Show
+          when={session()}
+          fallback={
+            <div class="resource-blank">
+              <Icon name="workflow" />
+              <span>开始会话后，在这里查看执行状态</span>
+            </div>
+          }
+        >
+          {(view) => (
+            <>
+              <div class="agent-overview">
+                <span class="agent-identity">
+                  <AshLogo />
+                  {view().name || 'Ash'}
+                </span>
+                <span class="agent-phase">
+                  <Show when={view().active_turn}>
+                    <Spinner />
+                  </Show>
+                  {phaseLabel(view())}
+                </span>
+              </div>
+              <dl class="agent-metrics">
+                <div>
+                  <dt>输入 tokens</dt>
+                  <dd>{shortNumber(view().usage.input_tokens)}</dd>
+                </div>
+                <div>
+                  <dt>输出 tokens</dt>
+                  <dd>{shortNumber(view().usage.output_tokens)}</dd>
+                </div>
+              </dl>
+              <Show when={view().queued > 0}>
+                <div class="agent-overview">
+                  <span class="empty-copy">{view().queued} 条待执行</span>
+                  <Show when={!view().active_turn}>
+                    <Button
+                      class="icon-button"
+                      onClick={resume}
+                      disabled={resuming()}
+                      aria-label="继续待执行输入"
+                      title="继续待执行输入"
+                    >
+                      <Show when={resuming()} fallback={<Icon name="right" />}>
+                        <Spinner />
                       </Show>
-                    </span>
-                    <span class="agent-info">
-                      <strong>{agent().name}</strong>
-                      <small>
-                        {agent().profile}
-                        {agent().queued_turns ? ` · ${agent().queued_turns} 条排队` : ''}
-                      </small>
-                    </span>
-                    <span class={`state-badge ${agent().phase ?? ''}`}>{phaseLabel(agent().phase)}</span>
-                  </Button>
+                    </Button>
+                  </Show>
+                </div>
+              </Show>
+              <Show when={view().last_turn?.result?.kind === 'failed'}>
+                <p class="resource-error">上轮执行失败。重试正文会创建新输入。</p>
+              </Show>
+            </>
+          )}
+        </Show>
+        <Show when={list().length}>
+          <section aria-label="Agent 状态">
+            <h2 class="agent-section-title">
+              协作成员 <span>{list().length}</span>
+            </h2>
+            <For each={list()}>
+              {(id) => {
+                const initial = facts.sessions.get(id)!;
+                const agent = createMemo(() => {
+                  agents.version();
+                  return facts.sessions.get(id) ?? initial;
+                });
+                return (
+                  <div class="agent-member">
+                    <Button
+                      class="agent-row"
+                      classList={{ selected: id === session()?.id }}
+                      onClick={() => {
+                        const project = ui.projects.find((p) => p.id === agent().project_id);
+                        if (project) void actions.navigate(project, id);
+                      }}
+                    >
+                      <span>{agent().name}</span>
+                      <small>{phaseLabel(agent())}</small>
+                    </Button>
+                    <Button
+                      class="icon-button"
+                      title={`固定 ${agent().name} 面板`}
+                      aria-label={`固定 ${agent().name} 面板`}
+                      onClick={() =>
+                        openPanel({
+                          kind: 'agent',
+                          source: {
+                            mode: 'bound',
+                            sessionId: agent().root_id,
+                            agentId: id,
+                            name: agent().name,
+                          },
+                        })
+                      }
+                    >
+                      <Icon name="panel" />
+                    </Button>
+                  </div>
                 );
               }}
             </For>
-          </div>
-          <div class="agent-detail" id={domId('agent-detail')}>
-            <Show when={selected()}>
-              {(agent) => (
-                <>
-                  <dl class="detail-stats">
-                    <Show when={agent().id !== view()?.id && agent().queued_turns}>
-                      <div>
-                        <dt>待执行消息</dt>
-                        <dd>{agent().queued_turns}</dd>
-                      </div>
-                    </Show>
+          </section>
+        </Show>
+        <Show when={entries().length}>
+          <section aria-label="Agent 消息">
+            <h2 class="agent-section-title">协作消息</h2>
+            <For each={entries()}>
+              {(id) => {
+                const initial = facts.entries.get(id)!;
+                const entry = createMemo(() => {
+                  messages.version();
+                  return facts.entries.get(id) ?? initial;
+                });
+                const body = () => entry().body as Extract<Entry['body'], { kind: 'input' }>;
+                const processing = () => body().processing;
+                const turnId = () => {
+                  const source = body().source;
+                  return source.kind === 'agent' ? source.turn_id : undefined;
+                };
+                const sender = () => {
+                  agents.version();
+                  return facts.turns.get(turnId() ?? '')?.session_id;
+                };
+                const name = (id: string | undefined) => {
+                  agents.version();
+                  return id ? facts.sessions.get(id)?.name || id : turnId() || 'Agent';
+                };
+                const open = (id: string | undefined) => {
+                  const target = id ? facts.sessions.get(id) : undefined;
+                  const project = ui.projects.find((p) => p.id === target?.project_id);
+                  if (target && project) void actions.navigate(project, target.id);
+                };
+                return (
+                  <div class="agent-message" data-communication={entry().id}>
                     <div>
-                      <dt>最近结果</dt>
-                      <dd>{statusLabel(agent().last_result)}</dd>
-                    </div>
-                  </dl>
-                  <Show when={agent().current_input}>
-                    {(input) => (
-                      <div class="current-task">
-                        <span class="eyebrow">当前输入 · {senderName(input().input)}</span>
-                        <div class="prose" data-scroll-key={agent().id}>
-                          {inputText(input().input)}
-                        </div>
-                      </div>
-                    )}
-                  </Show>
-                  <div class="agent-id">
-                    <Show when={props.openAgent}>
-                      <Button
-                        class="copy-button"
-                        aria-label="独立查看 Agent 信息"
-                        title="独立查看 Agent 信息"
-                        onClick={() => props.openAgent?.(agent())}
-                      >
-                        <Icon name="right" />
+                      <Button class="step-action" onClick={() => open(sender())}>
+                        {name(sender())}
+                      </Button>{' '}
+                      →{' '}
+                      <Button class="step-action" onClick={() => open(entry().session_id)}>
+                        {name(entry().session_id)}
                       </Button>
+                    </div>
+                    <small>
+                      {entry().discarded_at
+                        ? '已撤回'
+                        : body().processing.kind === 'pending'
+                          ? '待处理'
+                          : body().processing.kind === 'turn'
+                            ? '已发起执行'
+                            : '已消费'}{' '}
+                      · {new Date(entry().created_at).toLocaleString()}
+                    </small>
+                    <Show when={body().in_reply_to}>
+                      <div>
+                        <small>回复 {body().in_reply_to}</small>
+                      </div>
                     </Show>
-                    <span title={agent().id}>ID · {agent().id.slice(0, 8)}</span>
-                    <Button
-                      class="copy-button"
-                      type="button"
-                      onClick={() => actions.copyText(agent().id)}
-                      data-copy-id={agent().id}
-                      aria-label="复制 Agent ID"
+                    <Show
+                      when={(() => {
+                        const value = processing();
+                        return value.kind === 'consumed_by' ? value : undefined;
+                      })()}
                     >
-                      <Icon name="copy" />
-                    </Button>
+                      {(value) => (
+                        <div>
+                          <small>消费于 {value().entry_id}</small>
+                        </div>
+                      )}
+                    </Show>
+                    <Markdown text={inputText(body().input)} />
                   </div>
-                </>
-              )}
-            </Show>
-          </div>
-          <Show when={!props.agent}>
-            <Separator class="side-divider" />
-            <div class="side-section-heading">
-              <span>会话统计</span>
-            </div>
-            <dl id={domId('flow-summary')} class="flow-summary">
-              <Show
-                when={view()}
-                fallback={<p class="empty-copy">Agent 执行时，这里会显示进度、队列与工具统计。</p>}
-              >
-                <div>
-                  <dt>已完成轮次</dt>
-                  <dd>{view()?.stats.turns ?? 0}</dd>
-                </div>
-                <div>
-                  <dt>已完成工具</dt>
-                  <dd>{view()?.stats.completed_tool_calls ?? 0}</dd>
-                </div>
-                <Show when={view()?.queued_turns}>
-                  <div>
-                    <dt>待执行消息</dt>
-                    <dd>{view()?.queued_turns}</dd>
-                  </div>
-                </Show>
-              </Show>
-            </dl>
-            <ContextMeter view={props.view} fixed={props.fixed} />
-          </Show>
-        </section>
-        <Show when={props.transcript}>
-          <Separator class="side-divider" />
-          <section id={domId('messages-panel')} class="agent-view" aria-label="消息流">
-            <div class="side-section-heading">
-              <span>
-                消息流{' '}
-                <span class="tab-count" id={domId('message-count')}>
-                  {count()}
-                </span>
-              </span>
-              <span id={domId('inbox-count')} class="inbox-count">
-                {view()?.queued_turns ? `${view()!.queued_turns} 条排队` : ''}
-              </span>
-            </div>
-            <div class="message-filter" role="group" aria-label="消息来源筛选">
-              <For
-                each={[
-                  ['all', '全部'],
-                  ['user', '用户'],
-                  ['agent', 'Agent'],
-                  ['system', '系统'],
-                ]}
-              >
-                {([value, label]) => (
-                  <ToggleButton
-                    pressed={filter() === value}
-                    onChange={(pressed) => {
-                      if (pressed) {
-                        setFilter(value);
-                      }
-                    }}
-                    class="filter-chip"
-                    classList={{
-                      active: filter() === value,
-                    }}
-                    type="button"
-                    aria-pressed={filter() === value}
-                    data-filter={value}
-                  >
-                    {label}
-                  </ToggleButton>
-                )}
-              </For>
-            </div>
-            <MessageList facts={facts} filter={filter()} jump={props.jumpToTurn} fixed={props.fixed} />
+                );
+              }}
+            </For>
           </section>
         </Show>
       </ScrollArea>
-    </div>
-  );
-}
-function Activity(props: Pick<AgentPanelProps, 'view' | 'transcript' | 'revision' | 'fixed'>) {
-  const state = () => {
-    props.revision;
-    const active = props.transcript?.active,
-      view = props.view;
-    const tool = active?.tools.find((tool) => !tool.result);
-    const label = tool
-      ? `正在执行 ${tool.name}`
-      : active?.preview === 'thought'
-        ? '正在思考'
-        : active?.text
-          ? '正在生成回复'
-          : '等待模型响应';
-    return {
-      running: view?.phase === 'running',
-      label,
-      steps: active?.steps.length ?? 0,
-      output: view?.activity?.stats.output_tokens,
-    };
-  };
-  return (
-    <div
-      id={props.fixed ? 'live-activity' : undefined}
-      class="live-activity"
-      classList={{ hidden: !state().running }}
-    >
-      <Show when={state().running}>
-        <span class="working-dot" />
-        <div>
-          <strong>{state().label}</strong>
-          <small>
-            {state().steps} 个步骤已保存
-            {state().output ? ` · ${shortNumber(state().output)} 输出 tokens` : ''}
-          </small>
-        </div>
-      </Show>
-    </div>
-  );
-}
-function ContextMeter(props: Pick<AgentPanelProps, 'view' | 'fixed'>) {
-  const context = () => props.view?.context;
-  const ratio = () => (context() ? (context()!.tokens / Math.max(context()!.limit, 1)) * 100 : 0);
-  return (
-    <div
-      id={props.fixed ? 'context-meter' : undefined}
-      class="context-meter"
-      classList={{ hidden: !context() }}
-    >
-      <Show when={context()}>
-        {(value) => (
-          <>
-            <div class="context-label">
-              <span>上下文用量</span>
-              <strong>{ratio() > 0 && ratio() < 1 ? '<1%' : `${Math.round(ratio())}%`}</strong>
-            </div>
-            <Meter
-              class="usage-meter"
-              maxValue={Math.max(value().limit, 1)}
-              value={value().tokens}
-              aria-label="上下文用量"
-            >
-              <Meter.Track class="usage-track">
-                <Meter.Fill class="usage-fill" />
-              </Meter.Track>
-            </Meter>
-            <div class="context-caption">
-              <span>
-                {shortNumber(value().tokens)} / {shortNumber(value().limit)} tokens
-              </span>
-              <Show when={ratio() >= 80}>
-                <span>建议压缩历史</span>
-              </Show>
-            </div>
-          </>
-        )}
-      </Show>
-    </div>
-  );
-}
-function MessageList(props: {
-  facts: Accessor<MessageFact[]>;
-  filter: string;
-  jump?: (id: string) => void;
-  fixed?: boolean;
-}) {
-  const visible = createMemo(() =>
-    props
-      .facts()
-      .filter((fact) => props.filter === 'all' || fact.message.source === props.filter)
-      .slice(-80)
-      .reverse(),
-  );
-  return (
-    <div id={props.fixed ? 'inbox-list' : undefined} class="inbox-list">
-      <For each={visible().map((fact) => fact.id)} fallback={<p class="empty-copy">暂无匹配的消息记录。</p>}>
-        {(id) => {
-          const fact = () => visible().find((fact) => fact.id === id)!;
-          return (
-            <article class="inbox-card">
-              <div class="inbox-card-head">
-                <div>
-                  <strong>{senderName(fact().message)}</strong>
-                  <small>
-                    {fact().tool
-                      ? `由 ${fact().tool} 接收`
-                      : fact().message.source === 'user'
-                        ? '用户消息'
-                        : fact().message.source === 'system'
-                          ? '系统通知'
-                          : 'Agent 消息'}
-                  </small>
-                </div>
-                <span class={`inbox-state ${fact().status === '已消费' ? 'consumed' : 'queued'}`}>
-                  {fact().status}
-                </span>
-                <Button
-                  class="message-jump"
-                  type="button"
-                  onClick={() => props.jump?.(id.split(':')[0])}
-                  data-jump-turn={id.split(':')[0]}
-                  aria-label="定位到对话"
-                  title="定位到对话"
-                >
-                  <Icon name="right" />
-                </Button>
-              </div>
-              <p>{inputText(fact().message)}</p>
-            </article>
-          );
-        }}
-      </For>
     </div>
   );
 }

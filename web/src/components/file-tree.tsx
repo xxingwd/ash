@@ -2,7 +2,7 @@ import { ScrollArea } from './scroll-area';
 import { Button } from '@kobalte/core/button';
 import { createVirtualizer, defaultRangeExtractor, observeElementRect } from '@tanstack/solid-virtual';
 import { For, Show, createMemo, createSignal, onMount, onCleanup } from 'solid-js';
-import { ChevronRight, ArrowUpRight } from 'lucide-solid';
+import { ArrowUpRight } from 'lucide-solid';
 import type { TreeRow } from '../file-tree';
 import { FileIcon } from './file-icon';
 import { Spinner } from './icon';
@@ -11,7 +11,6 @@ export function FileTree(props: {
   rows: readonly TreeRow[];
   active?: string;
   label: string;
-  rowClass?: string;
   busy?: (path: string) => boolean;
   status?: (path: string) => { code: string; label: string } | undefined;
   onToggle: (row: TreeRow) => void;
@@ -29,7 +28,7 @@ export function FileTree(props: {
       return props.rows.length;
     },
     getScrollElement: () => scroll,
-    estimateSize: () => (touch.matches ? 44 : 30),
+    estimateSize: () => (touch.matches ? 44 : 26),
     observeElementRect: (instance, update) =>
       observeElementRect(instance, (rect) => {
         // Retained workspace tabs briefly have zero dimensions while hidden.
@@ -105,7 +104,6 @@ export function FileTree(props: {
               {(row) => (
                 <Button
                   class="file-tree-row"
-                  classList={{ [props.rowClass ?? '']: !!props.rowClass }}
                   role="treeitem"
                   aria-label={row().name}
                   aria-level={row().depth + 1}
@@ -117,22 +115,17 @@ export function FileTree(props: {
                   title={`${path}${props.status?.(path) ? ` · ${props.status(path)!.label}` : ''}`}
                   style={{
                     top: `${itemByPath().get(path)?.start ?? 0}px`,
-                    'padding-inline-start': `${8 + row().depth * 16}px`,
+                    'padding-inline-start': `${6 + row().depth * 12}px`,
                   }}
                   onFocus={() => setFocused(path)}
                   onKeyDown={(event) => navigate(event, row())}
                   onClick={() => (row().directory ? props.onToggle(row()) : props.onOpen(row()))}
                 >
                   <For each={Array.from({ length: row().depth })}>
-                    {(_, index) => <span class="tree-guide" style={{ left: `${15 + index() * 16}px` }} />}
+                    {(_, index) => <span class="tree-guide" style={{ left: `${14 + index() * 12}px` }} />}
                   </For>
-                  <span class="tree-chevron">
-                    <Show when={row().directory}>
-                      <ChevronRight classList={{ expanded: row().expanded }} />
-                    </Show>
-                  </span>
                   <Show when={!props.busy?.(path)} fallback={<Spinner />}>
-                    <FileIcon name={row().name} directory={row().directory} expanded={row().expanded} />
+                    <FileIcon directory={row().directory} expanded={row().expanded} />
                   </Show>
                   <span class="tree-label">{row().name}</span>
                   <Show when={row().symlink}>

@@ -23,16 +23,16 @@ export const defaultThemes: Record<ThemeVariant, ThemeConfig> = {
   light: {
     variant: 'light',
     theme: {
-      surface: '#ffffff',
-      ink: '#000000',
-      accent: '#007acc',
+      surface: '#fcfcfb',
+      ink: '#242424',
+      accent: '#525252',
       contrast: 45,
       semanticColors: {
         thinking: '#6b6b76',
         tool: '#555560',
-        skill: '#0000ff',
-        diffAdded: '#008000',
-        diffRemoved: '#ee0000',
+        skill: '#695b8c',
+        diffAdded: '#33734b',
+        diffRemoved: '#b54b50',
         success: '#216c48',
         error: '#b22d35',
         warning: '#825516',
@@ -42,16 +42,16 @@ export const defaultThemes: Record<ThemeVariant, ThemeConfig> = {
   dark: {
     variant: 'dark',
     theme: {
-      surface: '#161618',
-      ink: '#e8e8ec',
-      accent: '#007acc',
+      surface: '#171717',
+      ink: '#e7e7e5',
+      accent: '#c7c7c4',
       contrast: 45,
       semanticColors: {
         thinking: '#a0a0ac',
         tool: '#b8b8c2',
-        skill: '#0000ff',
-        diffAdded: '#008000',
-        diffRemoved: '#ee0000',
+        skill: '#b5a4d3',
+        diffAdded: '#8ac9a6',
+        diffRemoved: '#e3999d',
         success: '#8ac9a6',
         error: '#f098a1',
         warning: '#e4bb7b',
@@ -90,7 +90,7 @@ export function contrastRatio(a: string, b: string): number {
 
 export function themeTokens(config: ThemeConfig): Record<string, string> {
   const { surface, ink, accent, contrast, semanticColors: semantic } = config.theme;
-  const panel = mixColor(ink, surface, 0.035);
+  const panel = mixColor(ink, surface, 0.028);
   // Secondary text stays readable on both the canvas and raised surfaces.
   const readable = (color: string) => {
     for (let amount = 0; amount <= 1; amount += 0.05) {
@@ -104,14 +104,14 @@ export function themeTokens(config: ThemeConfig): Record<string, string> {
   return {
     '--canvas': surface,
     '--surface': panel,
-    '--surface-2': mixColor(ink, surface, 0.085),
-    '--surface-3': mixColor(ink, surface, 0.13),
+    '--surface-2': mixColor(ink, surface, 0.065),
+    '--surface-3': mixColor(ink, surface, 0.105),
     '--line': mixColor(ink, surface, 0.1),
     '--line-strong': mixColor(ink, surface, 0.22),
     '--text': ink,
-    '--muted': tone(0.76),
-    '--subtle': tone(0.68),
-    '--quiet': tone(0.62),
+    '--muted': tone(0.64),
+    '--subtle': tone(0.54),
+    '--quiet': tone(0.48),
     '--accent': readable(accent),
     '--accent-strong': readable(mixColor(ink, accent, 0.3)),
     '--on-accent': contrastRatio(surface, readable(accent)) >= 4.5 ? surface : ink,

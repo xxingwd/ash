@@ -4,6 +4,7 @@ import { activePanel, findPanel, closePanel, panelDescription } from '../panels'
 import { toggleSide } from '../layout';
 import { actions } from '../actions';
 import { MenuTrigger } from './context-menu';
+import { modalOpen } from '../overlays';
 
 export function WorkspaceHeaderMenu(props: {
   children: (Trigger: Component<{ children: JSX.Element }>) => JSX.Element;
@@ -36,7 +37,7 @@ export function WorkspaceHeaderMenu(props: {
           aria-label="工作区标签操作"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            if (!focus.restore) return;
+            if (!focus.restore || modalOpen()) return;
             const tab =
               trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(target())}"]`) ??
               trigger.querySelector<HTMLElement>(

@@ -15,7 +15,7 @@ export function ModelSelect() {
         ui.modelBusy ||
         ui.sending ||
         ui.navigationBusy ||
-        (!ui.draft && (!ui.ready || ui.view?.phase !== 'idle' || !!ui.view.queued_turns)),
+        (!ui.draft && (!ui.ready || !!ui.view?.active_turn || !!ui.view?.queued)),
     };
   });
   const choices = () => state().models?.choices ?? [];
@@ -23,6 +23,7 @@ export function ModelSelect() {
   return (
     <Show when={choices().length}>
       <Select<ModelOption>
+        class="model-select"
         options={choices()}
         value={selected()}
         optionValue="id"

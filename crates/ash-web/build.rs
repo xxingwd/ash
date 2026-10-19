@@ -21,8 +21,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !web.join("node_modules").is_dir() {
         npm(&web, &["ci", "--no-audit", "--no-fund"], &output)?;
     }
-    npm(&web, &["run", "build"], &output)?;
-    let dist = web.join("dist");
+    let dist = Path::new(&output).join("web");
+    npm(
+        &web,
+        &[
+            "run",
+            "build",
+            "--",
+            "--outDir",
+            dist.to_str().ok_or("non-UTF-8 frontend output directory")?,
+            "--emptyOutDir",
+        ],
+        &output,
+    )?;
     let mut paths = Vec::new();
     collect(&dist, &mut paths)?;
     paths.sort();

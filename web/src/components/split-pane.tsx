@@ -10,7 +10,7 @@ export function SplitPane(props: {
   children: JSX.Element;
 }) {
   const key = props.storageKey ?? `ash:split:${props.name}`;
-  const clamp = (value: number) => Math.max(20, Math.min(60, value));
+  const clamp = (value: number) => Math.max(10, Math.min(60, value));
   const [ratio, setRatio] = createSignal(
     (() => {
       try {
@@ -39,6 +39,7 @@ export function SplitPane(props: {
   return (
     <div
       class="resource-layout"
+      data-resource={props.name}
       classList={{ 'tree-hidden': props.collapsed }}
       ref={root}
       style={{ '--tree-ratio': `${ratio()}%` }}
@@ -51,7 +52,7 @@ export function SplitPane(props: {
         tabIndex={0}
         aria-label={props.name === 'files' ? '调整文件树与预览比例' : '调整 Git 树与差异比例'}
         aria-orientation="vertical"
-        aria-valuemin={20}
+        aria-valuemin={10}
         aria-valuemax={60}
         aria-valuenow={Math.round(ratio())}
         onDblClick={() => {

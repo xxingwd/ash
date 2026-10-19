@@ -2,7 +2,7 @@
 
 ## 项目结构与模块组织
 
-Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责会话、提示词、技能与 MCP；`ash-collab` 实现子代理协调与消息投递；`ash-app` 负责配置、模型、项目登记和会话生命周期；`ash-tui` 实现内联 UI；`ash-cli` 构建可执行二进制。测试与被测模块放在一起，序列化契约的回归测试主要位于 `ash-core` 与持久化模块中。架构约束记录在 `DESIGN.md` 中；协作契约见 `COLLABORATION.md`，Rust API 迁移见 `MIGRATING.md`。
+Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 构建可执行二进制。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，破坏性切换见 `MIGRATING.md`。
 
 ## 构建、测试与开发命令
 
@@ -41,6 +41,12 @@ Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类�
 ### 仓库约定
 
 使用默认 `rustfmt` 输出（四空格缩进）。遵循 Rust 命名约定：模块、函数、测试用 `snake_case`；类型与 trait 用 `PascalCase`；常量用 `SCREAMING_SNAKE_CASE`。协议相关的翻译逻辑放在 `ash-protocol`，共享抽象放在 `ash-core`，终端状态不要进入 agent 层。优先使用 typed errors 与可取消的异步代码，避免 panic 或阻塞操作。
+
+## Web 界面设计规范
+
+Web 界面遵循「简约、紧凑、协调、符合直觉」：内容优先，减少视觉噪声，提高信息密度，同时保留清晰的文字和操作反馈。设计、修改或审查 Web 前端时，读取并遵守仓库内的 [frontend-review](.agents/skills/frontend-review/SKILL.md) Skill。
+
+完整视觉与交互规范统一维护在 [Web 界面设计规范](.agents/skills/frontend-review/references/web-design.md)，更新链路、节点身份、滚动、焦点与回归方法见 [浏览器回归方法](.agents/skills/frontend-review/references/browser-checks.md)。设计探索结合已安装的 `ui-ux-pro-max` Skill，以本项目规范为准，不直接套用与工作区无关的营销页设计。
 
 ## 测试指南
 

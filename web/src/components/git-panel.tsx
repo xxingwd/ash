@@ -1,7 +1,8 @@
+import { ResourceHeader } from './resource-header';
 import { Button } from '@kobalte/core/button';
 import { Tabs } from '@kobalte/core/tabs';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { createSignal, createMemo, Show, type JSX } from 'solid-js';
+import { createSignal, createMemo, Show } from 'solid-js';
 import { List, FolderTree, GitBranch } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readGit } from '../workspace-api';
@@ -25,7 +26,6 @@ export function GitPanel(props: {
   root?: string;
   active?: string;
   onOpen: (target: Extract<PreviewTarget, { kind: 'git' }>) => void;
-  children: (tree: JSX.Element) => JSX.Element;
 }) {
   const [git, { refetch }] = createAbortableResource(
     () => ({ directory: props.directory, path: props.root || '' }),
@@ -64,108 +64,111 @@ export function GitPanel(props: {
       .length;
   return (
     <div class="resource-pane git-pane">
-      <div class="resource-toolbar">
-        <Tabs value={area()} onChange={setArea}>
+      <ResourceHeader
+        actions={
+          <>
+            <ToggleButton
+              class="icon-button"
+              pressed={list()}
+              onChange={setList}
+              aria-label="以列表显示更改"
+              title={list() ? '切换为目录树' : '切换为文件列表'}
+            >
+              <Show when={list()} fallback={<List />}>
+                <FolderTree />
+              </Show>
+            </ToggleButton>
+            <Button
+              class="icon-button"
+              aria-label="刷新 Git 状态"
+              title="刷新 Git 状态"
+              disabled={git.loading}
+              onClick={() => refetch()}
+            >
+              <Show when={git.loading} fallback={<Icon name="refresh" />}>
+                <Spinner />
+              </Show>
+            </Button>
+          </>
+        }
+      >
+        <Tabs
+          class="git-areas"
+          value={area()}
+          onChange={setArea}
+          onFocusIn={(event) => event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
+        >
           <Tabs.List class="resource-switch" aria-label="Git 差异范围">
             <Tabs.Trigger value="worktree" aria-label="工作区">
-              工作区{' '}
-              <span class="resource-count" aria-hidden="true">
-                {count(false)}
-              </span>
+              工作区
+              <span aria-hidden="true">{count(false)}</span>
             </Tabs.Trigger>
             <Tabs.Trigger value="index" aria-label="暂存区">
-              暂存区{' '}
-              <span class="resource-count" aria-hidden="true">
-                {count(true)}
-              </span>
+              暂存区
+              <span aria-hidden="true">{count(true)}</span>
             </Tabs.Trigger>
           </Tabs.List>
         </Tabs>
-        <ToggleButton
-          class="icon-button git-view-toggle"
-          pressed={list()}
-          onChange={setList}
-          aria-label="以列表显示更改"
-          title={list() ? '切换为目录树' : '切换为文件列表'}
+      </ResourceHeader>
+      <div class="resource-pane">
+        <Show
+          when={!git.error}
+          fallback={
+            <p class="resource-error" role="alert">
+              {git.error?.message}
+            </p>
+          }
         >
-          <Show when={list()} fallback={<List />}>
-            <FolderTree />
-          </Show>
-        </ToggleButton>
-        <Button
-          class="icon-button"
-          aria-label="刷新 Git 状态"
-          title="刷新 Git 状态"
-          disabled={git.loading}
-          onClick={() => refetch()}
-        >
-          <Show when={git.loading} fallback={<Icon name="refresh" />}>
-            <Spinner />
-          </Show>
-        </Button>
-      </div>
-      {props.children(
-        <div class="resource-pane git-tree-body">
           <Show
-            when={!git.error}
+            when={git()}
             fallback={
-              <p class="resource-error" role="alert">
-                {git.error?.message}
+              <p class="resource-empty">
+                <Spinner /> 正在读取 Git…
               </p>
             }
           >
             <Show
-              when={git()}
+              when={files().length}
               fallback={
-                <p class="resource-empty">
-                  <Spinner /> 正在读取 Git…
-                </p>
+                <div class="resource-blank">
+                  <GitBranch />
+                  <span>{area() === 'index' ? '暂存区为空' : '工作区没有更改'}</span>
+                </div>
               }
             >
-              <Show
-                when={files().length}
-                fallback={
-                  <div class="resource-blank">
-                    <GitBranch />
-                    <span>{area() === 'index' ? '暂存区为空' : '工作区没有更改'}</span>
-                  </div>
+              <FileTree
+                rows={rows()}
+                active={props.active?.slice((git()?.root.length ?? 0) + 1)}
+                label="Git 更改"
+                status={(path) => {
+                  const file = byPath().get(path);
+                  if (!file) return;
+                  const code = area() === 'index' ? file.index : file.worktree;
+                  return {
+                    code,
+                    label: `${labels[code] ?? code}${file.previous ? ` · ${file.previous} → ${file.path}` : ''}`,
+                  };
+                }}
+                onToggle={(row) =>
+                  setCollapsed((previous) => {
+                    const next = new Set(previous);
+                    next.has(row.path) ? next.delete(row.path) : next.add(row.path);
+                    return next;
+                  })
                 }
-              >
-                <FileTree
-                  rows={rows()}
-                  active={props.active?.slice((git()?.root.length ?? 0) + 1)}
-                  label="Git 更改"
-                  rowClass="git-entry"
-                  status={(path) => {
-                    const file = byPath().get(path);
-                    if (!file) return;
-                    const code = area() === 'index' ? file.index : file.worktree;
-                    return {
-                      code,
-                      label: `${labels[code] ?? code}${file.previous ? ` · ${file.previous} → ${file.path}` : ''}`,
-                    };
-                  }}
-                  onToggle={(row) =>
-                    setCollapsed((previous) => {
-                      const next = new Set(previous);
-                      next.has(row.path) ? next.delete(row.path) : next.add(row.path);
-                      return next;
-                    })
-                  }
-                  onOpen={(row) => {
-                    props.onOpen({
-                      kind: 'git',
-                      directory: props.directory,
-                      path: `${git()!.root}/${row.path}`,
-                      staged: area() === 'index',
-                    });
-                  }}
-                />
-              </Show>
+                onOpen={(row) => {
+                  props.onOpen({
+                    kind: 'git',
+                    directory: props.directory,
+                    path: `${git()!.root}/${row.path}`,
+                    staged: area() === 'index',
+                  });
+                }}
+              />
             </Show>
           </Show>
-        </div>,
-      )}
+        </Show>
+      </div>
     </div>
   );
 }

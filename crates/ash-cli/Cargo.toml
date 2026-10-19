@@ -11,16 +11,12 @@ path = "src/main.rs"
 cli-updater.workspace = true
 ash-app.workspace = true
 ash-core = { workspace = true }
-ash-tui = { workspace = true }
 ash-web = { workspace = true }
 tokio = { workspace = true }
-futures = { workspace = true }
 clap = { workspace = true }
-tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
-owo-colors = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

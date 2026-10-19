@@ -1,3 +1,4 @@
+import { ResourceHeader } from './resource-header';
 import { ToggleButton } from '@kobalte/core/toggle-button';
 import { FolderTree } from 'lucide-solid';
 import { createEffect, createSignal, on, Show } from 'solid-js';
@@ -107,12 +108,11 @@ function ExplorerContent(props: {
       }
     >
       <Show when={props.independent && !details.selected()}>
-        <div class="resource-toolbar">
-          {toggle()}
+        <ResourceHeader actions={toggle()}>
           <span class="resource-path" title={root}>
             {root.split('/').filter(Boolean).at(-1) || '/'}
           </span>
-        </div>
+        </ResourceHeader>
       </Show>
       <ResourceDetails
         state={details}

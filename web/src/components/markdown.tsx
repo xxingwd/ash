@@ -5,6 +5,7 @@ import { createRenderEffect, createSignal, For, onCleanup } from 'solid-js';
 import { markdown } from '../format';
 import type { CodeHighlighter } from '../highlight';
 import { inspect } from '../inspector';
+import { Icon } from './icon';
 
 // Only rich-text HTML needs a DOM patcher. Solid owns the shell, messages and controls.
 // Appending text suffixes preserves a selection in an already rendered prefix.
@@ -126,11 +127,12 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
               class="copy-button"
               data-copy-code
               aria-label="复制代码"
+              title="复制代码"
               onClick={() =>
                 actions.copyText(toolbar.closest('.code-card')?.querySelector('code')?.textContent ?? '')
               }
             >
-              复制代码
+              <Icon name="copy" />
             </Button>
           </Portal>
         )}

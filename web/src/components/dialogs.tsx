@@ -2,13 +2,119 @@ import { createEffect, createSignal, onCleanup } from 'solid-js';
 import { Dialog } from '@kobalte/core/dialog';
 import { Button } from '@kobalte/core/button';
 import { TextField } from '@kobalte/core/text-field';
-import { projectDialogOpen, setProjectDialogOpen, restoreOverlayFocus } from '../overlays';
+import {
+  projectDialogOpen,
+  setProjectDialogOpen,
+  restoreOverlayFocus,
+  renameSessionTarget,
+  setRenameSessionTarget,
+} from '../overlays';
 import { actions } from '../actions';
-import { api, errorDetails } from '../api';
+import { errorDetails } from '../api';
+import { rpc } from '../rpc';
 import type { Project } from '../types';
 import { Icon } from './icon';
 import { primaryKey } from '../workspace-shortcuts';
 import { For } from 'solid-js';
+
+export function RenameSessionDialog() {
+  const [name, setName] = createSignal('');
+  const [error, setError] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  let input!: HTMLInputElement;
+  let returnFocus: HTMLElement | null = null;
+  createEffect(() => {
+    const target = renameSessionTarget();
+    if (target) {
+      returnFocus = target.returnFocus;
+      setName(target.title);
+      setError('');
+      setBusy(false);
+    }
+  });
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    const target = renameSessionTarget();
+    if (!target || busy()) return;
+    const title = name().trim();
+    if (!title) {
+      setError('请输入会话名称。');
+      input.focus();
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await actions.renameSession(target.id, title);
+      if (renameSessionTarget() === target) setRenameSessionTarget(null);
+    } catch (cause) {
+      if (renameSessionTarget() === target) setError(errorDetails(cause).message);
+    } finally {
+      if (renameSessionTarget() === target) setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open={!!renameSessionTarget()}
+      onOpenChange={(open) => {
+        if (!open) setRenameSessionTarget(null);
+      }}
+      translations={{ dismiss: '关闭' }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay class="dialog-overlay" />
+        <Dialog.Content
+          id="rename-session-dialog"
+          class="dialog-content rename-session-dialog"
+          aria-modal="true"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            input.focus();
+            input.select();
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            restoreOverlayFocus(returnFocus);
+          }}
+        >
+          <form onSubmit={submit} aria-busy={busy()}>
+            <Dialog.Title>重命名会话</Dialog.Title>
+            <Dialog.Description class="sr-only">修改会话在项目列表中的显示名称。</Dialog.Description>
+            <TextField
+              value={name()}
+              onChange={(value) => {
+                setName(value);
+                setError('');
+              }}
+              disabled={busy()}
+              validationState={error() ? 'invalid' : 'valid'}
+            >
+              <TextField.Label>会话名称</TextField.Label>
+              <TextField.Input
+                ref={input}
+                autocomplete="off"
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && event.isComposing) event.preventDefault();
+                }}
+              />
+              <TextField.ErrorMessage class="form-error" forceMount role="alert">
+                {error()}
+              </TextField.ErrorMessage>
+            </TextField>
+            <div class="dialog-actions">
+              <Dialog.CloseButton class="secondary-button" aria-label="取消">
+                取消
+              </Dialog.CloseButton>
+              <Button class="primary-button" type="submit" disabled={busy()}>
+                {busy() ? '正在保存…' : '保存'}
+              </Button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog>
+  );
+}
 
 export function ProjectDialog() {
   const [directory, setDirectory] = createSignal('');
@@ -44,10 +150,9 @@ export function ProjectDialog() {
     setError('');
     setInvalid(false);
     try {
-      const project = await api<Project>('/api/projects', {
-        method: 'POST',
-        body: { directory: directory().trim(), name: name().trim() || null },
-        signal: request.signal,
+      const project = await rpc.call<Project>('project/create', {
+        directory: directory().trim(),
+        name: name().trim() || null,
       });
       request.signal.throwIfAborted();
       await actions.addProject(project);
@@ -84,7 +189,13 @@ export function ProjectDialog() {
           }}
         >
           <form id="project-form" onSubmit={submit} aria-busy={busy()}>
-            <Dialog.Title id="project-dialog-title">打开项目</Dialog.Title>
+            <div class="dialog-title-row">
+              <Dialog.Title id="project-dialog-title">打开项目</Dialog.Title>
+              <Dialog.CloseButton class="icon-button" aria-label="关闭打开项目">
+                <Icon name="close" />
+              </Dialog.CloseButton>
+            </div>
+            <Dialog.Description class="empty-copy">从已有目录开始一个工作区。</Dialog.Description>
             <TextField
               value={directory()}
               onChange={(value) => {

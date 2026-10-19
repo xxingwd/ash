@@ -2,7 +2,7 @@ import { createSignal } from 'solid-js';
 import { drawer, openDrawer, setDrawer } from './overlays';
 
 export type Side = 'left' | 'right';
-const defaults = { left: 260, right: 520 };
+const defaults = { left: 240, right: 360 };
 const limits = { left: [200, 420], right: [280, 800] } as const;
 function savedWidth(side: Side) {
   try {

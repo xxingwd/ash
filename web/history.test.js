@@ -1,0 +1,297 @@
+import { chromium } from 'playwright';
+import assert from 'node:assert/strict';
+import { makeSession, mockRpc, setTheme, waitForApp, zeroUsage } from './test-helpers.js';
+
+const browser = await chromium.launch({
+  executablePath: process.env.ASH_WEB_BROWSER_PATH,
+  args: ['--no-sandbox'],
+});
+const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+const errors = [],
+  calls = [];
+page.on('pageerror', (error) => errors.push(error.message));
+const project = { id: 'history-project', name: '历史检查', directory: '/fixture/history', archived: false };
+const session = makeSession('history-session', project.id);
+const short = makeSession('short-session', project.id, { title: '短会话' });
+const turn = {
+  id: 'history-turn',
+  session_id: session.id,
+  kind: 'input',
+  started_at: '',
+  result: { kind: 'stopped', reason: 'EndTurn' },
+  confirmed_usage: zeroUsage,
+};
+function entry(index, sessionId = session.id) {
+  return {
+    id: `${sessionId}-${index}`,
+    session_id: sessionId,
+    created_at: '',
+    discarded_at: null,
+    body:
+      index % 2 === 0
+        ? {
+            kind: 'input',
+            source: { kind: 'user' },
+            in_reply_to: null,
+            input: { content: [{ kind: 'text', text: `用户输入 ${index}\n**保留原样**\n第二行` }] },
+            queue_order: String(index),
+            processing: { kind: 'turn', turn_id: turn.id, history_seq: String(index) },
+          }
+        : {
+            kind: 'output',
+            turn_id: turn.id,
+            history_seq: String(index),
+            items: [
+              {
+                kind: 'text',
+                text: `回复 ${index}\n\n这是一段历史内容，用于检查向上展开后阅读位置保持不变。\n\n继续查看更早的记录。`,
+              },
+            ],
+          },
+  };
+}
+const history = Array.from({ length: 105 }, (_, index) => entry(index));
+let registration = 0,
+  detailSubscription;
+await page.addInitScript(
+  ({ project, session }) =>
+    localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
+  { project, session },
+);
+const sockets = await mockRpc(page, (call) => {
+  calls.push(call.method);
+  if (call.method === 'initialize') return { protocol_version: 1 };
+  if (call.method === 'model/list') return { current: '', choices: [] };
+  if (call.method === 'subscription/unsubscribe') return null;
+  if (call.method === 'subscription/subscribe') {
+    const scope = call.params.scope,
+      id = String(++registration);
+    if (scope.kind === 'session' && scope.session_id === session.id) detailSubscription = id;
+    return {
+      subscription_id: id,
+      snapshot: {
+        scope,
+        projects: scope.kind === 'projects' ? [project] : [],
+        sessions: scope.kind === 'projects' ? [] : [session, short],
+        entries:
+          scope.kind !== 'session' ? [] : scope.session_id === session.id ? history : [entry(0, short.id)],
+        turns: scope.kind === 'session' ? [turn] : [],
+        previews: [],
+      },
+    };
+  }
+  throw new Error(`Unexpected RPC: ${call.method}`);
+});
+const frames = () =>
+  page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const count = (value) =>
+  page.waitForFunction(
+    (n) => document.querySelectorAll('#conversation .conversation-entry').length === n,
+    value,
+  );
+async function checkAnchor() {
+  await frames();
+  const anchor = await page.evaluate(() => ({
+    connected: window.historyAnchor.node.isConnected,
+    top: window.historyAnchor.node.getBoundingClientRect().top,
+    expected: window.historyAnchor.top,
+    scrollTop: document.querySelector('#conversation').scrollTop,
+  }));
+  assert.ok(
+    anchor.connected && Math.abs(anchor.top - anchor.expected) < 1,
+    `Prepending history preserves the same visible Step and its position: ${JSON.stringify(anchor)}`,
+  );
+}
+try {
+  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
+  await page.locator('.app-shell').waitFor();
+  await waitForApp(page);
+  await count(40);
+  await frames();
+  assert.equal(
+    await page.locator('#conversation .conversation-entry').first().getAttribute('id'),
+    'entry-history-session-65',
+  );
+  assert.equal(
+    await page.locator('#entry-history-session-104 .prose').innerText(),
+    '用户输入 104\n**保留原样**\n第二行',
+  );
+  for (const theme of ['light', 'dark']) {
+    await setTheme(page, theme);
+    for (const width of [1440, 375, 320]) {
+      await page.setViewportSize({ width, height: 960 });
+      const alignment = await page.locator('#entry-history-session-104 .step-content').evaluate((node) => {
+        const bubble = node.getBoundingClientRect(),
+          composer = document.querySelector('.composer').getBoundingClientRect();
+        return {
+          right: Math.abs(bubble.right - composer.right),
+          width: bubble.width / composer.width,
+          radius: getComputedStyle(node).borderRadius,
+          whitespace: getComputedStyle(node.querySelector('.prose')).whiteSpace,
+        };
+      });
+      assert.ok(
+        alignment.right < 1,
+        'User input aligns to the actual right edge of the reading column and composer',
+      );
+      assert.ok(alignment.width <= 0.901);
+      assert.equal(alignment.radius, '8px');
+      assert.equal(alignment.whitespace, 'pre-wrap');
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await frames();
+  await page.evaluate(() => {
+    const host = document.querySelector('#conversation');
+    host.scrollTop = 80;
+    const node = [...host.querySelectorAll('.conversation-step')].find(
+      (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
+    );
+    window.historyAnchor = { node, top: node.getBoundingClientRect().top };
+    host.dispatchEvent(new Event('scroll'));
+    for (let index = 0; index < 5; index++)
+      host.dispatchEvent(new WheelEvent('wheel', { deltaY: -10, bubbles: true }));
+  });
+  await count(80);
+  await checkAnchor();
+  assert.equal(
+    await page.locator('#conversation .conversation-entry').first().getAttribute('id'),
+    'entry-history-session-25',
+  );
+  for (const socket of sockets)
+    socket.send(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'event',
+        params: { subscription_id: detailSubscription, event: { kind: 'entry', entry: entry(105) } },
+      }),
+    );
+  await count(81);
+  await checkAnchor();
+  await page.getByRole('button', { name: '更早的记录', exact: true }).evaluate((node) => node.click());
+  await count(106);
+  await checkAnchor();
+  assert.equal(await page.getByRole('button', { name: '更早的记录', exact: true }).count(), 0);
+  assert.equal(
+    await page.locator('#conversation .conversation-entry').first().getAttribute('id'),
+    'entry-history-session-0',
+  );
+  await page.locator('[data-session="short-session"]').click();
+  await count(1);
+  assert.equal(await page.getByRole('button', { name: '更早的记录', exact: true }).count(), 0);
+  await page.locator('[data-session="history-session"]').click();
+  await count(106);
+  await page.reload();
+  await page.locator('.app-shell').waitFor();
+  await waitForApp(page);
+  await count(40);
+  await frames();
+  const viewport = page.locator('#conversation');
+  const thumb = page.locator('#conversation + .scroll-track .scroll-thumb');
+  const thumbBox = await thumb.boundingBox();
+  const viewportBox = await viewport.boundingBox();
+  const pointerX = thumbBox.x + thumbBox.width / 2;
+  const pointerY = viewportBox.y + thumbBox.height / 2 + 1;
+  const retained = await page.locator('#entry-history-session-65 .conversation-step').elementHandle();
+  await page.mouse.move(pointerX, thumbBox.y + thumbBox.height / 2);
+  await page.mouse.down();
+  for (const y of [pointerY, pointerY + 1, pointerY, viewportBox.y - 50, viewportBox.y - 40, pointerY]) {
+    await page.mouse.move(pointerX, y);
+    await frames();
+    assert.equal(
+      await viewport.locator('.conversation-entry').count(),
+      40,
+      'Dragging near the top defers history expansion until release',
+    );
+    const current = await thumb.boundingBox();
+    assert.ok(
+      Math.abs(current.y + current.height / 2 - Math.max(viewportBox.y + current.height / 2, y)) < 1,
+      'The thumb stays under the pointer throughout the drag',
+    );
+  }
+  await viewport.evaluate((host) => {
+    const node = [...host.querySelectorAll('.conversation-step')].find(
+      (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
+    );
+    window.historyAnchor = { node, top: node.getBoundingClientRect().top };
+  });
+  await page.mouse.up();
+  await count(80);
+  await checkAnchor();
+  assert.ok(await retained.evaluate((node) => node.isConnected), 'History expansion retains existing Steps');
+  await frames();
+  assert.equal(
+    await viewport.locator('.conversation-entry').count(),
+    80,
+    'Releasing the thumb expands only one page',
+  );
+
+  await page.reload();
+  await waitForApp(page);
+  await count(40);
+  await frames();
+  const streamingThumb = await thumb.boundingBox();
+  await page.mouse.move(
+    streamingThumb.x + streamingThumb.width / 2,
+    streamingThumb.y + streamingThumb.height / 2,
+  );
+  await page.mouse.down();
+  const beforeAppend = await viewport.evaluate((host) => host.scrollTop);
+  const appended = entry(105);
+  appended.body.items[0].text = Array(40).fill('拖动期间的新回复不应抢走阅读位置。').join('\n\n');
+  for (const socket of sockets)
+    socket.send(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'event',
+        params: { subscription_id: detailSubscription, event: { kind: 'entry', entry: appended } },
+      }),
+    );
+  await count(41);
+  await frames();
+  assert.equal(
+    await viewport.evaluate((host) => host.scrollTop),
+    beforeAppend,
+    'Grabbing the thumb immediately pauses following, even before moving',
+  );
+  await page.mouse.move(
+    streamingThumb.x + streamingThumb.width / 2,
+    streamingThumb.y + streamingThumb.height / 2 - 1,
+  );
+  await frames();
+  const afterMove = await viewport.evaluate((host) => host.scrollTop);
+  assert.ok(
+    afterMove < beforeAppend && beforeAppend - afterMove < 100,
+    'A small pointer movement after content grows keeps scrolling from the current position',
+  );
+  await page.mouse.up();
+
+  await page.reload();
+  await waitForApp(page);
+  await count(40);
+  await page.evaluate(async () => {
+    const { actions } = await import('/src/actions.ts');
+    actions.jumpToTurn('history-session-0');
+  });
+  await page.locator('#entry-history-session-0 .conversation-step').waitFor();
+  await frames();
+  assert.ok(
+    await page.locator('#entry-history-session-0 .conversation-step').evaluate((node) => {
+      const rect = node.getBoundingClientRect(),
+        host = document.querySelector('#conversation').getBoundingClientRect();
+      return rect.top >= host.top && rect.bottom <= host.bottom;
+    }),
+    'Jumping to an older entry reveals it before scrolling',
+  );
+  assert.ok(
+    calls.every((method) => !/session\/(history|content|pending)/.test(method)),
+    'History expands from the complete snapshot without obsolete cursor requests',
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    'Original user input, history expansion, scrollbar dragging, concurrent replies, stable reading anchors, session switching and older-entry navigation pass.',
+  );
+} finally {
+  await browser.close();
+}

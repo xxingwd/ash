@@ -1,5 +1,6 @@
 import { For, Show, type JSX } from 'solid-js';
 import { PreviewPanel } from './preview-panel';
+import { DiffPanel } from './diff-panel';
 
 export { createDetails } from '../detail-state';
 import { createDetails } from '../detail-state';
@@ -17,11 +18,22 @@ export function ResourceDetails(props: {
       <For each={props.state.entries()}>
         {(target) => (
           <div class="resource-detail" hidden={props.state.selected() !== target}>
-            <PreviewPanel
-              target={target}
-              navigation={props.navigation}
-              active={props.active && props.state.selected() === target}
-            />
+            {(() => {
+              switch (target.kind) {
+                case 'git':
+                case 'edit':
+                  return <DiffPanel target={target} />;
+                case 'file':
+                case 'url':
+                  return (
+                    <PreviewPanel
+                      target={target}
+                      navigation={props.navigation}
+                      active={props.active && props.state.selected() === target}
+                    />
+                  );
+              }
+            })()}
           </div>
         )}
       </For>

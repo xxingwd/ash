@@ -1,8 +1,8 @@
 # Third-party notices
 
-File type icons and the file-tree presentation are adapted from [OpenCode v2.0.28](https://github.com/anomalyco/opencode/tree/v2.0.28), commit `026b106bc5d41b679ffc413264229c340871e4d3`.
+The file-tree and diff presentation are adapted from [OpenCode v2.0.28](https://github.com/anomalyco/opencode/tree/v2.0.28), commit `026b106bc5d41b679ffc413264229c340871e4d3`.
 
-Sources: `packages/ui/src/components/file-icons/sprite.svg`, `packages/gui-extensions/src/file/tree-v2.tsx`, `packages/ui/src/styles/file-tree.css`, and `packages/session-ui/src/pierre/index.ts`. The integration uses Ash resource APIs and local theme tokens.
+Sources: `packages/gui-extensions/src/file/tree-v2.tsx`, `packages/ui/src/styles/file-tree.css`, and `packages/session-ui/src/pierre/index.ts`. The integration uses Ash resource APIs and local theme tokens.
 
 MIT License
 

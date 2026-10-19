@@ -1,0 +1,35 @@
+version: '3'
+
+vars:
+  API_PORT: '{{.API_PORT | default "8081"}}'
+  WEB_PORT: '{{.WEB_PORT | default "5178"}}'
+
+tasks:
+  dev:
+    desc: Start the Web backend and Vite with hot reload
+    failfast: true
+    deps: [dev:backend, dev:frontend]
+
+  dev:backend:
+    desc: Start the Rust Web backend
+    deps: [web:install]
+    cmds:
+      - cargo run -p ash-cli -- {{if .DATA_DIR}}--data-dir "{{.DATA_DIR}}"{{end}} web --host 127.0.0.1 --port {{.API_PORT}}
+
+  dev:frontend:
+    desc: Start Vite with hot reload and the backend API proxy
+    dir: web
+    deps: [web:install]
+    env:
+      ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT}}'
+    cmds:
+      - npm run dev -- --host 0.0.0.0 --port {{.WEB_PORT}} --strictPort
+
+  web:install:
+    internal: true
+    dir: web
+    run: once
+    sources: [package.json, package-lock.json]
+    generates: [node_modules/.package-lock.json]
+    cmds:
+      - npm ci --no-audit --no-fund

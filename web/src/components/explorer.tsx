@@ -1,3 +1,4 @@
+import { ResourceHeader } from './resource-header';
 import { Button } from '@kobalte/core/button';
 import { ListCollapse } from 'lucide-solid';
 import { createEffect, createMemo, createSignal, onCleanup, Show } from 'solid-js';
@@ -57,32 +58,37 @@ export function Explorer(props: {
     for (const path of new Set(['', ...expanded()])) void load(path);
   };
   return (
-    <div class="resource-pane explorer-pane">
-      <div class="resource-toolbar">
+    <div class="resource-pane">
+      <ResourceHeader
+        actions={
+          <>
+            <Button
+              class="icon-button"
+              aria-label="折叠所有文件夹"
+              title="折叠所有文件夹"
+              disabled={!expanded().size}
+              onClick={() => setExpanded(new Set())}
+            >
+              <ListCollapse />
+            </Button>
+            <Button
+              class="icon-button"
+              aria-label="刷新文件列表"
+              title="刷新文件列表"
+              disabled={pending().size > 0}
+              onClick={refresh}
+            >
+              <Show when={pending().has('')} fallback={<Icon name="refresh" />}>
+                <Spinner />
+              </Show>
+            </Button>
+          </>
+        }
+      >
         <span class="resource-path" title={props.root || props.directory}>
           {(props.root || props.directory).split('/').filter(Boolean).at(-1)}
         </span>
-        <Button
-          class="icon-button"
-          aria-label="折叠所有文件夹"
-          title="折叠所有文件夹"
-          disabled={!expanded().size}
-          onClick={() => setExpanded(new Set())}
-        >
-          <ListCollapse />
-        </Button>
-        <Button
-          class="icon-button"
-          aria-label="刷新文件列表"
-          title="刷新文件列表"
-          disabled={pending().size > 0}
-          onClick={refresh}
-        >
-          <Show when={pending().has('')} fallback={<Icon name="refresh" />}>
-            <Spinner />
-          </Show>
-        </Button>
-      </div>
+      </ResourceHeader>
       <Show when={error()}>
         <p class="resource-error" role="alert">
           {error()}
@@ -103,7 +109,6 @@ export function Explorer(props: {
             rows={rows()}
             active={props.active}
             label="项目文件"
-            rowClass="explorer-entry"
             busy={(path) => pending().has(path)}
             onToggle={toggle}
             onOpen={(row) => {

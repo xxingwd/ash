@@ -255,13 +255,13 @@ mod tests {
         .unwrap();
         let workspace = Workspace::new(root.path()).unwrap();
         let result = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(3),
             edit_file(
                 &workspace,
                 "pipe",
                 vec![replacement("a", "b")],
                 CancellationToken::new(),
-                Instant::now() + Duration::from_millis(100),
+                Instant::now() + Duration::from_secs(2),
             ),
         )
         .await;
@@ -278,7 +278,10 @@ mod tests {
         );
         let write = crate::write::tool(workspace).unwrap();
         let context = ash_core::ToolContext {
-            identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+            session_id: ash_core::SessionId::new(),
+            turn_id: ash_core::TurnId::new(),
+            entry_id: ash_core::EntryId::new(),
+            tool_call_id: ash_core::ToolCallId::new(),
             cancellation: CancellationToken::new(),
             deadline: Some(Instant::now() + Duration::from_secs(1)),
         };

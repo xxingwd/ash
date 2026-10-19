@@ -1,4 +1,5 @@
 /target/
+/.task/
 /tmp/
 /.env
 /.env.*

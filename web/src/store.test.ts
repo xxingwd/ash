@@ -1,91 +1,52 @@
-import { beforeEach, expect, test } from 'vitest';
-import {
-  cachedViews,
-  unread,
-  observeView,
-  markRead,
-  ui,
-  workspaces,
-  saveWorkspace,
-  pauseTailFollow,
-  tailFollows,
-} from './store';
-import type { SessionView } from './types';
-
-const view = (phase: SessionView['phase'], turn: string | null = null): SessionView => ({
-  id: 'session',
-  title: 'Test',
-  phase,
-  last_turn: turn,
-  last_result: turn ? 'stopped' : null,
-  queued_turns: 0,
-  current_input: null,
-  stats: {
-    turns: 0,
-    completed_tool_calls: 0,
-    usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
-  },
-  context: null,
-  activity: null,
-  collaboration: null,
-});
-beforeEach(() => {
-  cachedViews.clear();
-  unread.clear();
-  workspaces.clear();
-  ui.following = true;
-  ui.tailHoldUntil = 0;
-});
-test('opening historical completed sessions does not create unread notifications', () => {
-  observeView(view('idle', 'old'));
-  expect(unread.size).toBe(0);
-});
-test('background completion stays unread until the session is read', () => {
-  observeView(view('running'));
-  observeView(view('idle', 'finished'));
-  expect(unread.has('session')).toBe(true);
-  observeView(view('idle', 'finished'));
-  expect(unread.has('session')).toBe(true);
-  markRead('session');
-  observeView(view('idle', 'finished'));
-  expect(unread.size).toBe(0);
-});
-test('visible completion and compaction do not create unread messages', () => {
-  observeView(view('running', 'previous'));
-  observeView(view('idle', 'new'), true);
-  expect(unread.size).toBe(0);
-  observeView(view('compacting', 'new'));
-  observeView(view('idle', 'new'));
-  expect(unread.size).toBe(0);
-});
-test('new completion is detected even if a short run occurs between status polls', () => {
-  observeView(view('idle', 'old'));
-  observeView(view('idle', 'new'));
-  expect(unread.has('session')).toBe(true);
-});
-test('a disclosure hold keeps the tail from reclaiming the viewport', () => {
-  expect(tailFollows()).toBe(true);
-  pauseTailFollow(500);
-  expect(ui.following).toBe(false);
-  expect(tailFollows()).toBe(false);
-  ui.following = true;
-  expect(tailFollows()).toBe(false);
-  ui.tailHoldUntil = performance.now() - 1;
-  expect(tailFollows()).toBe(true);
-});
-test('retained session pages preserve reading state and evict the least recently visited', () => {
-  ui.draft = false;
-  for (let index = 0; index < 4; index++) {
-    ui.session = String(index);
-    saveWorkspace();
-  }
-  ui.session = '0';
-  ui.scrollTop = 245;
-  ui.following = false;
-  saveWorkspace();
-  ui.session = '4';
-  saveWorkspace();
-  expect(workspaces.size).toBe(4);
-  expect(workspaces.has('1')).toBe(false);
-  expect(workspaces.get('0')).toMatchObject({ scrollTop: 245, following: false });
+import { describe, it, expect } from 'vitest';
+import { facts, ui, projectRegistry, sessionsFor } from './store';
+import type { Session } from './protocol';
+describe('single canonical session state', () => {
+  it('projects navigation and selected view from the same session facts', () => {
+    const session: Session = {
+      id: 's',
+      project_id: 'p',
+      parent_id: null,
+      root_id: 's',
+      name: 'root',
+      title: null,
+      model: 'p/m',
+      profile: 'default',
+      archived: false,
+      revision: '0',
+      origin: null,
+      created_at: '',
+      active_turn: null,
+      last_turn: null,
+      queued: 0,
+      dispatch_enabled: false,
+      stopping: false,
+      usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+    };
+    const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
+    projectRegistry.set('p', project);
+    facts.sessions.set('s', session);
+    ui.project = project;
+    ui.session = 's';
+    expect(ui.view).toBe(session);
+    expect(sessionsFor(project)).toEqual([{ id: 's', title: '新会话' }]);
+    facts.sessions.set('s', { ...session, title: 'updated' });
+    expect(ui.view?.title).toBe('updated');
+    expect(sessionsFor(project)[0].title).toBe('updated');
+    facts.sessions.set('s', { ...session, archived: true });
+    expect(sessionsFor(project)).toEqual([]);
+    facts.install({
+      scope: { kind: 'project', project_id: project.id },
+      projects: [project],
+      sessions: [],
+      entries: [],
+      turns: [],
+      previews: [],
+    });
+    expect(ui.view).toBeNull();
+    facts.sessions.clear();
+    projectRegistry.clear();
+    ui.session = null;
+    ui.project = null;
+  });
 });

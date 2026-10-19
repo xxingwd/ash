@@ -1,134 +1,115 @@
-import type { Transcript, Baseline, SessionEvent, SessionInput, TurnResult, MessageFact } from './types';
+import type { Change, Entry, Preview, Session, Snapshot, Turn, Input, Processing } from './protocol';
 
-export function createTranscript(): Transcript {
-  return { turns: [], active: null, summary: null };
-}
-
-export function applyBaseline(state: Transcript, baseline: Pick<Baseline, 'turns' | 'summary' | 'active'>) {
-  state.turns = baseline.turns;
-  state.summary = baseline.summary;
-  state.active = baseline.active
-    ? {
-        id: baseline.active.input.id,
-        input: baseline.active.input.input,
-        steps: baseline.active.steps,
-        text: '',
-        thought: '',
-        tools: [],
-        preview: null,
-      }
-    : null;
-}
-
-export function applySessionEvent(state: Transcript, event: SessionEvent) {
-  if (event.kind === 'started') {
-    state.active = {
-      id: event.turn_id,
-      input: event.input,
-      steps: [],
-      text: '',
-      thought: '',
-      tools: [],
-      preview: null,
-    };
-    return;
+function sameProcessing(a: Processing, b: Processing) {
+  switch (a.kind) {
+    case 'pending':
+      return b.kind === 'pending';
+    case 'turn':
+      return b.kind === 'turn' && a.turn_id === b.turn_id && a.history_seq === b.history_seq;
+    case 'consumed_by':
+      return b.kind === 'consumed_by' && a.entry_id === b.entry_id && a.tool_call_id === b.tool_call_id;
   }
-  if (event.kind === 'finished') {
-    if (event.summary != null) {
-      state.summary = event.summary;
-      state.turns = [];
+}
+/** Committed facts are normalized by identity. Drafts and previews have separate lifetimes. */
+export class Projection {
+  readonly sessions = new Map<string, Session>();
+  readonly entries = new Map<string, Entry>();
+  readonly turns = new Map<string, Turn>();
+  readonly previews = new Map<string, Preview>();
+  put(entry: Entry) {
+    const previous = this.entries.get(entry.id);
+    if (previous === entry || (previous?.discarded_at && !entry.discarded_at)) return;
+    if (
+      previous?.body.kind === 'input' &&
+      entry.body.kind === 'input' &&
+      previous.body.processing.kind !== 'pending' &&
+      entry.body.processing.kind === 'pending'
+    ) {
+      entry = { ...entry, body: { ...entry.body, processing: previous.body.processing } };
     }
-    const index = state.turns.findIndex((turn) => turn.id === event.turn.id);
-    if (index < 0) state.turns.push(event.turn);
-    else state.turns[index] = event.turn;
-    if (state.active?.id === event.turn.id) state.active = null;
-    return;
+    // Entry content is immutable; snapshots only change withdrawal and input processing.
+    if (
+      previous &&
+      previous.discarded_at === entry.discarded_at &&
+      previous.body.kind === entry.body.kind &&
+      (previous.body.kind !== 'input' ||
+        (entry.body.kind === 'input' && sameProcessing(previous.body.processing, entry.body.processing)))
+    )
+      return;
+    this.entries.set(entry.id, entry);
   }
-  if (state.active?.id !== event.turn_id) return;
-  const active = state.active;
-  switch (event.kind) {
-    case 'text':
-      active.text += event.text;
-      if (event.text) active.preview = 'text';
-      break;
-    case 'thought':
-      active.thought += event.text;
-      if (event.text) active.preview = 'thought';
-      break;
-    case 'retrying':
-      active.text = '';
-      active.thought = '';
-      active.tools = [];
-      active.preview = null;
-      break;
-    case 'tool_started':
-      active.tools.push({ id: event.id, name: event.name, arguments: event.arguments, result: null });
-      active.preview = 'tool';
-      break;
-    case 'tool_finished': {
-      const tool = active.tools.find((tool) => tool.id === event.id);
-      if (tool) tool.result = event.result;
-      break;
+  deleteSession(id: string) {
+    this.sessions.delete(id);
+    for (const [key, entry] of this.entries) if (entry.session_id === id) this.entries.delete(key);
+    for (const [key, turn] of this.turns) if (turn.session_id === id) this.turns.delete(key);
+    for (const [key, preview] of this.previews) if (preview.session_id === id) this.previews.delete(key);
+  }
+  install(snapshot: Snapshot) {
+    const scope = snapshot.scope;
+    if (scope.kind === 'project') {
+      const present = new Set(snapshot.sessions.map((session) => session.id));
+      for (const session of this.sessions.values())
+        if (session.project_id === scope.project_id && !present.has(session.id))
+          this.deleteSession(session.id);
     }
-    case 'step_committed':
-      if (active.steps[event.index]) break;
-      active.steps[event.index] = event.step;
-      active.text = '';
-      active.thought = '';
-      active.tools = [];
-      active.preview = null;
-      break;
-    case 'discarded':
-      state.active = null;
-      break;
+    if (scope.kind === 'session') {
+      for (const [id, preview] of this.previews)
+        if (preview.session_id === scope.session_id) this.previews.delete(id);
+    }
+    for (const session of snapshot.sessions) this.sessions.set(session.id, session);
+    for (const entry of snapshot.entries) this.put(entry);
+    for (const turn of snapshot.turns) this.turns.set(turn.id, turn);
+    for (const preview of snapshot.previews) this.previews.set(preview.entry_id, preview);
+  }
+  apply(change: Change) {
+    switch (change.kind) {
+      case 'session':
+        this.sessions.set(change.view.id, change.view);
+        break;
+      case 'session_deleted':
+        this.deleteSession(change.session_id);
+        break;
+      case 'entry':
+        this.put(change.entry);
+        this.previews.delete(change.entry.id);
+        break;
+      case 'turn':
+        this.turns.set(change.turn.id, change.turn);
+        for (const [id, preview] of this.previews)
+          if (preview.turn_id === change.turn.id) this.previews.delete(id);
+        break;
+      case 'preview':
+        if (!this.entries.has(change.preview.entry_id) && !this.turns.get(change.preview.turn_id)?.result)
+          this.previews.set(change.preview.entry_id, change.preview);
+        break;
+    }
   }
 }
-
-export function inputText(message: SessionInput) {
-  if (message.source === 'system') return message.diagnostic;
-  if (message.source === 'child_result') return message.result.text;
-  return (message.input?.content ?? [])
-    .map((content) => {
-      return 'Text' in content ? content.Text : '[图片]';
-    })
-    .join('\n');
+export function inputText(input: Input) {
+  return input.content.map((part) => (part.kind === 'text' ? part.text : '[图片]')).join('\n');
 }
-
-export function senderName(message: SessionInput) {
-  if (message.source === 'user') return '你';
-  if (message.source === 'agent') return message.sender.name;
-  if (message.source === 'system') return message.agent.name;
-  return message.agent ?? 'Agent';
+export function historySeq(entry: Entry): bigint | null {
+  const body = entry.body;
+  return body.kind === 'input'
+    ? body.processing.kind === 'turn'
+      ? BigInt(body.processing.history_seq)
+      : null
+    : BigInt(body.history_seq);
 }
-
-export function resultLabel(result: TurnResult) {
-  if (typeof result === 'object') {
-    if ('Failed' in result) return '执行失败';
-    if ('Stopped' in result) return result.Stopped === 'MaxTokens' ? '输出截断' : '执行完成';
-  }
-  const labels = { Yielded: '已交出控制', Cancelled: '已取消', Interrupted: '已中断', Truncated: '输出截断' };
-  return typeof result === 'string' ? (labels[result] ?? '已结束') : '已结束';
+export function isPendingUserInput(entry: Entry) {
+  const body = entry.body;
+  return body.kind === 'input' && body.source.kind === 'user' && body.processing.kind === 'pending';
 }
-
-// Consumption is a committed tool fact, not inferred from an agent being idle.
-export function messageFacts(state: Transcript): MessageFact[] {
-  const turns = [...state.turns, ...(state.active ? [state.active] : [])];
-  return turns.flatMap((turn) => [
-    { id: turn.id, message: turn.input, status: turn.result ? resultLabel(turn.result) : '执行中' },
-    ...turn.steps.flatMap((step, index) =>
-      (step?.items ?? []).flatMap((item) => {
-        const call = 'ToolCall' in item ? item.ToolCall : undefined;
-        return (
-          call?.result && 'Ok' in call.result && typeof call.result.Ok !== 'string'
-            ? (call.result.Ok.messages ?? [])
-            : []
-        ).map((message, messageIndex) => ({
-          id: `${turn.id}:${index}:${call!.id}:${messageIndex}`,
-          message,
-          status: '已消费',
-          tool: call!.name,
-        }));
-      }),
-    ),
-  ]);
+export function orderedEntries(entries: Iterable<Entry>, session: string) {
+  return [...entries]
+    .filter((entry) => entry.session_id === session && !entry.discarded_at)
+    .sort((a, b) => {
+      const x = historySeq(a),
+        y = historySeq(b);
+      if (x !== null && y !== null) return x < y ? -1 : x > y ? 1 : 0;
+      if (x !== null) return -1;
+      if (y !== null) return 1;
+      const q = (e: Entry) => (e.body.kind === 'input' ? BigInt(e.body.queue_order) : 0n);
+      return q(a) < q(b) ? -1 : 1;
+    });
 }

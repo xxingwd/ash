@@ -14,7 +14,8 @@ base64.workspace = true
 portable-pty = "0.9.0"
 similar.workspace = true
 futures.workspace = true
-async-stream.workspace = true
+ts-rs.workspace = true
+jsonrpc-core = "18"
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
@@ -25,5 +26,6 @@ tracing.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tower = "0.5.2"
-ash-collab.workspace = true
 tempfile.workspace = true
+
+tokio-tungstenite = "0.29"

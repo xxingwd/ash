@@ -111,6 +111,30 @@ pub(super) async fn skills(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct InstallSkillRequest {
+    url: String,
+    directory: Option<PathBuf>,
+}
+
+pub(super) async fn install_skills(
+    State(state): State<WebState>,
+    Json(request): Json<InstallSkillRequest>,
+) -> Result<Json<ash_app::SkillInstallation>, ApiError> {
+    state
+        .app
+        .install_skills(&request.url, request.directory)
+        .await
+        .map(Json)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))
+}
+
+pub(super) async fn reload_skills(State(state): State<WebState>) -> Result<StatusCode, ApiError> {
+    state.app.reload_skills().await.map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DiscoverRequest {
     provider: String,
     base_url: Option<String>,

@@ -14,7 +14,7 @@ const tokens = page => page.evaluate(() => Object.fromEntries(['--text', '--thin
 async function fixture(page) {
   await mockConversation(page, '主题验证\n\n```rust\nfn main() { println!("Ash"); }\n```', {
     thought: '## 检查主题\n\n**思考文字**比正文稍淡，仍然可以清晰阅读。',
-    tools: [{id: 'theme-tool', name: 'shell', arguments: {command: 'pwd', timeout: 30}, result: {Ok: 'src/main.rs\n执行完成'}}],
+    tools: [{id: 'theme-tool', name: 'shell', arguments: {command: 'pwd', timeout: 30}, result: { kind: 'ok', text: 'src/main.rs\n执行完成', attachments: [], messages: [] }}],
   });
 }
 try {
@@ -30,7 +30,7 @@ try {
   const code = await page.locator('.code-block code').elementHandle();
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-  assert.equal((await tokens(page))['--text'], '#e8e8ec');
+  assert.equal((await tokens(page))['--text'], '#e7e7e5');
   assert.ok(await code.evaluate(node => node.isConnected), 'System scheme changes retain code nodes');
   await page.emulateMedia({ colorScheme: 'light' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
@@ -39,22 +39,22 @@ try {
   assert.equal(await page.locator('.appearance-field').count(), 3);
   assert.equal(await page.locator('.theme-config, .theme-preview, .font-search[placeholder]').count(), 0);
   assert.equal(await page.getByLabel('代码配色', { exact: true }).count(), 0);
-  assert.equal(await page.getByRole('button', { name: '移除 Cascadia Code', exact: true }).isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: '移除 Inter', exact: true }).isVisible(), true);
   await page.locator('#close-settings').click();
   await page.locator('#settings-dialog').waitFor({ state: 'hidden' });
   await page.locator('.thought-block .disclosure-trigger').click();
   const thinking = await page.locator('.thought-block .markdown p').evaluate(node => getComputedStyle(node).color);
   const heading = await page.locator('.thought-block .markdown :is(h2,h3,h4)').evaluate(node => getComputedStyle(node).color);
-  const reply = await page.locator('.message-body > .markdown-host .markdown p').evaluate(node => getComputedStyle(node).color);
+  const reply = await page.locator('.conversation-step[data-step="text"] .markdown p').evaluate(node => getComputedStyle(node).color);
   assert.equal(thinking, heading); assert.notEqual(thinking, reply);
-  await page.locator('.tool-card-header').click(); await page.locator('.tool-output pre').waitFor();
-  assert.equal(await page.locator('.tool-arguments pre').isVisible(), false);
-  await page.locator('.tool-arguments summary').focus(); await page.keyboard.press('Enter');
-  assert.equal(await page.locator('.tool-arguments pre').isVisible(), true);
-  await page.keyboard.press('Enter'); assert.equal(await page.locator('.tool-arguments pre').isVisible(), false);
+  await page.locator('.tool-card-header button.tool-name').click(); await page.locator('.tool-output pre').waitFor();
+  assert.equal(await page.locator('.tool-input pre').isVisible(), true);
+  assert.match(await page.locator('.tool-input pre').innerText(), /pwd/);
+  await page.locator('.tool-card-header button.tool-name').focus(); await page.keyboard.press('Enter');
+  await page.locator('.tool-card-body').waitFor({state:'detached'});
   const light = await tokens(page);
-  assert.equal(light['--text'], '#000000'); assert.equal(light['--skill'], '#0000ff');
-  assert.equal(light['--diff-added'], '#008000'); assert.notEqual(light['--thinking'], light['--text']);
+  assert.equal(light['--text'], '#242424'); assert.equal(light['--skill'], '#695b8c');
+  assert.equal(light['--diff-added'], '#33734b'); assert.notEqual(light['--thinking'], light['--text']);
   await page.reload(); await waitForApp(page); assert.deepEqual(await tokens(page), light);
   const sibling = await context.newPage(); await fixture(sibling); await sibling.goto(url); await waitForApp(sibling);
   assert.deepEqual(await tokens(sibling), light);
@@ -64,21 +64,21 @@ try {
   assert.deepEqual(await tokens(sibling), light);
   for (const variant of ['light', 'dark']) {
     await setTheme(page, variant);
-    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-card-header').click();
+    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-card-header button.tool-name').click();
     await page.locator('#conversation').evaluate(node => node.scrollTop = 0);
     await page.screenshot({path:`../tmp/ui-review/tools-theme-${variant}.png`});
-    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-card-header').click();
+    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-card-header button.tool-name').click();
   }
   await page.emulateMedia({reducedMotion:'reduce'});
   for (const size of [{width:375,height:812},{width:812,height:375}]) {
     await page.setViewportSize(size); await page.evaluate(() => document.documentElement.style.fontSize = '20px');
-    await page.locator('.tool-card-header').click(); await page.locator('.tool-arguments summary').click();
+    await page.locator('.tool-card-header button.tool-name').click(); await page.locator('.tool-input pre').waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-    assert.ok((await page.locator('.tool-arguments summary').boundingBox()).height >= 44);
+    assert.ok((await page.locator('.tool-card-header').boundingBox()).height >= 44);
     assert.ok((await page.locator('[data-copy-output]').boundingBox()).height >= 44);
     await page.locator('[data-copy-output]').evaluate(node => node.scrollIntoView({block:'center'}));
     await page.screenshot({path:`../tmp/ui-review/tools-theme-${size.width}.png`});
-    await page.locator('.tool-arguments summary').click(); await page.locator('.tool-card-header').click();
+    await page.locator('.tool-card-header button.tool-name').click();
   }
   assert.deepEqual(errors, []);
   console.log('Compact tools, secondary thinking colors, theme persistence, cross-tab sync and responsive controls pass');

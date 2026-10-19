@@ -52,6 +52,7 @@ export function WorkspacePanel() {
                         }
                       >
                         <Tabs.Trigger class="workspace-tab" value={id} data-tab-value={id}>
+                          <Icon name={id === 'info' ? 'info' : id === 'files' ? 'folder' : 'git'} />
                           {panelTitle(panel())}
                         </Tabs.Trigger>
                       </Show>
@@ -81,7 +82,7 @@ export function WorkspacePanel() {
                 return (
                   <Tabs.Content
                     class="workspace-tab-content"
-                    classList={{ 'info-content': id === 'info', 'standalone-preview': !panel().fixed }}
+                    classList={{ 'standalone-preview': !panel().fixed }}
                     value={id}
                     forceMount
                     hidden={activePanel() !== id}

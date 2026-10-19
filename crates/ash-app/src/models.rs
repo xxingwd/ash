@@ -13,10 +13,16 @@ use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::AppConfig, state::StateStore};
+use crate::config::AppConfig;
 use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelList {
+    pub current: String,
+    pub choices: Vec<ModelOption>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelOption {
     pub id: String,
     pub name: String,
@@ -31,32 +37,6 @@ pub struct ModelSelection {
     pub provider: String,
     pub protocol: String,
     pub context_window: usize,
-}
-
-pub trait ModelCatalog: Send + Sync {
-    fn choices(&self, current: &str) -> Vec<ModelOption>;
-    fn resolve(&self, id: &str) -> Result<ModelSelection>;
-}
-
-pub(crate) struct Catalog {
-    pub models: Arc<Models>,
-    pub state: Arc<StateStore>,
-}
-
-impl ModelCatalog for Catalog {
-    fn choices(&self, current: &str) -> Vec<ModelOption> {
-        self.models
-            .choices(current, &self.state.snapshot().recent_models)
-    }
-    fn resolve(&self, id: &str) -> Result<ModelSelection> {
-        self.models.prepare(id)?;
-        Ok(ModelSelection {
-            name: self.models.display_name(id)?,
-            provider: self.models.provider_name(id)?,
-            protocol: self.models.protocol(id)?,
-            context_window: self.models.context_window(id)?,
-        })
-    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -122,15 +102,7 @@ impl Models {
         Ok(selected.to_owned())
     }
 
-    pub(crate) fn configure_agent(&self, agent: ash_agent::Agent) -> Result<ash_agent::Agent> {
-        let model = self.select(None, Some(agent.model().as_str()))?;
-        let limit = self.context_window(&model)?;
-        Ok(agent
-            .with_model(ModelId::new(model))
-            .with_max_context_tokens(limit))
-    }
-
-    pub(crate) fn from_config(config: Config) -> Result<Self> {
+    pub fn from_config(config: Config) -> Result<Self> {
         let mut entries = BTreeMap::new();
         for (provider_id, provider) in config.providers {
             anyhow::ensure!(
@@ -166,6 +138,13 @@ impl Models {
             "no models configured; add providers and models to model.yaml"
         );
         Ok(Self { entries })
+    }
+
+    /// Install an external model capability before opening the application host.
+    pub fn with_client(mut self, id: &str, client: Arc<dyn ModelClient>) -> Result<Self> {
+        let entry = self.entries.get_mut(id).context("unknown model")?;
+        entry.client = OnceLock::from(client);
+        Ok(self)
     }
 
     fn entry(&self, id: &str) -> Result<&Entry> {
@@ -663,15 +642,11 @@ providers:
     }
 
     #[test]
-    fn configuring_an_existing_model_refreshes_its_context_window() {
+    fn context_window_is_runtime_metadata() {
         let models = Models {
             entries: BTreeMap::from([("p/m".into(), entry("m", "test"))]),
         };
-        let agent =
-            ash_agent::Agent::new(ModelId::new("p/m"), Vec::new()).with_max_context_tokens(1024);
-        let config = models.configure_agent(agent).unwrap().config();
-        assert_eq!(config.model.as_str(), "p/m");
-        assert_eq!(config.max_context_tokens, 200_000);
+        assert_eq!(models.context_window("p/m").unwrap(), 200_000);
         assert!(models.entries["p/m"].client.get().is_none());
     }
 

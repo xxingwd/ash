@@ -1,5 +1,6 @@
 import { Button } from '@kobalte/core/button';
-import { createSignal, For, onMount, Show } from 'solid-js';
+import { createMemo, createSignal, createUniqueId, For, onMount, Show } from 'solid-js';
+import { v4 as newId } from 'uuid';
 import { api } from '../api';
 import {
   loadProviders,
@@ -11,6 +12,22 @@ import {
   type ProviderDefinition,
 } from '../settings-api';
 import { Icon, Spinner } from './icon';
+
+type ModelDraft = ModelDefinition & { key: string; id: string };
+type ProviderDraft = Omit<ProviderDefinition, 'models'> & {
+  key: string;
+  id: string;
+  fresh: boolean;
+  models: ModelDraft[];
+};
+const modelDraft = (id = '', protocol: Protocol = 'openai'): ModelDraft => ({
+  key: newId(),
+  id,
+  protocol,
+  name: null,
+  context_window: null,
+  options: {},
+});
 
 export function SettingsFeedback(props: ReturnType<typeof useSettingsRequest>) {
   return (
@@ -28,113 +45,63 @@ export function SettingsFeedback(props: ReturnType<typeof useSettingsRequest>) {
     </>
   );
 }
-export function RestartNotice() {
-  return <p class="settings-note">保存后重启 Ash 生效。</p>;
-}
+
 export function ModelsSettings() {
   const request = useSettingsRequest();
-  const [providers, setProviders] = createSignal<Record<string, ProviderDefinition>>({});
+  const [providers, setProviders] = createSignal<ProviderDraft[]>([]);
   const [loaded, setLoaded] = createSignal(false);
-  const [selected, setSelected] = createSignal('');
-  const [newProvider, setNewProvider] = createSignal('');
-  const [newModel, setNewModel] = createSignal('');
-  const [protocol, setProtocol] = createSignal<Protocol>('openai');
-  const [remote, setRemote] = createSignal<{ id: string }[]>([]);
-  const [remoteQuery, setRemoteQuery] = createSignal('');
-  const current = () => providers()[selected()];
+  const keys = createMemo(() => providers().map((p) => p.key));
   async function load() {
     const result = await request.run(loadProviders);
     if (result) {
-      setProviders(result);
-      setSelected(Object.keys(result)[0] ?? '');
-      setProtocol(Object.values(result[selected()]?.models ?? {})[0]?.protocol ?? 'openai');
+      setProviders(
+        Object.entries(result).map(([id, p]) => ({
+          ...p,
+          id,
+          key: newId(),
+          fresh: false,
+          models: Object.entries(p.models).map(([id, m]) => ({ ...m, id, key: newId() })),
+        })),
+      );
       setLoaded(true);
     }
   }
   onMount(() => void load());
-  function update(change: Partial<ProviderDefinition>) {
-    setProviders((value) => ({ ...value, [selected()]: { ...value[selected()]!, ...change } }));
-  }
-  function updateModel(id: string, change: Partial<ModelDefinition>) {
-    update({ models: { ...current()!.models, [id]: { ...current()!.models[id]!, ...change } } });
-  }
-  function addProvider() {
-    const id = newProvider().trim();
-    if (!id || id.includes('/')) {
-      request.setError('供应商名称不能为空，且不能包含 /。');
-      return;
-    }
-    if (Object.hasOwn(providers(), id)) {
-      request.setError('供应商名称已存在。');
-      return;
-    }
-    setProviders((value) => ({
-      ...value,
-      [id]: { base_url: '', api_key: '', has_api_key: false, models: {} },
-    }));
-    setSelected(id);
-    setNewProvider('');
-    setRemote([]);
-    request.setError('');
-  }
-  function addModel(id: string) {
-    id = id.trim();
-    if (!id || !current()) return;
-    if (Object.hasOwn(current()!.models, id)) {
-      request.setError('此模型已添加。');
-      return;
-    }
-    updateModel(id, { protocol: protocol(), name: null, context_window: null, options: {} });
-    setNewModel('');
-    request.setError('');
-  }
-  async function discover() {
-    const provider = current();
-    if (!provider) return;
-    setRemote([]);
-    const result = await request.run((signal) =>
-      api<{ id: string }[]>('/api/settings/models/discover', {
-        method: 'POST',
-        signal,
-        body: {
-          provider: selected(),
-          base_url: provider.base_url?.trim() || null,
-          api_key: provider.api_key?.trim() || null,
-          protocol: protocol(),
-        },
-      }),
-    );
-    if (result) {
-      setRemote(result);
-      setRemoteQuery('');
-      if (!result.length) request.setMessage('供应商没有返回可用模型，可手动添加。');
-    }
+  function update(key: string, change: Partial<ProviderDraft>) {
+    setProviders((values) => values.map((p) => (p.key === key ? { ...p, ...change } : p)));
   }
   async function save(event: SubmitEvent) {
     event.preventDefault();
     const result = await request.run(async (signal) => {
-      const entries = Object.entries(providers()).map(([id, provider]) => [
-        id,
-        {
-          base_url: provider.base_url?.trim() || null,
-          api_key: provider.api_key?.trim() || null,
-          models: Object.fromEntries(
-            Object.entries(provider.models).map(([id, model]) => {
-              const options =
-                model.optionsText === undefined ? model.options : readModelOptions(model.optionsText);
-              return [
-                id,
-                {
-                  protocol: model.protocol,
-                  name: model.name?.trim() || null,
-                  context_window: model.context_window,
-                  options,
-                },
-              ];
-            }),
-          ),
-        },
-      ]);
+      const entries = providers().map((p) => {
+        const id = p.id.trim();
+        if (!id || id.includes('/')) throw new Error('供应商名称不能为空，且不能包含 /。');
+        const models = p.models.map((m) => {
+          if (!m.id.trim()) throw new Error(`${id} 的模型 ID 不能为空。`);
+          if (m.context_window !== null && (!Number.isSafeInteger(m.context_window) || m.context_window < 1))
+            throw new Error(`${id}/${m.id.trim()} 的上下文窗口必须是正整数。`);
+          return [
+            m.id.trim(),
+            {
+              protocol: m.protocol,
+              name: m.name?.trim() || null,
+              context_window: m.context_window,
+              options: m.optionsText === undefined ? m.options : readModelOptions(m.optionsText),
+            },
+          ] as const;
+        });
+        if (new Set(models.map(([id]) => id)).size !== models.length)
+          throw new Error(`${id} 的模型 ID 不能重复。`);
+        return [
+          id,
+          {
+            base_url: p.base_url?.trim() || null,
+            api_key: p.api_key?.trim() || null,
+            models: Object.fromEntries(models),
+          },
+        ] as const;
+      });
+      if (new Set(entries.map(([id]) => id)).size !== entries.length) throw new Error('供应商名称不能重复。');
       await api('/api/settings/models', {
         method: 'PUT',
         signal,
@@ -143,20 +110,20 @@ export function ModelsSettings() {
       return loadProviders(signal);
     });
     if (result) {
-      setProviders(result);
-      request.setMessage('模型配置已保存，重启 Ash 后生效。');
+      setProviders((values) =>
+        values.map((p) => ({
+          ...p,
+          id: p.id.trim(),
+          fresh: false,
+          api_key: '',
+          has_api_key: result[p.id.trim()]?.has_api_key ?? false,
+        })),
+      );
+      request.setMessage('模型配置已保存并生效。');
     }
-  }
-  function removeProvider() {
-    const next = { ...providers() };
-    delete next[selected()];
-    setProviders(next);
-    setSelected(Object.keys(next)[0] ?? '');
-    setRemote([]);
   }
   return (
     <div class="models-settings">
-      <RestartNotice />
       <Show
         when={loaded()}
         fallback={
@@ -176,171 +143,49 @@ export function ModelsSettings() {
           </div>
         }
       >
-        <form onSubmit={save} aria-busy={request.busy()}>
+        <form onSubmit={save} aria-busy={request.busy()} noValidate>
           <fieldset disabled={request.busy()}>
-            <div class="settings-inline">
-              <label class="settings-grow">
-                添加供应商
-                <input
-                  aria-label="供应商名称"
-                  value={newProvider()}
-                  onInput={(e) => setNewProvider(e.currentTarget.value)}
-                  placeholder="例如 openai、anthropic 或自定义名称"
+            <For each={keys()} fallback={<p class="settings-empty">还没有供应商，从下方添加连接和模型。</p>}>
+              {(key) => (
+                <ProviderEditor
+                  provider={providers().find((p) => p.key === key)!}
+                  onChange={(change) => update(key, change)}
+                  onRemove={() => setProviders((values) => values.filter((p) => p.key !== key))}
+                  request={request}
                 />
-              </label>
-              <Button class="secondary-button" type="button" onClick={addProvider}>
-                <Icon name="plus" />
-                添加
-              </Button>
-            </div>
-            <Show when={Object.keys(providers()).length}>
-              <label>
-                供应商
-                <select
-                  aria-label="选择供应商"
-                  value={selected()}
-                  onChange={(e) => {
-                    setSelected(e.currentTarget.value);
-                    setRemote([]);
-                    setNewModel('');
-                    setProtocol(
-                      Object.values(providers()[e.currentTarget.value]!.models)[0]?.protocol ?? 'openai',
-                    );
-                  }}
-                >
-                  <For each={Object.keys(providers())}>{(id) => <option value={id}>{id}</option>}</For>
-                </select>
-              </label>
-            </Show>
-            <Show when={current()}>
-              <div class="settings-card">
-                <div class="settings-card-heading">
-                  <strong>{selected()}</strong>
-                  <Button class="quiet-button danger-text" type="button" onClick={removeProvider}>
-                    移除供应商
-                  </Button>
-                </div>
-                <label>
-                  API 地址
-                  <input
-                    type="url"
-                    aria-label="供应商 API 地址"
-                    placeholder="https://api.openai.com"
-                    value={current()?.base_url ?? ''}
-                    onInput={(e) => update({ base_url: e.currentTarget.value })}
-                  />
-                </label>
-                <p class="empty-copy">填写服务根地址，留空使用所选协议的官方地址。Ash 自动追加 /v1 路径。</p>
-                <label>
-                  API 密钥
-                  <input
-                    type="password"
-                    autocomplete="new-password"
-                    aria-label="供应商 API 密钥"
-                    placeholder={
-                      current()?.has_api_key ? '已配置，留空保留原密钥' : 'API Key 或 {env:变量名}'
-                    }
-                    value={current()?.api_key ?? ''}
-                    onInput={(e) => update({ api_key: e.currentTarget.value })}
-                  />
-                </label>
-                <label>
-                  添加模型使用的协议
-                  <select
-                    aria-label="模型默认协议"
-                    value={protocol()}
-                    onChange={(e) => setProtocol(e.currentTarget.value as Protocol)}
-                  >
-                    <For each={protocols}>{(p) => <option value={p.id}>{p.label}</option>}</For>
-                  </select>
-                </label>
-                <div class="settings-inline">
-                  <label class="settings-grow">
-                    手动添加模型
-                    <input
-                      aria-label="新模型 ID"
-                      placeholder="供应商的模型 ID"
-                      value={newModel()}
-                      onInput={(e) => setNewModel(e.currentTarget.value)}
-                    />
-                  </label>
-                  <Button
-                    class="secondary-button"
-                    type="button"
-                    onClick={() => addModel(newModel())}
-                    disabled={!newModel().trim()}
-                  >
-                    添加模型
-                  </Button>
-                </div>
-                <Button class="secondary-button" type="button" onClick={discover}>
-                  <Icon name="refresh" />
-                  {request.busy() ? '正在请求…' : '拉取模型'}
-                </Button>
-                <Show when={remote().length}>
-                  <div class="remote-models">
-                    <label>
-                      筛选模型
-                      <input
-                        aria-label="筛选拉取的模型"
-                        value={remoteQuery()}
-                        onInput={(e) => setRemoteQuery(e.currentTarget.value)}
-                      />
-                    </label>
-                    <div class="remote-model-list">
-                      <For
-                        each={remote().filter((model) =>
-                          model.id.toLocaleLowerCase().includes(remoteQuery().toLocaleLowerCase()),
-                        )}
-                      >
-                        {(model) => (
-                          <div>
-                            <span>{model.id}</span>
-                            <Button
-                              class="quiet-button"
-                              type="button"
-                              disabled={Object.hasOwn(current()?.models ?? {}, model.id)}
-                              onClick={() => addModel(model.id)}
-                            >
-                              {Object.hasOwn(current()?.models ?? {}, model.id) ? '已添加' : '添加'}
-                            </Button>
-                          </div>
-                        )}
-                      </For>
-                    </div>
-                  </div>
-                </Show>
-              </div>
-              <div class="settings-section-title">
-                <h4>已配置模型</h4>
-                <span>{Object.keys(current()?.models ?? {}).length}</span>
-              </div>
-              <For
-                each={Object.keys(current()?.models ?? {})}
-                fallback={<p class="settings-empty">还没有模型，可从供应商拉取或手动添加。</p>}
-              >
-                {(id) => (
-                  <ModelEditor
-                    id={id}
-                    model={current()!.models[id]!}
-                    onChange={(change) => updateModel(id, change)}
-                    onRemove={() => {
-                      const models = { ...current()!.models };
-                      delete models[id];
-                      update({ models });
-                    }}
-                  />
-                )}
-              </For>
-            </Show>
+              )}
+            </For>
+            <Button
+              class="settings-add-row"
+              type="button"
+              onClick={() =>
+                setProviders((values) => [
+                  ...values,
+                  {
+                    key: newId(),
+                    id: '',
+                    fresh: true,
+                    base_url: '',
+                    api_key: '',
+                    has_api_key: false,
+                    models: [],
+                  },
+                ])
+              }
+            >
+              <Icon name="plus" />
+              添加供应商
+            </Button>
           </fieldset>
-          <SettingsFeedback {...request} />
           <div class="settings-save">
+            <div class="settings-feedback">
+              <SettingsFeedback {...request} />
+            </div>
             <Button class="primary-button" type="submit" disabled={request.busy()}>
               <Show when={request.busy()}>
                 <Spinner />
               </Show>
-              {request.busy() ? '正在处理…' : '保存模型配置'}
+              {request.busy() ? '正在保存…' : '保存模型配置'}
             </Button>
           </div>
         </form>
@@ -348,65 +193,276 @@ export function ModelsSettings() {
     </div>
   );
 }
+
+function ProviderEditor(props: {
+  provider: ProviderDraft;
+  onChange: (change: Partial<ProviderDraft>) => void;
+  onRemove: () => void;
+  request: ReturnType<typeof useSettingsRequest>;
+}) {
+  const [expanded, setExpanded] = createSignal(true);
+  const [remote, setRemote] = createSignal<{ id: string }[]>([]);
+  const [query, setQuery] = createSignal('');
+  const [selectedProtocol, setProtocol] = createSignal<Protocol>();
+  const protocol = () => selectedProtocol() ?? props.provider.models[0]?.protocol ?? 'openai';
+  const [showRemote, setShowRemote] = createSignal(false);
+  const panelId = createUniqueId();
+  const modelKeys = createMemo(() => props.provider.models.map((m) => m.key));
+  const updateModel = (key: string, change: Partial<ModelDraft>) =>
+    props.onChange({ models: props.provider.models.map((m) => (m.key === key ? { ...m, ...change } : m)) });
+  function addModel(id = '') {
+    if (id && props.provider.models.some((m) => m.id === id)) return;
+    props.onChange({ models: [...props.provider.models, modelDraft(id, protocol())] });
+  }
+  async function discover() {
+    setShowRemote(true);
+    const result = await props.request.run((signal) =>
+      api<{ id: string }[]>('/api/settings/models/discover', {
+        method: 'POST',
+        signal,
+        body: {
+          provider: props.provider.id.trim(),
+          base_url: props.provider.base_url?.trim() || null,
+          api_key: props.provider.api_key?.trim() || null,
+          protocol: protocol(),
+        },
+      }),
+    );
+    if (result) {
+      setRemote(result);
+      if (!result.length) props.request.setMessage('供应商没有返回可用模型，可手动添加。');
+    }
+  }
+  return (
+    <section class="provider-section">
+      <div class="provider-heading">
+        <Button
+          class="provider-trigger"
+          type="button"
+          aria-expanded={expanded()}
+          aria-controls={panelId}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <Icon name="chevron" />
+          <strong>{props.provider.id || '新供应商'}</strong>
+          <span>{props.provider.models.length} 个模型</span>
+        </Button>
+        <Button class="icon-button" type="button" aria-label="拉取模型" title="拉取模型" onClick={discover}>
+          <Icon name="refresh" />
+        </Button>
+        <Button
+          class="icon-button danger-text"
+          type="button"
+          aria-label="移除供应商"
+          title="移除供应商"
+          onClick={props.onRemove}
+        >
+          <Icon name="trash" />
+        </Button>
+      </div>
+      <div id={panelId} class="provider-content" hidden={!expanded()}>
+        <div class={`provider-fields${props.provider.fresh ? ' fresh' : ''}`}>
+          <Show when={props.provider.fresh}>
+            <label>
+              供应商名称
+              <input
+                aria-label="供应商名称"
+                value={props.provider.id}
+                onInput={(e) => props.onChange({ id: e.currentTarget.value })}
+                placeholder="例如 openai"
+              />
+            </label>
+          </Show>
+          <label>
+            API 地址
+            <input
+              aria-label="供应商 API 地址"
+              value={props.provider.base_url ?? ''}
+              onInput={(e) => props.onChange({ base_url: e.currentTarget.value })}
+              placeholder="留空使用官方地址"
+            />
+          </label>
+          <label>
+            API 密钥
+            <input
+              type="password"
+              autocomplete="new-password"
+              aria-label="供应商 API 密钥"
+              value={props.provider.api_key ?? ''}
+              onInput={(e) => props.onChange({ api_key: e.currentTarget.value })}
+              placeholder={props.provider.has_api_key ? '已配置，留空保留原密钥' : 'API Key 或 {env:变量名}'}
+            />
+          </label>
+        </div>
+        <div class="model-list">
+          <For each={modelKeys()} fallback={<p class="settings-empty">暂无模型</p>}>
+            {(key) => (
+              <ModelEditor
+                model={props.provider.models.find((m) => m.key === key)!}
+                onChange={(change) => updateModel(key, change)}
+                onRemove={() =>
+                  props.onChange({ models: props.provider.models.filter((m) => m.key !== key) })
+                }
+              />
+            )}
+          </For>
+          <Button class="settings-add-row" type="button" onClick={() => addModel()}>
+            <Icon name="plus" />
+            添加模型
+          </Button>
+        </div>
+        <Show when={showRemote()}>
+          <div class="remote-models">
+            <div class="settings-field-grid">
+              <label>
+                拉取协议
+                <select
+                  aria-label="拉取协议"
+                  value={protocol()}
+                  onChange={(e) => setProtocol(e.currentTarget.value as Protocol)}
+                >
+                  <For each={protocols}>{(p) => <option value={p.id}>{p.label}</option>}</For>
+                </select>
+              </label>
+              <label>
+                筛选模型
+                <input
+                  aria-label="筛选拉取的模型"
+                  value={query()}
+                  onInput={(e) => setQuery(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+            <div class="remote-model-list">
+              <For each={remote().filter((m) => m.id.toLowerCase().includes(query().toLowerCase()))}>
+                {(m) => (
+                  <div>
+                    <span>{m.id}</span>
+                    <Button
+                      class="icon-button"
+                      type="button"
+                      aria-label={
+                        props.provider.models.some((added) => added.id === m.id) ? '已添加' : '添加'
+                      }
+                      title="添加模型"
+                      disabled={props.provider.models.some((added) => added.id === m.id)}
+                      onClick={() => addModel(m.id)}
+                    >
+                      <Icon
+                        name={props.provider.models.some((added) => added.id === m.id) ? 'check' : 'plus'}
+                      />
+                    </Button>
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
+      </div>
+    </section>
+  );
+}
+
 function ModelEditor(props: {
-  id: string;
-  model: ModelDefinition;
-  onChange: (change: Partial<ModelDefinition>) => void;
+  model: ModelDraft;
+  onChange: (change: Partial<ModelDraft>) => void;
   onRemove: () => void;
 }) {
+  const [expanded, setExpanded] = createSignal(!props.model.id);
+  const panelId = createUniqueId();
   return (
-    <details class="settings-card model-editor">
-      <summary>
-        <strong>{props.model.name || props.id}</strong>
-        <small>{props.id}</small>
-      </summary>
-      <label>
-        显示名称
-        <input
-          aria-label={`${props.id} 显示名称`}
-          value={props.model.name ?? ''}
-          onInput={(e) => props.onChange({ name: e.currentTarget.value })}
-          placeholder={props.id}
-        />
-      </label>
-      <label>
-        协议
-        <select
-          aria-label={`${props.id} 协议`}
-          value={props.model.protocol}
-          onChange={(e) => props.onChange({ protocol: e.currentTarget.value as Protocol })}
+    <div class="model-editor">
+      <div class="settings-item-row">
+        <Button
+          class="settings-item-trigger"
+          type="button"
+          aria-expanded={expanded()}
+          aria-controls={panelId}
+          onClick={() => setExpanded((v) => !v)}
         >
-          <For each={protocols}>{(p) => <option value={p.id}>{p.label}</option>}</For>
-        </select>
-      </label>
-      <label>
-        上下文窗口（tokens）
-        <input
-          type="number"
-          min="1"
-          step="1"
-          aria-label={`${props.id} 上下文窗口`}
-          placeholder="使用默认值"
-          value={props.model.context_window ?? ''}
-          onInput={(e) =>
-            props.onChange({ context_window: e.currentTarget.value ? Number(e.currentTarget.value) : null })
-          }
-        />
-      </label>
-      <label>
-        模型参数（JSON）
-        <textarea
-          aria-label={`${props.id} 模型参数`}
-          rows="4"
-          spellcheck={false}
-          value={props.model.optionsText ?? JSON.stringify(props.model.options, null, 2)}
-          onInput={(e) => props.onChange({ optionsText: e.currentTarget.value })}
-        />
-      </label>
-      <p class="empty-copy">可配置供应商支持的原生参数，例如 temperature、reasoning。</p>
-      <Button class="quiet-button danger-text" type="button" onClick={props.onRemove}>
-        移除模型
-      </Button>
-    </details>
+          <Icon name="chevron" />
+          <span class="model-identity">
+            <strong>{props.model.name || props.model.id || '新模型'}</strong>
+            <Show when={props.model.name && props.model.name !== props.model.id}>
+              <small>{props.model.id}</small>
+            </Show>
+          </span>
+          <span class="model-protocol">{protocols.find((p) => p.id === props.model.protocol)?.label}</span>
+        </Button>
+        <Button
+          class="icon-button danger-text"
+          type="button"
+          aria-label="移除模型"
+          title="移除模型"
+          onClick={props.onRemove}
+        >
+          <Icon name="trash" />
+        </Button>
+      </div>
+      <div id={panelId} class="model-editor-content" hidden={!expanded()}>
+        <div class="model-primary-fields">
+          <label>
+            模型 ID
+            <input
+              aria-label="模型 ID"
+              value={props.model.id}
+              onInput={(e) => props.onChange({ id: e.currentTarget.value })}
+              placeholder="供应商的模型 ID"
+            />
+          </label>
+          <label>
+            显示名称
+            <input
+              aria-label="模型显示名称"
+              value={props.model.name ?? ''}
+              onInput={(e) => props.onChange({ name: e.currentTarget.value })}
+              placeholder="留空使用模型 ID"
+            />
+          </label>
+          <label>
+            协议
+            <select
+              aria-label="模型协议"
+              value={props.model.protocol}
+              onChange={(e) => props.onChange({ protocol: e.currentTarget.value as Protocol })}
+            >
+              <For each={protocols}>{(p) => <option value={p.id}>{p.label}</option>}</For>
+            </select>
+          </label>
+          <label>
+            上下文窗口（tokens）
+            <input
+              type="number"
+              min="1"
+              step="1"
+              aria-label="模型上下文窗口"
+              value={props.model.context_window ?? ''}
+              onInput={(e) =>
+                props.onChange({
+                  context_window: e.currentTarget.value ? Number(e.currentTarget.value) : null,
+                })
+              }
+              placeholder="使用默认值"
+            />
+          </label>
+        </div>
+        <details class="settings-advanced">
+          <summary>
+            <Icon name="chevron" class="disclosure-chevron" />
+            高级参数
+          </summary>
+          <label>
+            模型参数（JSON）
+            <textarea
+              aria-label="模型参数"
+              rows="3"
+              spellcheck={false}
+              value={props.model.optionsText ?? JSON.stringify(props.model.options, null, 2)}
+              onInput={(e) => props.onChange({ optionsText: e.currentTarget.value })}
+            />
+          </label>
+        </details>
+      </div>
+    </div>
   );
 }

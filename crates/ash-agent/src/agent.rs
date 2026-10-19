@@ -11,7 +11,6 @@ pub struct AgentConfig {
     pub profile: Option<Profile>,
     system_prompt: Option<String>,
     pub model: ModelId,
-    pub max_context_tokens: usize,
 }
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
@@ -29,6 +28,16 @@ pub struct Agent {
     model: ModelId,
     max_context_tokens: usize,
     tool_timeout: Duration,
+}
+
+impl AgentConfig {
+    pub fn new(model: ModelId, profile: Option<Profile>, system_prompt: Option<String>) -> Self {
+        Self {
+            model,
+            profile,
+            system_prompt,
+        }
+    }
 }
 
 impl Agent {
@@ -77,7 +86,6 @@ impl Agent {
             profile: self.profile.clone(),
             system_prompt: self.system_prompt.clone(),
             model: self.model.clone(),
-            max_context_tokens: self.max_context_tokens,
         }
     }
 
@@ -99,7 +107,6 @@ impl Agent {
         };
         self.profile = config.profile.clone();
         self.model = config.model.clone();
-        self.max_context_tokens = config.max_context_tokens;
         self.prompt_context = self
             .prompt_context
             .as_ref()
@@ -323,11 +330,9 @@ mod tests {
     fn configuration_requires_resolved_model_and_context_budget() {
         let config =
             serde_json::to_value(Agent::new(ModelId::new("test"), Vec::new()).config()).unwrap();
-        for field in ["model", "max_context_tokens"] {
-            let mut missing = config.clone();
-            missing.as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<AgentConfig>(missing).is_err());
-        }
+        let mut missing = config.clone();
+        missing.as_object_mut().unwrap().remove("model");
+        assert!(serde_json::from_value::<AgentConfig>(missing).is_err());
     }
 
     #[test]

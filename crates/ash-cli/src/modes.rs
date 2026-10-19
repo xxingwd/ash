@@ -1,277 +1,141 @@
-use crate::{input_history::InputHistory, Cli, Command};
+use crate::{Cli, Command};
 use anyhow::Result;
-use ash_core::{SessionEvent, TurnId, TurnResult};
-use futures::StreamExt;
-use owo_colors::OwoColorize;
-use std::{io::Write, sync::Arc};
+use ash_app::{App, Change, Observed, Scope};
+use ash_core::{Entry, EntryBody, EntryId, Item, SessionId, TurnResult};
+use std::{collections::HashSet, io::Write, sync::Arc};
 use tokio::io::AsyncBufReadExt;
 
-pub async fn run(mut cli: Cli, updater: Option<cli_updater::Updater>) -> Result<()> {
+pub async fn run(mut cli: Cli) -> Result<()> {
     let command = cli.command.take();
     let app = Arc::new(
-        ash_app::App::load(ash_app::AppConfig {
+        App::load(ash_app::AppConfig {
+            data_dir: cli.data_dir.unwrap_or_else(ash_core::ash_data_dir),
             model: cli.model,
             profile: cli.profile,
             skill: cli.skill,
-            ..Default::default()
         })
         .await?,
     );
-    let result = match command {
-        Some(Command::Web { host, port }) => run_web(app.clone(), host, port).await,
-        Some(Command::Run { prompt, .. }) => {
-            let project = app.create_project(std::env::current_dir()?, None).await?;
-            run_print(app.clone(), project, prompt).await
-        }
-        None => {
-            let project = app.create_project(std::env::current_dir()?, None).await?;
-            run_interactive(app.clone(), project, updater).await
-        }
-    };
-    result.and(app.shutdown().await)
-}
-
-async fn run_web(app: Arc<ash_app::App>, host: String, port: u16) -> Result<()> {
-    let address = ash_web::local_addr(&host, port)?;
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("Ash web interface: http://{}", listener.local_addr()?);
-    ash_web::serve(app, listener).await
-}
-
-async fn run_print(
-    app: Arc<ash_app::App>,
-    project: ash_app::Project,
-    prompt: Option<String>,
-) -> Result<()> {
-    let input = if let Some(prompt) = prompt {
-        prompt
-    } else {
-        let mut input = String::new();
-        tokio::io::BufReader::new(tokio::io::stdin())
-            .read_line(&mut input)
-            .await?;
-        input
-    };
-    let session = app.new_session(&project).await?;
-    let mut events = session.events();
     let result = async {
-        let submission = session.submit(input).await?;
-        let completion = async {
-            let turn = submission.wait().await?;
-            app.drain(&session).await?;
-            Ok::<_, anyhow::Error>(turn)
-        };
-        tokio::pin!(completion);
-        let mut stdout = std::io::stdout();
-        let mut printed = std::collections::HashMap::new();
-        let completed = loop {
-            tokio::select! {
-                biased;
-                event = events.next() => match event {
-                    Some(Ok(event)) => print_event(event, &mut stdout, &mut printed)?,
-                    Some(Err(error)) => tracing::warn!(%error, "session event receiver lagged"),
-                    None => break completion.await?,
-                },
-                result = &mut completion => break result?,
+        match command {
+            Some(Command::Web { host, port }) => {
+                let listener =
+                    tokio::net::TcpListener::bind(ash_web::local_addr(&host, port)?).await?;
+                println!("Ash web interface: http://{}", listener.local_addr()?);
+                ash_web::serve(app.clone(), listener).await
             }
-        };
-        let history = session.history().await?;
-        for turn in history.conversation.turns() {
-            write_turn(turn, &mut stdout, printed.entry(turn.id).or_default())?;
-            if let TurnResult::Failed(error) = &turn.result {
-                anyhow::bail!("{error}");
-            }
+            Some(Command::Run { prompt, .. }) => run_print(app.clone(), prompt).await,
+            None => unreachable!("no-argument help is handled before starting the host"),
         }
-        if let TurnResult::Failed(error) = &completed.result {
-            anyhow::bail!("{error}");
-        }
-        let stats = history.snapshot.stats;
-        eprintln!(
-            "[usage: {} in / {} out tokens, {} tools, {} ms]",
-            stats.usage.input_tokens,
-            stats.usage.output_tokens,
-            stats.completed_tool_calls,
-            stats.usage.generation_ms
-        );
-        Ok(())
     }
     .await;
-    result
-}
-
-#[derive(Default)]
-struct PrintedTurn {
-    steps: usize,
-    finished: bool,
-}
-
-fn print_event(
-    event: SessionEvent,
-    output: &mut impl Write,
-    printed: &mut std::collections::HashMap<TurnId, PrintedTurn>,
-) -> std::io::Result<()> {
-    match event {
-        SessionEvent::StepCommitted {
-            turn_id,
-            step,
-            index,
-        } => {
-            let cursor = printed.entry(turn_id).or_default();
-            if !cursor.finished && index == cursor.steps {
-                write_step(&step, output)?;
-                cursor.steps += 1;
-            }
-        }
-        SessionEvent::ToolStarted { name, .. } => {
-            eprintln!("{}", format!("[tool: {name}]").cyan());
-        }
-        SessionEvent::ToolFinished {
-            result: Err(error), ..
-        } => {
-            eprintln!("{}", format!("[error: {error}]").red());
-        }
-        SessionEvent::Finished { turn, .. } => {
-            write_turn(&turn, output, printed.entry(turn.id).or_default())?;
-        }
-        SessionEvent::Discarded {
-            error: Some(error), ..
-        } => {
-            eprintln!("{}", format!("[error: {error}]").red());
-        }
-        _ => {}
-    }
+    let shutdown = app.shutdown().await;
+    result?;
+    shutdown?;
     Ok(())
 }
-
-fn write_step(step: &ash_core::Step, output: &mut impl Write) -> std::io::Result<()> {
-    for text in step.items.iter().filter_map(ash_core::Item::text) {
-        output.write_all(text.as_bytes())?;
+async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
+    let input = match prompt {
+        Some(prompt) => prompt,
+        None => {
+            let mut input = String::new();
+            tokio::io::BufReader::new(tokio::io::stdin())
+                .read_line(&mut input)
+                .await?;
+            input
+        }
+    };
+    let project = app.create_project(std::env::current_dir()?, None).await?;
+    let id = SessionId::new();
+    app.create_session(id, project.id, None, None).await?;
+    let mut observer = app.observer().await?;
+    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+        .await?;
+    app.send(id, EntryId::new(), input.into(), None).await?;
+    let completion = app.drain(id);
+    tokio::pin!(completion);
+    let mut printed = HashSet::new();
+    let mut output = std::io::stdout();
+    let mut observing = true;
+    loop {
+        tokio::select! {
+            result = &mut completion => {
+                result?;
+                break;
+            },
+            _ = tokio::signal::ctrl_c() => {
+                app.stop(id).await?;
+                anyhow::bail!("cancelled");
+            },
+            event = observer.recv(), if observing => match event {
+                Some(Observed::Change { change, .. }) => {
+                    if let Change::Entry { view } = change.as_ref() {
+                        let entry = &view.entry;
+                        write_entry(entry, &mut output, &mut printed)?;
+                    }
+                },
+                Some(Observed::Snapshot { .. }) => {},
+                None => observing = false,
+            },
+        }
     }
-    output.flush()
-}
-
-fn write_turn(
-    turn: &ash_core::Turn,
-    output: &mut impl Write,
-    printed: &mut PrintedTurn,
-) -> std::io::Result<()> {
-    if printed.finished {
-        return Ok(());
-    }
-    for step in turn.steps.iter().skip(printed.steps) {
-        write_step(step, output)?;
-        printed.steps += 1;
+    let mut entries = app.read_session(id).await?.entries;
+    entries.sort_by_key(|view| view.entry.history_seq());
+    for view in entries {
+        write_entry(&view.entry, &mut output, &mut printed)?;
     }
     writeln!(output)?;
-    output.flush()?;
-    printed.finished = true;
+    let view = app.session(id).await?;
+    if let Some(turn) = view.last_turn {
+        match turn.result {
+            Some(TurnResult::Failed(error)) => anyhow::bail!("{error}"),
+            Some(TurnResult::Cancelled | TurnResult::Interrupted) => {
+                anyhow::bail!("execution did not complete")
+            }
+            _ => {}
+        }
+    }
+    eprintln!(
+        "[usage: {} in / {} out tokens, {} ms]",
+        view.usage.input_tokens, view.usage.output_tokens, view.usage.generation_ms
+    );
     Ok(())
 }
-
-async fn run_interactive(
-    app: Arc<ash_app::App>,
-    project: ash_app::Project,
-    updater: Option<cli_updater::Updater>,
-) -> Result<()> {
-    let session = app.new_session(&project).await?;
-    let catalog = app.catalog();
-    let model = session.configuration().await?.model;
-    let selected = catalog.resolve(model.as_str())?;
-    let history = InputHistory::default();
-    let tui = ash_tui::App::new(selected.protocol, selected.name, project.directory.clone())
-        .with_provider(selected.provider)
-        .with_input_history(history.load().await?)
-        .with_updater(updater);
-    tui.run(
-        session,
-        app,
-        project,
-        Arc::new(move |input| {
-            let history = history.clone();
-            Box::pin(async move { history.append(&input).await })
-        }),
-    )
-    .await
+fn write_entry(
+    entry: &Entry,
+    output: &mut impl Write,
+    printed: &mut HashSet<EntryId>,
+) -> std::io::Result<()> {
+    if let EntryBody::Output { items, .. } = &entry.body {
+        if printed.insert(entry.id) {
+            for text in items.iter().filter_map(Item::text) {
+                output.write_all(text.as_bytes())?;
+            }
+            output.flush()?;
+        }
+    }
+    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn print_output_ignores_retry_previews_and_recovers_missed_steps_once() {
-        use ash_core::{Input, Item, Step, StopReason, Turn};
-        use std::sync::Arc;
-        let id = TurnId::new();
-        let step = Arc::new(Step {
-            items: vec![Item::Text("final".into())],
-        });
+    fn prints_confirmed_outputs_once() {
+        let entry = Entry {
+            id: EntryId::new(),
+            session_id: SessionId::new(),
+            created_at: String::new(),
+            discarded_at: None,
+            body: EntryBody::Output {
+                turn_id: ash_core::TurnId::new(),
+                history_seq: ash_core::HistorySeq(1),
+                items: vec![Item::Text("confirmed".into())],
+            },
+        };
         let mut output = Vec::new();
-        let mut printed = std::collections::HashMap::new();
-        print_event(
-            SessionEvent::Text {
-                turn_id: id,
-                text: "discarded".into(),
-            },
-            &mut output,
-            &mut printed,
-        )
-        .unwrap();
-        print_event(
-            SessionEvent::Retrying { turn_id: id },
-            &mut output,
-            &mut printed,
-        )
-        .unwrap();
-        assert!(output.is_empty());
-        print_event(
-            SessionEvent::StepCommitted {
-                turn_id: id,
-                index: 0,
-                step: Arc::clone(&step),
-            },
-            &mut output,
-            &mut printed,
-        )
-        .unwrap();
-        let turn = Arc::new(Turn {
-            id,
-            input: Input::user("question").into(),
-            steps: vec![
-                step,
-                Arc::new(Step {
-                    items: vec![Item::Text(" tail".into())],
-                }),
-            ],
-            result: TurnResult::Stopped(StopReason::EndTurn),
-            stats: Default::default(),
-        });
-        print_event(
-            SessionEvent::Finished {
-                turn: Arc::clone(&turn),
-                summary: None,
-            },
-            &mut output,
-            &mut printed,
-        )
-        .unwrap();
-        write_turn(&turn, &mut output, printed.entry(turn.id).or_default()).unwrap();
-        assert_eq!(printed[&turn.id].steps, 2);
-        assert!(printed[&turn.id].finished);
-        let followup = TurnId::new();
-        print_event(
-            SessionEvent::StepCommitted {
-                turn_id: followup,
-                index: 0,
-                step: Arc::new(Step {
-                    items: vec![Item::Text("followup".into())],
-                }),
-            },
-            &mut output,
-            &mut printed,
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "final tail\nfollowup");
-        assert_eq!(printed[&followup].steps, 1);
-        assert!(!printed[&followup].finished);
+        let mut printed = HashSet::new();
+        write_entry(&entry, &mut output, &mut printed).unwrap();
+        write_entry(&entry, &mut output, &mut printed).unwrap();
+        assert_eq!(output, b"confirmed");
     }
 }

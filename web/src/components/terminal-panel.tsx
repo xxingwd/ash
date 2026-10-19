@@ -48,9 +48,9 @@ export function TerminalPanel(props: {
   };
   const updateFont = async () => {
     if (!terminal) return;
-    const family = getComputedStyle(host).getPropertyValue('--font-family');
+    const family = getComputedStyle(host).getPropertyValue('--font-code');
     await document.fonts.load(`13px ${family}`);
-    if (disposed || !terminal || family !== getComputedStyle(host).getPropertyValue('--font-family')) return;
+    if (disposed || !terminal || family !== getComputedStyle(host).getPropertyValue('--font-code')) return;
     terminal.options.fontFamily = family;
     resize();
   };
@@ -65,11 +65,11 @@ export function TerminalPanel(props: {
           import('@xterm/addon-fit'),
           import('@xterm/addon-web-links'),
         ]);
-        await document.fonts.load(`13px ${getComputedStyle(host).getPropertyValue('--font-family')}`);
+        await document.fonts.load(`13px ${getComputedStyle(host).getPropertyValue('--font-code')}`);
         if (disposed) return;
         terminal = new Terminal({
           fontSize: 13,
-          fontFamily: getComputedStyle(host).getPropertyValue('--font-family'),
+          fontFamily: getComputedStyle(host).getPropertyValue('--font-code'),
           scrollback: 5000,
           cursorBlink: true,
           allowProposedApi: false,

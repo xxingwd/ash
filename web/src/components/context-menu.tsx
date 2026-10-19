@@ -1,10 +1,10 @@
-import { createEffect, onCleanup, type JSX } from 'solid-js';
+import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { ui, header, projects } from '../store';
+import { ui, header, projects, facts } from '../store';
 import type { Project } from '../types';
-import { modalOpen } from '../overlays';
+import { modalOpen, setRenameSessionTarget } from '../overlays';
 
 let activeMenu: ((restoreFocus?: boolean) => void) | null = null;
 export function isMenuOpen() {
@@ -79,12 +79,6 @@ export function RowMenu(props: { project: Project; session?: string; children: J
     header.version();
     return ui.navigationBusy || !!props.project.error;
   };
-  const compactDisabled = () => {
-    header.version();
-    return (
-      busy() || !!ui.actionBusy || (props.session === ui.session && (!ui.ready || ui.view?.phase !== 'idle'))
-    );
-  };
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>
       <div ref={trigger} class="row-menu-anchor">
@@ -101,59 +95,78 @@ export function RowMenu(props: { project: Project; session?: string; children: J
               trigger.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
           }}
         >
-          {props.session && (
-            <ContextMenu.Item
-              as="button"
-              type="button"
-              data-menu-action="open"
-              disabled={busy()}
-              onSelect={() => actions.navigate(props.project, props.session!)}
-            >
-              打开会话
-            </ContextMenu.Item>
-          )}
-          <ContextMenu.Item
-            as="button"
-            type="button"
-            data-menu-action="new"
-            disabled={busy()}
-            onSelect={() => actions.newDraft(props.project)}
+          <Show
+            when={props.session}
+            fallback={
+              <>
+                <ContextMenu.Item
+                  as="button"
+                  type="button"
+                  data-menu-action="new"
+                  disabled={busy()}
+                  onSelect={() => actions.newDraft(props.project)}
+                >
+                  新建会话
+                </ContextMenu.Item>
+                <ContextMenu.Item
+                  as="button"
+                  type="button"
+                  data-menu-action="copy-path"
+                  onSelect={() => actions.copyText(props.project.directory)}
+                >
+                  复制项目路径
+                </ContextMenu.Item>
+                <ContextMenu.Item
+                  as="button"
+                  type="button"
+                  data-menu-action="remove"
+                  disabled={busy()}
+                  onSelect={() => actions.removeProject(props.project.directory)}
+                >
+                  移出项目列表
+                </ContextMenu.Item>
+              </>
+            }
           >
-            新建会话
-          </ContextMenu.Item>
-          {props.session && (
             <ContextMenu.Item
               as="button"
               type="button"
-              data-menu-action="compact"
-              disabled={compactDisabled()}
-              onSelect={async () => {
-                if (ui.session !== props.session) await actions.navigate(props.project, props.session!);
-                if (ui.session === props.session) await actions.sessionAction('compact');
+              data-menu-action="rename"
+              disabled={busy() || !!ui.actionBusy}
+              onSelect={() => {
+                const id = props.session!;
+                const title = facts.sessions.get(id)?.title || '新会话';
+                const returnFocus = trigger.querySelector<HTMLElement>('button');
+                setTimeout(() => setRenameSessionTarget({ id, title, returnFocus }), 0);
               }}
             >
-              压缩历史
+              重命名
             </ContextMenu.Item>
-          )}
-          <ContextMenu.Item
-            as="button"
-            type="button"
-            data-menu-action={props.session ? 'copy-id' : 'copy-path'}
-            onSelect={() => actions.copyText(props.session ?? props.project.directory)}
-          >
-            {props.session ? '复制会话 ID' : '复制项目路径'}
-          </ContextMenu.Item>
-          {!props.session && (
             <ContextMenu.Item
               as="button"
-              type="button"
-              data-menu-action="remove"
-              disabled={busy()}
-              onSelect={() => actions.removeProject(props.project.directory)}
+              data-menu-action="copy-session"
+              disabled={busy() || !!facts.sessions.get(props.session!)?.active_turn || !!ui.actionBusy}
+              onSelect={() => actions.duplicateSession(props.session!)}
             >
-              移出项目列表
+              复制会话
             </ContextMenu.Item>
-          )}
+            <ContextMenu.Item
+              as="button"
+              data-menu-action="archive"
+              disabled={busy()}
+              onSelect={() => actions.setSessionMark(props.session!, 'archived', true)}
+            >
+              归档会话
+            </ContextMenu.Item>
+            <ContextMenu.Item
+              as="button"
+              data-menu-action="delete"
+              disabled={busy()}
+              onSelect={() => actions.deleteSession(props.session!)}
+            >
+              删除会话
+            </ContextMenu.Item>
+          </Show>
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu>

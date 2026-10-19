@@ -174,6 +174,14 @@ impl Skill {
         }
     }
 
+    pub fn activate_tools(&self, mut agent: crate::Agent) -> Result<crate::Agent, ToolError> {
+        agent.apply_output(&ToolOutput {
+            installed_tools: self.tools.clone().unwrap_or_default(),
+            ..Default::default()
+        })?;
+        Ok(agent)
+    }
+
     #[must_use]
     pub fn instructions(&self) -> &str {
         &self.instructions
@@ -195,10 +203,7 @@ pub fn install(
     }
     skills.sort_by(|left, right| left.name.cmp(&right.name));
     if let Some(active) = active_skill {
-        agent.apply_output(&ToolOutput {
-            installed_tools: active.tools.clone().unwrap_or_default(),
-            ..ToolOutput::default()
-        })?;
+        agent = active.activate_tools(agent)?;
     }
     agent.installing_tools([tool_with_active(skills, active_skill)?])
 }
@@ -401,7 +406,10 @@ mod tests {
             .unwrap()
             .execute(
                 ash_core::ToolContext {
-                    identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+                    session_id: ash_core::SessionId::new(),
+                    turn_id: ash_core::TurnId::new(),
+                    entry_id: ash_core::EntryId::new(),
+                    tool_call_id: ash_core::ToolCallId::new(),
                     cancellation: ash_core::CancellationToken::new(),
                     deadline: None,
                 },
@@ -476,7 +484,10 @@ mod tests {
             .unwrap()
             .execute(
                 ash_core::ToolContext {
-                    identity: ash_core::SessionIdentity::root(ash_core::SessionId::new()),
+                    session_id: ash_core::SessionId::new(),
+                    turn_id: ash_core::TurnId::new(),
+                    entry_id: ash_core::EntryId::new(),
+                    tool_call_id: ash_core::ToolCallId::new(),
                     cancellation: ash_core::CancellationToken::new(),
                     deadline: None,
                 },

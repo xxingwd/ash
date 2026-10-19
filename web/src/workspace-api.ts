@@ -16,13 +16,14 @@ export function readTree(directory: string, path: string, signal: AbortSignal) {
 export function readGit(directory: string, signal: AbortSignal, path = '') {
   return api<GitStatus>(resourceUrl('git', directory, path), { signal });
 }
-export function readPreview(
-  target: Exclude<PreviewTarget, { kind: 'url' }>,
+export function readFile(target: Extract<PreviewTarget, { kind: 'file' }>, signal: AbortSignal) {
+  return api<FilePreview>(resourceUrl('file', target.directory, target.path), { signal });
+}
+export function readDiff(
+  target: Extract<PreviewTarget, { kind: 'git' | 'edit' }>,
   signal: AbortSignal,
-): Promise<FilePreview | DiffPreview> {
+): Promise<DiffPreview> {
   switch (target.kind) {
-    case 'file':
-      return api<FilePreview>(resourceUrl('file', target.directory, target.path), { signal });
     case 'git':
       return api<DiffPreview>(
         `${resourceUrl('git/diff', target.directory, target.path)}&staged=${target.staged}`,

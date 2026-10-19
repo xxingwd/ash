@@ -9,7 +9,13 @@ import {
 } from '@pierre/diffs';
 import { codeStyles, codeTheme, useCodeTheme } from '../code-view';
 
-export function DiffViewer(props: { text: string; style: 'unified' | 'split' }) {
+export type DiffChanges = { additions: number; deletions: number };
+
+export function DiffViewer(props: {
+  text: string;
+  style: 'unified' | 'split';
+  onChanges?: (changes: DiffChanges | undefined) => void;
+}) {
   let scroll!: HTMLDivElement;
   let content!: HTMLDivElement;
   const theme = useCodeTheme();
@@ -34,6 +40,8 @@ export function DiffViewer(props: { text: string; style: 'unified' | 'split' }) 
         { additions: 0, deletions: 0 },
       ),
   );
+  createEffect(() => props.onChanges?.(changes()));
+  onCleanup(() => props.onChanges?.(undefined));
   const options = (): FileDiffOptions<undefined, undefined> => ({
     theme: codeTheme(),
     themeType: theme(),
@@ -95,15 +103,6 @@ export function DiffViewer(props: { text: string; style: 'unified' | 'split' }) 
       aria-label={props.style === 'split' ? '并排差异' : '统一差异'}
       data-diff-style={props.style}
     >
-      <Show when={changes().additions || changes().deletions}>
-        <div
-          class="diff-summary"
-          aria-label={`新增 ${changes().additions} 行，删除 ${changes().deletions} 行`}
-        >
-          <span>+{changes().additions}</span>
-          <span>−{changes().deletions}</span>
-        </div>
-      </Show>
       <div class="diff-content" ref={content} />
       <Show when={!parsed().files.some((file) => file.hunks.length)}>
         <Show

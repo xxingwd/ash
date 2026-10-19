@@ -17,16 +17,6 @@ pub fn estimate_request_tokens(
     context: &ModelContext,
     tools: &[ToolDefinition],
 ) -> usize {
-    let history_bytes = context
-        .turns()
-        .iter()
-        .map(|turn| input_bytes(&turn.input.model_input()).saturating_add(steps_bytes(&turn.steps)))
-        .chain(
-            context
-                .current()
-                .map(|(input, steps)| input_bytes(input).saturating_add(steps_bytes(steps))),
-        )
-        .fold(0, usize::saturating_add);
     let tool_bytes = tools
         .iter()
         .map(|tool| {
@@ -38,12 +28,25 @@ pub fn estimate_request_tokens(
         .fold(0, usize::saturating_add);
     system
         .map_or(0, str::len)
-        .saturating_add(context.summary().map_or(0, str::len))
-        .saturating_add(history_bytes)
+        .saturating_add(context_bytes(context))
         .saturating_add(tool_bytes)
         .div_ceil(BYTES_PER_TOKEN)
         .saturating_add(context.turns().len().saturating_mul(MESSAGE_OVERHEAD))
         .saturating_add(usize::from(context.current().is_some()) * MESSAGE_OVERHEAD)
+}
+
+pub(crate) fn context_bytes(context: &ModelContext) -> usize {
+    context
+        .turns()
+        .iter()
+        .map(|(input, steps)| input_bytes(input).saturating_add(steps_bytes(steps)))
+        .chain(
+            context
+                .current()
+                .map(|(input, steps)| input_bytes(input).saturating_add(steps_bytes(steps))),
+        )
+        .fold(0, usize::saturating_add)
+        .saturating_add(context.summary().map_or(0, str::len))
 }
 
 #[must_use]
@@ -78,13 +81,7 @@ fn steps_bytes(steps: &[Arc<Step>]) -> usize {
             Item::Text(text) | Item::Thought { text, .. } => text.len(),
             Item::ToolCall(call) => {
                 let result = match &call.result {
-                    Ok(output) => output.text.len().saturating_add(
-                        output
-                            .attachments
-                            .iter()
-                            .map(content_bytes)
-                            .fold(0, usize::saturating_add),
-                    ),
+                    Ok(output) => input_bytes(&output.model_input()),
                     Err(error) => error.len(),
                 };
                 call.name

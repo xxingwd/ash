@@ -410,7 +410,7 @@ fn output_length_usize(length: u64) -> Result<usize, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{CancellationToken, SessionId, SessionIdentity, ToolContext};
+    use ash_core::{CancellationToken, ToolContext};
     use std::io::Write;
 
     fn test_context() -> ToolContext {
@@ -419,7 +419,10 @@ mod tests {
 
     fn test_context_with(cancellation: CancellationToken) -> ToolContext {
         ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: ash_core::SessionId::new(),
+            turn_id: ash_core::TurnId::new(),
+            entry_id: ash_core::EntryId::new(),
+            tool_call_id: ash_core::ToolCallId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
         }

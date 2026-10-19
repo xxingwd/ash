@@ -2,14 +2,14 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { contrastRatio, defaultThemes, themeTokens } from './theme-config';
 
-test('defines the built-in light palette from the supplied colors', () => {
+test('defines a neutral light palette with distinct semantic colors', () => {
   const { theme } = defaultThemes.light;
-  assert.equal(theme.surface, '#ffffff');
-  assert.equal(theme.ink, '#000000');
-  assert.equal(theme.accent, '#007acc');
+  assert.equal(theme.surface, '#fcfcfb');
+  assert.equal(theme.ink, '#242424');
+  assert.equal(theme.accent, '#525252');
   assert.deepEqual(
     [theme.semanticColors.diffAdded, theme.semanticColors.diffRemoved, theme.semanticColors.skill],
-    ['#008000', '#ee0000', '#0000ff'],
+    ['#33734b', '#b54b50', '#695b8c'],
   );
 });
 

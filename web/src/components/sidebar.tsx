@@ -5,10 +5,11 @@ import { RowMenu, closeContextMenu } from './context-menu';
 import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from '../overlays';
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
-import { createMemo, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import { ui, projects, cachedViews, projectName, sessionsFor, phaseLabel, unread, isRunning } from '../store';
-import type { SessionView } from '../types';
+import type { Project, SessionView } from '../types';
 import { Icon, Spinner } from './icon';
+import { Brand } from './brand';
 import styles from './sidebar.module.css';
 import { toggleSide } from '../layout';
 import { primaryKey } from '../workspace-shortcuts';
@@ -16,7 +17,7 @@ import { PanelLeftClose } from 'lucide-solid';
 
 function SessionStatus(props: { view: SessionView | undefined; unread: boolean }) {
   const busy = () => isRunning(props.view);
-  const label = () => (busy() ? phaseLabel(props.view?.phase) : '执行结束，有未读消息');
+  const label = () => (busy() ? phaseLabel(props.view) : '执行结束，有未读消息');
   return (
     <Show when={busy() || props.unread}>
       <span
@@ -44,9 +45,7 @@ export function Sidebar() {
   return (
     <Drawer name="projects" class={`left-rail ${styles.root}`} label="项目与会话导航">
       <header class="sidebar-header">
-        <div class="brand-word">
-          ash<span>.</span>
-        </div>
+        <Brand />
         <div class="sidebar-actions">
           <Button
             class="icon-button desktop-left-toggle"
@@ -66,12 +65,23 @@ export function Sidebar() {
           </Button>
         </div>
       </header>
+      <Button
+        onClick={openCommandPalette}
+        id="show-commands"
+        class="sidebar-search"
+        type="button"
+        title="搜索会话与命令"
+      >
+        <Icon name="search" />
+        <span>搜索</span>
+        <span class="shortcut-hint">{primaryKey} K</span>
+      </Button>
       <div class="rail-heading">
         <span>项目</span>
         <Button
           onClick={openProjectDialog}
           id="add-project"
-          class="icon-button"
+          class="icon-button sidebar-add"
           type="button"
           aria-label="添加项目"
           title="添加项目"
@@ -100,13 +110,15 @@ export function Sidebar() {
         </For>
       </ScrollArea>
       <div class="left-rail-footer">
-        <Button onClick={openCommandPalette} id="show-commands" class="rail-link" type="button">
-          <Icon name="search" />
-          命令面板<span class="shortcut-hint">{primaryKey} K</span>
-        </Button>
-        <Button onClick={() => openSettings()} id="show-settings" class="rail-link" type="button">
+        <Button
+          onClick={() => openSettings()}
+          id="show-settings"
+          class="rail-link"
+          type="button"
+          title="打开全局设置"
+        >
           <Icon name="settings" />
-          全局设置
+          设置
         </Button>
       </div>
     </Drawer>
@@ -130,7 +142,7 @@ function ProjectGroup(props: { directory: string }) {
     projects.version();
     const all = sessions(),
       rows = all.slice(0, ui.sessionLimits.get(props.directory) ?? 8);
-    const selected = all.find((row) => row.id === ui.session);
+    const selected = all.find((row) => row.id === (ui.view?.root_id ?? ui.session));
     if (selected && !rows.includes(selected)) rows.push(selected);
     return rows.map((row) => row.id);
   });
@@ -159,10 +171,11 @@ function ProjectGroup(props: { directory: string }) {
             aria-label={`${expanded() ? '折叠' : '展开'} ${name()}`}
             title={props.directory}
           >
+            <Icon name="folder" />
             <span class="project-name">{name()}</span>
           </Collapsible.Trigger>
           <Button
-            class="icon-button new-session"
+            class="icon-button sidebar-add new-session"
             type="button"
             data-new={props.directory}
             onClick={() => actions.newDraft(project())}
@@ -178,44 +191,7 @@ function ProjectGroup(props: { directory: string }) {
         <Show when={project().error}>
           <p class="project-error">{project().error}</p>
         </Show>
-        <For each={visible()}>
-          {(id) => {
-            const row = createMemo(() => {
-              projects.version();
-              return sessions().find((row) => row.id === id);
-            });
-            const view = createMemo(() => {
-              projects.version();
-              return id === ui.session ? (ui.view ?? undefined) : cachedViews.get(id);
-            });
-            const selected = createMemo(() => {
-              projects.version();
-              return id === ui.session;
-            });
-            const hasUnread = () => {
-              projects.version();
-              return unread.has(id);
-            };
-            return (
-              <RowMenu project={project()} session={id}>
-                <Button
-                  onClick={() => actions.navigate(project(), id)}
-                  class="session-row"
-                  classList={{ selected: selected() }}
-                  type="button"
-                  data-session={id}
-                  data-project={props.directory}
-                  aria-haspopup="menu"
-                  aria-current={selected() ? 'true' : undefined}
-                  title={view()?.title || row()?.title || '新会话'}
-                >
-                  <span class="session-title">{view()?.title || row()?.title || '新会话'}</span>
-                  <SessionStatus view={view()} unread={hasUnread()} />
-                </Button>
-              </RowMenu>
-            );
-          }}
-        </For>
+        <For each={visible()}>{(id) => <SessionNode project={project()} id={id} />}</For>
         <Show when={sessions().length > visible().length}>
           <Button
             class="more-sessions"
@@ -231,5 +207,93 @@ function ProjectGroup(props: { directory: string }) {
         </Show>
       </Collapsible.Content>
     </Collapsible>
+  );
+}
+
+function SessionNode(props: { project: Project; id: string }) {
+  const view = createMemo(() => {
+    projects.version();
+    return cachedViews.get(props.id);
+  });
+  const children = createMemo(() => {
+    projects.version();
+    return [...cachedViews.values()]
+      .filter(
+        (session) =>
+          session.project_id === props.project.id && session.parent_id === props.id && !session.archived,
+      )
+      .map((session) => session.id);
+  });
+  const selected = () => {
+    projects.version();
+    return ui.session === props.id;
+  };
+  const hasUnread = () => {
+    projects.version();
+    return unread.has(props.id);
+  };
+  const label = () => (view()?.parent_id ? view()?.name || 'Agent' : view()?.title || '新会话');
+  const [expanded, setExpanded] = createSignal(false);
+  const containsSelection = createMemo(() => {
+    projects.version();
+    let current = ui.view;
+    while (current?.parent_id) {
+      if (current.parent_id === props.id) return true;
+      current = cachedViews.get(current.parent_id) ?? null;
+    }
+    return false;
+  });
+  // Reveal the selected Agent's ancestors, while allowing deliberate manual collapse.
+  createEffect(
+    on(containsSelection, (value) => {
+      if (value) setExpanded(true);
+    }),
+  );
+  const listId = () => `session-agents-${props.id}`;
+  return (
+    <div class="session-node">
+      <RowMenu project={props.project} session={props.id}>
+        <div class="session-heading" classList={{ selected: selected() }}>
+          <Button
+            onClick={() => actions.navigate(props.project, props.id)}
+            class="session-row"
+            classList={{ selected: selected() }}
+            type="button"
+            data-session={props.id}
+            data-project={props.project.directory}
+            aria-haspopup="menu"
+            aria-current={selected() ? 'true' : undefined}
+            title={view()?.title || label()}
+          >
+            <span class="session-title">{label()}</span>
+            <SessionStatus view={view()} unread={hasUnread()} />
+          </Button>
+          <Show when={children().length}>
+            <Button
+              class="icon-button agent-expand"
+              type="button"
+              aria-expanded={expanded()}
+              aria-controls={listId()}
+              aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的子 Agent`}
+              title={`${expanded() ? '收起' : '展开'}子 Agent（${children().length}）`}
+              onClick={() => setExpanded((value) => !value)}
+            >
+              <Icon name="chevron" />
+            </Button>
+          </Show>
+        </div>
+      </RowMenu>
+      <div
+        id={listId()}
+        class="agent-list"
+        role="group"
+        aria-label={`${label()} 的子 Agent`}
+        hidden={!expanded()}
+      >
+        <Show when={expanded()}>
+          <For each={children()}>{(id) => <SessionNode project={props.project} id={id} />}</For>
+        </Show>
+      </div>
+    </div>
   );
 }

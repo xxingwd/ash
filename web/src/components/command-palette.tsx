@@ -35,8 +35,7 @@ export function CommandPalette() {
     projects.version();
     const project = ui.project;
     const hasProject = !!project;
-    const canAct =
-      !!ui.session && ui.ready && ui.view?.phase === 'idle' && !ui.view.queued_turns && !ui.actionBusy;
+    const canAct = !!ui.session && ui.ready && !ui.view?.active_turn && !ui.view?.queued && !ui.actionBusy;
     return [
       {
         id: 'new-session',
@@ -82,6 +81,13 @@ export function CommandPalette() {
         detail: '查看快捷键',
         keywords: 'keyboard',
         run: () => openSettings('shortcuts'),
+      },
+      {
+        id: 'archived',
+        label: '归档会话',
+        detail: '取消归档或永久删除会话',
+        keywords: 'archive',
+        run: () => openSettings('archived'),
       },
       {
         id: 'refresh-projects',
@@ -158,6 +164,7 @@ export function CommandPalette() {
       ),
     );
   });
+  const commandsById = createMemo(() => new Map(filtered().map((command) => [command.id, command])));
   createEffect(() => {
     if (commandPaletteOpen()) {
       returnFocus = document.activeElement as HTMLElement;
@@ -245,32 +252,36 @@ export function CommandPalette() {
           </div>
           <div id="command-results" class="command-results" role="listbox" aria-label="命令">
             <For
-              each={filtered()}
+              each={filtered().map((command) => command.id)}
               fallback={
                 <p class="settings-empty" role="status">
                   没有匹配的命令或会话
                 </p>
               }
             >
-              {(command, index) => (
-                <div
-                  id={`command-option-${index()}`}
-                  class="command-option"
-                  role="option"
-                  aria-selected={selected() === index()}
-                  aria-disabled={command.disabled || undefined}
-                  onPointerMove={() => setSelected(index())}
-                  onClick={() => execute(command)}
-                >
-                  <div>
-                    <span>{command.label}</span>
-                    <small>{command.detail}</small>
+              {(id, index) => {
+                const initial = commandsById().get(id)!;
+                const command = () => commandsById().get(id) ?? initial;
+                return (
+                  <div
+                    id={`command-option-${index()}`}
+                    class="command-option"
+                    role="option"
+                    aria-selected={selected() === index()}
+                    aria-disabled={command().disabled || undefined}
+                    onPointerMove={() => setSelected(index())}
+                    onClick={() => execute(command())}
+                  >
+                    <div>
+                      <span>{command().label}</span>
+                      <small>{command().detail}</small>
+                    </div>
+                    <Show when={command().keys}>
+                      <kbd>{command().keys}</kbd>
+                    </Show>
                   </div>
-                  <Show when={command.keys}>
-                    <kbd>{command.keys}</kbd>
-                  </Show>
-                </div>
-              )}
+                );
+              }}
             </For>
           </div>
           <div class="command-footer">

@@ -5,7 +5,7 @@ export const fontGroups = [
   {
     id: 'english',
     label: '英文字体',
-    default: ['cascadia'],
+    default: ['inter'],
     choices: [
       { id: 'cascadia', label: 'Cascadia Code', family: '"Cascadia Code"' },
       { id: 'inter', label: 'Inter', family: 'Inter' },
@@ -16,7 +16,7 @@ export const fontGroups = [
   {
     id: 'chinese',
     label: '中文字体',
-    default: ['yahei'],
+    default: ['pingfang', 'yahei', 'noto'],
     choices: [
       { id: 'yahei', label: '微软雅黑', family: '"Microsoft YaHei"' },
       { id: 'pingfang', label: '苹方', family: '"PingFang SC"' },
@@ -61,7 +61,14 @@ function applyFonts() {
   };
   document.documentElement.style.setProperty(
     '--font-family',
-    [...families('english'), ...families('chinese'), 'sans-serif'].join(', '),
+    [
+      ...families('english'),
+      ...families('chinese'),
+      '-apple-system',
+      'BlinkMacSystemFont',
+      '"Segoe UI"',
+      'sans-serif',
+    ].join(', '),
   );
   window.dispatchEvent(new Event('ash-font-change'));
 }

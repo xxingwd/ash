@@ -1,23 +1,28 @@
 mod app;
+mod collaboration;
 mod config;
+mod context;
+mod copy;
+mod domain;
 mod models;
+mod observation;
 mod persistence;
 mod project;
+mod runtime;
 mod settings;
-mod state;
+mod skills;
+mod storage;
 
 pub use app::App;
-pub use ash_agent::{ForkedSession, Session, SessionObservation, Submission};
 pub use config::AppConfig;
+pub use domain::*;
 pub use models::{
-    Config as ModelConfiguration, Model as ModelDefinition, ModelCatalog, ModelOption,
-    ModelSelection, Models, Provider as ProviderDefinition,
+    Config as ModelConfiguration, Model as ModelDefinition, ModelList, ModelOption, ModelSelection,
+    Models, Provider as ProviderDefinition,
 };
-pub use project::{canonical_working_dir, workspace_session_directory, Project};
+pub use observation::{Observed, Observer};
+pub use project::canonical_working_dir;
 pub use settings::{ExtensionConfiguration, McpExtension};
-
-/// Model selection succeeded even when saving application preferences failed.
-pub struct ModelChange {
-    pub selected: ModelSelection,
-    pub warning: Option<String>,
-}
+pub use skills::SkillInstallation;
+#[cfg(test)]
+mod tests;

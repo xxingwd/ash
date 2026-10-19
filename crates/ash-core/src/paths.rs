@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// Ash data directory, i.e. `<user home>/.ash`.
 ///
-/// Session logs and other platform-owned data live below this
+/// The SQLite database, host lock and configuration files live below this
 /// directory. Falls back to a relative `.ash` directory when the current
 /// user's home directory cannot be determined.
 #[must_use]

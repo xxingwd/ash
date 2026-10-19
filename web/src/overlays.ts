@@ -2,8 +2,13 @@ import { createSignal } from 'solid-js';
 
 export type DrawerName = 'projects' | 'agents';
 export const [drawer, setDrawer] = createSignal<DrawerName | null>(null);
+export const [renameSessionTarget, setRenameSessionTarget] = createSignal<{
+  id: string;
+  title: string;
+  returnFocus: HTMLElement | null;
+} | null>(null);
 export const [projectDialogOpen, setProjectDialogOpen] = createSignal(false);
-export type SettingsTab = 'appearance' | 'shortcuts' | 'models' | 'extensions';
+export type SettingsTab = 'appearance' | 'shortcuts' | 'models' | 'extensions' | 'archived';
 export const [settingsOpen, setSettingsOpen] = createSignal(false);
 export const [settingsTab, setSettingsTab] = createSignal<SettingsTab>('appearance');
 export const [commandPaletteOpen, setCommandPaletteOpen] = createSignal(false);
@@ -17,7 +22,7 @@ export function openCommandPalette() {
   setCommandPaletteOpen(true);
 }
 export function modalOpen() {
-  return projectDialogOpen() || settingsOpen() || commandPaletteOpen();
+  return projectDialogOpen() || settingsOpen() || commandPaletteOpen() || !!renameSessionTarget();
 }
 export const [notice, setNotice] = createSignal('');
 let restoreDrawerFocus = true;

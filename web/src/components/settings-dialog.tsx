@@ -15,18 +15,33 @@ import {
 import { ShortcutsList } from './dialogs';
 import { ModelsSettings } from './settings-models';
 import { ExtensionsSettings } from './settings-extensions';
+import { ArchivedSessionsSettings } from './settings-sessions';
 import { Icon } from './icon';
+import { AshLogo } from './brand';
 import { fontGroups, fonts, selectFonts } from '../fonts';
+import { createMediaQuery } from '../media';
 
 const sections = [
-  { id: 'appearance', label: '外观', icon: 'appearance', description: '' },
-  { id: 'shortcuts', label: '快捷键', icon: 'keyboard', description: '通过键盘快速访问常用操作。' },
-  { id: 'models', label: '模型管理', icon: 'models', description: '管理供应商连接和可用模型。' },
-  { id: 'extensions', label: '扩展', icon: 'extensions', description: '连接 MCP 服务，管理 Agent 技能。' },
+  { id: 'appearance', label: '外观', icon: 'appearance' },
+  { id: 'shortcuts', label: '快捷键', icon: 'keyboard' },
+  { id: 'models', label: '模型管理', icon: 'models' },
+  { id: 'extensions', label: '扩展', icon: 'extensions' },
+  {
+    id: 'archived',
+    label: '归档会话',
+    icon: 'archive',
+    description: '取消归档可将会话放回项目列表；永久删除后无法恢复。',
+  },
 ] as const;
 
 export function SettingsDialog() {
+  const mobile = createMediaQuery('(max-width: 600px)');
+  let panels: HTMLDivElement | undefined;
   let returnFocus: HTMLElement | null = null;
+  createEffect(() => {
+    settingsTab();
+    if (panels) panels.scrollTop = 0;
+  });
   createEffect(() => {
     if (settingsOpen()) returnFocus = document.activeElement as HTMLElement;
   });
@@ -44,15 +59,25 @@ export function SettingsDialog() {
           }}
         >
           <header class="settings-heading">
-            <Dialog.Title>全局设置</Dialog.Title>
-            <Dialog.Description class="sr-only">外观、快捷键、模型管理与扩展设置</Dialog.Description>
-            <Dialog.CloseButton id="close-settings" class="icon-button" aria-label="关闭全局设置">
+            <div class="brand">
+              <AshLogo />
+              <Dialog.Title>全局设置</Dialog.Title>
+            </div>
+            <Dialog.Description class="sr-only">
+              外观、快捷键、模型管理、扩展与归档会话设置
+            </Dialog.Description>
+            <Dialog.CloseButton
+              id="close-settings"
+              class="icon-button"
+              aria-label="关闭全局设置"
+              title="关闭全局设置"
+            >
               <Icon name="close" />
             </Dialog.CloseButton>
           </header>
           <Tabs
             class="settings-layout"
-            orientation="vertical"
+            orientation={mobile() ? 'horizontal' : 'vertical'}
             value={settingsTab()}
             onChange={(value) => setSettingsTab(value as SettingsTab)}
           >
@@ -66,7 +91,7 @@ export function SettingsDialog() {
                 )}
               </For>
             </Tabs.List>
-            <ScrollArea class="settings-panels" tabIndex={0} aria-label="设置内容">
+            <ScrollArea ref={panels} class="settings-panels" tabIndex={0} aria-label="设置内容">
               <For each={sections}>
                 {(section) => (
                   <Tabs.Content
@@ -76,9 +101,7 @@ export function SettingsDialog() {
                     forceMount
                   >
                     <h3>{section.label}</h3>
-                    <Show when={section.description}>
-                      <p class="settings-description">{section.description}</p>
-                    </Show>
+                    {'description' in section && <p class="settings-description">{section.description}</p>}
                     <Show when={section.id === 'appearance'}>
                       <AppearanceSettings />
                     </Show>
@@ -87,6 +110,9 @@ export function SettingsDialog() {
                     </Show>
                     <Show when={section.id === 'models'}>
                       <ModelsSettings />
+                    </Show>
+                    <Show when={section.id === 'archived'}>
+                      <ArchivedSessionsSettings />
                     </Show>
                     <Show when={section.id === 'extensions'}>
                       <ExtensionsSettings />
@@ -124,6 +150,11 @@ function AppearanceSettings() {
         </select>
       </label>
       <For each={fontGroups}>{(group) => <FontSelect group={group} />}</For>
+      <div class="appearance-preview">
+        <strong>字体预览</strong>
+        <p>这是工作区的文字预览。A quiet space for your next idea.</p>
+        <code>const idea = await ash.run();</code>
+      </div>
     </div>
   );
 }
@@ -159,7 +190,7 @@ function FontSelect(props: { group: (typeof fontGroups)[number] }) {
       selectionBehavior="toggle"
       closeOnSelection={false}
       allowsEmptyCollection
-      triggerMode="focus"
+      triggerMode="input"
       gutter={4}
       itemComponent={(props) => (
         <Combobox.Item item={props.item} class="font-option" onMouseDown={(event) => event.preventDefault()}>
@@ -196,7 +227,15 @@ function FontSelect(props: { group: (typeof fontGroups)[number] }) {
         )}
       </Combobox.Control>
       <Combobox.Portal mount={portalMount()}>
-        <Combobox.Content class="font-menu" onCloseAutoFocus={(event) => event.preventDefault()}>
+        <Combobox.Content
+          class="font-menu"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            // Closing the final nested focus scope can leave Tab on the document body.
+            if (settingsOpen() && document.activeElement === document.body)
+              field.closest('#settings-dialog')?.querySelector<HTMLButtonElement>('#close-settings')?.focus();
+          }}
+        >
           <Combobox.Listbox />
           <Show
             when={

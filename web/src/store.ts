@@ -1,8 +1,21 @@
 import { createSignal } from 'solid-js';
-import { createTranscript } from './state';
-import type { Pending, Project, ProjectEntry, SessionView, Phase, ExecutionStatus, Models } from './types';
-
-export function readPreference(key: string): string | null {
+import { Projection } from './state';
+import type { Project, Models, SessionView } from './types';
+import type { ForkPoint } from './protocol';
+export type CopyRequest = {
+  source_session_id: string;
+  session_id: string;
+  point?: ForkPoint;
+  draft?: string;
+};
+export function persistSubmission(key: string, value: object) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    throw new Error('无法保存本次操作身份，请检查浏览器存储后重试。');
+  }
+}
+export function readPreference(key: string) {
   try {
     return localStorage.getItem(key);
   } catch {
@@ -14,191 +27,81 @@ export function writePreference(key: string, value: string | null) {
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, value);
   } catch {
-    /* Storage is optional. */
+    /* Optional local preferences. */
   }
 }
-function readList(key: string): unknown[] {
-  try {
-    const value: unknown = JSON.parse(readPreference(key) ?? 'null');
-    return Array.isArray(value) ? value : [];
-  } catch {
-    return [];
-  }
+function channel() {
+  const [version, set] = createSignal(0);
+  return { version, publish: () => set((v) => v + 1) };
 }
+export const header = channel(),
+  projects = channel(),
+  conversation = channel(),
+  agents = channel(),
+  messages = channel();
+export const facts = new Projection();
+export const projectRegistry = new Map<string, Project>();
+export const cachedViews = facts.sessions;
+let projectId: string | null = null;
 export const ui = {
-  projects: [] as Project[],
-  project: null as Project | null,
+  get projects() {
+    return [...projectRegistry.values()].filter((p) => !p.archived);
+  },
+  get project() {
+    return projectId ? (projectRegistry.get(projectId) ?? null) : null;
+  },
+  set project(value: Project | null) {
+    projectId = value?.id ?? null;
+  },
+  get view() {
+    return this.session ? (facts.sessions.get(this.session) ?? null) : null;
+  },
   session: null as string | null,
   draft: false,
-  view: null as SessionView | null,
-  transcript: createTranscript(),
-  pending: [] as Pending[],
-  source: null as EventSource | null,
-  version: 0,
-  selectedAgent: null as string | null,
-  filter: 'all',
   ready: false,
   sending: false,
   navigationBusy: false,
   openingSession: null as string | null,
-  actionBusy: null as 'cancel' | 'compact' | null,
-  models: null as Models | null,
+  actionBusy: null as string | null,
   modelBusy: false,
+  models: null as Models | null,
   message: '',
-  frame: null as number | null,
-  projectRequest: 0,
-  reconnectTimer: null as ReturnType<typeof setTimeout> | null,
-  reconnectAttempts: 0,
+  uncertain: null as { id: string; session: string; text: string } | null,
+  pendingCopy: null as CopyRequest | null,
   following: true,
-  // User disclosure toggles opt out of tail-follow until this time.
   tailHoldUntil: 0,
   scrollTop: 0,
-  baselineLoaded: false,
-  openProjects: readList('ash.web-projects').filter(
-    (entry): entry is ProjectEntry =>
-      !!entry && typeof entry === 'object' && 'directory' in entry && typeof entry.directory === 'string',
-  ),
-  collapsedProjects: new Set(
-    readList('ash.web-collapsed-projects').filter((value): value is string => typeof value === 'string'),
-  ),
+  version: 0,
+  collapsedProjects: new Set<string>(),
   sessionLimits: new Map<string, number>(),
+  historyStarts: new Map<string, string>(),
 };
-export const cachedViews = new Map<string, SessionView>();
-export const outboxes = new Map<string, Pending[]>();
-export let disclosures = new Map<string, boolean>();
-export function setDisclosures(value: Map<string, boolean>) {
-  disclosures = value;
-}
-export const TAIL_HOLD_MS = 1000;
-export function pauseTailFollow(duration = TAIL_HOLD_MS) {
-  ui.following = false;
-  ui.tailHoldUntil = performance.now() + duration;
-}
-export function tailFollows(now = performance.now()) {
-  return ui.following && now >= ui.tailHoldUntil;
-}
-export function workspaceKey() {
-  return ui.session ?? (ui.draft ? `draft:${ui.project?.directory}` : 'welcome');
-}
-export type Workspace = Pick<
-  typeof ui,
-  | 'session'
-  | 'project'
-  | 'draft'
-  | 'transcript'
-  | 'pending'
-  | 'ready'
-  | 'following'
-  | 'scrollTop'
-  | 'selectedAgent'
-  | 'filter'
-  | 'baselineLoaded'
-  | 'projects'
-> & { disclosures: Map<string, boolean> };
-export const workspaces = new Map<string, Workspace>();
-export function saveWorkspace() {
-  const key = workspaceKey();
-  workspaces.delete(key);
-  workspaces.set(key, {
-    session: ui.session,
-    project: ui.project,
-    draft: ui.draft,
-    transcript: ui.transcript,
-    pending: ui.pending,
-    ready: ui.ready,
-    following: ui.following,
-    scrollTop: ui.scrollTop,
-    selectedAgent: ui.selectedAgent,
-    filter: ui.filter,
-    baselineLoaded: ui.baselineLoaded,
-    projects: ui.projects,
-    disclosures,
-  });
-  while (workspaces.size > 4) workspaces.delete(workspaces.keys().next().value!);
-}
-export const unread = new Set(
-  readList('ash.web-unread').filter((id): id is string => typeof id === 'string'),
-);
-export function markRead(id: string) {
-  if (!unread.delete(id)) return;
-  writePreference('ash.web-unread', JSON.stringify([...unread]));
-}
-export function observeView(view: SessionView, reading = false) {
+export const unread = new Set<string>();
+export function observeView(view: SessionView) {
   const previous = cachedViews.get(view.id);
-  if (reading) markRead(view.id);
-  else if (
-    previous &&
-    ((view.last_turn && view.last_turn !== previous.last_turn) ||
-      (['running', 'cancelling'].includes(previous.phase) && !isRunning(view) && view.last_result))
-  ) {
-    unread.add(view.id);
-    writePreference('ash.web-unread', JSON.stringify([...unread]));
-  }
+  if (previous?.last_turn?.id !== view.last_turn?.id && ui.session !== view.id) unread.add(view.id);
   cachedViews.set(view.id, view);
 }
-export function isRunning(view: SessionView | undefined) {
-  return !!view && ['running', 'cancelling', 'compacting', 'closing'].includes(view.phase);
-}
-export const conversationNodes = new Map<string, HTMLElement>();
-export let revealEntry = (_id: string) => {};
-export function setRevealEntry(reveal: (id: string) => void) {
-  revealEntry = reveal;
-}
-
-// Publish once after an event transaction. Signals leave the transport and replay reducer
-// independent of component lifecycle, while Solid retains keyed rows and turns.
-function channel() {
-  const [version, setVersion] = createSignal(0);
-  return { version, publish: () => setVersion((value) => value + 1) };
-}
-export const header = channel();
-export const projects = channel();
-export const conversation = channel();
-export const agents = channel();
-export const messages = channel();
-const phaseLabels: Record<Phase, string> = {
-  idle: '空闲',
-  running: '运行中',
-  cancelling: '正在停止',
-  compacting: '正在压缩',
-  closing: '正在关闭',
-  closed: '已关闭',
-};
-export function phaseLabel(phase: Phase | null | undefined): string {
-  return phase ? phaseLabels[phase] : '不可用';
-}
-const statusLabels: Record<ExecutionStatus, string> = {
-  stopped: '完成',
-  yielded: '交出控制',
-  cancelled: '取消',
-  failed: '失败',
-  interrupted: '中断',
-  truncated: '输出截断',
-};
-export function statusLabel(status: ExecutionStatus | null | undefined): string {
-  return status ? statusLabels[status] : '—';
-}
-export function projectName(project: ProjectEntry) {
+export function projectName(project: { directory: string; name?: string | null }) {
   return project.name || project.directory.split(/[\\/]/).filter(Boolean).at(-1) || project.directory;
 }
-export function sessionsFor(project: Project) {
-  const saved = project.sessions.map((session) => ({
-    id: session.session_id,
-    title: session.title || '新会话',
-  }));
-  for (const view of project.active_sessions ?? [])
-    if (!saved.some((entry) => entry.id === view.id))
-      saved.unshift({ id: view.id, title: view.title || '新会话' });
-  if (
-    ui.session &&
-    ui.project?.directory === project.directory &&
-    !saved.some((entry) => entry.id === ui.session)
-  )
-    saved.unshift({ id: ui.session, title: ui.view?.title || '新会话' });
-  return saved;
+export function isRunning(view?: SessionView) {
+  return !!view?.active_turn || !!view?.stopping;
 }
-export function agentList() {
-  return ui.view
-    ? [{ ...ui.view, name: 'root', profile: '当前会话' }, ...(ui.view.collaboration?.agents ?? [])]
-    : [];
+export function phaseLabel(view?: SessionView | null) {
+  return view?.stopping
+    ? '正在停止'
+    : view?.active_turn?.kind === 'compaction'
+      ? '正在压缩'
+      : view?.active_turn
+        ? '运行中'
+        : '空闲';
+}
+export function sessionsFor(project: Project) {
+  return [...cachedViews.values()]
+    .filter((s) => s.project_id === project.id && !s.parent_id && !s.archived)
+    .map((s) => ({ id: s.id, title: s.title || '新会话' }));
+}
+export function tailFollows() {
+  return ui.following && performance.now() >= ui.tailHoldUntil;
 }

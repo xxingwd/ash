@@ -211,7 +211,7 @@ pub(crate) fn context_turns(
     context
         .turns()
         .iter()
-        .map(|turn| (turn.input.model_input(), turn.steps.as_slice()))
+        .map(|(input, steps)| (Cow::Borrowed(input.as_ref()), steps.as_slice()))
         .chain(
             context
                 .current()
@@ -286,21 +286,15 @@ mod tests {
 
     #[test]
     fn received_messages_preserve_provenance_and_image_boundaries_in_every_protocol() {
-        use ash_core::{
-            AgentSender, ExecutionStatus, MessageId, SessionId, SessionInput, ToolOutput,
-        };
+        use ash_core::{EntryId, ReceivedInput, SessionId, ToolOutput};
         let a = SessionId::new();
         let b = SessionId::new();
-        let receipt = MessageId::new();
-        let sender = |id, name: &str| AgentSender {
-            session_id: id,
-            name: name.into(),
-        };
         let output = ToolOutput {
             text: "wait status".into(),
             messages: vec![
-                SessionInput::Agent {
-                    sender: sender(a, "Alice"),
+                ReceivedInput {
+                    entry_id: EntryId::new(),
+                    session_id: a,
                     input: Input {
                         content: vec![
                             Content::Text("image from Alice".into()),
@@ -311,13 +305,12 @@ mod tests {
                         ],
                     },
                 },
-                SessionInput::System {
-                    agent: sender(b, "Bob"),
-                    status: ExecutionStatus::Failed,
-                    diagnostic: "runtime failure".into(),
+                ReceivedInput {
+                    entry_id: EntryId::new(),
+                    session_id: b,
+                    input: "message from Bob".into(),
                 },
             ],
-            inbox_receipt: Some(receipt),
             ..Default::default()
         };
         let request =
@@ -331,17 +324,15 @@ mod tests {
             for text in [
                 a.to_string(),
                 b.to_string(),
-                "Bob".into(),
                 "wait status".into(),
                 "image from Alice".into(),
-                "runtime failure".into(),
+                "message from Bob".into(),
                 "AQID".into(),
             ] {
                 assert_eq!(wire.matches(text.as_str()).count(), 1, "{text}: {wire}");
             }
             assert!(wire.contains("Alice"));
-            assert!(wire.contains("system_notification"));
-            assert!(!wire.contains(&receipt.to_string()));
+            assert!(wire.contains("agent_message"));
             let blocks = if body.get("input").is_some() {
                 &body["input"][3]["content"]
             } else if body["messages"][2]["role"] == "tool" {
@@ -375,11 +366,9 @@ mod tests {
         let output = ash_core::ToolOutput {
             text: "tool status".into(),
             attachments: vec![Content::Text("attachment text".into())],
-            messages: vec![ash_core::SessionInput::Agent {
-                sender: ash_core::AgentSender {
-                    session_id: ash_core::SessionId::new(),
-                    name: "sender".into(),
-                },
+            messages: vec![ash_core::ReceivedInput {
+                entry_id: ash_core::EntryId::new(),
+                session_id: ash_core::SessionId::new(),
                 input: "received text".into(),
             }],
             ..Default::default()

@@ -1,183 +1,47 @@
 use super::*;
-use ash_core::{Content, Input, SessionEvent, SessionInput, TurnId};
-
-#[test]
-fn event_projection_keeps_stream_text() {
-    let turn_id = TurnId::new();
-    let event = EventResponse::from(SessionEvent::Text {
-        turn_id,
-        text: "hello".into(),
-    });
-    let json = serde_json::to_value(event).unwrap();
-    assert_eq!(json["kind"], "text");
-    assert_eq!(json["turn_id"], turn_id.to_string());
-    assert_eq!(json["text"], "hello");
-}
-
-#[test]
-fn started_projection_preserves_structured_input() {
-    let input = SessionInput::from(Input {
-        content: vec![Content::Text("inspect".into())],
-    });
-    let event = EventResponse::from(SessionEvent::Started {
-        turn_id: TurnId::new(),
-        input: Arc::new(input),
-    });
-    assert_eq!(
-        serde_json::to_value(event).unwrap()["input"]["input"]["content"][0]["Text"],
-        "inspect"
-    );
-}
-
-#[test]
-fn local_addr_rejects_invalid_host() {
-    assert!(local_addr("not a host", 8080).is_err());
-}
-
-use ash_agent::{Agent, Profile, Runtime};
-use ash_app::{ModelCatalog, ModelOption, ModelSelection};
-use ash_collab::AgentControl;
-use ash_core::{
-    ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream, ProtocolError, StopReason, Tool,
-    ToolCallId, ToolContext, ToolError, ToolOutput,
-};
+use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, StopReason};
 use axum::{
     body::{to_bytes, Body},
     http::Request,
 };
+use std::time::Duration;
 use tower::ServiceExt;
-
-struct TestModels;
-
-struct FixtureTool;
-
-#[async_trait::async_trait]
-impl Tool for FixtureTool {
-    fn name(&self) -> &str {
-        "fixture_tool"
-    }
-    fn description(&self) -> &str {
-        "Return an isolated browser fixture result without external IO"
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": {} })
-    }
-    async fn execute(
-        &self,
-        ctx: ToolContext,
-        _: serde_json::Value,
-    ) -> Result<ToolOutput, ToolError> {
-        ctx.run(tokio::time::sleep(Duration::from_millis(1500)))
-            .await?;
-        Ok("fixture tool completed".into())
-    }
-}
-
-impl ModelClient for TestModels {
-    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let (input, steps) = request.context.current().unwrap();
-        let with_tool = input.text() == "tool fixture";
-        if input.text() == "thinking fixture" || (with_tool && steps.is_empty()) {
-            return Ok(Box::pin(futures::stream::unfold(
-                (0, with_tool),
-                |(index, with_tool)| async move {
-                    tokio::time::sleep(Duration::from_millis(700)).await;
-                    let event = match index {
-                        0 => ModelEvent::Reasoning("检查协议状态。\n".repeat(12)),
-                        1 => ModelEvent::Reasoning("思考内容逐步可见。\n".into()),
-                        2 if with_tool => ModelEvent::ToolCall {
-                            id: ToolCallId::new(),
-                            name: "fixture_tool".into(),
-                            arguments: "{}".into(),
-                        },
-                        2 => ModelEvent::Reasoning("后续思考不会重新展开。\n".into()),
-                        3 if with_tool => ModelEvent::Stop(StopReason::EndTurn),
-                        3 => ModelEvent::Text("思考结束，开始回复。\n".into()),
-                        4 if with_tool => return None,
-                        4 => ModelEvent::Text("后续内容不会覆盖手动展开状态。\n".into()),
-                        5 => ModelEvent::Stop(StopReason::EndTurn),
-                        _ => return None,
-                    };
-                    Some((Ok(event), (index + 1, with_tool)))
-                },
-            )));
-        }
-        if request.context.current().unwrap().0.text() == "hold" {
-            return Ok(Box::pin(futures::stream::pending()));
-        }
-        if request.context.current().unwrap().0.text() == "stream fixture" {
-            return Ok(Box::pin(futures::stream::unfold(0, |index| async move {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                match index {
-                    0..=39 => Some((
-                        Ok(ModelEvent::Text(format!("stream line {index}\n"))),
-                        index + 1,
-                    )),
-                    40 => Some((Ok(ModelEvent::Stop(StopReason::EndTurn)), index + 1)),
-                    _ => None,
-                }
-            })));
-        }
-        let text = if request.context.current().unwrap().0.text() == "detail fixture" {
-            "# Implementation notes\n\nUpdated **message rendering** with `format.js`.\n\n- Clear typography\n- Safe code blocks\n- Copyable output\n\n> Reader position stays stable.\n\n```rust\nfn main() {\n    println!(\"Hello, Ash\");\n}\n```\n\n[Documentation](https://example.com/docs)\n\n<script>window.ashXss = true</script>"
-        } else {
-            "done"
-        };
-        Ok(Box::pin(futures::stream::iter([
-            Ok(ModelEvent::Text(text.into())),
+struct TestModel;
+impl ModelClient for TestModel {
+    fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(ModelEvent::Text("fixture reply".into())),
             Ok(ModelEvent::Stop(StopReason::EndTurn)),
         ])))
     }
 }
-
-impl ModelCatalog for TestModels {
-    fn choices(&self, current: &str) -> Vec<ModelOption> {
-        ["test", "other"]
-            .into_iter()
-            .map(|id| ModelOption {
-                id: id.into(),
-                name: id.into(),
-                provider: "test".into(),
-                current: id == current,
-                recent: false,
-            })
-            .collect()
-    }
-    fn resolve(&self, id: &str) -> anyhow::Result<ModelSelection> {
-        Ok(ModelSelection {
-            name: id.into(),
-            provider: "test".into(),
-            protocol: "test".into(),
-            context_window: 8192,
-        })
-    }
+async fn embedded(directory: &std::path::Path) -> Arc<App> {
+    embedded_model(directory, Arc::new(TestModel)).await
 }
-
-fn embedded(directory: &std::path::Path) -> Arc<App> {
-    embedded_with_control(directory).0
-}
-
-fn embedded_with_control(directory: &std::path::Path) -> (Arc<App>, AgentControl) {
-    let project = Project {
-        directory: directory.into(),
-        name: Some("test".into()),
-    };
-    let config = Agent::new(ModelId::new("test"), vec![Arc::new(FixtureTool)])
-        .with_profile(Profile::builtin("default").unwrap())
-        .unwrap()
-        .config();
-    let runtime = Runtime::new(
-        Arc::new(TestModels),
-        directory.join("journals"),
-        |config, _| Agent::new(config.model.clone(), vec![Arc::new(FixtureTool)]).configure(config),
-    );
-    let control = AgentControl::new(runtime, vec![config.clone()]).unwrap();
+async fn embedded_model(directory: &std::path::Path, model: Arc<dyn ModelClient>) -> Arc<App> {
+    let models = ash_app::Models::from_config(
+        serde_json::from_value(serde_json::json!({ "providers":{ "test":{ "api_key":"fixture","models":{ "model":{ "protocol":"openai"} } } } }))
+        .unwrap(),
+    )
+    .unwrap()
+    .with_client("test/model", model)
+    .unwrap();
     let app = Arc::new(
-        App::with_runtime(project, control.clone(), config, Arc::new(TestModels)).unwrap(),
+        App::open(
+            ash_app::AppConfig {
+                data_dir: directory.join("data"),
+                ..Default::default()
+            },
+            Arc::new(models),
+        )
+        .await
+        .unwrap(),
     );
-    (app, control)
+    app.create_project(directory.into(), Some("fixture".into()))
+        .await
+        .unwrap();
+    app
 }
-
 async fn request(router: &Router, method: &str, uri: &str, body: serde_json::Value) -> Response {
     router
         .clone()
@@ -192,18 +56,13 @@ async fn request(router: &Router, method: &str, uri: &str, body: serde_json::Val
         .await
         .unwrap()
 }
-
-fn project_uri(directory: &std::path::Path) -> String {
-    format!("/api/projects?directory={}", directory.display())
-}
-
 #[tokio::test]
 async fn workspace_preview_reads_registered_project_without_starting_sessions() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("src")).unwrap();
     std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(directory.path().join("binary"), b"\0\xff").unwrap();
-    let app = embedded(directory.path());
+    let app = embedded(directory.path()).await;
     let router = router(app.clone());
     let uri = |name: &str, path: &str| {
         format!(
@@ -212,8 +71,13 @@ async fn workspace_preview_reads_registered_project_without_starting_sessions() 
         )
     };
     let tree = json(request(&router, "GET", &uri("tree", ""), serde_json::Value::Null).await).await;
-    assert_eq!(tree["entries"][0]["name"], "src");
-    assert_eq!(tree["entries"][0]["directory"], true);
+    let source = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "src")
+        .unwrap();
+    assert_eq!(source["directory"], true);
     let file = json(
         request(
             &router,
@@ -291,7 +155,7 @@ async fn workspace_preview_reads_registered_project_without_starting_sessions() 
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert!(app.active_sessions(&app.projects().await[0]).is_empty());
+    assert!(app.sessions(None, None).await.unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -305,7 +169,7 @@ async fn workspace_preview_rejects_fifo_without_blocking() {
         .await
         .unwrap()
         .success());
-    let router = router(embedded(directory.path()));
+    let router = router(embedded(directory.path()).await);
     let uri = format!(
         "/api/workspace/file?directory={}&path=pipe",
         directory.path().display()
@@ -362,7 +226,7 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
     std::fs::remove_file(directory.path().join("deleted.txt")).unwrap();
     std::fs::remove_dir_all(directory.path().join("removed")).unwrap();
     std::fs::write(directory.path().join("new.txt"), "new\n").unwrap();
-    let router = router(embedded(directory.path()));
+    let router = router(embedded(directory.path()).await);
     let uri = |path: &str, staged: bool| {
         format!(
             "/api/workspace/git/diff?directory={}&path={path}&staged={staged}",
@@ -383,7 +247,13 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
             .unwrap()
             .contains(expected));
     }
-    let response = request(&router, "POST", "/api/workspace/edit-diff", serde_json::json!({"directory": directory.path(), "path":"file.txt", "edits":[{"oldText":"before\n", "newText":"after\n"}]})).await;
+    let response = request(
+        &router,
+        "POST",
+        "/api/workspace/edit-diff",
+        serde_json::json!({ "directory": directory.path(), "path":"file.txt", "edits":[{ "oldText":"before\n", "newText":"after\n"} ]}),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let diff = json(response).await;
     assert!(diff["diff"].as_str().unwrap().contains("+after"));
@@ -395,7 +265,7 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
     let nested = directory.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(nested.join("untracked.txt"), "nested new\n").unwrap();
-    let nested_router = super::router(embedded(&nested));
+    let nested_router = super::router(embedded(&nested).await);
     let status = json(
         request(
             &nested_router,
@@ -424,7 +294,7 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
         .unwrap()
         .contains("+working"));
     let external_project = tempfile::tempdir().unwrap();
-    let independent = super::router(embedded(external_project.path()));
+    let independent = super::router(embedded(external_project.path()).await);
     let status = json(
         request(
             &independent,
@@ -458,584 +328,6 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
         .contains("+working"));
 }
 
-async fn json(response: Response) -> serde_json::Value {
-    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
-#[tokio::test]
-async fn http_lifecycle_reuses_actor_and_restores_saved_history() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let router = router(app.clone());
-    let project = serde_json::json!({ "directory": directory.path() });
-    let response = request(&router, "POST", "/api/sessions", project.clone()).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let created = json(response).await;
-    let id = created["id"].as_str().unwrap();
-    let session = app.session(id.parse().unwrap()).unwrap();
-    session.submit("seed").await.unwrap().wait().await.unwrap();
-    let response = request(
-        &router,
-        "POST",
-        &format!("/api/sessions/{id}/resume"),
-        project.clone(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(session.same_actor(&app.session(id.parse().unwrap()).unwrap()));
-    let projects = json(
-        request(
-            &router,
-            "GET",
-            &project_uri(directory.path()),
-            serde_json::Value::Null,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(projects[0]["sessions"][0]["session_id"], id);
-    let response = request(
-        &router,
-        "POST",
-        &format!("/api/sessions/{id}/close"),
-        serde_json::Value::Null,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(app.session(id.parse().unwrap()).is_none());
-    let response = request(
-        &router,
-        "POST",
-        &format!("/api/sessions/{id}/resume"),
-        project,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let resumed = app.session(id.parse().unwrap()).unwrap();
-    assert!(!resumed.same_actor(&session));
-    assert_eq!(
-        resumed.history().await.unwrap().conversation.turns().len(),
-        1
-    );
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn http_submission_is_idempotent_and_reports_conflicts() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let session = app.new_session(&app.projects().await[0]).await.unwrap();
-    let router = router(app.clone());
-    let uri = format!("/api/sessions/{}/messages", session.id());
-    let message =
-        serde_json::json!({ "submission_id": "browser-1", "input": Input::user("inspect") });
-    for _ in 0..2 {
-        let response = request(&router, "POST", &uri, message.clone()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(json(response).await["accepted"], true);
-    }
-    let conflict =
-        serde_json::json!({ "submission_id": "browser-1", "input": Input::user("different") });
-    assert_eq!(
-        request(&router, "POST", &uri, conflict).await.status(),
-        StatusCode::CONFLICT
-    );
-    let empty = serde_json::json!({ "submission_id": "browser-2", "input": Input::user(" ") });
-    assert_eq!(
-        request(&router, "POST", &uri, empty).await.status(),
-        StatusCode::BAD_REQUEST
-    );
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn sse_reconnect_starts_with_history_and_shutdown_ends_stream() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let session = app.new_session(&app.projects().await[0]).await.unwrap();
-    session.submit("seed").await.unwrap().wait().await.unwrap();
-    let shutdown = CancellationToken::new();
-    let router = router_with_shutdown(app.clone(), shutdown.clone());
-    let response = request(
-        &router,
-        "GET",
-        &format!("/api/sessions/{}/events", session.id()),
-        serde_json::Value::Null,
-    )
-    .await;
-    assert_eq!(
-        response.headers()[header::CONTENT_TYPE],
-        "text/event-stream"
-    );
-    let mut body = response.into_body().into_data_stream();
-    let baseline = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
-    assert!(baseline.starts_with("event: baseline\n"));
-    let data = baseline
-        .lines()
-        .find_map(|line| line.strip_prefix("data: "))
-        .unwrap();
-    let baseline: serde_json::Value = serde_json::from_str(data).unwrap();
-    assert_eq!(
-        baseline["turns"][0]["input"]["input"]["content"][0]["Text"],
-        "seed"
-    );
-    let events = session.submit("next").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let next = body.next().await.unwrap().unwrap();
-            if String::from_utf8(next.to_vec())
-                .unwrap()
-                .contains("\"kind\":\"started\"")
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    events.wait().await.unwrap();
-    shutdown.cancel();
-    assert!(tokio::time::timeout(Duration::from_secs(1), body.next())
-        .await
-        .unwrap()
-        .is_none());
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn embedded_assets_and_invalid_session_routes_have_expected_responses() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let router = router(app.clone());
-    for (path, content_type, content) in super::assets::ASSETS {
-        let response = request(&router, "GET", path, serde_json::Value::Null).await;
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        assert_eq!(response.headers()[header::CONTENT_TYPE], *content_type);
-        assert_eq!(
-            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
-            "nosniff"
-        );
-        if path.starts_with("/assets/") {
-            assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "public, max-age=31536000, immutable"
-            );
-        }
-        assert_eq!(
-            to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .as_ref(),
-            *content
-        );
-    }
-    assert_eq!(
-        request(
-            &router,
-            "GET",
-            "/assets/missing.js",
-            serde_json::Value::Null
-        )
-        .await
-        .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        request(&router, "GET", "/", serde_json::Value::Null)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        request(
-            &router,
-            "GET",
-            "/api/sessions/invalid/view",
-            serde_json::Value::Null
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        request(
-            &router,
-            "GET",
-            &format!("/api/sessions/{}/view", SessionId::new()),
-            serde_json::Value::Null
-        )
-        .await
-        .status(),
-        StatusCode::NOT_FOUND
-    );
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn rejects_browser_requests_from_other_origins() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let router = router(app.clone());
-    let request = Request::builder()
-        .method("POST")
-        .uri(format!("/api/sessions/{}/close", SessionId::new()))
-        .header(header::HOST, "127.0.0.1:8080")
-        .header(header::ORIGIN, "https://other.example")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        router.oneshot(request).await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn sse_publishes_child_state_while_root_is_idle() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, control) = embedded_with_control(directory.path());
-    let root = app.new_session(&app.projects().await[0]).await.unwrap();
-    let shutdown = CancellationToken::new();
-    let router = router_with_shutdown(app.clone(), shutdown.clone());
-    let response = request(
-        &router,
-        "GET",
-        &format!("/api/sessions/{}/events", root.id()),
-        serde_json::Value::Null,
-    )
-    .await;
-    let mut body = response.into_body().into_data_stream();
-    body.next().await.unwrap().unwrap();
-    let created = control
-        .create(
-            ash_core::ToolContext {
-                identity: root.identity(),
-                cancellation: CancellationToken::new(),
-                deadline: None,
-            },
-            ash_collab::AgentArgs {
-                profile: "default".into(),
-                prompt: None,
-            },
-        )
-        .await
-        .unwrap();
-    let child = control
-        .child_session(root.identity(), created.info.id)
-        .unwrap();
-    child.submit("hold").await.unwrap();
-    child.history().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let chunk = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
-            if !chunk.starts_with("event: snapshot\n") {
-                continue;
-            }
-            let data = chunk
-                .lines()
-                .find_map(|line| line.strip_prefix("data: "))
-                .unwrap();
-            let snapshot: serde_json::Value = serde_json::from_str(data).unwrap();
-            if snapshot["collaboration"]["agents"][0]["phase"] == "running" {
-                assert_eq!(snapshot["phase"], "idle");
-                assert_eq!(
-                    snapshot["collaboration"]["agents"][0]["id"],
-                    child.id().to_string()
-                );
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    shutdown.cancel();
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn projects_include_empty_active_roots_without_fabricating_saved_history() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let session = app.new_session(&app.projects().await[0]).await.unwrap();
-    let router = router(app.clone());
-    let projects = json(
-        request(
-            &router,
-            "GET",
-            &project_uri(directory.path()),
-            serde_json::Value::Null,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(projects[0]["sessions"].as_array().unwrap().len(), 0);
-    assert_eq!(
-        projects[0]["active_sessions"][0]["id"],
-        session.id().to_string()
-    );
-    app.close_session(session.id()).await.unwrap();
-    let projects = json(
-        request(
-            &router,
-            "GET",
-            &project_uri(directory.path()),
-            serde_json::Value::Null,
-        )
-        .await,
-    )
-    .await;
-    assert!(projects[0]["active_sessions"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn http_project_registration_requires_existing_directories_and_deduplicates() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let router = router(app.clone());
-    let path = directory.path().join("new-project");
-    let body = serde_json::json!({ "directory": path, "name": "new" });
-    assert_eq!(
-        request(&router, "POST", "/api/projects", body.clone())
-            .await
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert!(!path.exists());
-    std::fs::create_dir(&path).unwrap();
-    assert_eq!(
-        request(&router, "POST", "/api/projects", body.clone())
-            .await
-            .status(),
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        request(&router, "POST", "/api/projects", body)
-            .await
-            .status(),
-        StatusCode::CREATED
-    );
-    assert!(path.is_dir());
-    assert_eq!(app.projects().await.len(), 2);
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn projects_are_loaded_only_when_explicitly_requested() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let router = router(app.clone());
-    let projects =
-        json(request(&router, "GET", "/api/projects", serde_json::Value::Null).await).await;
-    assert!(projects.as_array().unwrap().is_empty());
-    let projects = json(
-        request(
-            &router,
-            "GET",
-            &project_uri(directory.path()),
-            serde_json::Value::Null,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(projects.as_array().unwrap().len(), 1);
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn resume_reports_another_writer_as_conflict_instead_of_server_error() {
-    let directory = tempfile::tempdir().unwrap();
-    let owner = embedded(directory.path());
-    let session = owner.new_session(&owner.projects().await[0]).await.unwrap();
-    session.submit("seed").await.unwrap().wait().await.unwrap();
-    let app = embedded(directory.path());
-    let response = request(
-        &router(app.clone()),
-        "POST",
-        &format!("/api/sessions/{}/resume", session.id()),
-        serde_json::json!({ "directory": directory.path() }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(json(response).await["error"]
-        .as_str()
-        .unwrap()
-        .contains("另一个 Ash 进程"));
-    app.shutdown().await.unwrap();
-    owner.shutdown().await.unwrap();
-}
-
-/// A real HTTP/runtime fixture for browser tests; no provider credentials or external calls.
-#[tokio::test]
-#[ignore = "manual browser fixture: cargo test -p ash-web serves_browser_fixture -- --ignored --nocapture"]
-async fn serves_browser_fixture() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, control) = embedded_with_control(directory.path());
-    let root = app.new_session(&app.projects().await[0]).await.unwrap();
-    root.submit("browser fixture history")
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    let child = control
-        .create(
-            ash_core::ToolContext {
-                identity: root.identity(),
-                cancellation: CancellationToken::new(),
-                deadline: None,
-            },
-            ash_collab::AgentArgs {
-                profile: "default".into(),
-                prompt: None,
-            },
-        )
-        .await
-        .unwrap();
-    control
-        .child_session(root.identity(), child.info.id)
-        .unwrap()
-        .submit("hold")
-        .await
-        .unwrap();
-    let scroll = app.new_session(&app.projects().await[0]).await.unwrap();
-    for index in 0..65 {
-        scroll
-            .submit(format!("scroll fixture {index}"))
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-    }
-    for index in 0..24 {
-        let sidebar = app.new_session(&app.projects().await[0]).await.unwrap();
-        sidebar
-            .submit(format!("sidebar fixture {index}"))
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-    }
-    let owner = embedded(directory.path());
-    let locked = owner.new_session(&owner.projects().await[0]).await.unwrap();
-    locked
-        .submit("locked fixture")
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    std::fs::create_dir(directory.path().join("browser-added-project")).unwrap();
-    println!("Browser fixture project: {}", directory.path().display());
-    let fixture_address =
-        std::env::var("ASH_WEB_FIXTURE_ADDR").unwrap_or_else(|_| "127.0.0.1:8092".into());
-    let listener = TcpListener::bind(fixture_address).await.unwrap();
-    println!("Browser fixture: http://{}", listener.local_addr().unwrap());
-    axum::serve(listener, router(app.clone())).await.unwrap();
-    owner.shutdown().await.unwrap();
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn model_selection_persists_without_creating_draft_sessions() {
-    let data = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
-    std::fs::write(data.path().join("model.yaml"), "providers:\n  test:\n    api_key: fixture-key\n    models:\n      first: {protocol: openai, context_window: 8192}\n      second: {protocol: openai, context_window: 16384}\n").unwrap();
-    let app = Arc::new(
-        App::load(ash_app::AppConfig {
-            data_dir: data.path().into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap(),
-    );
-    let project = app.create_project(work.path().into(), None).await.unwrap();
-    let api = router(app.clone());
-    let choices = json(request(&api, "GET", "/api/models", serde_json::Value::Null).await).await;
-    assert_eq!(choices["current"], "test/first");
-    assert_eq!(choices["choices"].as_array().unwrap().len(), 2);
-    assert_eq!(choices["choices"][0]["name"], "first");
-    assert_eq!(choices["choices"][0]["provider"], "test");
-    let response = request(
-        &api,
-        "POST",
-        "/api/models",
-        serde_json::json!({ "model": "test/second" }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(app.active_sessions(&project).is_empty());
-    assert!(app.list_sessions(&project, None).await.unwrap().is_empty());
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(data.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["model"], "test/second");
-    assert_eq!(saved["recent_models"][0], "test/second");
-    let session = app.new_session(&project).await.unwrap();
-    assert_eq!(
-        session.configuration().await.unwrap().model.as_str(),
-        "test/second"
-    );
-    let uri = format!("/api/sessions/{}/model", session.id());
-    let response = request(
-        &api,
-        "POST",
-        &uri,
-        serde_json::json!({ "model": "test/first" }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        json(request(&api, "GET", &uri, serde_json::Value::Null).await).await["current"],
-        "test/first"
-    );
-    assert_eq!(
-        session.configuration().await.unwrap().max_context_tokens,
-        8192
-    );
-    let response = request(
-        &api,
-        "POST",
-        &uri,
-        serde_json::json!({ "model": "test/missing" }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(app.current_model(), "test/first");
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(data.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["model"], "test/first");
-    assert_eq!(
-        saved["recent_models"],
-        serde_json::json!(["test/first", "test/second"])
-    );
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn model_switch_rejects_running_sessions_without_changing_defaults() {
-    let directory = tempfile::tempdir().unwrap();
-    let app = embedded(directory.path());
-    let session = app.new_session(&app.projects().await[0]).await.unwrap();
-    session.submit("hold").await.unwrap();
-    let response = request(
-        &router(app.clone()),
-        "POST",
-        &format!("/api/sessions/{}/model", session.id()),
-        serde_json::json!({ "model": "other" }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(app.current_model(), "test");
-    session.cancel_current().await.unwrap();
-    app.shutdown().await.unwrap();
-}
-
 async fn settings_app(data: &std::path::Path) -> Arc<App> {
     std::fs::write(data.join("model.yaml"), "providers:\n  test:\n    api_key: private-fixture-key\n    models:\n      model: {protocol: openai, context_window: 8192}\n").unwrap();
     Arc::new(
@@ -1065,7 +357,7 @@ async fn model_settings_hide_and_preserve_keys_and_reject_invalid_replacements()
     assert_eq!(value["test"]["has_api_key"], true);
     assert!(value["test"].get("api_key").is_none());
     assert!(!String::from_utf8_lossy(&body).contains("private-fixture-key"));
-    let configuration = serde_json::json!({"providers":{"test":{"api_key":null,"base_url":"http://localhost:1234","models":{"model":{"protocol":"openai-responses","context_window":16000,"options":{"reasoning":{"effort":"high"}}}}}}});
+    let configuration = serde_json::json!({ "providers":{ "test":{ "api_key":null,"base_url":"http://localhost:1234","models":{ "model":{ "protocol":"openai-responses","context_window":16000,"options":{ "reasoning":{ "effort":"high"} } } } } } });
     assert_eq!(
         request(
             &routes,
@@ -1099,6 +391,7 @@ async fn model_settings_hide_and_preserve_keys_and_reject_invalid_replacements()
         std::fs::read(data.path().join("model.yaml")).unwrap(),
         before
     );
+    app.shutdown().await.unwrap();
     let restarted = App::load(ash_app::AppConfig {
         data_dir: data.path().into(),
         ..Default::default()
@@ -1106,13 +399,11 @@ async fn model_settings_hide_and_preserve_keys_and_reject_invalid_replacements()
     .await
     .unwrap();
     assert_eq!(
-        restarted
-            .catalog()
-            .resolve("test/model")
-            .unwrap()
+        restarted.model_configuration().await.unwrap().providers["test"].models["model"]
             .context_window,
-        16000
+        Some(16000)
     );
+    restarted.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1120,7 +411,7 @@ async fn extension_settings_persist_and_reject_invalid_server_names() {
     let data = tempfile::tempdir().unwrap();
     let app = settings_app(data.path()).await;
     let routes = router(app.clone());
-    let configuration = serde_json::json!({"mcp_servers":[{"name":"offline","command":"unused","args":[],"env":{"TEST":"value"},"enabled":false}],"disabled_skills":["fixture-skill"]});
+    let configuration = serde_json::json!({ "mcp_servers":[{ "name":"offline","command":"unused","args":[],"env":{ "TEST":"value"} ,"enabled":false} ],"disabled_skills":["fixture-skill"]});
     assert_eq!(
         request(
             &routes,
@@ -1166,17 +457,416 @@ async fn model_discovery_uses_saved_credentials_and_returns_sorted_unique_ids() 
                 "/v1/models",
                 get(|headers: axum::http::HeaderMap| async move {
                     assert_eq!(headers[header::AUTHORIZATION], "Bearer private-fixture-key");
-                    Json(serde_json::json!({"data":[{"id":"z"},{"id":"a"},{"id":"a"}]}))
+                    Json(serde_json::json!({ "data":[{ "id":"z"} ,{ "id":"a"} ,{ "id":"a"} ]}))
                 }),
             ),
         )
         .await
         .unwrap();
     });
-    let response = request(&router(app), "POST", "/api/settings/models/discover", serde_json::json!({"provider":"test","base_url":format!("http://{address}"),"api_key":null,"protocol":"openai"})).await;
+    let response = request(
+        &router(app),
+        "POST",
+        "/api/settings/models/discover",
+        serde_json::json!({ "provider":"test","base_url":format!("http://{address}"),"api_key":null,"protocol":"openai"}),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let value: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(value, serde_json::json!([{"id":"a"},{"id":"z"}]));
+    assert_eq!(value, serde_json::json!([{ "id":"a"} ,{ "id":"z"} ]));
+    server.abort();
+}
+
+async fn json(response: Response) -> serde_json::Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
+use futures::{SinkExt, StreamExt};
+use serde_json::{json as object, Value};
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+async fn send_rpc(socket: &mut Socket, id: &str, method: &str, params: Value) {
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            object!({ "jsonrpc":"2.0","id":id,"method":method,"params":params})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+}
+async fn next_json(socket: &mut Socket) -> Value {
+    let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+async fn response(socket: &mut Socket, id: &str) -> Value {
+    loop {
+        let message = next_json(socket).await;
+        if message["id"] == id {
+            return message;
+        }
+    }
+}
+async fn rpc_server(app: Arc<App>) -> (Socket, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(app)).await.unwrap();
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/rpc"))
+        .await
+        .unwrap();
+    (socket, server)
+}
+#[tokio::test]
+async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let id = ash_core::SessionId::new();
+    app.create_session(id, project, None, None).await.unwrap();
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({ "protocol_version":1}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "init").await["result"]["protocol_version"],
+        1
+    );
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({ "scope":{ "kind":"session","session_id":id} }),
+    )
+    .await;
+    let snapshot = next_json(&mut socket).await;
+    assert_eq!(snapshot["id"], "sub");
+    let subscription = snapshot["result"]["subscription_id"].clone();
+    assert_eq!(
+        snapshot["result"]["snapshot"]["sessions"][0]["revision"],
+        "0"
+    );
+    let input = ash_core::EntryId::new();
+    let params = object!({ "session_id":id,"entry_id":input,"input":{ "content":[{ "kind":"text","text":"hello"} ]} });
+    send_rpc(&mut socket, "send", "session/send", params.clone()).await;
+    let sent = response(&mut socket, "send").await;
+    assert_eq!(sent["result"], Value::Null);
+    assert!(sent["error"].is_null());
+    app.drain(id).await.unwrap();
+    send_rpc(&mut socket, "again", "session/send", params).await;
+    assert_eq!(response(&mut socket, "again").await["result"], Value::Null);
+    send_rpc(
+        &mut socket,
+        "sub2",
+        "subscription/subscribe",
+        object!({ "scope":{ "kind":"session","session_id":id} }),
+    )
+    .await;
+    let snapshot = response(&mut socket, "sub2").await;
+    assert_eq!(
+        snapshot["result"]["snapshot"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_ne!(snapshot["result"]["subscription_id"], subscription);
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text("{".into()))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut socket).await["error"]["code"], -32700);
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({ "protocol_version":1}),
+    )
+    .await;
+    response(&mut socket, "init").await;
+    let batch = object!([{ "jsonrpc":"2.0","method":"project/create","params":{ "directory":"/must-not-be-created"} } ,{ "jsonrpc":"2.0","id":1,"method":"project/list"} ,{ "jsonrpc":"2.0","id":"unknown","method":"missing"} ]);
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            batch.to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let result = next_json(&mut socket).await;
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    assert_eq!(result[0]["id"], 1);
+    assert_eq!(result[1]["error"]["code"], -32601);
+    assert_eq!(app.projects().await.unwrap().len(), 1);
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+#[test]
+fn generated_types_match_checked_in_browser_contract() {
+    let actual = include_str!("../../../web/src/protocol.ts");
+    let expected = crate::export_protocol_types();
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut formatter = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" })
+        .args(["exec", "--", "prettier", "--parser", "typescript"])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    formatter
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(expected.as_bytes())
+        .unwrap();
+    let formatted = formatter.wait_with_output().unwrap();
+    assert!(formatted.status.success());
+    assert_eq!(actual, String::from_utf8(formatted.stdout).unwrap());
+}
+#[tokio::test]
+async fn obsolete_session_http_paths_are_deleted_and_origins_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let routes = router(app.clone());
+    assert_eq!(
+        request(&routes, "GET", "/api/sessions/a/events", Value::Null)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = routes
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://foreign.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    app.shutdown().await.unwrap();
+}
+
+struct CompactHold {
+    started: tokio::sync::Notify,
+}
+impl ModelClient for CompactHold {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        if request
+            .system
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Summarize only"))
+        {
+            self.started.notify_one();
+            Ok(Box::pin(futures::stream::pending()))
+        } else {
+            TestModel.stream(request)
+        }
+    }
+}
+#[tokio::test]
+async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(CompactHold {
+        started: tokio::sync::Notify::new(),
+    });
+    let app = embedded_model(dir.path(), model.clone()).await;
+    let id = ash_core::SessionId::new();
+    app.create_session(id, app.projects().await.unwrap()[0].id, None, None)
+        .await
+        .unwrap();
+    app.send(id, ash_core::EntryId::new(), "input".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let revision = app.session(id).await.unwrap().session.revision;
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({ "protocol_version":1}),
+    )
+    .await;
+    response(&mut socket, "init").await;
+    send_rpc(
+        &mut socket,
+        "compact",
+        "session/compact",
+        object!({ "session_id":id,"expected_revision":revision.to_string()}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), model.started.notified())
+        .await
+        .unwrap();
+    send_rpc(
+        &mut socket,
+        "stop",
+        "session/stop",
+        object!({ "root_id":id}),
+    )
+    .await;
+    let mut responses = std::collections::HashMap::new();
+    while responses.len() < 2 {
+        let value = next_json(&mut socket).await;
+        responses.insert(value["id"].as_str().unwrap().to_owned(), value);
+    }
+    assert_eq!(responses["stop"]["result"], Value::Null);
+    assert!(responses["compact"].get("error").is_some());
+    assert_eq!(
+        app.session(id).await.unwrap().last_turn.unwrap().result,
+        Some(ash_core::TurnResult::Cancelled)
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+struct LargeModel;
+impl ModelClient for LargeModel {
+    fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(ModelEvent::Text("界".repeat(30000))),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+#[tokio::test]
+async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded_model(dir.path(), Arc::new(LargeModel)).await;
+    let id = ash_core::SessionId::new();
+    app.create_session(id, app.projects().await.unwrap()[0].id, None, None)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        app.send(id, ash_core::EntryId::new(), "input".into(), None)
+            .await
+            .unwrap();
+        app.drain(id).await.unwrap();
+    }
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":1}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "init").await["result"],
+        object!({"protocol_version":1})
+    );
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"session","session_id":id}}),
+    )
+    .await;
+    let reply = response(&mut socket, "sub").await;
+    let snapshot = &reply["result"]["snapshot"];
+    assert!(serde_json::to_vec(&snapshot).unwrap().len() > 256 * 1024);
+    assert!(snapshot.get("next_cursor").is_none());
+    let outputs = snapshot["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["body"]["kind"] == "output")
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 4);
+    assert!(outputs
+        .iter()
+        .all(|e| e["body"]["items"][0]["text"] == "界".repeat(30000)
+            && e.get("content_ref").is_none()));
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_models_route_the_next_turn_through_the_new_connection_without_a_restart() {
+    let received = Arc::new(std::sync::Mutex::new(None));
+    let capture = received.clone();
+    let provider = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+        let capture = capture.clone();
+        async move {
+            *capture.lock().unwrap() = Some((headers.get("authorization").unwrap().to_str().unwrap().to_owned(), body));
+            ([("content-type", "text/event-stream")], "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hot reload response\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, provider).await.unwrap();
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let app = settings_app(directory.path()).await;
+    let project = app
+        .create_project(directory.path().into(), None)
+        .await
+        .unwrap();
+    let session = ash_core::SessionId::new();
+    app.create_session(session, project.id, None, None)
+        .await
+        .unwrap();
+    let routes = router(app.clone());
+    let config = serde_json::json!({"providers":{"test":{"base_url":base_url,"api_key":"updated-fixture-key","models":{"renamed-model":{"protocol":"openai","context_window":16000}}}}});
+    assert_eq!(
+        request(&routes, "PUT", "/api/settings/models", config)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    app.send(
+        session,
+        ash_core::EntryId::new(),
+        "check the new connection".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), app.drain(session))
+        .await
+        .unwrap()
+        .unwrap();
+    let (authorization, body) = received
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the reloaded provider was not called");
+    assert_eq!(authorization, "Bearer updated-fixture-key");
+    assert_eq!(body["model"], "renamed-model");
+    assert_eq!(
+        app.session(session)
+            .await
+            .unwrap()
+            .session
+            .config
+            .model
+            .as_str(),
+        "test/renamed-model"
+    );
+    app.shutdown().await.unwrap();
     server.abort();
 }

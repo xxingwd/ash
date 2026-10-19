@@ -7,6 +7,7 @@ import { GitPanel } from './git-panel';
 import { SplitPane } from './split-pane';
 import { createDetails, ResourceDetails } from './resource-details';
 import { PreviewPanel } from './preview-panel';
+import { DiffPanel } from './diff-panel';
 
 /** Plugins resolve an explicit source; only this boundary knows about the current project. */
 export function PanelContent(props: { panel: PanelInstance; active: boolean }) {
@@ -17,7 +18,7 @@ export function PanelContent(props: { panel: PanelInstance; active: boolean }) {
     case 'web':
       return <PreviewPanel target={{ kind: 'url', url: spec.url }} active={props.active} />;
     case 'diff':
-      return <PreviewPanel target={spec.target} active={props.active} />;
+      return <DiffPanel target={spec.target} />;
     case 'explorer':
     case 'git': {
       const directory = () => {
@@ -61,17 +62,19 @@ function GitContent(props: {
 }) {
   const details = createDetails();
   return (
-    <GitPanel
-      directory={props.directory}
-      root={props.source.mode === 'bound' ? props.source.path : undefined}
-      active={details.path()}
-      onOpen={details.select}
+    <SplitPane
+      name="git"
+      storageKey={props.storageKey}
+      navigation={
+        <GitPanel
+          directory={props.directory}
+          root={props.source.mode === 'bound' ? props.source.path : undefined}
+          active={details.path()}
+          onOpen={details.select}
+        />
+      }
     >
-      {(tree) => (
-        <SplitPane name="git" storageKey={props.storageKey} navigation={tree}>
-          <ResourceDetails state={details} active={props.active} empty="选择更改查看差异" />
-        </SplitPane>
-      )}
-    </GitPanel>
+      <ResourceDetails state={details} active={props.active} empty="选择更改查看差异" />
+    </SplitPane>
   );
 }

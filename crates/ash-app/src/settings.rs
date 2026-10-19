@@ -58,22 +58,8 @@ impl App {
     }
 
     /// Preserve unchanged credentials; validate before atomically replacing model.yaml.
-    pub async fn save_model_configuration(&self, mut config: ModelConfiguration) -> Result<()> {
-        let path = self.data_directory().join("model.yaml");
-        tokio::task::spawn_blocking(move || {
-            let previous = models::read_config(&path)?;
-            for (id, provider) in &mut config.providers {
-                if provider.api_key.is_none() {
-                    provider.api_key = previous
-                        .providers
-                        .get(id)
-                        .and_then(|provider| provider.api_key.clone());
-                }
-            }
-            Models::from_config(config.clone())?;
-            replace_file(&path, serde_yaml::to_string(&config)?.as_bytes())
-        })
-        .await?
+    pub async fn save_model_configuration(&self, config: ModelConfiguration) -> Result<()> {
+        self.replace_models(config).await.map_err(Into::into)
     }
 
     /// Resolve an explicitly supplied key or the saved provider key, including env references.
@@ -101,8 +87,22 @@ impl App {
             config.validate()?;
             replace_file(&path, &serde_json::to_vec_pretty(&config)?)
         })
-        .await?
+        .await??;
+        self.reload_skills().await?;
+        Ok(())
     }
+}
+
+pub(crate) fn write_models(path: &Path, mut config: ModelConfiguration) -> Result<Models> {
+    let previous = models::read_config(path)?;
+    for (id, provider) in &mut config.providers {
+        if provider.api_key.is_none() {
+            provider.api_key = previous.providers.get(id).and_then(|p| p.api_key.clone());
+        }
+    }
+    let models = Models::from_config(config.clone())?;
+    replace_file(path, serde_yaml::to_string(&config)?.as_bytes())?;
+    Ok(models)
 }
 
 fn read_extensions(path: &Path) -> Result<ExtensionConfiguration> {

@@ -1,9 +1,8 @@
 .root {
   display: flex;
   flex-direction: column;
+  padding: 0 10px 12px;
   background: var(--surface);
-  border-right: 1px solid var(--line);
-  padding: 0 8px 8px;
 }
 :where(.root) :global(.project-group) {
   margin-bottom: 8px;
@@ -12,134 +11,165 @@
   position: relative;
   display: flex;
   align-items: center;
+  min-height: 30px;
   border-radius: 6px;
-  transition: background-color 0.15s;
 }
-:where(.root) :global(.project-heading:hover),
-:where(.root) :global(.project-heading:focus-within),
-:where(.root) :global(.project-heading[data-menu-open]) {
+:where(.root) :global(.project-heading:hover) {
   background: var(--surface-2);
 }
 :where(.root) :global(.project-label) {
-  width: 100%;
-  min-width: 0;
   display: flex;
   align-items: center;
-  min-height: 34px;
-  padding: 6px 40px 6px var(--control-inset);
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 38px 4px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
+  color: var(--text);
   text-align: left;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
+}
+:where(.root) :global(.project-label > svg) {
+  width: 15px;
+  height: 15px;
+  color: var(--quiet);
 }
 :where(.root) :global(.project-name) {
-  min-width: 0;
   overflow: hidden;
-  white-space: nowrap;
   text-overflow: ellipsis;
-  font-weight: 600;
+  white-space: nowrap;
+  font-weight: 500;
 }
 :where(.root) :global(.session-list) {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-top: 4px;
+  padding-left: 6px;
+  margin: 2px 0 0;
 }
-:where(.root) :global(.session-list[hidden]) {
-  display: none;
+:where(.root) :global(.session-heading) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 4px;
+  border-radius: 6px;
+}
+:where(.root) :global(.session-heading:hover),
+:where(.root) :global([data-menu-open] .session-heading) {
+  background: var(--surface-2);
+}
+:where(.root) :global(.session-heading.selected) {
+  background: var(--surface-3);
 }
 :where(.root) :global(.session-row) {
   display: flex;
   align-items: center;
-  gap: var(--control-gap);
-  min-height: 32px;
-  padding: 4px var(--control-inset);
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 0;
   border-radius: 6px;
+  background: transparent;
   color: var(--muted);
+  text-align: left;
+  font-size: 0.8125rem;
 }
 :where(.root) :global(.session-row:hover),
-:where(.root) :global(.session-row:focus-visible),
-:where(.root) :global(.session-row[data-menu-open]),
-:where(.root) :global(.rail-link:hover) {
-  background: var(--surface-2);
+:where(.root) :global([data-menu-open] .session-row) {
   color: var(--text);
 }
 :where(.root) :global(.session-row.selected) {
-  background: var(--surface-3);
   color: var(--text);
-  font-weight: 500;
-}
-:where(.root) :global(.session-row.selected:hover),
-:where(.root) :global(.session-row.selected[data-menu-open]) {
-  background: var(--surface-3);
 }
 :where(.root) :global(.session-title) {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.875rem;
-}
-:where(.root) :global(.session-state) {
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  margin-left: auto;
-  color: var(--muted);
-}
-:where(.root) :global(.session-state svg) {
-  width: 14px;
-  height: 14px;
-}
-:where(.root) :global(.unread-dot) {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-:where(.root) :global(.session-state.loading) {
-  color: var(--amber);
 }
 :where(.root) :global(.new-session) {
   position: absolute;
-  right: 3px;
+  right: 4px;
   top: 50%;
   transform: translateY(-50%);
+}
+:where(.root) :global(.sidebar-add),
+:where(.root) :global(.agent-expand) {
   width: 28px;
   height: 28px;
-  padding: 5px;
-  flex-shrink: 0;
-  color: var(--subtle);
-  opacity: 0;
-  transition: opacity 0.12s;
-}
-:where(.root) :global(.project-heading:hover .new-session),
-:where(.root) :global(.project-heading:focus-within .new-session),
-:where(.root) :global(.project-heading[data-menu-open] .new-session) {
-  color: var(--text);
-  opacity: 1;
-}
-:where(.root) :global(.project-heading .new-session:hover) {
-  background: var(--surface-3);
-}
-:where(.root) :global(.more-sessions) {
-  min-height: 30px;
-  padding: 6px var(--control-inset);
-  border-radius: 6px;
+  min-height: 28px;
+  padding: 6px;
   color: var(--quiet);
-  font-size: 0.8125rem;
 }
-:where(.root) :global(.more-sessions:is(:hover, :focus-visible)) {
-  background: var(--surface-2);
+:where(.root) :global(.sidebar-add svg),
+:where(.root) :global(.agent-expand svg) {
+  width: 15px;
+  height: 15px;
+}
+:where(.root) :global(.agent-expand[aria-expanded='true'] svg) {
+  transform: rotate(90deg);
+}
+:where(.root) :global(.agent-list) {
+  margin-left: 10px;
+}
+:where(.root) :global(.session-state) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
   color: var(--muted);
 }
+:where(.root) :global(.unread-dot) {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text);
+}
+:where(.root) :global(.more-sessions) {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 0.75rem;
+  text-align: left;
+}
+:where(.root) :global(.more-sessions:hover) {
+  background: var(--surface-2);
+}
+:where(.root) :global(.empty-copy) {
+  padding: 6px 10px;
+}
 :where(.root) :global(.project-error) {
-  padding: 0 8px;
+  padding: 6px;
   color: var(--danger);
-  font-size: 0.8125rem;
-  line-height: 1.6;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1050px), (pointer: coarse) {
+  :where(.root) :global(.project-label),
+  :where(.root) :global(.session-row),
+  :where(.root) :global(.more-sessions) {
+    min-height: 44px;
+  }
+  :where(.root) :global(.project-label) {
+    padding-right: 52px;
+  }
+  :where(.root) :global(.sidebar-add),
+  :where(.root) :global(.agent-expand) {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
 }

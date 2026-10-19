@@ -1,8 +1,7 @@
-mod input_history;
 mod modes;
 
-use clap::{Parser, Subcommand};
-use cli_updater::{Config, StartAction, Updater};
+use clap::{CommandFactory, Parser, Subcommand};
+use cli_updater::{Config, Updater};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -18,6 +17,10 @@ struct Cli {
     /// Model to use (provider/model from model.yaml)
     #[arg(short, long, global = true)]
     model: Option<String>,
+
+    /// Directory for configuration and SQLite data (default: ~/.ash)
+    #[arg(long, global = true)]
+    data_dir: Option<std::path::PathBuf>,
 
     /// Skill to activate
     #[arg(short, long)]
@@ -74,31 +77,20 @@ fn main() -> anyhow::Result<()> {
     if let Err(error) = cli.validate() {
         error.exit();
     }
-    let updater = updater();
     if cli.update {
-        updater?.update_with_prompt(cli.yes)?;
+        updater()?.update_with_prompt(cli.yes)?;
         return Ok(());
     }
-    let updater = if cli.command.is_none() && !env!("CLI_BUILD_COMMIT").is_empty() {
-        match updater {
-            Ok(updater) => match updater.before_start() {
-                Ok(StartAction::RestartRequired) => return Ok(()),
-                Ok(StartAction::Continue) => Some(updater),
-                Err(error) => {
-                    eprintln!("Update failed: {error}; continuing with the installed build.");
-                    Some(updater)
-                }
-            },
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    if cli.command.is_none() {
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    }
     init_logging(run_with_logs(&cli));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(modes::run(cli, updater))
+        .block_on(modes::run(cli))
 }
 
 fn updater() -> Result<Updater, cli_updater::Error> {
@@ -147,6 +139,12 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).unwrap().validate().is_err());
         }
+    }
+
+    #[test]
+    fn data_directory_is_explicit_and_global() {
+        let cli = Cli::try_parse_from(["ash", "web", "--data-dir", "new-data"]).unwrap();
+        assert_eq!(cli.data_dir, Some(std::path::PathBuf::from("new-data")));
     }
 
     #[test]

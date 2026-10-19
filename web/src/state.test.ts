@@ -1,118 +1,163 @@
-import type { SessionInput, Step, Turn, SessionEvent } from './types';
-import { test } from 'vitest';
-import assert from 'node:assert/strict';
-import { createTranscript, applyBaseline, applySessionEvent, messageFacts } from './state';
-
-const input = (text: string): SessionInput => ({ source: 'user', input: { content: [{ Text: text }] } });
-const step = (text: string): Step => ({ items: [{ Text: text }] });
-const turn = (id: string, text: string): Turn => ({
+import { describe, it, expect } from 'vitest';
+import { Projection, orderedEntries } from './state';
+import type { Entry, Preview, Turn, Snapshot } from './protocol';
+const input = (id: string, seq: string): Entry => ({
   id,
-  input: input(text),
-  steps: [step('answer')],
-  result: { Stopped: 'EndTurn' },
+  session_id: 's',
+  created_at: '',
+  discarded_at: null,
+  body: {
+    kind: 'input',
+    source: { kind: 'user' },
+    in_reply_to: null,
+    input: { content: [{ kind: 'text', text: 'same' }] },
+    queue_order: seq,
+    processing: { kind: 'turn', turn_id: id, history_seq: seq },
+  },
 });
-
-test('a retry clears uncommitted previews while retaining committed steps', () => {
-  const state = createTranscript();
-  applySessionEvent(state, { kind: 'started', turn_id: 'a', input: input('inspect') });
-  applySessionEvent(state, { kind: 'step_committed', turn_id: 'a', index: 0, step: step('kept') });
-  applySessionEvent(state, { kind: 'text', turn_id: 'a', text: 'discarded' });
-  applySessionEvent(state, { kind: 'thought', turn_id: 'a', text: 'discarded reasoning' });
-  applySessionEvent(state, { kind: 'retrying', turn_id: 'a' });
-  assert.deepEqual(state.active!.steps, [step('kept')]);
-  assert.equal(state.active!.text, '');
-  assert.equal(state.active!.thought, '');
-  assert.equal(state.active!.preview, null);
-});
-
-test('thinking ends when text or a tool starts, independently of retained reasoning', () => {
-  const state = createTranscript();
-  applySessionEvent(state, { kind: 'started', turn_id: 'a', input: input('inspect') });
-  applySessionEvent(state, { kind: 'thought', turn_id: 'a', text: 'reasoning' });
-  assert.equal(state.active!.preview, 'thought');
-  applySessionEvent(state, { kind: 'text', turn_id: 'a', text: 'answer' });
-  assert.equal(state.active!.preview, 'text');
-  assert.equal(state.active!.thought, 'reasoning');
-  applySessionEvent(state, { kind: 'thought', turn_id: 'a', text: 'more' });
-  applySessionEvent(state, { kind: 'tool_started', turn_id: 'a', id: 't', name: 'read', arguments: {} });
-  assert.equal(state.active!.preview, 'tool');
-  applySessionEvent(state, { kind: 'step_committed', turn_id: 'a', index: 0, step: step('answer') });
-  assert.equal(state.active!.preview, null);
-});
-
-test("duplicate commits do not repeat output or erase the next step's preview", () => {
-  const state = createTranscript();
-  applySessionEvent(state, { kind: 'started', turn_id: 'a', input: input('inspect') });
-  const committed: SessionEvent = { kind: 'step_committed', turn_id: 'a', index: 0, step: step('kept') };
-  applySessionEvent(state, committed);
-  applySessionEvent(state, { kind: 'text', turn_id: 'a', text: 'next' });
-  applySessionEvent(state, committed);
-  assert.equal(state.active!.steps.length, 1);
-  assert.equal(state.active!.text, 'next');
-});
-
-test('a reconnect replaces history and restores the active input and committed steps', () => {
-  const state = createTranscript();
-  state.turns = [turn('old', 'old')];
-  applyBaseline(state, {
-    turns: [turn('saved', 'saved')],
-    summary: 'checkpoint',
-    active: { input: { id: 'running', input: input('in progress') }, steps: [step('already committed')] },
+const preview: Preview = {
+  session_id: 's',
+  entry_id: 'out',
+  turn_id: 't',
+  text: 'preview',
+  thought: '',
+  tool: null,
+  truncated: false,
+};
+const turn: Turn = {
+  id: 't',
+  session_id: 's',
+  kind: 'input',
+  started_at: '',
+  result: { kind: 'cancelled' },
+  confirmed_usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+};
+describe('canonical projection', () => {
+  it('preserves immutable entry identities across refreshed snapshots', () => {
+    const state = new Projection();
+    const original = input('input', '1');
+    const output: Entry = {
+      ...input('output', '2'),
+      body: { kind: 'output', turn_id: 't', history_seq: '2', items: [{ kind: 'text', text: 'reply' }] },
+    };
+    state.put(original);
+    state.put(output);
+    state.install({
+      scope: { kind: 'session', session_id: 's' },
+      entries: structuredClone([original, output]),
+      projects: [],
+      sessions: [],
+      turns: [],
+      previews: [],
+    });
+    expect(state.entries.get('input')).toBe(original);
+    expect(state.entries.get('output')).toBe(output);
+    state.put({ ...original, discarded_at: '2026-10-19T00:00:00Z' });
+    expect(state.entries.get('input')?.discarded_at).toBe('2026-10-19T00:00:00Z');
   });
-  assert.equal(state.turns[0].id, 'saved');
-  assert.equal(state.active!.id, 'running');
-  applySessionEvent(state, { kind: 'text', turn_id: 'old', text: 'stale' });
-  assert.equal(state.active!.text, '');
-  assert.deepEqual(state.active!.steps, [step('already committed')]);
-});
-
-test('finished turns replace previews and are not duplicated', () => {
-  const state = createTranscript();
-  applySessionEvent(state, { kind: 'started', turn_id: 'a', input: input('inspect') });
-  applySessionEvent(state, { kind: 'text', turn_id: 'a', text: 'preview' });
-  const finished: SessionEvent = { kind: 'finished', turn: turn('a', 'inspect'), summary: null };
-  applySessionEvent(state, finished);
-  applySessionEvent(state, finished);
-  assert.equal(state.active, null);
-  assert.equal(state.turns.length, 1);
-  assert.deepEqual(state.turns[0].steps, [step('answer')]);
-});
-
-test('automatic compaction keeps the checkpoint and the new turn', () => {
-  const state = createTranscript();
-  state.turns = [turn('old', 'old')];
-  applySessionEvent(state, { kind: 'finished', turn: turn('new', 'new'), summary: 'summarized old history' });
-  assert.equal(state.summary, 'summarized old history');
-  assert.deepEqual(
-    state.turns.map((turn) => turn.id),
-    ['new'],
-  );
-});
-
-test('consumed agent messages come only from committed tool output', () => {
-  const state = createTranscript();
-  state.turns = [turn('a', 'inspect')];
-  const message: SessionInput = {
-    source: 'agent',
-    sender: { name: 'Reviewer', session_id: 'child' },
-    input: { content: [{ Text: 'review result' }] },
-  };
-  state.turns[0].steps.push({
-    items: [
-      {
-        ToolCall: {
-          id: 'tool',
-          name: 'wait_agent',
-          arguments: {},
-          result: { Ok: { text: 'received', messages: [message] } },
+  it('updates processing references while retaining unchanged facts', () => {
+    const state = new Projection();
+    const original = input('input', '1');
+    const pending: Entry = {
+      ...original,
+      body: {
+        ...(original.body as Extract<Entry['body'], { kind: 'input' }>),
+        processing: { kind: 'pending' },
+      },
+    };
+    state.put(pending);
+    state.put(original);
+    expect(state.entries.get('input')).toBe(original);
+    const consumed: Entry = {
+      ...original,
+      body: {
+        ...(original.body as Extract<Entry['body'], { kind: 'input' }>),
+        processing: { kind: 'consumed_by', entry_id: 'output', tool_call_id: 'tool' },
+      },
+    };
+    state.put(consumed);
+    expect(state.entries.get('input')).toBe(consumed);
+    state.put(structuredClone(consumed));
+    expect(state.entries.get('input')).toBe(consumed);
+  });
+  it('purges deleted session facts while preserving messages delivered to another session', () => {
+    const state = new Projection();
+    state.put(input('deleted', '1'));
+    const delivered = { ...input('delivered', '1'), session_id: 'other' };
+    state.put(delivered);
+    state.apply({ kind: 'turn', turn });
+    state.apply({ kind: 'preview', preview: { ...preview, turn_id: 'active' } });
+    state.apply({ kind: 'session_deleted', session_id: 's' });
+    expect([...state.entries.values()]).toEqual([delivered]);
+    expect(state.turns.size).toBe(0);
+    expect(state.previews.size).toBe(0);
+  });
+  it('replaces a preview only by matching EntryId and removes unfinished previews on terminal', () => {
+    const state = new Projection();
+    state.apply({ kind: 'preview', preview });
+    state.apply({ kind: 'entry', entry: input('other', '1') });
+    expect(state.previews.has('out')).toBe(true);
+    state.apply({
+      kind: 'entry',
+      entry: {
+        ...input('out', '2'),
+        body: {
+          kind: 'output',
+          turn_id: 't',
+          history_seq: '2',
+          items: [{ kind: 'text', text: 'confirmed' }],
         },
       },
-    ],
+    });
+    expect(state.previews.size).toBe(0);
+    state.apply({ kind: 'preview', preview: { ...preview, entry_id: 'unfinished' } });
+    state.apply({ kind: 'turn', turn });
+    expect(state.previews.size).toBe(0);
+    state.apply({ kind: 'preview', preview: { ...preview, entry_id: 'late' } });
+    expect(state.previews.size).toBe(0);
   });
-  const facts = messageFacts(state);
-  assert.equal(facts.length, 2);
-  assert.equal(facts[1].status, '已消费');
-  assert.equal(facts[1].tool, 'wait_agent');
-  assert.equal(facts[1].message.source, 'agent');
-  if (facts[1].message.source === 'agent') assert.equal(facts[1].message.sender.name, 'Reviewer');
+  it('keeps repeated identical text as distinct identities and sorts decimal sequences exactly', () => {
+    const entries = [input('a', '9007199254740993'), input('b', '9007199254740992')];
+    expect(orderedEntries(entries, 's').map((e) => e.id)).toEqual(['b', 'a']);
+  });
+  it('keeps full facts from overlapping session snapshots', () => {
+    const state = new Projection();
+    state.put(input('old', '1'));
+    const snapshot: Snapshot = {
+      scope: { kind: 'session', session_id: 's' },
+      entries: [input('old', '1'), input('new', '2')],
+      projects: [],
+      sessions: [],
+      turns: [],
+      previews: [],
+    };
+    state.install(snapshot);
+    expect([...state.entries.keys()]).toEqual(['old', 'new']);
+  });
+  it('does not let an older pending page revive a claimed input', () => {
+    const state = new Projection();
+    const claimed = input('a', '1');
+    state.put(claimed);
+    state.put({
+      ...claimed,
+      body: {
+        ...(claimed.body as Extract<Entry['body'], { kind: 'input' }>),
+        processing: { kind: 'pending' },
+      },
+    });
+    expect(state.entries.get('a')?.body).toEqual(claimed.body);
+  });
+  it('retains all entries without reserializing history for each preview', () => {
+    const state = new Projection();
+    for (let i = 0; i < 600; i++) state.put(input(String(i), String(i)));
+    expect(state.entries.size).toBe(600);
+    const entry = state.entries.get('599')!;
+    Object.defineProperty(entry, 'toJSON', {
+      value: () => {
+        throw new Error('history was reserialized');
+      },
+    });
+    for (let i = 0; i < 50; i++) state.apply({ kind: 'preview', preview: { ...preview, text: String(i) } });
+    expect(state.previews.get('out')?.text).toBe('49');
+  });
 });

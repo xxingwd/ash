@@ -1,129 +1,67 @@
-# Rust API migration
+# Clean-slate 切换
 
-Existing session journals still load, including old accepted inputs, Agent sender identities and
-ChildResult history. Image byte-array serialization is unchanged. New MessageAccepted, MessageStart
-and InboxStep records, System messages and opaque continuations require an updated reader; older
-binaries cannot read journals after new writes.
+状态：Copy / Fork、完整会话订阅和 Undo 删除已在源码实现并完成隔离验证；验收与本地切换记录见 [todo.md](todo.md)。这不表示已经发布到远程 Release。
 
-| Previous API | Current API | Migration |
-| --- | --- | --- |
-| TUI-owned runtime/control and session-tree lifecycle | `ash_tui::App::run(Session, Arc<ash_app::App>, Project, InputRecorder)` | Load `ash_app::AppConfig`, register a project, create/resume through App, and pass the shared App. Custom runtimes use `App::with_runtime` and `attach_session`. |
-| `Agent::tools() -> &[Arc<dyn Tool>]` | `Agent::tools() -> impl Iterator<Item = &Arc<dyn Tool>>` | Remove `.iter()`; use iterator operations or collect when a slice is required. |
-| `Content::Image.data: Vec<u8>` | `Content::Image.data: Arc<[u8]>` | Convert owned byte buffers with `.into()`; use `.as_ref()` when reading a slice. |
-| `SessionHistory { conversation, snapshot }` | `SessionHistory { conversation, snapshot, active }` | Include `active` when constructing history. Recover its committed steps before consuming buffered events. |
-| Exhaustive `Item` / `ModelEvent` matching | Additional `Continuation` variant | Preserve the opaque payload in durable steps; display and business text consumers may ignore it. |
+这是源码、数据结构和产品语义的破坏性替换，不保留旧 API 包装、旧业务读取器、双写或客户端降级分支。
 
-Async start, resume, fork, and child creation now wait for the actor's activation and return activation
-errors directly. Registration precedes activation, and resume no longer runs activation twice.
-Synchronous start APIs retain their asynchronous actor-activation behavior.
+| 删除 / 替换                                                                 | 新入口                                                         |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Session actor / Control / WeakSession / attach_session / with_runtime       | App 的 ID 方法，Runtime 与 Store 私有                          |
+| Conversation / Accepted / Submission / JSONL journals / state.json 业务状态 | SQLite Session / Turn / Entry 与 preferences                   |
+| ash-collab                                                                  | ash-app 内部协作、关系引用和消费事务                           |
+| ash-tui、默认交互启动和旧 slash commands                                    | 初期 Web / CLI，未来 TUI 作为 RPC 客户端                       |
+| 会话 REST / SSE / 状态轮询                                                  | /rpc JSON-RPC：完整快照后持续推送变化                          |
+| Undo / Redo / undo-fork / 消息指针与历史后缀失效                            | Copy 全量新会话，Fork 指定历史前缀；从这里重新开始使用 Fork    |
+| 首屏快照 / history cursor / content_ref / 页面补读                          | 完整公共会话快照和全部相关变化                                 |
+| 固定数量截断、项目订阅淘汰和页面事实淘汰                                    | 完整状态，统一订阅管理，按需优化渲染                           |
+| 接受回执与操作 ID                                                           | send / copy / fork 等正常 Result<()>；业务身份用于确认已有事实 |
 
-`ModelClient::estimate_request_tokens` now takes `ModelRequestRef<'_>` by value; callers pass
-`request.view()`. Routing clients can replace the borrowed model field without copying context.
-`ModelClient::prepare(ModelRequest)` has a default implementation, so clients implementing only
-`stream` still work. Protocol adapters override preparation to return `PreparedModelRequest` with
-an estimate and a repeatable stream factory backed by one serialized body. Routers should forward
-preparation with the same API model mapping as `stream`. Clients returning `None` retain the
-runtime's generic estimate. Context budget failures now use `AshError::Config`.
+## 数据起点
 
-App owns roots and per-project execution assembly. ModelCatalog, ModelOption and ModelSelection are
-interface-neutral ash-app types; the TUI reuses display options directly. New roots use application
-defaults, resume uses the saved model, and fork uses the source configuration. Switching selection
-leaves the previous root alive. `App::resume_session` reuses an active root and writer. TUI exit waits
-for pending initialization and calls `App::shutdown`; embedding callers should explicitly await shutdown.
-Accepted root lifecycle operations finish after caller disconnect. Shutdown waits for pending
-initialization and registration before closing roots and children; dropping its awaiting future does
-not abandon the cleanup.
-`ModelCatalog::remember` is removed: catalogs only list and resolve models, while App owns runtime
-preferences and writes `~/.ash/state.json`. Custom catalog implementations should remove that method.
-`Models::load` now returns `Arc<Models>`; it only loads the model catalog and no longer reads preferences
-or resolves a startup selection. Entry points should use `App::load` to select the CLI model, valid saved
-model, or first configured identity in sorted provider/model order. Rename `~/.ash/ash.yaml` to
-`~/.ash/model.yaml` and remove its top-level `model` field. Runtime selection and recent-model history
-belong to `state.json`. App does not read the old files or migrate them automatically at startup.
-To retain old recent history, copy the `model.json` array into `state.json`'s `recent_models` field;
-the current model belongs in its `model` field. Delete obsolete files after updating the configuration.
-`ModelOption` now includes the provider name so interfaces can display
-the model name and provider without parsing its identity. Custom catalogs should supply this field.
-Recent history only affects picker presentation. `App::with_runtime` uses in-memory
-preferences. A successful model switch becomes the default for subsequent new roots; resume and fork
-still use their own saved/source configuration. If its model identity was removed from the catalog,
-initialization uses the first configured identity and its context window. This also covers child
-restoration, fork/undo and stale startup-skill model overrides. Empty providers no longer prevent
-loading other configured models; at least one model is still required. The model catalog is loaded
-at startup, so edits require a process restart. Explicit invalid model
-arguments and credential failures still report errors.
-`App::list_sessions` reads metadata without creating actors or preparing provider credentials.
-`App::with_runtime` returns `Result<App>` and resolves the supplied project directory before caching
-its environment. Project execution and listing resolve directory aliases to the same canonical identity.
-`Session::observe` returns history and events at one actor boundary. `history` remains the current
-model-memory window, not a complete-history browsing API.
-`Session::same_actor` compares running actor instances independently of durable session IDs.
-`App::close_session(id)` closes one root by ID, and `App::drain(session)` settles a session's
-in-flight collaboration deliveries.
-Fork and undo initialization no longer block the source actor, and failed initialization or activation
-removes the newly allocated fork's journal.
+保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。业务数据库使用
+ash.sqlite3，目录锁使用 ash.lock；一个数据目录只有一个执行宿主。旧 JSON/JSONL 不读取、
+导入或自动删除。新设计不为当前开发 SQLite schema 增加 ALTER / 导入器 / 兼容分支；实施时
+当前 schema 版本为 3；schema 2 自动事务升级，原 discarded 会话转为归档以保留历史，移除 discarded 字段并允许通信来源指向已删除记录。未知或不兼容 schema 原样拒绝，不能当作空库覆盖。
 
-Anthropic thinking signatures, redacted blocks, and Responses encrypted reasoning items are retained
-with their protocol and API model. Display-only `Thought` text from older journals is not fabricated
-into signed reasoning blocks. MCP tools are exposed as `mcp_<encoded-server>__<encoded-tool>`;
-each component escapes `_` as `_u`. For example, server `a_` and tool `b` become `mcp_a_u__b`,
-while server `a` and tool `_b` become `mcp_a___ub`. Names without underscores keep their spelling.
-Connections reject invalid, duplicate or overlong tool names before exposing tools. Calls to the
-server retain the original remote name. Update explicitly selected MCP tool names accordingly.
+CLI 使用 `ash --data-dir /path/to/new-data web`，嵌入使用新的 AppConfig.data_dir；只复制必要模型 / 扩展配置，再重新登记项目。正式切换使用明确的新数据起点，原库与
+旧文件保留备份；不能在实现 Copy / Fork 时顺便清理用户实际业务库。Copy / Fork 只复制当前
+受支持 schema 内的会话，不充当旧格式迁移工具。
 
-Earlier API migrations:
+切换步骤：
 
-| Previous API | Current API | Migration |
-| --- | --- | --- |
-| `ash_core::repository::{project_directories, read_instruction}` | `ash_agent::repository::{project_directories, read_instruction}` | Add an `ash-agent` dependency and change the import. Filesystem discovery belongs to the agent layer; `RepositoryInstruction` remains in `ash-core`. Function signatures and path resolution are unchanged. |
-| `AgentInfo.state: &'static str` | `AgentInfo.state: ash_collab::api::AgentState` | Replace string comparisons and literals with enum variants, such as `AgentState::Idle`. Serialized values remain `unavailable`, `idle`, `running`, `cancelling`, `compacting`, `closing`, and `closed`. |
+1. 完成 todo.md 中 N01–N12 和隔离浏览器验收，构建同版本二进制与内嵌前端。
+2. 停止旧执行宿主，保留业务库和配置备份；不要只覆盖可执行文件却继续使用旧进程。
+3. 启动新宿主，取得目录锁并使用新 schema 数据起点；重新登记已有项目目录。
+4. 打开新前端，建立完整快照；验证双客户端、Copy / Fork、源会话保留、停止 / 继续和重启恢复。
+5. 记录实际运行构建和验证结果，清除旧页面缓存。旧客户端不受支持。
 
-`Agent::configure` continues to reload environment and repository instructions and can return filesystem errors. Existing initializers need no change. It remains synchronous; use the new `Runtime::start_async` when starting a root session from async code. Async resume, fork, and child creation run initialization on blocking workers; initializers must not depend on executing on the caller's async thread. `Runtime::start` and `start_at` remain available with their existing synchronous initialization behavior.
+本地切换记录（2026-10-16）：当前开发服务已使用 `~/.ash-v2` 的 schema 2 新库，
+旧 `~/.ash` 和此前备份 `~/.ash-backup-20261016-155949` 保留。安装文件替换前另存备份，
+8081 宿主已重启并核对 executable，项目重新登记；重启后持久化与 5178 代理访问正常。
+实际检查及构建指纹见 todo.md；没有推送或发布远程 Release。
 
-Compaction now retains model-reported usage when a summary is rejected or cancelled. Manual compaction may therefore append a usage record without a checkpoint; all-zero usage is omitted. Token totals and generation time survive reopening. Consumers must not interpret the number of usage records as the number of model calls.
+## 嵌入 API
 
-`webfetch` preserves unfamiliar result layouts, featured answers, and reference links alongside recognized search results. Related-query text may appear in the returned Markdown. Navigation, footer, and image elements are omitted only when a recognized search result is present; ordinary pages and wholly unfamiliar search layouts keep their existing conversion behavior.
+App::load(AppConfig) 加载宿主配置；App::open(config, Arc<Models>) 支持嵌入，仍使用真实 SQLite
+和同一 Runtime。先创建项目，预分配 SessionId 调 create_session，预分配 EntryId 调 send。
+同输入重试使用原 EntryId，不另造操作身份。
 
-## Inbox and collaboration
+新增 copy_session(source, destination) 与 fork_session(source, destination, point)，共用内部
+事务复制。目标 SessionId 在调用前分配并保存，成功返回 Result<()>；重试确认同一目标。
+ForkPoint 为 Before / Through(EntryId)。新会话独立，源会话不截断、不丢弃；不复制活动任务。
+删除 undo 方法、history_revision 与 history_reset，保留 Pending 用户输入 withdraw。
 
-- `Submission::id()` is now `MessageId`, not TurnId. TurnId is allocated when ordinary FIFO execution
-  starts. Use Started / Finished events or the completed Turn for execution correlation. `submit`
-  still acknowledges only durable acceptance; dropping its handle does not cancel work.
-- `Session::submit_once(SubmissionId, input)` persists session-scoped idempotency. Matching retries
-  return the original message ID after restart; changed content fails with SubmissionConflict.
-  Unkeyed messages remain independent. A Submission consumed by a tool returns MessageConsumed.
-- `SessionInput::Agent.sender` is `AgentSender { session_id, name }`. Use `.into()` to convert a
-  SessionIdentity when no collaboration display name is available. System notifications have an
-  explicit agent/status/diagnostic variant. Legacy ChildResult remains readable without inferred ID.
-- `ToolOutput.messages` stores received typed content; ordinary outputs default to empty. Its
-  `inbox_receipt` is ephemeral and validated by the actor, never serialized or shown to a model.
-  Use `..Default::default()` in literals. Messages and their consumed IDs commit together in InboxStep.
-  Uncommitted or failed reservations restore acceptance order; interrupted committed turns retain
-  consumed messages in history and do not replay them. `Session::take_messages(targets)` reserves
-  a target's pending messages and returns them as a `ToolOutput` for the running tool batch;
-  `wait_agent` uses it once targets stop. On the wire, protocol adapters send a text-only tool result
-  once; when an output also carries images, its attachments and received messages move into a
-  following user block labelled with the tool call ID, and the tool result keeps only its own text.
-- Model tool `wait` is replaced by `wait_agent { agents?: string[] }`. Omission selects all existing
-  children at invocation, empty arrays reject, duplicates deduplicate, and unknown targets fail.
-  It waits for all chosen targets to stop and their owned deliveries to settle, then returns only
-  their pending Agent/System messages. User and other-agent inputs stay queued. Each target returns
-  received/no_messages plus state and last result; stopped targets without messages return immediately.
-  It continues the same turn after ordinary Step commit. TurnControl::Yield and Yielded stay readable
-  for legacy/custom tools but are no longer collaboration behavior. No `wait` model alias is installed.
-- Both parent and child have `message`; children address `parent` and cannot create/remove/wait on
-  agents. The model can send a text string or structured Input, but cannot provide sender identity.
-  The public control MessageArgs now takes Input. Accepted results contain no execution/inbox IDs.
-- Successful child turns no longer automatically send ChildResult. Models choose whether to send
-  messages; completion hooks send abnormal System diagnostics only. Cross-session delivery remains
-  best-effort with no replay/transaction. Owned acceptance tasks finish after caller cancellation;
-  wait/drain observe transient in-flight deliveries as well as Session snapshots.
-- SessionSnapshot removes queued_reports. AgentInfo adds stable id and removes reports_queued and
-  processing_report. Queue counts and execution state come only from actors. Status display keeps
-  legacy tool transcript fallbacks.
-- Session command/inbox mailboxes are unbounded; QueueFull stays removed. Earlier delivery cursors,
-  acknowledge/outputs APIs and ResultDelivered writes remain removed. Old delivery fields are read
-  only in supported legacy output records. Unknown fields and duplicate consumption remain errors.
-- Accepted compaction is owned by the actor even if its caller disconnects; use the explicit token,
-  Session cancellation or close to cancel it. App shutdown closes all roots, including unselected
-  or unadopted sessions; removing a project changes only persisted navigation.
+观察使用 observer + subscribe，先安装完整 Snapshot 再应用 Change。session/read 返回相同
+完整公共投影，entry 用于单条事实确认；不依赖 history / pending / content 的分页补读。
+不把查询循环用于观察，drain 等执行完成，退出显式 await shutdown。
+
+ModelClient、模型流式适配和文件 / 进程工具仍可嵌入。ModelContext 是执行投影，Step 是执行
+缓冲，不能拿其内部 serde 当作网络协议。DTO 见 [PROTOCOL.md](PROTOCOL.md)。
+
+## 2026-10-17 本地数据重置
+
+用户明确要求删除旧数据、不做兼容。默认 `~/.ash` 的 schema 1 数据库、旧 sessions /
+history.jsonl / projects.json / state.json 已删除；临时 `~/.ash-v2` 也已删除。保留默认
+目录的 model.yaml 等配置，停止旧宿主后，以默认目录重新创建 schema 2 空库并登记当前项目。
+当前 8081 后端不带 --data-dir 参数，5178 Vite 已重新启动。页面、WebSocket 和初始化均验证
+通过。此前关于保留原业务库、使用 ~/.ash-v2 的切换记录仅是历史记录，已被本次重置替代。

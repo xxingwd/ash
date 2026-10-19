@@ -249,7 +249,7 @@ pub async fn load_mcp_tools(configs: &[McpServerConfig]) -> Vec<Arc<dyn Tool>> {
 
 #[cfg(test)]
 mod tests {
-    use ash_core::{CancellationToken, SessionId, SessionIdentity, ToolContext};
+    use ash_core::{CancellationToken, ToolContext};
     use rmcp::{
         model::{
             CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
@@ -298,7 +298,10 @@ mod tests {
 
     fn tool_context() -> ToolContext {
         ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: ash_core::SessionId::new(),
+            turn_id: ash_core::TurnId::new(),
+            entry_id: ash_core::EntryId::new(),
+            tool_call_id: ash_core::ToolCallId::new(),
             cancellation: CancellationToken::new(),
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
         }
@@ -351,7 +354,10 @@ mod tests {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         let context = ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: ash_core::SessionId::new(),
+            turn_id: ash_core::TurnId::new(),
+            entry_id: ash_core::EntryId::new(),
+            tool_call_id: ash_core::ToolCallId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
         };
@@ -364,7 +370,10 @@ mod tests {
     #[tokio::test]
     async fn tool_calls_observe_deadlines() {
         let context = ToolContext {
-            identity: SessionIdentity::root(SessionId::new()),
+            session_id: ash_core::SessionId::new(),
+            turn_id: ash_core::TurnId::new(),
+            entry_id: ash_core::EntryId::new(),
+            tool_call_id: ash_core::ToolCallId::new(),
             cancellation: CancellationToken::new(),
             deadline: Some(std::time::Instant::now()),
         };
