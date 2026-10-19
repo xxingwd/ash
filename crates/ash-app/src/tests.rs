@@ -550,6 +550,38 @@ async fn schema_two_discarded_sessions_migrate_to_archive_without_losing_history
     store.delete_session(id).await.unwrap();
     store.close().await.unwrap();
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn close_releases_directory_lock_even_while_a_child_is_before_exec() {
+    use std::{
+        io::{Read, Write},
+        os::unix::{net::UnixStream, process::CommandExt},
+        process::Command,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (mut parent, mut child) = UnixStream::pair().unwrap();
+    let process = std::thread::spawn(move || {
+        let mut command = Command::new("/bin/true");
+        // SAFETY: before exec, only socket write/read syscalls are used. The
+        // handshake deliberately keeps inherited descriptors alive until close.
+        unsafe {
+            command.pre_exec(move || {
+                child.write_all(&[1])?;
+                child.read_exact(&mut [0])?;
+                Ok(())
+            });
+        }
+        command.status()
+    });
+    parent.read_exact(&mut [0]).unwrap();
+    store.close().await.unwrap();
+    let reopened = Store::open(dir.path()).await;
+    parent.write_all(&[1]).unwrap();
+    assert!(process.join().unwrap().unwrap().success());
+    reopened.unwrap().close().await.unwrap();
+}
+
 #[tokio::test]
 async fn database_lock_repair_and_summary_commit_are_atomic() {
     let dir = tempfile::tempdir().unwrap();

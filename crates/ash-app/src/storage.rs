@@ -256,6 +256,15 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
+// Closing a descriptor alone leaves flock held by a child between fork and exec.
+// Explicit unlock also releases inherited references before shutdown is acknowledged.
+struct DirectoryLock(std::fs::File);
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 type Work = Box<dyn FnOnce(&mut Connection) + Send>;
 enum Job {
     Run(Work),
@@ -278,6 +287,7 @@ impl Store {
                     let directory = directory.canonicalize()?;
                     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(directory.join("ash.lock"))?;
                     lock.try_lock().map_err(|e| db(format!("data directory is already in use: {e}")))?;
+                    let lock = DirectoryLock(lock);
                     let mut connection = Connection::open(directory.join("ash.sqlite3")).map_err(db)?;
                     connection.busy_timeout(std::time::Duration::from_secs(2)).map_err(db)?;
                     let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(db)?;
@@ -301,19 +311,21 @@ impl Store {
                 })();
                 match opened {
                     Ok((mut connection, _lock)) => {
-                        if ready.send(Ok(())).is_err() {
-                            return;
-                        }
-                        while let Some(job) = receiver.blocking_recv() {
-                            match job {
-                                Job::Run(work) => work(&mut connection),
-                                Job::Close(reply) => {
-                                    drop(connection);
-                                    drop(_lock);
-                                    let _ = reply.send(());
-                                    return;
+                        let closed = if ready.send(Ok(())).is_ok() {
+                            loop {
+                                match receiver.blocking_recv() {
+                                    Some(Job::Run(work)) => work(&mut connection),
+                                    Some(Job::Close(reply)) => break Some(reply),
+                                    None => break None,
                                 }
                             }
+                        } else {
+                            None
+                        };
+                        drop(connection);
+                        drop(_lock);
+                        if let Some(reply) = closed {
+                            let _ = reply.send(());
                         }
                     }
                     Err(error) => {
