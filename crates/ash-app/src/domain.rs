@@ -1,5 +1,5 @@
 use ash_agent::AgentConfig;
-use ash_core::{Entry, EntryId, ProjectId, SessionId, Turn, TurnStats};
+use ash_core::{Branch, BranchId, Message, MessageId, MessageResult, ProjectId, SessionId, Usage};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
@@ -16,6 +16,7 @@ pub struct Session {
     pub project_id: ProjectId,
     pub parent_id: Option<SessionId>,
     pub root_id: SessionId,
+    pub selected_branch_id: BranchId,
     pub name: String,
     pub title: Option<String>,
     pub config: AgentConfig,
@@ -28,33 +29,17 @@ pub struct Session {
 pub struct SessionView {
     #[serde(flatten)]
     pub session: Session,
-    pub active_turn: Option<Turn>,
-    pub last_turn: Option<Turn>,
+    pub active_message_id: Option<MessageId>,
+    pub last_result: Option<MessageResult>,
     pub queued: usize,
     pub dispatch_enabled: bool,
     pub stopping: bool,
-    pub usage: TurnStats,
+    pub usage: Usage,
 }
-/// Provenance only: a copy never shares mutable history with its source.
+/// Provenance only: a copy owns all its records independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub session_id: SessionId,
-    pub point: Option<ForkPoint>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ForkPoint {
-    Before { entry_id: EntryId },
-    Through { entry_id: EntryId },
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct EntryView {
-    pub entry: Arc<Entry>,
-}
-impl EntryView {
-    pub fn new(entry: Arc<Entry>) -> Self {
-        Self { entry }
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -68,28 +53,67 @@ pub struct Snapshot {
     pub scope: Scope,
     pub projects: Vec<Project>,
     pub sessions: Vec<SessionView>,
-    pub entries: Vec<EntryView>,
-    pub turns: Vec<Turn>,
-    pub previews: Vec<Preview>,
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct Preview {
-    pub session_id: SessionId,
-    pub turn_id: ash_core::TurnId,
-    pub entry_id: EntryId,
-    pub text: String,
-    pub thought: String,
-    pub truncated: bool,
-    pub tool: Option<serde_json::Value>,
+    pub branches: Vec<Branch>,
+    pub messages: Vec<Arc<Message>>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project { project: Project },
-    Preferences { model: String },
-    Session { view: Box<SessionView> },
-    SessionDeleted { session_id: SessionId },
-    Entry { view: EntryView },
-    Turn { turn: Turn },
-    Preview { preview: Preview },
+    Project {
+        project: Project,
+    },
+    Preferences {
+        model: String,
+    },
+    Session {
+        view: Box<SessionView>,
+    },
+    SessionDeleted {
+        session_id: SessionId,
+    },
+    Branch {
+        branch: Branch,
+    },
+    MessageUpsert {
+        message: Arc<Message>,
+    },
+    MessageDelete {
+        session_id: SessionId,
+        message_id: MessageId,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BranchAction {
+    Fork {
+        branch_id: BranchId,
+        after: Option<MessageId>,
+    },
+    Regenerate {
+        branch_id: BranchId,
+        assistant: MessageId,
+        input: MessageId,
+    },
+    Edit {
+        branch_id: BranchId,
+        user: MessageId,
+    },
+    Select {
+        branch_id: BranchId,
+    },
+}
+impl BranchAction {
+    pub fn id(&self) -> BranchId {
+        match self {
+            Self::Fork { branch_id, .. }
+            | Self::Regenerate { branch_id, .. }
+            | Self::Edit { branch_id, .. }
+            | Self::Select { branch_id } => *branch_id,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchChange {
+    pub snapshot: Snapshot,
+    pub draft: Option<ash_core::Input>,
 }

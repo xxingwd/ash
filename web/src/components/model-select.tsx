@@ -15,7 +15,7 @@ export function ModelSelect() {
         ui.modelBusy ||
         ui.sending ||
         ui.navigationBusy ||
-        (!ui.draft && (!ui.ready || !!ui.view?.active_turn || !!ui.view?.queued)),
+        (!ui.draft && (!ui.ready || !!ui.view?.active_message_id || !!ui.view?.queued)),
     };
   });
   const choices = () => state().models?.choices ?? [];

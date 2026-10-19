@@ -23,7 +23,7 @@ const sockets=await mockRpc(page,call=>{
     const scope=call.params.scope,id=String(++registration);
     if(scope.kind==='project')projectSubscription=id;
     if(scope.kind==='session')navigations++;
-    return {subscription_id:id,snapshot:{scope,projects:scope.kind==='projects'?[project]:[],sessions:scope.kind==='projects'?[]:scope.kind==='session'?sessions.filter(s=>s.id===scope.session_id):sessions,entries:[],turns:[],previews:[]}};
+    return {subscription_id:id,snapshot:{scope,projects:scope.kind==='projects'?[project]:[],sessions:scope.kind==='projects'?[]:scope.kind==='session'?sessions.filter(s=>s.id===scope.session_id):sessions,messages:[],branches:[]}};
   }
   throw new Error(`Unexpected sidebar RPC: ${call.method}`);
 });

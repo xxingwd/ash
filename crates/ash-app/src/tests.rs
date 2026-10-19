@@ -1,7 +1,8 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
 use ash_core::{
-    AppError, AshError, EntryBody, EntryId, InputProcessing, InputSource, ModelClient, ModelEvent,
-    ModelRequest, ModelStream, ProtocolError, SessionId, StopReason, TurnResult, TurnStats,
+    AppError, AshError, BranchId, Delivery, Message, MessageId, MessageResult, ModelClient,
+    ModelEvent, ModelRequest, ModelStream, Part, PartBody, ProtocolError, SessionId, StopReason,
+    ToolProgress, Usage,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -75,7 +76,7 @@ async fn renaming_a_session_persists_its_display_title_without_interrupting_work
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
-    app.send(id, EntryId::new(), "original".into(), None)
+    send(&app, id, MessageId::new(), "original".into(), None)
         .await
         .unwrap();
     fake.started.notified().await;
@@ -87,8 +88,8 @@ async fn renaming_a_session_persists_its_display_title_without_interrupting_work
     assert_eq!(renamed.session.title.as_deref(), Some("新名称"));
     assert_eq!(renamed.session.name, before.session.name);
     assert_eq!(
-        renamed.active_turn.unwrap().id,
-        before.active_turn.unwrap().id
+        renamed.active_message_id.unwrap(),
+        before.active_message_id.unwrap()
     );
     assert!(matches!(
         app.rename_session(id, "stale".into(), before.session.revision)
@@ -106,7 +107,7 @@ async fn renaming_a_session_persists_its_display_title_without_interrupting_work
         app.session(id).await.unwrap().session.title.as_deref(),
         Some("新名称")
     );
-    app.send(id, EntryId::new(), "later input".into(), None)
+    send(&app, id, MessageId::new(), "later input".into(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -170,36 +171,39 @@ async fn durable_enqueue_executes_without_polling_and_identity_deduplicates() {
     let fake = Fake::new(false);
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
-    let entry = EntryId::new();
-    app.send(id, entry, "question".into(), None).await.unwrap();
-    app.send(id, entry, "question".into(), None).await.unwrap();
+    let input = MessageId::new();
+    send(&app, id, input, "question".into(), None)
+        .await
+        .unwrap();
+    send(&app, id, input, "question".into(), None)
+        .await
+        .unwrap();
     assert!(matches!(
-        app.send(id, entry, "different".into(), None).await,
+        send(&app, id, input, "different".into(), None).await,
         Err(AshError::App(AppError::Conflict))
     ));
     app.drain(id).await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        app.entry(entry).await.unwrap().body,
-        EntryBody::Input {
-            processing: InputProcessing::Turn { .. },
-            ..
-        }
+        app.message(input).await.unwrap().queue,
+        Some(Delivery::Claimed { .. })
     ));
     let view = app.session(id).await.unwrap();
     assert_eq!(view.usage.input_tokens, 7);
     assert_eq!(view.usage.output_tokens, 3);
-    assert!(view.active_turn.is_none());
+    assert!(view.active_message_id.is_none());
     app.set_mark(id, "archived".into(), true, view.session.revision)
         .await
         .unwrap();
-    app.send(id, entry, "question".into(), None).await.unwrap();
+    send(&app, id, input, "question".into(), None)
+        .await
+        .unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     app.shutdown().await.unwrap();
-    let restarted = open(dir.path(), fake.clone()).await;
-    assert_eq!(restarted.session(id).await.unwrap().usage.input_tokens, 7);
-    assert!(!restarted.session(id).await.unwrap().dispatch_enabled);
-    restarted.shutdown().await.unwrap();
+    let app = open(dir.path(), fake).await;
+    assert_eq!(app.session(id).await.unwrap().usage.input_tokens, 7);
+    assert!(!app.session(id).await.unwrap().dispatch_enabled);
+    app.shutdown().await.unwrap();
 }
 #[tokio::test]
 async fn cancelling_active_turn_wakes_the_next_queued_input() {
@@ -208,16 +212,16 @@ async fn cancelling_active_turn_wakes_the_next_queued_input() {
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
 
-    app.send(id, EntryId::new(), "first".into(), None)
+    send(&app, id, MessageId::new(), "first".into(), None)
         .await
         .unwrap();
     fake.started.notified().await;
-    app.send(id, EntryId::new(), "second".into(), None)
+    send(&app, id, MessageId::new(), "second".into(), None)
         .await
         .unwrap();
 
-    let active = app.session(id).await.unwrap().active_turn.unwrap();
-    app.cancel(id, active.id).await.unwrap();
+    let active = app.session(id).await.unwrap().active_message_id.unwrap();
+    app.cancel(id, active).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), fake.started.notified())
         .await
         .expect("cancelling one turn must wake the next queued message");
@@ -233,11 +237,11 @@ async fn stop_preserves_pending_without_reviving_claimed_input_or_reactivating_o
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
-    let first = EntryId::new();
-    app.send(id, first, "one".into(), None).await.unwrap();
+    let first = MessageId::new();
+    send(&app, id, first, "one".into(), None).await.unwrap();
     fake.started.notified().await;
-    let queued = EntryId::new();
-    app.send(id, queued, "two".into(), None).await.unwrap();
+    let queued = MessageId::new();
+    send(&app, id, queued, "two".into(), None).await.unwrap();
     assert!(matches!(
         app.withdraw(id, first).await,
         Err(AshError::App(AppError::Busy))
@@ -245,12 +249,9 @@ async fn stop_preserves_pending_without_reviving_claimed_input_or_reactivating_o
     app.stop(id).await.unwrap();
     let view = app.session(id).await.unwrap();
     assert_eq!(view.queued, 1);
-    assert!(matches!(
-        view.last_turn.unwrap().result,
-        Some(TurnResult::Cancelled)
-    ));
-    assert!(app.entry(queued).await.unwrap().is_pending());
-    app.send(id, first, "one".into(), None).await.unwrap();
+    assert!(matches!(view.last_result, Some(MessageResult::Cancelled)));
+    assert!(app.message(queued).await.unwrap().is_pending());
+    send(&app, id, first, "one".into(), None).await.unwrap();
     assert!(!app.session(id).await.unwrap().dispatch_enabled);
     let mut observer = app.observer().await.unwrap();
     app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
@@ -272,26 +273,33 @@ async fn stop_preserves_pending_without_reviving_claimed_input_or_reactivating_o
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn fork_before_input_keeps_the_source_and_can_continue_independently() {
+async fn editing_forks_before_input_without_copying_or_mutating_the_source() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     let id = root(&app, dir.path()).await;
-    let input = EntryId::new();
-    app.send(id, input, "question".into(), None).await.unwrap();
+    let input = MessageId::new();
+    send(&app, id, input, "question".into(), None)
+        .await
+        .unwrap();
     app.drain(id).await.unwrap();
-    let branch = SessionId::new();
-    app.fork_session(id, branch, crate::ForkPoint::Before { entry_id: input })
+    let original = app.session(id).await.unwrap().session.selected_branch_id;
+    let branch = BranchId::new();
+    let revision = app.session(id).await.unwrap().session.revision;
+    let changed = app.edit(id, input, branch, revision).await.unwrap();
+    assert!(changed.snapshot.messages.is_empty());
+    assert_eq!(changed.draft.unwrap().text(), "question");
+    assert!(matches!(
+        app.message(input).await.unwrap().queue,
+        Some(Delivery::Claimed { .. })
+    ));
+    app.send(branch, MessageId::new(), "new question".into(), None)
         .await
         .unwrap();
-    assert!(app.read_session(branch).await.unwrap().entries.is_empty());
-    assert_eq!(app.read_session(id).await.unwrap().entries.len(), 2);
-    assert!(app.entry(input).await.unwrap().discarded_at.is_none());
-    app.send(branch, EntryId::new(), "new question".into(), None)
-        .await
-        .unwrap();
-    app.drain(branch).await.unwrap();
-    assert_eq!(app.session(id).await.unwrap().usage.input_tokens, 7);
-    assert_eq!(app.session(branch).await.unwrap().usage.input_tokens, 7);
+    app.drain(id).await.unwrap();
+    let revision = app.session(id).await.unwrap().session.revision;
+    app.select_branch(id, original, revision).await.unwrap();
+    assert_eq!(app.read_session(id).await.unwrap().messages.len(), 2);
+    assert_eq!(app.session(id).await.unwrap().usage.input_tokens, 14);
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -304,7 +312,7 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
         .await
         .unwrap();
     observer.recv().await.unwrap();
-    app.send(id, EntryId::new(), "input".into(), None)
+    send(&app, id, MessageId::new(), "input".into(), None)
         .await
         .unwrap();
     app.subscribe(observer.id(), 2, Scope::Session { session_id: id })
@@ -328,7 +336,8 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
             change,
         } = observer.recv().await.unwrap()
         {
-            if matches!(change.as_ref(), Change::Turn { .. }) {
+            if matches!(change.as_ref(), Change::MessageUpsert { message } if message.execution.is_some() && !message.is_running())
+            {
                 assert_eq!(registrations, vec![1, 2]);
                 ended = true;
             }
@@ -345,6 +354,7 @@ async fn store_root(store: &Store, path: &std::path::Path) -> SessionId {
             project_id: project.id,
             parent_id: None,
             root_id: id,
+            selected_branch_id: BranchId::new(),
             name: "root".into(),
             title: None,
             config: ash_agent::AgentConfig::new(ash_core::ModelId::new("p/m"), None, None),
@@ -364,11 +374,12 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     let root = store_root(&store, dir.path()).await;
     let mut child = store.session(root).await.unwrap();
     child.id = SessionId::new();
+    child.selected_branch_id = BranchId::new();
     child.parent_id = Some(root);
     let child_id = child.id;
     store.create_session(child).await.unwrap();
     let independent = SessionId::new();
-    store.copy_session(root, independent, None).await.unwrap();
+    store.copy_session(root, independent).await.unwrap();
     store.close().await.unwrap();
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
@@ -384,13 +395,13 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     .unwrap();
     observer.recv().await.unwrap();
     for id in [root, child_id] {
-        app.send(id, EntryId::new(), "hold".into(), None)
+        send(&app, id, MessageId::new(), "hold".into(), None)
             .await
             .unwrap();
         fake.started.notified().await;
     }
-    let pending = EntryId::new();
-    app.send(child_id, pending, "pending".into(), None)
+    let pending = MessageId::new();
+    send(&app, child_id, pending, "pending".into(), None)
         .await
         .unwrap();
     let view = app.session(root).await.unwrap();
@@ -412,7 +423,7 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
         ));
     }
     assert!(matches!(
-        app.entry(pending).await,
+        app.message(pending).await,
         Err(AshError::App(AppError::NotFound))
     ));
     assert_eq!(app.sessions(None, None).await.unwrap().len(), 1);
@@ -436,12 +447,13 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     store
         .call(|c| {
             assert_eq!(
-                c.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                c.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
                 0
             );
             assert_eq!(
-                c.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))
+                c.query_row("SELECT count(*) FROM message_parts", [], |r| r
+                    .get::<_, i64>(0))
                     .unwrap(),
                 0
             );
@@ -458,97 +470,59 @@ async fn deleting_a_source_keeps_independent_copies_and_delivered_messages_reada
     let store = Store::open(dir.path()).await.unwrap();
     let source = store_root(&store, dir.path()).await;
     let recipient = store_root(&store, dir.path()).await;
-    let input = EntryId::new();
-    store
-        .send(source, input, "source".into(), InputSource::User, None)
-        .await
-        .unwrap();
-    let turn = store.claim(source, Some(input)).await.unwrap();
-    let output = EntryId::new();
-    store
-        .commit(
-            turn.id,
-            output,
-            ash_agent::engine::Commit::Output {
-                items: vec![ash_core::Item::Text("reply".into())],
-            },
-            TurnStats::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    store
-        .finish(turn.id, TurnResult::Cancelled, TurnStats::default())
-        .await
-        .unwrap();
-    let delivered = EntryId::new();
+    let (input, output) = stored_response(&store, source, "source").await;
+    let branch = store.session(recipient).await.unwrap().selected_branch_id;
+    let delivered = MessageId::new();
     store
         .send(
-            recipient,
+            branch,
             delivered,
             "delivered".into(),
-            InputSource::Agent {
-                turn_id: turn.id,
-                entry_id: output,
-                tool_call_id: ash_core::ToolCallId::from_provider("message"),
-            },
-            Some(input),
+            Some(output.reference(None)),
+            Some(store.message(input).await.unwrap().reference(None)),
         )
         .await
         .unwrap();
     let copy = SessionId::new();
-    store.copy_session(source, copy, None).await.unwrap();
+    store.copy_session(source, copy).await.unwrap();
     store.delete_session(source).await.unwrap();
     store.close().await.unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
-    assert_eq!(app.read_session(copy).await.unwrap().entries.len(), 2);
+    assert_eq!(app.read_session(copy).await.unwrap().messages.len(), 2);
     let snapshot = app.read_session(recipient).await.unwrap();
-    assert_eq!(snapshot.entries[0].entry.id, delivered);
-    assert!(snapshot.turns.is_empty());
-    let next_copy = SessionId::new();
-    app.copy_session(recipient, next_copy).await.unwrap();
-    assert_eq!(app.read_session(next_copy).await.unwrap().entries.len(), 1);
+    assert_eq!(snapshot.messages[0].id, delivered);
+    let next = SessionId::new();
+    app.copy_session(recipient, next).await.unwrap();
+    assert_eq!(app.read_session(next).await.unwrap().messages.len(), 1);
     app.shutdown().await.unwrap();
 }
-
 #[tokio::test]
-async fn schema_two_discarded_sessions_migrate_to_archive_without_losing_history() {
+async fn old_schema_is_rejected_without_rewriting_history() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let id = store_root(&store, dir.path()).await;
-    let entry = EntryId::new();
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    let input = MessageId::new();
     store
-        .send(id, entry, "preserved".into(), InputSource::User, None)
+        .send(branch, input, "preserved".into(), None, None)
         .await
         .unwrap();
     store.close().await.unwrap();
     let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
-    database.execute_batch("ALTER TABLE sessions ADD COLUMN discarded INTEGER NOT NULL DEFAULT 0 CHECK(discarded IN (0,1)); UPDATE sessions SET discarded=1; PRAGMA user_version=2;").unwrap();
-    drop(database);
-    let store = Store::open(dir.path()).await.unwrap();
-    assert!(store.session(id).await.unwrap().archived);
-    assert_eq!(store.entries(id).await.unwrap()[0].id, entry);
-    store
-        .call(|c| {
-            assert_eq!(
-                c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                3
-            );
-            assert_eq!(
-                c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                    .get::<_, i64>(
-                    0
-                ))
-                .unwrap(),
-                0
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-    store.delete_session(id).await.unwrap();
-    store.close().await.unwrap();
+    database.execute_batch("PRAGMA user_version=3;").unwrap();
+    assert!(Store::open(dir.path()).await.is_err());
+    assert_eq!(
+        database
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        database
+            .query_row("SELECT id FROM messages", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        input.to_string()
+    );
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -588,23 +562,25 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
     let store = Store::open(dir.path()).await.unwrap();
     assert!(Store::open(dir.path()).await.is_err());
     let id = store_root(&store, dir.path()).await;
-    let input = EntryId::new();
+    let branch = store.session(id).await.unwrap().selected_branch_id;
     store
-        .send(id, input, "input".into(), InputSource::User, None)
+        .send(branch, MessageId::new(), "input".into(), None, None)
         .await
         .unwrap();
-    let turn = store.claim(id, Some(input)).await.unwrap();
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let usage = Usage {
+        input_tokens: 11,
+        ..Default::default()
+    };
     store
-        .commit(
-            turn.id,
-            EntryId::new(),
-            ash_agent::engine::Commit::Output {
-                items: vec![ash_core::Item::Text("confirmed before crash".into())],
-            },
-            TurnStats {
-                input_tokens: 11,
-                ..Default::default()
-            },
+        .confirm(
+            assistant.id,
+            vec![Part::text("confirmed before crash")],
+            usage,
             vec![],
         )
         .await
@@ -612,52 +588,39 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     assert_eq!(
-        store.turn(turn.id).await.unwrap().result,
-        Some(TurnResult::Interrupted)
+        store.message(assistant.id).await.unwrap().result(),
+        Some(&MessageResult::Interrupted)
     );
     assert_eq!(store.usage(id).await.unwrap().input_tokens, 11);
-    assert!(store.pending_head(id).await.unwrap().is_none());
+    assert!(store.pending(branch).await.unwrap().is_empty());
     let revision = store.session(id).await.unwrap().revision;
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     assert_eq!(store.session(id).await.unwrap().revision, revision);
-    let compact = store.claim(id, None).await.unwrap();
-    let entry = EntryId::new();
-    let commit = ash_agent::engine::Commit::Summary {
-        covered_through: ash_core::HistorySeq(2),
+    let compact = store.compact(branch).await.unwrap();
+    let summary = Part::new(PartBody::Summary {
         text: "summary".into(),
+        covered_through: assistant.id,
+    });
+    let usage = Usage {
+        input_tokens: 5,
+        ..Default::default()
     };
     store
-        .commit(
-            compact.id,
-            entry,
-            commit.clone(),
-            TurnStats {
-                input_tokens: 5,
-                ..Default::default()
-            },
-            vec![],
-        )
+        .confirm(compact.id, vec![summary], usage, vec![])
         .await
         .unwrap();
-    assert!(store.turn(compact.id).await.unwrap().result.is_some());
     store
-        .commit(
+        .finish(
             compact.id,
-            entry,
-            commit,
-            TurnStats {
-                input_tokens: 5,
-                ..Default::default()
-            },
-            vec![],
+            MessageResult::Stopped(StopReason::EndTurn),
+            usage,
         )
         .await
         .unwrap();
     assert_eq!(store.usage(id).await.unwrap().input_tokens, 16);
     store.close().await.unwrap();
 }
-
 struct Collaborative {
     parent: std::sync::Mutex<Option<SessionId>>,
     calls: AtomicUsize,
@@ -760,7 +723,7 @@ async fn removing_a_child_agent_permanently_deletes_it_before_the_tool_returns()
     });
     let app = open(dir.path(), fake).await;
     let id = root(&app, dir.path()).await;
-    app.send(id, EntryId::new(), "remove child".into(), None)
+    send(&app, id, MessageId::new(), "remove child".into(), None)
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), app.drain(id))
@@ -769,7 +732,10 @@ async fn removing_a_child_agent_permanently_deletes_it_before_the_tool_returns()
         .unwrap();
     let snapshot = app.read_session(id).await.unwrap();
     assert_eq!(snapshot.sessions.len(), 2);
-    assert!(snapshot.entries.iter().any(|entry| matches!(&entry.entry.body, EntryBody::Output { items, .. } if items.iter().any(|item| matches!(item, ash_core::Item::Text(text) if text == "child removed")))));
+    assert!(snapshot.messages.iter().any(|message| message
+        .parts
+        .iter()
+        .any(|p| matches!(&p.body, PartBody::Text{text} if text=="child removed"))));
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -785,56 +751,36 @@ async fn child_wait_consumes_durable_replies_in_the_confirmed_tool_output() {
     app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
         .await
         .unwrap();
-    app.send(id, EntryId::new(), "collaborate".into(), None)
+    send(&app, id, MessageId::new(), "collaborate".into(), None)
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), app.drain(id))
         .await
         .unwrap()
         .unwrap();
-    let entries = app.read_session(id).await.unwrap();
-    let communication: Vec<_> = entries
-        .entries
+    let snapshot = app.read_session(id).await.unwrap();
+    let communication: Vec<_> = snapshot
+        .messages
         .iter()
-        .filter(|e| {
-            matches!(
-                e.entry.body,
-                EntryBody::Input {
-                    source: InputSource::Agent { .. },
-                    ..
-                }
-            )
-        })
+        .filter(|m| m.source.is_some())
         .collect();
     assert_eq!(communication.len(), 4);
-    assert!(entries.entries.iter().any(|entry| matches!(
-        &entry.entry.body,
-        EntryBody::Input {
-            processing: InputProcessing::ConsumedBy { .. },
-            ..
-        }
-    )));
+    assert!(communication
+        .iter()
+        .any(|m| matches!(m.queue, Some(Delivery::Consumed { .. }))));
     assert_eq!(app.session(id).await.unwrap().queued, 0);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 7);
     let sessions = app.sessions(None, Some(id)).await.unwrap();
     assert_eq!(sessions.len(), 3);
-    assert!(sessions.iter().all(|s| s.active_turn.is_none()));
+    assert!(sessions.iter().all(|s| s.active_message_id.is_none()));
     app.release_observer(observer.id()).await.unwrap();
     let mut delivered = std::collections::HashSet::new();
     let mut members = std::collections::HashSet::new();
     while let Some(event) = observer.recv().await {
         if let Observed::Change { change, .. } = event {
             match change.as_ref() {
-                Change::Entry { view }
-                    if matches!(
-                        view.entry.body,
-                        EntryBody::Input {
-                            source: InputSource::Agent { .. },
-                            ..
-                        }
-                    ) =>
-                {
-                    delivered.insert(view.entry.id);
+                Change::MessageUpsert { message } if message.source.is_some() => {
+                    delivered.insert(message.id);
                 }
                 Change::Session { view } => {
                     members.insert(view.session.id);
@@ -873,16 +819,13 @@ async fn failed_setup_is_a_terminal_claim_and_does_not_requeue() {
     };
     let app = App::open(config, models(fake.clone())).await.unwrap();
     let id = root(&app, dir.path()).await;
-    let input = EntryId::new();
-    app.send(id, input, "input".into(), None).await.unwrap();
+    let input = MessageId::new();
+    send(&app, id, input, "input".into(), None).await.unwrap();
     app.drain(id).await.unwrap();
     let view = app.session(id).await.unwrap();
-    assert!(matches!(
-        view.last_turn.unwrap().result,
-        Some(TurnResult::Failed(_))
-    ));
+    assert!(matches!(view.last_result, Some(MessageResult::Failed(_))));
     assert_eq!(view.queued, 0);
-    assert!(!app.entry(input).await.unwrap().is_pending());
+    assert!(!app.message(input).await.unwrap().is_pending());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     app.shutdown().await.unwrap();
 }
@@ -908,23 +851,23 @@ async fn an_initializing_mcp_is_cancellable_and_pending_input_survives_stop() {
     let fake = Fake::new(false);
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
-    let input = EntryId::new();
-    app.send(id, input, "first".into(), None).await.unwrap();
+    let input = MessageId::new();
+    send(&app, id, input, "first".into(), None).await.unwrap();
     let (_signal, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
         .unwrap();
-    let active = app.session(id).await.unwrap().active_turn.unwrap();
-    app.cancel(id, active.id).await.unwrap();
+    let active = app.session(id).await.unwrap().active_message_id.unwrap();
+    app.cancel(id, active).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), app.drain(id))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        app.session(id).await.unwrap().last_turn.unwrap().result,
-        Some(TurnResult::Cancelled)
+        app.session(id).await.unwrap().last_result,
+        Some(MessageResult::Cancelled)
     );
-    app.send(id, EntryId::new(), "prepare again".into(), None)
+    send(&app, id, MessageId::new(), "prepare again".into(), None)
         .await
         .unwrap();
     let (_second_signal, _) =
@@ -932,17 +875,17 @@ async fn an_initializing_mcp_is_cancellable_and_pending_input_survives_stop() {
             .await
             .unwrap()
             .unwrap();
-    let queued = EntryId::new();
-    app.send(id, queued, "later".into(), None).await.unwrap();
+    let queued = MessageId::new();
+    send(&app, id, queued, "later".into(), None).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), app.stop(id))
         .await
         .unwrap()
         .unwrap();
     let view = app.session(id).await.unwrap();
-    assert_eq!(view.last_turn.unwrap().result, Some(TurnResult::Cancelled));
+    assert_eq!(view.last_result, Some(MessageResult::Cancelled));
     assert_eq!(view.queued, 1);
-    assert!(app.entry(queued).await.unwrap().is_pending());
-    assert!(!app.entry(input).await.unwrap().is_pending());
+    assert!(app.message(queued).await.unwrap().is_pending());
+    assert!(!app.message(input).await.unwrap().is_pending());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     app.shutdown().await.unwrap();
 }
@@ -956,7 +899,7 @@ async fn an_observer_retains_changes_without_blocking_execution() {
         .await
         .unwrap();
     for _ in 0..40 {
-        app.send(id, EntryId::new(), "input".into(), None)
+        send(&app, id, MessageId::new(), "input".into(), None)
             .await
             .unwrap();
         app.drain(id).await.unwrap();
@@ -973,152 +916,92 @@ async fn an_observer_retains_changes_without_blocking_execution() {
 
 #[tokio::test]
 async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
-    use ash_agent::engine::Commit;
-    use ash_core::{HistorySeq, Item, StopReason};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let session = store_root(&store, dir.path()).await;
-    let mut turns = Vec::new();
-    for text in ["first", "retained", "latest"] {
-        let input = EntryId::new();
-        store
-            .send(session, input, text.into(), InputSource::User, None)
-            .await
-            .unwrap();
-        let turn = store.claim(session, Some(input)).await.unwrap();
-        store
-            .commit(
-                turn.id,
-                EntryId::new(),
-                Commit::Output {
-                    items: vec![Item::Text(format!("answer {text}"))],
-                },
-                TurnStats::default(),
-                vec![],
-            )
-            .await
-            .unwrap();
-        store
-            .finish(
-                turn.id,
-                TurnResult::Stopped(StopReason::EndTurn),
-                TurnStats::default(),
-            )
-            .await
-            .unwrap();
-        turns.push(turn);
-    }
-    let compact = store.claim(session, None).await.unwrap();
-    store
-        .commit(
-            compact.id,
-            EntryId::new(),
-            Commit::Summary {
-                covered_through: HistorySeq(2),
-                text: "first summary".into(),
-            },
-            TurnStats::default(),
-            vec![],
-        )
+    let id = store_root(&store, dir.path()).await;
+    let (_, first) = stored_response(&store, id, "first").await;
+    let (_, retained) = stored_response(&store, id, "retained").await;
+    stored_response(&store, id, "latest").await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    summary(&store, branch, first.id, "first summary").await;
+    let context = crate::context::load(&store, branch, None, "p/m", "openai", "m")
         .await
         .unwrap();
-    let context = crate::context::load(&store, session, None).await.unwrap();
     assert_eq!(context.model.summary(), Some("first summary"));
     assert_eq!(
         context
             .model
             .history()
             .iter()
-            .map(|(input, _)| input.text())
+            .map(|(i, _)| i.text())
             .collect::<Vec<_>>(),
         vec!["retained", "latest"]
     );
     let plan = context.compaction.unwrap();
-    assert_eq!(plan.covered_through, HistorySeq(4));
+    assert_eq!(plan.covered_through, retained.id);
     assert_eq!(plan.prefix.summary(), Some("first summary"));
     assert_eq!(plan.retained.history()[0].0.text(), "latest");
-    let second = store.claim(session, None).await.unwrap();
-    store
-        .commit(
-            second.id,
-            EntryId::new(),
-            Commit::Summary {
-                covered_through: plan.covered_through,
-                text: "second summary".into(),
-            },
-            TurnStats::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    let context = crate::context::load(&store, session, None).await.unwrap();
-    assert_eq!(context.model.summary(), Some("second summary"));
-    assert_eq!(context.model.history()[0].0.text(), "latest");
-    let latest = store
-        .entries(session)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|e| e.turn_id() == Some(turns[2].id) && matches!(e.body, EntryBody::Input { .. }))
-        .unwrap();
-    let branch = SessionId::new();
-    store
-        .copy_session(
-            session,
-            branch,
-            Some(crate::ForkPoint::Before {
-                entry_id: latest.id,
-            }),
-        )
-        .await
-        .unwrap();
-    let context = crate::context::load(&store, branch, None).await.unwrap();
-    assert_eq!(context.model.summary(), None);
-    assert_eq!(context.model.history().len(), 2);
+    summary(&store, branch, plan.covered_through, "second summary").await;
     assert_eq!(
-        crate::context::load(&store, session, None)
+        crate::context::load(&store, branch, None, "p/m", "openai", "m")
             .await
             .unwrap()
             .model
             .summary(),
         Some("second summary")
     );
+    let fork = BranchId::new();
+    store
+        .fork(
+            id,
+            fork,
+            Some(retained.id),
+            store.session(id).await.unwrap().revision,
+        )
+        .await
+        .unwrap();
+    let context = crate::context::load(&store, fork, None, "p/m", "openai", "m")
+        .await
+        .unwrap();
+    assert_eq!(context.model.summary(), None);
+    assert_eq!(context.model.history().len(), 2);
     store.close().await.unwrap();
 }
-
 #[tokio::test]
 async fn rejected_output_rolls_back_usage_and_history() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let session = store_root(&store, dir.path()).await;
-    let input = EntryId::new();
+    let id = store_root(&store, dir.path()).await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
     store
-        .send(session, input, "input".into(), InputSource::User, None)
+        .send(branch, MessageId::new(), "input".into(), None, None)
         .await
         .unwrap();
-    let turn = store.claim(session, Some(input)).await.unwrap();
-    let output = EntryId::new();
-    let invalid = ash_core::Item::ToolCall(ash_core::ToolCall {
-        id: ash_core::ToolCallId::new(),
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let part = Part::new(PartBody::Tool {
+        call_id: ash_core::ToolCallId::new(),
         name: "wait_agent".into(),
-        arguments: serde_json::json!({}),
-        result: Ok(ash_core::ToolOutput {
-            messages: vec![ash_core::ReceivedInput {
-                entry_id: EntryId::new(),
-                session_id: SessionId::new(),
-                input: "forged".into(),
-            }],
-            ..Default::default()
-        }),
+        progress: ToolProgress::Finished {
+            input: serde_json::json!({}),
+            result: Ok(ash_core::ToolOutput {
+                messages: vec![ash_core::ReceivedInput {
+                    message_id: MessageId::new(),
+                    session_id: SessionId::new(),
+                    input: "forged".into(),
+                }],
+                ..Default::default()
+            }),
+        },
     });
     assert!(store
-        .commit(
-            turn.id,
-            output,
-            ash_agent::engine::Commit::Output {
-                items: vec![invalid]
-            },
-            TurnStats {
+        .confirm(
+            assistant.id,
+            vec![part],
+            Usage {
                 input_tokens: 50,
                 ..Default::default()
             },
@@ -1126,65 +1009,22 @@ async fn rejected_output_rolls_back_usage_and_history() {
         )
         .await
         .is_err());
-    assert!(store.entry(output).await.is_err());
-    assert_eq!(store.usage(session).await.unwrap(), TurnStats::default());
-    assert_eq!(store.entries(session).await.unwrap().len(), 1);
+    assert!(store.message(assistant.id).await.unwrap().parts.is_empty());
+    assert_eq!(store.usage(id).await.unwrap(), Usage::default());
     store.close().await.unwrap();
 }
 
-async fn stored_turn(store: &Store, session: SessionId, text: &str) -> (EntryId, EntryId) {
-    let input = EntryId::new();
-    let output = EntryId::new();
-    store
-        .send(session, input, text.into(), InputSource::User, None)
-        .await
-        .unwrap();
-    let turn = store.claim(session, Some(input)).await.unwrap();
-    let usage = TurnStats {
-        input_tokens: 7,
-        output_tokens: 3,
-        ..Default::default()
-    };
-    store
-        .commit(
-            turn.id,
-            output,
-            ash_agent::engine::Commit::Output {
-                items: vec![ash_core::Item::Text(format!("answer {text}"))],
-            },
-            usage,
-            vec![],
-        )
-        .await
-        .unwrap();
-    store
-        .finish(turn.id, TurnResult::Stopped(StopReason::EndTurn), usage)
-        .await
-        .unwrap();
-    (input, output)
-}
 #[tokio::test]
 async fn copy_preserves_all_facts_and_independent_identity_beyond_old_limits() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let source = store_root(&store, dir.path()).await;
+    let mut coverage = None;
     for _ in 0..260 {
-        stored_turn(&store, source, "history").await;
+        coverage = Some(stored_response(&store, source, "history").await.1.id);
     }
-    let compact = store.claim(source, None).await.unwrap();
-    store
-        .commit(
-            compact.id,
-            EntryId::new(),
-            ash_agent::engine::Commit::Summary {
-                text: "summary".into(),
-                covered_through: ash_core::HistorySeq(400),
-            },
-            TurnStats::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
+    let branch = store.session(source).await.unwrap().selected_branch_id;
+    summary(&store, branch, coverage.unwrap(), "summary").await;
     let attachment = ash_core::Input {
         content: vec![
             ash_core::Content::Text("pending".into()),
@@ -1196,165 +1036,115 @@ async fn copy_preserves_all_facts_and_independent_identity_beyond_old_limits() {
     };
     for _ in 0..60 {
         store
-            .send(
-                source,
-                EntryId::new(),
-                attachment.clone(),
-                InputSource::User,
-                None,
-            )
+            .send(branch, MessageId::new(), attachment.clone(), None, None)
             .await
             .unwrap();
     }
-    let withdrawn = EntryId::new();
+    let withdrawn = MessageId::new();
     store
-        .send(
-            source,
-            withdrawn,
-            "withdrawn".into(),
-            InputSource::User,
-            None,
-        )
+        .send(branch, withdrawn, "withdrawn".into(), None, None)
         .await
         .unwrap();
     store.withdraw(source, withdrawn).await.unwrap();
-    let mut source_view = store.session(source).await.unwrap();
-    source_view.archived = true;
+    let mut view = store.session(source).await.unwrap();
+    view.archived = true;
     store
-        .update_session(source_view.clone(), source_view.revision)
+        .update_session(view.clone(), view.revision)
         .await
         .unwrap();
     let destination = SessionId::new();
-    store.copy_session(source, destination, None).await.unwrap();
-    let original = store.entries(source).await.unwrap();
-    let copied = store.entries(destination).await.unwrap();
-    assert_eq!(copied.len(), 582);
-    assert_eq!(original.len(), copied.len());
+    store.copy_session(source, destination).await.unwrap();
+    let copied_branch = store.session(destination).await.unwrap().selected_branch_id;
+    let original = store.history(branch).await.unwrap();
+    let copied = store.history(copied_branch).await.unwrap();
+    assert_eq!(copied.len(), 521);
+    assert_eq!(copied.len(), original.len());
     assert!(copied
         .iter()
-        .all(|e| e.session_id == destination && !original.iter().any(|o| o.id == e.id)));
-    assert_eq!(store.turns(destination).await.unwrap().len(), 261);
-    assert_eq!(store.queued_count(destination).await.unwrap(), 60);
-    assert!(copied
-        .iter()
-        .filter(|e| e.is_pending())
-        .all(|e| matches!(&e.body,EntryBody::Input {input,..} if input==&attachment)));
-    assert_eq!(
-        copied.iter().filter(|e| e.discarded_at.is_some()).count(),
-        1
-    );
+        .all(|m| m.session_id == destination && !original.iter().any(|o| o.id == m.id)));
+    let pending = store.pending(copied_branch).await.unwrap();
+    assert_eq!(pending.len(), 60);
+    assert!(pending.iter().all(|m| m.input_content() == attachment));
     assert_eq!(
         store.usage(source).await.unwrap(),
         store.usage(destination).await.unwrap()
     );
-    let destination_view = store.session(destination).await.unwrap();
-    assert!(!destination_view.archived);
-    assert_eq!(destination_view.root_id, destination);
-    assert_eq!(destination_view.parent_id, None);
+    let copied_view = store.session(destination).await.unwrap();
+    assert!(!copied_view.archived);
+    assert_eq!(copied_view.parent_id, None);
+    assert_eq!(copied_view.root_id, destination);
     assert_eq!(
-        destination_view.origin,
-        Some(crate::Origin {
-            session_id: source,
-            point: None
-        })
+        copied_view.origin,
+        Some(crate::Origin { session_id: source })
     );
-    assert!(store.session(source).await.unwrap().archived);
-    let mut additional = Vec::new();
     for i in 0..205 {
         let directory = dir.path().join(format!("project-{i}"));
         std::fs::create_dir(&directory).unwrap();
         store.register_project(directory, None).await.unwrap();
-        let mut session = destination_view.clone();
-        session.id = SessionId::new();
-        session.root_id = session.id;
-        session.origin = None;
-        additional.push(session.id);
-        store.create_session(session).await.unwrap();
+        let mut value = copied_view.clone();
+        value.id = SessionId::new();
+        value.root_id = value.id;
+        value.selected_branch_id = BranchId::new();
+        value.origin = None;
+        store.create_session(value).await.unwrap();
     }
     store.close().await.unwrap();
     let fake = Fake::new(false);
     let app = open(dir.path(), fake.clone()).await;
     assert_eq!(app.projects().await.unwrap().len(), 206);
     assert_eq!(
-        app.sessions(Some(source_view.project_id), None)
+        app.sessions(Some(view.project_id), None)
             .await
             .unwrap()
             .len(),
         207
     );
-    let snapshot = app.read_session(source).await.unwrap();
-    assert_eq!(snapshot.entries.len(), 582);
-    assert_eq!(snapshot.turns.len(), 261);
-    let mut observer = app.observer().await.unwrap();
-    for (i, id) in additional.iter().take(20).enumerate() {
-        app.subscribe(
-            observer.id(),
-            i as u64 + 1,
-            Scope::Session { session_id: *id },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            observer.recv().await,
-            Some(Observed::Snapshot { .. })
-        ));
-    }
+    assert_eq!(app.read_session(source).await.unwrap().messages.len(), 581);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn fork_boundaries_truncate_only_partial_turns_and_preserve_the_source_tail() {
+async fn fork_cursors_share_whole_messages_and_preserve_the_source_tail() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let source = store_root(&store, dir.path()).await;
-    let (first, output) = stored_turn(&store, source, "first").await;
-    stored_turn(&store, source, "tail").await;
-    let pending = EntryId::new();
+    let (input, output) = stored_response(&store, source, "first").await;
+    stored_response(&store, source, "tail").await;
+    let original = store.session(source).await.unwrap().selected_branch_id;
+    let pending = MessageId::new();
     store
-        .send(
-            source,
-            pending,
-            "future pending".into(),
-            InputSource::User,
-            None,
-        )
+        .send(original, pending, "future".into(), None, None)
         .await
         .unwrap();
-    for (point, count, truncated) in [
-        (crate::ForkPoint::Before { entry_id: first }, 0, false),
-        (crate::ForkPoint::Through { entry_id: first }, 1, true),
-        (crate::ForkPoint::Before { entry_id: output }, 1, true),
-        (crate::ForkPoint::Through { entry_id: output }, 2, false),
-    ] {
-        let destination = SessionId::new();
+    for (after, count) in [(None, 0), (Some(input), 1), (Some(output.id), 2)] {
         store
-            .copy_session(source, destination, Some(point))
+            .select_branch(
+                source,
+                original,
+                store.session(source).await.unwrap().revision,
+            )
             .await
             .unwrap();
-        assert_eq!(store.entries(destination).await.unwrap().len(), count);
-        assert_eq!(store.queued_count(destination).await.unwrap(), 0);
-        let turns = store.turns(destination).await.unwrap();
-        if count > 0 {
-            assert_eq!(turns[0].result == Some(TurnResult::Truncated), truncated);
-            assert_eq!(
-                turns[0].confirmed_usage.input_tokens,
-                if truncated { 0 } else { 7 }
-            );
-        }
-        let (new_input, _) = stored_turn(&store, destination, "independent").await;
-        assert_eq!(
-            store
-                .entry(new_input)
-                .await
-                .unwrap()
-                .history_seq()
-                .unwrap()
-                .0,
-            count as u64 + 1
-        );
+        let branch = BranchId::new();
+        store
+            .fork(
+                source,
+                branch,
+                after,
+                store.session(source).await.unwrap().revision,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.history(branch).await.unwrap().len(), count);
+        assert!(store.pending(branch).await.unwrap().is_empty());
+        stored_response(&store, source, "independent").await;
     }
-    assert_eq!(store.entries(source).await.unwrap().len(), 5);
-    assert!(store.entry(pending).await.unwrap().is_pending());
+    assert_eq!(store.history(original).await.unwrap().len(), 4);
+    assert!(store.message(pending).await.unwrap().is_pending());
+    assert_eq!(
+        store.message(output.id).await.unwrap().result(),
+        Some(&MessageResult::Stopped(StopReason::EndTurn))
+    );
     store.close().await.unwrap();
 }
 #[tokio::test]
@@ -1362,144 +1152,117 @@ async fn copy_is_idempotent_after_source_changes_and_rolls_back_mid_transaction(
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let source = store_root(&store, dir.path()).await;
-    stored_turn(&store, source, "original").await;
+    stored_response(&store, source, "original").await;
     let destination = SessionId::new();
-    store.copy_session(source, destination, None).await.unwrap();
-    let first = store.entries(destination).await.unwrap();
-    stored_turn(&store, source, "appended").await;
-    store.copy_session(source, destination, None).await.unwrap();
-    assert_eq!(store.entries(destination).await.unwrap(), first);
+    store.copy_session(source, destination).await.unwrap();
+    let branch = store.session(destination).await.unwrap().selected_branch_id;
+    let first = store.history(branch).await.unwrap();
+    stored_response(&store, source, "appended").await;
+    store.copy_session(source, destination).await.unwrap();
+    assert_eq!(store.history(branch).await.unwrap(), first);
     assert!(matches!(
-        store.copy_session(destination, destination, None).await,
+        store.copy_session(destination, destination).await,
         Err(AshError::App(AppError::Conflict))
     ));
     let failed = SessionId::new();
-    store.call(move |c| {c.execute_batch(&format!("CREATE TRIGGER fail_copy BEFORE INSERT ON entries WHEN NEW.session_id='{failed}' AND NEW.history_seq=2 BEGIN SELECT RAISE(ABORT,'copy fixture'); END;")).map_err(|e|AshError::Storage(e.to_string()))}).await.unwrap();
-    assert!(store.copy_session(source, failed, None).await.is_err());
-    assert!(matches!(
-        store.session(failed).await,
-        Err(AshError::App(AppError::NotFound))
-    ));
-    assert!(store.turns(failed).await.unwrap().is_empty());
-    assert_eq!(store.entries(source).await.unwrap().len(), 4);
+    store.call(move|c|{c.execute_batch(&format!("CREATE TRIGGER fail_copy BEFORE INSERT ON messages WHEN NEW.session_id='{failed}' AND NEW.depth=1 BEGIN SELECT RAISE(ABORT,'copy fixture'); END;")).map_err(|e|AshError::Storage(e.to_string()))}).await.unwrap();
+    assert!(store.copy_session(source, failed).await.is_err());
+    assert!(store.session(failed).await.is_err());
+    assert_eq!(
+        store
+            .history(store.session(source).await.unwrap().selected_branch_id)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
     store.close().await.unwrap();
 }
 #[tokio::test]
 async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs() {
-    use ash_core::{Item, ReceivedInput, ToolCall, ToolCallId, ToolOutput};
+    use ash_core::{ReceivedInput, ToolCallId, ToolOutput};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let source = store_root(&store, dir.path()).await;
-    let trigger = EntryId::new();
+    let branch = store.session(source).await.unwrap().selected_branch_id;
+    let trigger = MessageId::new();
     store
-        .send(source, trigger, "trigger".into(), InputSource::User, None)
+        .send(branch, trigger, "trigger".into(), None, None)
         .await
         .unwrap();
-    let turn = store.claim(source, Some(trigger)).await.unwrap();
-    let output = EntryId::new();
-    let received = EntryId::new();
-    let call = ToolCallId::new();
-    let message: ash_core::Input = "message".into();
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut part = Part::new(PartBody::Tool {
+        call_id: ToolCallId::new(),
+        name: "wait_agent".into(),
+        progress: ToolProgress::Running {
+            input: serde_json::json!({}),
+        },
+    });
+    let received = MessageId::new();
+    let input: ash_core::Input = "message".into();
     store
         .send(
-            source,
+            branch,
             received,
-            message.clone(),
-            InputSource::Agent {
-                turn_id: turn.id,
-                entry_id: output,
-                tool_call_id: call.clone(),
-            },
-            Some(trigger),
+            input.clone(),
+            Some(assistant.reference(Some(part.id))),
+            Some(store.message(trigger).await.unwrap().reference(None)),
+        )
+        .await
+        .unwrap();
+    if let PartBody::Tool { progress, .. } = &mut part.body {
+        *progress = ToolProgress::Finished {
+            input: serde_json::json!({"literal":trigger.to_string()}),
+            result: Ok(ToolOutput {
+                text: trigger.to_string(),
+                messages: vec![ReceivedInput {
+                    message_id: received,
+                    session_id: source,
+                    input,
+                }],
+                ..Default::default()
+            }),
+        };
+    }
+    store
+        .confirm(
+            assistant.id,
+            vec![part.clone()],
+            Usage::default(),
+            vec![(received, part.id)],
         )
         .await
         .unwrap();
     store
-        .commit(
-            turn.id,
-            output,
-            ash_agent::engine::Commit::Output {
-                items: vec![Item::ToolCall(ToolCall {
-                    id: call.clone(),
-                    name: "wait_agent".into(),
-                    arguments: serde_json::json!({"literal":trigger.to_string()}),
-                    result: Ok(ToolOutput {
-                        text: trigger.to_string(),
-                        messages: vec![ReceivedInput {
-                            entry_id: received,
-                            session_id: source,
-                            input: message,
-                        }],
-                        ..Default::default()
-                    }),
-                })],
-            },
-            TurnStats::default(),
-            vec![(received, call.clone())],
-        )
-        .await
-        .unwrap();
-    store
-        .finish(turn.id, TurnResult::Yielded, TurnStats::default())
+        .finish(assistant.id, MessageResult::Yielded, Usage::default())
         .await
         .unwrap();
     let destination = SessionId::new();
-    store.copy_session(source, destination, None).await.unwrap();
-    let entries = store.entries(destination).await.unwrap();
-    let copied_trigger = entries
-        .iter()
-        .find(|e| {
-            matches!(
-                e.body,
-                EntryBody::Input {
-                    source: InputSource::User,
-                    ..
-                }
-            )
-        })
-        .unwrap();
-    let copied_output = entries
-        .iter()
-        .find(|e| matches!(e.body, EntryBody::Output { .. }))
-        .unwrap();
-    let copied_received = entries
-        .iter()
-        .find(|e| {
-            matches!(
-                e.body,
-                EntryBody::Input {
-                    source: InputSource::Agent { .. },
-                    ..
-                }
-            )
-        })
-        .unwrap();
-    let turn_id = copied_output.turn_id().unwrap();
-    assert_ne!(turn_id, turn.id);
-    assert!(
-        matches!(&copied_received.body,EntryBody::Input {source:InputSource::Agent {turn_id:sender,entry_id,..},in_reply_to:Some(reply),processing:InputProcessing::ConsumedBy {entry_id:consumer,..},..} if *sender==turn_id && *entry_id==copied_output.id && *reply==copied_trigger.id && *consumer==copied_output.id)
+    store.copy_session(source, destination).await.unwrap();
+    let copied_branch = store.session(destination).await.unwrap().selected_branch_id;
+    let history = store.history(copied_branch).await.unwrap();
+    let output = &history[1];
+    let communication = store.communications(destination).await.unwrap();
+    let received = &communication[0];
+    assert_ne!(output.id, assistant.id);
+    assert_eq!(received.source.as_ref().unwrap().message_id, output.id);
+    assert_eq!(
+        received.reply_to.as_ref().unwrap().message_id,
+        history[0].id
     );
-    if let EntryBody::Output { items, .. } = &copied_output.body {
-        if let Item::ToolCall(tool) = &items[0] {
-            assert_eq!(tool.arguments["literal"], trigger.to_string());
-            let result = tool.result.as_ref().unwrap();
-            assert_eq!(result.text, trigger.to_string());
-            assert_eq!(result.messages[0].entry_id, copied_received.id);
-            assert_eq!(result.messages[0].session_id, destination);
-        } else {
-            panic!("missing tool")
-        }
-    }
-    let fork = SessionId::new();
-    store
-        .copy_session(
-            source,
-            fork,
-            Some(crate::ForkPoint::Through { entry_id: output }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(store.entries(fork).await.unwrap().len(), 3);
+    assert!(
+        matches!(&received.queue,Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==Some(output.parts[0].id))
+    );
+    let call = output.parts[0].tool_call().unwrap();
+    assert_eq!(call.arguments["literal"], trigger.to_string());
+    let result = call.result.unwrap();
+    assert_eq!(result.text, trigger.to_string());
+    assert_eq!(result.messages[0].message_id, received.id);
+    assert_eq!(result.messages[0].session_id, destination);
     store.close().await.unwrap();
 }
 #[tokio::test]
@@ -1508,7 +1271,7 @@ async fn copied_pending_is_idle_and_marks_restore_without_running_it() {
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
     let source = root(&app, dir.path()).await;
-    app.send(source, EntryId::new(), "hold".into(), None)
+    send(&app, source, MessageId::new(), "hold".into(), None)
         .await
         .unwrap();
     fake.started.notified().await;
@@ -1516,7 +1279,7 @@ async fn copied_pending_is_idle_and_marks_restore_without_running_it() {
         app.copy_session(source, SessionId::new()).await,
         Err(AshError::App(AppError::Busy))
     ));
-    app.send(source, EntryId::new(), "pending".into(), None)
+    send(&app, source, MessageId::new(), "pending".into(), None)
         .await
         .unwrap();
     app.stop(source).await.unwrap();
@@ -1544,11 +1307,16 @@ async fn saving_models_updates_the_live_catalog_and_preserves_an_active_turn() {
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
     let session = root(&app, dir.path()).await;
-    app.send(session, EntryId::new(), "hold".into(), None)
+    send(&app, session, MessageId::new(), "hold".into(), None)
         .await
         .unwrap();
     fake.started.notified().await;
-    let active = app.session(session).await.unwrap().active_turn.unwrap().id;
+    let active = app
+        .session(session)
+        .await
+        .unwrap()
+        .active_message_id
+        .unwrap();
     let config = serde_json::from_value(serde_json::json!({"providers":{"new":{"api_key":"test","models":{"model":{"protocol":"openai","name":"New model","context_window":32000}}}}})).unwrap();
     app.save_model_configuration(config).await.unwrap();
     let catalog = app.models(None).await.unwrap();
@@ -1556,7 +1324,11 @@ async fn saving_models_updates_the_live_catalog_and_preserves_an_active_turn() {
     assert_eq!(catalog.choices.len(), 1);
     assert_eq!(catalog.choices[0].name, "New model");
     assert_eq!(
-        app.session(session).await.unwrap().active_turn.unwrap().id,
+        app.session(session)
+            .await
+            .unwrap()
+            .active_message_id
+            .unwrap(),
         active
     );
     let next = root(&app, dir.path()).await;
@@ -1600,7 +1372,7 @@ async fn reloading_skills_and_toggling_extensions_refreshes_the_next_turn() {
     .await
     .unwrap();
     let session = root(&app, dir.path()).await;
-    let send = || app.send(session, EntryId::new(), "check skills".into(), None);
+    let send = || send(&app, session, MessageId::new(), "check skills".into(), None);
     send().await.unwrap();
     app.drain(session).await.unwrap();
     let skill_dir = dir.path().join(".agents/skills/hot-reload-fixture");
@@ -1623,5 +1395,373 @@ async fn reloading_skills_and_toggling_extensions_refreshes_the_next_turn() {
         assert!(systems[1].contains("hot-reload-fixture"));
         assert!(!systems[2].contains("hot-reload-fixture"));
     }
+    app.shutdown().await.unwrap();
+}
+
+async fn send(
+    app: &App,
+    session: SessionId,
+    id: MessageId,
+    input: ash_core::Input,
+    reply: Option<MessageId>,
+) -> Result<(), AshError> {
+    let branch = app.session(session).await?.session.selected_branch_id;
+    app.send(branch, id, input, reply).await.map(|_| ())
+}
+async fn stored_response(
+    store: &Store,
+    session: SessionId,
+    text: &str,
+) -> (MessageId, Arc<Message>) {
+    let branch = store.session(session).await.unwrap().selected_branch_id;
+    let input = MessageId::new();
+    store
+        .send(branch, input, text.into(), None, None)
+        .await
+        .unwrap();
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let usage = Usage {
+        input_tokens: 7,
+        output_tokens: 3,
+        ..Default::default()
+    };
+    store
+        .confirm(
+            assistant.id,
+            vec![Part::text(format!("answer {text}"))],
+            usage,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let assistant = store
+        .finish(
+            assistant.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            usage,
+        )
+        .await
+        .unwrap();
+    (input, assistant)
+}
+async fn summary(store: &Store, branch: BranchId, covered_through: MessageId, text: &str) {
+    let message = store.compact(branch).await.unwrap();
+    store
+        .confirm(
+            message.id,
+            vec![Part::new(PartBody::Summary {
+                text: text.into(),
+                covered_through,
+            })],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    store
+        .finish(
+            message.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn switching_an_active_branch_joins_cancellation_and_keeps_the_original_queue_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(true);
+    let app = open(dir.path(), fake.clone()).await;
+    let id = root(&app, dir.path()).await;
+    let first = MessageId::new();
+    send(&app, id, first, "first".into(), None).await.unwrap();
+    fake.started.notified().await;
+    let original = app.session(id).await.unwrap().session.selected_branch_id;
+    let queued = MessageId::new();
+    send(&app, id, queued, "queued".into(), None).await.unwrap();
+    let before = app.session(id).await.unwrap();
+    let active = before.active_message_id.unwrap();
+    assert!(matches!(
+        app.fork(
+            id,
+            BranchId::new(),
+            Some(first),
+            before.session.revision + 1
+        )
+        .await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    assert_eq!(
+        app.session(id).await.unwrap().active_message_id,
+        Some(active)
+    );
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+        .await
+        .unwrap();
+    observer.recv().await.unwrap();
+    let branch = BranchId::new();
+    let changed = app
+        .fork(id, branch, Some(active), before.session.revision)
+        .await
+        .unwrap();
+    assert_eq!(changed.snapshot.branches.len(), 2);
+    assert_eq!(changed.snapshot.messages.len(), 2);
+    assert_eq!(app.session(id).await.unwrap().active_message_id, None);
+    assert_eq!(
+        app.message(active).await.unwrap().result(),
+        Some(&MessageResult::Cancelled)
+    );
+    assert!(app.message(queued).await.unwrap().is_pending());
+    let mut switched = false;
+    while let Some(event) = observer.recv().await {
+        if let Observed::Snapshot { snapshot, .. } = event {
+            assert_eq!(
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.session.id == id)
+                    .unwrap()
+                    .session
+                    .selected_branch_id,
+                branch
+            );
+            switched = true;
+            break;
+        }
+    }
+    assert!(switched);
+    app.select_branch(
+        id,
+        original,
+        app.session(id).await.unwrap().session.revision,
+    )
+    .await
+    .unwrap();
+    let view = app.session(id).await.unwrap();
+    assert_eq!(view.queued, 1);
+    assert!(!view.dispatch_enabled);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    app.resume(id).await.unwrap();
+    fake.started.notified().await;
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_failure_pauses_later_queued_inputs_until_explicit_resume() {
+    struct Failure {
+        gate: Arc<Notify>,
+        calls: AtomicUsize,
+    }
+    impl ModelClient for Failure {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Fake::new(false).stream(request);
+            }
+            let gate = self.gate.clone();
+            Ok(Box::pin(futures::stream::once(async move {
+                gate.notified().await;
+                Err(ProtocolError::Upstream {
+                    status: 400,
+                    message: "invalid configuration".into(),
+                })
+            })))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Failure {
+        gate: Arc::new(Notify::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let app = open(dir.path(), fake.clone()).await;
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "fail".into(), None)
+        .await
+        .unwrap();
+    send(&app, id, MessageId::new(), "later".into(), None)
+        .await
+        .unwrap();
+    fake.gate.notify_one();
+    app.drain(id).await.unwrap();
+    let view = app.session(id).await.unwrap();
+    assert!(matches!(view.last_result, Some(MessageResult::Failed(_))));
+    assert_eq!(view.queued, 1);
+    assert!(!view.dispatch_enabled);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    app.read_session(id).await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    app.resume(id).await.unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(app.session(id).await.unwrap().queued, 0);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
+    use futures::StreamExt;
+    struct Streaming;
+    impl ModelClient for Streaming {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let calls = request
+                .context
+                .current()
+                .unwrap()
+                .1
+                .iter()
+                .any(|p| p.tool_call().is_some());
+            if !calls {
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command":"printf confirmed"}).to_string(),
+                    }),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ])));
+            }
+            Ok(Box::pin(
+                futures::stream::once(async { Ok(ModelEvent::Text("unconfirmed attempt".into())) })
+                    .chain(futures::stream::pending()),
+            ))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Arc::new(Streaming)).await;
+    let id = root(&app, dir.path()).await;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+        .await
+        .unwrap();
+    send(&app, id, MessageId::new(), "tool then stream".into(), None)
+        .await
+        .unwrap();
+    let preview = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(Observed::Change { change, .. }) = observer.recv().await {
+                if let Change::MessageUpsert { message } = change.as_ref() {
+                    if message.parts.iter().any(
+                        |p| matches!(&p.body,PartBody::Text{text} if text=="unconfirmed attempt"),
+                    ) {
+                        break message.clone();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(preview.parts.len(), 2);
+    let confirmed = app.message(preview.id).await.unwrap();
+    assert_eq!(confirmed.parts.len(), 1);
+    assert!(confirmed.parts[0].tool_call().unwrap().result.is_ok());
+    app.cancel(id, preview.id).await.unwrap();
+    app.drain(id).await.unwrap();
+    let finished = app.message(preview.id).await.unwrap();
+    assert_eq!(finished.parts, confirmed.parts);
+    assert_eq!(finished.result(), Some(&MessageResult::Cancelled));
+    let snapshot = app.read_session(id).await.unwrap();
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .find(|m| m.id == finished.id)
+            .unwrap()
+            .parts,
+        confirmed.parts
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_switch_back_keeps_existing_continuations_invalid_without_mutating_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    store
+        .send(branch, MessageId::new(), "input".into(), None, None)
+        .await
+        .unwrap();
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut part = Part::new(PartBody::Reasoning {
+        text: "thought".into(),
+        elapsed_seconds: 0,
+    });
+    part.provider = Some(ash_core::ProviderData {
+        route: "p/m".into(),
+        protocol: "openai".into(),
+        model: "m".into(),
+        data: serde_json::json!({"encrypted":"private"}),
+    });
+    store
+        .confirm(assistant.id, vec![part], Usage::default(), vec![])
+        .await
+        .unwrap();
+    store
+        .finish(
+            assistant.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+        )
+        .await
+        .unwrap();
+    assert!(store.context(branch).await.unwrap()[1].parts[0]
+        .provider
+        .is_some());
+    for model in ["p/other", "p/m"] {
+        let mut session = store.session(id).await.unwrap();
+        let revision = session.revision;
+        session.config.model = ash_core::ModelId::new(model);
+        store.update_session(session, revision).await.unwrap();
+    }
+    assert!(store.context(branch).await.unwrap()[1].parts[0]
+        .provider
+        .is_none());
+    assert!(store.message(assistant.id).await.unwrap().parts[0]
+        .provider
+        .is_some());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_inputs_use_binary_payload_budget_and_reject_oversized_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(true)).await;
+    let id = root(&app, dir.path()).await;
+    let image = |bytes| ash_core::Input {
+        content: vec![ash_core::Content::Image {
+            media_type: "image/png".into(),
+            data: vec![255; bytes].into(),
+        }],
+    };
+    let message_id = MessageId::new();
+    let input = image(3 * 1024 * 1024);
+    send(&app, id, message_id, input.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.message(message_id).await.unwrap().input_content(),
+        input
+    );
+    let oversized = MessageId::new();
+    assert!(matches!(
+        send(&app, id, oversized, image(8 * 1024 * 1024), None).await,
+        Err(AshError::App(AppError::PayloadTooLarge))
+    ));
+    assert!(matches!(
+        app.message(oversized).await,
+        Err(AshError::App(AppError::NotFound))
+    ));
     app.shutdown().await.unwrap();
 }

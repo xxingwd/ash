@@ -420,9 +420,8 @@ mod tests {
     fn test_context_with(cancellation: CancellationToken) -> ToolContext {
         ToolContext {
             session_id: ash_core::SessionId::new(),
-            turn_id: ash_core::TurnId::new(),
-            entry_id: ash_core::EntryId::new(),
-            tool_call_id: ash_core::ToolCallId::new(),
+            message_id: ash_core::MessageId::new(),
+            part_id: ash_core::PartId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
         }

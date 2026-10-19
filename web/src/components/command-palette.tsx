@@ -35,7 +35,8 @@ export function CommandPalette() {
     projects.version();
     const project = ui.project;
     const hasProject = !!project;
-    const canAct = !!ui.session && ui.ready && !ui.view?.active_turn && !ui.view?.queued && !ui.actionBusy;
+    const canAct =
+      !!ui.session && ui.ready && !ui.view?.active_message_id && !ui.view?.queued && !ui.actionBusy;
     return [
       {
         id: 'new-session',

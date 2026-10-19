@@ -15,8 +15,8 @@ await page.routeWebSocket('**/rpc',route=>{
     const request=JSON.parse(String(raw));
     if(request.method==='session/send' && request.params.input.content[0].text==='lost response') {
       blocked=request.id;
-      identity=await page.evaluate(session=>JSON.parse(localStorage.getItem(`ash.uncertain.${session}`)),request.params.session_id);
-      assert.equal(identity.id,request.params.entry_id,'Identity is durable before the send reaches the network');
+      identity=await page.evaluate(session=>JSON.parse(localStorage.getItem(`ash.uncertain.${session}`)),await page.locator('.session-row.selected').getAttribute('data-session'));
+      assert.equal(identity.id,request.params.message_id,'Identity is durable before the send reaches the network');
       assert.equal(identity.text,'lost response');
     }
     server.send(raw);
@@ -49,10 +49,10 @@ try {
   await current.getByText('Fixture reply: lost response',{exact:true}).waitFor();
   assert.equal(await current.evaluate(session=>localStorage.getItem(`ash.uncertain.${session}`),identity.session),null);
   const original=await rpcCall(base,'session/read',{session_id:identity.session});
-  assert.equal(original.entries.filter(e=>e.body.kind==='input').length,1);
-  assert.equal(original.entries.find(e=>e.body.kind==='input').id,identity.id);
-  await rpcCall(base,'session/send',{session_id:identity.session,entry_id:identity.id,input:{content:[{kind:'text',text:identity.text}]}});
-  assert.equal((await rpcCall(base,'session/read',{session_id:identity.session})).entries.length,original.entries.length);
+  assert.equal(original.messages.filter(e=>e.role==='user').length,1);
+  assert.equal(original.messages.find(e=>e.role==='user').id,identity.id);
+  await rpcCall(base,'session/send',{branch_id:identity.branch,message_id:identity.id,input:{content:[{kind:'text',text:identity.text}]}});
+  assert.equal((await rpcCall(base,'session/read',{session_id:identity.session})).messages.length,original.messages.length);
   await current.locator('.session-row.selected').click({button:'right'});
   assert.deepEqual((await current.getByRole('menuitem').allTextContents()).map(text=>text.trim()),['重命名','复制会话','归档会话','删除会话']);
   await current.getByRole('menuitem',{name:'重命名',exact:true}).click();
@@ -100,7 +100,7 @@ try {
   await current.waitForFunction(source=>document.querySelector('.session-row.selected')?.dataset.session!==source,identity.session);
   const copy=await current.locator('.session-row.selected').getAttribute('data-session');
   const snapshot=await rpcCall(base,'session/read',{session_id:copy});
-  assert.equal(snapshot.entries.length,original.entries.length);assert.ok(snapshot.entries.every(e=>!original.entries.some(o=>o.id===e.id)));
+  assert.equal(snapshot.messages.length,original.messages.length);assert.ok(snapshot.messages.every(e=>!original.messages.some(o=>o.id===e.id)));
   assert.equal(snapshot.sessions.find(s=>s.id===copy).origin.session_id,identity.session);
   await current.locator('.session-row.selected').click({button:'right'});
   await current.locator('[data-menu-action="archive"]').click();
@@ -136,9 +136,9 @@ try {
   await current.locator(`.session-row[data-session="${copy}"]`).waitFor();
   await current.locator('#message-input').fill('fail');await current.locator('#message-input').press('Enter');
   const retry=current.getByRole('button',{name:'重试输入',exact:true});await retry.waitFor();
-  const failed=await rpcCall(base,'session/read',{session_id:copy});await retry.click();
+  const failed=await rpcCall(base,'session/read',{session_id:copy});await retry.click();await current.waitForFunction(()=>document.querySelector('#message-input').value==='fail');
   assert.equal(await current.locator('#message-input').inputValue(),'fail');
-  assert.equal((await rpcCall(base,'session/read',{session_id:copy})).entries.length,failed.entries.length,'Retry fills the draft without submitting');
+  assert.equal((await rpcCall(base,'session/read',{session_id:copy})).messages.filter(m=>m.role==='user'&&m.queue?.kind==='queued').length,0,'Retry forks before input and fills a draft without submitting');
   await current.getByRole('button',{name:'固定 root 面板',exact:true}).click();
   await current.locator('.new-session').first().click();await current.locator('#message-input').fill('other agent view');await current.locator('#message-input').press('Enter');
   await current.getByText('Fixture reply: other agent view',{exact:true}).waitFor();

@@ -1,4 +1,5 @@
 import {
+  Image,
   Archive,
   ArchiveRestore,
   ArrowDown,
@@ -37,6 +38,7 @@ import {
 } from 'lucide-solid';
 import type { Component } from 'solid-js';
 const icons = {
+  image: Image,
   archive: Archive,
   restore: ArchiveRestore,
   down: ArrowDown,

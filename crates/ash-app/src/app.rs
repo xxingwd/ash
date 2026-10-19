@@ -1,9 +1,10 @@
 use crate::{
+    domain::BranchAction,
     runtime::{Command, Queued, Resources, Runtime},
     storage::{Result, Store},
-    AppConfig, ForkPoint, Models, Observer, Project, Scope, SessionView,
+    AppConfig, BranchChange, Models, Observer, Project, Scope, SessionView,
 };
-use ash_core::{AppError, AshError, Entry, EntryId, Input, ProjectId, SessionId, TurnId};
+use ash_core::{AppError, AshError, BranchId, Input, Message, MessageId, ProjectId, SessionId};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -168,20 +169,18 @@ impl App {
         })
         .await
     }
-    pub async fn entry(&self, id: EntryId) -> Result<Arc<Entry>> {
-        self.call(false, 0, |reply| Command::Entry { id, reply })
+    pub async fn message(&self, id: MessageId) -> Result<Arc<Message>> {
+        self.call(false, 0, |reply| Command::Message { id, reply })
             .await
     }
     pub async fn send(
         &self,
-        session_id: SessionId,
-        entry_id: EntryId,
+        branch_id: BranchId,
+        message_id: MessageId,
         input: Input,
-        in_reply_to: Option<EntryId>,
+        in_reply_to: Option<MessageId>,
     ) -> Result<()> {
-        let bytes = serde_json::to_vec(&input)
-            .map_err(|e| AshError::Config(e.to_string()))?
-            .len();
+        let bytes = input.byte_len();
         if input.is_empty() {
             return Err(AshError::Config("input must not be empty".into()));
         }
@@ -189,11 +188,10 @@ impl App {
             return Err(AppError::PayloadTooLarge.into());
         }
         self.call(false, bytes, |reply| Command::Send {
-            session_id,
-            entry_id,
+            branch_id,
+            message_id,
             input,
             in_reply_to,
-            source: None,
             reply,
         })
         .await
@@ -203,42 +201,91 @@ impl App {
             .await
     }
     pub async fn copy_session(&self, source: SessionId, destination: SessionId) -> Result<()> {
-        self.duplicate(source, destination, None).await
-    }
-    pub async fn fork_session(
-        &self,
-        source: SessionId,
-        destination: SessionId,
-        point: ForkPoint,
-    ) -> Result<()> {
-        self.duplicate(source, destination, Some(point)).await
-    }
-    async fn duplicate(
-        &self,
-        source: SessionId,
-        destination: SessionId,
-        point: Option<ForkPoint>,
-    ) -> Result<()> {
         self.call(false, 0, |reply| Command::CopySession {
             source,
             destination,
-            point,
             reply,
         })
         .await
     }
-    pub async fn withdraw(&self, session_id: SessionId, entry_id: EntryId) -> Result<()> {
+    async fn change_branch(
+        &self,
+        session_id: SessionId,
+        expected_revision: u64,
+        action: BranchAction,
+    ) -> Result<BranchChange> {
+        self.call(true, 0, |reply| Command::Branch {
+            session_id,
+            expected_revision,
+            action,
+            reply,
+        })
+        .await
+    }
+    pub async fn fork(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        after: Option<MessageId>,
+        revision: u64,
+    ) -> Result<BranchChange> {
+        self.change_branch(
+            session_id,
+            revision,
+            BranchAction::Fork { branch_id, after },
+        )
+        .await
+    }
+    pub async fn regenerate(
+        &self,
+        session_id: SessionId,
+        assistant: MessageId,
+        branch_id: BranchId,
+        input: MessageId,
+        revision: u64,
+    ) -> Result<BranchChange> {
+        self.change_branch(
+            session_id,
+            revision,
+            BranchAction::Regenerate {
+                assistant,
+                branch_id,
+                input,
+            },
+        )
+        .await
+    }
+    pub async fn edit(
+        &self,
+        session_id: SessionId,
+        user: MessageId,
+        branch_id: BranchId,
+        revision: u64,
+    ) -> Result<BranchChange> {
+        self.change_branch(session_id, revision, BranchAction::Edit { user, branch_id })
+            .await
+    }
+    pub async fn select_branch(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        revision: u64,
+    ) -> Result<BranchChange> {
+        self.change_branch(session_id, revision, BranchAction::Select { branch_id })
+            .await
+    }
+    pub async fn withdraw(&self, session_id: SessionId, message_id: MessageId) -> Result<()> {
         self.call(false, 0, |reply| Command::Withdraw {
             session_id,
-            entry_id,
+            message_id,
             reply,
         })
         .await
     }
-    pub async fn cancel(&self, session_id: SessionId, turn_id: TurnId) -> Result<()> {
+    pub async fn cancel(&self, session_id: SessionId, message_id: MessageId) -> Result<()> {
         self.call(true, 0, |reply| Command::Cancel {
             session_id,
-            turn_id,
+            message_id,
             reply,
         })
         .await

@@ -1,7 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { makeSession, mockRpc, waitForApp, zeroUsage } from './test-helpers.js';
+import { makeMessage, makeBranch, textPart, makeSession, mockRpc, waitForApp, zeroUsage } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -11,22 +11,15 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
 const project = { id: 'queue-project', directory: '/fixture/queue', name: 'Queue', archived: false };
-const turn = { id: 'active', session_id: 'queue-session', kind: 'input', started_at: '', result: null, confirmed_usage: zeroUsage };
-let session = makeSession('queue-session', project.id, { active_turn: turn, queued: 45, dispatch_enabled: true });
-const pending = (id, order, text) => ({
-  id, session_id: session.id, created_at: '', discarded_at: null,
-  body: { kind: 'input', source: { kind: 'user' }, in_reply_to: null, input: { content: [{ kind: 'text', text }] }, queue_order: order, processing: { kind: 'pending' } },
-});
+let session=makeSession('queue-session',project.id,{active_message_id:'history',queued:45,dispatch_enabled:true});
+const pending=(id,order,text)=>makeMessage(id,session.id,[textPart(`text-${id}`,text)],{role:'user',queue_order:order,queue:{kind:'queued'},execution:null});
 const entries = new Map(Array.from({ length: 45 }, (_, i) => {
   const entry = pending(`queued-${i}`, String(9007199254740992n + BigInt(i)), i < 2 ? '相同内容\n保留换行' : `排队任务 ${i}`);
   return [entry.id, entry];
 }).reverse());
-entries.set('discarded', { ...pending('discarded', '1', '已取消'), discarded_at: '2026-10-19T00:00:00Z' });
+entries.set('discarded', { ...pending('discarded', '1', '已取消'), queue:{kind:'withdrawn',at:'2026-10-19T00:00:00Z'} });
 entries.set('other-session', { ...pending('other-session', '2', '其他会话'), session_id: 'other' });
-entries.set('history', {
-  id: 'history', session_id: session.id, created_at: '', discarded_at: null,
-  body: { kind: 'output', turn_id: turn.id, history_seq: '1', items: [{ kind: 'text', text: '已有回复保持原位' }] },
-});
+entries.set('history',makeMessage('history',session.id,[textPart('history-text','已有回复保持原位')]));
 let registration = 0, finishCancel, cancelError = false;
 const subscriptions = new Map(), cancelled = [];
 const emit = event => {
@@ -41,25 +34,25 @@ await mockRpc(page, async (call, socket) => {
     case 'subscription/subscribe': {
       const scope = call.params.scope, subscription_id = String(++registration);
       subscriptions.set(subscription_id, { socket, scope });
-      return { subscription_id, snapshot: { scope, projects: scope.kind === 'projects' ? [project] : [], sessions: scope.kind === 'projects' ? [] : [session], entries: scope.kind === 'session' ? [...entries.values()] : [], turns: scope.kind === 'session' ? [turn] : [], previews: [] } };
+      return { subscription_id, snapshot: { scope, projects: scope.kind === 'projects' ? [project] : [], sessions: scope.kind === 'projects' ? [] : [session], messages: scope.kind === 'session' ? [...entries.values()] : [], branches:scope.kind==='session'?[makeBranch(session.id,'history')]:[] } };
     }
     case 'subscription/unsubscribe': subscriptions.delete(call.params.subscription_id); return null;
     case 'session/send': {
-      const entry = pending(call.params.entry_id, '9007199254741037', call.params.input.content[0].text);
+      const entry = pending(call.params.message_id, '9007199254741037', call.params.input.content[0].text);
       entries.set(entry.id, entry);
-      emit({ kind: 'entry', entry });
+      emit({ kind: 'message_upsert', message:entry });
       session = { ...session, queued: session.queued + 1 };
       emit({ kind: 'session', view: session });
       return null;
     }
     case 'session/withdraw': {
-      cancelled.push(call.params.entry_id);
+      cancelled.push(call.params.message_id);
       assert.equal(call.params.session_id, session.id);
       await new Promise(resolve => { finishCancel = resolve; });
       if (cancelError) throw new Error('取消失败，请重试');
-      const entry = { ...entries.get(call.params.entry_id), discarded_at: '2026-10-19T00:00:00Z' };
+      const entry = { ...entries.get(call.params.message_id), queue:{kind:'withdrawn',at:'2026-10-19T00:00:00Z'} };
       entries.set(entry.id, entry);
-      emit({ kind: 'entry', entry });
+      emit({ kind: 'message_upsert', message:entry });
       session = { ...session, queued: session.queued - 1 };
       emit({ kind: 'session', view: session });
       return null;
@@ -123,12 +116,12 @@ try {
   assert.equal(await second.locator('.pending-text').textContent(), '相同内容\n保留换行');
   await page.locator('#dismiss-notice').click();
 
-  const history = await page.locator('#entry-history .step-content').elementHandle();
+  const history = await page.locator('#message-history .step-content').elementHandle();
   const claimed = entries.get('queued-1');
-  entries.set(claimed.id, { ...claimed, body: { ...claimed.body, processing: { kind: 'turn', turn_id: turn.id, history_seq: '2' } } });
-  emit({ kind: 'entry', entry: entries.get(claimed.id) });
+  entries.set(claimed.id, { ...claimed,parent_id:'history',queue:{kind:'claimed',by:'next'} });
+  emit({kind:'message_upsert',message:entries.get(claimed.id)});emit({kind:'branch',branch:makeBranch(session.id,claimed.id)});
   await second.waitFor({ state: 'detached' });
-  await page.locator('#entry-queued-1 .user-step').waitFor();
+  await page.locator('#message-queued-1 .user-step').waitFor();
   assert.ok(await history.evaluate(node => node.isConnected), 'Claiming input preserves committed history nodes');
   assert.equal(await page.locator('#message-input').inputValue(), '保留当前草稿');
 
@@ -138,8 +131,8 @@ try {
   assert.equal(await queue.locator('li').count(), 44, 'Snapshots restore the remaining queue');
   assert.equal(await page.locator('#message-input').inputValue(), '保留当前草稿');
   for (const entry of entries.values()) {
-    if (entry.session_id !== session.id || entry.body.kind !== 'input' || entry.body.processing.kind !== 'pending') continue;
-    emit({ kind: 'entry', entry: { ...entry, discarded_at: '2026-10-19T00:00:00Z' } });
+    if (entry.session_id !== session.id || entry.role !== 'user' || entry.queue?.kind !== 'queued') continue;
+    emit({ kind: 'message_upsert', message: { ...entry, queue:{kind:'withdrawn',at:'2026-10-19T00:00:00Z'} } });
   }
   await queue.waitFor({ state: 'detached' });
   assert.deepEqual(errors, []);

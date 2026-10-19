@@ -1,104 +1,105 @@
 use crate::storage::Store;
 use ash_agent::engine::{Compaction, Context};
-use ash_core::{AshError, Content, Entry, EntryBody, Input, InputSource, ModelContext, TurnId};
+use ash_core::{AshError, Content, Delivery, Input, Message, MessageId, ModelContext, Role};
 use std::sync::Arc;
 
-/// Context is a pure projection of committed entries; pending inputs never enter it.
+/// Only the selected parent path contributes to a request. Queued input is separate.
 pub(crate) async fn load(
     store: &Store,
-    session_id: ash_core::SessionId,
-    current: Option<TurnId>,
+    branch: ash_core::BranchId,
+    current: Option<MessageId>,
+    route: &str,
+    protocol: &str,
+    model: &str,
 ) -> Result<Context, AshError> {
-    let entries = store.context_entries(session_id).await?;
-    let mut model = projection(&entries, current);
-    let input_positions = entries
+    let messages = store.context(branch).await?;
+    let projection = |slice: &[Message]| projection(slice, current, route, protocol, model);
+    let model_context = projection(&messages);
+    let inputs = messages
         .iter()
         .enumerate()
-        .filter_map(|(i, e)| matches!(e.body, EntryBody::Input { .. }).then_some(i))
+        .filter_map(|(i, m)| (m.role == Role::User).then_some(i))
         .collect::<Vec<_>>();
     let keep = if current.is_some() {
-        input_positions.len().saturating_sub(2)
+        inputs.len().saturating_sub(2)
     } else {
-        input_positions.len().saturating_sub(1)
+        inputs.len().saturating_sub(1)
     };
-    let split = if input_positions.len() <= 1 && current.is_none() {
-        entries.len()
+    let split = if inputs.len() <= 1 && current.is_none() {
+        messages.len()
     } else {
-        input_positions.get(keep).copied().unwrap_or(0)
+        inputs.get(keep).copied().unwrap_or(0)
     };
-    let covered = entries[..split]
+    let prefix = || {
+        let prefix = projection(&messages[..split]).without_current();
+        match model_context.summary() {
+            Some(summary) => prefix.with_summary(summary.into()),
+            None => prefix,
+        }
+    };
+    let compaction = messages[..split]
         .iter()
-        .filter(|e| !matches!(e.body, EntryBody::Summary { .. }))
-        .filter_map(|e| e.history_seq())
-        .max();
-    let compaction = if let Some(covered_through) = covered {
-        let prefix = projection(&entries[..split], None);
-        let retained = projection(&entries[split..], current);
-        Some(Compaction {
-            covered_through,
-            prefix,
-            retained,
-        })
-    } else {
-        None
-    };
-    // An empty current overlay is meaningful only for ordinary input Turns.
-    if current.is_none() {
-        model = model.without_current();
-    }
-    Ok(Context { model, compaction })
+        .rev()
+        .find(|m| m.execution.is_some())
+        .map(|m| Compaction {
+            covered_through: m.id,
+            prefix: prefix(),
+            retained: projection(&messages[split..]),
+        });
+    Ok(Context {
+        model: model_context,
+        compaction,
+    })
 }
-fn projection(entries: &[Arc<Entry>], current: Option<TurnId>) -> ModelContext {
-    let has_summary = entries
-        .iter()
-        .any(|entry| matches!(entry.body, EntryBody::Summary { .. }));
+fn projection(
+    messages: &[Message],
+    current: Option<MessageId>,
+    route: &str,
+    protocol: &str,
+    model: &str,
+) -> ModelContext {
     let mut result = ModelContext::default();
     let mut input: Option<Input> = None;
     let mut output = Vec::new();
-    let mut turn = None;
-    for entry in entries {
-        match &entry.body {
-            EntryBody::Summary { text, .. } => {
-                result = result.with_summary(text.clone());
+    let mut owner = None;
+    for message in messages {
+        if message.role == Role::User {
+            if let Some(previous) = input.take() {
+                result.push(previous, std::mem::take(&mut output));
             }
-            EntryBody::Input {
-                input: next,
-                source,
-                processing,
-                ..
-            } => {
-                if let Some(previous) = input.take() {
-                    result.push(previous, std::mem::take(&mut output));
-                }
-                let mut next = next.clone();
-                if let InputSource::Agent {
-                    turn_id,
-                    entry_id,
-                    tool_call_id,
-                } = source
-                {
-                    let origin = format!("<agent_message source_turn=\"{turn_id}\" source_entry=\"{entry_id}\" call=\"{tool_call_id}\">");
-                    next.content.insert(0, Content::Text(origin));
-                    next.content.push(Content::Text("</agent_message>".into()));
-                }
-                input = Some(next);
-                turn = match processing {
-                    ash_core::InputProcessing::Turn { turn_id, .. } => Some(*turn_id),
-                    _ => None,
-                };
+            let mut next = message.input_content();
+            if let Some(source) = &message.source {
+                next.content.insert(
+                    0,
+                    Content::Text(format!(
+                        "<agent_message session_id=\"{}\" message_id=\"{}\">",
+                        source.session_id, source.message_id
+                    )),
+                );
+                next.content.push(Content::Text("</agent_message>".into()));
             }
-            EntryBody::Output { items, .. } => {
-                let filtered = items
-                    .iter()
-                    .filter(|item| !has_summary || !matches!(item, ash_core::Item::Continuation(_)))
-                    .cloned()
-                    .map(Arc::new);
-                output.extend(filtered);
+            input = Some(next);
+            owner = if let Some(Delivery::Claimed { by }) = message.queue {
+                Some(by)
+            } else {
+                None
+            };
+        } else {
+            for part in &message.parts {
+                if let ash_core::PartBody::Summary { text, .. } = &part.body {
+                    result = result.with_summary(text.clone());
+                } else {
+                    output.extend(
+                        part.model_items(route, protocol, model)
+                            .into_iter()
+                            .map(Arc::new),
+                    );
+                }
             }
         }
     }
     if let Some(input) = input {
-        if turn == current && current.is_some() {
+        if current.is_some() && owner == current {
             result = result.with_current(input, output);
         } else {
             result.push(input, output);

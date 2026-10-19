@@ -64,8 +64,8 @@ pub struct Usage {
     #[ts(type = "number")]
     pub generation_ms: u64,
 }
-impl From<core::TurnStats> for Usage {
-    fn from(v: core::TurnStats) -> Self {
+impl From<core::Usage> for Usage {
+    fn from(v: core::Usage) -> Self {
         Self {
             input_tokens: v.input_tokens,
             output_tokens: v.output_tokens,
@@ -75,7 +75,7 @@ impl From<core::TurnStats> for Usage {
 }
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TurnResult {
+pub enum MessageResult {
     Yielded,
     Stopped { reason: String },
     Cancelled,
@@ -83,53 +83,23 @@ pub enum TurnResult {
     Truncated,
     Failed { error: String },
 }
-impl From<&core::TurnResult> for TurnResult {
-    fn from(v: &core::TurnResult) -> Self {
+impl From<&core::MessageResult> for MessageResult {
+    fn from(v: &core::MessageResult) -> Self {
         match v {
-            core::TurnResult::Yielded => Self::Yielded,
-            core::TurnResult::Stopped(reason) => Self::Stopped {
+            core::MessageResult::Yielded => Self::Yielded,
+            core::MessageResult::Stopped(reason) => Self::Stopped {
                 reason: match reason {
                     core::StopReason::EndTurn => "end_turn".into(),
                     core::StopReason::MaxTokens => "max_tokens".into(),
                     core::StopReason::Other(s) => s.clone(),
                 },
             },
-            core::TurnResult::Cancelled => Self::Cancelled,
-            core::TurnResult::Interrupted => Self::Interrupted,
-            core::TurnResult::Truncated => Self::Truncated,
-            core::TurnResult::Failed(error) => Self::Failed {
+            core::MessageResult::Cancelled => Self::Cancelled,
+            core::MessageResult::Interrupted => Self::Interrupted,
+            core::MessageResult::Truncated => Self::Truncated,
+            core::MessageResult::Failed(error) => Self::Failed {
                 error: error.clone(),
             },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Turn {
-    pub id: String,
-    pub session_id: String,
-    pub kind: TurnKind,
-    pub started_at: String,
-    pub result: Option<TurnResult>,
-    pub confirmed_usage: Usage,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnKind {
-    Input,
-    Compaction,
-}
-impl From<&core::Turn> for Turn {
-    fn from(v: &core::Turn) -> Self {
-        Self {
-            id: v.id.to_string(),
-            session_id: v.session_id.to_string(),
-            kind: match v.kind {
-                core::TurnKind::Input => TurnKind::Input,
-                core::TurnKind::Compaction => TurnKind::Compaction,
-            },
-            started_at: v.started_at.clone(),
-            result: v.result.as_ref().map(Into::into),
-            confirmed_usage: v.confirmed_usage.into(),
         }
     }
 }
@@ -176,305 +146,6 @@ impl From<&ash_app::Project> for Project {
 }
 #[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ForkPoint {
-    Before { entry_id: String },
-    Through { entry_id: String },
-}
-impl TryFrom<ForkPoint> for ash_app::ForkPoint {
-    type Error = core::AshError;
-    fn try_from(value: ForkPoint) -> Result<Self, Self::Error> {
-        let parse = |id: String| {
-            id.parse()
-                .map_err(|e| core::AshError::Config(format!("invalid entry id: {e}")))
-        };
-        Ok(match value {
-            ForkPoint::Before { entry_id } => Self::Before {
-                entry_id: parse(entry_id)?,
-            },
-            ForkPoint::Through { entry_id } => Self::Through {
-                entry_id: parse(entry_id)?,
-            },
-        })
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Origin {
-    pub session_id: String,
-    pub point: Option<ForkPoint>,
-}
-impl From<&ash_app::Origin> for Origin {
-    fn from(v: &ash_app::Origin) -> Self {
-        Self {
-            session_id: v.session_id.to_string(),
-            point: v.point.map(|p| match p {
-                ash_app::ForkPoint::Before { entry_id } => ForkPoint::Before {
-                    entry_id: entry_id.to_string(),
-                },
-                ash_app::ForkPoint::Through { entry_id } => ForkPoint::Through {
-                    entry_id: entry_id.to_string(),
-                },
-            }),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Session {
-    pub id: String,
-    pub project_id: String,
-    pub parent_id: Option<String>,
-    pub root_id: String,
-    pub name: String,
-    pub title: Option<String>,
-    pub model: String,
-    pub profile: Option<String>,
-    pub archived: bool,
-    pub revision: String,
-    pub origin: Option<Origin>,
-    pub created_at: String,
-    pub active_turn: Option<Turn>,
-    pub last_turn: Option<Turn>,
-    pub queued: usize,
-    pub dispatch_enabled: bool,
-    pub stopping: bool,
-    pub usage: Usage,
-}
-impl From<&ash_app::SessionView> for Session {
-    fn from(v: &ash_app::SessionView) -> Self {
-        let s = &v.session;
-        Self {
-            id: s.id.to_string(),
-            project_id: s.project_id.to_string(),
-            parent_id: s.parent_id.map(|v| v.to_string()),
-            root_id: s.root_id.to_string(),
-            name: s.name.clone(),
-            title: s.title.clone(),
-            model: s.config.model.to_string(),
-            profile: s.config.profile.as_ref().map(|v| v.name().to_string()),
-            archived: s.archived,
-            revision: s.revision.to_string(),
-            origin: s.origin.as_ref().map(Into::into),
-            created_at: s.created_at.clone(),
-            active_turn: v.active_turn.as_ref().map(Into::into),
-            last_turn: v.last_turn.as_ref().map(Into::into),
-            queued: v.queued,
-            dispatch_enabled: v.dispatch_enabled,
-            stopping: v.stopping,
-            usage: v.usage.into(),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Source {
-    User,
-    Agent {
-        turn_id: String,
-        entry_id: String,
-        tool_call_id: String,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Processing {
-    Pending,
-    Turn {
-        turn_id: String,
-        history_seq: String,
-    },
-    ConsumedBy {
-        entry_id: String,
-        tool_call_id: String,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ReceivedInput {
-    pub entry_id: String,
-    pub session_id: String,
-    pub input: Input,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolResult {
-    Ok {
-        text: String,
-        attachments: Vec<Content>,
-        messages: Vec<ReceivedInput>,
-    },
-    Error {
-        error: String,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    #[ts(type = "Record<string, Json>")]
-    pub arguments: serde_json::Value,
-    pub result: ToolResult,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Item {
-    Text { text: String },
-    Thought { text: String, elapsed_seconds: f64 },
-    ToolCall { call: ToolCall },
-}
-fn items(values: &[core::Item]) -> Vec<Item> {
-    values
-        .iter()
-        .filter_map(|v| {
-            Some(match v {
-                core::Item::Text(text) => Item::Text { text: text.clone() },
-                core::Item::Thought {
-                    text,
-                    elapsed_seconds,
-                } => Item::Thought {
-                    text: text.clone(),
-                    elapsed_seconds: *elapsed_seconds as f64,
-                },
-                core::Item::Continuation(_) => return None,
-                core::Item::ToolCall(call) => Item::ToolCall {
-                    call: ToolCall {
-                        id: call.id.to_string(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                        result: match &call.result {
-                            Ok(out) => ToolResult::Ok {
-                                text: out.text.clone(),
-                                attachments: Input::from(&core::Input {
-                                    content: out.attachments.clone(),
-                                })
-                                .content,
-                                messages: out
-                                    .messages
-                                    .iter()
-                                    .map(|m| ReceivedInput {
-                                        entry_id: m.entry_id.to_string(),
-                                        session_id: m.session_id.to_string(),
-                                        input: (&m.input).into(),
-                                    })
-                                    .collect(),
-                            },
-                            Err(error) => ToolResult::Error {
-                                error: error.clone(),
-                            },
-                        },
-                    },
-                },
-            })
-        })
-        .collect()
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Body {
-    Input {
-        source: Source,
-        in_reply_to: Option<String>,
-        input: Input,
-        queue_order: String,
-        processing: Processing,
-    },
-    Output {
-        turn_id: String,
-        history_seq: String,
-        items: Vec<Item>,
-    },
-    Summary {
-        turn_id: String,
-        history_seq: String,
-        covered_through: String,
-        text: String,
-    },
-}
-impl From<&core::EntryBody> for Body {
-    fn from(v: &core::EntryBody) -> Self {
-        match v {
-            core::EntryBody::Input {
-                source,
-                in_reply_to,
-                input,
-                queue_order,
-                processing,
-            } => Self::Input {
-                source: match source {
-                    core::InputSource::User => Source::User,
-                    core::InputSource::Agent {
-                        turn_id,
-                        entry_id,
-                        tool_call_id,
-                    } => Source::Agent {
-                        turn_id: turn_id.to_string(),
-                        entry_id: entry_id.to_string(),
-                        tool_call_id: tool_call_id.to_string(),
-                    },
-                },
-                in_reply_to: in_reply_to.map(|v| v.to_string()),
-                input: input.into(),
-                queue_order: queue_order.0.to_string(),
-                processing: match processing {
-                    core::InputProcessing::Pending => Processing::Pending,
-                    core::InputProcessing::Turn {
-                        turn_id,
-                        history_seq,
-                    } => Processing::Turn {
-                        turn_id: turn_id.to_string(),
-                        history_seq: history_seq.0.to_string(),
-                    },
-                    core::InputProcessing::ConsumedBy {
-                        entry_id,
-                        tool_call_id,
-                    } => Processing::ConsumedBy {
-                        entry_id: entry_id.to_string(),
-                        tool_call_id: tool_call_id.to_string(),
-                    },
-                },
-            },
-            core::EntryBody::Output {
-                turn_id,
-                history_seq,
-                items: values,
-            } => Self::Output {
-                turn_id: turn_id.to_string(),
-                history_seq: history_seq.0.to_string(),
-                items: items(values),
-            },
-            core::EntryBody::Summary {
-                turn_id,
-                history_seq,
-                covered_through,
-                text,
-            } => Self::Summary {
-                turn_id: turn_id.to_string(),
-                history_seq: history_seq.0.to_string(),
-                covered_through: covered_through.0.to_string(),
-                text: text.clone(),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Entry {
-    pub id: String,
-    pub session_id: String,
-    pub created_at: String,
-    pub discarded_at: Option<String>,
-    pub body: Body,
-}
-impl From<&ash_app::EntryView> for Entry {
-    fn from(v: &ash_app::EntryView) -> Self {
-        let e = &v.entry;
-        Self {
-            id: e.id.to_string(),
-            session_id: e.session_id.to_string(),
-            created_at: e.created_at.clone(),
-            discarded_at: e.discarded_at.clone(),
-            body: (&e.body).into(),
-        }
-    }
-}
-#[derive(Clone, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
     Projects,
     Project { project_id: String },
@@ -499,26 +170,329 @@ impl TryFrom<Scope> for ash_app::Scope {
     }
 }
 #[derive(Clone, Serialize, TS)]
-pub struct Preview {
+pub struct Origin {
     pub session_id: String,
-    pub turn_id: String,
-    pub entry_id: String,
-    pub text: String,
-    pub thought: String,
-    pub truncated: bool,
-    #[ts(type = "Json | null")]
-    pub tool: Option<serde_json::Value>,
 }
-impl From<&ash_app::Preview> for Preview {
-    fn from(v: &ash_app::Preview) -> Self {
+#[derive(Clone, Serialize, TS)]
+pub struct Session {
+    pub id: String,
+    pub project_id: String,
+    pub parent_id: Option<String>,
+    pub root_id: String,
+    pub selected_branch_id: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub model: String,
+    pub profile: Option<String>,
+    pub archived: bool,
+    pub revision: String,
+    pub origin: Option<Origin>,
+    pub created_at: String,
+    pub active_message_id: Option<String>,
+    pub last_result: Option<MessageResult>,
+    pub queued: usize,
+    pub dispatch_enabled: bool,
+    pub stopping: bool,
+    pub usage: Usage,
+}
+impl From<&ash_app::SessionView> for Session {
+    fn from(v: &ash_app::SessionView) -> Self {
+        let s = &v.session;
         Self {
-            session_id: v.session_id.to_string(),
-            turn_id: v.turn_id.to_string(),
-            entry_id: v.entry_id.to_string(),
-            text: v.text.clone(),
-            thought: v.thought.clone(),
-            truncated: v.truncated,
-            tool: v.tool.clone(),
+            id: s.id.to_string(),
+            project_id: s.project_id.to_string(),
+            parent_id: s.parent_id.map(|id| id.to_string()),
+            root_id: s.root_id.to_string(),
+            selected_branch_id: s.selected_branch_id.to_string(),
+            name: s.name.clone(),
+            title: s.title.clone(),
+            model: s.config.model.to_string(),
+            profile: s.config.profile.as_ref().map(|p| p.name().to_owned()),
+            archived: s.archived,
+            revision: s.revision.to_string(),
+            origin: s.origin.as_ref().map(|o| Origin {
+                session_id: o.session_id.to_string(),
+            }),
+            created_at: s.created_at.clone(),
+            active_message_id: v.active_message_id.map(|id| id.to_string()),
+            last_result: v.last_result.as_ref().map(Into::into),
+            queued: v.queued,
+            dispatch_enabled: v.dispatch_enabled,
+            stopping: v.stopping,
+            usage: v.usage.into(),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct Branch {
+    pub id: String,
+    pub session_id: String,
+    pub fork_message_id: Option<String>,
+    pub head_message_id: Option<String>,
+}
+impl From<&core::Branch> for Branch {
+    fn from(b: &core::Branch) -> Self {
+        Self {
+            id: b.id.to_string(),
+            session_id: b.session_id.to_string(),
+            fork_message_id: b.fork_message_id.map(|id| id.to_string()),
+            head_message_id: b.head_message_id.map(|id| id.to_string()),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct MessageRef {
+    pub session_id: String,
+    pub message_id: String,
+    pub part_id: Option<String>,
+}
+impl From<&core::MessageRef> for MessageRef {
+    fn from(r: &core::MessageRef) -> Self {
+        Self {
+            session_id: r.session_id.to_string(),
+            message_id: r.message_id.to_string(),
+            part_id: r.part_id.map(|id| id.to_string()),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Delivery {
+    Queued,
+    Claimed { by: String },
+    Consumed { by: MessageRef },
+    Withdrawn { at: String },
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Execution {
+    Running {
+        started_at: String,
+        usage: Usage,
+    },
+    Finished {
+        started_at: String,
+        finished_at: String,
+        result: MessageResult,
+        usage: Usage,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+pub struct ReceivedInput {
+    pub message_id: String,
+    pub session_id: String,
+    pub input: Input,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolResult {
+    Ok {
+        text: String,
+        attachments: Vec<Content>,
+        messages: Vec<ReceivedInput>,
+    },
+    Error {
+        error: String,
+    },
+}
+impl From<&Result<core::ToolOutput, String>> for ToolResult {
+    fn from(r: &Result<core::ToolOutput, String>) -> Self {
+        match r {
+            Ok(o) => Self::Ok {
+                text: o.text.clone(),
+                attachments: Input::from(&core::Input {
+                    content: o.attachments.clone(),
+                })
+                .content,
+                messages: o
+                    .messages
+                    .iter()
+                    .map(|m| ReceivedInput {
+                        message_id: m.message_id.to_string(),
+                        session_id: m.session_id.to_string(),
+                        input: (&m.input).into(),
+                    })
+                    .collect(),
+            },
+            Err(error) => Self::Error {
+                error: error.clone(),
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolProgress {
+    Preparing {
+        input_text: String,
+    },
+    Running {
+        #[ts(type = "Record<string, Json>")]
+        input: serde_json::Value,
+    },
+    Finished {
+        #[ts(type = "Record<string, Json>")]
+        input: serde_json::Value,
+        result: ToolResult,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PartBody {
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        data: String,
+        alt: Option<String>,
+    },
+    Reasoning {
+        text: String,
+        #[ts(type = "number")]
+        elapsed_seconds: u64,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        progress: ToolProgress,
+    },
+    Summary {
+        text: String,
+        covered_through: String,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+pub struct Part {
+    pub id: String,
+    pub body: PartBody,
+}
+impl From<&core::Part> for Part {
+    fn from(p: &core::Part) -> Self {
+        Self {
+            id: p.id.to_string(),
+            body: match &p.body {
+                core::PartBody::Text { text } => PartBody::Text { text: text.clone() },
+                core::PartBody::Image {
+                    media_type,
+                    data,
+                    alt,
+                } => PartBody::Image {
+                    media_type: media_type.clone(),
+                    data: base64::engine::general_purpose::STANDARD.encode(data),
+                    alt: alt.clone(),
+                },
+                core::PartBody::Reasoning {
+                    text,
+                    elapsed_seconds,
+                } => PartBody::Reasoning {
+                    text: text.clone(),
+                    elapsed_seconds: *elapsed_seconds,
+                },
+                core::PartBody::Summary {
+                    text,
+                    covered_through,
+                } => PartBody::Summary {
+                    text: text.clone(),
+                    covered_through: covered_through.to_string(),
+                },
+                core::PartBody::Tool {
+                    call_id,
+                    name,
+                    progress,
+                } => PartBody::Tool {
+                    call_id: call_id.to_string(),
+                    name: name.clone(),
+                    progress: match progress {
+                        core::ToolProgress::Preparing { input_text } => ToolProgress::Preparing {
+                            input_text: input_text.clone(),
+                        },
+                        core::ToolProgress::Running { input } => ToolProgress::Running {
+                            input: input.clone(),
+                        },
+                        core::ToolProgress::Finished { input, result } => ToolProgress::Finished {
+                            input: input.clone(),
+                            result: result.into(),
+                        },
+                    },
+                },
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Normal,
+    Compaction,
+}
+#[derive(Clone, Serialize, TS)]
+pub struct Message {
+    pub id: String,
+    pub session_id: String,
+    pub branch_id: String,
+    pub parent_id: Option<String>,
+    pub role: Role,
+    pub kind: MessageKind,
+    pub parts: Vec<Part>,
+    pub queue_order: Option<String>,
+    pub queue: Option<Delivery>,
+    pub execution: Option<Execution>,
+    pub reply_to: Option<MessageRef>,
+    pub source: Option<MessageRef>,
+    pub created_at: String,
+}
+impl From<&core::Message> for Message {
+    fn from(m: &core::Message) -> Self {
+        Self {
+            id: m.id.to_string(),
+            session_id: m.session_id.to_string(),
+            branch_id: m.branch_id.to_string(),
+            parent_id: m.parent_id.map(|id| id.to_string()),
+            role: match m.role {
+                core::Role::User => Role::User,
+                core::Role::Assistant => Role::Assistant,
+                core::Role::System => Role::System,
+            },
+            kind: match m.kind {
+                core::MessageKind::Normal => MessageKind::Normal,
+                core::MessageKind::Compaction => MessageKind::Compaction,
+            },
+            parts: m.parts.iter().map(Into::into).collect(),
+            queue_order: m.queue_order.map(|o| o.0.to_string()),
+            queue: m.queue.as_ref().map(|q| match q {
+                core::Delivery::Queued => Delivery::Queued,
+                core::Delivery::Claimed { by } => Delivery::Claimed { by: by.to_string() },
+                core::Delivery::Consumed { by } => Delivery::Consumed { by: by.into() },
+                core::Delivery::Withdrawn { at } => Delivery::Withdrawn { at: at.clone() },
+            }),
+            execution: m.execution.as_ref().map(|e| match e {
+                core::MessageExecution::Running { started_at, usage } => Execution::Running {
+                    started_at: started_at.clone(),
+                    usage: (*usage).into(),
+                },
+                core::MessageExecution::Finished {
+                    started_at,
+                    finished_at,
+                    result,
+                    usage,
+                } => Execution::Finished {
+                    started_at: started_at.clone(),
+                    finished_at: finished_at.clone(),
+                    result: result.into(),
+                    usage: (*usage).into(),
+                },
+            }),
+            reply_to: m.reply_to.as_ref().map(Into::into),
+            source: m.source.as_ref().map(Into::into),
+            created_at: m.created_at.clone(),
         }
     }
 }
@@ -527,14 +501,13 @@ pub struct Snapshot {
     pub scope: Scope,
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
-    pub entries: Vec<Entry>,
-    pub turns: Vec<Turn>,
-    pub previews: Vec<Preview>,
+    pub branches: Vec<Branch>,
+    pub messages: Vec<Message>,
 }
 impl From<&ash_app::Snapshot> for Snapshot {
-    fn from(v: &ash_app::Snapshot) -> Self {
+    fn from(s: &ash_app::Snapshot) -> Self {
         Self {
-            scope: match &v.scope {
+            scope: match &s.scope {
                 ash_app::Scope::Projects => Scope::Projects,
                 ash_app::Scope::Project { project_id } => Scope::Project {
                     project_id: project_id.to_string(),
@@ -543,28 +516,55 @@ impl From<&ash_app::Snapshot> for Snapshot {
                     session_id: session_id.to_string(),
                 },
             },
-            projects: v.projects.iter().map(Into::into).collect(),
-            sessions: v.sessions.iter().map(Into::into).collect(),
-            entries: v.entries.iter().map(Into::into).collect(),
-            turns: v.turns.iter().map(Into::into).collect(),
-            previews: v.previews.iter().map(Into::into).collect(),
+            projects: s.projects.iter().map(Into::into).collect(),
+            sessions: s.sessions.iter().map(Into::into).collect(),
+            branches: s.branches.iter().map(Into::into).collect(),
+            messages: s.messages.iter().map(|m| m.as_ref().into()).collect(),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct BranchChange {
+    pub snapshot: Snapshot,
+    pub draft: Option<Input>,
+}
+impl From<&ash_app::BranchChange> for BranchChange {
+    fn from(c: &ash_app::BranchChange) -> Self {
+        Self {
+            snapshot: (&c.snapshot).into(),
+            draft: c.draft.as_ref().map(Into::into),
         }
     }
 }
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project { project: Project },
-    Preferences { model: String },
-    Session { view: Box<Session> },
-    SessionDeleted { session_id: String },
-    Entry { entry: Entry },
-    Turn { turn: Turn },
-    Preview { preview: Preview },
+    Project {
+        project: Project,
+    },
+    Preferences {
+        model: String,
+    },
+    Session {
+        view: Box<Session>,
+    },
+    SessionDeleted {
+        session_id: String,
+    },
+    Branch {
+        branch: Branch,
+    },
+    MessageUpsert {
+        message: Box<Message>,
+    },
+    MessageDelete {
+        session_id: String,
+        message_id: String,
+    },
 }
 impl From<&ash_app::Change> for Change {
-    fn from(v: &ash_app::Change) -> Self {
-        match v {
+    fn from(c: &ash_app::Change) -> Self {
+        match c {
             ash_app::Change::Project { project } => Self::Project {
                 project: project.into(),
             },
@@ -577,41 +577,50 @@ impl From<&ash_app::Change> for Change {
             ash_app::Change::SessionDeleted { session_id } => Self::SessionDeleted {
                 session_id: session_id.to_string(),
             },
-            ash_app::Change::Entry { view } => Self::Entry { entry: view.into() },
-            ash_app::Change::Turn { turn } => Self::Turn { turn: turn.into() },
-            ash_app::Change::Preview { preview } => Self::Preview {
-                preview: preview.into(),
+            ash_app::Change::Branch { branch } => Self::Branch {
+                branch: branch.into(),
+            },
+            ash_app::Change::MessageUpsert { message } => Self::MessageUpsert {
+                message: Box::new(message.as_ref().into()),
+            },
+            ash_app::Change::MessageDelete {
+                session_id,
+                message_id,
+            } => Self::MessageDelete {
+                session_id: session_id.to_string(),
+                message_id: message_id.to_string(),
             },
         }
     }
 }
 pub(crate) fn typescript() -> String {
-    let mut result = String::from("// Generated by cargo run -p ash-web --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
+    let mut result=String::from("// Generated by cargo run -p ash-web --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
     let config = ts_rs::Config::default();
     for declaration in [
         Content::decl(&config),
         Input::decl(&config),
         Usage::decl(&config),
-        TurnResult::decl(&config),
-        TurnKind::decl(&config),
-        Turn::decl(&config),
+        MessageResult::decl(&config),
         ModelOption::decl(&config),
         Models::decl(&config),
         Project::decl(&config),
-        ForkPoint::decl(&config),
+        Scope::decl(&config),
         Origin::decl(&config),
         Session::decl(&config),
-        Source::decl(&config),
-        Processing::decl(&config),
+        Branch::decl(&config),
+        MessageRef::decl(&config),
+        Delivery::decl(&config),
+        Execution::decl(&config),
         ReceivedInput::decl(&config),
         ToolResult::decl(&config),
-        ToolCall::decl(&config),
-        Item::decl(&config),
-        Body::decl(&config),
-        Entry::decl(&config),
-        Scope::decl(&config),
-        Preview::decl(&config),
+        ToolProgress::decl(&config),
+        PartBody::decl(&config),
+        Part::decl(&config),
+        Role::decl(&config),
+        MessageKind::decl(&config),
+        Message::decl(&config),
         Snapshot::decl(&config),
+        BranchChange::decl(&config),
         Change::decl(&config),
     ] {
         result.push_str("export ");

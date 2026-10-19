@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mockConversation, waitForApp, setTheme } from './test-helpers.js';
+import { makeMessage, textPart, zeroUsage, mockConversation, waitForApp, setTheme } from './test-helpers.js';
 const browser = await chromium.launch({executablePath:process.env.ASH_WEB_BROWSER_PATH,args:['--no-sandbox']});
 const page = await browser.newPage({viewport:{width:1440,height:960}}), errors=[];
 page.on('pageerror',e=>errors.push(e.message));
@@ -62,14 +62,14 @@ try {
   const history = streamPage.locator('#conversation');
   await history.evaluate(node => { node.scrollTop = 100; });
   await streamPage.locator('#scroll-bottom').waitFor({state:'visible'});
-  const preview = {session_id:'render-session',turn_id:'live-turn',entry_id:'live-entry',text:'New streaming output',thought:'',tool:null,truncated:false};
-  const emit = value => {for(const socket of fixture.sockets) socket.send(JSON.stringify({jsonrpc:'2.0',method:'event',params:{subscription_id:'3',event:{kind:'preview',preview:value}}}));};
-  emit(preview);await streamPage.locator('#entry-live-entry .conversation-step').waitFor();
+  const preview = makeMessage('live-entry','render-session',[textPart('live-text','New streaming output')],{parent_id:'output-entry',execution:{kind:'running',started_at:'',usage:zeroUsage}});
+  const emit=message=>fixture.emit(message);
+  emit(preview);await streamPage.locator('#message-live-entry .conversation-step').waitFor();
   assert.equal(await history.evaluate(node => node.scrollTop), 100, 'Streaming does not interrupt reading earlier messages');
   await history.evaluate(node => { node.scrollTop = node.scrollHeight; });
   await streamPage.locator('#scroll-bottom').waitFor({state:'hidden'});
-  emit({...preview,text:Array(30).fill('Continuing the response.').join('\n\n')});
-  await streamPage.locator('#entry-live-entry .markdown p').nth(29).waitFor();
+  emit({...preview,parts:[textPart('live-text',Array(30).fill('Continuing the response.').join('\n\n'))]});
+  await streamPage.locator('#message-live-entry .markdown p').nth(29).waitFor();
   await streamPage.waitForFunction(atBottom);
   await history.focus();await history.press('Home');
   await streamPage.locator('#scroll-bottom').waitFor({state:'visible'});

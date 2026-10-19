@@ -177,6 +177,10 @@ impl Models {
         Ok(provider_id(id).to_owned())
     }
 
+    pub(crate) fn api_model(&self, id: &str) -> Result<String> {
+        Ok(self.entry(id)?.model_id.as_str().to_owned())
+    }
+
     pub fn protocol(&self, id: &str) -> Result<String> {
         Ok(self.entry(id)?.provider.protocol.to_string())
     }

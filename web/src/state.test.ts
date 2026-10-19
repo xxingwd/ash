@@ -1,163 +1,118 @@
 import { describe, it, expect } from 'vitest';
-import { Projection, orderedEntries } from './state';
-import type { Entry, Preview, Turn, Snapshot } from './protocol';
-const input = (id: string, seq: string): Entry => ({
+import { Projection } from './state';
+import type { Message, Session, Snapshot } from './protocol';
+const usage = { input_tokens: 0, output_tokens: 0, generation_ms: 0 };
+const input = (id: string, order = '1'): Message => ({
   id,
   session_id: 's',
+  branch_id: 'b',
+  parent_id: null,
+  role: 'user',
+  kind: 'normal',
+  parts: [{ id: `part-${id}`, body: { kind: 'text', text: 'same' } }],
+  queue_order: order,
+  queue: { kind: 'queued' },
+  execution: null,
+  reply_to: null,
+  source: null,
   created_at: '',
-  discarded_at: null,
-  body: {
-    kind: 'input',
-    source: { kind: 'user' },
-    in_reply_to: null,
-    input: { content: [{ kind: 'text', text: 'same' }] },
-    queue_order: seq,
-    processing: { kind: 'turn', turn_id: id, history_seq: seq },
-  },
 });
-const preview: Preview = {
-  session_id: 's',
-  entry_id: 'out',
-  turn_id: 't',
-  text: 'preview',
-  thought: '',
-  tool: null,
-  truncated: false,
-};
-const turn: Turn = {
-  id: 't',
-  session_id: 's',
-  kind: 'input',
-  started_at: '',
-  result: { kind: 'cancelled' },
-  confirmed_usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
-};
-describe('canonical projection', () => {
-  it('preserves immutable entry identities across refreshed snapshots', () => {
-    const state = new Projection();
-    const original = input('input', '1');
-    const output: Entry = {
-      ...input('output', '2'),
-      body: { kind: 'output', turn_id: 't', history_seq: '2', items: [{ kind: 'text', text: 'reply' }] },
-    };
+const output = (): Message => ({
+  ...input('out'),
+  role: 'assistant',
+  queue_order: null,
+  queue: null,
+  execution: { kind: 'running', started_at: '', usage },
+});
+const snapshot = (messages: Message[]): Snapshot => ({
+  scope: { kind: 'session', session_id: 's' },
+  projects: [],
+  sessions: [],
+  branches: [],
+  messages,
+});
+describe('canonical message projection', () => {
+  it('retains unchanged part identities across refreshed snapshots', () => {
+    const state = new Projection(),
+      original = input('in');
     state.put(original);
-    state.put(output);
-    state.install({
-      scope: { kind: 'session', session_id: 's' },
-      entries: structuredClone([original, output]),
-      projects: [],
-      sessions: [],
-      turns: [],
-      previews: [],
-    });
-    expect(state.entries.get('input')).toBe(original);
-    expect(state.entries.get('output')).toBe(output);
-    state.put({ ...original, discarded_at: '2026-10-19T00:00:00Z' });
-    expect(state.entries.get('input')?.discarded_at).toBe('2026-10-19T00:00:00Z');
+    state.install(snapshot(structuredClone([original])));
+    expect(state.messages.get('in')?.parts[0]).toBe(original.parts[0]);
   });
-  it('updates processing references while retaining unchanged facts', () => {
-    const state = new Projection();
-    const original = input('input', '1');
-    const pending: Entry = {
-      ...original,
-      body: {
-        ...(original.body as Extract<Entry['body'], { kind: 'input' }>),
-        processing: { kind: 'pending' },
-      },
-    };
-    state.put(pending);
-    state.put(original);
-    expect(state.entries.get('input')).toBe(original);
-    const consumed: Entry = {
-      ...original,
-      body: {
-        ...(original.body as Extract<Entry['body'], { kind: 'input' }>),
-        processing: { kind: 'consumed_by', entry_id: 'output', tool_call_id: 'tool' },
-      },
-    };
-    state.put(consumed);
-    expect(state.entries.get('input')).toBe(consumed);
-    state.put(structuredClone(consumed));
-    expect(state.entries.get('input')).toBe(consumed);
-  });
-  it('purges deleted session facts while preserving messages delivered to another session', () => {
-    const state = new Projection();
-    state.put(input('deleted', '1'));
-    const delivered = { ...input('delivered', '1'), session_id: 'other' };
-    state.put(delivered);
-    state.apply({ kind: 'turn', turn });
-    state.apply({ kind: 'preview', preview: { ...preview, turn_id: 'active' } });
-    state.apply({ kind: 'session_deleted', session_id: 's' });
-    expect([...state.entries.values()]).toEqual([delivered]);
-    expect(state.turns.size).toBe(0);
-    expect(state.previews.size).toBe(0);
-  });
-  it('replaces a preview only by matching EntryId and removes unfinished previews on terminal', () => {
-    const state = new Projection();
-    state.apply({ kind: 'preview', preview });
-    state.apply({ kind: 'entry', entry: input('other', '1') });
-    expect(state.previews.has('out')).toBe(true);
-    state.apply({
-      kind: 'entry',
-      entry: {
-        ...input('out', '2'),
-        body: {
-          kind: 'output',
-          turn_id: 't',
-          history_seq: '2',
-          items: [{ kind: 'text', text: 'confirmed' }],
-        },
-      },
-    });
-    expect(state.previews.size).toBe(0);
-    state.apply({ kind: 'preview', preview: { ...preview, entry_id: 'unfinished' } });
-    state.apply({ kind: 'turn', turn });
-    expect(state.previews.size).toBe(0);
-    state.apply({ kind: 'preview', preview: { ...preview, entry_id: 'late' } });
-    expect(state.previews.size).toBe(0);
-  });
-  it('keeps repeated identical text as distinct identities and sorts decimal sequences exactly', () => {
-    const entries = [input('a', '9007199254740993'), input('b', '9007199254740992')];
-    expect(orderedEntries(entries, 's').map((e) => e.id)).toEqual(['b', 'a']);
-  });
-  it('keeps full facts from overlapping session snapshots', () => {
-    const state = new Projection();
-    state.put(input('old', '1'));
-    const snapshot: Snapshot = {
-      scope: { kind: 'session', session_id: 's' },
-      entries: [input('old', '1'), input('new', '2')],
-      projects: [],
-      sessions: [],
-      turns: [],
-      previews: [],
-    };
-    state.install(snapshot);
-    expect([...state.entries.keys()]).toEqual(['old', 'new']);
-  });
-  it('does not let an older pending page revive a claimed input', () => {
-    const state = new Projection();
-    const claimed = input('a', '1');
-    state.put(claimed);
+  it('replaces the complete message to remove temporary tails', () => {
+    const state = new Projection(),
+      message = output();
     state.put({
-      ...claimed,
-      body: {
-        ...(claimed.body as Extract<Entry['body'], { kind: 'input' }>),
-        processing: { kind: 'pending' },
-      },
+      ...message,
+      parts: [...message.parts, { id: 'temporary', body: { kind: 'text', text: 'retry me' } }],
     });
-    expect(state.entries.get('a')?.body).toEqual(claimed.body);
+    state.put(message);
+    expect(state.messages.get('out')?.parts).toEqual(message.parts);
+    state.put({
+      ...message,
+      execution: { kind: 'finished', started_at: '', finished_at: '', result: { kind: 'cancelled' }, usage },
+    });
+    state.put({ ...message, parts: [] });
+    expect(state.messages.get('out')?.execution?.kind).toBe('finished');
   });
-  it('retains all entries without reserializing history for each preview', () => {
+  it('does not revive claimed, consumed or withdrawn inputs from an old pending page', () => {
+    for (const queue of [
+      { kind: 'claimed', by: 'out' },
+      { kind: 'consumed', by: { session_id: 's', message_id: 'out', part_id: 'tool' } },
+      { kind: 'withdrawn', at: '' },
+    ] as const) {
+      const state = new Projection(),
+        message = { ...input('in'), queue };
+      state.put(message);
+      state.put(input('in'));
+      expect(state.messages.get('in')?.queue).toEqual(queue);
+    }
+  });
+  it('purges deleted sessions while retaining messages delivered to other sessions', () => {
+    const state = new Projection(),
+      delivered = { ...input('delivered'), session_id: 'other' };
+    state.put(input('deleted'));
+    state.put(delivered);
+    state.apply({ kind: 'session_deleted', session_id: 's' });
+    expect([...state.messages.values()]).toEqual([delivered]);
+  });
+  it('orders the selected path by parent identity and keeps equal text distinct', () => {
     const state = new Projection();
-    for (let i = 0; i < 600; i++) state.put(input(String(i), String(i)));
-    expect(state.entries.size).toBe(600);
-    const entry = state.entries.get('599')!;
-    Object.defineProperty(entry, 'toJSON', {
+    state.sessions.set('s', { id: 's', selected_branch_id: 'b' } as Session);
+    state.branches.set('b', { id: 'b', session_id: 's', fork_message_id: null, head_message_id: 'b' });
+    state.put({ ...input('b'), parent_id: 'a', queue: { kind: 'claimed', by: 'out' } });
+    state.put({ ...input('a'), queue: { kind: 'claimed', by: 'out' } });
+    state.put(input('queued-b', '9007199254740993'));
+    state.put(input('queued-a', '9007199254740992'));
+    expect(state.history('s').map((m) => m.id)).toEqual(['a', 'b']);
+    expect(state.queued('s').map((m) => m.id)).toEqual(['queued-a', 'queued-b']);
+  });
+  it('keeps shared history when changing branch cursors', () => {
+    const state = new Projection();
+    state.put(input('prefix'));
+    state.put({ ...input('old'), parent_id: 'prefix' });
+    state.install({
+      ...snapshot([{ ...input('new'), parent_id: 'prefix' }]),
+      sessions: [{ id: 's', selected_branch_id: 'new-branch' } as Session],
+      branches: [{ id: 'new-branch', session_id: 's', fork_message_id: 'prefix', head_message_id: 'new' }],
+    });
+    expect(state.history('s').map((m) => m.id)).toEqual(['prefix', 'new']);
+    expect(state.messages.has('old')).toBe(true);
+  });
+  it('updates one message without serializing unrelated history', () => {
+    const state = new Projection();
+    for (let i = 0; i < 600; i++) state.put(input(String(i)));
+    Object.defineProperty(state.messages.get('599')!, 'toJSON', {
       value: () => {
-        throw new Error('history was reserialized');
+        throw new Error('history reserialized');
       },
     });
-    for (let i = 0; i < 50; i++) state.apply({ kind: 'preview', preview: { ...preview, text: String(i) } });
-    expect(state.previews.get('out')?.text).toBe('49');
+    for (let i = 0; i < 50; i++)
+      state.apply({
+        kind: 'message_upsert',
+        message: { ...output(), parts: [{ id: 'stream', body: { kind: 'text', text: String(i) } }] },
+      });
+    expect(state.messages.get('out')?.parts[0].body).toEqual({ kind: 'text', text: '49' });
+    expect(state.messages.size).toBe(601);
   });
 });

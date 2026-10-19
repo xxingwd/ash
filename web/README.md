@@ -1,7 +1,7 @@
 # Ash Web client
 
-Status: complete subscriptions, Copy/Fork and removal of Undo are implemented.
-Local validation and breaking-switch details are recorded in [todo.md](../todo.md).
+The production client uses Message/Part with shared Branch cursors.
+Implementation and breaking-switch details are recorded in [todo2.md](../todo2.md) and [MIGRATING.md](../MIGRATING.md).
 
 `web/` is a SolidJS + strict TypeScript client built with Vite. Kobalte supplies unstyled
 accessible buttons, text fields, menus, dialogs/drawers, collapsibles, tabs, toggles, alerts,
@@ -54,7 +54,7 @@ Projects and Session facts live in the host's SQLite database and are shared acr
 Open an existing server directory to register it. Removing it archives navigation; reopening its
 canonical path restores the registration. A new conversation stays a per-project browser draft
 until the first nonempty send. The client saves draft, create/copy destination identity and exact
-submission EntryId before network calls; reconnect does not automatically submit business commands.
+submission MessageId and BranchId before network calls; reconnect does not automatically submit business commands.
 
 One host owns each data directory. A second CLI/Web host fails rather than becoming read-only.
 Idle Sessions have no resident Agent. A new durable Input enables their work. Background pages
@@ -63,8 +63,8 @@ manual refresh can reconnect again. Disconnect does not cancel accepted executio
 stopped queue.
 
 The client subscribes to the project registry, complete project summaries and complete
-Session state. A Session snapshot contains all public Entries/Turns, Pending, current execution and
-previews, marks/configuration/usage and related Agent/communication state. Later changes directly
+Session state. A Session snapshot contains the selected Message path and queue, all Branch cursors,
+marks/configuration/usage and related Agent/communication state. Later changes directly
 update the canonical Store. No page/content query or separate collaboration subscription is
 required to finish hydration. There is no fixed project eviction or silent record cutoff.
 
@@ -73,17 +73,21 @@ and restores every still-used scope after reconnect. Components render state; th
 streams or separate recovery loops. Complete replacement snapshots and old-connection isolation
 provide recovery without event replay or business-command retries.
 
-Previews are temporary and replaced only by the matching committed EntryId. Terminal Turn facts
-clear unfinished previews. Rendering coalesces changes to animation frames and preserves Markdown
+Each message upsert replaces the complete public Message, including its Parts array. The host
+keeps confirmed Parts durable and streams a temporary tail; retries and cancellation replace that
+tail with confirmed content. Stable MessageId/PartId identities preserve unchanged DOM and Markdown
 prefix nodes. Rendering may window DOM nodes, but must not evict facts or truncate history to fit
-a byte budget. Public snapshot bodies and attachments are complete; private provider continuation
-and credentials stay on the host. Numeric order fields use decimal strings and BigInt.
+a byte budget. Public attachments are complete; private provider continuation and credentials stay
+on the host. Queue order fields use decimal strings and BigInt.
 
-Copy physically duplicates the selected Session's durable data into an independent new Session.
-Fork copies a prefix before/through a selected committed Entry, preserving every original record
-in the source. “Start again here” forks before an Input and fills the new local editor without
-sending it. New Turn/Entry IDs and internal references are remapped. Neither operation clones live
-tasks or activates copied Pending. A saved destination SessionId identifies the creation request.
+Copy physically duplicates all durable branches and messages into an independent new Session,
+remaps internal references and clears provider continuation. Fork adds a Branch cursor in the same
+Session without copying history. Regenerate forks before the triggering input and sends a new
+input; editing a sent user message forks before it and restores its text/image draft without sending.
+Original branch queues stay on their branch. Switching an active branch validates before cancelling,
+waits for execution to finish, then publishes a complete path snapshot to every observing client.
+Saved destination SessionId/BranchId/MessageId identities make uncertain results retryable without
+duplicating work. Neither reads nor subscriptions activate execution.
 
 Undo/Redo and history-head mutation are removed. Withdraw remains for unclaimed
 Pending user inputs. Stop waits for root cancellation and preserves Pending; resume is explicit.
@@ -125,7 +129,7 @@ and a small prefix-preserving DOM patcher. Themes and ordered system-font prefer
 persist locally and synchronize across tabs. Navigation, forms and prose share a sans-serif stack;
 code, diffs and terminals use a separate monospace stack. Inputs indicate focus through their
 surface color without adding borders; keyboard navigation keeps visible control focus. No remote font download is needed. Settings edit
-model/provider and MCP/skill configuration. Saved models update the live catalog; later executions use the new model and extension configuration while active Turns retain their current environment. Skills can be installed from Git into the current project or user skill directory and reloaded without restarting.
+model/provider and MCP/skill configuration. Saved models update the live catalog; later executions use the new model and extension configuration while active executions retain their current environment. Skills can be installed from Git into the current project or user skill directory and reloaded without restarting.
 
 ## Verification
 
@@ -146,7 +150,7 @@ cargo run -p ash-web --example browser_fixture
 
 It prints JSON containing `url`, a temporary `project` directory, `project_id` and `session_id`.
 SQLite, App, Runtime and the production router are real; only the model client is deterministic.
-The `hold` prompt remains active until explicitly stopped; `fail` produces a deterministic failed Turn. The fixture uses no external model API
+The `hold` prompt remains active until explicitly stopped; `fail` produces a deterministic failed Message. The fixture uses no external model API
 or user credentials. Ctrl+C closes the host and removes its temporary data. Set
 `ASH_WEB_FIXTURE_PORT=8096` for another port. Use a fresh fixture for a complete suite run.
 
@@ -157,6 +161,7 @@ export ASH_WEB_TEST_URL=http://127.0.0.1:8092
 export ASH_WEB_TEST_PROJECT=/tmp/ash-browser-EXAMPLE/workspace
 # Optional: export ASH_WEB_BROWSER_PATH=/path/to/chromium
 npm --prefix web run test:browser
+npm --prefix web run test:images
 npm --prefix web run test:session
 npm --prefix web run test:stability
 npm --prefix web run test:queue
@@ -175,6 +180,7 @@ stop/reload/resume, Fork/restart and source preservation. `test:session` verifie
 identity before transmission, a committed send with its response lost across page reload, Copy UI,
 archive/discard restoration, failed-input draft refill and bound Agent reconnect. Rust tests cover
 full state beyond previous cutoffs and transactional copying; see N01–N12 in todo.md.
+`test:images` covers upload/paste/drop, image-only messages, draft recovery, editing and regeneration.
 Render/theme/font tests intercept the current WebSocket DTO, without REST/SSE emulation.
 Workspace/settings tests keep real resource APIs, Git and PTY IO. Run settings last or on a separate
 fixture: it deliberately changes the model catalog. Screenshots go into ignored `tmp/`.

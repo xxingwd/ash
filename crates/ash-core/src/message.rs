@@ -1,6 +1,6 @@
 use crate::{
     AppError, AshError, BranchId, Content, Input, Item, QueueOrder, SessionId, StopReason,
-    ToolCall, ToolCallId, ToolOutput, TurnStats,
+    ToolCall, ToolCallId, ToolOutput, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,20 +58,20 @@ impl MessageResult {
 pub enum MessageExecution {
     Running {
         started_at: String,
-        usage: TurnStats,
+        usage: Usage,
     },
     Finished {
         started_at: String,
         finished_at: String,
         result: MessageResult,
-        usage: TurnStats,
+        usage: Usage,
     },
 }
 impl MessageExecution {
     pub fn is_running(&self) -> bool {
         matches!(self, Self::Running { .. })
     }
-    pub fn usage(&self) -> TurnStats {
+    pub fn usage(&self) -> Usage {
         match self {
             Self::Running { usage, .. } | Self::Finished { usage, .. } => *usage,
         }
@@ -269,7 +269,7 @@ impl Branch {
             queue: None,
             execution: Some(MessageExecution::Running {
                 started_at: started_at.clone(),
-                usage: TurnStats::default(),
+                usage: Usage::default(),
             }),
             reply_to: Some(input.reference(None)),
             source: None,
@@ -350,7 +350,7 @@ impl Message {
             content: self.parts.iter().filter_map(Part::content).collect(),
         }
     }
-    pub fn usage(&self) -> TurnStats {
+    pub fn usage(&self) -> Usage {
         self.execution
             .as_ref()
             .map(MessageExecution::usage)
@@ -366,7 +366,7 @@ impl Message {
             part_id,
         }
     }
-    pub fn confirm(&mut self, parts: Vec<Part>, usage: TurnStats) -> Result<(), AshError> {
+    pub fn confirm(&mut self, parts: Vec<Part>, usage: Usage) -> Result<(), AshError> {
         let Some(MessageExecution::Running { usage: current, .. }) = &mut self.execution else {
             return Err(AppError::Conflict.into());
         };
@@ -395,7 +395,7 @@ impl Message {
         &mut self,
         result: MessageResult,
         finished_at: String,
-        usage: TurnStats,
+        usage: Usage,
     ) -> Result<(), AshError> {
         let Some(MessageExecution::Running {
             started_at,
@@ -475,27 +475,6 @@ impl Message {
     }
 }
 
-/// Runtime-only overlay. Discarding a failed attempt never edits confirmed Parts.
-#[derive(Debug, Default)]
-pub struct MessageTail {
-    parts: Vec<Part>,
-}
-impl MessageTail {
-    pub fn replace(&mut self, parts: Vec<Part>) {
-        self.parts = parts;
-    }
-    pub fn clear(&mut self) {
-        self.parts.clear();
-    }
-    pub fn view(&self, message: &Message) -> Message {
-        let mut view = message.clone();
-        if message.is_running() {
-            view.parts.extend(self.parts.iter().cloned());
-        }
-        view
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,8 +497,8 @@ mod tests {
             .claim(&mut input, MessageId::new(), "2026-10-19T00:00:01Z".into())
             .unwrap()
     }
-    fn usage() -> TurnStats {
-        TurnStats {
+    fn usage() -> Usage {
+        Usage {
             input_tokens: 7,
             output_tokens: 3,
             generation_ms: 10,
@@ -626,33 +605,9 @@ mod tests {
     }
 
     #[test]
-    fn discarding_failed_attempt_removes_only_temporary_text_and_keeps_tool_result() {
-        let mut message = running();
-        message.confirm(vec![tool()], usage()).unwrap();
-        let confirmed = message.clone();
-        let mut tail = MessageTail::default();
-        tail.replace(vec![Part::text("failed attempt")]);
-        let preview = tail.view(&message);
-        assert_eq!(preview.parts.len(), 2);
-        assert_eq!(preview.parts[0].id, confirmed.parts[0].id);
-        tail.clear();
-        assert_eq!(tail.view(&message), confirmed);
-        let retry = Part::text("new attempt");
-        assert_ne!(retry.id, preview.parts[1].id);
-        tail.replace(vec![retry]);
-        assert_eq!(tail.view(&message).parts.len(), 2);
-        assert_eq!(
-            message, confirmed,
-            "an overlay must never mutate durable history"
-        );
-    }
-
-    #[test]
     fn cancellation_keeps_confirmed_prefix_and_hides_late_temporary_parts() {
         let mut message = running();
         message.confirm(vec![tool()], usage()).unwrap();
-        let mut tail = MessageTail::default();
-        tail.replace(vec![Part::text("unconfirmed")]);
         message
             .finish(
                 MessageResult::Cancelled,
@@ -660,7 +615,6 @@ mod tests {
                 usage(),
             )
             .unwrap();
-        assert_eq!(tail.view(&message), message);
         assert_eq!(message.parts.len(), 1);
         assert!(message
             .confirm(vec![Part::text("late response")], usage())
@@ -676,7 +630,7 @@ mod tests {
         assert!(message.confirm(vec![part], usage()).is_err());
         assert_eq!(message, previous);
         assert!(message
-            .confirm(vec![Part::text("less usage")], TurnStats::default())
+            .confirm(vec![Part::text("less usage")], Usage::default())
             .is_err());
         assert_eq!(message, previous);
         let unfinished = Part::new(PartBody::Tool {

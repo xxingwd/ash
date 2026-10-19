@@ -3,32 +3,25 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type Content = { kind: 'text'; text: string } | { kind: 'image'; media_type: string; data: string };
 export type Input = { content: Array<Content> };
 export type Usage = { input_tokens: number; output_tokens: number; generation_ms: number };
-export type TurnResult =
+export type MessageResult =
   | { kind: 'yielded' }
   | { kind: 'stopped'; reason: string }
   | { kind: 'cancelled' }
   | { kind: 'interrupted' }
   | { kind: 'truncated' }
   | { kind: 'failed'; error: string };
-export type TurnKind = 'input' | 'compaction';
-export type Turn = {
-  id: string;
-  session_id: string;
-  kind: TurnKind;
-  started_at: string;
-  result: TurnResult | null;
-  confirmed_usage: Usage;
-};
 export type ModelOption = { id: string; name: string; provider: string; current: boolean; recent: boolean };
 export type Models = { current: string; choices: Array<ModelOption> };
 export type Project = { id: string; directory: string; name: string | null; archived: boolean };
-export type ForkPoint = { kind: 'before'; entry_id: string } | { kind: 'through'; entry_id: string };
-export type Origin = { session_id: string; point: ForkPoint | null };
+export type Scope =
+  { kind: 'projects' } | { kind: 'project'; project_id: string } | { kind: 'session'; session_id: string };
+export type Origin = { session_id: string };
 export type Session = {
   id: string;
   project_id: string;
   parent_id: string | null;
   root_id: string;
+  selected_branch_id: string;
   name: string;
   title: string | null;
   model: string;
@@ -37,70 +30,73 @@ export type Session = {
   revision: string;
   origin: Origin | null;
   created_at: string;
-  active_turn: Turn | null;
-  last_turn: Turn | null;
+  active_message_id: string | null;
+  last_result: MessageResult | null;
   queued: number;
   dispatch_enabled: boolean;
   stopping: boolean;
   usage: Usage;
 };
-export type Source =
-  { kind: 'user' } | { kind: 'agent'; turn_id: string; entry_id: string; tool_call_id: string };
-export type Processing =
-  | { kind: 'pending' }
-  | { kind: 'turn'; turn_id: string; history_seq: string }
-  | { kind: 'consumed_by'; entry_id: string; tool_call_id: string };
-export type ReceivedInput = { entry_id: string; session_id: string; input: Input };
+export type Branch = {
+  id: string;
+  session_id: string;
+  fork_message_id: string | null;
+  head_message_id: string | null;
+};
+export type MessageRef = { session_id: string; message_id: string; part_id: string | null };
+export type Delivery =
+  | { kind: 'queued' }
+  | { kind: 'claimed'; by: string }
+  | { kind: 'consumed'; by: MessageRef }
+  | { kind: 'withdrawn'; at: string };
+export type Execution =
+  | { kind: 'running'; started_at: string; usage: Usage }
+  | { kind: 'finished'; started_at: string; finished_at: string; result: MessageResult; usage: Usage };
+export type ReceivedInput = { message_id: string; session_id: string; input: Input };
 export type ToolResult =
   | { kind: 'ok'; text: string; attachments: Array<Content>; messages: Array<ReceivedInput> }
   | { kind: 'error'; error: string };
-export type ToolCall = { id: string; name: string; arguments: Record<string, Json>; result: ToolResult };
-export type Item =
+export type ToolProgress =
+  | { kind: 'preparing'; input_text: string }
+  | { kind: 'running'; input: Record<string, Json> }
+  | { kind: 'finished'; input: Record<string, Json>; result: ToolResult };
+export type PartBody =
   | { kind: 'text'; text: string }
-  | { kind: 'thought'; text: string; elapsed_seconds: number }
-  | { kind: 'tool_call'; call: ToolCall };
-export type Body =
-  | {
-      kind: 'input';
-      source: Source;
-      in_reply_to: string | null;
-      input: Input;
-      queue_order: string;
-      processing: Processing;
-    }
-  | { kind: 'output'; turn_id: string; history_seq: string; items: Array<Item> }
-  | { kind: 'summary'; turn_id: string; history_seq: string; covered_through: string; text: string };
-export type Entry = {
+  | { kind: 'image'; media_type: string; data: string; alt: string | null }
+  | { kind: 'reasoning'; text: string; elapsed_seconds: number }
+  | { kind: 'tool'; call_id: string; name: string; progress: ToolProgress }
+  | { kind: 'summary'; text: string; covered_through: string };
+export type Part = { id: string; body: PartBody };
+export type Role = 'user' | 'assistant' | 'system';
+export type MessageKind = 'normal' | 'compaction';
+export type Message = {
   id: string;
   session_id: string;
+  branch_id: string;
+  parent_id: string | null;
+  role: Role;
+  kind: MessageKind;
+  parts: Array<Part>;
+  queue_order: string | null;
+  queue: Delivery | null;
+  execution: Execution | null;
+  reply_to: MessageRef | null;
+  source: MessageRef | null;
   created_at: string;
-  discarded_at: string | null;
-  body: Body;
-};
-export type Scope =
-  { kind: 'projects' } | { kind: 'project'; project_id: string } | { kind: 'session'; session_id: string };
-export type Preview = {
-  session_id: string;
-  turn_id: string;
-  entry_id: string;
-  text: string;
-  thought: string;
-  truncated: boolean;
-  tool: Json | null;
 };
 export type Snapshot = {
   scope: Scope;
   projects: Array<Project>;
   sessions: Array<Session>;
-  entries: Array<Entry>;
-  turns: Array<Turn>;
-  previews: Array<Preview>;
+  branches: Array<Branch>;
+  messages: Array<Message>;
 };
+export type BranchChange = { snapshot: Snapshot; draft: Input | null };
 export type Change =
   | { kind: 'project'; project: Project }
   | { kind: 'preferences'; model: string }
   | { kind: 'session'; view: Session }
   | { kind: 'session_deleted'; session_id: string }
-  | { kind: 'entry'; entry: Entry }
-  | { kind: 'turn'; turn: Turn }
-  | { kind: 'preview'; preview: Preview };
+  | { kind: 'branch'; branch: Branch }
+  | { kind: 'message_upsert'; message: Message }
+  | { kind: 'message_delete'; session_id: string; message_id: string };

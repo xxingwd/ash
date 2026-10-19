@@ -1,5 +1,5 @@
 use crate::{Change, Scope, Snapshot};
-use ash_core::{AppError, AshError, EntryBody, InputSource, ProjectId, SessionId};
+use ash_core::{AppError, AshError, ProjectId, SessionId};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::mpsc;
 
@@ -70,19 +70,8 @@ impl Watcher {
                     Scope::Session { session_id } => {
                         Some(*session_id) == session
                             || (related
-                                && match change {
-                                    Change::Session { .. }
-                                    | Change::SessionDeleted { .. }
-                                    | Change::Turn { .. } => true,
-                                    Change::Entry { view } => matches!(
-                                        view.entry.body,
-                                        EntryBody::Input {
-                                            source: InputSource::Agent { .. },
-                                            ..
-                                        }
-                                    ),
-                                    _ => false,
-                                })
+                                && (matches!(change,Change::Session{..}|Change::SessionDeleted{..})
+                                    || matches!(change,Change::MessageUpsert{message} if message.source.is_some())))
                     }
                 };
                 matches.then_some(*id)

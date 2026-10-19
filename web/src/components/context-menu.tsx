@@ -145,7 +145,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="copy-session"
-              disabled={busy() || !!facts.sessions.get(props.session!)?.active_turn || !!ui.actionBusy}
+              disabled={busy() || !!facts.sessions.get(props.session!)?.active_message_id || !!ui.actionBusy}
               onSelect={() => actions.duplicateSession(props.session!)}
             >
               复制会话

@@ -8,8 +8,8 @@ import { facts, agents, messages, ui, phaseLabel } from '../store';
 import { actions } from '../actions';
 import { rpc } from '../rpc';
 import { openPanel } from '../panels';
-import type { Entry } from '../protocol';
-import { inputText } from '../state';
+
+import { inputText, inputOf } from '../state';
 import { Markdown } from './markdown';
 import { shortNumber } from '../format';
 import { setNotice } from '../overlays';
@@ -27,14 +27,8 @@ export function AgentPanel(props: { sessionId?: string }) {
   const entries = createMemo(() => {
     messages.version();
     agents.version();
-    return [...facts.entries.values()]
-      .filter(
-        (e) =>
-          e.body.kind === 'input' &&
-          e.body.source.kind === 'agent' &&
-          (e.session_id === session()?.id ||
-            facts.turns.get(e.body.source.turn_id)?.session_id === session()?.id),
-      )
+    return [...facts.messages.values()]
+      .filter((e) => !!e.source && (e.session_id === session()?.id || e.source.session_id === session()?.id))
       .map((entry) => entry.id);
   });
   const [resuming, setResuming] = createSignal(false);
@@ -83,7 +77,7 @@ export function AgentPanel(props: { sessionId?: string }) {
                   {view().name || 'Ash'}
                 </span>
                 <span class="agent-phase">
-                  <Show when={view().active_turn}>
+                  <Show when={view().active_message_id}>
                     <Spinner />
                   </Show>
                   {phaseLabel(view())}
@@ -102,7 +96,7 @@ export function AgentPanel(props: { sessionId?: string }) {
               <Show when={view().queued > 0}>
                 <div class="agent-overview">
                   <span class="empty-copy">{view().queued} 条待执行</span>
-                  <Show when={!view().active_turn}>
+                  <Show when={!view().active_message_id}>
                     <Button
                       class="icon-button"
                       onClick={resume}
@@ -117,7 +111,7 @@ export function AgentPanel(props: { sessionId?: string }) {
                   </Show>
                 </div>
               </Show>
-              <Show when={view().last_turn?.result?.kind === 'failed'}>
+              <Show when={view().last_result?.kind === 'failed'}>
                 <p class="resource-error">上轮执行失败。重试正文会创建新输入。</p>
               </Show>
             </>
@@ -177,24 +171,16 @@ export function AgentPanel(props: { sessionId?: string }) {
             <h2 class="agent-section-title">协作消息</h2>
             <For each={entries()}>
               {(id) => {
-                const initial = facts.entries.get(id)!;
+                const initial = facts.messages.get(id)!;
                 const entry = createMemo(() => {
                   messages.version();
-                  return facts.entries.get(id) ?? initial;
+                  return facts.messages.get(id) ?? initial;
                 });
-                const body = () => entry().body as Extract<Entry['body'], { kind: 'input' }>;
-                const processing = () => body().processing;
-                const turnId = () => {
-                  const source = body().source;
-                  return source.kind === 'agent' ? source.turn_id : undefined;
-                };
-                const sender = () => {
-                  agents.version();
-                  return facts.turns.get(turnId() ?? '')?.session_id;
-                };
+                const processing = () => entry().queue;
+                const sender = () => entry().source?.session_id;
                 const name = (id: string | undefined) => {
                   agents.version();
-                  return id ? facts.sessions.get(id)?.name || id : turnId() || 'Agent';
+                  return id ? facts.sessions.get(id)?.name || id : 'Agent';
                 };
                 const open = (id: string | undefined) => {
                   const target = id ? facts.sessions.get(id) : undefined;
@@ -213,33 +199,33 @@ export function AgentPanel(props: { sessionId?: string }) {
                       </Button>
                     </div>
                     <small>
-                      {entry().discarded_at
+                      {entry().queue?.kind === 'withdrawn'
                         ? '已撤回'
-                        : body().processing.kind === 'pending'
+                        : entry().queue?.kind === 'queued'
                           ? '待处理'
-                          : body().processing.kind === 'turn'
+                          : entry().queue?.kind === 'claimed'
                             ? '已发起执行'
                             : '已消费'}{' '}
                       · {new Date(entry().created_at).toLocaleString()}
                     </small>
-                    <Show when={body().in_reply_to}>
+                    <Show when={entry().reply_to?.message_id}>
                       <div>
-                        <small>回复 {body().in_reply_to}</small>
+                        <small>回复 {entry().reply_to?.message_id}</small>
                       </div>
                     </Show>
                     <Show
                       when={(() => {
                         const value = processing();
-                        return value.kind === 'consumed_by' ? value : undefined;
+                        return value?.kind === 'consumed' ? value : undefined;
                       })()}
                     >
                       {(value) => (
                         <div>
-                          <small>消费于 {value().entry_id}</small>
+                          <small>消费于 {value().by.message_id}</small>
                         </div>
                       )}
                     </Show>
-                    <Markdown text={inputText(body().input)} />
+                    <Markdown text={inputText(inputOf(entry()))} />
                   </div>
                 );
               }}

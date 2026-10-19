@@ -4,6 +4,7 @@ CREATE TABLE branches (
     fork_message_id TEXT,
     head_message_id TEXT,
     request TEXT NOT NULL,
+    provider_floor INTEGER NOT NULL DEFAULT -1,
     next_queue INTEGER NOT NULL DEFAULT 1 CHECK(next_queue>0),
     UNIQUE(id,session_id),
     FOREIGN KEY(fork_message_id,session_id) REFERENCES messages(id,session_id)

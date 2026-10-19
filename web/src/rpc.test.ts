@@ -51,9 +51,8 @@ describe('RPC connection boundaries', () => {
       scope: { kind: 'projects' },
       projects: [],
       sessions: [],
-      turns: [],
-      entries: [],
-      previews: [],
+      branches: [],
+      messages: [],
     };
     const subscription = client.subscribe(
       snapshot.scope,

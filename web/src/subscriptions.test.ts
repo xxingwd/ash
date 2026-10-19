@@ -19,9 +19,8 @@ const snapshot: Snapshot = {
   scope: { kind: 'session', session_id: 'agent' },
   projects: [],
   sessions: [],
-  entries: [],
-  turns: [],
-  previews: [],
+  messages: [],
+  branches: [],
 };
 describe('shared observation ownership', () => {
   it('reconciles project snapshots before restoring a deleted bound session', async () => {

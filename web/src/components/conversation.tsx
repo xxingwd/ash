@@ -2,10 +2,11 @@ import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'sol
 import { Button } from '@kobalte/core/button';
 import { conversation, facts, ui, header } from '../store';
 import { mutateSession } from '../controller';
-import { inputText, orderedEntries, historySeq, isPendingUserInput } from '../state';
+import { inputText, inputOf, messageText } from '../state';
 import { actions } from '../actions';
-import { readGroups, previewTool } from '../tool-display';
-import type { Entry, Item, ToolCall } from '../protocol';
+import { readGroups, toolOf } from '../tool-display';
+import type { Message, Part, PartBody } from '../protocol';
+import { shortNumber } from '../format';
 import { Markdown } from './markdown';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
@@ -16,11 +17,7 @@ import { openProjectDialog, openCommandPalette } from '../overlays';
 export function Conversation() {
   const allEntries = createMemo(() => {
     conversation.version();
-    return ui.session
-      ? orderedEntries(facts.entries.values(), ui.session)
-          .filter((entry) => !isPendingUserInput(entry))
-          .map((e) => e.id)
-      : [];
+    return ui.session ? facts.history(ui.session).map((m) => m.id) : [];
   });
   const pageSize = 40;
   let viewport!: HTMLDivElement;
@@ -70,28 +67,11 @@ export function Conversation() {
     conversation.version();
     return readGroups(
       entries().flatMap((id) => {
-        const entry = facts.entries.get(id);
+        const entry = facts.messages.get(id);
         return entry ? [entry] : [];
       }),
       readBoundaries().ids,
     );
-  });
-  const previewState = createMemo((previous?: { session: string | null; ids: string[]; latest?: string }) => {
-    conversation.version();
-    const ids = [...facts.previews.values()]
-      .filter((p) => p.session_id === ui.session)
-      .map((p) => p.entry_id);
-    const prior = previous?.session === ui.session ? previous : undefined;
-    // Committing the newest preview must not transfer its copy action back to an older one.
-    const latest = ids.findLast((id) => !prior?.ids.includes(id)) ?? prior?.latest;
-    return { session: ui.session, ids, latest };
-  });
-  const previews = () => previewState().ids;
-  const lastOutput = createMemo(() => {
-    header.version();
-    // A committed model response may still be an intermediate tool step in a running turn.
-    if (ui.view?.active_turn || previews().length) return undefined;
-    return [...entries()].reverse().find((id) => facts.entries.get(id)?.body.kind === 'output');
   });
   const active = () => {
     conversation.version();
@@ -139,7 +119,17 @@ export function Conversation() {
         })()}
       >
         <Button class="secondary-button" onClick={() => actions.confirmCopy()}>
-          确认上次复制／分支结果
+          确认上次复制结果
+        </Button>
+      </Show>
+      <Show
+        when={(() => {
+          conversation.version();
+          return ui.pendingBranch;
+        })()}
+      >
+        <Button class="secondary-button" onClick={() => actions.confirmBranch()}>
+          确认上次分支结果
         </Button>
       </Show>
       <Show
@@ -201,7 +191,7 @@ export function Conversation() {
             </Button>
           </div>
         </Show>
-        <Show when={!entries().length && !previews().length}>
+        <Show when={!entries().length}>
           <div class="welcome draft-welcome">
             <AshLogo />
             <h2>想做点什么？</h2>
@@ -235,15 +225,20 @@ export function Conversation() {
         </Show>
         <For each={entries()}>
           {(id) => {
-            const initial = facts.entries.get(id)!;
+            const initial = facts.messages.get(id)!;
             const entry = createMemo(() => {
               conversation.version();
-              return facts.entries.get(id) ?? initial;
+              return facts.messages.get(id) ?? initial;
             });
-            return <EntryRow entry={entry()} reads={reads()} copyable={id === lastOutput()} />;
+            return (
+              <MessageRow
+                message={entry()}
+                reads={reads()}
+                latest={allEntries().findLast((id) => facts.messages.get(id)?.role === 'assistant') === id}
+              />
+            );
           }}
         </For>
-        <For each={previews()}>{(id) => <PreviewRow id={id} copyable={id === previewState().latest} />}</For>
       </Show>
     </ScrollArea>
   );
@@ -269,313 +264,244 @@ function CopyStep(props: { text: string }) {
     </Show>
   );
 }
-function PreviewRow(props: { id: string; copyable: boolean }) {
-  const preview = () => {
-    conversation.version();
-    return facts.previews.get(props.id);
+function MessageRow(props: { message: Message; reads: ReturnType<typeof readGroups>; latest: boolean }) {
+  const busy = () => {
+    header.version();
+    return !!ui.actionBusy || !!ui.pendingBranch || !ui.ready;
+  };
+  const running = () => props.message.execution?.kind === 'running';
+  const result = () => {
+    const e = props.message.execution;
+    return e?.kind === 'finished' ? e.result : undefined;
+  };
+  const text = () => messageText(props.message);
+  const ids = createMemo(() => props.message.parts.map((p) => p.id));
+  const recall = async () => {
+    if (props.message.queue?.kind === 'queued') {
+      if (await mutateSession('session/withdraw', { message_id: props.message.id }))
+        actions.restoreInput(inputOf(props.message));
+    } else await actions.branch('edit', props.message.id);
+  };
+  const resultLabel = () => {
+    const r = result();
+    return r?.kind === 'failed'
+      ? r.error
+      : r?.kind === 'cancelled'
+        ? '已取消'
+        : r?.kind === 'interrupted'
+          ? '执行已中断'
+          : r?.kind === 'truncated'
+            ? '输出已截断'
+            : r?.kind === 'stopped' && r.reason === 'max_tokens'
+              ? '达到输出上限'
+              : '';
   };
   return (
     <div
       class="conversation-entry"
-      data-kind="output"
-      data-entry={props.id}
-      id={`entry-${props.id}`}
-      aria-busy="true"
+      data-kind={props.message.role === 'user' ? 'input' : 'output'}
+      data-message={props.message.id}
+      data-entry={props.message.id}
+      id={`message-${props.message.id}`}
+      aria-busy={running()}
     >
-      <AssistantMessage text={preview()?.text ?? ''} copyable={props.copyable}>
-        <Show when={preview()?.thought}>
+      <Show
+        when={props.message.role === 'user'}
+        fallback={
+          <div
+            class="conversation-message assistant-message"
+            classList={{ 'has-copy-text': !!text().trim() }}
+          >
+            <For each={ids()}>
+              {(id) => {
+                const part = () => props.message.parts.find((p) => p.id === id)!;
+                return <PartView part={part()} streaming={running()} reads={props.reads} />;
+              }}
+            </For>
+            <Show when={running() && !ids().length}>
+              <Step kind="notice">
+                <span role="status">
+                  <Spinner />
+                  正在处理
+                </span>
+              </Step>
+            </Show>
+            <Show when={resultLabel()}>
+              <Step kind="notice">
+                <p
+                  classList={{ 'resource-error': result()?.kind === 'failed' }}
+                  role={result()?.kind === 'failed' ? 'alert' : 'status'}
+                >
+                  {resultLabel()}
+                </p>
+              </Step>
+            </Show>
+            <Show when={result()?.kind === 'failed' && props.message.reply_to}>
+              <Button
+                class="secondary-button"
+                disabled={busy()}
+                onClick={() => actions.branch('edit', props.message.reply_to!.message_id)}
+              >
+                重试输入
+              </Button>
+            </Show>
+            <Show when={props.message.execution}>
+              {(execution) => (
+                <div class="message-usage">
+                  <span>
+                    {shortNumber(execution().usage.input_tokens)} 输入 ·{' '}
+                    {shortNumber(execution().usage.output_tokens)} 输出
+                  </span>
+                </div>
+              )}
+            </Show>
+            <Show
+              when={
+                props.latest &&
+                (text().trim() ||
+                  props.message.parts.some((p) => p.body.kind === 'tool' || p.body.kind === 'image'))
+              }
+            >
+              <div class="message-actions">
+                <CopyStep text={text()} />
+                <Show when={!running() && props.message.role === 'assistant'}>
+                  <Button
+                    class="step-action"
+                    aria-label="重新生成"
+                    title="重新生成"
+                    disabled={busy()}
+                    onClick={() => actions.branch('regenerate', props.message.id)}
+                  >
+                    <Icon name="refresh" />
+                  </Button>
+                </Show>
+              </div>
+            </Show>
+          </div>
+        }
+      >
+        <Step
+          kind="input"
+          user={!props.message.source}
+          actions={
+            props.message.source ? undefined : (
+              <>
+                <Show when={!props.message.source}>
+                  <Button
+                    class="step-action"
+                    aria-label="撤回输入"
+                    title="撤回编辑"
+                    disabled={busy()}
+                    onClick={recall}
+                  >
+                    <Icon name="undo" />
+                  </Button>
+                </Show>
+                <Button
+                  class="step-action"
+                  aria-label="从此消息分支"
+                  title="从此消息分支"
+                  disabled={busy()}
+                  onClick={() => actions.branch('fork', props.message.id)}
+                >
+                  <Icon name="git" />
+                </Button>
+                <CopyStep text={inputText(inputOf(props.message))} />
+              </>
+            )
+          }
+        >
+          <For each={ids()}>
+            {(id) => {
+              const part = () => props.message.parts.find((p) => p.id === id)!;
+              return <InputPart part={part()} />;
+            }}
+          </For>
+        </Step>
+      </Show>
+    </div>
+  );
+}
+function InputPart(props: { part: Part }) {
+  if (props.part.body.kind === 'image') {
+    const body = () => props.part.body as Extract<PartBody, { kind: 'image' }>;
+    return (
+      <img
+        alt={body().alt ?? '输入图片'}
+        loading="lazy"
+        src={`data:${body().media_type};base64,${body().data}`}
+      />
+    );
+  }
+  const text = () => (props.part.body.kind === 'text' ? props.part.body.text : '');
+  return <div class="prose">{text()}</div>;
+}
+function PartView(props: { part: Part; streaming: boolean; reads: ReturnType<typeof readGroups> }) {
+  switch (props.part.body.kind) {
+    case 'text': {
+      const text = () => (props.part.body.kind === 'text' ? props.part.body.text : '');
+      return (
+        <Show when={text()}>
+          <Step kind="text">
+            <div data-part={props.part.id}>
+              <Markdown text={text()} streaming={props.streaming} directory={ui.project?.directory} />
+            </div>
+          </Step>
+        </Show>
+      );
+    }
+    case 'reasoning': {
+      const body = () => props.part.body as Extract<PartBody, { kind: 'reasoning' }>;
+      return (
+        <Show when={body().text}>
           <Step kind="thought">
-            <details class="thought-block" open>
-              <summary class="disclosure-trigger">思考中</summary>
+            <details class="thought-block" data-part={props.part.id}>
+              <summary class="disclosure-trigger">思考 · {body().elapsed_seconds}s</summary>
               <div class="disclosure-content">
-                <Markdown text={preview()?.thought ?? ''} streaming />
+                <Markdown text={body().text} streaming={props.streaming} />
               </div>
             </details>
           </Step>
         </Show>
-        <Show when={preview()?.text}>
-          <Step kind="text">
-            <Markdown text={preview()?.text ?? ''} streaming directory={ui.project?.directory} />
-          </Step>
-        </Show>
-        <Show when={preview()?.truncated}>
-          <Step kind="notice">
-            <p class="empty-copy">仅显示最近的输出；完整结果将在完成后保存。</p>
-          </Step>
-        </Show>
-        <Show when={preview()?.tool}>
-          <Step kind="tool">
-            <ToolDetail
-              tool={previewTool(preview()?.tool ?? null)}
-              directory={ui.project?.directory}
-              running
-            />
-          </Step>
-        </Show>
-      </AssistantMessage>
-    </div>
-  );
-}
-function composeDraft(withdrawn: string, draft: string) {
-  return draft.trim() ? `${withdrawn}\n\n${draft}` : withdrawn;
-}
-function focusComposerEnd() {
-  const expected = ui.message;
-  const input = document.querySelector<HTMLTextAreaElement>('#message-input');
-  if (input && input.value !== expected) input.value = expected;
-  const place = () => {
-    if (ui.message !== expected) return;
-    const field = document.querySelector<HTMLTextAreaElement>('#message-input');
-    if (!field || field.value !== expected) return;
-    field.focus();
-    if (!field.disabled) field.setSelectionRange(expected.length, expected.length);
-  };
-  place();
-  requestAnimationFrame(place);
-}
-function restoreComposer(text: string) {
-  ui.message = composeDraft(text, ui.message);
-  actions.inputChanged();
-  focusComposerEnd();
-}
-async function recallMessage(text: string, method: string, params: object) {
-  const session = ui.session;
-  if ((await mutateSession(method, params)) && session === ui.session) restoreComposer(text);
-}
-function EntryRow(props: { entry: Entry; reads: Map<string, ToolCall[]>; copyable: boolean }) {
-  const body = () => props.entry.body;
-  const pending = () => {
-    const b = body();
-    return b.kind === 'input' && b.processing.kind === 'pending';
-  };
-  const result = () => {
-    conversation.version();
-    const b = body();
-    const id =
-      b.kind === 'input' && b.processing.kind === 'turn'
-        ? b.processing.turn_id
-        : b.kind !== 'input'
-          ? b.turn_id
-          : null;
-    return id ? facts.turns.get(id)?.result : null;
-  };
-  const busy = () => {
-    header.version();
-    return !!ui.actionBusy;
-  };
-  const canWithdraw = () => {
-    header.version();
-    const b = body();
-    return (
-      b.kind === 'input' &&
-      b.source.kind === 'user' &&
-      (b.processing.kind === 'pending' || (historySeq(props.entry) !== null && !ui.view?.active_turn))
-    );
-  };
-  const withdrawInput = () => {
-    const b = body();
-    if (b.kind !== 'input') return;
-    const text = inputText(b.input);
-    if (b.processing.kind === 'pending') {
-      void recallMessage(text, 'session/withdraw', { entry_id: props.entry.id });
-    } else {
-      void actions.duplicateSession(
-        props.entry.session_id,
-        { kind: 'before', entry_id: props.entry.id },
-        text,
       );
     }
-  };
-  const error = () => {
-    const value = result();
-    return value?.kind === 'failed' ? value.error : undefined;
-  };
-  return (
-    <div
-      class="conversation-entry"
-      data-kind={body().kind}
-      aria-busy="false"
-      data-entry={props.entry.id}
-      id={`entry-${props.entry.id}`}
-    >
-      <EntryBody
-        entry={props.entry}
-        reads={props.reads}
-        copyable={props.copyable}
-        pending={pending()}
-        error={error()}
-        inputActions={
-          <>
-            <Show when={canWithdraw()}>
-              <Button
-                class="step-action"
-                aria-label="撤回输入"
-                title="撤回输入"
-                disabled={busy()}
-                onClick={withdrawInput}
-              >
-                <Icon name="undo" />
-              </Button>
-            </Show>
-            <Show when={error() && body().kind === 'input'}>
-              <Button
-                class="step-action"
-                aria-label="重试输入"
-                title="填回编辑器"
-                onClick={() => {
-                  const b = body();
-                  if (b.kind === 'input') restoreComposer(inputText(b.input));
-                }}
-              >
-                <Icon name="refresh" />
-              </Button>
-            </Show>
-          </>
-        }
-      />
-    </div>
-  );
-}
-function EntryBody(props: {
-  entry: Entry;
-  reads: Map<string, ToolCall[]>;
-  copyable: boolean;
-  inputActions: JSX.Element;
-  pending: boolean;
-  error?: string;
-}) {
-  const body = () => props.entry.body;
-  const input = createMemo(() => {
-    const value = body();
-    return value.kind === 'input' ? value : undefined;
-  });
-  const summary = createMemo(() => {
-    const value = body();
-    return value.kind === 'summary' ? value : undefined;
-  });
-  const output = createMemo(() => {
-    const value = body();
-    return value.kind === 'output' ? value : undefined;
-  });
-  const outputText = createMemo(() => output()?.items.findLast((item) => item.kind === 'text')?.text ?? '');
-  return (
-    <>
-      <Show when={input()}>
-        {(b) => (
-          <Step
-            kind="input"
-            user={b().source.kind === 'user'}
-            actions={
-              b().source.kind === 'user' && (
-                <>
-                  <Show when={props.pending}>
-                    <span class="step-status" role="status">
-                      待执行
-                    </span>
-                  </Show>
-                  {props.inputActions}
-                  <CopyStep text={inputText(b().input)} />
-                </>
-              )
-            }
-          >
-            <Show
-              when={b().source.kind === 'user'}
-              fallback={<Markdown text={inputText(b().input)} directory={ui.project?.directory} />}
-            >
-              <div class="prose">{inputText(b().input)}</div>
-            </Show>
-            <For each={b().input.content.filter((c) => c.kind === 'image')}>
-              {(image) =>
-                image.kind === 'image' ? (
-                  <img alt="输入图片" loading="lazy" src={`data:${image.media_type};base64,${image.data}`} />
-                ) : null
-              }
-            </For>
-            <Show when={props.error}>
-              <p class="step-error resource-error" role="alert">
-                {props.error}
-              </p>
-            </Show>
-            <Show when={props.pending && b().source.kind !== 'user'}>
-              <span class="step-status" role="status">
-                待执行
-              </span>
-            </Show>
+    case 'tool': {
+      const body = () => props.part.body as Extract<PartBody, { kind: 'tool' }>;
+      const tool = createMemo(() => toolOf(props.part)!);
+      const finished = () => body().progress.kind === 'finished';
+      return (
+        <Show
+          when={!finished() || body().name !== 'read' || (props.reads.get(props.part.id)?.length ?? 1) > 0}
+        >
+          <Step kind="tool">
+            <div data-part={props.part.id}>
+              <ToolDetail
+                tool={tool()}
+                calls={finished() ? (props.reads.get(props.part.id) ?? [tool()]) : undefined}
+                directory={ui.project?.directory}
+                running={!finished()}
+              />
+            </div>
           </Step>
-        )}
-      </Show>
-      <Show when={summary()}>
-        {(b) => (
-          <Step kind="summary">
-            <details class="summary-card">
-              <summary class="disclosure-trigger">上下文摘要</summary>
-              <Markdown text={b().text} />
-            </details>
-          </Step>
-        )}
-      </Show>
-      <Show when={output()}>
-        {(b) => (
-          <AssistantMessage text={outputText()} copyable={props.copyable}>
-            <For each={b().items}>{(item) => <OutputItem item={item} reads={props.reads} />}</For>
-          </AssistantMessage>
-        )}
-      </Show>
-    </>
-  );
-}
-function AssistantMessage(props: { text: string; copyable: boolean; children: JSX.Element }) {
-  return (
-    <div class="conversation-message assistant-message" classList={{ 'has-copy-text': !!props.text.trim() }}>
-      {props.children}
-      <Show when={props.copyable && props.text.trim()}>
-        <div class="message-actions">
-          <CopyStep text={props.text} />
-        </div>
-      </Show>
-    </div>
-  );
-}
-function OutputItem(props: { item: Item; reads: Map<string, ToolCall[]> }) {
-  return (
-    <>
-      {(() => {
-        const item = props.item;
-        switch (item.kind) {
-          case 'text':
-            return (
-              <Show when={item.text}>
-                <Step kind="text">
-                  <Markdown text={item.text} directory={ui.project?.directory} />
-                </Step>
-              </Show>
-            );
-          case 'thought':
-            return (
-              <Step kind="thought">
-                <details class="thought-block">
-                  <summary class="disclosure-trigger">思考 · {item.elapsed_seconds}s</summary>
-                  <div class="disclosure-content">
-                    <Markdown text={item.text} />
-                  </div>
-                </details>
-              </Step>
-            );
-          case 'tool_call':
-            return (
-              <Show when={item.call.name !== 'read' || (props.reads.get(item.call.id)?.length ?? 1) > 0}>
-                <Step kind="tool">
-                  <ToolDetail
-                    tool={item.call}
-                    calls={props.reads.get(item.call.id) ?? [item.call]}
-                    directory={ui.project?.directory}
-                  />
-                </Step>
-              </Show>
-            );
-        }
-      })()}
-    </>
-  );
+        </Show>
+      );
+    }
+    case 'summary': {
+      const text = () => (props.part.body.kind === 'summary' ? props.part.body.text : '');
+      return (
+        <Step kind="summary">
+          <details class="summary-card" data-part={props.part.id}>
+            <summary class="disclosure-trigger">上下文摘要</summary>
+            <Markdown text={text()} />
+          </details>
+        </Step>
+      );
+    }
+    case 'image':
+      return (
+        <Step kind="text">
+          <InputPart part={props.part} />
+        </Step>
+      );
+  }
 }

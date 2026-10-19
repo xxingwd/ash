@@ -1,12 +1,14 @@
 import { createSignal } from 'solid-js';
 import { Projection } from './state';
-import type { Project, Models, SessionView } from './types';
-import type { ForkPoint } from './protocol';
+import type { Project, Models, SessionView, Content, Input } from './types';
 export type CopyRequest = {
   source_session_id: string;
   session_id: string;
-  point?: ForkPoint;
-  draft?: string;
+};
+export type BranchRequest = {
+  action: 'fork' | 'edit' | 'regenerate' | 'select';
+  target: string;
+  params: { branch_id: string; [key: string]: string };
 };
 export function persistSubmission(key: string, value: object) {
   try {
@@ -66,8 +68,10 @@ export const ui = {
   modelBusy: false,
   models: null as Models | null,
   message: '',
-  uncertain: null as { id: string; session: string; text: string } | null,
+  attachments: [] as Extract<Content, { kind: 'image' }>[],
+  uncertain: null as { id: string; session: string; branch: string; text: string; input: Input } | null,
   pendingCopy: null as CopyRequest | null,
+  pendingBranch: null as BranchRequest | null,
   following: true,
   tailHoldUntil: 0,
   scrollTop: 0,
@@ -79,21 +83,21 @@ export const ui = {
 export const unread = new Set<string>();
 export function observeView(view: SessionView) {
   const previous = cachedViews.get(view.id);
-  if (previous?.last_turn?.id !== view.last_turn?.id && ui.session !== view.id) unread.add(view.id);
+  if (previous?.active_message_id !== view.active_message_id && ui.session !== view.id) unread.add(view.id);
   cachedViews.set(view.id, view);
 }
 export function projectName(project: { directory: string; name?: string | null }) {
   return project.name || project.directory.split(/[\\/]/).filter(Boolean).at(-1) || project.directory;
 }
 export function isRunning(view?: SessionView) {
-  return !!view?.active_turn || !!view?.stopping;
+  return !!view?.active_message_id || !!view?.stopping;
 }
 export function phaseLabel(view?: SessionView | null) {
   return view?.stopping
     ? '正在停止'
-    : view?.active_turn?.kind === 'compaction'
+    : facts.messages.get(view?.active_message_id ?? '')?.kind === 'compaction'
       ? '正在压缩'
-      : view?.active_turn
+      : view?.active_message_id
         ? '运行中'
         : '空闲';
 }

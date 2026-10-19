@@ -1,6 +1,6 @@
 use crate::{dto, WebState};
 use ash_app::{App, Observed};
-use ash_core::{AppError, AshError, EntryId, ProjectId, SessionId, TurnId};
+use ash_core::{AppError, AshError, BranchId, MessageId, ProjectId, SessionId};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -141,6 +141,8 @@ async fn serve(socket: WebSocket, state: WebState) {
                             }
                         }
                         let _ = pending.reply.send(Ok(json!({ "subscription_id":registration.to_string(),"snapshot":dto::Snapshot::from(&snapshot)})));
+                    } else {
+                        pump.emit(&json!({"jsonrpc":"2.0","method":"snapshot","params":{"subscription_id":registration.to_string(),"snapshot":dto::Snapshot::from(&snapshot)}}));
                     }
                 }
                 Observed::Change {
@@ -287,10 +289,10 @@ parameters! {
     ProjectRename {project_id:ProjectId,name:Option<String>}
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
-    ReadEntry {entry_id:EntryId}
-    Send {session_id:SessionId,entry_id:EntryId,input:dto::Input,in_reply_to:Option<EntryId>}
-    EntryTarget {session_id:SessionId,entry_id:EntryId}
-    TurnTarget {session_id:SessionId,turn_id:TurnId}
+    ReadMessage {message_id:MessageId}
+    Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>}
+    MessageTarget {session_id:SessionId,message_id:MessageId}
+
     Root {root_id:SessionId}
     Revision {session_id:SessionId,expected_revision:String}
     Model {session_id:Option<SessionId>,model:String,expected_revision:Option<String>}
@@ -300,7 +302,10 @@ parameters! {
     Subscribe {scope:dto::Scope}
     Unsubscribe {subscription_id:String}
     CopySession {source_session_id:SessionId,session_id:SessionId}
-    ForkSession {source_session_id:SessionId,session_id:SessionId,point:dto::ForkPoint}
+    Fork {session_id:SessionId,branch_id:BranchId,after_message_id:Option<MessageId>,expected_revision:String}
+    Regenerate {session_id:SessionId,assistant_message_id:MessageId,branch_id:BranchId,input_message_id:MessageId,expected_revision:String}
+    Edit {session_id:SessionId,user_message_id:MessageId,branch_id:BranchId,expected_revision:String}
+    SelectBranch {session_id:SessionId,branch_id:BranchId,expected_revision:String}
 }
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
@@ -394,17 +399,17 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 &app.read_session(p.session_id).await.map_err(business)?,
             ))
         }
-        "session/entry" => {
-            let p: ReadEntry = parse(params)?;
-            value(dto::Entry::from(&ash_app::EntryView::new(
-                app.entry(p.entry_id).await.map_err(business)?,
-            )))
+        "session/message" => {
+            let p: ReadMessage = parse(params)?;
+            value(dto::Message::from(
+                app.message(p.message_id).await.map_err(business)?.as_ref(),
+            ))
         }
         "session/send" => {
             let p: Send = parse(params)?;
             app.send(
-                p.session_id,
-                p.entry_id,
+                p.branch_id,
+                p.message_id,
                 p.input.try_into().map_err(business)?,
                 p.in_reply_to,
             )
@@ -413,8 +418,8 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             Ok(Value::Null)
         }
         "session/withdraw" => {
-            let p: EntryTarget = parse(params)?;
-            app.withdraw(p.session_id, p.entry_id)
+            let p: MessageTarget = parse(params)?;
+            app.withdraw(p.session_id, p.message_id)
                 .await
                 .map_err(business)?;
             Ok(Value::Null)
@@ -427,19 +432,56 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             Ok(Value::Null)
         }
         "session/fork" => {
-            let p: ForkSession = parse(params)?;
-            app.fork_session(
-                p.source_session_id,
-                p.session_id,
-                p.point.try_into().map_err(business)?,
-            )
-            .await
-            .map_err(business)?;
-            Ok(Value::Null)
+            let p: Fork = parse(params)?;
+            value(dto::BranchChange::from(
+                &app.fork(
+                    p.session_id,
+                    p.branch_id,
+                    p.after_message_id,
+                    revision(&p.expected_revision)?,
+                )
+                .await
+                .map_err(business)?,
+            ))
+        }
+        "session/regenerate" => {
+            let p: Regenerate = parse(params)?;
+            value(dto::BranchChange::from(
+                &app.regenerate(
+                    p.session_id,
+                    p.assistant_message_id,
+                    p.branch_id,
+                    p.input_message_id,
+                    revision(&p.expected_revision)?,
+                )
+                .await
+                .map_err(business)?,
+            ))
+        }
+        "session/edit" => {
+            let p: Edit = parse(params)?;
+            value(dto::BranchChange::from(
+                &app.edit(
+                    p.session_id,
+                    p.user_message_id,
+                    p.branch_id,
+                    revision(&p.expected_revision)?,
+                )
+                .await
+                .map_err(business)?,
+            ))
+        }
+        "branch/select" => {
+            let p: SelectBranch = parse(params)?;
+            value(dto::BranchChange::from(
+                &app.select_branch(p.session_id, p.branch_id, revision(&p.expected_revision)?)
+                    .await
+                    .map_err(business)?,
+            ))
         }
         "session/cancel" => {
-            let p: TurnTarget = parse(params)?;
-            app.cancel(p.session_id, p.turn_id)
+            let p: MessageTarget = parse(params)?;
+            app.cancel(p.session_id, p.message_id)
                 .await
                 .map_err(business)?;
             Ok(Value::Null)

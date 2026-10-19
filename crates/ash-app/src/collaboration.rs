@@ -5,8 +5,8 @@ use crate::{
     Session,
 };
 use ash_core::{
-    AppError, AshError, EntryBody, EntryId, Input, InputSource, ReceivedInput, SessionId, Tool,
-    ToolContext, ToolError, ToolOutput, ToolTimeout,
+    AppError, AshError, Input, MessageId, ReceivedInput, SessionId, Tool, ToolContext, ToolError,
+    ToolOutput, ToolTimeout,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,7 +30,7 @@ pub(crate) fn tools(
     .map(|name| {
         Arc::new(AgentTool {
             name,
-            instructions: (name == "agent_status").then(|| format!("Your session_id is {}. Parent session_id: {}. Use message with a session_id to report results explicitly; Turn completion does not send a reply. Root agents can delegate with agent using profile default, explore or review. wait_agent requires explicit child session_ids.", session.id, session.parent_id.map_or_else(|| "none (root)".into(), |id| id.to_string()))),
+            instructions: (name == "agent_status").then(|| format!("Your session_id is {}. Parent session_id: {}. Use message with a session_id to report results explicitly; Execution completion does not send a reply. Root agents can delegate with agent using profile default, explore or review. wait_agent requires explicit child session_ids.", session.id, session.parent_id.map_or_else(|| "none (root)".into(), |id| id.to_string()))),
             sender: sender.clone(),
             bytes: bytes.clone(),
         }) as Arc<dyn Tool>
@@ -120,7 +120,7 @@ struct Spawn {
 struct Message {
     session_id: SessionId,
     message: String,
-    in_reply_to: Option<EntryId>,
+    in_reply_to: Option<MessageId>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,7 +141,7 @@ impl Runtime {
             .active
             .get(&context.session_id)
             .ok_or(AppError::Conflict)?;
-        if active.turn.id != context.turn_id {
+        if active.message.id != context.message_id {
             return Err(AppError::Conflict.into());
         }
         if context.cancellation.is_cancelled() {
@@ -271,10 +271,11 @@ impl Runtime {
                 .await?;
                 self.send_input(
                     id,
-                    EntryId::new(),
+                    MessageId::new(),
                     Input::from(request.message),
                     None,
                     Some(context.clone()),
+                    None,
                 )
                 .await?;
                 Ok(json!({ "session_id":id}).to_string().into())
@@ -283,10 +284,11 @@ impl Runtime {
                 let request: Message = args(value)?;
                 self.send_input(
                     request.session_id,
-                    EntryId::new(),
+                    MessageId::new(),
                     request.message.into(),
                     request.in_reply_to,
                     Some(context.clone()),
+                    None,
                 )
                 .await?;
                 Ok(ToolOutput::default())
@@ -340,26 +342,18 @@ impl Runtime {
             if self.reservations.contains_key(&entry.id) {
                 continue;
             }
-            let EntryBody::Input {
-                input,
-                source: InputSource::Agent { turn_id, .. },
-                ..
-            } = &entry.body
-            else {
-                return Err(AppError::Conflict.into());
-            };
-            let sender = self.store.turn(*turn_id).await?.session_id;
+            let source = entry.source.as_ref().ok_or(AppError::Conflict)?;
+            let sender = source.session_id;
             messages.push(ReceivedInput {
-                entry_id: entry.id,
+                message_id: entry.id,
                 session_id: sender,
-                input: input.clone(),
+                input: entry.input_content(),
             });
             reservations.push((
                 entry.id,
                 Reservation {
-                    turn_id: wait.context.turn_id,
-                    entry_id: wait.context.entry_id,
-                    call_id: wait.context.tool_call_id.clone(),
+                    message_id: wait.context.message_id,
+                    part_id: wait.context.part_id,
                     input: entry,
                 },
             ));

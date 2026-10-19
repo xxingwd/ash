@@ -1,7 +1,7 @@
 //! A real host with SQLite and the production RPC router; only the model is deterministic.
 use ash_app::{App, AppConfig, Models};
 use ash_core::{
-    EntryId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
+    MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
     StopReason,
 };
 use std::{sync::Arc, time::Duration};
@@ -15,7 +15,10 @@ impl ModelClient for FixtureModel {
             .map(|(input, _)| input.text())
             .unwrap_or_default();
         if text == "fail" {
-            return Err(ProtocolError::Request("fixture failure".into()));
+            return Err(ProtocolError::Upstream {
+                status: 400,
+                message: "fixture failure".into(),
+            });
         }
         if text == "hold" {
             return Ok(Box::pin(futures::stream::pending()));
@@ -69,8 +72,8 @@ async fn main() -> anyhow::Result<()> {
     let session = SessionId::new();
     app.create_session(session, project.id, None, None).await?;
     app.send(
-        session,
-        EntryId::new(),
+        app.session(session).await?.session.selected_branch_id,
+        MessageId::new(),
         "browser fixture history".into(),
         None,
     )

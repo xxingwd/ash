@@ -379,14 +379,14 @@ mod tests {
 
     #[test]
     fn received_messages_preserve_provenance_and_image_boundaries_in_every_protocol() {
-        use ash_core::{EntryId, ReceivedInput, SessionId, ToolOutput};
+        use ash_core::{MessageId, ReceivedInput, SessionId, ToolOutput};
         let a = SessionId::new();
         let b = SessionId::new();
         let output = ToolOutput {
             text: "wait status".into(),
             messages: vec![
                 ReceivedInput {
-                    entry_id: EntryId::new(),
+                    message_id: MessageId::new(),
                     session_id: a,
                     input: Input {
                         content: vec![
@@ -399,7 +399,7 @@ mod tests {
                     },
                 },
                 ReceivedInput {
-                    entry_id: EntryId::new(),
+                    message_id: MessageId::new(),
                     session_id: b,
                     input: "message from Bob".into(),
                 },
@@ -460,7 +460,7 @@ mod tests {
             text: "tool status".into(),
             attachments: vec![Content::Text("attachment text".into())],
             messages: vec![ash_core::ReceivedInput {
-                entry_id: ash_core::EntryId::new(),
+                message_id: ash_core::MessageId::new(),
                 session_id: ash_core::SessionId::new(),
                 input: "received text".into(),
             }],

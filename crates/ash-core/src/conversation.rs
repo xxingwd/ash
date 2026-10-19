@@ -27,6 +27,20 @@ impl Input {
             })
     }
 
+    /// Approximate owned payload bytes without serializing image bytes as JSON integers.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.content.iter().fold(0usize, |bytes, content| {
+            let payload = match content {
+                Content::Text(text) => text.len(),
+                Content::Image { media_type, data } => media_type.len().saturating_add(data.len()),
+            };
+            bytes
+                .saturating_add(std::mem::size_of::<Content>())
+                .saturating_add(payload)
+        })
+    }
+
     #[must_use]
     pub fn text(&self) -> String {
         self.content
@@ -101,16 +115,16 @@ impl Item {
 }
 
 /// Durable statistics reported by the provider. The completed tool-call count
-/// is derived from committed Output entries.
+/// is derived from confirmed tool Parts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TurnStats {
+pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub generation_ms: u64,
 }
 
-impl TurnStats {
+impl Usage {
     #[must_use]
     pub const fn saturating_add(self, other: Self) -> Self {
         Self {

@@ -12,7 +12,7 @@ import {
   stringArg,
   type Tool,
 } from '../tool-display';
-import type { ToolCall } from '../protocol';
+import type { ToolCall } from '../tool-display';
 import { Icon, Spinner } from './icon';
 import { Markdown } from './markdown';
 

@@ -1,7 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { mockConversation, waitForApp, rpcCall, setTheme } from './test-helpers.js';
+import { makeMessage, textPart, toolPart, zeroUsage, mockConversation, waitForApp, rpcCall, setTheme } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const directory = process.env.ASH_WEB_TEST_PROJECT;
@@ -52,10 +52,8 @@ async function checkReadContinuity() {
     observer.observe(document.querySelector('#conversation'), { childList: true, subtree: true });
     window.readObserver = observer;
   });
-  const entry = { id: 'many-error', session_id: 'render-session', created_at: '', discarded_at: null, body: {
-    kind: 'output', turn_id: 'render-turn', history_seq: '3', items: [{ kind: 'tool_call', call: call('many-error', 'read', { path: 'tool-fixture/missing.txt' }, { kind: 'error', error: 'Read failed after successful calls' }) }],
-  } };
-  for (const socket of fixture.sockets) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: '3', event: { kind: 'entry', entry } } }));
+  fixture.message.parts.push(toolPart(call('many-error','read',{path:'tool-fixture/missing.txt'},{kind:'error',error:'Read failed after successful calls'})));
+  fixture.emit(fixture.message);
   await readsPage.locator('.tool-card.failed').waitFor();
   assert.ok(await originalGroup.evaluate(node => node.isConnected), 'Appending a failed read retains the existing group');
   assert.ok(await originalHeader.evaluate(node => node.isConnected), 'Appending a failed read retains the existing header');
@@ -227,21 +225,17 @@ try {
   await tool('bash').getByText('hello', { exact: true }).waitFor();
   await page.keyboard.press('Enter');
 
-  const emit = event => { for (const socket of fixture.sockets) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: '3', event } })); };
-  const outputEntry = (id, seq, items) => ({ id, session_id: 'render-session', created_at: '', discarded_at: null, body: { kind: 'output', turn_id: 'render-turn', history_seq: seq, items } });
-  const tail = page.locator('#entry-output-entry .tool-card[data-tool="read"]').last();
-  assert.equal(await tail.locator('.tool-card-header button.tool-name').count(), 0, 'Successful reads use file links without a disclosure');
-  await tail.locator('.tool-card-header').evaluate(node => { window.readHeader = node; });
-  emit({ kind: 'entry', entry: outputEntry('next-read', '3', [{ kind: 'tool_call', call: read('next') }]) });
-  await page.waitForFunction(() => document.querySelectorAll('#entry-output-entry .tool-card[data-tool="read"] .tool-read-file').length === 4);
-  assert.equal(await tool('read').count(), 2, 'Adjacent reads aggregate across Entries');
-  assert.ok(await tail.evaluate(node => node.querySelector('.tool-card-header') === window.readHeader), 'Appending a read preserves the existing header');
-  emit({ kind: 'entry', entry: outputEntry('boundary', '4', [{ kind: 'text', text: 'Next task' }, { kind: 'tool_call', call: read('separate') }]) });
-  await page.getByText('Next task', { exact: true }).waitFor();
-  assert.equal(await tool('read').count(), 3, 'Visible content breaks read aggregation');
-
-  emit({ kind: 'preview', preview: { session_id: 'render-session', turn_id: 'live', entry_id: 'live', text: '', thought: '', truncated: false, tool: { name: 'bash', arguments: { command: 'cargo check --workspace' } } } });
-  const live = page.locator('#entry-live .tool-card');
+  const tail = page.locator('#message-output-entry .tool-card[data-tool="read"]').last();
+  assert.equal(await tail.locator('.tool-card-header button.tool-name').count(),0);
+  await tail.locator('.tool-card-header').evaluate(node=>window.readHeader=node);
+  fixture.message.parts.push(toolPart(read('next')));fixture.emit(fixture.message);
+  await page.waitForFunction(()=>document.querySelectorAll('#message-output-entry .tool-card[data-tool="read"] .tool-read-file').length===4);
+  assert.equal(await tool('read').count(),2,'Adjacent tool Parts aggregate within their Message');
+  assert.ok(await tail.evaluate(node=>node.querySelector('.tool-card-header')===window.readHeader));
+  fixture.message.parts.push(textPart('boundary','Next task'),toolPart(read('separate')));fixture.emit(fixture.message);
+  await page.getByText('Next task',{exact:true}).waitFor();assert.equal(await tool('read').count(),3);
+  fixture.emit(makeMessage('live','render-session',[{id:'live-tool',body:{kind:'tool',call_id:'live-call',name:'bash',progress:{kind:'running',input:{command:'cargo check --workspace'}}}}],{parent_id:'output-entry',execution:{kind:'running',started_at:'',usage:zeroUsage}}));
+  const live = page.locator('#message-live .tool-card');
   await live.getByText('cargo check --workspace', { exact: true }).waitFor();
   assert.equal(await live.getByRole('status', { name: '执行中' }).count(), 1);
   assert.equal(await live.locator('.tool-card-header svg, .tool-card-header button:not(.tool-name)').count(), 0);

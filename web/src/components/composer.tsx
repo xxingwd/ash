@@ -6,10 +6,11 @@ import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { conversation, facts, header, ui, projectName } from '../store';
-import { inputText, isPendingUserInput, orderedEntries } from '../state';
+import { inputText, inputOf } from '../state';
 import { mutateSession } from '../controller';
 import { shortNumber } from '../format';
 import { Icon, Spinner } from './icon';
+import { setNotice } from '../overlays';
 import { createMediaQuery } from '../media';
 
 export function ConversationHeader() {
@@ -22,6 +23,9 @@ export function ConversationHeader() {
       title: ui.view?.title || '新会话',
       active: !!(ui.session || ui.draft),
       session: ui.session,
+      selected: ui.view?.selected_branch_id,
+      busy: !!ui.actionBusy || !!ui.pendingBranch || !ui.ready,
+      branches: [...facts.branches.values()].filter((b) => b.session_id === ui.session),
     };
   });
   return (
@@ -51,6 +55,19 @@ export function ConversationHeader() {
           </Show>
         </h1>
       </div>
+      <Show when={state().branches.length > 1}>
+        <select
+          class="branch-select"
+          aria-label="会话分支"
+          value={state().selected}
+          disabled={state().busy}
+          onChange={(event) => actions.branch('select', event.currentTarget.value)}
+        >
+          <For each={state().branches}>
+            {(branch, index) => <option value={branch.id}>分支 {index() + 1}</option>}
+          </For>
+        </select>
+      </Show>
       <Button
         id="toggle-agents"
         onClick={() => toggleSide('right')}
@@ -69,11 +86,7 @@ export function ConversationHeader() {
 function PendingInputs() {
   const entries = createMemo(() => {
     conversation.version();
-    return ui.session
-      ? orderedEntries(facts.entries.values(), ui.session)
-          .filter(isPendingUserInput)
-          .map((e) => e.id)
-      : [];
+    return ui.session ? facts.queued(ui.session).map((m) => m.id) : [];
   });
   return (
     <Show when={entries().length}>
@@ -88,18 +101,18 @@ function PendingInputs() {
             {(id, index) => {
               const [cancelling, setCancelling] = createSignal(false);
               const text = () => {
-                const body = facts.entries.get(id)?.body;
-                return body?.kind === 'input' ? inputText(body.input) : '';
+                const message = facts.messages.get(id);
+                return message ? inputText(inputOf(message)) : '';
               };
               const disabled = () => {
                 header.version();
-                return cancelling() || !ui.ready || ui.navigationBusy;
+                return cancelling() || !ui.ready || ui.navigationBusy || !!facts.messages.get(id)?.source;
               };
               const cancel = async () => {
                 if (disabled()) return;
                 setCancelling(true);
                 try {
-                  await mutateSession('session/withdraw', { entry_id: id });
+                  await mutateSession('session/withdraw', { message_id: id });
                 } finally {
                   setCancelling(false);
                 }
@@ -132,10 +145,51 @@ function PendingInputs() {
   );
 }
 export function Composer() {
+  let imageInput: HTMLInputElement | undefined;
+  let imageReads = Promise.resolve();
+  const addImages = (files: File[]) => {
+    const session = ui.session,
+      project = ui.project?.id,
+      version = ui.version;
+    imageReads = imageReads.then(async () => {
+      if (!state().writable || state().uncertain || ui.sending || ui.version !== version) return;
+      const images = files.filter((f) =>
+        ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type),
+      );
+      try {
+        for (const file of images) {
+          const bytes =
+            new TextEncoder().encode(ui.message).length +
+            ui.attachments.reduce((size, image) => size + (image.data.length * 3) / 4 + 128, 128);
+          if (bytes + file.size + 128 > 8 * 1024 * 1024) throw new Error('消息和图片合计不能超过 8 MB。');
+          const data = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).split(',')[1]);
+            reader.onerror = () => reject(new Error('无法读取图片。'));
+            reader.readAsDataURL(file);
+          });
+          if (
+            ui.session !== session ||
+            ui.project?.id !== project ||
+            ui.version !== version ||
+            !state().writable ||
+            state().uncertain ||
+            ui.sending
+          )
+            return;
+          ui.attachments = [...ui.attachments, { kind: 'image', media_type: file.type, data }];
+          actions.inputChanged();
+        }
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : String(error));
+      }
+    });
+  };
+
   const state = createMemo(() => {
     header.version();
-    const phase = ui.view?.stopping ? 'cancelling' : ui.view?.active_turn ? 'running' : 'idle',
-      hasInput = !!ui.message.trim() || !!ui.uncertain;
+    const phase = ui.view?.stopping ? 'cancelling' : ui.view?.active_message_id ? 'running' : 'idle',
+      hasInput = !!ui.message.trim() || !!ui.uncertain || !!ui.attachments.length;
     const stopping = phase === 'cancelling' || ui.actionBusy === 'cancel';
     const stop = stopping || (phase === 'running' && !hasInput && !ui.sending);
     const writable =
@@ -161,6 +215,7 @@ export function Composer() {
       visible: !!(ui.session || ui.draft),
       uncertain: !!ui.uncertain,
       message: ui.message,
+      attachments: ui.attachments,
       sending: ui.sending,
       ready: ui.ready || ui.draft,
     };
@@ -169,6 +224,20 @@ export function Composer() {
     <>
       <PendingInputs />
       <form
+        onPaste={(event) => {
+          const files = Array.from(event.clipboardData?.files ?? []);
+          if (files.some((f) => f.type.startsWith('image/'))) {
+            event.preventDefault();
+            addImages(files);
+          }
+        }}
+        onDragOver={(event) => {
+          if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          addImages(Array.from(event.dataTransfer?.files ?? []));
+        }}
         onSubmit={(event) => actions.submit(event)}
         class="composer"
         classList={{ hidden: !state().visible }}
@@ -202,8 +271,52 @@ export function Composer() {
           />
           <TextField.Description class="sr-only">Enter 发送，Shift + Enter 换行。</TextField.Description>
         </TextField>
+        <Show when={state().attachments.length}>
+          <div class="composer-images">
+            <For each={state().attachments}>
+              {(image) => (
+                <div class="composer-image">
+                  <img src={`data:${image.media_type};base64,${image.data}`} alt="待发送图片" />
+                  <Button
+                    type="button"
+                    class="icon-button"
+                    aria-label="移除图片"
+                    disabled={state().uncertain || state().sending}
+                    onClick={() => {
+                      ui.attachments = ui.attachments.filter((i) => i !== image);
+                      actions.inputChanged();
+                    }}
+                  >
+                    <Icon name="close" />
+                  </Button>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
         <div class="composer-footer">
           <div class="composer-controls">
+            <input
+              ref={imageInput}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              hidden
+              onChange={(event) => {
+                addImages(Array.from(event.currentTarget.files ?? []));
+                event.currentTarget.value = '';
+              }}
+            />
+            <Button
+              class="icon-button"
+              type="button"
+              aria-label="添加图片"
+              title="添加图片"
+              disabled={!state().writable || state().uncertain || state().sending}
+              onClick={() => imageInput?.click()}
+            >
+              <Icon name="image" />
+            </Button>
             <ModelSelect />
             <div class="composer-hints">
               <span id="draft-count">

@@ -3,7 +3,7 @@
 use super::{db, decode, encode, id, integer, natural, optional_id, query, Result};
 use ash_core::{
     AppError, Branch, BranchId, Delivery, Input, Message, MessageExecution, MessageId, MessageKind,
-    MessageRef, MessageResult, Part, PartBody, PartId, QueueOrder, Role, SessionId, TurnStats,
+    MessageRef, MessageResult, Part, PartBody, PartId, QueueOrder, Role, SessionId, Usage,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ WITH RECURSIVE path(id,parent_id,depth,floor) AS (
     )) FROM messages m JOIN path p ON m.id=p.parent_id
     WHERE p.depth>coalesce(p.floor,-1)+1
 )
-SELECT m.* FROM path p JOIN messages m ON m.id=p.id ORDER BY p.depth
+SELECT m.*, m.depth>(SELECT provider_floor FROM branches WHERE id=?3) AS provider_valid FROM path p JOIN messages m ON m.id=p.id ORDER BY p.depth
 "#;
 const QUEUE: &str =
     "SELECT * FROM messages WHERE branch_id=?1 AND delivery_kind='queued' ORDER BY queue_order";
@@ -69,7 +69,7 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         }),
         _ => None,
     };
-    let usage = TurnStats {
+    let usage = Usage {
         input_tokens: natural(row, "input_tokens")?,
         output_tokens: natural(row, "output_tokens")?,
         generation_ms: natural(row, "generation_ms")?,
@@ -467,20 +467,23 @@ pub(super) fn context(c: &Connection, branch_id: BranchId) -> Result<Vec<Message
     let Some(head) = branch.head_message_id else {
         return Ok(Vec::new());
     };
-    let mut messages = load_parts(
+    let headers = query(
         c,
-        query(
-            c,
-            CONTEXT,
-            params![head.to_string(), branch.session_id.to_string()],
-            message_row,
-        )?,
+        CONTEXT,
+        params![
+            head.to_string(),
+            branch.session_id.to_string(),
+            branch_id.to_string()
+        ],
+        |r| Ok((message_row(r)?, r.get::<_, bool>("provider_valid")?)),
     )?;
+    let validity = headers.iter().map(|(_, valid)| *valid).collect::<Vec<_>>();
+    let mut messages = load_parts(c, headers.into_iter().map(|(m, _)| m).collect())?;
     let mut before_summary = false;
-    for message in messages.iter_mut().rev() {
+    for (message, valid) in messages.iter_mut().zip(validity).rev() {
         for part in message.parts.iter_mut().rev() {
             before_summary |= matches!(part.body, PartBody::Summary { .. });
-            if before_summary || message.branch_id != branch_id {
+            if before_summary || !valid || message.branch_id != branch_id {
                 part.provider = None;
             }
         }
@@ -507,6 +510,7 @@ fn path(
     )
 }
 /// Includes the anchor and its predecessors, never scans descendants or siblings.
+#[cfg(test)]
 pub(super) fn history_window(
     c: &Connection,
     branch_id: BranchId,
@@ -744,7 +748,7 @@ pub(super) fn confirm(
     c: &mut Connection,
     id: MessageId,
     parts: Vec<Part>,
-    usage: TurnStats,
+    usage: Usage,
     consumed: &[Consumption],
 ) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
@@ -762,6 +766,10 @@ pub(super) fn confirm(
     let start = value.parts.len();
     value.confirm(parts, usage)?;
     insert_parts(&tx, id, start, &value.parts[start..])?;
+    let received = parts_received(&value.parts[start..]);
+    if received.len() != consumed.len() {
+        return Err(AppError::Conflict.into());
+    }
     for item in consumed {
         if !value.parts[start..]
             .iter()
@@ -769,8 +777,21 @@ pub(super) fn confirm(
         {
             return Err(AppError::Conflict.into());
         }
-        let mut input = message_header(&tx, item.input)?;
+        let mut input = message(&tx, item.input)?;
         if input.branch_id != value.branch_id {
+            return Err(AppError::Conflict.into());
+        }
+        let received = received
+            .iter()
+            .find(|(part, m)| *part == item.part && m.message_id == item.input)
+            .ok_or(AppError::Conflict)?
+            .1;
+        if input.input_content() != received.input
+            || input
+                .source
+                .as_ref()
+                .is_none_or(|source| source.session_id != received.session_id)
+        {
             return Err(AppError::Conflict.into());
         }
         input.consume(value.reference(Some(item.part)))?;
@@ -790,12 +811,31 @@ pub(super) fn confirm(
     tx.commit().map_err(db)?;
     Ok(value)
 }
+fn parts_received(parts: &[Part]) -> Vec<(PartId, &ash_core::ReceivedInput)> {
+    parts
+        .iter()
+        .flat_map(|part| match &part.body {
+            PartBody::Tool {
+                progress:
+                    ash_core::ToolProgress::Finished {
+                        result: Ok(output), ..
+                    },
+                ..
+            } => output
+                .messages
+                .iter()
+                .map(|m| (part.id, m))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
 pub(super) fn finish(
     c: &mut Connection,
     id: MessageId,
     result: MessageResult,
     at: String,
-    usage: TurnStats,
+    usage: Usage,
 ) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
     let mut value = message(&tx, id)?;
@@ -815,3 +855,224 @@ pub(super) fn recover(c: &mut Connection, at: &str) -> Result<usize> {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn branches(c: &Connection, session: SessionId) -> Result<Vec<Branch>> {
+    query(
+        c,
+        "SELECT * FROM branches WHERE session_id=?1 ORDER BY rowid",
+        [session.to_string()],
+        branch_row,
+    )
+}
+pub(super) fn communications(
+    c: &Connection,
+    root: SessionId,
+) -> Result<Vec<std::sync::Arc<Message>>> {
+    Ok(load_parts(c,query(c,"SELECT m.* FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.root_id=?1 AND m.source IS NOT NULL ORDER BY m.rowid",[root.to_string()],message_row)?)?.into_iter().map(std::sync::Arc::new).collect())
+}
+pub(super) fn compact(c: &mut Connection, branch_id: BranchId) -> Result<Message> {
+    let tx = c.transaction().map_err(db)?;
+    let branch = branch(&tx, branch_id)?;
+    if selected(&tx, branch.session_id)?.0 != branch_id {
+        return Err(AppError::Conflict.into());
+    }
+    ensure_idle(&tx, branch.session_id)?;
+    let depth = branch
+        .head_message_id
+        .map(|id| {
+            tx.query_row(
+                "SELECT depth+1 FROM messages WHERE id=?1",
+                [id.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let at = super::now();
+    let value = Message {
+        id: MessageId::new(),
+        session_id: branch.session_id,
+        branch_id,
+        parent_id: branch.head_message_id,
+        role: Role::System,
+        kind: MessageKind::Compaction,
+        parts: Vec::new(),
+        queue_order: None,
+        queue: None,
+        execution: Some(MessageExecution::Running {
+            started_at: at.clone(),
+            usage: Usage::default(),
+        }),
+        reply_to: None,
+        source: None,
+        created_at: at,
+    };
+    insert_message(&tx, &value, Some(depth))?;
+    tx.execute(
+        "UPDATE branches SET head_message_id=?1 WHERE id=?2",
+        params![value.id.to_string(), branch_id.to_string()],
+    )
+    .map_err(db)?;
+    revise(&tx, branch.session_id)?;
+    tx.commit().map_err(db)?;
+    Ok(value)
+}
+
+pub(super) fn copy(c: &mut Connection, source: SessionId, destination: SessionId) -> Result<()> {
+    let tx = c.transaction().map_err(db)?;
+    let origin = crate::Origin { session_id: source };
+    match super::get_session(&tx, destination) {
+        Ok(existing) => {
+            return if existing.origin.as_ref() == Some(&origin) {
+                Ok(())
+            } else {
+                Err(AppError::Conflict.into())
+            }
+        }
+        Err(ash_core::AshError::App(AppError::NotFound)) => {}
+        Err(error) => return Err(error),
+    }
+    ensure_idle(&tx, source)?;
+    let session = super::get_session(&tx, source)?;
+    let headers = query(
+        &tx,
+        "SELECT * FROM messages WHERE session_id=?1 ORDER BY depth,id",
+        [source.to_string()],
+        message_row,
+    )?;
+    let depths = query(
+        &tx,
+        "SELECT depth FROM messages WHERE session_id=?1 ORDER BY depth,id",
+        [source.to_string()],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    let (branches, messages, ids) = crate::copy::history(
+        source,
+        destination,
+        branches(&tx, source)?,
+        load_parts(&tx, headers)?,
+    );
+    tx.execute("INSERT INTO sessions(id,project_id,root_id,selected_branch_id,name,title,config,origin,created_at) VALUES(?1,?2,?1,?3,?4,?5,?6,?7,?8)",params![destination.to_string(),session.project_id.to_string(),ids[&session.selected_branch_id].to_string(),session.name,session.title,encode(&session.config)?,encode(&origin)?,super::now()]).map_err(db)?;
+    for b in &branches {
+        create_root(&tx, &Branch::root(b.id, destination))?;
+    }
+    // User content is inserted while pending, then attached in parent order.
+    for m in messages.iter().filter(|m| m.role == Role::User) {
+        let mut pending = m.clone();
+        pending.parent_id = None;
+        pending.queue = Some(Delivery::Queued);
+        insert_message(&tx, &pending, None)?;
+    }
+    for (m, depth) in messages.iter().zip(depths) {
+        if m.role == Role::User {
+            match &m.queue {
+                Some(Delivery::Claimed { by }) => {
+                    tx.execute("UPDATE messages SET parent_id=?1,depth=?2,delivery_kind='claimed',delivery_by=?3 WHERE id=?4",params![m.parent_id.map(|id|id.to_string()),depth,by.to_string(),m.id.to_string()]).map_err(db)?;
+                }
+                Some(Delivery::Consumed { by }) => {
+                    tx.execute("UPDATE messages SET delivery_kind='consumed',delivery_by=?1,delivery_part=?2 WHERE id=?3",params![by.message_id.to_string(),by.part_id.map(|id|id.to_string()),m.id.to_string()]).map_err(db)?;
+                }
+                Some(Delivery::Withdrawn { at }) => {
+                    tx.execute(
+                        "UPDATE messages SET delivery_kind='withdrawn',delivery_at=?1 WHERE id=?2",
+                        params![at, m.id.to_string()],
+                    )
+                    .map_err(db)?;
+                }
+                _ => {}
+            }
+        } else {
+            let Some(MessageExecution::Finished {
+                started_at,
+                finished_at,
+                result,
+                usage,
+            }) = &m.execution
+            else {
+                return Err(AppError::Busy.into());
+            };
+            let mut running = m.clone();
+            running.execution = Some(MessageExecution::Running {
+                started_at: started_at.clone(),
+                usage: Usage::default(),
+            });
+            insert_message(&tx, &running, depth)?;
+            tx.execute("UPDATE messages SET execution_kind='finished',finished_at=?1,result=?2,input_tokens=?3,output_tokens=?4,generation_ms=?5 WHERE id=?6",params![finished_at,encode(result)?,integer(usage.input_tokens)?,integer(usage.output_tokens)?,integer(usage.generation_ms)?,m.id.to_string()]).map_err(db)?;
+        }
+    }
+    for b in &branches {
+        tx.execute("UPDATE branches SET fork_message_id=?1,head_message_id=?2,next_queue=(SELECT coalesce(max(queue_order),0)+1 FROM messages WHERE branch_id=?3) WHERE id=?3",params![b.fork_message_id.map(|id|id.to_string()),b.head_message_id.map(|id|id.to_string()),b.id.to_string()]).map_err(db)?;
+    }
+    tx.commit().map_err(db)
+}
+
+/// Validate before cancellation. A replay is observation, never another switch.
+pub(super) fn prepare_branch(
+    c: &Connection,
+    session: SessionId,
+    action: &crate::domain::BranchAction,
+    revision: u64,
+) -> Result<bool> {
+    use crate::domain::BranchAction;
+    let request = match action {
+        BranchAction::Fork { after, .. } => BranchRequest::Fork { after: *after },
+        BranchAction::Regenerate {
+            assistant, input, ..
+        } => BranchRequest::Regenerate {
+            assistant: *assistant,
+            input: *input,
+        },
+        BranchAction::Edit { user, .. } => BranchRequest::Edit { user: *user },
+        BranchAction::Select { branch_id } => {
+            if branch(c, *branch_id)?.session_id != session {
+                return Err(AppError::Conflict.into());
+            }
+            if selected(c, session)?.0 == *branch_id {
+                return Ok(true);
+            }
+            if selected(c, session)?.1 != revision {
+                return Err(AppError::Conflict.into());
+            }
+            return Ok(false);
+        }
+    };
+    if replay_branch(c, session, action.id(), &request)?.is_some() {
+        return Ok(true);
+    }
+    let (current, actual) = selected(c, session)?;
+    if actual != revision {
+        return Err(AppError::Conflict.into());
+    }
+    let head = branch(c, current)?.head_message_id;
+    let target = match action {
+        BranchAction::Fork { after, .. } => *after,
+        BranchAction::Regenerate { assistant, .. } => {
+            let output = message_header(c, *assistant)?;
+            if output.role != Role::Assistant
+                || output.kind != MessageKind::Normal
+                || output.reply_to.is_none()
+            {
+                return Err(AppError::Conflict.into());
+            }
+            Some(*assistant)
+        }
+        BranchAction::Edit { user, .. } => {
+            let input = message_header(c, *user)?;
+            if input.role != Role::User
+                || input.source.is_some()
+                || !matches!(input.queue, Some(Delivery::Claimed { .. }))
+            {
+                return Err(AppError::Conflict.into());
+            }
+            Some(*user)
+        }
+        BranchAction::Select { .. } => None,
+    };
+    if let Some(target) = target {
+        if !is_ancestor(c, session, head, target)? {
+            return Err(AppError::Conflict.into());
+        }
+    }
+    Ok(false)
+}

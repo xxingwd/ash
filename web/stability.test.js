@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeSession, mockRpc, openSettings, waitForApp, zeroUsage } from './test-helpers.js';
+import { makeMessage, makeBranch, textPart, toolPart, makeSession, mockRpc, openSettings, waitForApp, zeroUsage } from './test-helpers.js';
 const browser = await chromium.launch({ executablePath: process.env.ASH_WEB_BROWSER_PATH, args: ['--no-sandbox'] });
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 async function fixture() {
@@ -9,9 +9,8 @@ async function fixture() {
   page.on('pageerror', error => errors.push(error.message));
   const project = { id: 'project', directory: '/fixture/stability', name: '连续性检查', archived: false };
   const sessions = [makeSession('root', project.id), makeSession('child', project.id, { parent_id: 'root', root_id: 'root', name: 'atlas' }), makeSession('archived', project.id, { archived: true, title: '归档检查' })];
-  const turn = { id: 'turn', session_id: 'root', kind: 'input', started_at: '', result: { kind: 'stopped', reason: 'EndTurn' }, confirmed_usage: zeroUsage };
-  const input = { id: 'input', session_id: 'root', created_at: '', discarded_at: null, body: { kind: 'input', source: { kind: 'user' }, in_reply_to: null, input: { content: [{ kind: 'text', text: '检查状态更新' }] }, queue_order: '1', processing: { kind: 'pending' } } };
-  const output = { id: 'output', session_id: 'root', created_at: '', discarded_at: null, body: { kind: 'output', turn_id: 'turn', history_seq: '2', items: [{ kind: 'thought', text: '保留展开状态', elapsed_seconds: 1 }, { kind: 'text', text: Array.from({ length: 80 }, (_, i) => `历史段落 ${i}，选区、阅读位置和内容节点应保持稳定。`).join('\n\n') }, { kind: 'tool_call', call: { id: 'read', name: 'bash', arguments: { command: 'pwd' }, result: { kind: 'ok', text: 'fixture', messages: [], attachments: [] } } }] } };
+  const input=makeMessage('queued-input','root',[textPart('input-text','检查状态更新')],{role:'user',queue_order:'1',queue:{kind:'queued'},execution:null});
+  const output=makeMessage('output','root',[{id:'thought',body:{kind:'reasoning',text:'保留展开状态',elapsed_seconds:1}},textPart('output-text',Array.from({length:80},(_,i)=>`历史段落 ${i}，选区、阅读位置和内容节点应保持稳定。`).join('\n\n')),toolPart({id:'read',name:'bash',arguments:{command:'pwd'},result:{kind:'ok',text:'fixture',messages:[],attachments:[]}})]);
   let registration = 0, projectSubscription, detailSubscription;
   await page.addInitScript(project => localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' })), project);
   const sockets = await mockRpc(page, call => {
@@ -23,11 +22,11 @@ async function fixture() {
       const scope = call.params.scope, id = String(++registration);
       if (scope.kind === 'project') projectSubscription = id;
       if (scope.kind === 'session' && scope.session_id === 'root') detailSubscription = id;
-      return { subscription_id: id, snapshot: { scope, projects: scope.kind === 'projects' ? [project] : [], sessions: scope.kind === 'projects' ? [] : sessions, entries: scope.kind === 'session' ? [input, output] : [], turns: scope.kind === 'session' ? [turn] : [], previews: [] } };
+      return { subscription_id: id, snapshot: { scope, projects: scope.kind === 'projects' ? [project] : [], sessions: scope.kind === 'projects' ? [] : sessions, messages: scope.kind === 'session' ? [input, output] : [], branches:scope.kind==='session'?[makeBranch('root','output')]:[] } };
     }
     throw new Error(`Unexpected stability RPC: ${call.method}`);
   });
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'); await waitForApp(page); await page.locator('#entry-output [data-step="text"] .markdown p').first().waitFor(); await frames(page);
+  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'); await waitForApp(page); await page.locator('#message-output [data-step="text"] .markdown p').first().waitFor(); await frames(page);
   async function emit(event) {
     for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: event.kind === 'session' ? projectSubscription : detailSubscription, event } }));
     await frames(page);
@@ -72,22 +71,22 @@ const tests = [
     assert.ok(await search.evaluate(node => node === document.activeElement));
   }],
   ['claiming a queued input moves it into history and retains existing content', async ({ page, input, emit }) => {
-    await page.locator('[data-pending-entry="input"]').waitFor();
-    assert.equal(await page.locator('#entry-input').count(), 0);
-    const output = await page.locator('#entry-output .step-content').first().elementHandle();
-    await emit({ kind: 'entry', entry: { ...input, body: { ...input.body, processing: { kind: 'turn', turn_id: 'turn', history_seq: '3' } } } });
-    await page.locator('#entry-input .step-content').waitFor();
-    await page.locator('[data-pending-entry="input"]').waitFor({ state: 'detached' });
+    await page.locator('[data-pending-entry="queued-input"]').waitFor();
+    assert.equal(await page.locator('#message-queued-input').count(), 0);
+    const output = await page.locator('#message-output .step-content').first().elementHandle();
+    await emit({kind:'message_upsert',message:{...input,parent_id:'output',queue:{kind:'claimed',by:'next'}}});await emit({kind:'branch',branch:makeBranch('root',input.id)});
+    await page.locator('#message-queued-input .step-content').waitFor();
+    await page.locator('[data-pending-entry="queued-input"]').waitFor({ state: 'detached' });
     assert.ok(await output.evaluate(node => node.isConnected), 'Existing history stays mounted when queued input starts');
   }],
   ['Agent message processing updates retain the focused message', async ({ page, input, emit }) => {
-    const communication = { ...input, id: 'communication', created_at: '2026-10-19T00:00:00Z', body: { ...input.body, source: { kind: 'agent', turn_id: 'turn', entry_id: 'source', tool_call_id: 'send' } } };
-    await emit({ kind: 'entry', entry: communication });
+    const communication={...input,id:'communication',source:{session_id:'root',message_id:'output',part_id:'send'}};
+    await emit({kind:'message_upsert',message:communication});
     const row = page.locator('[data-communication="communication"]');
     const button = row.getByRole('button').first(); await button.focus();
     const original = await row.elementHandle();
     const focused = await button.elementHandle();
-    await emit({ kind: 'entry', entry: { ...communication, body: { ...communication.body, processing: { kind: 'consumed_by', entry_id: 'output', tool_call_id: 'read' } } } });
+    await emit({kind:'message_upsert',message:{...communication,queue:{kind:'consumed',by:{session_id:'root',message_id:'output',part_id:'read'}}}});
     await row.getByText('消费于 output', { exact: true }).waitFor();
     assert.ok(await original.evaluate(node => node.isConnected));
     assert.ok(await focused.evaluate(node => node.isConnected && node === document.activeElement));
@@ -96,7 +95,7 @@ const tests = [
     await page.locator('.tool-card-header button.tool-name').click();
     await page.locator('.tool-card-body').waitFor();
     await page.locator('#conversation').evaluate(node => { node.scrollTop = 200; }); await frames(page);
-    await page.locator('#entry-output [data-step="text"] .markdown p').first().evaluate(node => {
+    await page.locator('#message-output [data-step="text"] .markdown p').first().evaluate(node => {
       window.savedParagraph = node;
       const range = document.createRange(); range.selectNodeContents(node); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
     });
@@ -114,10 +113,10 @@ const tests = [
   ['streaming respects a selection while following the bottom', async ({ page, emit }) => {
     await page.locator('#conversation').evaluate(node => { node.scrollTop = node.scrollHeight; }); await frames(page);
     const before = await page.locator('#conversation').evaluate(node => node.scrollTop);
-    await page.locator('#entry-output [data-step="text"] .markdown p').last().evaluate(node => { const range = document.createRange(); range.selectNodeContents(node); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); });
+    await page.locator('#message-output [data-step="text"] .markdown p').last().evaluate(node => { const range = document.createRange(); range.selectNodeContents(node); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); });
     const selected = await page.evaluate(() => window.getSelection().toString());
-    await emit({ kind: 'preview', preview: { session_id: 'root', turn_id: 'live-turn', entry_id: 'live', text: Array(30).fill('正在输出新的内容').join('\n\n'), thought: '', tool: null, truncated: false } });
-    await page.locator('#entry-live .markdown p').nth(29).waitFor(); await frames(page);
+    await emit({kind:'message_upsert',message:makeMessage('live','root',[textPart('live-text',Array(30).fill('正在输出新的内容').join('\n\n'))],{parent_id:'output',execution:{kind:'running',started_at:'',usage:zeroUsage}})});await emit({kind:'branch',branch:makeBranch('root','live')});
+    await page.locator('#message-live .markdown p').nth(29).waitFor(); await frames(page);
     assert.equal(await page.locator('#conversation').evaluate(node => node.scrollTop), before);
     assert.equal(await page.evaluate(() => window.getSelection().toString()), selected);
   }],

@@ -556,8 +556,8 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         snapshot["result"]["snapshot"]["sessions"][0]["revision"],
         "0"
     );
-    let input = ash_core::EntryId::new();
-    let params = object!({ "session_id":id,"entry_id":input,"input":{ "content":[{ "kind":"text","text":"hello"} ]} });
+    let input = ash_core::MessageId::new();
+    let params = object!({ "branch_id":app.session(id).await.unwrap().session.selected_branch_id,"message_id":input,"input":{ "content":[{ "kind":"text","text":"hello"} ]} });
     send_rpc(&mut socket, "send", "session/send", params.clone()).await;
     let sent = response(&mut socket, "send").await;
     assert_eq!(sent["result"], Value::Null);
@@ -574,7 +574,7 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     .await;
     let snapshot = response(&mut socket, "sub2").await;
     assert_eq!(
-        snapshot["result"]["snapshot"]["entries"]
+        snapshot["result"]["snapshot"]["messages"]
             .as_array()
             .unwrap()
             .len(),
@@ -696,9 +696,14 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     app.create_session(id, app.projects().await.unwrap()[0].id, None, None)
         .await
         .unwrap();
-    app.send(id, ash_core::EntryId::new(), "input".into(), None)
-        .await
-        .unwrap();
+    app.send(
+        app.session(id).await.unwrap().session.selected_branch_id,
+        ash_core::MessageId::new(),
+        "input".into(),
+        None,
+    )
+    .await
+    .unwrap();
     app.drain(id).await.unwrap();
     let revision = app.session(id).await.unwrap().session.revision;
     let (mut socket, server) = rpc_server(app.clone()).await;
@@ -735,8 +740,8 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     assert_eq!(responses["stop"]["result"], Value::Null);
     assert!(responses["compact"].get("error").is_some());
     assert_eq!(
-        app.session(id).await.unwrap().last_turn.unwrap().result,
-        Some(ash_core::TurnResult::Cancelled)
+        app.session(id).await.unwrap().last_result,
+        Some(ash_core::MessageResult::Cancelled)
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -760,9 +765,14 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         .await
         .unwrap();
     for _ in 0..4 {
-        app.send(id, ash_core::EntryId::new(), "input".into(), None)
-            .await
-            .unwrap();
+        app.send(
+            app.session(id).await.unwrap().session.selected_branch_id,
+            ash_core::MessageId::new(),
+            "input".into(),
+            None,
+        )
+        .await
+        .unwrap();
         app.drain(id).await.unwrap();
     }
     let (mut socket, server) = rpc_server(app.clone()).await;
@@ -788,16 +798,16 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
     let snapshot = &reply["result"]["snapshot"];
     assert!(serde_json::to_vec(&snapshot).unwrap().len() > 256 * 1024);
     assert!(snapshot.get("next_cursor").is_none());
-    let outputs = snapshot["entries"]
+    let outputs = snapshot["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["body"]["kind"] == "output")
+        .filter(|e| e["role"] == "assistant")
         .collect::<Vec<_>>();
     assert_eq!(outputs.len(), 4);
     assert!(outputs
         .iter()
-        .all(|e| e["body"]["items"][0]["text"] == "界".repeat(30000)
+        .all(|e| e["parts"][0]["body"]["text"] == "界".repeat(30000)
             && e.get("content_ref").is_none()));
     socket.close(None).await.unwrap();
     server.abort();
@@ -839,8 +849,12 @@ async fn saved_models_route_the_next_turn_through_the_new_connection_without_a_r
         StatusCode::NO_CONTENT
     );
     app.send(
-        session,
-        ash_core::EntryId::new(),
+        app.session(session)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id,
+        ash_core::MessageId::new(),
         "check the new connection".into(),
         None,
     )
@@ -869,4 +883,54 @@ async fn saved_models_route_the_next_turn_through_the_new_connection_without_a_r
     );
     app.shutdown().await.unwrap();
     server.abort();
+}
+
+#[test]
+fn public_message_parts_preserve_images_and_never_expose_provider_continuation() {
+    use ash_core::{
+        Branch, BranchId, Message, MessageId, Part, PartBody, ProviderData, QueueOrder, SessionId,
+    };
+    let session = SessionId::new();
+    let branch_id = BranchId::new();
+    let mut branch = Branch::root(branch_id, session);
+    let mut input = Message::input(
+        MessageId::new(),
+        session,
+        branch_id,
+        "image input".into(),
+        QueueOrder(1),
+        String::new(),
+    );
+    let mut message = branch
+        .claim(&mut input, MessageId::new(), String::new())
+        .unwrap();
+    let mut thought = Part::new(PartBody::Reasoning {
+        text: "visible thought".into(),
+        elapsed_seconds: 1,
+    });
+    thought.provider = Some(ProviderData {
+        route: "p/m".into(),
+        protocol: "anthropic".into(),
+        model: "m".into(),
+        data: serde_json::json!({"signature":"provider-private-secret"}),
+    });
+    message
+        .confirm(
+            vec![
+                thought,
+                Part::new(PartBody::Image {
+                    media_type: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                    alt: Some("image".into()),
+                }),
+            ],
+            Default::default(),
+        )
+        .unwrap();
+    let public = serde_json::to_value(crate::dto::Message::from(&message)).unwrap();
+    assert_eq!(public["parts"][0]["body"]["text"], "visible thought");
+    assert_eq!(public["parts"][1]["body"]["data"], "AQID");
+    assert_eq!(public["parts"][1]["body"]["alt"], "image");
+    assert!(public["parts"][0].get("provider").is_none());
+    assert!(!public.to_string().contains("provider-private-secret"));
 }

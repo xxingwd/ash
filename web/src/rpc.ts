@@ -20,7 +20,10 @@ export class RpcClient {
   private serial = 0;
   private generation = 0;
   private pending = new Map<string, Pending>();
-  private subscriptions = new Map<string, (change: Change) => void>();
+  private subscriptions = new Map<
+    string,
+    { change: (event: Change) => void; install: (snapshot: Snapshot) => void }
+  >();
   onDisconnect = () => {};
   get connected() {
     return this.socket?.readyState === WebSocket.OPEN;
@@ -62,7 +65,11 @@ export class RpcClient {
           for (const message of Array.isArray(messages) ? messages : [messages]) {
             if (message.jsonrpc !== '2.0') throw new Error('协议版本错误');
             if (message.method === 'event') {
-              this.subscriptions.get(message.params.subscription_id)?.(message.params.event);
+              this.subscriptions.get(message.params.subscription_id)?.change(message.params.event);
+              continue;
+            }
+            if (message.method === 'snapshot') {
+              this.subscriptions.get(message.params.subscription_id)?.install(message.params.snapshot);
               continue;
             }
             const pending = this.pending.get(String(message.id));
@@ -118,7 +125,7 @@ export class RpcClient {
       { scope },
       (value) => {
         install(value.snapshot);
-        this.subscriptions.set(value.subscription_id, change);
+        this.subscriptions.set(value.subscription_id, { change, install });
       },
     );
     return result.subscription_id;

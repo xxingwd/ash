@@ -17,7 +17,7 @@ export async function setTheme(page, value) {
 
 export const zeroUsage = { input_tokens: 0, output_tokens: 0, generation_ms: 0 };
 export function makeSession(id, projectId, values = {}) {
-  return { id, project_id: projectId, parent_id: null, root_id: id, name: 'root', title: '渲染检查', model: 'fixture/coding', profile: null, archived: false, revision: '1', origin: null, created_at: '2026-10-16T00:00:00Z', active_turn: null, last_turn: null, queued: 0, dispatch_enabled: false, stopping: false, usage: zeroUsage, ...values };
+  return { id, project_id: projectId, parent_id: null, root_id: id, name: 'root', title: '渲染检查', model: 'fixture/coding', profile: null, archived: false, revision: '1', origin: null, created_at: '2026-10-16T00:00:00Z', selected_branch_id: `${id}-branch`, active_message_id: null, last_result: null, queued: 0, dispatch_enabled: false, stopping: false, usage: zeroUsage, ...values };
 }
 export async function mockRpc(page, handler) {
   const sockets = new Set();
@@ -42,8 +42,7 @@ export async function mockRpc(page, handler) {
 // The current wire contract drives real Solid components; resource HTTP routes stay real.
 export async function mockConversation(page, text, { directory = '/fixture/render', id = 'render-session', tools = [], thought, summary = null } = {}) {
   const project = {id: 'render-project', directory, name: 'Render fixture', archived: false};
-  const turn = {id: 'render-turn', session_id: id, kind: 'input', started_at: '2026-10-16T00:00:00Z', result: {kind: 'stopped', reason: 'EndTurn'}, confirmed_usage: zeroUsage};
-  const view = makeSession(id, project.id, {last_turn: turn});
+  const view = makeSession(id, project.id, {last_result: {kind:'stopped',reason:'end_turn'}});
   await page.addInitScript(({ project, id }) => {
     if (window.top !== window) return;
     localStorage.setItem('ash.last-session', JSON.stringify({project: project.id, id}));
@@ -56,18 +55,20 @@ export async function mockConversation(page, text, { directory = '/fixture/rende
       case 'subscription/unsubscribe': return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const entries = [
-          {id: 'input-entry', session_id: id, created_at: '', discarded_at: null, body: {kind: 'input', source: {kind: 'user'}, in_reply_to: null, input: {content: [{kind: 'text', text: '检查渲染效果'}]}, queue_order: '1', processing: {kind: 'turn', turn_id: turn.id, history_seq: '1'}}},
-          {id: 'output-entry', session_id: id, created_at: '', discarded_at: null, body: {kind: 'output', turn_id: turn.id, history_seq: '2', items: [...(thought ? [{kind: 'thought', text: thought, elapsed_seconds: 1}] : []), {kind: 'text', text}, ...tools.map(call => ({kind: 'tool_call', call}))]}},
-          ...(summary ? [{id: 'summary-entry', session_id: id, created_at: '', discarded_at: null, body: {kind: 'summary', turn_id: turn.id, history_seq: '3', covered_through: '0', text: summary}}] : []),
+        const messages = [
+          makeMessage('input-entry',id,[textPart('input-text','检查渲染效果')],{role:'user',queue_order:'1',queue:{kind:'claimed',by:'output-entry'},execution:null}),
+          makeMessage('output-entry',id,[...(thought?[{id:'reasoning',body:{kind:'reasoning',text:thought,elapsed_seconds:1}}]:[]),textPart('output-text',text),...tools.map(toolPart)],{parent_id:'input-entry'}),
+          ...(summary?[makeMessage('summary-entry',id,[{id:'summary',body:{kind:'summary',text:summary,covered_through:'input-entry'}}],{role:'system',kind:'compaction',parent_id:'output-entry'})]:[]),
         ];
-        return {subscription_id: String(++registration), snapshot: {scope, projects: scope.kind === 'projects' ? [project] : [], sessions: scope.kind === 'projects' ? [] : [view], entries: scope.kind === 'session' ? entries : [], turns: scope.kind === 'session' ? [turn] : [], previews: []}};
+        return {subscription_id: String(++registration), snapshot: {scope, projects: scope.kind === 'projects' ? [project] : [], sessions: scope.kind === 'projects' ? [] : [view], messages: scope.kind === 'session' ? messages : [], branches: scope.kind==='session'?[makeBranch(id,messages.at(-1).id)]:[]}};
       }
       default: throw new Error(`Unexpected fixture RPC: ${call.method}`);
     }
   });
   const render = async next => { text = next; await page.reload(); await waitForApp(page); await page.locator('.markdown:visible').first().waitFor(); };
   render.sockets = sockets;
+  render.message=makeMessage('output-entry',id,[...(thought?[{id:'reasoning',body:{kind:'reasoning',text:thought,elapsed_seconds:1}}]:[]),textPart('output-text',text),...tools.map(toolPart)],{parent_id:'input-entry'});
+  render.emit=message=>{for(const socket of sockets) {for(const event of [{kind:'message_upsert',message},{kind:'branch',branch:makeBranch(id,message.id)}]) socket.send(JSON.stringify({jsonrpc:'2.0',method:'event',params:{subscription_id:'3',event}}));}};
   return render;
 }
 export async function rpcCall(base, method, params = {}) {
@@ -82,3 +83,10 @@ export async function rpcCall(base, method, params = {}) {
   try { await call('initialize', {protocol_version: 1}); return await call(method, params); }
   finally { socket.close(); }
 }
+
+export const textPart=(id,text)=>({id,body:{kind:'text',text}});
+export const toolPart=call=>({id:call.id,body:{kind:'tool',call_id:call.id,name:call.name,progress:{kind:'finished',input:call.arguments,result:call.result}}});
+export function makeMessage(id,sessionId,parts,values={}) {
+ return {id,session_id:sessionId,branch_id:`${sessionId}-branch`,parent_id:null,role:'assistant',kind:'normal',parts,queue:null,queue_order:null,source:null,reply_to:null,created_at:'',execution:{kind:'finished',started_at:'',finished_at:'',usage:zeroUsage,result:{kind:'stopped',reason:'end_turn'}},...values};
+}
+export const makeBranch=(sessionId,head)=>({id:`${sessionId}-branch`,session_id:sessionId,fork_message_id:null,head_message_id:head});

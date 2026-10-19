@@ -1,9 +1,12 @@
 import type { Project } from './types';
-import type { ForkPoint } from './protocol';
+import type { Input } from './protocol';
 
 // Components own interaction; the controller owns transport and session transactions.
 export type AppActions = {
-  duplicateSession: (source: string, point?: ForkPoint, draft?: string) => Promise<void>;
+  duplicateSession: (source: string) => Promise<void>;
+  branch: (action: 'fork' | 'edit' | 'regenerate' | 'select', messageOrBranchId: string) => Promise<void>;
+  restoreInput: (input: Input) => void;
+  confirmBranch: () => Promise<void>;
   confirmCopy: () => Promise<void>;
   setSessionMark: (id: string, mark: 'archived', value: boolean) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
@@ -20,7 +23,7 @@ export type AppActions = {
   copyText: (text: string) => Promise<void>;
   submit: (event: SubmitEvent) => Promise<void>;
   inputChanged: () => void;
-  jumpToTurn: (id: string) => void;
+  jumpToMessage: (id: string) => void;
   returnToBottom: () => void;
   pauseTailFollow: () => void;
 };

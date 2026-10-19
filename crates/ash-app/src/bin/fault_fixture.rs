@@ -6,7 +6,7 @@
 //! the next model call so the process can be killed with the Output already durable.
 use ash_app::{App, AppConfig, Models};
 use ash_core::{
-    EntryId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
+    MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
     StopReason, ToolCallId,
 };
 use std::{
@@ -71,16 +71,22 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let project = app.create_project(work, None).await?;
     let session = SessionId::new();
-    let entry = EntryId::new();
+    let entry = MessageId::new();
     app.create_session(session, project.id, None, None).await?;
     let mut output = stdout().lock();
     writeln!(
         output,
         "{}",
-        serde_json::json!({ "session_id": session.to_string(), "entry_id": entry.to_string() })
+        serde_json::json!({ "session_id": session.to_string(), "message_id": entry.to_string() })
     )?;
     output.flush()?;
-    app.send(session, entry, "fault".into(), None).await?;
+    app.send(
+        app.session(session).await?.session.selected_branch_id,
+        entry,
+        "fault".into(),
+        None,
+    )
+    .await?;
     std::future::pending::<()>().await;
     Ok(())
 }

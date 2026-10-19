@@ -47,8 +47,6 @@ id!(SessionId);
 id!(BranchId);
 id!(MessageId);
 id!(PartId);
-id!(TurnId);
-id!(EntryId);
 id!(ProjectId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, From, Into, Display)]

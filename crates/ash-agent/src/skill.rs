@@ -407,9 +407,8 @@ mod tests {
             .execute(
                 ash_core::ToolContext {
                     session_id: ash_core::SessionId::new(),
-                    turn_id: ash_core::TurnId::new(),
-                    entry_id: ash_core::EntryId::new(),
-                    tool_call_id: ash_core::ToolCallId::new(),
+                    message_id: ash_core::MessageId::new(),
+                    part_id: ash_core::PartId::new(),
                     cancellation: ash_core::CancellationToken::new(),
                     deadline: None,
                 },
@@ -485,9 +484,8 @@ mod tests {
             .execute(
                 ash_core::ToolContext {
                     session_id: ash_core::SessionId::new(),
-                    turn_id: ash_core::TurnId::new(),
-                    entry_id: ash_core::EntryId::new(),
-                    tool_call_id: ash_core::ToolCallId::new(),
+                    message_id: ash_core::MessageId::new(),
+                    part_id: ash_core::PartId::new(),
                     cancellation: ash_core::CancellationToken::new(),
                     deadline: None,
                 },

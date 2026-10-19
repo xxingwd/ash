@@ -292,7 +292,7 @@ Fork 的请求携带新 branch_id、选中分支的 expected_revision 和目标 
 
 next_queue 和 request 仅为 Store 的分配计数及幂等请求指纹，不进入 Branch DTO。request 区分普通 Fork、重新生成（原 assistant + 新输入 ID）和撤回编辑（原 user），避免同一个 branch_id 被另一种操作误用。
 
-position 只用于数据库恢复数组顺序，不进入核心 Part 或公开 DTO，不承载响应分组、执行阶段或 Fork 边界。provider 只供内部载荷读写，查询公开 DTO 时不读取它。实现可以把 Delivery 和 Execution 拆成内部列或约束表，但协议和核心仍只暴露一个 Message。不要保留 turns、entries、previews 三套并行事实源，也不要把所有 Parts 塞进一个可整体替换的 JSON 字段。
+position 只用于数据库恢复数组顺序，不进入核心 Part 或公开 DTO，不承载响应分组、执行阶段或 Fork 边界。provider 只供内部持久化与模型投影，公开 DTO 不包含它。实现可以把 Delivery 和 Execution 拆成内部列或约束表，但协议和核心仍只暴露一个 Message。不要保留 turns、entries、previews 三套并行事实源，也不要把所有 Parts 塞进一个可整体替换的 JSON 字段。
 
 必须有数据库约束或同等事务检查：
 
@@ -401,26 +401,24 @@ Snapshot 返回选中分支的完整路径 messages、分支游标和当前队�
 
 这份设计的边界很窄：Message + parent 是历史，Part 是内容，Branch 是路径游标及队列作用域，Delivery 是投递事实，Execution 是 assistant 的运行结果，ActiveExecution 是运行时句柄。前端仍只按消息平铺渲染。
 
-## 实施进度（2026-10-19）
+## 实施进度（2026-10-20）
 
-- 基线已提交为 `673fdf4`，现有 Runtime、Web 功能和取消后继续队列的修复保留。
-- 已增加目标 Message / Part / Branch 核心类型及状态转换测试；Message 用 parent_id 连接历史，Part 没有顺序字段，queue_order 在领取、消费或撤回后不变。
-- 新消息树 SQL 和事务已在独立临时库实现并验证：Fork 共享前缀、分支队列隔离、领取、确认及消费原子性、取消结果、恢复中断、重新生成与撤回编辑、请求幂等、版本冲突、摘要路径、图片 BLOB 和会话级联删除。
-- 新 Store 目前通过 `storage::messages` 的测试模块编译，不接管当前 Runtime 或业务数据库。它是整体切换前的准备代码，不是已上线功能；Engine / Runtime / 协作引用 / DTO / 前端的 Message 身份替换仍待完成。
-- 已移除核心 Step 类型、Engine 包装、上下文重建中的响应分组和 Provider 二次结果扫描；模型上下文直接保存有序 Item，三个 Provider 都按调用→结果→下一项转换。多工具、调用间文本、工具图片、错误、私有 reasoning 与 Agent 协作回归通过；只改变已接受的请求重建方式，不把历史消息重放为工具执行。
-- 全量测试发现并修复旧 Store 的关库竞态：子进程在 fork 到 exec 之间继承文件描述符时，仅关闭父进程描述符不能立即释放目录锁。现在先关 SQLite，再显式解锁，最后确认关闭；有确定性回归用例。
-- 再次复核补齐删除路径的外键索引：摘要覆盖引用、分支 fork/head 和消息消费归属不能在每次删除时扫描整张 Part 表或同 Session 的全部兄弟记录。查询计划回归检查这些引用均使用对应索引。
-- Part 到模型请求的投影现在同时校验 route、protocol 和 model，避免不同提供商使用相同 API model 时带入私有载荷。切模型后持续失效、Copy 清除载荷以及公开 DTO 隔离仍需随 Runtime 和 RPC 一起接入；此检查不能替代它们。
-- 重新生成只读取原 assistant 的头部和触发输入，不再解码原输出的全部 Parts；Agent 消费确认也不读取被消费输入的正文。重新生成的读取行数在原输出为 1 / 256 个 Part 时保持一致，有独立回归。
+三个遗留切换点现已接入生产路径：
 
-复核结论仍为**尚未完成整体切换**：当前生产入口没有安装新 schema，没有调用新 Store；Runtime / Engine / Agent 工具仍使用 TurnId、EntryId，Web Snapshot 与客户端仍维护 turns、entries、previews。共享分支、完整 Message 替换临时尾部、重新生成/编辑入口、图片 Composer 以及新协议下的队列和浏览器回归不能标记为已交付。下一阶段先完成服务端 Message 身份和队列切换，再同步 DTO 与前端，并移除旧模型；最终须从公开入口验收。
+- Store 安装 schema 4，Runtime、Engine、Committer、Agent 工具与 CLI 统一使用 MessageId / PartId。删除 Turn / Entry / Preview 类型、旧表、旧查询及双模型转换；新 Store 不再仅供测试。
+- Fork 在同一个 Session 内只新增 Branch 游标，共享不可变前缀。重新生成在触发输入前分支并重新发送，撤回编辑在输入前分支并恢复文字、图片草稿；Copy 独立复制全部分支并重映射引用。活动切换先验证，再等待取消和提交收尾；原分支队列保留，其他客户端收到完整路径快照。
+- Web DTO、RPC 和前端事实源统一为 messages / branches。用户和机器人分别渲染 Message，Parts 直接按数组顺序显示；流式完整 upsert 保留稳定 PartId，取消与重试通过权威替换撤掉临时尾部。公开 DTO 不暴露 provider 私有数据。
 
-已执行的 release 性能 fixture 使用 SQLite 内存数据库：当前路径 2,002 条 Message、2,001 个 Part、一张 1 MiB 图片。先创建 2,000 个空分支，确认 Message / Part / 图片存储量完全不变；再加入 1,000 个带新输出及排队输入的兄弟分支，总分支数为 3,002。
+已补齐的行为回归包括：取消后继续 FIFO、失败/停止后暂停、重启恢复 Interrupted 且不激活队列、幂等输入、活动分支切换与冲突、Agent 消费和预留、取消保留已确认工具结果、切模型再切回仍失效旧 continuation、Copy/Fork 引用与图片、摘要上下文和公开字段隔离。
 
-读取同一条路径前后均为 **3 条 SQL、4,004 行结果、0 次 full-scan step**；补齐外键索引后本机复测完整读取约 **14.2 ms / 15.1 ms**，创建前述 2,000 个空分支约 **125 ms**。SQL VM step 为 214,244 / 214,245，随索引规模出现微小差异；不把固定路径的读取行数误说成索引查找绝对零成本。该结果不代表文件数据库的磁盘同步耗时，也不代表完整 Runtime 的请求延迟。
+图片 Composer 支持选择、粘贴、拖拽、移除和草稿恢复；图片以 base64 传输、原始 BLOB 持久化。输入按实际内容字节及结构开销计入 8 MiB 预算，不为二进制构建 JSON 整数数组来计算大小。读取、订阅与重连仅恢复客户端事实，不启动执行。
+
+本次独立 release 性能 fixture：当前路径 2,002 条 Message、2,001 个 Part、一张 1 MiB 图片；先创建 2,000 个空分支，确认 Message / Part / 图片存储量完全不变，再加入 1,000 个含输出与排队输入的兄弟分支，总分支数 3,002。
+
+读取同一路径前后均为 **3 条 SQL、4,004 行结果、0 次 full-scan step**；本机完整读取约 **17.5 ms / 14.8 ms**，创建 2,000 个空分支约 **182 ms**。SQL VM step 为 214,245 / 214,246；不把固定读取行数误说成索引查找绝对零成本。使用 SQLite 内存数据库，该结果不代表磁盘同步或完整 Runtime 请求延迟。
 
 复现命令：
 
     cargo test -p ash-app --release storage::messages::tests::unrelated_branches_do_not_increase_path_reads_or_copy_large_images --lib -- --ignored --nocapture
 
-当前验证通过：`cargo test --workspace`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、Web typecheck / build。后续整体切换后仍需补全新协议与浏览器行为验收，不能以这批独立 Store 测试替代。
+当前验证通过：Rust workspace **371** 个测试，另行执行 release 性能用例；cargo fmt / clippy，生成协议一致性，Web **58** 个单元测试、format / typecheck / build，以及真实 SQLite + WebSocket 浏览器回归。浏览器覆盖消息、稳定 DOM/选区/焦点、流式工具、队列、历史窗口、多客户端分支、Copy、归档/删除和图片输入。真实服务与用户数据库没有被切换；旧 schema 明确拒绝打开，部署需要显式新 data-dir。

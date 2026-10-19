@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 pub use tokio_util::sync::CancellationToken;
 
-use crate::{error::ToolError, Content, EntryId, SessionId, ToolCallId, TurnId};
+use crate::{error::ToolError, Content, MessageId, PartId, SessionId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolTimeout {
@@ -23,9 +23,8 @@ pub struct ToolDefinition {
 #[derive(Clone)]
 pub struct ToolContext {
     pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub entry_id: EntryId,
-    pub tool_call_id: ToolCallId,
+    pub message_id: MessageId,
+    pub part_id: PartId,
     pub cancellation: CancellationToken,
     pub deadline: Option<std::time::Instant>,
 }
@@ -87,7 +86,7 @@ impl RepositoryInstruction {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TurnControl {
+pub enum LoopControl {
     #[default]
     Continue,
     Yield,
@@ -103,7 +102,7 @@ pub struct ToolOutput {
     #[serde(skip)]
     pub installed_tools: Vec<String>,
     #[serde(skip)]
-    pub turn_control: TurnControl,
+    pub control: LoopControl,
 }
 
 impl ToolOutput {
@@ -391,15 +390,15 @@ mod tests {
     fn installation_effects_are_neither_serialized_nor_restored() {
         let output = ToolOutput {
             installed_tools: vec!["edit".into()],
-            turn_control: TurnControl::Yield,
+            control: LoopControl::Yield,
             ..ToolOutput::default()
         };
         let mut record = serde_json::to_value(&output).unwrap();
         assert!(record.get("installed_tools").is_none());
         let restored: ToolOutput = serde_json::from_value(record.clone()).unwrap();
         assert!(restored.installed_tools.is_empty());
-        assert_eq!(restored.turn_control, TurnControl::Continue);
-        assert!(record.get("turn_control").is_none());
+        assert_eq!(restored.control, LoopControl::Continue);
+        assert!(record.get("control").is_none());
         record["installed_tools"] = serde_json::json!(["edit"]);
         assert!(serde_json::from_value::<ToolOutput>(record).is_err());
     }
@@ -410,9 +409,8 @@ mod tests {
         cancellation.cancel();
         let context = ToolContext {
             session_id: crate::SessionId::new(),
-            turn_id: crate::TurnId::new(),
-            entry_id: crate::EntryId::new(),
-            tool_call_id: crate::ToolCallId::new(),
+            message_id: crate::MessageId::new(),
+            part_id: crate::PartId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now()),
         };
@@ -550,9 +548,8 @@ mod tests {
         assert_eq!(schema["required"], serde_json::json!(["path"]));
         let context = ToolContext {
             session_id: crate::SessionId::new(),
-            turn_id: crate::TurnId::new(),
-            entry_id: crate::EntryId::new(),
-            tool_call_id: crate::ToolCallId::new(),
+            message_id: crate::MessageId::new(),
+            part_id: crate::PartId::new(),
             cancellation: CancellationToken::new(),
             deadline: None,
         };
@@ -653,9 +650,8 @@ mod tests {
         );
         let context = ToolContext {
             session_id: crate::SessionId::new(),
-            turn_id: crate::TurnId::new(),
-            entry_id: crate::EntryId::new(),
-            tool_call_id: crate::ToolCallId::new(),
+            message_id: crate::MessageId::new(),
+            part_id: crate::PartId::new(),
             cancellation: CancellationToken::new(),
             deadline: None,
         };

@@ -67,12 +67,16 @@ fn ctrl_c_stops_the_running_turn_and_exits() {
     assert!(error.contains("cancelled"), "{error}");
     let connection = rusqlite::Connection::open(data.join("ash.sqlite3")).unwrap();
     let result: String = connection
-        .query_row("SELECT result FROM turns", [], |row| row.get(0))
+        .query_row(
+            "SELECT result FROM messages WHERE execution_kind='finished'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert!(result.contains("cancelled"), "{result}");
     let pending: i64 = connection
         .query_row(
-            "SELECT count(*) FROM entries WHERE kind='input' AND turn_id IS NULL AND discarded_at IS NULL",
+            "SELECT count(*) FROM messages WHERE delivery_kind='queued'",
             [],
             |row| row.get(0),
         )

@@ -52,7 +52,7 @@ fn complete(c: &mut Connection, branch: BranchId, text: &str) -> (Message, Messa
         c,
         assistant.id,
         vec![Part::text(text)],
-        TurnStats::default(),
+        Usage::default(),
         &[],
     )
     .unwrap();
@@ -61,7 +61,7 @@ fn complete(c: &mut Connection, branch: BranchId, text: &str) -> (Message, Messa
         assistant.id,
         MessageResult::Yielded,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     (input, assistant)
@@ -151,7 +151,7 @@ fn regeneration_and_editing_fork_before_the_triggering_user_message() {
         assistant.id,
         MessageResult::Cancelled,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     let rev = revision(&c, root.session_id);
@@ -183,7 +183,7 @@ fn regeneration_reads_do_not_grow_with_the_original_assistant_body() {
             &mut c,
             assistant.id,
             (0..part_count).map(|_| Part::text("output")).collect(),
-            TurnStats::default(),
+            Usage::default(),
             &[],
         )
         .unwrap();
@@ -192,7 +192,7 @@ fn regeneration_reads_do_not_grow_with_the_original_assistant_body() {
             assistant.id,
             MessageResult::Yielded,
             TIME.into(),
-            TurnStats::default(),
+            Usage::default(),
         )
         .unwrap();
         let rev = revision(&c, root.session_id);
@@ -301,7 +301,7 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
         assistant.id,
         MessageResult::Yielded,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     let rev = revision(&c, root.session_id);
@@ -372,7 +372,7 @@ fn stale_revision_sibling_target_and_active_execution_cannot_switch_a_branch() {
         active.id,
         MessageResult::Cancelled,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     assert!(fork(&mut c,root.session_id,BranchId::new(),None,rev).is_err(),"join changed the revision; callers must use the revision checked before cancellation at the Runtime boundary");
@@ -415,7 +415,7 @@ fn consumption_cannot_take_agent_input_from_another_branch() {
         &mut c,
         active.id,
         vec![part.clone()],
-        TurnStats::default(),
+        Usage::default(),
         &[Consumption {
             input: received.id,
             part: part.id
@@ -440,7 +440,7 @@ fn deleting_a_session_deletes_all_its_branches_and_shared_parts_once() {
             text: "summary".into(),
             covered_through: shared.id,
         })],
-        TurnStats::default(),
+        Usage::default(),
         &[],
     )
     .unwrap();
@@ -449,7 +449,7 @@ fn deleting_a_session_deletes_all_its_branches_and_shared_parts_once() {
         active.id,
         MessageResult::Cancelled,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     c.execute(
@@ -514,8 +514,21 @@ fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_
     )
     .unwrap()
     .message;
-    let part = tool();
-    let usage = TurnStats {
+    let mut part = tool();
+    if let PartBody::Tool {
+        progress: ash_core::ToolProgress::Finished {
+            result: Ok(output), ..
+        },
+        ..
+    } = &mut part.body
+    {
+        output.messages.push(ash_core::ReceivedInput {
+            message_id: received.id,
+            session_id: root.session_id,
+            input: received.input_content(),
+        });
+    }
+    let usage = Usage {
         input_tokens: 7,
         output_tokens: 9,
         generation_ms: 11,
@@ -610,7 +623,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
         model: "m".into(),
         data: json!({"signature":"private"}),
     });
-    let usage = TurnStats {
+    let usage = Usage {
         input_tokens: 3,
         output_tokens: 4,
         generation_ms: 5,
@@ -679,19 +692,12 @@ fn summaries_and_windows_only_reference_their_own_parent_path() {
         text: "wrong branch".into(),
         covered_through: old.id,
     });
-    assert!(confirm(&mut c, active.id, vec![bad], TurnStats::default(), &[]).is_err());
+    assert!(confirm(&mut c, active.id, vec![bad], Usage::default(), &[]).is_err());
     let good = Part::new(PartBody::Summary {
         text: "prefix summary".into(),
         covered_through: prefix.id,
     });
-    confirm(
-        &mut c,
-        active.id,
-        vec![good.clone()],
-        TurnStats::default(),
-        &[],
-    )
-    .unwrap();
+    confirm(&mut c, active.id, vec![good.clone()], Usage::default(), &[]).unwrap();
     assert_eq!(message(&c, active.id).unwrap().parts, vec![good]);
     let window = history_window(&c, new.id, active.id, 2).unwrap();
     assert_eq!(window.len(), 2);
@@ -727,7 +733,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
         prefix.id,
         MessageResult::Yielded,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     submit(&mut c, root.id, "after prefix");
@@ -752,7 +758,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
         &mut c,
         active.id,
         vec![old, summary, new.clone()],
-        TurnStats::default(),
+        Usage::default(),
         &[],
     )
     .unwrap();
@@ -761,7 +767,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
         active.id,
         MessageResult::Yielded,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     let (projected, _, stats) = measure(&mut c, |c| context(c, root.id).unwrap());
@@ -784,7 +790,11 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
     let plan = plan(
         &c,
         CONTEXT,
-        params![active.id.to_string(), root.session_id.to_string()],
+        params![
+            active.id.to_string(),
+            root.session_id.to_string(),
+            root.id.to_string()
+        ],
     );
     assert!(plan.contains("message_summaries"), "{plan}");
     assert!(!plan.contains("SCAN messages"), "{plan}");
@@ -927,7 +937,7 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
         first.id,
         MessageResult::Yielded,
         TIME.into(),
-        TurnStats::default(),
+        Usage::default(),
     )
     .unwrap();
     for _ in 0..1000 {

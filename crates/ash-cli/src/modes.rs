@@ -1,7 +1,7 @@
 use crate::{Cli, Command};
 use anyhow::Result;
 use ash_app::{App, Change, Observed, Scope};
-use ash_core::{Entry, EntryBody, EntryId, Item, SessionId, TurnResult};
+use ash_core::{Message, MessageId, MessageResult, PartBody, PartId, Role, SessionId};
 use std::{collections::HashSet, io::Write, sync::Arc};
 use tokio::io::AsyncBufReadExt;
 
@@ -51,7 +51,13 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     let mut observer = app.observer().await?;
     app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
         .await?;
-    app.send(id, EntryId::new(), input.into(), None).await?;
+    app.send(
+        app.session(id).await?.session.selected_branch_id,
+        MessageId::new(),
+        input.into(),
+        None,
+    )
+    .await?;
     let completion = app.drain(id);
     tokio::pin!(completion);
     let mut printed = HashSet::new();
@@ -69,9 +75,10 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
             },
             event = observer.recv(), if observing => match event {
                 Some(Observed::Change { change, .. }) => {
-                    if let Change::Entry { view } = change.as_ref() {
-                        let entry = &view.entry;
-                        write_entry(entry, &mut output, &mut printed)?;
+                    if let Change::MessageUpsert { message } = change.as_ref() {
+                        // Print durable parts only; temporary retries may be replaced.
+                        let confirmed = app.message(message.id).await?;
+                        write_message(&confirmed, &mut output, &mut printed)?;
                     }
                 },
                 Some(Observed::Snapshot { .. }) => {},
@@ -79,21 +86,17 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
             },
         }
     }
-    let mut entries = app.read_session(id).await?.entries;
-    entries.sort_by_key(|view| view.entry.history_seq());
-    for view in entries {
-        write_entry(&view.entry, &mut output, &mut printed)?;
+    for message in app.read_session(id).await?.messages {
+        write_message(&message, &mut output, &mut printed)?;
     }
     writeln!(output)?;
     let view = app.session(id).await?;
-    if let Some(turn) = view.last_turn {
-        match turn.result {
-            Some(TurnResult::Failed(error)) => anyhow::bail!("{error}"),
-            Some(TurnResult::Cancelled | TurnResult::Interrupted) => {
-                anyhow::bail!("execution did not complete")
-            }
-            _ => {}
+    match view.last_result {
+        Some(MessageResult::Failed(error)) => anyhow::bail!("{error}"),
+        Some(MessageResult::Cancelled | MessageResult::Interrupted) => {
+            anyhow::bail!("execution did not complete")
         }
+        _ => {}
     }
     eprintln!(
         "[usage: {} in / {} out tokens, {} ms]",
@@ -101,18 +104,20 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     );
     Ok(())
 }
-fn write_entry(
-    entry: &Entry,
+fn write_message(
+    message: &Message,
     output: &mut impl Write,
-    printed: &mut HashSet<EntryId>,
+    printed: &mut HashSet<PartId>,
 ) -> std::io::Result<()> {
-    if let EntryBody::Output { items, .. } = &entry.body {
-        if printed.insert(entry.id) {
-            for text in items.iter().filter_map(Item::text) {
-                output.write_all(text.as_bytes())?;
+    if message.role == Role::Assistant {
+        for part in &message.parts {
+            if let PartBody::Text { text } = &part.body {
+                if printed.insert(part.id) {
+                    output.write_all(text.as_bytes())?;
+                }
             }
-            output.flush()?;
         }
+        output.flush()?;
     }
     Ok(())
 }
@@ -120,22 +125,31 @@ fn write_entry(
 mod tests {
     use super::*;
     #[test]
-    fn prints_confirmed_outputs_once() {
-        let entry = Entry {
-            id: EntryId::new(),
-            session_id: SessionId::new(),
-            created_at: String::new(),
-            discarded_at: None,
-            body: EntryBody::Output {
-                turn_id: ash_core::TurnId::new(),
-                history_seq: ash_core::HistorySeq(1),
-                items: vec![Item::Text("confirmed".into())],
-            },
-        };
+    fn prints_confirmed_parts_once_as_a_message_grows() {
+        let branch_id = ash_core::BranchId::new();
+        let mut branch = ash_core::Branch::root(branch_id, SessionId::new());
+        let mut input = Message::input(
+            MessageId::new(),
+            branch.session_id,
+            branch_id,
+            "question".into(),
+            ash_core::QueueOrder(1),
+            String::new(),
+        );
+        let mut message = branch
+            .claim(&mut input, MessageId::new(), String::new())
+            .unwrap();
         let mut output = Vec::new();
         let mut printed = HashSet::new();
-        write_entry(&entry, &mut output, &mut printed).unwrap();
-        write_entry(&entry, &mut output, &mut printed).unwrap();
-        assert_eq!(output, b"confirmed");
+        message
+            .confirm(vec![ash_core::Part::text("confirmed")], Default::default())
+            .unwrap();
+        write_message(&message, &mut output, &mut printed).unwrap();
+        message
+            .confirm(vec![ash_core::Part::text(" next")], Default::default())
+            .unwrap();
+        write_message(&message, &mut output, &mut printed).unwrap();
+        write_message(&message, &mut output, &mut printed).unwrap();
+        assert_eq!(output, b"confirmed next");
     }
 }

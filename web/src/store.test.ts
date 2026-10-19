@@ -8,6 +8,7 @@ describe('single canonical session state', () => {
       project_id: 'p',
       parent_id: null,
       root_id: 's',
+      selected_branch_id: 'b',
       name: 'root',
       title: null,
       model: 'p/m',
@@ -16,8 +17,8 @@ describe('single canonical session state', () => {
       revision: '0',
       origin: null,
       created_at: '',
-      active_turn: null,
-      last_turn: null,
+      active_message_id: null,
+      last_result: null,
       queued: 0,
       dispatch_enabled: false,
       stopping: false,
@@ -39,9 +40,8 @@ describe('single canonical session state', () => {
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [],
-      entries: [],
-      turns: [],
-      previews: [],
+      messages: [],
+      branches: [],
     });
     expect(ui.view).toBeNull();
     facts.sessions.clear();

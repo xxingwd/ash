@@ -22,8 +22,9 @@ async function clickUserAction(name) {
     .filter({ has: page.locator(`button[aria-label="${name}"]`) });
   const button = message.last().locator(`button[aria-label="${name}"]`);
   await button.waitFor({ state: 'attached' });
+  await button.scrollIntoViewIfNeeded();
   await message.last().hover();
-  await message.last().getByRole('button', { name, exact: true }).click();
+  await button.click();
 }
 try {
   await page.goto(base);
@@ -62,9 +63,16 @@ try {
   await until(() => document.querySelector('#send')?.dataset.action === 'stop');
   await page.locator('#message-input').fill('withdraw me');
   await page.locator('#message-input').press('Enter');
-  await page.getByRole('region', { name: '待执行消息', exact: true }).getByRole('button', { name: '取消待执行消息', exact: true }).click();
+  await page
+    .getByRole('region', { name: '待执行消息', exact: true })
+    .getByRole('button', { name: '取消待执行消息', exact: true })
+    .click();
   await page.getByRole('region', { name: '待执行消息', exact: true }).waitFor({ state: 'detached' });
-  assert.equal(await page.locator('#message-input').inputValue(), '', 'Cancelling queued input leaves the editor unchanged');
+  assert.equal(
+    await page.locator('#message-input').inputValue(),
+    '',
+    'Cancelling queued input leaves the editor unchanged',
+  );
   await page.locator('#message-input').fill('survive stop');
   await page.locator('#message-input').press('Enter');
   await page.setViewportSize({ width: 320, height: 812 });
@@ -85,10 +93,20 @@ try {
     'Stopping remains available while typing and preserves the draft',
   );
   await page.setViewportSize({ width: 1440, height: 960 });
+  await page.getByText('Fixture reply: survive stop', { exact: true }).waitFor();
+  await page.locator('#message-input').fill('hold');
+  await page.locator('#message-input').press('Enter');
+  await until(() => document.querySelector('#send')?.dataset.action === 'stop');
+  await page.locator('#message-input').fill('survive stop');
+  await page.locator('#message-input').press('Enter');
+  await page.getByRole('region', { name: '待执行消息', exact: true }).waitFor();
+  await page.locator('#message-input').fill('keep this draft');
+  await rpcCall(base, 'session/stop', { root_id: id });
+  await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
   const stoppedSnapshot = await rpcCall(base, 'session/read', { session_id: id });
   const stopped = stoppedSnapshot.sessions.find((s) => s.id === id);
   assert.equal(stopped.queued, 1);
-  assert.equal(stopped.active_turn, null);
+  assert.equal(stopped.active_message_id, null);
   assert.equal(stopped.dispatch_enabled, false);
   await page.reload();
   await waitForApp(page);
@@ -103,33 +121,53 @@ try {
   );
   await page.locator('#message-input').fill('');
   await page.getByRole('button', { name: '继续待执行输入', exact: true }).click();
-  await page.getByText('Fixture reply: survive stop', { exact: true }).waitFor();
+  await until(
+    () =>
+      [...document.querySelectorAll('.assistant-message .markdown p')].filter(
+        (n) => n.textContent === 'Fixture reply: survive stop',
+      ).length === 2,
+  );
   await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
   const original = await rpcCall(base, 'session/read', { session_id: id });
+  const originalBranch = original.sessions.find((s) => s.id === id).selected_branch_id;
   await clickUserAction('撤回输入');
-  await page.waitForFunction(
-    (source) => document.querySelector('.session-row.selected')?.getAttribute('data-session') !== source,
-    id,
-  );
   await page.waitForFunction(() => document.querySelector('#message-input')?.value === 'survive stop');
-  const branch = await page.locator('.session-row.selected').getAttribute('data-session');
-  assert.notEqual(branch, id);
-  const fork = await rpcCall(base, 'session/read', { session_id: branch });
-  assert.equal(fork.sessions.find((s) => s.id === branch).origin.session_id, id);
-  assert.equal(fork.sessions.find((s) => s.id === branch).dispatch_enabled, false);
-  assert.deepEqual(
-    (await rpcCall(base, 'session/read', { session_id: id })).entries,
-    original.entries,
-    'Source including the tail survives fork',
+  assert.equal(
+    await page.locator('.session-row.selected').getAttribute('data-session'),
+    id,
+    'Editing remains in the same session',
   );
+  const fork = await rpcCall(base, 'session/read', { session_id: id });
+  const branch = fork.sessions.find((s) => s.id === id).selected_branch_id;
+  assert.notEqual(branch, originalBranch);
+  assert.equal(fork.messages.length, original.messages.length - 2);
+  await sibling.waitForFunction(() => !!document.querySelector('select[aria-label="会话分支"]'));
+  assert.equal(
+    await sibling.locator('#conversation .conversation-entry').count(),
+    fork.messages.filter((m) => m.queue?.kind !== 'queued' && !m.source).length,
+    'The peer receives the new path snapshot',
+  );
+  await page.locator('#message-input').press('Enter');
+  await until(
+    () =>
+      [...document.querySelectorAll('.assistant-message .markdown p')].filter(
+        (n) => n.textContent === 'Fixture reply: survive stop',
+      ).length === 2,
+  );
+  await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
+  const newPath = await rpcCall(base, 'session/read', { session_id: id });
   const duplicate = crypto.randomUUID();
   await rpcCall(base, 'session/copy', { source_session_id: id, session_id: duplicate });
   const copy = await rpcCall(base, 'session/read', { session_id: duplicate });
-  assert.equal(copy.entries.length, original.entries.length);
-  assert.ok(copy.entries.every((e) => !original.entries.some((o) => o.id === e.id)));
-  await page.locator('#message-input').press('Enter');
-  await page.getByText('Fixture reply: survive stop', { exact: true }).waitFor();
-  assert.deepEqual((await rpcCall(base, 'session/read', { session_id: id })).entries, original.entries);
+  assert.equal(copy.messages.length, newPath.messages.length);
+  assert.ok(copy.messages.every((m) => !newPath.messages.some((o) => o.id === m.id)));
+  await page.getByLabel('会话分支', { exact: true }).selectOption(originalBranch);
+  await page.locator(`#message-${original.messages.at(-1).id}`).waitFor();
+  assert.deepEqual(
+    (await rpcCall(base, 'session/read', { session_id: id })).messages,
+    original.messages,
+    'The entire source path remains unchanged',
+  );
   await sibling.close();
   assert.deepEqual(obsolete, []);
   assert.deepEqual(errors, []);

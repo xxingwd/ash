@@ -61,9 +61,8 @@ await mockRpc(page, async (call, socket) => {
           scope,
           projects: scope.kind === 'projects' ? [project] : [],
           sessions: scope.kind === 'projects' ? [] : [session],
-          entries: [],
-          turns: [],
-          previews: [],
+          messages: [],
+          branches: [],
         },
       };
     }
@@ -78,23 +77,16 @@ await mockRpc(page, async (call, socket) => {
       session = {
         ...session,
         revision: '2',
-        active_turn: {
-          id: 'composer-turn',
-          session_id: session.id,
-          kind: 'input',
-          started_at: '2026-10-19T00:00:00Z',
-          result: null,
-          confirmed_usage: zeroUsage,
-        },
+        active_message_id: 'active',
       };
       publish();
       return null;
-    case 'session/stop':
+    case 'session/cancel':
       stops++;
       await new Promise((resolve) => {
         finishStop = resolve;
       });
-      session = { ...session, revision: '3', active_turn: null };
+      session = { ...session, revision: '3', active_message_id: null };
       publish();
       return null;
     default:

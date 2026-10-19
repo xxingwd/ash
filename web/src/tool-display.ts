@@ -1,6 +1,25 @@
 import { diffLines } from 'diff';
 import type { Edit } from './inspector';
-import type { Entry, Json, ToolCall } from './protocol';
+import type { Message, Part, Json, ToolResult } from './protocol';
+export type ToolCall = { id: string; name: string; arguments: Record<string, Json>; result: ToolResult };
+const calls = new WeakMap<Part, ToolCall>();
+export function toolOf(part: Part): ToolCall | undefined {
+  const b = part.body;
+  if (b.kind !== 'tool') return;
+  const saved = calls.get(part);
+  if (saved) return saved;
+  const call: ToolCall = {
+    id: b.call_id,
+    name: b.name,
+    arguments: b.progress.kind === 'preparing' ? {} : b.progress.input,
+    result:
+      b.progress.kind === 'finished'
+        ? b.progress.result
+        : { kind: 'ok', text: '', attachments: [], messages: [] },
+  };
+  calls.set(part, call);
+  return call;
+}
 
 export type Tool = { name: string; arguments: Record<string, Json> };
 
@@ -76,30 +95,22 @@ export function previewTool(value: Json): Tool {
   };
 }
 
-/** Group consecutive reads in the same turn, including across Entry boundaries. */
-export function readGroups(entries: readonly Entry[], boundaries: ReadonlySet<string> = new Set()) {
+/** Consecutive reads are grouped within their owning Message. */
+export function readGroups(messages: readonly Message[], boundaries: ReadonlySet<string> = new Set()) {
   const groups = new Map<string, ToolCall[]>();
-  let group: ToolCall[] | undefined;
-  let turn: string | undefined;
-  for (const entry of entries) {
-    // Previously visible groups stay in place when earlier history is revealed.
-    if (boundaries.has(entry.id)) group = undefined;
-    if (entry.body.kind !== 'output') {
-      group = undefined;
-      turn = undefined;
-      continue;
-    }
-    if (entry.body.turn_id !== turn) group = undefined;
-    turn = entry.body.turn_id;
-    for (const item of entry.body.items) {
-      if (item.kind === 'text' && !item.text) continue;
-      if (item.kind === 'tool_call' && item.call.name === 'read') {
+  for (const message of messages) {
+    let group: ToolCall[] | undefined;
+    if (boundaries.has(message.id)) group = undefined;
+    for (const part of message.parts) {
+      if ((part.body.kind === 'text' || part.body.kind === 'reasoning') && !part.body.text) continue;
+      const call = toolOf(part);
+      if (call?.name === 'read' && part.body.kind === 'tool' && part.body.progress.kind === 'finished') {
         if (group) {
-          group.push(item.call);
-          groups.set(item.call.id, []);
+          group.push(call);
+          groups.set(part.id, []);
         } else {
-          group = [item.call];
-          groups.set(item.call.id, group);
+          group = [call];
+          groups.set(part.id, group);
         }
       } else group = undefined;
     }

@@ -64,13 +64,14 @@ try {
         await peer.call('subscription/subscribe', {scope: {kind: 'session', session_id}});
         const started = performance.now();
         const ended = peer.end(session_id);
-        await peer.call('session/send', {session_id, entry_id: randomUUID(), input: {content: [{kind: 'text', text: 'concurrency'}]}});
+        const snapshot=await peer.call('session/read',{session_id});
+        await peer.call('session/send', {branch_id:snapshot.sessions.find(s=>s.id===session_id).selected_branch_id, message_id: randomUUID(), input: {content: [{kind: 'text', text: 'concurrency'}]}});
         enqueue.push(performance.now() - started);
         const turn = await ended;
         terminal.push(performance.now() - started);
         assert.equal(turn.result.kind, 'stopped');
         const page = await peer.call('session/read', {session_id});
-        assert.deepEqual(page.entries.map(entry => entry.body.kind), ['input', 'output']);
+        assert.deepEqual(page.messages.map(message=>message.role), ['user','assistant']);
       }));
       const settled = await processUsage();
       const events = peers.map(peer => peer.notifications());

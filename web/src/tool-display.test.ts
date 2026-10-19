@@ -1,72 +1,59 @@
 import { describe, expect, it } from 'vitest';
-import type { Entry, Item, ToolCall } from './protocol';
+import type { Message, Part } from './protocol';
+import type { ToolCall } from './tool-display';
 import { displayPath, displayUrl, editChanges, previewTool, readGroups, readRange } from './tool-display';
-
 const read = (id: string, path = `${id}.rs`): ToolCall => ({
   id,
   name: 'read',
   arguments: { path },
   result: { kind: 'ok', text: '', attachments: [], messages: [] },
 });
-const item = (call: ToolCall): Item => ({ kind: 'tool_call', call });
-const entry = (id: string, items: Item[], turn = 'turn'): Entry => ({
-  id,
-  session_id: 'session',
-  created_at: '',
-  discarded_at: null,
-  body: { kind: 'output', turn_id: turn, history_seq: id, items },
+const item = (call: ToolCall): Part => ({
+  id: call.id,
+  body: {
+    kind: 'tool',
+    call_id: call.id,
+    name: call.name,
+    progress: { kind: 'finished', input: call.arguments, result: call.result },
+  },
 });
-
+const message = (id: string, parts: Part[]): Message => ({
+  id,
+  session_id: 's',
+  branch_id: 'b',
+  parent_id: null,
+  role: 'assistant',
+  kind: 'normal',
+  parts,
+  queue: null,
+  queue_order: null,
+  execution: null,
+  source: null,
+  reply_to: null,
+  created_at: '',
+});
 describe('read aggregation', () => {
-  it('keeps an already visible group anchored when revealing earlier reads', () => {
-    const earlier = read('earlier'),
-      visible = read('visible'),
-      next = read('next');
-    const groups = readGroups(
-      [entry('1', [item(earlier)]), entry('2', [item(visible)]), entry('3', [item(next)])],
-      new Set(['2']),
-    );
-    expect(groups.get('earlier')).toEqual([earlier]);
-    expect(groups.get('visible')).toEqual([visible, next]);
-  });
-  it('groups adjacent reads across records and keeps repeated paths and failed calls', () => {
-    const first = read('a', 'same.rs');
-    const second = read('b', 'same.rs');
-    const failed: ToolCall = { ...read('c'), result: { kind: 'error', error: 'missing' } };
-    const groups = readGroups([entry('1', [item(first)]), entry('2', [item(second), item(failed)])]);
+  it('groups adjacent reads inside an execution, retaining repeated paths and failures', () => {
+    const first = read('a', 'same.rs'),
+      second = read('b', 'same.rs'),
+      failed: ToolCall = { ...read('c'), result: { kind: 'error', error: 'missing' } };
+    const groups = readGroups([message('1', [item(first), item(second), item(failed)])]);
     expect(groups.get('a')).toEqual([first, second, failed]);
     expect(groups.get('b')).toEqual([]);
     expect(groups.get('c')).toEqual([]);
   });
-
-  it('breaks groups at visible text, thought, other tools, inputs, summaries and turn boundaries', () => {
+  it('breaks groups at visible content and separate executions', () => {
     const a = read('a'),
       b = read('b');
-    const boundaries: Item[] = [
-      { kind: 'text', text: 'Next step' },
-      { kind: 'thought', text: 'Thinking', elapsed_seconds: 1 },
+    const boundaries: Part[] = [
+      { id: 'text', body: { kind: 'text', text: 'Next step' } },
+      { id: 'thought', body: { kind: 'reasoning', text: 'Thinking', elapsed_seconds: 1 } },
       item({ ...read('shell'), name: 'bash' }),
+      { id: 'summary', body: { kind: 'summary', text: 'Context', covered_through: 'earlier' } },
     ];
     for (const boundary of boundaries)
-      expect(readGroups([entry('1', [item(a), boundary, item(b)])]).get('b')).toEqual([b]);
-    expect(readGroups([entry('1', [item(a)]), entry('2', [item(b)], 'next')]).get('b')).toEqual([b]);
-    const summary: Entry = {
-      ...entry('2', []),
-      body: { kind: 'summary', turn_id: 'turn', history_seq: '2', covered_through: '1', text: 'Context' },
-    };
-    const input: Entry = {
-      ...entry('2', []),
-      body: {
-        kind: 'input',
-        source: { kind: 'user' },
-        in_reply_to: null,
-        input: { content: [] },
-        queue_order: '1',
-        processing: { kind: 'pending' },
-      },
-    };
-    for (const boundary of [input, summary])
-      expect(readGroups([entry('1', [item(a)]), boundary, entry('3', [item(b)])]).get('b')).toEqual([b]);
+      expect(readGroups([message('1', [item(a), boundary, item(b)])]).get('b')).toEqual([b]);
+    expect(readGroups([message('1', [item(a)]), message('2', [item(b)])]).get('b')).toEqual([b]);
   });
 });
 

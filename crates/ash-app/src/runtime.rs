@@ -1,19 +1,20 @@
 use crate::{
     context,
+    domain::BranchAction,
     observation::{Observed, Watcher},
     project::{self, Environment},
     storage::{self, Result, Store},
-    AppConfig, Change, EntryView, ForkPoint, ModelList, Models, Observer, Preview, Project, Scope,
-    Session, SessionView, Snapshot,
+    AppConfig, BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session,
+    SessionView, Snapshot,
 };
 use ash_agent::{
     engine::{self, Committer, EngineEvent, Events},
     Agent, AgentConfig, Profile, BASE_INSTRUCTIONS,
 };
 use ash_core::{
-    AppError, AshError, CancellationToken, Entry, EntryBody, EntryId, Input, InputSource,
-    ProjectId, SessionId, ToolCallId, ToolContext, ToolOutput, Turn, TurnId, TurnKind, TurnResult,
-    TurnStats,
+    AppError, AshError, BranchId, CancellationToken, Input, Message, MessageId, MessageKind,
+    MessageRef, MessageResult, Part, PartId, ProjectId, Role, SessionId, ToolContext, ToolOutput,
+    Usage,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -63,16 +64,15 @@ pub(crate) enum Command {
         id: SessionId,
         reply: Reply<SessionView>,
     },
-    Entry {
-        id: EntryId,
-        reply: Reply<Arc<Entry>>,
+    Message {
+        id: MessageId,
+        reply: Reply<Arc<Message>>,
     },
     Send {
-        session_id: SessionId,
-        entry_id: EntryId,
+        branch_id: BranchId,
+        message_id: MessageId,
         input: Input,
-        in_reply_to: Option<EntryId>,
-        source: Option<ToolContext>,
+        in_reply_to: Option<MessageId>,
         reply: Reply<()>,
     },
     ReadSession {
@@ -82,17 +82,22 @@ pub(crate) enum Command {
     CopySession {
         source: SessionId,
         destination: SessionId,
-        point: Option<ForkPoint>,
         reply: Reply<()>,
+    },
+    Branch {
+        session_id: SessionId,
+        expected_revision: u64,
+        action: BranchAction,
+        reply: Reply<BranchChange>,
     },
     Withdraw {
         session_id: SessionId,
-        entry_id: EntryId,
+        message_id: MessageId,
         reply: Reply<()>,
     },
     Cancel {
         session_id: SessionId,
-        turn_id: TurnId,
+        message_id: MessageId,
         reply: Reply<()>,
     },
     Stop {
@@ -199,7 +204,10 @@ impl Command {
             Self::Session { reply, .. } => {
                 reject!(reply)
             }
-            Self::Entry { reply, .. } => {
+            Self::Message { reply, .. } => {
+                reject!(reply)
+            }
+            Self::Branch { reply, .. } => {
                 reject!(reply)
             }
             Self::ReadSession { reply, .. } => {
@@ -305,17 +313,21 @@ impl Resources {
     }
 }
 pub(crate) struct Active {
-    pub turn: Turn,
+    pub message: Arc<Message>,
+    pub temporary_parts: Vec<Part>,
     pub session: Session,
     pub cancellation: CancellationToken,
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
 }
 pub(crate) struct Reservation {
-    pub turn_id: TurnId,
-    pub entry_id: EntryId,
-    pub call_id: ToolCallId,
-    pub input: Arc<Entry>,
+    pub message_id: MessageId,
+    pub part_id: PartId,
+    pub input: Arc<Message>,
+}
+struct BranchPending {
+    action: BranchAction,
+    reply: Reply<BranchChange>,
 }
 pub(crate) struct AgentWait {
     pub context: ToolContext,
@@ -347,7 +359,7 @@ pub(crate) struct Runtime {
     pub enabled: BTreeSet<SessionId>,
     order: VecDeque<SessionId>,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
-    pub reservations: HashMap<EntryId, Reservation>,
+    pub reservations: HashMap<MessageId, Reservation>,
     pub waits: Vec<AgentWait>,
     drains: Vec<(SessionId, Reply<()>)>,
     deletions: HashMap<SessionId, DeleteReply>,
@@ -356,9 +368,9 @@ pub(crate) struct Runtime {
     tasks: JoinSet<engine::Outcome>,
     events: mpsc::Sender<EngineEvent>,
     event_receiver: mpsc::Receiver<EngineEvent>,
-    previews: HashMap<EntryId, Preview>,
-    dirty_previews: HashSet<EntryId>,
-    next_preview: Option<Instant>,
+    dirty_messages: HashSet<MessageId>,
+    next_update: Option<Instant>,
+    branch_pending: HashMap<SessionId, BranchPending>,
     limits: engine::Limits,
     shutting_down: bool,
     shutdown_reply: Option<Reply<()>>,
@@ -391,9 +403,9 @@ impl Runtime {
             tasks: JoinSet::new(),
             events,
             event_receiver,
-            previews: HashMap::new(),
-            dirty_previews: HashSet::new(),
-            next_preview: None,
+            dirty_messages: HashSet::new(),
+            next_update: None,
+            branch_pending: HashMap::new(),
             limits: engine::Limits {
                 models: Arc::new(Semaphore::new(8)),
                 tools: Arc::new(Semaphore::new(16)),
@@ -459,7 +471,7 @@ impl Runtime {
             if self.shutting_down && self.tasks.is_empty() {
                 return Ok(());
             }
-            let deadline = self.next_preview;
+            let deadline = self.next_update;
             tokio::select! {
                 queued = controls.recv(), if !self.shutting_down => match queued {
                     Some(queued) => self.handle(queued.command).await?,
@@ -484,7 +496,7 @@ impl Runtime {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
-                } => self.flush_previews(),
+                } => self.flush_messages(),
             }
         }
     }
@@ -550,8 +562,8 @@ impl Runtime {
             Command::Session { id, reply } => {
                 let _ = reply.send(self.view(id).await);
             }
-            Command::Entry { id, reply } => {
-                let _ = reply.send(self.store.entry(id).await);
+            Command::Message { id, reply } => {
+                let _ = reply.send(self.store.message(id).await);
             }
             Command::ReadSession { id, reply } => {
                 let _ = reply.send(self.snapshot(Scope::Session { session_id: id }).await);
@@ -559,10 +571,9 @@ impl Runtime {
             Command::CopySession {
                 source,
                 destination,
-                point,
                 reply,
             } => {
-                let result = self.store.copy_session(source, destination, point).await;
+                let result = self.store.copy_session(source, destination).await;
                 let result = if result.is_ok() {
                     self.publish_session(destination).await
                 } else {
@@ -570,33 +581,51 @@ impl Runtime {
                 };
                 let _ = reply.send(result);
             }
-            Command::Send {
+            Command::Branch {
                 session_id,
-                entry_id,
-                input,
-                in_reply_to,
-                source,
+                expected_revision,
+                action,
                 reply,
             } => {
-                let result = self
-                    .send_input(session_id, entry_id, input, in_reply_to, source)
-                    .await;
+                self.begin_branch(session_id, expected_revision, action, reply)
+                    .await
+            }
+            Command::Send {
+                branch_id,
+                message_id,
+                input,
+                in_reply_to,
+                reply,
+            } => {
+                let result = async {
+                    let branch = self.store.branch(branch_id).await?;
+                    self.send_input(
+                        branch.session_id,
+                        message_id,
+                        input,
+                        in_reply_to,
+                        None,
+                        Some(branch_id),
+                    )
+                    .await
+                }
+                .await;
                 let _ = reply.send(result);
             }
             Command::Withdraw {
                 session_id,
-                entry_id,
+                message_id,
                 reply,
             } => {
-                let result = self.withdraw(session_id, entry_id).await;
+                let result = self.withdraw(session_id, message_id).await;
                 let _ = reply.send(result);
             }
             Command::Cancel {
                 session_id,
-                turn_id,
+                message_id,
                 reply,
             } => {
-                let result = self.cancel(session_id, turn_id).await;
+                let result = self.cancel(session_id, message_id).await;
                 let _ = reply.send(result);
             }
             Command::Stop { root_id, reply } => {
@@ -730,12 +759,12 @@ impl Runtime {
     }
     pub async fn view(&self, id: SessionId) -> Result<SessionView> {
         let session = self.store.session(id).await?;
-        let active_turn = self.active.get(&id).map(|v| v.turn.clone());
+        let active_message_id = self.active.get(&id).map(|v| v.message.id);
         let stopping = self.is_stopping(&session);
         Ok(SessionView {
             session,
-            active_turn,
-            last_turn: self.store.last_turn(id).await?,
+            active_message_id,
+            last_result: self.store.last_result(id).await?,
             queued: self.store.queued_count(id).await?,
             dispatch_enabled: self.enabled.contains(&id),
             stopping,
@@ -756,6 +785,7 @@ impl Runtime {
     }
     pub fn is_stopping(&self, session: &Session) -> bool {
         self.shutting_down
+            || self.branch_pending.contains_key(&session.id)
             || self.stopping.contains_key(&session.id)
             || self.stopping.contains_key(&session.root_id)
     }
@@ -801,6 +831,7 @@ impl Runtime {
             project_id,
             parent_id: parent,
             root_id: root,
+            selected_branch_id: BranchId::new(),
             name: if parent.is_none() {
                 "root".into()
             } else {
@@ -819,61 +850,71 @@ impl Runtime {
     pub async fn send_input(
         &mut self,
         session_id: SessionId,
-        entry_id: EntryId,
+        message_id: MessageId,
         input: Input,
-        in_reply_to: Option<EntryId>,
+        in_reply_to: Option<MessageId>,
         source: Option<ToolContext>,
+        branch: Option<BranchId>,
     ) -> Result<()> {
         if input.is_empty() {
             return Err(AshError::Config("input must not be empty".into()));
         }
-        if serde_json::to_vec(&input)
-            .map_err(|e| AshError::Config(e.to_string()))?
-            .len()
-            > 8 * 1024 * 1024
-        {
+        if input.byte_len() > 8 * 1024 * 1024 {
             return Err(AppError::PayloadTooLarge.into());
         }
         let session = self.store.session(session_id).await?;
         let source = if let Some(context) = source {
             self.validate_context(&context)?;
             self.authorize_message(&context, &session).await?;
-            InputSource::Agent {
-                turn_id: context.turn_id,
-                entry_id: context.entry_id,
-                tool_call_id: context.tool_call_id,
-            }
+            Some(MessageRef {
+                session_id: context.session_id,
+                message_id: context.message_id,
+                part_id: Some(context.part_id),
+            })
         } else {
-            InputSource::User
+            None
         };
-        // Existing identities confirm the original commit even behind a new stop barrier.
-        if let Some(existing) = match self.store.entry(entry_id).await {
-            Ok(entry) => Some(entry),
+        let reply_to = if let Some(id) = in_reply_to {
+            Some(self.store.message(id).await?.reference(None))
+        } else {
+            None
+        };
+        if let Some(existing) = match self.store.message(message_id).await {
+            Ok(m) => Some(m),
             Err(AshError::App(AppError::NotFound)) => None,
             Err(error) => return Err(error),
         } {
-            if existing.session_id == session_id
-                && matches!(&existing.body,EntryBody::Input{ input:saved,source:origin,in_reply_to:reply,..} if saved==&input && origin==&source && reply==&in_reply_to)
+            return if existing.session_id == session_id
+                && branch.is_none_or(|b| existing.branch_id == b)
+                && existing.role == Role::User
+                && existing.input_content() == input
+                && existing.source == source
+                && existing.reply_to == reply_to
             {
-                return Ok(());
-            }
+                Ok(())
+            } else {
+                Err(AppError::Conflict.into())
+            };
+        }
+        if branch.is_some_and(|b| b != session.selected_branch_id) {
             return Err(AppError::Conflict.into());
         }
         if self.is_stopping(&session) {
             return Err(AppError::Busy.into());
         }
-        let (entry, fresh) = self
+        let (message, fresh) = self
             .store
-            .send(session_id, entry_id, input, source, in_reply_to)
+            .send(
+                session.selected_branch_id,
+                message_id,
+                input,
+                source,
+                reply_to,
+            )
             .await?;
         if fresh {
             self.enable(session_id);
-            self.publish(
-                Change::Entry {
-                    view: EntryView::new(entry),
-                },
-                Some(&session),
-            );
+            self.publish(Change::MessageUpsert { message }, Some(&session));
             self.publish_session(session_id).await?;
         }
         Ok(())
@@ -929,33 +970,42 @@ impl Runtime {
                 self.disable(id);
                 continue;
             }
-            let Some(input) = self.store.pending_head(id).await? else {
-                self.disable(id);
-                self.publish_session(id).await?;
-                self.settle_pending = true;
+            let session = self.resolve_model(session).await?;
+            let reserved = self.reservations.keys().copied().collect();
+            let Some((input, message)) = self
+                .store
+                .claim(session.selected_branch_id, reserved)
+                .await?
+            else {
+                if self.store.queued_count(id).await? == 0 {
+                    self.disable(id);
+                    self.publish_session(id).await?;
+                    self.settle_pending = true;
+                }
                 continue;
             };
-            if self.reservations.contains_key(&input.id) {
-                continue;
-            }
-            let session = self.resolve_model(session).await?;
-            let turn = self.store.claim(id, Some(input.id)).await?;
             // The claim transaction is already durable. This pause exists only so a
             // fault-injection subprocess can be killed before the turn task is spawned.
             Self::pause_after_claim().await;
-            self.start(session, turn, None).await;
-            let input = self.store.entry(input.id).await?;
+            self.start(session.clone(), message.clone(), None).await;
+            self.publish(Change::MessageUpsert { message: input }, Some(&session));
+            self.publish(Change::MessageUpsert { message }, Some(&session));
             self.publish(
-                Change::Entry {
-                    view: EntryView::new(input),
+                Change::Branch {
+                    branch: self.store.branch(session.selected_branch_id).await?,
                 },
-                Some(&self.store.session(id).await?),
+                Some(&session),
             );
             self.publish_session(id).await?;
         }
         Ok(())
     }
-    async fn start(&mut self, session: Session, turn: Turn, compact_reply: Option<Reply<()>>) {
+    async fn start(
+        &mut self,
+        session: Session,
+        message: Arc<Message>,
+        compact_reply: Option<Reply<()>>,
+    ) {
         let resources = self.resources.clone();
         let models = self.models.clone();
         let store = self.store.clone();
@@ -963,59 +1013,33 @@ impl Runtime {
         let limits = self.limits.clone();
         let cancellation = CancellationToken::new();
         let cancel = cancellation.clone();
-        let session_copy = session.clone();
-        let turn_copy = turn.clone();
-        let handle = self.tasks.spawn(async move {
-            let committer = Committer::new(turn_copy.id, events.clone());
-            let setup = async {
-                let project = store.project(session_copy.project_id).await?;
-                let agent = resources.agent(session_copy, project, &models).await?;
-                let context = context::load(
-                    &store,
-                    turn_copy.session_id,
-                    if turn_copy.kind == TurnKind::Input {
-                        Some(turn_copy.id)
-                    } else {
-                        None
-                    },
-                )
-                .await?;
-                Ok::<_, AshError>((agent, context))
+        let saved = session.clone();
+        let running = message.clone();
+        let handle=self.tasks.spawn(async move {
+            let committer=Committer::new(running.id,events.clone());
+            let route=saved.config.model.as_str().to_owned();
+            let setup=async {
+                let project=store.project(saved.project_id).await?;
+                let agent=resources.agent(saved,project,&models).await?;
+                let protocol=models.protocol(&route).map_err(|e|AshError::Config(e.to_string()))?;
+                let model=models.api_model(&route).map_err(|e|AshError::Config(e.to_string()))?;
+                let context=context::load(&store,running.branch_id,(running.kind==MessageKind::Normal).then_some(running.id),&route,&protocol,&model).await?;
+                Ok::<_,AshError>((agent,context))
             };
-            let setup = tokio::select! {
-                result = setup => result,
-                _ = cancel.cancelled() => Err(AshError::Cancelled),
-            };
+            let setup=tokio::select! {result=setup=>result,_=cancel.cancelled()=>Err(AshError::Cancelled)};
             match setup {
-                Ok((agent, context)) if !cancel.is_cancelled() => {
-                    engine::run(
-                        models,
-                        agent,
-                        context,
-                        engine::Execution {
-                            session_id: turn_copy.session_id,
-                            kind: turn_copy.kind,
-                            committer,
-                            events: Events::new(turn_copy.id, events),
-                            cancellation: cancel,
-                            limits,
-                        },
-                    )
-                    .await
-                }
-                Ok(_) => committer.finish(TurnResult::Cancelled, TurnStats::default()),
-                Err(AshError::Cancelled) => {
-                    committer.finish(TurnResult::Cancelled, TurnStats::default())
-                }
-                Err(error) => {
-                    committer.finish(TurnResult::Failed(error.to_string()), TurnStats::default())
-                }
+                Ok((agent,context)) if !cancel.is_cancelled()=>engine::run(models,agent,context,engine::Execution {
+                    session_id:running.session_id,kind:running.kind,committer,events:Events::new(running.id,route,events),cancellation:cancel,limits,
+                }).await,
+                Ok(_)|Err(AshError::Cancelled)=>committer.finish(MessageResult::Cancelled,Usage::default()),
+                Err(error)=>committer.finish(MessageResult::Failed(error.to_string()),Usage::default()),
             }
         });
         self.active.insert(
             session.id,
             Active {
-                turn,
+                message,
+                temporary_parts: Vec::new(),
                 session,
                 cancellation,
                 task_id: handle.id(),
@@ -1027,55 +1051,53 @@ impl Runtime {
         match event {
             EngineEvent::Commit(request) => {
                 self.settle_pending = true;
-                let active = self.active.values().find(|v| v.turn.id == request.turn_id);
-                let Some(active) = active else {
+                let Some(session) = self
+                    .active
+                    .values()
+                    .find(|a| a.message.id == request.message_id)
+                    .map(|a| a.session.clone())
+                else {
                     let _ = request.reply.send(Err(AppError::Conflict.into()));
                     return Ok(());
                 };
-                let session = active.session.clone();
-                let consumed: Vec<_> = self
+                let part_ids: HashSet<_> = request.parts.iter().map(|p| p.id).collect();
+                let consumed = self
                     .reservations
                     .values()
-                    .filter(|r| r.turn_id == request.turn_id && r.entry_id == request.entry_id)
-                    .map(|r| (r.input.id, r.call_id.clone()))
-                    .collect();
-                let result = self
+                    .filter(|r| r.message_id == request.message_id && part_ids.contains(&r.part_id))
+                    .map(|r| (r.input.id, r.part_id))
+                    .collect::<Vec<_>>();
+                match self
                     .store
-                    .commit(
-                        request.turn_id,
-                        request.entry_id,
-                        request.content,
+                    .confirm(
+                        request.message_id,
+                        request.parts,
                         request.usage,
                         consumed.clone(),
                     )
-                    .await;
-                match result {
-                    Ok(entry) => {
+                    .await
+                {
+                    Ok(message) => {
                         self.reservations.retain(|_, r| {
-                            r.entry_id != request.entry_id || r.turn_id != request.turn_id
+                            r.message_id != request.message_id || !part_ids.contains(&r.part_id)
                         });
-                        self.previews.remove(&request.entry_id);
-                        self.dirty_previews.remove(&request.entry_id);
+                        if let Some(active) = self.active.get_mut(&session.id) {
+                            active.message = message.clone();
+                            active.temporary_parts.clear();
+                        }
+                        self.dirty_messages.remove(&request.message_id);
                         self.publish(
-                            Change::Entry {
-                                view: EntryView::new(entry.clone()),
+                            Change::MessageUpsert {
+                                message: message.clone(),
                             },
                             Some(&session),
                         );
                         for (id, _) in consumed {
-                            let input = self.store.entry(id).await?;
-                            self.publish(
-                                Change::Entry {
-                                    view: EntryView::new(input),
-                                },
-                                Some(&session),
-                            );
-                        }
-                        if let Some(active) = self.active.get_mut(&session.id) {
-                            active.turn.confirmed_usage = request.usage;
+                            let input = self.store.message(id).await?;
+                            self.publish(Change::MessageUpsert { message: input }, Some(&session));
                         }
                         self.publish_session(session.id).await?;
-                        let _ = request.reply.send(Ok(entry));
+                        let _ = request.reply.send(Ok(message));
                         self.schedule = true;
                     }
                     Err(error) => {
@@ -1083,7 +1105,35 @@ impl Runtime {
                     }
                 }
             }
-            EngineEvent::Preview { turn_id, preview } => self.preview(turn_id, preview),
+            EngineEvent::Tail { message_id, parts } => {
+                if let Some(active) = self
+                    .active
+                    .values_mut()
+                    .find(|a| a.message.id == message_id)
+                {
+                    active.temporary_parts = parts;
+                    self.dirty_messages.insert(message_id);
+                }
+                self.schedule_update();
+            }
+            EngineEvent::Tool { message_id, part } => {
+                let part = *part;
+                if let Some(active) = self
+                    .active
+                    .values_mut()
+                    .find(|a| a.message.id == message_id)
+                {
+                    if let Some(existing) =
+                        active.temporary_parts.iter_mut().find(|p| p.id == part.id)
+                    {
+                        *existing = part;
+                    } else {
+                        active.temporary_parts.push(part);
+                    }
+                    self.dirty_messages.insert(message_id);
+                }
+                self.schedule_update();
+            }
         }
         Ok(())
     }
@@ -1095,18 +1145,17 @@ impl Runtime {
         let (task_id, outcome) = match result {
             Ok(value) => value,
             Err(error) => {
-                let id = error.id();
                 let active = self
                     .active
                     .values()
-                    .find(|v| v.task_id == id)
+                    .find(|a| a.task_id == error.id())
                     .ok_or(AppError::Conflict)?;
                 (
-                    id,
+                    error.id(),
                     engine::Outcome {
-                        turn_id: active.turn.id,
-                        result: TurnResult::Failed(format!("execution task failed: {error}")),
-                        usage: active.turn.confirmed_usage,
+                        message_id: active.message.id,
+                        result: MessageResult::Failed(format!("execution task failed: {error}")),
+                        usage: active.message.usage(),
                     },
                 )
             }
@@ -1114,30 +1163,30 @@ impl Runtime {
         let id = self
             .active
             .iter()
-            .find(|(_, v)| v.task_id == task_id && v.turn.id == outcome.turn_id)
+            .find(|(_, a)| a.task_id == task_id && a.message.id == outcome.message_id)
             .map(|(id, _)| *id)
             .ok_or(AppError::Conflict)?;
         let active = self.active.remove(&id).ok_or(AppError::Conflict)?;
-        let turn = self
+        let message = self
             .store
-            .finish(outcome.turn_id, outcome.result, outcome.usage)
+            .finish(outcome.message_id, outcome.result, outcome.usage)
             .await?;
-        if matches!(
-            turn.result,
-            Some(TurnResult::Failed(_) | TurnResult::Interrupted)
-        ) {
+        if message.result().is_some_and(MessageResult::pauses_queue) {
             self.disable(id);
         }
-        self.reservations.retain(|_, r| r.turn_id != turn.id);
-        self.previews.retain(|_, p| p.turn_id != turn.id);
-        self.dirty_previews
-            .retain(|id| self.previews.contains_key(id));
-        self.publish(Change::Turn { turn: turn.clone() }, Some(&active.session));
+        self.reservations.retain(|_, r| r.message_id != message.id);
+        self.dirty_messages.remove(&message.id);
+        self.publish(
+            Change::MessageUpsert {
+                message: message.clone(),
+            },
+            Some(&active.session),
+        );
         self.publish_session(id).await?;
         if let Some(reply) = active.compact_reply {
-            let result = match turn.result {
-                Some(TurnResult::Failed(error)) => Err(AshError::Config(error)),
-                Some(TurnResult::Cancelled) => Err(AshError::Cancelled),
+            let result = match message.result() {
+                Some(MessageResult::Failed(error)) => Err(AshError::Config(error.clone())),
+                Some(MessageResult::Cancelled) => Err(AshError::Cancelled),
                 _ => Ok(()),
             };
             let _ = reply.send(result);
@@ -1145,77 +1194,33 @@ impl Runtime {
         self.schedule = true;
         Ok(())
     }
-    fn preview(&mut self, turn_id: TurnId, event: engine::Preview) {
-        if matches!(event, engine::Preview::Context { .. }) {
-            return;
-        }
-        let Some(active) = self.active.values().find(|v| v.turn.id == turn_id) else {
-            return;
-        };
-        let session_id = active.session.id;
-        let entry_id = event.entry_id();
-        let preview = self.previews.entry(entry_id).or_insert_with(|| Preview {
-            session_id,
-            turn_id,
-            entry_id,
-            text: String::new(),
-            thought: String::new(),
-            truncated: false,
-            tool: None,
-        });
-        match event {
-            engine::Preview::Text { text, .. } => {
-                append_tail(&mut preview.text, &text, &mut preview.truncated)
-            }
-            engine::Preview::Thought { text, .. } => {
-                append_tail(&mut preview.thought, &text, &mut preview.truncated)
-            }
-            engine::Preview::Retrying { .. } => {
-                preview.text.clear();
-                preview.thought.clear();
-                preview.tool = None;
-            }
-            engine::Preview::ToolStarted {
-                id,
-                name,
-                arguments,
-                ..
-            } => {
-                preview.tool = Some(serde_json::json!({ "id":id,"name":name,"arguments":arguments}))
-            }
-            engine::Preview::ToolFinished { id, result, .. } => {
-                preview.tool = Some(serde_json::json!({ "id":id,"result":result}))
-            }
-            engine::Preview::Context { .. } => {}
-        }
-        if preview
-            .tool
-            .as_ref()
-            .is_some_and(|v| v.to_string().len() > 8 * 1024)
-        {
-            preview.tool = Some(serde_json::json!({ "truncated":true}));
-            preview.truncated = true;
-        }
-        self.dirty_previews.insert(entry_id);
-        if self.next_preview.is_none() {
-            self.next_preview = Some(Instant::now() + Duration::from_millis(50));
+    fn schedule_update(&mut self) {
+        if self.next_update.is_none() && !self.dirty_messages.is_empty() {
+            self.next_update = Some(Instant::now() + Duration::from_millis(50));
         }
     }
-    fn flush_previews(&mut self) {
-        self.next_preview = None;
-        let ids = std::mem::take(&mut self.dirty_previews);
-        for id in ids {
-            if let Some(preview) = self.previews.get(&id).cloned() {
-                let session = self
-                    .active
-                    .get(&preview.session_id)
-                    .map(|v| v.session.clone());
-                if let Some(session) = session {
-                    self.publish(Change::Preview { preview }, Some(&session));
-                }
+    fn active_view(active: &Active) -> Arc<Message> {
+        if active.temporary_parts.is_empty() {
+            return active.message.clone();
+        }
+        let mut message = (*active.message).clone();
+        message.parts.extend(active.temporary_parts.iter().cloned());
+        Arc::new(message)
+    }
+    fn flush_messages(&mut self) {
+        self.next_update = None;
+        for id in std::mem::take(&mut self.dirty_messages) {
+            if let Some((message, session)) = self
+                .active
+                .values()
+                .find(|a| a.message.id == id)
+                .map(|a| (Self::active_view(a), a.session.clone()))
+            {
+                self.publish(Change::MessageUpsert { message }, Some(&session));
             }
         }
     }
+
     pub fn publish(&mut self, change: Change, session: Option<&Session>) {
         let change = Arc::new(change);
         self.watchers.retain(|_, watcher| {
@@ -1271,100 +1276,198 @@ impl Runtime {
         Ok(())
     }
     async fn snapshot(&self, scope: Scope) -> Result<Snapshot> {
-        let (mut projects, mut sessions, mut entries, mut turns, mut previews) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        match &scope {
-            Scope::Projects => projects = self.store.projects().await?,
+        let mut snapshot = Snapshot {
+            scope: scope.clone(),
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            branches: Vec::new(),
+            messages: Vec::new(),
+        };
+        match scope {
+            Scope::Projects => snapshot.projects = self.store.projects().await?,
             Scope::Project { project_id } => {
-                projects.push(self.store.project(*project_id).await?);
-                sessions = self.views(Some(*project_id), None).await?;
+                snapshot
+                    .projects
+                    .push(self.store.project(project_id).await?);
+                snapshot.sessions = self.views(Some(project_id), None).await?;
             }
             Scope::Session { session_id } => {
-                let session = self.store.session(*session_id).await?;
-                sessions = self.views(None, Some(session.root_id)).await?;
-                entries = self
-                    .store
-                    .entries(*session_id)
-                    .await?
-                    .into_iter()
-                    .map(EntryView::new)
-                    .collect();
-                let ids: HashSet<_> = entries.iter().map(|e| e.entry.id).collect();
-                entries.extend(
+                let session = self.store.session(session_id).await?;
+                snapshot.sessions = self.views(None, Some(session.root_id)).await?;
+                snapshot.branches = self.store.branches(session_id).await?;
+                snapshot.messages = self.store.history(session.selected_branch_id).await?;
+                snapshot
+                    .messages
+                    .extend(self.store.pending(session.selected_branch_id).await?);
+                let ids: HashSet<_> = snapshot.messages.iter().map(|m| m.id).collect();
+                snapshot.messages.extend(
                     self.store
                         .communications(session.root_id)
                         .await?
                         .into_iter()
-                        .filter(|e| !ids.contains(&e.id))
-                        .map(EntryView::new),
+                        .filter(|m| !ids.contains(&m.id)),
                 );
-                // Communication provenance resolves through immutable Turn ownership.
-                for related in &sessions {
-                    turns.extend(self.store.turns(related.session.id).await?);
-                }
-                let mut turn_ids: HashSet<_> = turns.iter().map(|t| t.id).collect();
-                for entry in &entries {
-                    if let EntryBody::Input {
-                        source: InputSource::Agent { turn_id, .. },
-                        ..
-                    } = &entry.entry.body
+                for message in &mut snapshot.messages {
+                    if let Some(active) = self
+                        .active
+                        .get(&message.session_id)
+                        .filter(|a| a.message.id == message.id)
                     {
-                        if turn_ids.insert(*turn_id) {
-                            match self.store.turn(*turn_id).await {
-                                Ok(turn) => turns.push(turn),
-                                Err(AshError::App(AppError::NotFound)) => {}
-                                Err(error) => return Err(error),
-                            }
-                        }
+                        *message = Self::active_view(active);
                     }
                 }
-                previews = self
-                    .previews
-                    .values()
-                    .filter(|v| v.session_id == *session_id)
-                    .cloned()
-                    .collect();
             }
         }
-        Ok(Snapshot {
-            scope,
-            projects,
-            sessions,
-            entries,
-            turns,
-            previews,
-        })
+        Ok(snapshot)
     }
-    async fn withdraw(&mut self, session_id: SessionId, entry_id: EntryId) -> Result<()> {
-        if self.reservations.contains_key(&entry_id) {
+    async fn withdraw(&mut self, session_id: SessionId, message_id: MessageId) -> Result<()> {
+        if self.reservations.contains_key(&message_id)
+            || self.branch_pending.contains_key(&session_id)
+        {
             return Err(AppError::Busy.into());
         }
-        let entry = self.store.withdraw(session_id, entry_id).await?;
+        let message = self.store.withdraw(session_id, message_id).await?;
         let session = self.store.session(session_id).await?;
-        self.publish(
-            Change::Entry {
-                view: EntryView::new(entry),
-            },
-            Some(&session),
-        );
+        self.publish(Change::MessageUpsert { message }, Some(&session));
         self.publish_session(session_id).await?;
         self.schedule = true;
         Ok(())
     }
-    async fn cancel(&mut self, session_id: SessionId, turn_id: TurnId) -> Result<()> {
-        let turn = self.store.turn(turn_id).await?;
-        if turn.session_id != session_id {
+    async fn cancel(&mut self, session_id: SessionId, message_id: MessageId) -> Result<()> {
+        let message = self.store.message(message_id).await?;
+        if message.session_id != session_id {
             return Err(AppError::NotFound.into());
         }
         if let Some(active) = self
             .active
             .get(&session_id)
-            .filter(|v| v.turn.id == turn_id)
+            .filter(|a| a.message.id == message_id)
         {
             active.cancellation.cancel();
         }
-        self.publish_session(session_id).await
+        Ok(())
     }
+    async fn begin_branch(
+        &mut self,
+        session_id: SessionId,
+        revision: u64,
+        action: BranchAction,
+        reply: Reply<BranchChange>,
+    ) {
+        let prepared = async {
+            let session = self.store.session(session_id).await?;
+            if self.is_stopping(&session) {
+                return Err(AppError::Busy.into());
+            }
+            self.store
+                .prepare_branch(session_id, action.clone(), revision)
+                .await
+        }
+        .await;
+        match prepared {
+            Ok(true) => {
+                let result = if let BranchAction::Edit { user, .. } = action {
+                    match self.store.message(user).await {
+                        Ok(user) => {
+                            self.snapshot(Scope::Session { session_id })
+                                .await
+                                .map(|snapshot| BranchChange {
+                                    snapshot,
+                                    draft: Some(user.input_content()),
+                                })
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.snapshot(Scope::Session { session_id })
+                        .await
+                        .map(|snapshot| BranchChange {
+                            snapshot,
+                            draft: None,
+                        })
+                };
+                let _ = reply.send(result);
+            }
+            Ok(false) => {
+                self.disable(session_id);
+                self.branch_pending
+                    .insert(session_id, BranchPending { action, reply });
+                if let Some(active) = self.active.get(&session_id) {
+                    active.cancellation.cancel();
+                }
+                self.settle_pending = true;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+    async fn settle_branches(&mut self) -> Result<()> {
+        let ready = self
+            .branch_pending
+            .keys()
+            .filter(|id| !self.active.contains_key(id))
+            .copied()
+            .collect::<Vec<_>>();
+        for session_id in ready {
+            let Some(pending) = self.branch_pending.remove(&session_id) else {
+                continue;
+            };
+            let result = async {
+                let revision = self.store.session(session_id).await?.revision;
+                let draft = match pending.action {
+                    BranchAction::Fork { branch_id, after } => {
+                        self.store
+                            .fork(session_id, branch_id, after, revision)
+                            .await?;
+                        None
+                    }
+                    BranchAction::Regenerate {
+                        branch_id,
+                        assistant,
+                        input,
+                    } => {
+                        let (_, _, fresh) = self
+                            .store
+                            .regenerate(assistant, branch_id, input, revision)
+                            .await?;
+                        if fresh {
+                            self.enable(session_id);
+                        }
+                        None
+                    }
+                    BranchAction::Edit { branch_id, user } => {
+                        let (_, draft) = self.store.edit(user, branch_id, revision).await?;
+                        Some(draft)
+                    }
+                    BranchAction::Select { branch_id } => {
+                        self.store
+                            .select_branch(session_id, branch_id, revision)
+                            .await?;
+                        None
+                    }
+                };
+                self.publish_session(session_id).await?;
+                let snapshot = self.snapshot(Scope::Session { session_id }).await?;
+                // Existing subscriptions receive an authoritative path replacement at the same boundary.
+                for watcher in self.watchers.values() {
+                    for (registration, (scope, _)) in &watcher.scopes {
+                        if *scope == snapshot.scope {
+                            let _ = watcher.send(Observed::Snapshot {
+                                registration: *registration,
+                                snapshot: snapshot.clone(),
+                            });
+                        }
+                    }
+                }
+                Ok(BranchChange { snapshot, draft })
+            }
+            .await;
+            let _ = pending.reply.send(result);
+        }
+        Ok(())
+    }
+
     async fn stop(
         &mut self,
         root_id: SessionId,
@@ -1424,20 +1527,29 @@ impl Runtime {
             }
             if self.active.len() >= 32
                 || self.active.contains_key(&session_id)
+                || self.branch_pending.contains_key(&session_id)
                 || self.is_stopping(&session)
                 || self.store.queued_count(session_id).await? > 0
             {
                 return Err(AppError::Busy.into());
             }
             let session = self.resolve_model(session).await?;
-            let turn = self.store.claim(session_id, None).await?;
-            Ok((session, turn))
+            let mut branch = self.store.branch(session.selected_branch_id).await?;
+            let message = self.store.compact(session.selected_branch_id).await?;
+            branch.head_message_id = Some(message.id);
+            Ok((session, message, branch))
         }
         .await;
         match result {
-            Ok((session, turn)) => {
-                // start only spawns the owner task; all fallible setup happens in that task.
-                self.start(session, turn, Some(reply)).await;
+            Ok((session, message, branch)) => {
+                self.publish(
+                    Change::MessageUpsert {
+                        message: message.clone(),
+                    },
+                    Some(&session),
+                );
+                self.publish(Change::Branch { branch }, Some(&session));
+                self.start(session, message, Some(reply)).await;
                 if let Err(error) = self.publish_session(session_id).await {
                     tracing::error!(%error,"cannot publish compaction state");
                 }
@@ -1453,6 +1565,7 @@ impl Runtime {
         expected: u64,
     ) -> Result<()> {
         if self.active.contains_key(&session_id)
+            || self.branch_pending.contains_key(&session_id)
             || self
                 .reservations
                 .values()
@@ -1505,6 +1618,9 @@ impl Runtime {
         if title.is_empty() {
             return Err(AshError::Config("session title must not be empty".into()));
         }
+        if self.branch_pending.contains_key(&id) {
+            return Err(AppError::Busy.into());
+        }
         let mut session = self.store.session(id).await?;
         session.title = Some(title.to_owned());
         self.store.update_session(session, expected).await?;
@@ -1517,6 +1633,9 @@ impl Runtime {
         value: bool,
         expected: u64,
     ) -> Result<()> {
+        if self.branch_pending.contains_key(&session_id) {
+            return Err(AppError::Busy.into());
+        }
         let mut session = self.store.session(session_id).await?;
         match mark.as_str() {
             "archived" => session.archived = value,
@@ -1587,6 +1706,7 @@ impl Runtime {
                 }
             }
         }
+        self.settle_branches().await?;
         self.settle_waits().await;
         let drains = std::mem::take(&mut self.drains);
         for (root, reply) in drains {
@@ -1618,19 +1738,11 @@ impl Runtime {
         for active in self.active.values() {
             active.cancellation.cancel();
         }
+        for (_, pending) in self.branch_pending.drain() {
+            let _ = pending.reply.send(Err(AppError::StorageUnavailable.into()));
+        }
         for wait in self.waits.drain(..) {
             let _ = wait.reply.send(Err(AshError::Cancelled));
         }
-    }
-}
-fn append_tail(target: &mut String, text: &str, truncated: &mut bool) {
-    target.push_str(text);
-    if target.len() > 24 * 1024 {
-        let mut at = target.len() - 24 * 1024;
-        while !target.is_char_boundary(at) {
-            at += 1;
-        }
-        target.drain(..at);
-        *truncated = true;
     }
 }

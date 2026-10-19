@@ -19,10 +19,11 @@ import {
   persistSubmission,
 } from './store';
 import { copyText } from './clipboard';
+import { inputOf } from './state';
 import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
 import type { Project, Models } from './types';
-import type { Change, Snapshot, ForkPoint } from './protocol';
+import type { Change, Snapshot, BranchChange, Input } from './protocol';
 
 export function initialize() {
   let starting = false;
@@ -45,21 +46,18 @@ export function initialize() {
   const dirty = new Set<{ publish: () => void }>();
   function schedule(event: Change, currentSession: string | null) {
     switch (event.kind) {
-      case 'preview':
-        if (event.preview.session_id === ui.session) dirty.add(conversation);
-        break;
-      case 'entry':
-        if (event.entry.session_id === ui.session) {
+      case 'message_upsert':
+        if (event.message.session_id === ui.session) {
           dirty.add(conversation);
           dirty.add(header);
         }
-        if (event.entry.body.kind === 'input' && event.entry.body.source.kind === 'agent')
-          dirty.add(messages);
-        break;
-      case 'turn':
-        if (event.turn.session_id === ui.session) dirty.add(conversation);
+        if (event.message.source) dirty.add(messages);
         dirty.add(agents);
-        dirty.add(messages);
+        break;
+      case 'message_delete':
+      case 'branch':
+        dirty.add(conversation);
+        dirty.add(header);
         break;
       case 'session_deleted':
         dirty.add(projects);
@@ -115,7 +113,7 @@ export function initialize() {
     subscriptions.forgetSession(id);
     unread.delete(id);
     ui.historyStarts.delete(id);
-    for (const key of ['draft', 'uncertain', 'copy']) writePreference(`ash.${key}.${id}`, null);
+    for (const key of ['draft', 'uncertain', 'copy', 'branch']) writePreference(`ash.${key}.${id}`, null);
     if (ui.session === id) {
       navigation++;
       void clearDetails();
@@ -124,6 +122,7 @@ export function initialize() {
       ui.message = '';
       ui.uncertain = null;
       ui.pendingCopy = null;
+      ui.pendingBranch = null;
       ui.version++;
       writePreference('ash.last-session', null);
     }
@@ -145,20 +144,20 @@ export function initialize() {
   function confirmInput() {
     const pending = ui.uncertain;
     if (!pending || pending.session !== ui.session) return;
-    const entry = facts.entries.get(pending.id);
+    const message = facts.messages.get(pending.id);
     if (
-      !entry ||
-      entry.session_id !== pending.session ||
-      entry.body.kind !== 'input' ||
-      entry.body.source.kind !== 'user'
+      !message ||
+      message.session_id !== pending.session ||
+      message.role !== 'user' ||
+      message.source ||
+      JSON.stringify(inputOf(message)) !== JSON.stringify(pending.input)
     )
       return;
-    const content = entry.body.input.content;
-    if (content.length !== 1 || content[0].kind !== 'text' || content[0].text !== pending.text) return;
     writePreference(`ash.uncertain.${pending.session}`, null);
     ui.uncertain = null;
     if (ui.message === pending.text) {
       ui.message = '';
+      ui.attachments = [];
       saveDraft();
       resizeComposer();
     }
@@ -191,19 +190,39 @@ export function initialize() {
   }
   const draftKey = () => `ash.draft.${ui.session ?? ui.project?.id ?? ''}`;
   function restoreDraft() {
-    ui.message = readPreference(draftKey()) || '';
+    const saved = readPreference(draftKey()) || '';
+    try {
+      const draft = JSON.parse(saved);
+      ui.message = draft.text || '';
+      ui.attachments = draft.attachments || [];
+    } catch {
+      ui.message = saved;
+      ui.attachments = [];
+    }
     try {
       ui.uncertain = JSON.parse(readPreference(`ash.uncertain.${ui.session ?? ''}`) || 'null');
       ui.pendingCopy = JSON.parse(readPreference(`ash.copy.${ui.session ?? ''}`) || 'null');
-      if (ui.uncertain && !ui.message) ui.message = ui.uncertain.text;
+      ui.pendingBranch = JSON.parse(readPreference(`ash.branch.${ui.session ?? ''}`) || 'null');
+      if (ui.uncertain && !ui.message) {
+        ui.message = ui.uncertain.text;
+        ui.attachments = ui.uncertain.input.content.filter(
+          (p): p is Extract<typeof p, { kind: 'image' }> => p.kind === 'image',
+        );
+      }
     } catch {
       ui.uncertain = null;
       ui.pendingCopy = null;
+      ui.pendingBranch = null;
     }
     resizeComposer();
   }
   function saveDraft() {
-    writePreference(draftKey(), ui.message || null);
+    writePreference(
+      draftKey(),
+      ui.message || ui.attachments.length
+        ? JSON.stringify({ text: ui.message, attachments: ui.attachments })
+        : null,
+    );
   }
   async function navigate(project: Project, id: string) {
     if (ui.project?.id === project.id && ui.session === id && detail) {
@@ -268,7 +287,7 @@ export function initialize() {
     header.publish();
   }
   async function selectModel(model: string) {
-    if (ui.modelBusy || ui.view?.active_turn) return;
+    if (ui.modelBusy || ui.view?.active_message_id) return;
     ui.modelBusy = true;
     header.publish();
     try {
@@ -289,13 +308,26 @@ export function initialize() {
   }
   async function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (ui.sending || !ui.ready || !ui.project || (!ui.uncertain && !ui.message.trim())) return;
+    if (
+      ui.sending ||
+      !ui.ready ||
+      !ui.project ||
+      (!ui.uncertain && !ui.message.trim() && !ui.attachments.length)
+    )
+      return;
     const text = ui.uncertain?.text ?? ui.message,
+      input: Input = ui.uncertain?.input ?? {
+        content: [
+          ...(ui.message.trim() ? [{ kind: 'text' as const, text: ui.message }] : []),
+          ...ui.attachments,
+        ],
+      },
       sourceDraftKey = draftKey(),
+      savedDraft = readPreference(sourceDraftKey),
       project = ui.project,
       version = navigation;
     let sessionId = ui.session,
-      entryId: string | null = null;
+      messageId: string | null = null;
     ui.sending = true;
     header.publish();
     try {
@@ -311,35 +343,38 @@ export function initialize() {
         if (version !== navigation) return;
         ui.session = sessionId;
         ui.draft = false;
-        writePreference(`ash.draft.${sessionId}`, text);
+        writePreference(`ash.draft.${sessionId}`, JSON.stringify({ text, attachments: ui.attachments }));
         writePreference('ash.last-session', JSON.stringify({ project: project.id, id: sessionId }));
         await watchDetail(sessionId, version);
         if (version !== navigation) return;
       }
       const uncertain = ui.uncertain;
-      entryId = uncertain?.session === sessionId && uncertain.text === text ? uncertain.id : newId();
-      const submission = { id: entryId, session: sessionId, text };
+      messageId = uncertain?.session === sessionId && uncertain.text === text ? uncertain.id : newId();
+      const branch = uncertain?.branch ?? facts.sessions.get(sessionId)?.selected_branch_id;
+      if (!branch) throw new Error('分支尚未就绪，请刷新后重试。');
+      const submission = { id: messageId, session: sessionId, branch, text, input };
       persistSubmission(`ash.uncertain.${sessionId}`, submission);
       if (version === navigation) ui.uncertain = submission;
       await rpc.call('session/send', {
-        session_id: sessionId,
-        entry_id: entryId,
-        input: { content: [{ kind: 'text', text }] },
+        branch_id: branch,
+        message_id: messageId,
+        input,
       });
       writePreference(`ash.uncertain.${sessionId}`, null);
-      if (readPreference(sourceDraftKey) === text) writePreference(sourceDraftKey, null);
+      if (readPreference(sourceDraftKey) === savedDraft) writePreference(sourceDraftKey, null);
       writePreference(`ash.draft-id.${project.id}`, null);
       if (version === navigation) {
         draftId = null;
         ui.uncertain = null;
         if (ui.message === text) {
           ui.message = '';
+          ui.attachments = [];
           saveDraft();
           resizeComposer();
         }
       }
     } catch (error) {
-      if (entryId && sessionId && error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
+      if (messageId && sessionId && error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
         writePreference(`ash.uncertain.${sessionId}`, null);
         if (version === navigation) ui.uncertain = null;
       }
@@ -349,39 +384,90 @@ export function initialize() {
       publish();
     }
   }
-  async function duplicateSession(source: string, point?: ForkPoint, draft?: string) {
+  async function duplicateSession(source: string) {
     if (ui.actionBusy) return;
     const key = `ash.copy.${source}`;
     ui.actionBusy = 'copy';
     header.publish();
     try {
-      const saved = JSON.parse(readPreference(key) || 'null') as typeof ui.pendingCopy;
-      if (saved && JSON.stringify(saved.point) !== JSON.stringify(point))
-        throw new Error('请先确认上次复制或分支操作的结果。');
-      const request = saved ?? {
+      const request = JSON.parse(readPreference(key) || 'null') ?? {
         source_session_id: source,
         session_id: newId(),
-        ...(point ? { point } : {}),
-        ...(draft !== undefined ? { draft } : {}),
       };
       persistSubmission(key, request);
       if (ui.session === source) ui.pendingCopy = request;
-      await rpc.call(point ? 'session/fork' : 'session/copy', {
-        source_session_id: request.source_session_id,
-        session_id: request.session_id,
-        ...(request.point ? { point: request.point } : {}),
-      });
-      if (request.draft !== undefined) {
-        localStorage.setItem(`ash.draft.${request.session_id}`, request.draft);
-      }
+      await rpc.call('session/copy', request);
       writePreference(key, null);
       if (ui.session === source) ui.pendingCopy = null;
       const project = ui.projects.find((p) => p.id === facts.sessions.get(source)?.project_id);
       if (project) await navigate(project, request.session_id);
     } catch (error) {
+      report(error);
+    } finally {
+      ui.actionBusy = null;
+      publish();
+    }
+  }
+  function restoreInput(input: Input) {
+    const text = input.content.flatMap((c) => (c.kind === 'text' ? [c.text] : [])).join('\n');
+    ui.message = ui.message.trim() ? `${text}\n\n${ui.message}` : text;
+    ui.attachments = [
+      ...input.content.filter((c): c is Extract<typeof c, { kind: 'image' }> => c.kind === 'image'),
+      ...ui.attachments,
+    ];
+    saveDraft();
+    resizeComposer();
+    header.publish();
+    requestAnimationFrame(() => {
+      const field = document.querySelector<HTMLTextAreaElement>('#message-input');
+      field?.focus();
+      field?.setSelectionRange(field.value.length, field.value.length);
+    });
+  }
+  async function branch(action: 'fork' | 'edit' | 'regenerate' | 'select', target: string) {
+    const session = ui.view;
+    if (!session || ui.actionBusy) return;
+    const key = `ash.branch.${session.id}`;
+    ui.actionBusy = action;
+    header.publish();
+    try {
+      const saved = JSON.parse(readPreference(key) || 'null');
+      if (saved && (saved.action !== action || saved.target !== target))
+        throw new Error('请先确认上次分支操作的结果。');
+      const request = saved ?? {
+        action,
+        target,
+        params: {
+          session_id: session.id,
+          branch_id: action === 'select' ? target : newId(),
+          expected_revision: session.revision,
+          ...(action === 'fork'
+            ? { after_message_id: target }
+            : action === 'edit'
+              ? { user_message_id: target }
+              : action === 'regenerate'
+                ? { assistant_message_id: target, input_message_id: newId() }
+                : {}),
+        },
+      };
+      persistSubmission(key, request);
+      ui.pendingBranch = request;
+      const result = await rpc.call<BranchChange>(
+        action === 'select' ? 'branch/select' : `session/${action}`,
+        request.params,
+      );
+      if (ui.session === session.id) {
+        // The subscription may already have delivered a newer update for this branch.
+        if (ui.view?.selected_branch_id !== request.params.branch_id) install(result.snapshot);
+        if (result.draft) restoreInput(result.draft);
+        ui.following = true;
+      }
+      writePreference(key, null);
+      ui.pendingBranch = null;
+    } catch (error) {
       if (error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
         writePreference(key, null);
-        if (ui.session === source) ui.pendingCopy = null;
+        ui.pendingBranch = null;
       }
       report(error);
     } finally {
@@ -432,9 +518,9 @@ export function initialize() {
     header.publish();
     try {
       if (action === 'cancel') {
-        const active = session.active_turn;
+        const active = session.active_message_id;
         if (active) {
-          await rpc.call('session/cancel', { session_id: session.id, turn_id: active.id });
+          await rpc.call('session/cancel', { session_id: session.id, message_id: active });
         }
       } else {
         await rpc.call('session/compact', { session_id: session.id, expected_revision: session.revision });
@@ -535,9 +621,15 @@ export function initialize() {
   document.addEventListener('visibilitychange', visibility);
   bindActions({
     duplicateSession,
+    branch,
+    restoreInput,
+    confirmBranch: async () => {
+      const pending = ui.pendingBranch;
+      if (pending) await branch(pending.action, pending.target);
+    },
     confirmCopy: async () => {
       const pending = ui.pendingCopy;
-      if (pending) await duplicateSession(pending.source_session_id, pending.point, pending.draft);
+      if (pending) await duplicateSession(pending.source_session_id);
     },
     renameSession: async (id, title) => {
       const view = facts.sessions.get(id);
@@ -587,14 +679,14 @@ export function initialize() {
       resizeComposer();
       header.publish();
     },
-    jumpToTurn: (id) => {
+    jumpToMessage: (id) => {
       ui.following = false;
-      if (ui.session && !document.getElementById(`entry-${id}`)) {
+      if (ui.session && !document.getElementById(`message-${id}`)) {
         ui.historyStarts.set(ui.session, id);
         conversation.publish();
       }
       document
-        .getElementById(`entry-${id}`)
+        .getElementById(`message-${id}`)
         ?.querySelector('.conversation-step')
         ?.scrollIntoView({ block: 'center' });
     },
