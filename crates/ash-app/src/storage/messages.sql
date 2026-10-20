@@ -74,15 +74,29 @@ CREATE TABLE message_parts (
     position INTEGER NOT NULL CHECK(position>=0),
     kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary')),
     payload TEXT NOT NULL,
-    image BLOB,
     provider TEXT,
     covered_through TEXT REFERENCES messages(id),
     UNIQUE(message_id,position),
-    CHECK((kind='image')=(image IS NOT NULL)),
     CHECK((kind='summary')=(covered_through IS NOT NULL))
 );
 CREATE INDEX message_summaries ON message_parts(message_id,position) WHERE kind='summary';
 CREATE INDEX message_coverage ON message_parts(covered_through);
+CREATE TABLE part_images (
+    part_id TEXT NOT NULL REFERENCES message_parts(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK(position>=0),
+    data BLOB NOT NULL,
+    PRIMARY KEY(part_id,position)
+);
+CREATE TRIGGER part_image_insert BEFORE INSERT ON part_images BEGIN
+    SELECT CASE WHEN NOT EXISTS(
+        SELECT 1 FROM message_parts p JOIN messages m ON m.id=p.message_id
+        WHERE p.id=NEW.part_id AND
+            (m.execution_kind IS 'running' OR (m.role='user' AND m.delivery_kind IS 'queued'))
+    ) THEN RAISE(ABORT,'message does not accept images') END;
+END;
+CREATE TRIGGER part_image_update BEFORE UPDATE ON part_images BEGIN
+    SELECT RAISE(ABORT,'confirmed images are immutable');
+END;
 CREATE TRIGGER message_parent_insert BEFORE INSERT ON messages WHEN NEW.depth IS NOT NULL BEGIN
     SELECT CASE WHEN NOT (
         (NEW.parent_id IS NULL AND NEW.depth=0)

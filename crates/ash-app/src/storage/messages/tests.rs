@@ -643,7 +643,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
     );
     let (blob, json): (Vec<u8>, String) = c
         .query_row(
-            "SELECT image,payload FROM message_parts WHERE message_id=?1",
+            "SELECT i.data,p.payload FROM message_parts p JOIN part_images i ON i.part_id=p.id WHERE p.message_id=?1",
             [input.id.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -771,7 +771,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
     )
     .unwrap();
     let (projected, _, stats) = measure(&mut c, |c| context(c, root.id).unwrap());
-    assert_eq!(stats.statements, 3);
+    assert_eq!(stats.statements, 4);
     assert_eq!(projected.len(), 2);
     assert!(projected
         .iter()
@@ -828,6 +828,15 @@ fn history_queue_and_parts_queries_use_indexes() {
     assert!(
         parts_plan.contains("SEARCH p USING INDEX sqlite_autoindex_message_parts_"),
         "{parts_plan}"
+    );
+    let images_plan = plan(&c, IMAGES, [encode(&vec![head.id]).unwrap()]);
+    assert!(
+        images_plan.contains("SEARCH p USING INDEX sqlite_autoindex_message_parts_"),
+        "{images_plan}"
+    );
+    assert!(
+        images_plan.contains("SEARCH i USING INDEX sqlite_autoindex_part_images_"),
+        "{images_plan}"
     );
     let children_plan = plan(
         &c,
@@ -972,12 +981,12 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
             stats_after.fullscan_steps
         ),
     );
-    assert_eq!(stats_after.statements, 3);
-    assert_eq!(stats_after.rows, 4004);
+    assert_eq!(stats_after.statements, 4);
+    assert_eq!(stats_after.rows, 4005);
     assert_eq!(after, baseline);
     assert_eq!(after.len(), 2002);
     let image_bytes: i64 = c
-        .query_row("SELECT sum(length(image)) FROM message_parts", [], |r| {
+        .query_row("SELECT sum(length(data)) FROM part_images", [], |r| {
             r.get(0)
         })
         .unwrap();

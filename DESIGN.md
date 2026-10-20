@@ -45,8 +45,9 @@ parsed running input and a finished result. Tool call IDs belong to provider exc
 the durable application identity. Tool results preserve images and structured received inputs.
 Summary coverage references an ancestor Message, not insertion time or a numeric public sequence.
 
-SQLite stores projects, preferences, sessions, branches, messages and message_parts. Image bytes
-are BLOBs. Headers and indexed parent traversal are loaded before one batch of selected Parts;
+SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images.
+All typed images, including tool attachments and received Agent inputs, use BLOBs. Headers and
+indexed parent traversal are loaded before a batch of selected Parts and a batch of their images;
 other branches' payloads are not read. Summary coverage stops model-context traversal before covered
 images. Foreign keys, immutable-content triggers, CHECKs and uniqueness constraints protect the
 model. WAL, FULL synchronization and a canonical-directory OS lock protect local durability.

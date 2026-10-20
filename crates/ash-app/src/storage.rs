@@ -1,3 +1,4 @@
+mod images;
 mod messages;
 use crate::{Project, Session};
 use ash_core::{
@@ -136,9 +137,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=4; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 4 {
-                        return Err(db(format!("unsupported schema version {version}; expected 4 (start with a new --data-dir)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=5; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 5 {
+                        return Err(db(format!("unsupported schema version {version}; expected 5 (start with a new --data-dir)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;

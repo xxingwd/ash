@@ -41,6 +41,7 @@ SELECT m.*, m.depth>(SELECT provider_floor FROM branches WHERE id=?3) AS provide
 const QUEUE: &str =
     "SELECT * FROM messages WHERE branch_id=?1 AND delivery_kind='queued' ORDER BY queue_order";
 const PARTS: &str = "SELECT p.* FROM json_each(?1) ids JOIN message_parts p ON p.message_id=ids.value ORDER BY p.message_id,p.position";
+const IMAGES: &str = "SELECT i.* FROM json_each(?1) ids JOIN message_parts p ON p.message_id=ids.value JOIN part_images i ON i.part_id=p.id ORDER BY i.part_id,i.position";
 
 fn branch_row(row: &Row<'_>) -> rusqlite::Result<Branch> {
     Ok(Branch {
@@ -121,10 +122,7 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     })
 }
 fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
-    let mut body: PartBody = decode(row.get("payload")?)?;
-    if let PartBody::Image { data, .. } = &mut body {
-        *data = row.get::<_, Vec<u8>>("image")?.into();
-    }
+    let body: PartBody = decode(row.get("payload")?)?;
     Ok((
         id(row, "message_id")?,
         Part {
@@ -146,8 +144,18 @@ fn load_parts(c: &Connection, mut messages: Vec<Message>) -> Result<Vec<Message>
         .enumerate()
         .map(|(i, m)| (m.id, i))
         .collect();
-    let ids = messages.iter().map(|m| m.id).collect::<Vec<_>>();
-    for (id, part) in query(c, PARTS, [encode(&ids)?], part_row)? {
+    let ids = encode(&messages.iter().map(|m| m.id).collect::<Vec<_>>())?;
+    let mut images: HashMap<PartId, Vec<std::sync::Arc<[u8]>>> = HashMap::new();
+    for (id, data) in query(c, IMAGES, [&ids], |row| {
+        Ok((
+            id::<PartId>(row, "part_id")?,
+            row.get::<_, Vec<u8>>("data")?,
+        ))
+    })? {
+        images.entry(id).or_default().push(data.into());
+    }
+    for (id, mut part) in query(c, PARTS, [&ids], part_row)? {
+        super::images::restore(&mut part.body, images.remove(&part.id).unwrap_or_default())?;
         messages[positions[&id]].parts.push(part);
     }
     Ok(messages)
@@ -640,21 +648,20 @@ fn insert_message(c: &Connection, m: &Message, depth: Option<i64>) -> Result<()>
     insert_parts(c, m.id, 0, &m.parts)
 }
 fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]) -> Result<()> {
-    let mut statement=c.prepare_cached("INSERT INTO message_parts(id,message_id,position,kind,payload,image,provider,covered_through) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)").map_err(db)?;
+    let mut statement=c.prepare_cached("INSERT INTO message_parts(id,message_id,position,kind,payload,provider,covered_through) VALUES(?1,?2,?3,?4,?5,?6,?7)").map_err(db)?;
+    let mut image_statement = c
+        .prepare_cached("INSERT INTO part_images(part_id,position,data) VALUES(?1,?2,?3)")
+        .map_err(db)?;
     for (i, part) in parts.iter().enumerate() {
-        // Keep binary images out of JSON; Arc makes the temporary metadata copy cheap.
-        let mut body = part.body.clone();
-        let (kind, image, coverage) = match &mut body {
-            PartBody::Text { .. } => ("text", None, None),
-            PartBody::Reasoning { .. } => ("reasoning", None, None),
-            PartBody::Tool { .. } => ("tool", None, None),
-            PartBody::Image { data, .. } => {
-                let bytes = std::mem::take(data);
-                ("image", Some(bytes), None)
-            }
+        let (body, images) = super::images::split(&part.body);
+        let (kind, coverage) = match &body {
+            PartBody::Text { .. } => ("text", None),
+            PartBody::Reasoning { .. } => ("reasoning", None),
+            PartBody::Tool { .. } => ("tool", None),
+            PartBody::Image { .. } => ("image", None),
             PartBody::Summary {
                 covered_through, ..
-            } => ("summary", None, Some(*covered_through)),
+            } => ("summary", Some(*covered_through)),
         };
         statement
             .execute(params![
@@ -663,11 +670,19 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
                 integer((start + i) as u64)?,
                 kind,
                 encode(&body)?,
-                image.as_deref(),
                 part.provider.as_ref().map(encode).transpose()?,
                 coverage.map(|v| v.to_string())
             ])
             .map_err(db)?;
+        for (position, data) in images.iter().enumerate() {
+            image_statement
+                .execute(params![
+                    part.id.to_string(),
+                    integer(position as u64)?,
+                    data.as_ref()
+                ])
+                .map_err(db)?;
+        }
     }
     Ok(())
 }
