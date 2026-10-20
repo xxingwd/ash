@@ -331,8 +331,8 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
     .unwrap();
     assert!(!replay.inserted);
     assert_eq!(
-        replay.message.queue,
-        Some(Delivery::Claimed { by: assistant.id })
+        replay.message.delivery(),
+        Some(&Delivery::Claimed { by: assistant.id })
     );
     assert_eq!(selected(&c, root.session_id).unwrap(), (root.id, rev));
     assert!(enqueue(
@@ -487,12 +487,12 @@ fn reserved_queue_head_blocks_later_inputs_and_withdrawal_preserves_order() {
     );
     withdraw(&mut c, first.id, TIME.into()).unwrap();
     assert_eq!(
-        message(&c, first.id).unwrap().queue_order,
-        first.queue_order
+        message(&c, first.id).unwrap().queue_order(),
+        first.queue_order()
     );
     let (input, _) = claim(&mut c, root.id);
     assert_eq!(input.id, second.id);
-    assert_eq!(input.queue_order, second.queue_order);
+    assert_eq!(input.queue_order(), second.queue_order());
 }
 
 #[test]
@@ -561,12 +561,12 @@ fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_
     assert_eq!(confirmed.usage(), usage);
     let consumed = message(&c, received.id).unwrap();
     assert_eq!(
-        consumed.queue,
-        Some(Delivery::Consumed {
+        consumed.delivery(),
+        Some(&Delivery::Consumed {
             by: active.reference(Some(part.id))
         })
     );
-    assert_eq!(consumed.queue_order, received.queue_order);
+    assert_eq!(consumed.queue_order(), received.queue_order());
     finish(
         &mut c,
         active.id,
@@ -681,7 +681,7 @@ fn parent_edges_and_queue_orders_cannot_be_rewritten() {
 }
 
 #[test]
-fn summaries_and_windows_only_reference_their_own_parent_path() {
+fn summaries_and_history_only_reference_their_own_parent_path() {
     let (mut c, root) = fixture();
     let (_, prefix) = complete(&mut c, root.id, "shared");
     let (_, old) = complete(&mut c, root.id, "old");
@@ -699,11 +699,11 @@ fn summaries_and_windows_only_reference_their_own_parent_path() {
     });
     confirm(&mut c, active.id, vec![good.clone()], Usage::default(), &[]).unwrap();
     assert_eq!(message(&c, active.id).unwrap().parts, vec![good]);
-    let window = history_window(&c, new.id, active.id, 2).unwrap();
-    assert_eq!(window.len(), 2);
-    assert_eq!(window[1].id, active.id);
-    assert!(history_window(&c, new.id, old.id, 2).is_err());
-    assert!(history_window(&c, new.id, active.id, 0).unwrap().is_empty());
+    let history = history(&c, new.id).unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[1].id, prefix.id);
+    assert_eq!(history[3].id, active.id);
+    assert!(!history.iter().any(|message| message.id == old.id));
 }
 
 #[test]
@@ -815,7 +815,7 @@ fn history_queue_and_parts_queries_use_indexes() {
     let history_plan = plan(
         &c,
         PATH,
-        params![head.id.to_string(), root.session_id.to_string(), 0],
+        params![head.id.to_string(), root.session_id.to_string()],
     );
     assert!(!history_plan.contains("SCAN messages"), "{history_plan}");
     assert!(
@@ -991,7 +991,142 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
         })
         .unwrap();
     assert_eq!(image_bytes, 1024 * 1024);
-    let window = history_window(&c, current, head, 20).unwrap();
-    assert_eq!(window.len(), 20);
     eprintln!("path messages={}, parts={}, branches={}, image_bytes={image_bytes}, read_before={read_before:?}, read_after={read_after:?}, forks_2000={forks_elapsed:?}; query_before={stats_before:?}, query_after={stats_after:?}",after.len(),after.iter().map(|m|m.parts.len()).sum::<usize>(),count(&c,"branches"));
+}
+
+#[test]
+fn complete_messages_roundtrip_in_parent_order_and_remain_sealed() {
+    let (mut c, mut branch) = fixture();
+    let mut input = Message::input(
+        MessageId::new(),
+        branch.session_id,
+        branch.id,
+        Input::user("question"),
+        QueueOrder(1),
+        TIME.into(),
+    );
+    let mut assistant = branch
+        .claim(&mut input, MessageId::new(), TIME.into())
+        .unwrap();
+    let usage = Usage {
+        input_tokens: 7,
+        output_tokens: 3,
+        generation_ms: 12,
+    };
+    assistant
+        .confirm(
+            vec![Part::new(PartBody::Image {
+                media_type: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+                alt: Some("answer".into()),
+            })],
+            usage,
+        )
+        .unwrap();
+    assistant
+        .finish(MessageResult::Yielded, TIME.into(), usage)
+        .unwrap();
+    let mut summary = Message::compaction(MessageId::new(), &branch, TIME.into());
+    summary
+        .confirm(
+            vec![Part::new(PartBody::Summary {
+                text: "summary".into(),
+                covered_through: assistant.id,
+            })],
+            usage,
+        )
+        .unwrap();
+    summary
+        .finish(MessageResult::Yielded, TIME.into(), usage)
+        .unwrap();
+    let expected = [input, assistant, summary];
+    let tx = c.transaction().unwrap();
+    // The claimed user points forward to an assistant inserted later in this transaction.
+    for (depth, value) in expected.iter().enumerate() {
+        insert_message(&tx, value, Some(depth as i64)).unwrap();
+        assert_eq!(message(&tx, value.id).unwrap(), *value);
+    }
+    tx.commit().unwrap();
+    for value in &expected {
+        assert_eq!(message(&c, value.id).unwrap(), *value);
+        assert!(insert_parts(&c, value.id, value.parts.len(), &[Part::text("late")]).is_err());
+    }
+    assert_eq!(count(&c, "part_images"), 1);
+    assert!(c
+        .execute(
+            "INSERT INTO part_images(part_id,position,data) VALUES(?1,1,?2)",
+            params![expected[1].parts[0].id.to_string(), vec![4_u8]],
+        )
+        .is_err());
+}
+
+#[test]
+fn inserting_running_message_preserves_confirmed_usage_and_allows_more_output() {
+    let (mut c, mut branch) = fixture();
+    let mut input = Message::input(
+        MessageId::new(),
+        branch.session_id,
+        branch.id,
+        Input::user("question"),
+        QueueOrder(1),
+        TIME.into(),
+    );
+    let mut assistant = branch
+        .claim(&mut input, MessageId::new(), TIME.into())
+        .unwrap();
+    let usage = Usage {
+        input_tokens: 7,
+        output_tokens: 3,
+        generation_ms: 12,
+    };
+    assistant.confirm(vec![Part::text("first")], usage).unwrap();
+    let tx = c.transaction().unwrap();
+    insert_message(&tx, &input, Some(0)).unwrap();
+    insert_message(&tx, &assistant, Some(1)).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(message(&c, assistant.id).unwrap(), assistant);
+    confirm(&mut c, assistant.id, vec![Part::text("next")], usage, &[]).unwrap();
+    assert_eq!(message(&c, assistant.id).unwrap().parts.len(), 2);
+}
+
+#[test]
+fn failed_complete_insertion_rolls_back_header_parts_and_images() {
+    let (mut c, branch) = fixture();
+    let input = Message::input(
+        MessageId::new(),
+        branch.session_id,
+        branch.id,
+        Input {
+            content: vec![Content::Image {
+                media_type: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        },
+        QueueOrder(1),
+        TIME.into(),
+    );
+    let before = input.clone();
+    c.execute_batch(
+        "CREATE TRIGGER fail_delivery BEFORE UPDATE OF delivery_kind ON messages
+        BEGIN SELECT RAISE(ABORT,'injected delivery failure'); END;",
+    )
+    .unwrap();
+    let mut withdrawn = input;
+    withdrawn.withdraw(TIME.into()).unwrap();
+    {
+        let tx = c.transaction().unwrap();
+        assert!(insert_message(&tx, &withdrawn, None).is_err());
+        // The failure happens after content insertion, so dropping the transaction
+        // must remove the header, Part and image together.
+        assert_eq!(count(&tx, "part_images"), 1);
+    }
+    for table in ["messages", "message_parts", "part_images"] {
+        assert_eq!(count(&c, table), 0);
+    }
+    c.execute_batch("DROP TRIGGER fail_delivery;").unwrap();
+    let tx = c.transaction().unwrap();
+    insert_message(&tx, &withdrawn, None).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(message(&c, withdrawn.id).unwrap(), withdrawn);
+    assert_eq!(withdrawn.parts, before.parts);
 }

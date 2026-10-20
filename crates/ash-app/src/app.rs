@@ -181,12 +181,7 @@ impl App {
         in_reply_to: Option<MessageId>,
     ) -> Result<()> {
         let bytes = input.byte_len();
-        if input.is_empty() {
-            return Err(AshError::Config("input must not be empty".into()));
-        }
-        if bytes > 8 * 1024 * 1024 {
-            return Err(AppError::PayloadTooLarge.into());
-        }
+        input.validate()?;
         self.call(false, bytes, |reply| Command::Send {
             branch_id,
             message_id,

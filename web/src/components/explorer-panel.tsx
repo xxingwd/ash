@@ -1,12 +1,9 @@
-import { ResourceHeader } from './resource-header';
-import { ToggleButton } from '@kobalte/core/toggle-button';
-import { FolderTree } from 'lucide-solid';
-import { createEffect, createSignal, on, Show } from 'solid-js';
+import { createEffect, on, Show } from 'solid-js';
 import { createAbortableResource } from '../resource';
 import { readPath } from '../workspace-api';
 import { Explorer } from './explorer';
-import { SplitPane } from './split-pane';
-import { createDetails, ResourceDetails } from './resource-details';
+import { ResourceBrowser } from './resource-browser';
+import { createDetails } from './resource-details';
 import { Spinner } from './icon';
 
 /** A browser owns its root and selection, never the application's project directory. */
@@ -46,7 +43,6 @@ export function ExplorerPanel(props: {
               line={props.line}
               active={props.active}
               storageKey={props.storageKey}
-              independent={!!props.path}
             />
           )}
         </Show>
@@ -60,16 +56,10 @@ function ExplorerContent(props: {
   line?: number;
   active: boolean;
   storageKey?: string;
-  independent: boolean;
 }) {
   const root = props.initial.directory
     ? props.initial.path
     : props.initial.path.slice(0, props.initial.path.lastIndexOf('/')) || '/';
-  const [treeVisible, setTreeVisible] = createSignal(props.initial.directory);
-  const [treeOpened, setTreeOpened] = createSignal(props.initial.directory);
-  createEffect(() => {
-    if (treeVisible()) setTreeOpened(true);
-  });
   const details = createDetails(
     props.initial.directory
       ? undefined
@@ -85,41 +75,22 @@ function ExplorerContent(props: {
       { defer: true },
     ),
   );
-  const toggle = () => (
-    <ToggleButton
-      class="icon-button"
-      pressed={treeVisible()}
-      onChange={setTreeVisible}
-      aria-label="显示文件树"
-      title={treeVisible() ? '隐藏文件树' : '显示文件树'}
-    >
-      <FolderTree />
-    </ToggleButton>
-  );
   return (
-    <SplitPane
+    <ResourceBrowser
       name="files"
       storageKey={props.storageKey}
-      collapsed={!treeVisible()}
-      navigation={
-        <Show when={treeOpened()}>
-          <Explorer directory={props.directory} root={root} active={details.path()} onOpen={details.select} />
-        </Show>
+      initialTreeVisible={props.initial.directory}
+      state={details}
+      active={props.active}
+      empty="选择文件查看内容"
+      title={
+        <span class="resource-path" title={root}>
+          {root.split('/').filter(Boolean).at(-1) || '/'}
+        </span>
       }
-    >
-      <Show when={props.independent && !details.selected()}>
-        <ResourceHeader actions={toggle()}>
-          <span class="resource-path" title={root}>
-            {root.split('/').filter(Boolean).at(-1) || '/'}
-          </span>
-        </ResourceHeader>
-      </Show>
-      <ResourceDetails
-        state={details}
-        active={props.active}
-        empty="选择文件查看内容"
-        navigation={props.independent ? toggle() : undefined}
-      />
-    </SplitPane>
+      navigation={
+        <Explorer directory={props.directory} root={root} active={details.path()} onOpen={details.select} />
+      }
+    />
   );
 }

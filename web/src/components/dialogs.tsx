@@ -12,7 +12,7 @@ import {
 import { actions } from '../actions';
 import { errorDetails } from '../api';
 import { rpc } from '../rpc';
-import type { Project } from '../types';
+import type { Project } from '../protocol';
 import { Icon } from './icon';
 import { primaryKey } from '../workspace-shortcuts';
 import { For } from 'solid-js';

@@ -85,22 +85,11 @@ export function readRange(tool: Tool) {
     : `:${first}`;
 }
 
-export function previewTool(value: Json): Tool {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    return { name: '工具执行', arguments: { value } };
-  const args = value.arguments;
-  return {
-    name: typeof value.name === 'string' ? value.name : '工具执行',
-    arguments: args && typeof args === 'object' && !Array.isArray(args) ? args : value,
-  };
-}
-
 /** Consecutive reads are grouped within their owning Message. */
-export function readGroups(messages: readonly Message[], boundaries: ReadonlySet<string> = new Set()) {
+export function readGroups(messages: readonly Message[]) {
   const groups = new Map<string, ToolCall[]>();
   for (const message of messages) {
     let group: ToolCall[] | undefined;
-    if (boundaries.has(message.id)) group = undefined;
     for (const part of message.parts) {
       if ((part.body.kind === 'text' || part.body.kind === 'reasoning') && !part.body.text) continue;
       const call = toolOf(part);

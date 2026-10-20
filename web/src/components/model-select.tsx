@@ -2,7 +2,7 @@ import { Select } from '@kobalte/core/select';
 import { createMemo, Show } from 'solid-js';
 import { actions } from '../actions';
 import { header, ui } from '../store';
-import type { ModelOption } from '../types';
+import type { ModelOption } from '../protocol';
 import { Icon, Spinner } from './icon';
 
 export function ModelSelect() {

@@ -63,7 +63,6 @@ function ToolArguments(props: { tool: Tool; directory?: string }) {
       {(() => {
         switch (props.tool.name) {
           case 'bash':
-          case 'shell':
             return (
               <>
                 <span class="tool-command tool-hint" title={arg('command')}>

@@ -6,8 +6,8 @@ import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
-import { ui, projects, cachedViews, projectName, sessionsFor, phaseLabel, unread, isRunning } from '../store';
-import type { Project, SessionView } from '../types';
+import { ui, projects, facts, projectName, sessionsFor, phaseLabel, unread, isRunning } from '../store';
+import type { Project, Session } from '../protocol';
 import { Icon, Spinner } from './icon';
 import { Brand } from './brand';
 import styles from './sidebar.module.css';
@@ -15,7 +15,7 @@ import { toggleSide } from '../layout';
 import { primaryKey } from '../workspace-shortcuts';
 import { PanelLeftClose } from 'lucide-solid';
 
-function SessionStatus(props: { view: SessionView | undefined; unread: boolean }) {
+function SessionStatus(props: { view: Session | undefined; unread: boolean }) {
   const busy = () => isRunning(props.view);
   const label = () => (busy() ? phaseLabel(props.view) : '执行结束，有未读消息');
   return (
@@ -179,7 +179,6 @@ function ProjectGroup(props: { directory: string }) {
             type="button"
             data-new={props.directory}
             onClick={() => actions.newDraft(project())}
-            disabled={!!project().error}
             aria-label={`在 ${name()} 中新建会话`}
             title="新建会话"
           >
@@ -188,9 +187,6 @@ function ProjectGroup(props: { directory: string }) {
         </div>
       </RowMenu>
       <Collapsible.Content class="session-list" id={listId()} hidden={!expanded()}>
-        <Show when={project().error}>
-          <p class="project-error">{project().error}</p>
-        </Show>
         <For each={visible()}>{(id) => <SessionNode project={project()} id={id} />}</For>
         <Show when={sessions().length > visible().length}>
           <Button
@@ -213,11 +209,11 @@ function ProjectGroup(props: { directory: string }) {
 function SessionNode(props: { project: Project; id: string }) {
   const view = createMemo(() => {
     projects.version();
-    return cachedViews.get(props.id);
+    return facts.sessions.get(props.id);
   });
   const children = createMemo(() => {
     projects.version();
-    return [...cachedViews.values()]
+    return [...facts.sessions.values()]
       .filter(
         (session) =>
           session.project_id === props.project.id && session.parent_id === props.id && !session.archived,
@@ -239,7 +235,7 @@ function SessionNode(props: { project: Project; id: string }) {
     let current = ui.view;
     while (current?.parent_id) {
       if (current.parent_id === props.id) return true;
-      current = cachedViews.get(current.parent_id) ?? null;
+      current = facts.sessions.get(current.parent_id) ?? null;
     }
     return false;
   });

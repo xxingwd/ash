@@ -1,7 +1,7 @@
 import { ResourceHeader } from './resource-header';
 import { Button } from '@kobalte/core/button';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { Show, lazy, createSignal } from 'solid-js';
+import { Show, lazy, createSignal, type JSX } from 'solid-js';
 import { Columns2, Rows2 } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readDiff } from '../workspace-api';
@@ -14,7 +14,10 @@ import type { DiffChanges } from './diff-viewer';
 const Diff = lazy(() => import('./diff-viewer').then((module) => ({ default: module.DiffViewer })));
 
 /** Git differences and immutable tool replacements share one independent diff surface. */
-export function DiffPanel(props: { target: Extract<PreviewTarget, { kind: 'git' | 'edit' }> }) {
+export function DiffPanel(props: {
+  target: Extract<PreviewTarget, { kind: 'git' | 'edit' }>;
+  navigation?: JSX.Element;
+}) {
   const [result, { refetch }] = createAbortableResource(() => props.target, readDiff);
   const [split, setSplit] = createSignal(false);
   const [changes, setChanges] = createSignal<DiffChanges>();
@@ -24,6 +27,7 @@ export function DiffPanel(props: { target: Extract<PreviewTarget, { kind: 'git' 
       <ResourceHeader
         actions={
           <>
+            {props.navigation}
             <ToggleButton
               class="icon-button"
               pressed={split()}

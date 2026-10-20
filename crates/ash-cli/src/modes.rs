@@ -109,7 +109,7 @@ fn write_message(
     output: &mut impl Write,
     printed: &mut HashSet<PartId>,
 ) -> std::io::Result<()> {
-    if message.role == Role::Assistant {
+    if message.role() == Role::Assistant {
         for part in &message.parts {
             if let PartBody::Text { text } = &part.body {
                 if printed.insert(part.id) {

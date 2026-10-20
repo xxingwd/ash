@@ -119,6 +119,3 @@ export function shortNumber(value = 0) {
     maximumFractionDigits: 1,
   }).format(value);
 }
-export function duration(milliseconds = 0) {
-  return milliseconds >= 1000 ? `${(milliseconds / 1000).toFixed(1)} s` : `${milliseconds} ms`;
-}

@@ -6,8 +6,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use ash_core::{
-    ModelClient, ModelId, ModelRequest, ModelRequestRef, ModelStream, PreparedModelRequest,
-    ProtocolError,
+    ModelClient, ModelId, ModelRequest, ModelStream, PreparedModelRequest, ProtocolError,
 };
 use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
@@ -29,14 +28,6 @@ pub struct ModelOption {
     pub provider: String,
     pub current: bool,
     pub recent: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelSelection {
-    pub name: String,
-    pub provider: String,
-    pub protocol: String,
-    pub context_window: usize,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -230,11 +221,6 @@ impl Models {
 }
 
 impl ModelClient for Models {
-    fn estimate_request_tokens(&self, request: ModelRequestRef<'_>) -> Option<usize> {
-        let (client, model) = self.route(request.model).ok()?;
-        client.estimate_request_tokens(ModelRequestRef { model, ..request })
-    }
-
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
         let (client, request) = self.route_request(request)?;
         client.prepare(request)
@@ -261,11 +247,6 @@ pub(crate) fn resolve_key(value: &str) -> Result<SecretString> {
     };
     anyhow::ensure!(!key.trim().is_empty(), "API key is empty");
     Ok(SecretString::from(key))
-}
-
-#[cfg(test)]
-fn config_path() -> std::path::PathBuf {
-    ash_core::ash_data_dir().join("model.yaml")
 }
 
 pub(crate) fn read_config(path: &Path) -> Result<Config> {
@@ -500,11 +481,6 @@ providers:
     }
 
     #[test]
-    fn global_config_lives_alongside_session_and_history_data() {
-        assert_eq!(config_path(), ash_core::ash_data_dir().join("model.yaml"));
-    }
-
-    #[test]
     fn loads_only_model_yaml_without_preparing_credentials() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -677,44 +653,17 @@ providers:
     }
 
     #[test]
-    fn routing_estimates_borrow_the_original_request() {
-        struct Borrowed;
-        impl ModelClient for Borrowed {
-            fn estimate_request_tokens(&self, request: ModelRequestRef<'_>) -> Option<usize> {
-                assert_eq!(request.model.as_str(), "api");
-                Some(request.context as *const ash_core::ModelContext as usize)
-            }
-            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
-                unreachable!()
-            }
-        }
-        let registered = entry("api", "test");
-        assert!(registered.client.set(Arc::new(Borrowed)).is_ok());
-        let models = Models {
-            entries: BTreeMap::from([("provider/api".into(), registered)]),
-        };
-        let request = ModelRequest {
-            model: ModelId::new("provider/api"),
-            session_id: None,
-            system: Some("prompt".into()),
-            context: Default::default(),
-            tools: Vec::new(),
-            max_tokens: None,
-        };
-        assert_eq!(
-            models.estimate_request_tokens(request.view()),
-            Some(&request.context as *const ash_core::ModelContext as usize)
-        );
-        assert_eq!(request.model.as_str(), "provider/api");
-    }
-
-    #[test]
     fn routes_identical_api_ids_to_distinct_clients() {
         struct Capture(std::sync::Mutex<Vec<String>>);
         impl ModelClient for Capture {
-            fn estimate_request_tokens(&self, request: ModelRequestRef<'_>) -> Option<usize> {
+            fn prepare(
+                &self,
+                request: ModelRequest,
+            ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
                 assert_eq!(request.model.as_str(), "actual/model");
-                Some(123)
+                Ok(PreparedModelRequest::new(Some(123), move || {
+                    self.stream(request.clone())
+                }))
             }
 
             fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -743,7 +692,6 @@ providers:
                 tools: vec![],
                 max_tokens: None,
             };
-            assert_eq!(models.estimate_request_tokens(request.view()), Some(123));
             let prepared = ModelClient::prepare(&models, request).unwrap();
             assert_eq!(prepared.estimated_tokens(), Some(123));
             let _stream = prepared.stream().unwrap();

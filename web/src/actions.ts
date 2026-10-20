@@ -1,11 +1,9 @@
-import type { Project } from './types';
-import type { Input } from './protocol';
+import type { Project } from './protocol';
 
 // Components own interaction; the controller owns transport and session transactions.
 export type AppActions = {
   duplicateSession: (source: string) => Promise<void>;
   branch: (action: 'fork' | 'edit' | 'regenerate' | 'select', messageOrBranchId: string) => Promise<void>;
-  restoreInput: (input: Input) => void;
   confirmBranch: () => Promise<void>;
   confirmCopy: () => Promise<void>;
   setSessionMark: (id: string, mark: 'archived', value: boolean) => Promise<void>;

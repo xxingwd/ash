@@ -48,5 +48,20 @@ Copy 创建独立 Session，重映射 Branch/Message/Part 的内部引用，清�
 单目录锁、WAL、FULL、事务消费、退出时 await shutdown；独立副本和已投递正文不随来源删除。
 模型配置、技能、MCP、文件/Git、终端和更新入口继续使用原职责边界。
 
+## 遗留接口清理
+
+Change 只保留实际发布的事件，删除未使用的 `message_delete`；单条用户输入撤回更新其投递
+状态，会话删除使用 `session_deleted`。前端直接导入生成的 `protocol.ts`，不保留旧类型别名、
+未使用的预览转换器和 `shell` 工具名展示分支；当前命令工具为 `bash`。
+浏览器草稿仅恢复当前 `{text,attachments}` JSON 格式；旧纯文本草稿不再恢复。
+
+Skill 名称统一为 1–64 字符的小写 ASCII 字母、数字及单连字符，不允许首尾或连续连字符，
+磁盘 Skill 必须与目录同名。旧名称不再特殊放行；发现无效 Skill 时记录错误并跳过。
+删除未使用的 Skill 模型覆盖字段和 `apply_overrides`，模型通过 CLI `--model` 或会话设置选择。
+Agent 配置统一使用 `AgentConfig` / `configure`，删除重复的配置 builder、无调用者的
+Profile 查询方法及宽松 MCP 加载包装。默认工具超时仍为两分钟，显式禁用超时的工具保持取消控制。
+模型预算和重试统一使用 `prepare` 的结果，删除独立的 `estimate_request_tokens` trait 入口，
+压缩请求也检查准备后的完整请求预算。扩展配置读取统一校验 MCP 名称和命令，运行时不再绕过校验。
+
 验证 workspace tests、fmt、clippy、前端类型/单元/构建、真实后端浏览器回归和隔离查询性能。
 生成 DTO 使用 `cargo run -p ash-web --example export_protocol`；协议见 [PROTOCOL.md](PROTOCOL.md)。

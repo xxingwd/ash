@@ -44,9 +44,9 @@ Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类�
 
 ## Web 界面设计规范
 
-Web 界面遵循「简约、紧凑、协调、符合直觉」：内容优先，减少视觉噪声，提高信息密度，同时保留清晰的文字和操作反馈。设计、修改或审查 Web 前端时，读取并遵守仓库内的 [frontend-review](.agents/skills/frontend-review/SKILL.md) Skill。
+Web 界面遵循「简约、紧凑、协调、符合直觉」：内容优先，减少视觉噪声，提高信息密度，同时保留清晰的文字和操作反馈。设计、修改或审查 Web 前端时，读取并遵守全局 [`frontend-review`](../../.agents/skills/frontend-review/SKILL.md) Skill（`~/.agents/skills/frontend-review/SKILL.md`）。
 
-完整视觉与交互规范统一维护在 [Web 界面设计规范](.agents/skills/frontend-review/references/web-design.md)，更新链路、节点身份、滚动、焦点与回归方法见 [浏览器回归方法](.agents/skills/frontend-review/references/browser-checks.md)。设计探索结合已安装的 `ui-ux-pro-max` Skill，以本项目规范为准，不直接套用与工作区无关的营销页设计。
+完整视觉与交互规范统一维护在 [Web 界面设计规范](../../.agents/skills/frontend-review/references/web-design.md)（`~/.agents/skills/frontend-review/references/web-design.md`），更新链路、节点身份、滚动、焦点与回归方法见 [浏览器回归方法](../../.agents/skills/frontend-review/references/browser-checks.md)（`~/.agents/skills/frontend-review/references/browser-checks.md`）。设计探索结合已安装的 `ui-ux-pro-max` Skill，以本项目规范为准，不直接套用与工作区无关的营销页设计。
 
 ## 测试指南
 

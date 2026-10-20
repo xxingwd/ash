@@ -67,6 +67,9 @@ Copy 全量复制所有分支、消息和 Part，生成独立新 Session、新�
 模型准备、工具等待、重试都属于同一 Message。取消后可继续队列，Failed/Interrupted 暂停。
 Stop 保留队列；读取、订阅、重连、取消归档和副本创建均不启用执行；重启默认关闭调度。
 
+Usage 的 input_tokens / output_tokens 来自 Provider；generation_ms 是本地从首次输出到响应结束的
+累计毫秒数，包含重试与压缩调用。0 表示没有计时输出或不足 1 ms，字段不表示 Provider 报告值。
+
 Part 是 Text/Image/Reasoning/Tool/Summary。Tool 持有 provider call_id、名称及 Preparing、Running
 或 Finished progress；Finished 结果包含文本、图片附件和收到的结构化 Agent 输入。
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
@@ -76,10 +79,11 @@ Part 是 Text/Image/Reasoning/Tool/Summary。Tool 持有 provider call_id、名�
 scope 是 projects、project(project_id) 或 session(session_id)。Snapshot 统一为
 `{scope,projects,sessions,branches,messages}`。会话快照包含所选路径、所选队列、分支游标、相关
 Agent 概览和真实通信；不加载无关分支的正文。切分支时重新给出当前路径的完整快照。
+客户端安装快照时清理所选分支中已不在快照内的旧 queued 输入，保留其他分支缓存与稳定 Part 身份。
 
 订阅注册与快照捕获共享 Runtime 的串行边界，先安装 subscribe response 的 Snapshot，再处理
 后续 event。项目概览和会话订阅可重叠；旧通知的注册集合在发布时固定。Change 为
-project、preferences、session、session_deleted、branch、message_upsert、message_delete。
+project、preferences、session、session_deleted、branch、message_upsert。
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"subscription_id":"sub-1","event":{"kind":"message_upsert","message":{}}}}

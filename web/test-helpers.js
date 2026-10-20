@@ -2,6 +2,27 @@ export async function waitForApp(page) {
   await page.waitForFunction(() => document.querySelector('.app-shell').getAttribute('aria-busy') === 'false');
 }
 
+// Observe PTY output independently of xterm's DOM or WebGL renderer.
+export async function trackTerminalOutput(page) {
+  await page.addInitScript(() => {
+    window.terminalOutput = new WeakMap();
+    const NativeWebSocket = window.WebSocket;
+    window.WebSocket = class extends NativeWebSocket {
+      constructor(...args) {
+        super(...args);
+        if (new URL(String(args[0]), location.href).pathname !== '/api/workspace/terminal') return;
+        const host = document.querySelector('.terminal-pane[data-status="connecting"] .terminal-host');
+        if (!host) return;
+        const decoder = new TextDecoder();
+        this.addEventListener('message', event => {
+          if (event.data instanceof ArrayBuffer)
+            window.terminalOutput.set(host, (window.terminalOutput.get(host) || '') + decoder.decode(event.data, {stream: true}));
+        });
+      }
+    };
+  });
+}
+
 export async function openSettings(page, section = '外观') {
   if (await page.locator('#show-settings').isVisible()) await page.locator('#show-settings').click();
   else await page.keyboard.press('Control+,');

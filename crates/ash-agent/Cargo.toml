@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 ash-core = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -20,6 +19,5 @@ rmcp = { workspace = true }
 schemars = { workspace = true }
 
 [dev-dependencies]
-ash-protocol = { workspace = true }
 tempfile = { workspace = true }
 rmcp = { workspace = true, features = ["server"] }

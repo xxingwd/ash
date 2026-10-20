@@ -1,12 +1,12 @@
 use crate::{
-    context::{context_bytes, estimate_request_tokens, estimate_tokens, needs_compaction},
+    context::{context_bytes, estimate_request_tokens, needs_compaction},
     Agent,
 };
 use ash_core::{
     AppError, AshError, CancellationToken, Input, Message, MessageId, MessageKind, MessageResult,
     ModelClient, ModelContext, ModelEvent, ModelRequest, ModelStream, Part, PartBody, PartId,
-    ProtocolError, ProviderData, SessionId, StopReason, ToolContext, ToolError, ToolOutput,
-    ToolProgress, ToolTimeout, Usage,
+    PreparedModelRequest, ProtocolError, ProviderData, SessionId, StopReason, ToolContext,
+    ToolError, ToolOutput, ToolProgress, ToolTimeout, Usage,
 };
 use futures::{future::join_all, StreamExt};
 use std::{
@@ -20,6 +20,7 @@ const MAX_AGENT_OUTPUT_BYTES: usize = 64 * 1024;
 const AGENT_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const AGENT_OUTPUT_TRUNCATION_NOTICE: &str = "\n... tool output truncated ...\n";
 const MAX_RETRIES: u32 = 5;
+const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(2);
 const RETRY_BASE: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -117,7 +118,6 @@ pub struct Outcome {
 pub struct Compaction {
     pub covered_through: MessageId,
     pub prefix: ModelContext,
-    pub retained: ModelContext,
 }
 pub struct Context {
     pub model: ModelContext,
@@ -199,18 +199,18 @@ impl Runner {
         }
     }
     async fn run_loop(&mut self) -> Result<MessageResult, AshError> {
+        let model = self.model.clone();
         loop {
             if self.cancellation.is_cancelled() {
                 return Err(AshError::Cancelled);
             }
-            let mut request = self.request();
-            let mut tokens = request_tokens(self.model.as_ref(), request.view());
+            let (mut prepared, mut tokens) = prepare_request(model.as_ref(), self.request())?;
             if needs_compaction(tokens, self.agent.max_context_tokens())
                 && self.context.compaction.is_some()
             {
+                drop(prepared);
                 self.compact().await?;
-                request = self.request();
-                tokens = request_tokens(self.model.as_ref(), request.view());
+                (prepared, tokens) = prepare_request(model.as_ref(), self.request())?;
             }
             if tokens > self.agent.max_context_tokens() {
                 return Err(AshError::Config(format!(
@@ -218,7 +218,7 @@ impl Runner {
                     self.agent.max_context_tokens()
                 )));
             }
-            match self.call(request, true).await? {
+            match self.call(prepared, true).await? {
                 ModelResponse::Cancelled { .. } => return Err(AshError::Cancelled),
                 ModelResponse::Failed { error, .. } => return Err(error.into()),
                 ModelResponse::Truncated { content, .. } => {
@@ -245,10 +245,9 @@ impl Runner {
     }
     async fn call(
         &mut self,
-        request: ModelRequest,
+        prepared: PreparedModelRequest<'_>,
         stream_tail: bool,
     ) -> Result<ModelResponse, AshError> {
-        let prepared = self.model.prepare(request)?;
         for attempt in 0..=MAX_RETRIES {
             if stream_tail {
                 self.events.tail(Vec::new()).await;
@@ -324,9 +323,10 @@ impl Runner {
                 .is_ok_and(|v| v.control == ash_core::LoopControl::Yield)
         });
         if !parts.is_empty() {
-            if serde_json::to_vec(&parts)
-                .map_err(|e| AshError::Storage(e.to_string()))?
-                .len()
+            if parts
+                .iter()
+                .map(Part::byte_len)
+                .fold(0usize, usize::saturating_add)
                 > MAX_OUTPUT_BYTES
             {
                 return Err(AppError::PayloadTooLarge.into());
@@ -396,7 +396,7 @@ impl Runner {
             .find(|tool| tool.name() == name)
             .ok_or_else(|| ToolError::Execution(format!("unknown tool: {name}")))?;
         let timeout = match tool.timeout() {
-            ToolTimeout::Session => Some(self.agent.tool_timeout()),
+            ToolTimeout::Default => Some(DEFAULT_TOOL_TIMEOUT),
             ToolTimeout::Disabled => None,
         };
         let context = ToolContext {
@@ -439,22 +439,22 @@ impl Runner {
             .compact_prompt()
             .map_err(|e| AshError::Config(e.to_string()))?
             .ok_or_else(|| AshError::Config("no history to compact".into()))?;
-        if estimate_tokens(&prompt) > self.agent.max_context_tokens() {
+        let model = self.model.clone();
+        let (prepared, tokens) = prepare_request(
+            model.as_ref(),
+            ModelRequest {
+                model: self.agent.model().clone(),
+                session_id: Some(self.session_id),
+                system: Some(COMPACTION_SYSTEM_PROMPT.into()),
+                context: ModelContext::default().with_current(Input::user(prompt), Vec::new()),
+                tools: Vec::new(),
+                max_tokens: None,
+            },
+        )?;
+        if tokens > self.agent.max_context_tokens() {
             return Err(AppError::PayloadTooLarge.into());
         }
-        let response = self
-            .call(
-                ModelRequest {
-                    model: self.agent.model().clone(),
-                    session_id: Some(self.session_id),
-                    system: Some(COMPACTION_SYSTEM_PROMPT.into()),
-                    context: ModelContext::default().with_current(Input::user(prompt), Vec::new()),
-                    tools: Vec::new(),
-                    max_tokens: None,
-                },
-                false,
-            )
-            .await?;
+        let response = self.call(prepared, false).await?;
         let text = summary_text(response)?;
         self.committer
             .commit(
@@ -465,14 +465,21 @@ impl Runner {
                 self.usage,
             )
             .await?;
-        self.context.model = plan.retained.with_summary(text);
+        self.context
+            .model
+            .compact(plan.prefix.history().len(), text)?;
         Ok(())
     }
 }
-fn request_tokens(model: &dyn ModelClient, request: ash_core::ModelRequestRef<'_>) -> usize {
-    model
-        .estimate_request_tokens(request)
-        .unwrap_or_else(|| estimate_request_tokens(request.system, request.context, request.tools))
+fn prepare_request(
+    model: &dyn ModelClient,
+    request: ModelRequest,
+) -> Result<(PreparedModelRequest<'_>, usize), ProtocolError> {
+    let fallback =
+        estimate_request_tokens(request.system.as_deref(), &request.context, &request.tools);
+    let prepared = model.prepare(request)?;
+    let tokens = prepared.estimated_tokens().unwrap_or(fallback);
+    Ok((prepared, tokens))
 }
 fn summary_text(response: ModelResponse) -> Result<String, AshError> {
     match response {
@@ -771,7 +778,344 @@ fn limit_tool_output(output: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+    };
+
+    struct Scripted {
+        responses: Mutex<VecDeque<Vec<ModelEvent>>>,
+        requests: Mutex<Vec<ModelRequest>>,
+        compact_after_output: bool,
+    }
+    impl ModelClient for Scripted {
+        fn prepare(
+            &self,
+            request: ModelRequest,
+        ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
+            let tokens = if self.compact_after_output
+                && request.context.summary().is_none()
+                && request
+                    .context
+                    .current()
+                    .is_some_and(|(_, items)| !items.is_empty())
+            {
+                85
+            } else {
+                20
+            };
+            Ok(PreparedModelRequest::new(Some(tokens), move || {
+                self.stream(request.clone())
+            }))
+        }
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            self.requests.lock().unwrap().push(request);
+            let mut events = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected model call");
+            events.push(ModelEvent::Stop(StopReason::EndTurn));
+            Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+    async fn recorded_execution(
+        model: Arc<dyn ModelClient>,
+        context: Context,
+        output: ToolOutput,
+        effects: Arc<AtomicUsize>,
+    ) -> (Outcome, Vec<Part>) {
+        let session = SessionId::new();
+        let branch = ash_core::BranchId::new();
+        let id = MessageId::new();
+        let mut input = Message::input(
+            MessageId::new(),
+            session,
+            branch,
+            Input::user("input"),
+            ash_core::QueueOrder(1),
+            "".into(),
+        );
+        let mut message = ash_core::Branch::root(branch, session)
+            .claim(&mut input, id, "".into())
+            .unwrap();
+        let tool = ash_core::define_tool("effect", "effect", move |_, _: serde_json::Value| {
+            let output = output.clone();
+            effects.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<_, ToolError>(output) }
+        })
+        .unwrap();
+        let (sender, mut receiver) = mpsc::channel(64);
+        let task = tokio::spawn(run(
+            model,
+            Agent::new(ash_core::ModelId::new("test"), vec![tool]).with_max_context_tokens(100),
+            context,
+            Execution {
+                session_id: session,
+                kind: MessageKind::Normal,
+                committer: Committer::new(id, sender.clone()),
+                events: Events::new(id, "test".into(), sender),
+                cancellation: CancellationToken::new(),
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(1)),
+                },
+            },
+        ));
+        while let Some(event) = receiver.recv().await {
+            if let EngineEvent::Commit(request) = event {
+                message.confirm(request.parts, request.usage).unwrap();
+                request.reply.send(Ok(Arc::new(message.clone()))).unwrap();
+            }
+        }
+        (task.await.unwrap(), message.parts)
+    }
+    struct Budgeted {
+        preparations: AtomicUsize,
+        streams: AtomicUsize,
+        tokens: usize,
+        compaction_tokens: Option<usize>,
+        retry: bool,
+    }
+    impl ModelClient for Budgeted {
+        fn prepare(
+            &self,
+            request: ModelRequest,
+        ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
+            self.preparations.fetch_add(1, Ordering::SeqCst);
+            let tokens = if request.system.as_deref() == Some(COMPACTION_SYSTEM_PROMPT) {
+                self.compaction_tokens.unwrap_or(self.tokens)
+            } else {
+                self.tokens
+            };
+            Ok(PreparedModelRequest::new(Some(tokens), move || {
+                self.stream(request.clone())
+            }))
+        }
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            if self.streams.fetch_add(1, Ordering::SeqCst) == 0 && self.retry {
+                return Err(ProtocolError::Request("temporary failure".into()));
+            }
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text("done".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+    #[tokio::test]
+    async fn prepared_budget_controls_admission_and_retries_reuse_preparation() {
+        for (tokens, accepted) in [(20, true), (101, false)] {
+            let model = Arc::new(Budgeted {
+                preparations: AtomicUsize::new(0),
+                streams: AtomicUsize::new(0),
+                tokens,
+                compaction_tokens: None,
+                retry: true,
+            });
+            let (outcome, _) = recorded_execution(
+                model.clone(),
+                Context {
+                    // A protocol-specific estimate must override the generic estimate.
+                    model: ModelContext::default()
+                        .with_current(Input::user("x".repeat(1000)), Vec::new()),
+                    compaction: None,
+                },
+                "unused".into(),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await;
+            assert_eq!(model.preparations.load(Ordering::SeqCst), 1);
+            if accepted {
+                assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+                assert_eq!(model.streams.load(Ordering::SeqCst), 2);
+            } else {
+                assert!(matches!(outcome.result, MessageResult::Failed(_)));
+                assert_eq!(model.streams.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn compaction_rejects_prepared_wire_budget_before_starting_a_stream() {
+        let model = Arc::new(Budgeted {
+            preparations: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+            tokens: 85,
+            compaction_tokens: Some(101),
+            retry: false,
+        });
+        let mut prefix = ModelContext::default();
+        prefix.push(Input::user("old"), Vec::new());
+        let (outcome, _) = recorded_execution(
+            model.clone(),
+            Context {
+                model: prefix
+                    .clone()
+                    .with_current(Input::user("current"), Vec::new()),
+                compaction: Some(Compaction {
+                    covered_through: MessageId::new(),
+                    prefix,
+                }),
+            },
+            "unused".into(),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        assert_eq!(
+            outcome.result,
+            MessageResult::Failed(AppError::PayloadTooLarge.to_string())
+        );
+        assert_eq!(model.preparations.load(Ordering::SeqCst), 2);
+        assert_eq!(model.streams.load(Ordering::SeqCst), 0);
+    }
+    fn tool_event() -> ModelEvent {
+        ModelEvent::ToolCall {
+            id: ash_core::ToolCallId::new(),
+            name: "effect".into(),
+            arguments: "{}".into(),
+        }
+    }
+    #[tokio::test]
+    async fn automatic_compaction_keeps_tool_results_confirmed_after_loading_context() {
+        let mut prefix = ModelContext::default();
+        prefix.push(
+            Input::user("old"),
+            vec![Arc::new(ash_core::Item::Text("answer".into()))],
+        );
+        let mut context = prefix.clone();
+        context.push(
+            Input::user("retained"),
+            vec![Arc::new(ash_core::Item::Text("retained answer".into()))],
+        );
+        let context = context.with_current(Input::user("current"), Vec::new());
+        let model = Arc::new(Scripted {
+            responses: Mutex::new(VecDeque::from([
+                vec![
+                    ModelEvent::Reasoning("thought".into()),
+                    ModelEvent::Text("working".into()),
+                    tool_event(),
+                    ModelEvent::Continuation(ash_core::Continuation {
+                        protocol: "test".into(),
+                        model: "test".into(),
+                        data: serde_json::json!({"private":"old prefix"}),
+                    }),
+                ],
+                vec![ModelEvent::Text("summary".into())],
+                vec![ModelEvent::Text("done".into())],
+            ])),
+            requests: Mutex::new(Vec::new()),
+            compact_after_output: true,
+        });
+        let effects = Arc::new(AtomicUsize::new(0));
+        let (outcome, parts) = recorded_execution(
+            model.clone(),
+            Context {
+                model: context,
+                compaction: Some(Compaction {
+                    covered_through: MessageId::new(),
+                    prefix,
+                }),
+            },
+            "tool result".into(),
+            effects.clone(),
+        )
+        .await;
+        assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        assert!(parts
+            .iter()
+            .any(|part| matches!(part.body, PartBody::Summary { .. })));
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let resumed = &requests[2].context;
+        assert_eq!(resumed.summary(), Some("summary"));
+        assert_eq!(resumed.history().len(), 1);
+        assert_eq!(resumed.history()[0].0.text(), "retained");
+        let (input, items) = resumed.current().unwrap();
+        assert_eq!(input.text(), "current");
+        assert!(items.iter().any(|item| matches!(item.as_ref(), ash_core::Item::Thought { text, .. } if text == "thought")));
+        assert!(items.iter().any(|item| item.text() == Some("working")));
+        assert_eq!(
+            items
+                .iter()
+                .filter_map(|item| item.tool_call())
+                .next()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .text,
+            "tool result"
+        );
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(_))));
+    }
+    #[tokio::test]
+    async fn tool_images_use_content_bytes_and_reject_oversized_results_before_confirmation() {
+        for (bytes, nested, accepted) in [
+            (3 * 1024 * 1024, false, true),
+            (3 * 1024 * 1024, true, true),
+            (8 * 1024 * 1024, false, false),
+            (8 * 1024 * 1024, true, false),
+        ] {
+            let model = Arc::new(Scripted {
+                responses: Mutex::new(VecDeque::from([
+                    vec![tool_event()],
+                    vec![ModelEvent::Text("done".into())],
+                ])),
+                requests: Mutex::new(Vec::new()),
+                compact_after_output: false,
+            });
+            let mut output = ToolOutput::with_attachments(
+                "image",
+                vec![ash_core::Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![255; bytes].into(),
+                }],
+            );
+            if nested {
+                output.messages.push(ash_core::ReceivedInput {
+                    message_id: MessageId::new(),
+                    session_id: SessionId::new(),
+                    input: Input {
+                        content: std::mem::take(&mut output.attachments),
+                    },
+                });
+            }
+            let (outcome, parts) = recorded_execution(
+                model.clone(),
+                Context {
+                    model: ModelContext::default().with_current(Input::user("input"), Vec::new()),
+                    compaction: None,
+                },
+                output.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await;
+            if accepted {
+                assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+                let requests = model.requests.lock().unwrap();
+                let call = requests[1]
+                    .context
+                    .current()
+                    .unwrap()
+                    .1
+                    .iter()
+                    .find_map(|item| item.tool_call())
+                    .unwrap();
+                assert_eq!(call.result.as_ref().unwrap(), &output);
+                assert!(parts.iter().any(|part| part.tool_call().is_some()));
+            } else {
+                assert!(matches!(outcome.result, MessageResult::Failed(_)));
+                assert!(parts.is_empty());
+                assert_eq!(model.requests.lock().unwrap().len(), 1);
+            }
+        }
+    }
     struct Fake {
         calls: Arc<AtomicUsize>,
         duplicate: bool,

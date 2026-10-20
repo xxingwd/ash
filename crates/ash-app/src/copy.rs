@@ -1,7 +1,7 @@
 //! Identity mapping belongs to Copy only. Fork never copies a record.
 use ash_core::{
-    Branch, BranchId, Delivery, Message, MessageId, MessageRef, PartBody, PartId, SessionId,
-    ToolProgress,
+    Branch, BranchId, Delivery, Message, MessageId, MessageRef, MessageState, PartBody, PartId,
+    SessionId, ToolProgress,
 };
 use std::collections::HashMap;
 pub(crate) fn history(
@@ -45,9 +45,15 @@ pub(crate) fn history(
             for r in m.reply_to.iter_mut().chain(m.source.iter_mut()) {
                 reference(r);
             }
-            match &mut m.queue {
-                Some(Delivery::Claimed { by }) => *by = message_ids[by],
-                Some(Delivery::Consumed { by }) => reference(by),
+            match &mut m.state {
+                MessageState::User {
+                    delivery: Delivery::Claimed { by },
+                    ..
+                } => *by = message_ids[by],
+                MessageState::User {
+                    delivery: Delivery::Consumed { by },
+                    ..
+                } => reference(by),
                 _ => {}
             }
             for p in &mut m.parts {

@@ -22,7 +22,7 @@ export function ResourceDetails(props: {
               switch (target.kind) {
                 case 'git':
                 case 'edit':
-                  return <DiffPanel target={target} />;
+                  return <DiffPanel target={target} navigation={props.navigation} />;
                 case 'file':
                 case 'url':
                   return (

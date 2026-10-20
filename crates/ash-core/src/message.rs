@@ -84,6 +84,30 @@ impl MessageExecution {
     }
 }
 
+/// Role-specific facts. Delivery and execution cannot coexist on one message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessageState {
+    User {
+        order: QueueOrder,
+        delivery: Delivery,
+    },
+    Assistant {
+        execution: MessageExecution,
+    },
+    Compaction {
+        execution: MessageExecution,
+    },
+}
+impl MessageState {
+    fn execution_mut(&mut self) -> Option<&mut MessageExecution> {
+        match self {
+            Self::User { .. } => None,
+            Self::Assistant { execution } | Self::Compaction { execution } => Some(execution),
+        }
+    }
+}
+
 /// Stored with its Part, interpreted only by the originating provider adapter.
 /// Public DTOs deliberately have no equivalent field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +167,54 @@ pub enum ToolProgress {
 }
 
 impl Part {
+    /// Owned payload bytes, counting image content without JSON integer arrays.
+    pub fn byte_len(&self) -> usize {
+        let payload = match &self.body {
+            PartBody::Text { text }
+            | PartBody::Reasoning { text, .. }
+            | PartBody::Summary { text, .. } => text.len(),
+            PartBody::Image {
+                media_type,
+                data,
+                alt,
+            } => media_type
+                .len()
+                .saturating_add(data.len())
+                .saturating_add(alt.as_ref().map_or(0, String::len)),
+            PartBody::Tool {
+                call_id,
+                name,
+                progress,
+            } => {
+                let payload = match progress {
+                    ToolProgress::Preparing { input_text } => input_text.len(),
+                    ToolProgress::Running { input } => input.to_string().len(),
+                    ToolProgress::Finished { input, result } => {
+                        input.to_string().len().saturating_add(match result {
+                            Ok(output) => output.byte_len(),
+                            Err(error) => error.len(),
+                        })
+                    }
+                };
+                call_id
+                    .as_str()
+                    .len()
+                    .saturating_add(name.len())
+                    .saturating_add(payload)
+            }
+        };
+        let provider = self.provider.as_ref().map_or(0, |data| {
+            data.route
+                .len()
+                .saturating_add(data.protocol.len())
+                .saturating_add(data.model.len())
+                .saturating_add(data.data.to_string().len())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(payload)
+            .saturating_add(provider)
+    }
+
     pub fn new(body: PartBody) -> Self {
         Self {
             id: PartId::new(),
@@ -249,7 +321,6 @@ impl Branch {
         input.validate()?;
         if input.session_id != self.session_id
             || input.branch_id != self.id
-            || !input.is_pending()
             || input.parent_id.is_some()
             || input.id == assistant_id
             || self.head_message_id == Some(input.id)
@@ -262,21 +333,26 @@ impl Branch {
             session_id: self.session_id,
             branch_id: self.id,
             parent_id: Some(input.id),
-            role: Role::Assistant,
-            kind: MessageKind::Normal,
             parts: Vec::new(),
-            queue_order: None,
-            queue: None,
-            execution: Some(MessageExecution::Running {
-                started_at: started_at.clone(),
-                usage: Usage::default(),
-            }),
+            state: MessageState::Assistant {
+                execution: MessageExecution::Running {
+                    started_at: started_at.clone(),
+                    usage: Usage::default(),
+                },
+            },
             reply_to: Some(input.reference(None)),
             source: None,
             created_at: started_at,
         };
+        let MessageState::User {
+            delivery: delivery @ Delivery::Queued,
+            ..
+        } = &mut input.state
+        else {
+            return Err(AppError::Conflict.into());
+        };
         input.parent_id = self.head_message_id;
-        input.queue = Some(Delivery::Claimed { by: assistant_id });
+        *delivery = Delivery::Claimed { by: assistant_id };
         self.head_message_id = Some(assistant_id);
         Ok(assistant)
     }
@@ -289,12 +365,8 @@ pub struct Message {
     pub session_id: SessionId,
     pub branch_id: BranchId,
     pub parent_id: Option<MessageId>,
-    pub role: Role,
-    pub kind: MessageKind,
     pub parts: Vec<Part>,
-    pub queue_order: Option<QueueOrder>,
-    pub queue: Option<Delivery>,
-    pub execution: Option<MessageExecution>,
+    pub state: MessageState,
     pub reply_to: Option<MessageRef>,
     pub source: Option<MessageRef>,
     pub created_at: String,
@@ -313,8 +385,6 @@ impl Message {
             session_id,
             branch_id,
             parent_id: None,
-            role: Role::User,
-            kind: MessageKind::Normal,
             parts: input
                 .content
                 .into_iter()
@@ -329,21 +399,71 @@ impl Message {
                     })
                 })
                 .collect(),
-            queue_order: Some(order),
-            queue: Some(Delivery::Queued),
-            execution: None,
+            state: MessageState::User {
+                order,
+                delivery: Delivery::Queued,
+            },
             reply_to: None,
             source: None,
             created_at,
         }
     }
+    pub fn compaction(id: MessageId, branch: &Branch, started_at: String) -> Self {
+        Self {
+            id,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            parent_id: branch.head_message_id,
+            parts: Vec::new(),
+            state: MessageState::Compaction {
+                execution: MessageExecution::Running {
+                    started_at: started_at.clone(),
+                    usage: Usage::default(),
+                },
+            },
+            reply_to: None,
+            source: None,
+            created_at: started_at,
+        }
+    }
+    pub fn role(&self) -> Role {
+        match self.state {
+            MessageState::User { .. } => Role::User,
+            MessageState::Assistant { .. } => Role::Assistant,
+            MessageState::Compaction { .. } => Role::System,
+        }
+    }
+    pub fn kind(&self) -> MessageKind {
+        match self.state {
+            MessageState::User { .. } | MessageState::Assistant { .. } => MessageKind::Normal,
+            MessageState::Compaction { .. } => MessageKind::Compaction,
+        }
+    }
+    pub fn queue_order(&self) -> Option<QueueOrder> {
+        match self.state {
+            MessageState::User { order, .. } => Some(order),
+            _ => None,
+        }
+    }
+    pub fn delivery(&self) -> Option<&Delivery> {
+        match &self.state {
+            MessageState::User { delivery, .. } => Some(delivery),
+            _ => None,
+        }
+    }
+    pub fn execution(&self) -> Option<&MessageExecution> {
+        match &self.state {
+            MessageState::Assistant { execution } | MessageState::Compaction { execution } => {
+                Some(execution)
+            }
+            MessageState::User { .. } => None,
+        }
+    }
     pub fn is_pending(&self) -> bool {
-        matches!(self.queue, Some(Delivery::Queued))
+        matches!(self.delivery(), Some(Delivery::Queued))
     }
     pub fn is_running(&self) -> bool {
-        self.execution
-            .as_ref()
-            .is_some_and(MessageExecution::is_running)
+        self.execution().is_some_and(MessageExecution::is_running)
     }
     pub fn input_content(&self) -> Input {
         Input {
@@ -351,13 +471,12 @@ impl Message {
         }
     }
     pub fn usage(&self) -> Usage {
-        self.execution
-            .as_ref()
+        self.execution()
             .map(MessageExecution::usage)
             .unwrap_or_default()
     }
     pub fn result(&self) -> Option<&MessageResult> {
-        self.execution.as_ref().and_then(MessageExecution::result)
+        self.execution().and_then(MessageExecution::result)
     }
     pub fn reference(&self, part_id: Option<PartId>) -> MessageRef {
         MessageRef {
@@ -367,13 +486,11 @@ impl Message {
         }
     }
     pub fn confirm(&mut self, parts: Vec<Part>, usage: Usage) -> Result<(), AshError> {
-        let Some(MessageExecution::Running { usage: current, .. }) = &mut self.execution else {
+        let Some(MessageExecution::Running { usage: current, .. }) = self.state.execution_mut()
+        else {
             return Err(AppError::Conflict.into());
         };
-        if usage.input_tokens < current.input_tokens
-            || usage.output_tokens < current.output_tokens
-            || usage.generation_ms < current.generation_ms
-        {
+        if !usage.covers(*current) {
             return Err(AppError::Conflict.into());
         }
         let mut ids = self
@@ -397,75 +514,65 @@ impl Message {
         finished_at: String,
         usage: Usage,
     ) -> Result<(), AshError> {
-        let Some(MessageExecution::Running {
+        let Some(execution) = self.state.execution_mut() else {
+            return Err(AppError::Conflict.into());
+        };
+        let MessageExecution::Running {
             started_at,
             usage: current,
-        }) = &self.execution
+        } = execution
         else {
             return Err(AppError::Conflict.into());
         };
-        if finished_at < *started_at
-            || usage.input_tokens < current.input_tokens
-            || usage.output_tokens < current.output_tokens
-            || usage.generation_ms < current.generation_ms
-        {
+        if finished_at < *started_at || !usage.covers(*current) {
             return Err(AppError::Conflict.into());
         }
-        self.execution = Some(MessageExecution::Finished {
+        *execution = MessageExecution::Finished {
             started_at: started_at.clone(),
             finished_at,
             result,
             usage,
-        });
+        };
         Ok(())
     }
     pub fn withdraw(&mut self, at: String) -> Result<(), AshError> {
-        if !self.is_pending() || self.source.is_some() {
+        let MessageState::User { delivery, .. } = &mut self.state else {
+            return Err(AppError::Busy.into());
+        };
+        if !matches!(delivery, Delivery::Queued) || self.source.is_some() {
             return Err(AppError::Busy.into());
         }
-        self.queue = Some(Delivery::Withdrawn { at });
+        *delivery = Delivery::Withdrawn { at };
         Ok(())
     }
     pub fn consume(&mut self, by: MessageRef) -> Result<(), AshError> {
-        if !self.is_pending()
+        let MessageState::User { delivery, .. } = &mut self.state else {
+            return Err(AppError::Conflict.into());
+        };
+        if !matches!(delivery, Delivery::Queued)
             || self.source.is_none()
             || by.session_id != self.session_id
             || by.part_id.is_none()
         {
             return Err(AppError::Conflict.into());
         }
-        self.queue = Some(Delivery::Consumed { by });
+        *delivery = Delivery::Consumed { by };
         Ok(())
     }
     pub fn validate(&self) -> Result<(), AshError> {
-        let valid_role = match self.role {
-            Role::User => {
-                self.queue.is_some()
-                    && self.kind == MessageKind::Normal
-                    && self.queue_order.is_some_and(|order| order.0 > 0)
-                    && self.execution.is_none()
-                    && (matches!(self.queue, Some(Delivery::Claimed { .. }))
-                        || self.parent_id.is_none())
+        let valid_content = match &self.state {
+            MessageState::User { order, delivery } => {
+                order.0 > 0
+                    && (matches!(delivery, Delivery::Claimed { .. }) || self.parent_id.is_none())
                     && self.parts.iter().all(|part| {
                         matches!(part.body, PartBody::Text { .. } | PartBody::Image { .. })
                             && part.provider.is_none()
                     })
             }
-            Role::Assistant => {
-                self.kind == MessageKind::Normal
-                    && self.queue.is_none()
-                    && self.queue_order.is_none()
-                    && self.execution.is_some()
-            }
-            Role::System => {
-                self.queue.is_none()
-                    && self.queue_order.is_none()
-                    && self.kind == MessageKind::Compaction
-                    && self.execution.is_some()
-            }
+            MessageState::Assistant { .. } | MessageState::Compaction { .. } => true,
         };
         let mut ids = std::collections::HashSet::new();
-        if !valid_role
+        if !valid_content
             || self.parent_id == Some(self.id)
             || self.parts.iter().any(|part| !ids.insert(part.id))
         {
@@ -479,6 +586,29 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn role_state_roundtrips_and_rejects_mixed_delivery_and_execution() {
+        let input = queued();
+        let assistant = running();
+        let compaction = Message::compaction(
+            MessageId::new(),
+            &Branch::root(input.branch_id, input.session_id),
+            "2026-10-19T00:00:01Z".into(),
+        );
+        for message in [input.clone(), assistant, compaction] {
+            let encoded = serde_json::to_value(&message).unwrap();
+            let restored: Message = serde_json::from_value(encoded).unwrap();
+            assert_eq!(restored, message);
+            restored.validate().unwrap();
+        }
+        let mut invalid = serde_json::to_value(&input).unwrap();
+        invalid["state"]["execution"] = serde_json::to_value(running().execution()).unwrap();
+        assert!(serde_json::from_value::<Message>(invalid).is_err());
+        let mut invalid = serde_json::to_value(running()).unwrap();
+        invalid["state"]["delivery"] = json!({"kind": "queued"});
+        assert!(serde_json::from_value::<Message>(invalid).is_err());
+    }
 
     fn queued() -> Message {
         Message::input(
@@ -526,8 +656,11 @@ mod tests {
         let assistant = branch
             .claim(&mut input, MessageId::new(), "2026-10-19T00:00:01Z".into())
             .unwrap();
-        assert_eq!(input.queue_order, Some(QueueOrder(7)));
-        assert_eq!(input.queue, Some(Delivery::Claimed { by: assistant.id }));
+        assert_eq!(input.queue_order(), Some(QueueOrder(7)));
+        assert_eq!(
+            input.delivery(),
+            Some(&Delivery::Claimed { by: assistant.id })
+        );
         assert_eq!(input.parent_id, Some(head));
         assert_eq!(assistant.parent_id, Some(input.id));
         assert_eq!(assistant.reply_to, Some(input.reference(None)));
@@ -589,7 +722,7 @@ mod tests {
     fn withdrawing_or_consuming_preserves_the_original_fifo_order() {
         let mut input = queued();
         input.withdraw("later".into()).unwrap();
-        assert_eq!(input.queue_order, Some(QueueOrder(7)));
+        assert_eq!(input.queue_order(), Some(QueueOrder(7)));
         assert!(!input.is_pending());
         let mut agent = queued();
         agent.source = Some(running().reference(Some(PartId::new())));
@@ -600,8 +733,8 @@ mod tests {
         };
         assert!(agent.withdraw("later".into()).is_err());
         agent.consume(consumer.clone()).unwrap();
-        assert_eq!(agent.queue, Some(Delivery::Consumed { by: consumer }));
-        assert_eq!(agent.queue_order, Some(QueueOrder(7)));
+        assert_eq!(agent.delivery(), Some(&Delivery::Consumed { by: consumer }));
+        assert_eq!(agent.queue_order(), Some(QueueOrder(7)));
     }
 
     #[test]

@@ -114,7 +114,6 @@ mod tests {
             name: name.to_string(),
             description: format!("{name} description"),
             tools: None,
-            model: None,
             instructions: instructions.to_string(),
             source: crate::skill::SkillSource::File(path.to_path_buf()),
         }
@@ -171,7 +170,12 @@ mod tests {
         let skill = skill(&skill_path, "review", "review carefully");
 
         let agent = crate::Agent::new(ash_core::ModelId::new("test"), Vec::new())
-            .with_system_prompt(BASE_INSTRUCTIONS)
+            .configure(&crate::AgentConfig::new(
+                ash_core::ModelId::new("test"),
+                None,
+                Some(BASE_INSTRUCTIONS.into()),
+            ))
+            .unwrap()
             .with_prompt_context(
                 PromptContext::load_from(&nested, &root.path().join("global")).unwrap(),
             );
@@ -205,10 +209,14 @@ mod tests {
         std::fs::write(nested.join("AGENTS.md"), "nested rules").unwrap();
         let tool = ash_core::define_tool("example", "example", |_, ()| async { Ok("ok") }).unwrap();
         let agent = crate::Agent::new(ash_core::ModelId::new("model"), Vec::new())
-            .with_system_prompt("explicit rules")
-            .with_profile(
-                crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules").unwrap(),
-            )
+            .configure(&crate::AgentConfig::new(
+                ash_core::ModelId::new("model"),
+                Some(
+                    crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules")
+                        .unwrap(),
+                ),
+                Some("explicit rules".into()),
+            ))
             .unwrap()
             .with_prompt_context(
                 PromptContext::load_from(&nested, &root.path().join("global")).unwrap(),

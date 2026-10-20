@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Content, ToolCallId, ToolOutput};
 
+pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
@@ -11,6 +13,31 @@ pub struct Input {
 }
 
 impl Input {
+    pub fn validate(&self) -> Result<(), crate::AshError> {
+        if self.is_empty() {
+            return Err(crate::AshError::Config("input must not be empty".into()));
+        }
+        if self.byte_len() > MAX_INPUT_BYTES {
+            return Err(crate::AppError::PayloadTooLarge.into());
+        }
+        for content in &self.content {
+            if let Content::Image { media_type, data } = content {
+                if !matches!(
+                    media_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                ) {
+                    return Err(crate::AshError::Config(format!(
+                        "unsupported image media type: {media_type}"
+                    )));
+                }
+                if data.is_empty() {
+                    return Err(crate::AshError::Config("image must not be empty".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn user(text: impl Into<String>) -> Self {
         Self {
@@ -30,15 +57,10 @@ impl Input {
     /// Approximate owned payload bytes without serializing image bytes as JSON integers.
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        self.content.iter().fold(0usize, |bytes, content| {
-            let payload = match content {
-                Content::Text(text) => text.len(),
-                Content::Image { media_type, data } => media_type.len().saturating_add(data.len()),
-            };
-            bytes
-                .saturating_add(std::mem::size_of::<Content>())
-                .saturating_add(payload)
-        })
+        self.content
+            .iter()
+            .map(Content::byte_len)
+            .fold(0usize, usize::saturating_add)
     }
 
     #[must_use]
@@ -114,17 +136,26 @@ impl Item {
     }
 }
 
-/// Durable statistics reported by the provider. The completed tool-call count
-/// is derived from confirmed tool Parts.
+/// Durable execution statistics. The completed tool-call count is derived from
+/// confirmed tool Parts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Locally measured time from first output to response end, summed across
+    /// model attempts (including retries and compaction). Zero means no measured
+    /// output or an interval shorter than one millisecond.
     pub generation_ms: u64,
 }
 
 impl Usage {
+    pub fn covers(self, previous: Self) -> bool {
+        self.input_tokens >= previous.input_tokens
+            && self.output_tokens >= previous.output_tokens
+            && self.generation_ms >= previous.generation_ms
+    }
+
     #[must_use]
     pub const fn saturating_add(self, other: Self) -> Self {
         Self {
@@ -146,10 +177,28 @@ impl ModelContext {
     /// A changed context prefix invalidates opaque provider continuations.
     pub fn with_summary(mut self, summary: String) -> Self {
         self.summary = Some(summary);
+        self.invalidate_continuations();
+        self
+    }
+    /// Replace a confirmed history prefix while preserving the latest current
+    /// exchange, including tool results appended after the plan was created.
+    pub fn compact(
+        &mut self,
+        history_count: usize,
+        summary: String,
+    ) -> Result<(), crate::AshError> {
+        if history_count > self.history.len() {
+            return Err(crate::AppError::Conflict.into());
+        }
+        self.history.drain(..history_count);
+        self.summary = Some(summary);
+        self.invalidate_continuations();
+        Ok(())
+    }
+    fn invalidate_continuations(&mut self) {
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
             items.retain(|item| !matches!(item.as_ref(), Item::Continuation(_)));
         }
-        self
     }
     pub fn with_current(mut self, input: impl Into<Arc<Input>>, items: Vec<Arc<Item>>) -> Self {
         self.current = Some((input.into(), items));

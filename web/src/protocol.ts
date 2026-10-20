@@ -98,5 +98,4 @@ export type Change =
   | { kind: 'session'; view: Session }
   | { kind: 'session_deleted'; session_id: string }
   | { kind: 'branch'; branch: Branch }
-  | { kind: 'message_upsert'; message: Message }
-  | { kind: 'message_delete'; session_id: string; message_id: string };
+  | { kind: 'message_upsert'; message: Message };

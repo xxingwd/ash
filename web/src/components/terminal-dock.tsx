@@ -1,8 +1,8 @@
 import { Tabs } from '@kobalte/core/tabs';
 import { Button } from '@kobalte/core/button';
-import { createEffect, onCleanup, onMount, For, Show } from 'solid-js';
+import { createEffect, onCleanup, onMount, For } from 'solid-js';
 import { TerminalPanel } from './terminal-panel';
-import { ClosableTab } from './closable-tab';
+import { WorkspaceTab } from './workspace-tab';
 import { Icon } from './icon';
 import {
   terminalTabs,
@@ -94,7 +94,7 @@ export function TerminalDock(props: { directory: string }) {
           <Tabs.List class="workspace-tab-list" aria-label="终端标签页">
             <For each={terminalTabs()}>
               {(tab) => (
-                <ClosableTab
+                <WorkspaceTab
                   value={tab.id}
                   title={tab.title}
                   selected={activeTerminal() === tab.id}

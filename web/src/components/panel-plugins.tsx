@@ -1,11 +1,9 @@
 import { Show } from 'solid-js';
 import { header, ui } from '../store';
-import type { PanelInstance, ProjectBinding } from '../panels';
+import type { PanelInstance } from '../panels';
 import { AgentPlugin } from './agent-plugin';
 import { ExplorerPanel } from './explorer-panel';
 import { GitPanel } from './git-panel';
-import { SplitPane } from './split-pane';
-import { createDetails, ResourceDetails } from './resource-details';
 import { PreviewPanel } from './preview-panel';
 import { DiffPanel } from './diff-panel';
 
@@ -32,9 +30,9 @@ export function PanelContent(props: { panel: PanelInstance; active: boolean }) {
             <Show
               when={spec.kind === 'explorer'}
               fallback={
-                <GitContent
+                <GitPanel
                   directory={dir}
-                  source={spec.source}
+                  path={spec.source.mode === 'bound' ? spec.source.path : undefined}
                   active={props.active}
                   storageKey={props.panel.fixed ? undefined : `ash:split:${props.panel.id}`}
                 />
@@ -53,28 +51,4 @@ export function PanelContent(props: { panel: PanelInstance; active: boolean }) {
       );
     }
   }
-}
-function GitContent(props: {
-  directory: string;
-  source: ProjectBinding;
-  active: boolean;
-  storageKey?: string;
-}) {
-  const details = createDetails();
-  return (
-    <SplitPane
-      name="git"
-      storageKey={props.storageKey}
-      navigation={
-        <GitPanel
-          directory={props.directory}
-          root={props.source.mode === 'bound' ? props.source.path : undefined}
-          active={details.path()}
-          onOpen={details.select}
-        />
-      }
-    >
-      <ResourceDetails state={details} active={props.active} empty="选择更改查看差异" />
-    </SplitPane>
-  );
 }

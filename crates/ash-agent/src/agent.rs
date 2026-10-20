@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use ash_core::{AshError, ModelId, Tool, ToolDefinition, ToolError};
 
@@ -14,7 +14,6 @@ pub struct AgentConfig {
 }
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
-pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(2);
 pub const COMPACTION_TRIGGER_PERCENT: usize = 80;
 
 /// Assembled behavior for one session, including its current runtime tools.
@@ -27,7 +26,6 @@ pub struct Agent {
     tools: Vec<String>,
     model: ModelId,
     max_context_tokens: usize,
-    tool_timeout: Duration,
 }
 
 impl AgentConfig {
@@ -52,33 +50,12 @@ impl Agent {
             tools: tools.iter().map(|tool| tool.name().to_string()).collect(),
             model: model.into(),
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
-            tool_timeout: DEFAULT_TOOL_TIMEOUT,
         }
-    }
-
-    #[must_use]
-    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.system_prompt = Some(prompt.into());
-        self
-    }
-
-    pub fn with_profile(mut self, profile: Profile) -> Result<Self, AshError> {
-        self.tools = profile
-            .select_tools(&self.catalog)?
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
-        self.profile = Some(profile);
-        Ok(self)
     }
 
     pub fn with_prompt_context(mut self, context: PromptContext) -> Self {
         self.prompt_context = Some(Arc::new(context));
         self
-    }
-
-    pub fn profile(&self) -> Option<&Profile> {
-        self.profile.as_ref()
     }
 
     pub fn config(&self) -> AgentConfig {
@@ -192,30 +169,8 @@ impl Agent {
     }
 
     #[must_use]
-    pub fn with_model(mut self, model: impl Into<ModelId>) -> Self {
-        self.model = model.into();
-        self
-    }
-
-    #[must_use]
     pub const fn with_max_context_tokens(mut self, max_context_tokens: usize) -> Self {
         self.max_context_tokens = max_context_tokens;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_tool_timeout(mut self, timeout: Duration) -> Self {
-        self.tool_timeout = timeout;
-        self
-    }
-
-    #[must_use]
-    pub fn with_tools(mut self, tools: Vec<Arc<dyn Tool>>) -> Self {
-        let tools = deduplicate_tools(tools);
-        self.tools = tools.iter().map(|tool| tool.name().to_string()).collect();
-        for tool in tools {
-            upsert_tool(&mut self.catalog, tool);
-        }
         self
     }
 
@@ -229,12 +184,6 @@ impl Agent {
             }
             upsert_tool(&mut self.catalog, tool);
         }
-        self
-    }
-
-    #[must_use]
-    pub fn without_tools(mut self, names: &[&str]) -> Self {
-        self.tools.retain(|name| !names.contains(&name.as_str()));
         self
     }
 
@@ -290,11 +239,6 @@ impl Agent {
     #[must_use]
     pub const fn max_context_tokens(&self) -> usize {
         self.max_context_tokens
-    }
-
-    #[must_use]
-    pub const fn tool_timeout(&self) -> Duration {
-        self.tool_timeout
     }
 
     pub(crate) fn tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -358,7 +302,12 @@ mod tests {
         std::fs::write(current.path().join("AGENTS.md"), "current rule").unwrap();
         std::fs::write(global.path().join("AGENTS.md"), "old global rule").unwrap();
         let original = Agent::new(ModelId::new("test"), Vec::new())
-            .with_system_prompt("fixed instructions")
+            .configure(&AgentConfig::new(
+                ModelId::new("test"),
+                None,
+                Some("fixed instructions".into()),
+            ))
+            .unwrap()
             .with_prompt_context(PromptContext::load_from(old.path(), global.path()).unwrap());
         let snapshot = original.config();
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -390,10 +339,7 @@ mod tests {
             named_tool("write", "write"),
             named_tool("skill", "skill"),
         ];
-        let snapshot = Agent::new(ModelId::new("test"), catalog.clone())
-            .with_profile(profile)
-            .unwrap()
-            .config();
+        let snapshot = AgentConfig::new(ModelId::new("test"), Some(profile), None);
         let current =
             Agent::new(ModelId::new("test"), catalog).pushing_tools([with_tool_instructions(
                 named_tool("skill", "skill"),
@@ -419,7 +365,7 @@ mod tests {
             ModelId::new("test"),
             vec![named_tool("read", "read"), named_tool("write", "write")],
         )
-        .with_profile(profile)
+        .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
         .unwrap()
         .installing_tools([named_tool("runtime", "runtime")])
         .unwrap();
@@ -463,7 +409,15 @@ mod tests {
     #[test]
     fn capability_validation_does_not_install_tools_and_rejects_partial_additions() {
         let mut agent = Agent::new(ModelId::new("test"), vec![named_tool("read", "read")])
-            .without_tools(&["read"]);
+            .configure(&AgentConfig::new(
+                ModelId::new("test"),
+                Some(
+                    Profile::parse("empty", "---\ndescription: empty\ntools: ''\n---\nno tools")
+                        .unwrap(),
+                ),
+                None,
+            ))
+            .unwrap();
         let mut output = ash_core::ToolOutput {
             installed_tools: vec!["read".into()],
             ..Default::default()
@@ -500,8 +454,13 @@ mod tests {
 
     #[test]
     fn tool_instructions_follow_installation_replacement_and_removal() {
-        let base =
-            Agent::new(ash_core::ModelId::new("model"), Vec::new()).with_system_prompt("explicit");
+        let base = Agent::new(ModelId::new("model"), Vec::new())
+            .configure(&AgentConfig::new(
+                ModelId::new("model"),
+                None,
+                Some("explicit".into()),
+            ))
+            .unwrap();
         let installed = base
             .clone()
             .installing_tools([
@@ -524,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             replaced
-                .without_tools(&["first", "second"])
+                .restrict_tools(&["first", "second"])
                 .system_prompt()
                 .as_deref(),
             Some("explicit")
@@ -560,9 +519,20 @@ mod tests {
             "---\ndescription: Inspect\ntools: read\n---\ninspect rules",
         )
         .unwrap();
-        let inspect = base.clone().with_profile(profile).unwrap();
+        let inspect = base
+            .clone()
+            .configure(&AgentConfig::new(
+                ModelId::new("model"),
+                Some(profile),
+                None,
+            ))
+            .unwrap();
         let default = base
-            .with_profile(Profile::builtin("default").unwrap())
+            .configure(&AgentConfig::new(
+                ModelId::new("model"),
+                Some(Profile::builtin("default").unwrap()),
+                None,
+            ))
             .unwrap();
         assert_eq!(inspect.tools().count(), 1);
         assert_eq!(inspect.system_prompt().as_deref(), Some("inspect rules"));
@@ -581,14 +551,28 @@ mod tests {
             ModelId::new("test"),
             vec![named_tool("read", "old"), named_tool("write", "write")],
         )
-        .with_profile(restricted.clone())
+        .configure(&AgentConfig::new(
+            ModelId::new("test"),
+            Some(restricted.clone()),
+            None,
+        ))
         .unwrap()
         .pushing_tools([named_tool("read", "new")])
-        .with_profile(Profile::builtin("default").unwrap())
+        .configure(&AgentConfig::new(
+            ModelId::new("test"),
+            Some(Profile::builtin("default").unwrap()),
+            None,
+        ))
         .unwrap();
         assert_eq!(agent.tools().count(), 2);
         assert_eq!(agent.tools().next().unwrap().description(), "new");
-        let agent = agent.with_profile(restricted).unwrap();
+        let agent = agent
+            .configure(&AgentConfig::new(
+                ModelId::new("test"),
+                Some(restricted),
+                None,
+            ))
+            .unwrap();
         assert_eq!(agent.tools().count(), 1);
         assert_eq!(agent.tools().next().unwrap().description(), "new");
     }

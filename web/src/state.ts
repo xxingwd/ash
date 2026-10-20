@@ -36,6 +36,18 @@ export class Projection {
     }
     for (const session of snapshot.sessions) this.sessions.set(session.id, session);
     for (const branch of snapshot.branches) this.branches.set(branch.id, branch);
+    if (scope.kind === 'session') {
+      const selected = this.sessions.get(scope.session_id)?.selected_branch_id;
+      const present = new Set(snapshot.messages.map((message) => message.id));
+      for (const [id, message] of this.messages)
+        if (
+          message.session_id === scope.session_id &&
+          message.branch_id === selected &&
+          message.queue?.kind === 'queued' &&
+          !present.has(id)
+        )
+          this.messages.delete(id);
+    }
     for (const message of snapshot.messages) this.put(message);
   }
   apply(change: Change) {
@@ -51,9 +63,6 @@ export class Projection {
         break;
       case 'message_upsert':
         this.put(change.message);
-        break;
-      case 'message_delete':
-        this.messages.delete(change.message_id);
         break;
     }
   }

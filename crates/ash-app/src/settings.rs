@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result};
 use ash_agent::McpServerConfig;
+use ash_core::AshError;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +79,9 @@ impl App {
 
     pub async fn extension_configuration(&self) -> Result<ExtensionConfiguration> {
         let path = self.data_directory().join("extensions.json");
-        tokio::task::spawn_blocking(move || read_extensions(&path)).await?
+        tokio::task::spawn_blocking(move || read_extensions(&path))
+            .await?
+            .map_err(Into::into)
     }
 
     pub async fn save_extension_configuration(&self, config: ExtensionConfiguration) -> Result<()> {
@@ -105,11 +108,14 @@ pub(crate) fn write_models(path: &Path, mut config: ModelConfiguration) -> Resul
     Ok(models)
 }
 
-fn read_extensions(path: &Path) -> Result<ExtensionConfiguration> {
+pub(crate) fn read_extensions(path: &Path) -> Result<ExtensionConfiguration, AshError> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            let config: ExtensionConfiguration = serde_json::from_slice(&bytes)?;
-            config.validate()?;
+            let config: ExtensionConfiguration = serde_json::from_slice(&bytes)
+                .map_err(|error| AshError::Config(error.to_string()))?;
+            config
+                .validate()
+                .map_err(|error| AshError::Config(error.to_string()))?;
             Ok(config)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),

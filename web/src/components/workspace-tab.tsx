@@ -1,19 +1,19 @@
 import { Tabs } from '@kobalte/core/tabs';
 import { Button } from '@kobalte/core/button';
 import { Icon } from './icon';
-import { createEffect, onCleanup } from 'solid-js';
+import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 
-export function ClosableTab(props: {
+export function WorkspaceTab(props: {
   value: string;
   title: string;
   description?: string;
+  icon?: JSX.Element;
   selected: boolean;
-  close: () => void;
+  close?: () => void;
 }) {
   let root!: HTMLDivElement,
     frame = 0;
-  createEffect(() => {
-    if (!props.selected) return;
+  function reveal() {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const list = root.parentElement;
@@ -23,16 +23,21 @@ export function ClosableTab(props: {
       if (tab.right > viewport.right) list.scrollLeft += tab.right - viewport.right;
       else if (tab.left < viewport.left) list.scrollLeft -= viewport.left - tab.left;
     });
+  }
+  createEffect(() => {
+    if (props.selected) reveal();
   });
   onCleanup(() => cancelAnimationFrame(frame));
   return (
     <div
       ref={root}
-      class="closable-tab"
+      class="workspace-tab-item"
+      data-closable={props.close ? '' : undefined}
       data-tab-value={props.value}
       data-selected={props.selected ? '' : undefined}
+      onFocusIn={reveal}
       onAuxClick={(event) => {
-        if (event.button === 1) {
+        if (event.button === 1 && props.close) {
           event.preventDefault();
           props.close();
         }
@@ -44,16 +49,19 @@ export function ClosableTab(props: {
         title={props.description ?? props.title}
         data-tab-value={props.value}
       >
-        {props.title}
+        {props.icon}
+        <span class="workspace-tab-label">{props.title}</span>
       </Tabs.Trigger>
-      <Button
-        class="tab-close"
-        aria-label={`关闭 ${props.title}`}
-        title={`关闭 ${props.title}`}
-        onClick={props.close}
-      >
-        <Icon name="close" />
-      </Button>
+      <Show when={props.close}>
+        <Button
+          class="tab-close"
+          aria-label={`关闭 ${props.title}`}
+          title={`关闭 ${props.title}`}
+          onClick={props.close}
+        >
+          <Icon name="close" />
+        </Button>
+      </Show>
     </div>
   );
 }

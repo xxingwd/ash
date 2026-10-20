@@ -1,6 +1,6 @@
 import { createSignal } from 'solid-js';
 import { Projection } from './state';
-import type { Project, Models, SessionView, Content, Input } from './types';
+import type { Project, Models, Session, Content, Input } from './protocol';
 export type CopyRequest = {
   source_session_id: string;
   session_id: string;
@@ -43,7 +43,6 @@ export const header = channel(),
   messages = channel();
 export const facts = new Projection();
 export const projectRegistry = new Map<string, Project>();
-export const cachedViews = facts.sessions;
 let projectId: string | null = null;
 export const ui = {
   get projects() {
@@ -74,25 +73,23 @@ export const ui = {
   pendingBranch: null as BranchRequest | null,
   following: true,
   tailHoldUntil: 0,
-  scrollTop: 0,
   version: 0,
   collapsedProjects: new Set<string>(),
   sessionLimits: new Map<string, number>(),
   historyStarts: new Map<string, string>(),
 };
 export const unread = new Set<string>();
-export function observeView(view: SessionView) {
-  const previous = cachedViews.get(view.id);
+export function observeView(view: Session) {
+  const previous = facts.sessions.get(view.id);
   if (previous?.active_message_id !== view.active_message_id && ui.session !== view.id) unread.add(view.id);
-  cachedViews.set(view.id, view);
 }
 export function projectName(project: { directory: string; name?: string | null }) {
   return project.name || project.directory.split(/[\\/]/).filter(Boolean).at(-1) || project.directory;
 }
-export function isRunning(view?: SessionView) {
+export function isRunning(view?: Session) {
   return !!view?.active_message_id || !!view?.stopping;
 }
-export function phaseLabel(view?: SessionView | null) {
+export function phaseLabel(view?: Session | null) {
   return view?.stopping
     ? '正在停止'
     : facts.messages.get(view?.active_message_id ?? '')?.kind === 'compaction'
@@ -102,10 +99,7 @@ export function phaseLabel(view?: SessionView | null) {
         : '空闲';
 }
 export function sessionsFor(project: Project) {
-  return [...cachedViews.values()]
+  return [...facts.sessions.values()]
     .filter((s) => s.project_id === project.id && !s.parent_id && !s.archived)
     .map((s) => ({ id: s.id, title: s.title || '新会话' }));
-}
-export function tailFollows() {
-  return ui.following && performance.now() >= ui.tailHoldUntil;
 }

@@ -6,9 +6,9 @@ use crate::{error::ToolError, Content, MessageId, PartId, SessionId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolTimeout {
-    /// Use the timeout configured for the calling session.
+    /// Use the agent's default timeout.
     #[default]
-    Session,
+    Default,
     /// Run until completion or cancellation.
     Disabled,
 }
@@ -34,7 +34,7 @@ impl ToolContext {
     ///
     /// # Errors
     ///
-    /// Returns [`ToolError`] when the tool disabled the session timeout.
+    /// Returns [`ToolError`] when the tool disabled the default timeout.
     pub fn require_deadline(&self) -> Result<std::time::Instant, ToolError> {
         self.deadline.ok_or_else(|| {
             ToolError::Execution("tool requires a bounded execution deadline".to_string())
@@ -106,6 +106,24 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
+    pub fn byte_len(&self) -> usize {
+        self.attachments
+            .iter()
+            .map(Content::byte_len)
+            .chain(self.messages.iter().map(|message| {
+                std::mem::size_of::<crate::ReceivedInput>().saturating_add(message.input.byte_len())
+            }))
+            .chain(
+                self.installed_tools
+                    .iter()
+                    .map(|name| std::mem::size_of::<String>().saturating_add(name.len())),
+            )
+            .fold(
+                std::mem::size_of::<Self>().saturating_add(self.text.len()),
+                usize::saturating_add,
+            )
+    }
+
     /// Model projection shared by all providers. Received messages keep content boundaries.
     pub fn model_input(&self) -> crate::Input {
         let mut content = vec![Content::Text(self.text.clone())];
@@ -162,7 +180,7 @@ pub trait Tool: Send + Sync {
         None
     }
     fn timeout(&self) -> ToolTimeout {
-        ToolTimeout::Session
+        ToolTimeout::Default
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
@@ -256,7 +274,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<Output, ToolError>> + Send + 'static,
     Output: Into<ToolOutput> + Send + Sync + 'static,
 {
-    define_tool_with_timeout(name, description, ToolTimeout::Session, f)
+    define_tool_with_timeout(name, description, ToolTimeout::Default, f)
 }
 
 /// Build a tool with an explicit execution timeout policy.

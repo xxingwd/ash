@@ -6,7 +6,7 @@ use rmcp::serve_client;
 use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::debug;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -233,18 +233,6 @@ fn local_tool_name(server: &str, tool: &str) -> Result<String, ash_core::AshErro
         )));
     }
     Ok(name)
-}
-
-pub async fn load_mcp_tools(configs: &[McpServerConfig]) -> Vec<Arc<dyn Tool>> {
-    let mut manager = McpManager::new();
-
-    for config in configs {
-        if let Err(e) = manager.connect(config.clone()).await {
-            warn!("failed to connect MCP server {}: {e}", config.name);
-        }
-    }
-
-    manager.discover_tools().await
 }
 
 #[cfg(test)]

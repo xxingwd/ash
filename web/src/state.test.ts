@@ -99,6 +99,42 @@ describe('canonical message projection', () => {
     expect(state.history('s').map((m) => m.id)).toEqual(['prefix', 'new']);
     expect(state.messages.has('old')).toBe(true);
   });
+  it('removes queued inputs absent from the selected branch snapshot after reconnect', () => {
+    const state = new Projection();
+    state.sessions.set('s', { id: 's', selected_branch_id: 'b' } as Session);
+    const history = {
+      ...output(),
+      execution: { kind: 'finished', started_at: '', finished_at: '', result: { kind: 'yielded' }, usage },
+    } as Message;
+    const retained = input('still-queued');
+    const otherBranch = { ...input('other-branch'), branch_id: 'other' };
+    const otherSession = { ...input('other-session'), session_id: 'other' };
+    for (const message of [history, retained, otherBranch, otherSession, input('withdrawn-offline')])
+      state.put(message);
+    const part = state.messages.get('out')!.parts[0];
+    state.install({
+      ...snapshot(structuredClone([history, retained])),
+      sessions: [{ id: 's', selected_branch_id: 'b' } as Session],
+    });
+    expect(state.queued('s').map((message) => message.id)).toEqual(['still-queued']);
+    expect(state.messages.has('withdrawn-offline')).toBe(false);
+    expect(state.messages.get('out')!.parts[0]).toBe(part);
+    expect(state.messages.get('other-branch')).toBe(otherBranch);
+    expect(state.messages.get('other-session')).toBe(otherSession);
+  });
+  it('cleans an empty selected queue without clearing the previous branch queue', () => {
+    const state = new Projection();
+    state.sessions.set('s', { id: 's', selected_branch_id: 'b' } as Session);
+    state.put(input('old-branch-queued'));
+    state.put({ ...input('withdrawn-on-new-branch'), branch_id: 'new' });
+    state.install({
+      ...snapshot([]),
+      sessions: [{ id: 's', selected_branch_id: 'new' } as Session],
+    });
+    expect(state.queued('s')).toEqual([]);
+    expect(state.messages.has('old-branch-queued')).toBe(true);
+    expect(state.messages.has('withdrawn-on-new-branch')).toBe(false);
+  });
   it('updates one message without serializing unrelated history', () => {
     const state = new Projection();
     for (let i = 0; i < 600; i++) state.put(input(String(i)));

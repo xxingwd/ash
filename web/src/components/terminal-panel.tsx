@@ -20,11 +20,31 @@ export function TerminalPanel(props: {
     frame = 0;
   const [status, setStatus] = createSignal<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const [error, setError] = createSignal('');
+  const fitTerminal = () => {
+    const element = terminal?.element;
+    const screen = element?.querySelector<HTMLElement>('.xterm-screen');
+    if (!terminal || !element || !screen || !fit) return;
+    // Always measure from the minimum inset, never from the previous remainder.
+    element.style.removeProperty('padding');
+    const inset = parseFloat(getComputedStyle(element).paddingTop);
+    const proposed = fit.proposeDimensions();
+    if (!proposed) return;
+    const cellWidth = screen.getBoundingClientRect().width / terminal.cols;
+    if (cellWidth <= 0) return;
+    // xterm 6 overlays its scrollbar; FitAddon still reserves a scrollbar gutter.
+    const cols = Math.min(500, Math.max(2, Math.floor((host.clientWidth - inset * 2) / cellWidth)));
+    const rows = Math.min(200, proposed.rows);
+    if (terminal.cols !== cols || terminal.rows !== rows) terminal.resize(cols, rows);
+    const bounds = screen.getBoundingClientRect();
+    const horizontal = Math.max(inset, (host.clientWidth - bounds.width) / 2);
+    const vertical = Math.max(inset, (host.clientHeight - bounds.height) / 2);
+    element.style.padding = `${vertical}px ${horizontal}px`;
+  };
   const resize = () => {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       if (disposed || !host.clientWidth || !host.clientHeight) return;
-      fit?.fit();
+      fitTerminal();
       if (terminal && socket?.readyState === WebSocket.OPEN)
         socket.send(
           JSON.stringify({
@@ -34,6 +54,26 @@ export function TerminalPanel(props: {
           }),
         );
     });
+  };
+  const enableWebgl = async () => {
+    try {
+      const { WebglAddon } = await import('@xterm/addon-webgl');
+      if (disposed || !terminal) return;
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        addon.dispose();
+        resize();
+      });
+      try {
+        terminal.loadAddon(addon);
+      } catch (cause) {
+        addon.dispose();
+        throw cause;
+      }
+      resize();
+    } catch (cause) {
+      console.warn('Unable to enable the terminal WebGL renderer', cause);
+    }
   };
   const theme = () => {
     if (!terminal) return;
@@ -83,6 +123,7 @@ export function TerminalPanel(props: {
           }),
         );
         terminal.open(host);
+        void enableWebgl();
         theme();
         terminal.onData((value) => {
           const bytes = new TextEncoder().encode(value);
@@ -96,6 +137,8 @@ export function TerminalPanel(props: {
         });
         observer = new ResizeObserver(resize);
         observer.observe(host);
+        const screen = terminal.element?.querySelector('.xterm-screen');
+        if (screen) observer.observe(screen);
         themeObserver = new MutationObserver(theme);
         themeObserver.observe(document.documentElement, {
           attributes: true,

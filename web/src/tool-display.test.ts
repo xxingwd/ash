@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Message, Part } from './protocol';
 import type { ToolCall } from './tool-display';
-import { displayPath, displayUrl, editChanges, previewTool, readGroups, readRange } from './tool-display';
+import { displayPath, displayUrl, editChanges, readGroups, readRange } from './tool-display';
 const read = (id: string, path = `${id}.rs`): ToolCall => ({
   id,
   name: 'read',
@@ -125,14 +125,5 @@ describe('tool previews', () => {
     expect(readRange({ ...read('a'), arguments: { offset: 12, limit: 4 } })).toBe(':12–15');
     expect(readRange({ ...read('a'), arguments: { limit: 4 } })).toBe(':1–4');
     expect(readRange(read('a'))).toBe('');
-  });
-
-  it('accepts incomplete live payloads without treating arrays as argument maps', () => {
-    expect(previewTool({ name: 'bash', arguments: { command: 'pwd' } })).toEqual({
-      name: 'bash',
-      arguments: { command: 'pwd' },
-    });
-    expect(previewTool({ truncated: true }).name).toBe('工具执行');
-    expect(previewTool(null).arguments).toEqual({ value: null });
   });
 });

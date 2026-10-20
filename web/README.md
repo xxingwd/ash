@@ -9,7 +9,9 @@ toasts and the context meter; Lucide icons are compiled as inline SVG. Component
 CSS variables preserve the custom appearance and system/light/dark themes.
 
 All runtime resources are local: scripts, CSS, selected Shiki grammars and both code
-themes, xterm.js and its fit/link addons. There are no CDN imports, remote icon/font requests or WASM downloads. Rust's build
+themes, xterm.js and its fit/link/WebGL addons. Terminals prefer WebGL, with DOM rendering
+as a fallback, and distribute the unused cell space evenly through dynamic padding.
+There are no CDN imports, remote icon/font requests or WASM downloads. Rust's build
 script builds the frontend and embeds every generated asset (including lazy chunks) in the
 binary. Running the binary needs neither Node nor a checkout/resource directory.
 
@@ -43,7 +45,7 @@ so independent frontend builds cannot delete Rust compilation inputs. Runtime as
 revalidate HTML/bootstrap, and cache content-hashed chunks immutably.
 
 The source stays flat: `protocol.ts` is generated from the explicit Rust DTOs in
-`ash-web/src/dto.rs`; `types.ts` re-exports them. `state.ts` owns canonical facts by identity,
+`ash-web/src/dto.rs` and imported directly. `state.ts` owns canonical facts by identity,
 `rpc.ts` owns one JSON-RPC WebSocket, and `controller.ts` owns subscriptions, navigation and local
 drafts. `actions.ts` connects components to those operations. There is no session REST/SSE fallback
 or periodic status query. Vite proxies both `/rpc` and resource `/api` requests, including PTYs.
@@ -93,8 +95,8 @@ Undo/Redo and history-head mutation are removed. Withdraw remains for unclaimed
 Pending user inputs. Stop waits for root cancellation and preserves Pending; resume is explicit.
 Pending user messages appear in an ordered, scrollable list above the composer. Each can be
 cancelled independently without changing the local draft; only claimed inputs enter the transcript.
-Archive/discard marks have view/restore actions and do not share copy provenance or execution
-parentage. File/shell effects are unaffected by conversation copying.
+Archiving hides sessions from navigation; settings can unarchive or permanently delete them.
+Deleting a session also deletes its Agent children. File/shell effects are unaffected by conversation copying.
 
 See [PROTOCOL.md](../PROTOCOL.md) for the wire contract and
 [DESIGN.md](../DESIGN.md) for ownership, transactions and copying rules.
@@ -163,6 +165,7 @@ export ASH_WEB_TEST_PROJECT=/tmp/ash-browser-EXAMPLE/workspace
 npm --prefix web run test:browser
 npm --prefix web run test:images
 npm --prefix web run test:session
+npm --prefix web run test:reconnect
 npm --prefix web run test:stability
 npm --prefix web run test:queue
 npm --prefix web run test:ui
@@ -170,6 +173,7 @@ npm --prefix web run test:render
 npm --prefix web run test:tools
 npm --prefix web run test:panels
 npm --prefix web run test:workspace
+npm --prefix web run test:terminal
 npm --prefix web run test:settings
 npm --prefix web run test:fonts
 npm --prefix web run test:theme
@@ -178,9 +182,10 @@ npm --prefix web run test:theme
 `test:browser` verifies durable drafts, two real clients, repeated identical text, withdraw,
 stop/reload/resume, Fork/restart and source preservation. `test:session` verifies durable request
 identity before transmission, a committed send with its response lost across page reload, Copy UI,
-archive/discard restoration, failed-input draft refill and bound Agent reconnect. Rust tests cover
+archiving/deletion, failed-input draft refill and bound Agent reconnect. Rust tests cover
 full state beyond previous cutoffs and transactional copying; see N01–N12 in todo.md.
 `test:images` covers upload/paste/drop, image-only messages, draft recovery, editing and regeneration.
+`test:reconnect` withdraws queued input through another client while offline and verifies snapshot recovery preserves the transcript, selection and draft.
 Render/theme/font tests intercept the current WebSocket DTO, without REST/SSE emulation.
 Workspace/settings tests keep real resource APIs, Git and PTY IO. Run settings last or on a separate
 fixture: it deliberately changes the model catalog. Screenshots go into ignored `tmp/`.

@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { waitForApp, setTheme, mockConversation, rpcCall } from './test-helpers.js';
+import { waitForApp, setTheme, mockConversation, rpcCall, trackTerminalOutput } from './test-helpers.js';
 
 const directory = process.env.ASH_WEB_TEST_PROJECT;
 assert.ok(directory?.startsWith('/tmp/'), 'Use an isolated browser fixture project');
@@ -21,6 +21,7 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 960 
 const fixtureProject = await rpcCall(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092', 'project/create', {directory});
 await context.addInitScript(id => { if (window.top === window) localStorage.setItem('ash.last-project', id); }, fixtureProject.id);
 const page = await context.newPage();
+await trackTerminalOutput(page);
 const errors = []; page.on('pageerror', error => errors.push(error.message));
 const tab = name => page.getByRole('tab', { name, exact: true });
 const source = () => page.locator('.source-view:visible');
@@ -60,8 +61,21 @@ const checkDiffHeader = async () => {
     return tops.length > 0 && tops.every(top => Math.abs(top - tops[0]) <= 1);
   }), 'Diff actions remain on one line at every pane width');
 };
-const terminalText = () => page.locator('.terminal-host:visible').innerText();
+const terminalText = () => page.locator('.terminal-host:visible').evaluate(host => window.terminalOutput.get(host) || '');
 const until = fn => page.waitForFunction(fn);
+const checkTerminalLayout = () => until(() => {
+  const host = document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host');
+  const screen = host?.querySelector('.xterm-screen');
+  const viewport = host?.querySelector('.xterm-viewport');
+  if (!screen || !viewport) return false;
+  const bounds = screen.getBoundingClientRect(), visible = viewport.getBoundingClientRect();
+  const dock = host.closest('.terminal-dock').getBoundingClientRect();
+  return bounds.width > 0 && bounds.height > 0 &&
+    bounds.left >= visible.left && bounds.right <= visible.right + 1 &&
+    bounds.top >= visible.top && bounds.bottom <= visible.bottom + 1 &&
+    bounds.right <= dock.right && bounds.bottom <= dock.bottom &&
+    dock.right <= innerWidth && dock.bottom <= innerHeight;
+});
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'); await waitForApp(page);
   await page.locator('#message-input').waitFor({ state: 'visible' });
@@ -207,27 +221,29 @@ try {
   await tab('信息').click();
   await page.keyboard.press('Control+Backquote');
   await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status === 'connected');
+  await checkTerminalLayout();
   assert.equal(await page.locator('.terminal-pane .resource-toolbar, .terminal-status').count(), 0, 'Terminal has no duplicate status/action toolbar');
   assert.ok(await page.locator('.terminal-dock-heading').evaluate(node => node.clientHeight <= 38));
   const input = page.locator('.xterm-helper-textarea:visible');
   assert.ok(await input.evaluate(node => node === document.activeElement), 'Opening a terminal focuses input');
   await input.focus(); await page.keyboard.type("export ASH_PREVIEW_KEEPALIVE=kept; printf '\\nASH_TERM_READY\\n'; pwd"); await page.keyboard.press('Enter');
-  await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText.includes('ASH_TERM_READY'));
+  await until(() => (window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '').includes('ASH_TERM_READY'));
   await page.keyboard.press('Control+j'); await page.locator('.terminal-dock').waitFor({ state: 'hidden' });
   assert.ok(await page.locator('#message-input').evaluate(node => node === document.activeElement), 'Hiding returns focus to the composer');
   await page.keyboard.press('Control+Backquote'); await page.locator('.terminal-dock').waitFor({ state: 'visible' });
+  await checkTerminalLayout();
   assert.ok(await input.evaluate(node => node === document.activeElement), 'Restoring focuses the retained terminal');
   await input.focus(); await page.keyboard.type("printf '\\nKEEP_%s\\n' \"$ASH_PREVIEW_KEEPALIVE\""); await page.keyboard.press('Enter');
-  await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText.includes('KEEP_kept'));
+  await until(() => (window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '').includes('KEEP_kept'));
   await input.focus(); await page.keyboard.type('sleep 60'); await page.keyboard.press('Enter'); await page.keyboard.press('Control+c');
   await page.keyboard.type("printf '\\nINTERRUPTED_OK\\n'"); await page.keyboard.press('Enter');
-  await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText.includes('INTERRUPTED_OK'));
+  await until(() => (window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '').includes('INTERRUPTED_OK'));
   await page.keyboard.press('Control+Shift+Backquote');
   await tab('终端 2').waitFor(); await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status === 'connected');
   await input.focus(); await page.keyboard.type("printf '\\nSECOND_TERMINAL=%s\\n' \"$ASH_PREVIEW_KEEPALIVE\""); await page.keyboard.press('Enter');
-  await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText.includes('SECOND_TERMINAL='));
+  await until(() => (window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '').includes('SECOND_TERMINAL='));
   await tab('终端 1').click(); await input.focus(); await page.keyboard.type("printf '\\nORIGINAL_%s\\n' \"$ASH_PREVIEW_KEEPALIVE\""); await page.keyboard.press('Enter');
-  await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText.includes('ORIGINAL_kept'));
+  await until(() => (window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '').includes('ORIGINAL_kept'));
   await page.getByRole('button', { name: '关闭 终端 2', exact: true }).click(); assert.equal(await tab('终端 2').count(), 0);
   await page.keyboard.press('Control+Alt+t'); await tab('终端 3').waitFor();
   await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status === 'connected');
@@ -238,14 +254,16 @@ try {
   const heightBefore = Number(await vertical.getAttribute('aria-valuenow')), handle = await vertical.boundingBox();
   await page.mouse.move(handle.x + 120, handle.y + 4); await page.mouse.down(); await page.mouse.move(handle.x + 120, handle.y - 66, { steps: 10 }); await page.mouse.up();
   assert.equal(Number(await vertical.getAttribute('aria-valuenow')), heightBefore + 70);
+  await checkTerminalLayout();
   assert.ok(await page.locator('#conversation').evaluate(node => node.clientHeight >= 70));
   await page.keyboard.press('Control+b'); assert.equal(await page.locator('.left-rail').isVisible(), false); await page.keyboard.press('Control+b');
   await page.keyboard.press('Control+Alt+b'); assert.equal(await page.locator('.right-rail').isVisible(), false); await page.keyboard.press('Control+Alt+b');
   await setTheme(page, 'dark');
+  await checkTerminalLayout();
   await page.screenshot({ path: '../tmp/ui-review/workspace-terminal-dark.png' });
   await right.focus(); await page.keyboard.press('ArrowLeft');
   await input.focus(); await page.keyboard.type("printf '\\nSIZE='; stty size"); await page.keyboard.press('Enter');
-  await until(() => /SIZE=\d+ \d+/.test(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText));
+  await until(() => /SIZE=\d+ \d+/.test((window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '')));
   assert.ok((await terminalText()).includes(directory));
   await page.keyboard.press('Control+Alt+t'); await tab('终端 4').waitFor();
   await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status === 'connected');
@@ -256,7 +274,7 @@ try {
   await page.keyboard.press('Control+Alt+t'); await tab('终端 5').waitFor();
   await until(() => document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status === 'connected');
   await input.focus(); await page.keyboard.type("printf '\\nBACKGROUND_EXIT_READY\\n'; sleep 1; exit"); await page.keyboard.press('Enter');
-  await until(() => /\nBACKGROUND_EXIT_READY\n/.test(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host').innerText));
+  await until(() => /\r?\nBACKGROUND_EXIT_READY\r?\n/.test((window.terminalOutput.get(document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host')) || '')));
   await page.locator('#message-input').focus();
   await tab('终端 5').waitFor({ state: 'detached' });
   assert.equal(await tab('终端 1').getAttribute('aria-selected'), 'true');
@@ -271,6 +289,7 @@ try {
   for (const width of [375, 320, 1024]) {
     await page.setViewportSize({ width, height: 812 });
     await page.keyboard.press('Control+Backquote');
+    await checkTerminalLayout();
     assert.equal(await page.evaluate(() => { const box = document.querySelector('.terminal-dock').getBoundingClientRect(); return box.bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth && document.querySelector('#conversation').clientHeight >= 70; }), true, 'Bottom terminal fits a narrow viewport');
     await page.getByRole('button', { name: '隐藏终端面板', exact: true }).click();
     await page.locator('#toggle-agents').click(); await page.locator('.drawer-agents').waitFor();
@@ -280,6 +299,7 @@ try {
   }
   await page.setViewportSize({ width: 812, height: 375 });
   await page.keyboard.press('Control+Backquote');
+  await checkTerminalLayout();
   assert.equal(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth && document.querySelector('#composer').getBoundingClientRect().bottom <= innerHeight), true, 'Landscape retains the composer and terminal');
   await page.getByRole('button', { name: '关闭 终端 6', exact: true }).click();
   assert.equal(await page.locator('.terminal-dock').count(), 0, 'Closing the last terminal removes the panel');

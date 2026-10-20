@@ -1,6 +1,8 @@
 use crate::storage::Store;
 use ash_agent::engine::{Compaction, Context};
-use ash_core::{AshError, Content, Delivery, Input, Message, MessageId, ModelContext, Role};
+use ash_core::{
+    AshError, Content, Delivery, Input, Message, MessageId, MessageState, ModelContext, Role,
+};
 use std::sync::Arc;
 
 /// Only the selected parent path contributes to a request. Queued input is separate.
@@ -18,7 +20,7 @@ pub(crate) async fn load(
     let inputs = messages
         .iter()
         .enumerate()
-        .filter_map(|(i, m)| (m.role == Role::User).then_some(i))
+        .filter_map(|(i, m)| (m.role() == Role::User).then_some(i))
         .collect::<Vec<_>>();
     let keep = if current.is_some() {
         inputs.len().saturating_sub(2)
@@ -40,11 +42,10 @@ pub(crate) async fn load(
     let compaction = messages[..split]
         .iter()
         .rev()
-        .find(|m| m.execution.is_some())
+        .find(|m| m.execution().is_some())
         .map(|m| Compaction {
             covered_through: m.id,
             prefix: prefix(),
-            retained: projection(&messages[split..]),
         });
     Ok(Context {
         model: model_context,
@@ -63,37 +64,39 @@ fn projection(
     let mut output = Vec::new();
     let mut owner = None;
     for message in messages {
-        if message.role == Role::User {
-            if let Some(previous) = input.take() {
-                result.push(previous, std::mem::take(&mut output));
-            }
-            let mut next = message.input_content();
-            if let Some(source) = &message.source {
-                next.content.insert(
-                    0,
-                    Content::Text(format!(
-                        "<agent_message session_id=\"{}\" message_id=\"{}\">",
-                        source.session_id, source.message_id
-                    )),
-                );
-                next.content.push(Content::Text("</agent_message>".into()));
-            }
-            input = Some(next);
-            owner = if let Some(Delivery::Claimed { by }) = message.queue {
-                Some(by)
-            } else {
-                None
-            };
-        } else {
-            for part in &message.parts {
-                if let ash_core::PartBody::Summary { text, .. } = &part.body {
-                    result = result.with_summary(text.clone());
-                } else {
-                    output.extend(
-                        part.model_items(route, protocol, model)
-                            .into_iter()
-                            .map(Arc::new),
+        match &message.state {
+            MessageState::User { delivery, .. } => {
+                if let Some(previous) = input.take() {
+                    result.push(previous, std::mem::take(&mut output));
+                }
+                let mut next = message.input_content();
+                if let Some(source) = &message.source {
+                    next.content.insert(
+                        0,
+                        Content::Text(format!(
+                            "<agent_message session_id=\"{}\" message_id=\"{}\">",
+                            source.session_id, source.message_id
+                        )),
                     );
+                    next.content.push(Content::Text("</agent_message>".into()));
+                }
+                input = Some(next);
+                owner = match delivery {
+                    Delivery::Claimed { by } => Some(*by),
+                    _ => None,
+                };
+            }
+            MessageState::Assistant { .. } | MessageState::Compaction { .. } => {
+                for part in &message.parts {
+                    if let ash_core::PartBody::Summary { text, .. } = &part.body {
+                        result = result.with_summary(text.clone());
+                    } else {
+                        output.extend(
+                            part.model_items(route, protocol, model)
+                                .into_iter()
+                                .map(Arc::new),
+                        );
+                    }
                 }
             }
         }

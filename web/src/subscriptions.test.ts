@@ -34,7 +34,7 @@ describe('shared observation ownership', () => {
     const seen: string[] = [];
     owner.change = () => seen.push('stale');
     owner.reset();
-    client.subscribe = async (scope, install, change) => {
+    client.subscribe = async (scope) => {
       expect(scope.kind).toBe('project');
       owner.forgetSession('agent');
       return 'restored-project';

@@ -151,7 +151,7 @@ export function CommandPalette() {
             id: `session:${row.id}`,
             label: row.title || '新会话',
             detail: `切换会话 · ${projectName(project)}`,
-            disabled: ui.navigationBusy || !!project.error,
+            disabled: ui.navigationBusy,
             run: () => void actions.navigate(project, row.id),
           })),
       ),

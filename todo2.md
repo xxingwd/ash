@@ -19,15 +19,17 @@
         session_id: SessionId,
         branch_id: BranchId,                // 创建/入队所属分支，不代表公共前缀独占
         parent_id: Option<MessageId>,       // 历史前驱，领取时确定后不可修改
-        role: Role,                         // user | assistant | system
-        kind: MessageKind,                  // normal | compaction
         parts: Vec<Part>,
-        queue_order: Option<QueueOrder>,   // user Message 固定的入队序号
-        queue: Option<Delivery>,            // 仅 user Message 使用
-        execution: Option<Execution>,      // assistant / compaction 使用
+        state: MessageState,               // 角色决定可携带的投递或执行事实
         reply_to: Option<MessageRef>,
         source: Option<MessageRef>,
         created_at: Timestamp,
+    }
+
+    enum MessageState {
+        User { order: QueueOrder, delivery: Delivery },
+        Assistant { execution: MessageExecution },
+        Compaction { execution: MessageExecution },
     }
 
     enum Delivery {
@@ -62,12 +64,13 @@
     struct Part {
         id: PartId,
         body: PartBody,
+        provider: Option<ProviderData>,     // 私有字段，不进入公开 DTO
     }
 
     enum PartBody {
         Text { text: String },
         Image { media_type: String, data: Bytes, alt: Option<String> },
-        Reasoning { text: String },
+        Reasoning { text: String, elapsed_seconds: u64 },
         Tool {
             call_id: ToolCallId,
             name: String,
@@ -84,11 +87,11 @@
 
 Execution 只有运行中和已结束两种形态；模型准备、请求、工具执行、提交和取消不是公开状态。MessageResult 只描述结束原因。Delivery 只描述用户输入的投递事实，不能与执行结果复用一个状态枚举。ToolProgress 仅表达工具 Part 的实际内容形态，不扩展为 Message 状态；ToolOutput 保留现有文本、图片附件、结构化 Agent 消息和控制结果，不能缩成只剩显示文本。
 
-queue 和 execution 都是可选字段，但由角色和数据库约束保证合法组合：
+核心类型用 MessageState 保证角色与投递/执行的合法组合，role/kind 由变体推导。公开 DTO 和数据库继续使用原来的平铺字段；数据库约束、跨消息引用及状态转换校验仍保留：
 
 - user Message 必须有 queue 和不可变 queue_order，不能有 execution；Claimed、Consumed、Withdrawn 后仍保留原 queue_order。
 - assistant Message 必须有 execution，不能有 queue。
-- system Message 只用于摘要或压缩，可有 execution。
+- system Message 只用于压缩，必须有 execution。
 - Claimed.by 必须指向同一 Session 中 reply_to 指向该 user 的 assistant Message。
 - Finished 的时间单调不早于 started_at，usage 只能增加。
 
@@ -108,6 +111,9 @@ queue 和 execution 都是可选字段，但由角色和数据库约束保证合
         Enabled,
         Paused,
     }
+
+以上是调度语义草图；当前 Runtime 的 Scheduler 集中维护按 SessionId 保存的 enabled 集合、轮转队列和唤醒标记，
+只调度当前选中分支，没有单独的 BranchQueue / QueueMode 类型，也不持久化启用状态。
 
 持久事实仍在 Message 上：
 
@@ -136,7 +142,7 @@ Failed 和 Interrupted 后暂停所属分支的 Queue，保留后面的输入，
 
 取消和暂停必须是两个不同的命令：
 
-- session/cancel { message_id } 只取消这个活动 assistant Message。所属分支 QueueMode 不变，执行结束后自动 wake(branch_id)，所以同一分支后面的 queued Message 会继续执行。
+- session/cancel { session_id, message_id } 只取消这个活动 assistant Message。所属分支 QueueMode 不变，执行结束后自动 wake(branch_id)，所以同一分支后面的 queued Message 会继续执行。
 - session/stop { root_id } 暂停 root 及子 Session 的 Queue，取消活动执行但保留所有 queued Message。stop 完成后，session/resume 或新的有效提交才可以重新启用；stop 正在收尾时拒绝新提交。
 
 此前 Web 的取消按钮误用 session/stop，导致“两条消息，取消第一条后第二条不触发”；当前已改为 session/cancel。重构保留这个修复。暂停整个 Agent 树的操作继续使用 session/stop。回归测试覆盖：取消第一条后第二条自动领取；stop 后第二条保持排队；resume 后第二条领取；失败后第二条保持排队。
@@ -195,11 +201,10 @@ Running Message 可以同时有已确认前缀和临时尾部；不能由 Runnin
     struct Usage {
         input_tokens: u64,
         output_tokens: u64,
-        reasoning_tokens: Option<u64>,
-        generation_ms: Option<u64>,
+        generation_ms: u64,
     }
 
-started_at 和 finished_at 用于完整执行耗时；generation_ms 只表示 Provider 报告的生成耗时，不能混成同一个字段。tool_calls 等计数由 Parts 派生，不重复持久化。
+started_at 和 finished_at 用于完整执行耗时；input_tokens / output_tokens 来自 Provider。generation_ms 保留当前公开字段，表示本地从首次输出到响应结束的累计毫秒数，包含重试和压缩调用；0 表示没有计时输出或不足 1 ms，不是 Provider 报告的耗时。reasoning_tokens 尚不支持，后续如增加，需同时覆盖适配器、存储和 DTO。tool_calls 等计数由 Parts 派生，不重复持久化。
 
 前端直接遍历：
 
@@ -233,7 +238,7 @@ Agent 不再引用 Turn 或 Entry：
 - Agent 输入的 source 是 MessageRef { session_id, message_id, part_id }。
 - wait_agent 的 reservation 使用接收方 assistant message_id。
 - 被消费的 Agent user Message 进入 Delivery::Consumed { by: MessageRef }。
-- 上下文标记改为 source_message、source_part 和 tool_call_id。
+- 模型输入使用 `<agent_message session_id="…" message_id="…">` 包裹来源内容；Part 与工具调用身份保存在结构化 MessageRef 和 Tool Part 中。
 - 权限仍由 Session 的 parent/child 关系决定，不能从 MessageId 推导。
 
 发送、回复、等待、取消、失败、消费和冷会话唤醒的行为不变。跨 Session 的 MessageRef 是历史引用；来源 Session 删除后仍能展示引用 ID，不能因外键级联而破坏目标会话。
@@ -318,7 +323,7 @@ position 只用于数据库恢复数组顺序，不进入核心 Part 或公开 D
 - message_parts(message_id, position)：批量装配顺序 Parts；kind='summary' 的部分索引支持摘要定位。
 - messages(session_id) WHERE execution_kind='running' 唯一：跨分支仍限制同 Session 一个活动执行。
 
-读取路径用 WITH RECURSIVE 从 Branch.head 沿主键/parent 回溯，结束于根或指定已知祖先；只能访问选中路径。普通页面重连完整恢复当前路径需要 O(当前路径长度+实际内容量)，与未选中分支数无关。浏览历史窗口可以从已知锚点向父节点继续读取；不使用 OFFSET 扫描，不强制每次从最远祖先遍历全树。完整订阅数据仍保留，DOM 窗口不等于服务端丢弃历史。
+读取路径用 WITH RECURSIVE 从 Branch.head 沿主键/parent 回溯；只能访问选中路径。普通页面重连完整恢复当前路径需要 O(当前路径长度+实际内容量)，与未选中分支数无关。当前 RPC 返回完整路径，前端只做 DOM 窗口；按已知锚点继续读取的 history_window 仅用于内部测试，不是已公开的分页能力。不使用 OFFSET 扫描，完整订阅数据仍保留，DOM 窗口不等于服务端丢弃历史。
 
 祖先定位先用 Session 归属和 depth 排除不可能目标，再从 head 回溯到目标 depth 验证，复杂度与两点距离有关；不能只比较 depth 就认定祖先。模型上下文从 head 回溯，在最近有效 Summary 的覆盖边界停止；不读取别的分支，也不加载摘要前的图片或工具正文。先批量拿路径 headers，再批量拿所需 Parts，禁止按消息逐条发 SQL 造成 N+1。
 
@@ -347,12 +352,12 @@ Runtime 只维护：
 
 取消只触发 token；当前模型或工具退出后统一写入 Finished { result: Cancelled }，然后唤醒同一 BranchQueue。stop 禁止新的领取并取消现有执行，resume 重新启用调度；Pending user Message 不丢失。cancel 和 stop 不能共用前端入口或后端命令。
 
-Snapshot 返回选中分支的完整路径 messages、分支游标和当前队列；消息 Change 只保留 message_upsert 和 message_delete，不设计 Part delta 协议。message_upsert 携带该 Message 的完整当前状态，流式期间按现有批处理节奏合并发布；无需重发整个会话。已存在的项目、Session 元数据与删除通知继续保留。完整 Snapshot 永远可以恢复客户端，不依赖之前收到的流式事件，也不改变服务端调度状态。
+Snapshot 返回选中分支的完整路径 messages、分支游标和当前队列；消息 Change 使用 message_upsert，不设计 Part delta 协议。message_upsert 携带该 Message 的完整当前状态，流式期间按现有批处理节奏合并发布；无需重发整个会话。客户端安装 Session Snapshot 时清理所选分支中已缺失的 queued 输入。已存在的项目、Session 元数据与删除通知继续保留。完整 Snapshot 可以恢复客户端，不依赖之前收到的流式事件，也不改变服务端调度状态。
 
 请求边界同步改为：
 
-- session/send { branch_id, message_id, parts, in_reply_to }
-- session/cancel { message_id }
+- session/send { branch_id, message_id, input, in_reply_to }
+- session/cancel { session_id, message_id }
 - fork { session_id, branch_id, after_message_id, expected_revision }
 - regenerate { assistant_message_id, branch_id, input_message_id, expected_revision }
 - edit { user_message_id, branch_id, expected_revision }：分叉并返回原输入，恢复草稿

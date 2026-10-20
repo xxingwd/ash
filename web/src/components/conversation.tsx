@@ -1,7 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'solid-js';
 import { Button } from '@kobalte/core/button';
 import { conversation, facts, ui, header } from '../store';
-import { mutateSession } from '../controller';
 import { inputText, inputOf, messageText } from '../state';
 import { actions } from '../actions';
 import { readGroups, toolOf } from '../tool-display';
@@ -57,12 +56,6 @@ export function Conversation() {
       setExpanding(false);
     });
   };
-  const readBoundaries = createMemo((previous?: { session: string | null; ids: Set<string> }) => {
-    const ids = new Set(previous?.session === ui.session ? previous.ids : []);
-    const first = entries()[0];
-    if (first) ids.add(first);
-    return { session: ui.session, ids };
-  });
   const reads = createMemo(() => {
     conversation.version();
     return readGroups(
@@ -70,7 +63,6 @@ export function Conversation() {
         const entry = facts.messages.get(id);
         return entry ? [entry] : [];
       }),
-      readBoundaries().ids,
     );
   });
   const active = () => {
@@ -276,12 +268,6 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
   };
   const text = () => messageText(props.message);
   const ids = createMemo(() => props.message.parts.map((p) => p.id));
-  const recall = async () => {
-    if (props.message.queue?.kind === 'queued') {
-      if (await mutateSession('session/withdraw', { message_id: props.message.id }))
-        actions.restoreInput(inputOf(props.message));
-    } else await actions.branch('edit', props.message.id);
-  };
   const resultLabel = () => {
     const r = result();
     return r?.kind === 'failed'
@@ -301,7 +287,6 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
       class="conversation-entry"
       data-kind={props.message.role === 'user' ? 'input' : 'output'}
       data-message={props.message.id}
-      data-entry={props.message.id}
       id={`message-${props.message.id}`}
       aria-busy={running()}
     >
@@ -392,7 +377,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                     aria-label="撤回输入"
                     title="撤回编辑"
                     disabled={busy()}
-                    onClick={recall}
+                    onClick={() => actions.branch('edit', props.message.id)}
                   >
                     <Icon name="undo" />
                   </Button>

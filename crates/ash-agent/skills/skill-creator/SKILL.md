@@ -31,10 +31,7 @@ Give concrete instructions, expected inputs, steps, and the checks that establis
 
 Both `name` and `description` are required. Write a nonempty description within 1024 characters that explains when to use the skill. Only the name and description are disclosed before activation; keep the body focused on reusable instructions rather than a transcript of the current task. Skill instructions remain subordinate to direct user instructions.
 
-Ash supports two optional extensions:
-
-- `tools`: a YAML list such as `tools: [read, bash]`. It adds registered tools to the session's existing tools; it does not restrict tools or create new implementations. Omit it when no additions are needed. Unknown tools fail activation.
-- `model`: a model ID used only when the skill is explicitly selected with `--skill` at CLI startup. Loading a skill during a conversation does not change the model. Omit it unless a model override was requested.
+Ash supports an optional `tools` extension: a YAML list such as `tools: [read, bash]`. It adds registered tools to the session's existing tools; it does not restrict tools or create new implementations. Omit it when no additions are needed. Unknown tools fail activation. Choose models through the session settings or CLI `--model`.
 
 Add `references/`, `scripts/`, or `assets/` only when the workflow needs them. Refer to resources relative to the skill's own directory. Loading a disk skill reports its base directory and at most 10 sampled resource paths; resource contents are read separately when needed. Avoid embedding secrets, machine-specific paths, or unnecessary copies of other documentation.
 

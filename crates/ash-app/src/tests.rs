@@ -71,6 +71,30 @@ async fn root(app: &App, path: &std::path::Path) -> SessionId {
     id
 }
 #[tokio::test]
+async fn invalid_extensions_are_rejected_before_runtime_starts_mcp_or_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(false);
+    let app = open(dir.path(), fake.clone()).await;
+    let id = root(&app, dir.path()).await;
+    std::fs::write(
+        dir.path().join("extensions.json"),
+        r#"{"mcp_servers":[{"name":"duplicate","command":"ash-must-not-start","args":[]},{"name":"duplicate","command":"ash-must-not-start","args":[]}]}"#,
+    )
+    .unwrap();
+    send(&app, id, MessageId::new(), "check extensions".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let result = app.session(id).await.unwrap().last_result;
+    assert!(
+        matches!(&result, Some(MessageResult::Failed(error)) if error.contains("MCP 名称不能重复")),
+        "unexpected execution result: {result:?}"
+    );
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn renaming_a_session_persists_its_display_title_without_interrupting_work() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(true);
@@ -185,7 +209,7 @@ async fn durable_enqueue_executes_without_polling_and_identity_deduplicates() {
     app.drain(id).await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        app.message(input).await.unwrap().queue,
+        app.message(input).await.unwrap().delivery(),
         Some(Delivery::Claimed { .. })
     ));
     let view = app.session(id).await.unwrap();
@@ -206,7 +230,7 @@ async fn durable_enqueue_executes_without_polling_and_identity_deduplicates() {
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn cancelling_active_turn_wakes_the_next_queued_input() {
+async fn cancelling_active_execution_wakes_the_next_queued_input() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
@@ -289,7 +313,7 @@ async fn editing_forks_before_input_without_copying_or_mutating_the_source() {
     assert!(changed.snapshot.messages.is_empty());
     assert_eq!(changed.draft.unwrap().text(), "question");
     assert!(matches!(
-        app.message(input).await.unwrap().queue,
+        app.message(input).await.unwrap().delivery(),
         Some(Delivery::Claimed { .. })
     ));
     app.send(branch, MessageId::new(), "new question".into(), None)
@@ -336,7 +360,7 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
             change,
         } = observer.recv().await.unwrap()
         {
-            if matches!(change.as_ref(), Change::MessageUpsert { message } if message.execution.is_some() && !message.is_running())
+            if matches!(change.as_ref(), Change::MessageUpsert { message } if message.execution().is_some() && !message.is_running())
             {
                 assert_eq!(registrations, vec![1, 2]);
                 ended = true;
@@ -767,7 +791,7 @@ async fn child_wait_consumes_durable_replies_in_the_confirmed_tool_output() {
     assert_eq!(communication.len(), 4);
     assert!(communication
         .iter()
-        .any(|m| matches!(m.queue, Some(Delivery::Consumed { .. }))));
+        .any(|m| matches!(m.delivery(), Some(Delivery::Consumed { .. }))));
     assert_eq!(app.session(id).await.unwrap().queued, 0);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 7);
     let sessions = app.sessions(None, Some(id)).await.unwrap();
@@ -924,7 +948,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     stored_response(&store, id, "latest").await;
     let branch = store.session(id).await.unwrap().selected_branch_id;
     summary(&store, branch, first.id, "first summary").await;
-    let context = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let mut context = crate::context::load(&store, branch, None, "p/m", "openai", "m")
         .await
         .unwrap();
     assert_eq!(context.model.summary(), Some("first summary"));
@@ -940,7 +964,11 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     let plan = context.compaction.unwrap();
     assert_eq!(plan.covered_through, retained.id);
     assert_eq!(plan.prefix.summary(), Some("first summary"));
-    assert_eq!(plan.retained.history()[0].0.text(), "latest");
+    context
+        .model
+        .compact(plan.prefix.history().len(), "second summary".into())
+        .unwrap();
+    assert_eq!(context.model.history()[0].0.text(), "latest");
     summary(&store, branch, plan.covered_through, "second summary").await;
     assert_eq!(
         crate::context::load(&store, branch, None, "p/m", "openai", "m")
@@ -1203,7 +1231,13 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         },
     });
     let received = MessageId::new();
-    let input: ash_core::Input = "message".into();
+    let image = ash_core::Content::Image {
+        media_type: "image/png".into(),
+        data: vec![255; 2 * 1024 * 1024].into(),
+    };
+    let input = ash_core::Input {
+        content: vec![image.clone()],
+    };
     store
         .send(
             branch,
@@ -1219,10 +1253,11 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
             input: serde_json::json!({"literal":trigger.to_string()}),
             result: Ok(ToolOutput {
                 text: trigger.to_string(),
+                attachments: vec![image.clone()],
                 messages: vec![ReceivedInput {
                     message_id: received,
                     session_id: source,
-                    input,
+                    input: input.clone(),
                 }],
                 ..Default::default()
             }),
@@ -1241,6 +1276,12 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         .finish(assistant.id, MessageResult::Yielded, Usage::default())
         .await
         .unwrap();
+    store.close().await.unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let restored = store.message(assistant.id).await.unwrap();
+    let restored_output = restored.parts[0].tool_call().unwrap().result.unwrap();
+    assert_eq!(restored_output.attachments, vec![image.clone()]);
+    assert_eq!(restored_output.messages[0].input, input);
     let destination = SessionId::new();
     store.copy_session(source, destination).await.unwrap();
     let copied_branch = store.session(destination).await.unwrap().selected_branch_id;
@@ -1255,12 +1296,14 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         history[0].id
     );
     assert!(
-        matches!(&received.queue,Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==Some(output.parts[0].id))
+        matches!(&received.delivery(),Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==Some(output.parts[0].id))
     );
     let call = output.parts[0].tool_call().unwrap();
     assert_eq!(call.arguments["literal"], trigger.to_string());
     let result = call.result.unwrap();
     assert_eq!(result.text, trigger.to_string());
+    assert_eq!(result.attachments, vec![image]);
+    assert_eq!(result.messages[0].input, input);
     assert_eq!(result.messages[0].message_id, received.id);
     assert_eq!(result.messages[0].session_id, destination);
     store.close().await.unwrap();
@@ -1302,7 +1345,7 @@ async fn copied_pending_is_idle_and_marks_restore_without_running_it() {
 }
 
 #[tokio::test]
-async fn saving_models_updates_the_live_catalog_and_preserves_an_active_turn() {
+async fn saving_models_updates_the_live_catalog_and_preserves_an_active_execution() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(true);
     let app = open(dir.path(), fake.clone()).await;
@@ -1763,5 +1806,142 @@ async fn image_inputs_use_binary_payload_budget_and_reject_oversized_content() {
         app.message(oversized).await,
         Err(AshError::App(AppError::NotFound))
     ));
+    let unsupported = MessageId::new();
+    let input = ash_core::Input {
+        content: vec![ash_core::Content::Image {
+            media_type: "image/svg+xml".into(),
+            data: b"<svg/>".as_slice().into(),
+        }],
+    };
+    assert!(matches!(
+        send(&app, id, unsupported, input, None).await,
+        Err(AshError::Config(_))
+    ));
+    assert!(matches!(
+        app.message(unsupported).await,
+        Err(AshError::App(AppError::NotFound))
+    ));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_keeps_pending_regeneration_paused_after_cancellation_finishes() {
+    use std::{
+        pin::Pin,
+        sync::{Condvar, Mutex},
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct CleanupGate {
+        entered: Notify,
+        released: Mutex<bool>,
+        condition: Condvar,
+    }
+    impl CleanupGate {
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.condition.notify_all();
+        }
+    }
+    struct HeldStream(Arc<CleanupGate>);
+    impl futures::Stream for HeldStream {
+        type Item = Result<ModelEvent, ProtocolError>;
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+    impl Drop for HeldStream {
+        fn drop(&mut self) {
+            // Hold cancellation cleanup so Stop deterministically overlaps the branch operation.
+            self.0.entered.notify_one();
+            let released = self.0.released.lock().unwrap();
+            let _guard = self
+                .0
+                .condition
+                .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
+                .unwrap();
+        }
+    }
+    struct Model {
+        calls: AtomicUsize,
+        started: Notify,
+        gate: Arc<CleanupGate>,
+    }
+    impl ModelClient for Model {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::Text("answer".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]))),
+                1 => {
+                    self.started.notify_one();
+                    Ok(Box::pin(HeldStream(self.gate.clone())))
+                }
+                _ => Ok(Box::pin(futures::stream::pending())),
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(CleanupGate::default());
+    let fake = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        started: Notify::new(),
+        gate: gate.clone(),
+    });
+    let app = Arc::new(open(dir.path(), fake.clone()).await);
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "first".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let target = app
+        .read_session(id)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.role() == ash_core::Role::Assistant)
+        .unwrap()
+        .id;
+    send(&app, id, MessageId::new(), "second".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fake.started.notified())
+        .await
+        .expect("second model starts");
+    let revision = app.session(id).await.unwrap().session.revision;
+    let regenerated_input = MessageId::new();
+    let regenerate = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            app.regenerate(id, target, BranchId::new(), regenerated_input, revision)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let mut stop = Box::pin(app.stop(id));
+    assert!(futures::poll!(stop.as_mut()).is_pending());
+    // The FIFO control inbox makes this response proof that Stop has been handled.
+    let rejected = app.fork(id, BranchId::new(), None, revision).await;
+    gate.release();
+    assert!(matches!(rejected, Err(AshError::App(AppError::Busy))));
+    stop.await.unwrap();
+    regenerate.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), app.drain(id))
+        .await
+        .expect("Stop must leave regenerated work paused")
+        .unwrap();
+    let after = app.session(id).await.unwrap();
+    assert!(!after.dispatch_enabled);
+    assert!(after.active_message_id.is_none());
+    assert!(!after.stopping);
+    assert!(app.message(regenerated_input).await.unwrap().is_pending());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     app.shutdown().await.unwrap();
 }

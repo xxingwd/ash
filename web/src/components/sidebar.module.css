@@ -150,12 +150,6 @@
 :where(.root) :global(.empty-copy) {
   padding: 6px 10px;
 }
-:where(.root) :global(.project-error) {
-  padding: 6px;
-  color: var(--danger);
-  font-size: 0.75rem;
-  overflow-wrap: anywhere;
-}
 @media (max-width: 1050px), (pointer: coarse) {
   :where(.root) :global(.project-label),
   :where(.root) :global(.session-row),

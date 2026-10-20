@@ -14,7 +14,7 @@ const tokens = page => page.evaluate(() => Object.fromEntries(['--text', '--thin
 async function fixture(page) {
   await mockConversation(page, '主题验证\n\n```rust\nfn main() { println!("Ash"); }\n```', {
     thought: '## 检查主题\n\n**思考文字**比正文稍淡，仍然可以清晰阅读。',
-    tools: [{id: 'theme-tool', name: 'shell', arguments: {command: 'pwd', timeout: 30}, result: { kind: 'ok', text: 'src/main.rs\n执行完成', attachments: [], messages: [] }}],
+    tools: [{id: 'theme-tool', name: 'bash', arguments: {command: 'pwd', timeout: 30}, result: { kind: 'ok', text: 'src/main.rs\n执行完成', attachments: [], messages: [] }}],
   });
 }
 try {

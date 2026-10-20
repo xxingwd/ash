@@ -2,10 +2,7 @@ use crate::{AppConfig, ExtensionConfiguration, Session};
 use anyhow::{Context, Result};
 use ash_agent::{install_skills, Agent, PromptContext, Skill};
 use ash_core::AshError;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 pub fn canonical_working_dir(directory: PathBuf) -> Result<PathBuf> {
     let resolved = directory
@@ -79,12 +76,4 @@ pub(crate) fn configure(
         agent = skill.activate_tools(agent)?;
     }
     Ok(agent)
-}
-
-pub(crate) fn read_extensions(directory: &Path) -> Result<ExtensionConfiguration, AshError> {
-    match std::fs::read(directory.join("extensions.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| AshError::Config(e.to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ExtensionConfiguration::default()),
-        Err(e) => Err(e.into()),
-    }
 }

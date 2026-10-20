@@ -159,10 +159,6 @@ impl HttpAdapter {
 }
 
 impl ModelClient for HttpAdapter {
-    fn estimate_request_tokens(&self, req: ModelRequestRef<'_>) -> Option<usize> {
-        self.request(req).ok().map(|(_, tokens)| tokens)
-    }
-
     fn prepare(
         &self,
         req: ModelRequest,
@@ -653,8 +649,11 @@ mod http_tests {
                 },
             );
             assert_eq!(
-                adapter.estimate_request_tokens(request.view()),
-                adapter.estimate_request_tokens(test_support::request(displayed).view()),
+                adapter.prepare(request).unwrap().estimated_tokens(),
+                adapter
+                    .prepare(test_support::request(displayed))
+                    .unwrap()
+                    .estimated_tokens(),
             );
 
             let text_only = test_support::request(vec![Item::Text("answer".into())]);
@@ -673,8 +672,11 @@ mod http_tests {
                     Item::Text("answer".into()),
                 ]);
                 assert_eq!(
-                    adapter.estimate_request_tokens(request.view()),
-                    adapter.estimate_request_tokens(text_only.view()),
+                    adapter.prepare(request).unwrap().estimated_tokens(),
+                    adapter
+                        .prepare(text_only.clone())
+                        .unwrap()
+                        .estimated_tokens(),
                 );
             }
         }
@@ -693,8 +695,8 @@ mod http_tests {
         ];
         let request = test_support::request(items.clone());
         assert!(
-            adapter.estimate_request_tokens(request.view())
-                > adapter.estimate_request_tokens(plain.view())
+            adapter.prepare(request.clone()).unwrap().estimated_tokens()
+                > adapter.prepare(plain).unwrap().estimated_tokens()
         );
         let mut with_payload = items;
         with_payload.insert(
@@ -706,8 +708,11 @@ mod http_tests {
             }),
         );
         assert_eq!(
-            adapter.estimate_request_tokens(request.view()),
-            adapter.estimate_request_tokens(test_support::request(with_payload).view()),
+            adapter.prepare(request).unwrap().estimated_tokens(),
+            adapter
+                .prepare(test_support::request(with_payload))
+                .unwrap()
+                .estimated_tokens(),
         );
     }
 

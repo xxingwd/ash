@@ -569,7 +569,7 @@ impl Store {
         session: SessionId,
         action: crate::domain::BranchAction,
         revision: u64,
-    ) -> Result<bool> {
+    ) -> Result<crate::domain::BranchPreparation> {
         self.call(move |c| messages::prepare_branch(c, session, &action, revision))
             .await
     }

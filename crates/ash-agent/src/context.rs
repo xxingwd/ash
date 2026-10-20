@@ -7,11 +7,6 @@ const BYTES_PER_TOKEN: usize = 4;
 const MESSAGE_OVERHEAD: usize = 16;
 
 #[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(BYTES_PER_TOKEN)
-}
-
-#[must_use]
 pub fn estimate_request_tokens(
     system: Option<&str>,
     context: &ModelContext,
@@ -97,20 +92,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_estimate_rounds_up() {
-        assert_eq!(estimate_tokens(""), 0);
-        assert_eq!(estimate_tokens("1234"), 1);
-        assert_eq!(estimate_tokens("12345"), 2);
-    }
-
-    #[test]
     fn text_and_request_estimates_use_the_same_utf8_byte_units() {
         let input = "你好世界";
         let context = ModelContext::default().with_current(Input::user(input), Vec::new());
-        assert_eq!(estimate_tokens(input), 3);
         assert_eq!(
             estimate_request_tokens(None, &context, &[]),
-            estimate_tokens(input) + MESSAGE_OVERHEAD
+            3 + MESSAGE_OVERHEAD
         );
     }
 

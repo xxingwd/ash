@@ -109,17 +109,10 @@ pub type ModelStream =
 
 /// Provider-neutral streaming model interface used by the agent runtime.
 pub trait ModelClient: Send + Sync {
-    /// Estimate the outbound request after protocol translation, when available.
-    /// Clients without a protocol-specific estimate use the runtime's fallback.
-    fn estimate_request_tokens(&self, _request: ModelRequestRef<'_>) -> Option<usize> {
-        None
-    }
-
     /// Translate once before budget checks, retaining the payload for retries.
-    /// Custom clients may keep the default estimator and streaming behavior.
+    /// Clients without a wire payload use the runtime's fallback token estimate.
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
-        let estimated_tokens = self.estimate_request_tokens(request.view());
-        Ok(PreparedModelRequest::new(estimated_tokens, move || {
+        Ok(PreparedModelRequest::new(None, move || {
             self.stream(request.clone())
         }))
     }

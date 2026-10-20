@@ -1,0 +1,127 @@
+import { chromium } from 'playwright';
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { mockConversation, waitForApp, setTheme } from './test-helpers.js';
+
+const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
+const browser = await chromium.launch({
+  executablePath: process.env.ASH_WEB_BROWSER_PATH,
+  args: ['--no-sandbox', '--enable-unsafe-swiftshader'],
+});
+await mkdir('../tmp/ui-review', { recursive: true });
+const errors = [];
+
+async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor });
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  if (!webgl) await page.addInitScript(() => {
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      return type === 'webgl2' ? null : getContext.call(this, type, ...args);
+    };
+  });
+  await mockConversation(page, 'Terminal rendering fixture');
+  const connections = [];
+  await page.routeWebSocket('**/api/workspace/terminal?*', socket => {
+    const connection = { socket, sizes: [], input: '' };
+    connections.push(connection);
+    socket.onMessage(raw => {
+      if (typeof raw !== 'string') { connection.input += raw.toString(); return; }
+      const message = JSON.parse(raw);
+      if (message.type !== 'resize') return;
+      connection.sizes.push(message);
+      socket.send(Buffer.from(`\x1b[2J\x1b[HRETAINED_OUTPUT\x1b[${message.rows};1HBOTTOM_ROW`));
+    });
+  });
+  await page.goto(base);
+  await waitForApp(page);
+  await page.keyboard.press('Control+Backquote');
+  await page.locator(webgl ? '.xterm-screen canvas:not(.xterm-link-layer)' : '.xterm-rows').waitFor();
+  return { context, page, connections };
+}
+
+async function checkGeometry(page, connection) {
+  await page.waitForFunction(() => {
+    const host = document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host');
+    const screen = host?.querySelector('.xterm-screen');
+    if (!screen) return false;
+    const h = host.getBoundingClientRect(), s = screen.getBoundingClientRect();
+    const style = getComputedStyle(host.querySelector('.xterm'));
+    const left = s.left - h.left, right = h.right - s.right;
+    const top = s.top - h.top, bottom = h.bottom - s.bottom;
+    return s.width > 0 && s.height > 0 && Math.min(left, right, top, bottom) >= 3.9 &&
+      Math.abs(left - right) < 0.1 && Math.abs(top - bottom) < 0.1 &&
+      Math.abs(parseFloat(style.paddingTop) - top) < 0.1 &&
+      Math.abs(parseFloat(style.paddingLeft) - left) < 0.1 &&
+      h.bottom <= innerHeight && h.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth;
+  });
+  assert.ok(connection.sizes.length > 0, 'The PTY receives the fitted dimensions');
+  const size = connection.sizes.at(-1);
+  const layout = await page.locator('.terminal-host:visible').evaluate(host => {
+    const h = host.getBoundingClientRect(), s = host.querySelector('.xterm-screen').getBoundingClientRect();
+    return { width: h.width, height: h.height, screenWidth: s.width, screenHeight: s.height,
+      viewportBackground: getComputedStyle(host.querySelector('.xterm-viewport')).backgroundColor };
+  });
+  const cellWidth = layout.screenWidth / size.cols, cellHeight = layout.screenHeight / size.rows;
+  assert.ok(layout.width - layout.screenWidth < 8 + cellWidth + 1, 'No unused scrollbar gutter or whole column');
+  assert.ok(layout.height - layout.screenHeight < 8 + cellHeight + 1, 'No unused whole row');
+  assert.equal(layout.viewportBackground, 'rgba(0, 0, 0, 0)', 'The legacy viewport does not leave a black border');
+  return size;
+}
+
+try {
+  for (const deviceScaleFactor of [1, 1.25]) {
+    const { context, page, connections } = await openTerminal({ deviceScaleFactor });
+    const connection = connections[0];
+    const original = await page.locator('.terminal-host .xterm').elementHandle();
+    for (const viewport of [{width:1440,height:960}, {width:375,height:812}, {width:320,height:568}, {width:812,height:375}]) {
+      await page.setViewportSize(viewport);
+      await checkGeometry(page, connection);
+    }
+    await page.setViewportSize({width:1440,height:960});
+    const handle = page.getByRole('separator', {name:'调整终端高度'});
+    await handle.focus();
+    await page.keyboard.press('Home');
+    const initial = await checkGeometry(page, connection);
+    await page.keyboard.press('ArrowUp');
+    await checkGeometry(page, connection);
+    await page.keyboard.press('ArrowDown');
+    assert.deepEqual(await checkGeometry(page, connection), initial, 'Padding does not accumulate after resizing');
+    await setTheme(page, 'dark');
+    await checkGeometry(page, connection);
+    await page.screenshot({path:`../tmp/ui-review/terminal-webgl-dark-${deviceScaleFactor}.png`});
+    await setTheme(page, 'light');
+    await page.keyboard.press('Control+Backquote');
+    await page.locator('.terminal-dock').waitFor({state:'hidden'});
+    await page.keyboard.press('Control+Backquote');
+    await checkGeometry(page, connection);
+    assert.ok(await original.evaluate(node => node.isConnected && node === document.querySelector('.terminal-host .xterm')));
+    await page.keyboard.press('Control+Shift+Backquote');
+    await page.getByRole('tab', {name:'终端 2',exact:true}).waitFor();
+    await page.getByRole('tab', {name:'终端 1',exact:true}).click();
+    await checkGeometry(page, connection);
+    assert.equal(connections.length, 2, 'Switching and restoring terminals retains their connections');
+    await page.locator('.xterm-helper-textarea:visible').focus();
+    await page.keyboard.type('echo input');
+    assert.ok(connection.input.includes('echo input'), 'WebGL keeps PTY keyboard input working');
+    await page.evaluate(() => {
+      const canvas = document.querySelector('.terminal-dock-content:not([hidden]) .xterm-screen canvas:not(.xterm-link-layer)');
+      canvas.getContext('webgl2').getExtension('WEBGL_lose_context').loseContext();
+    });
+    await page.locator('.terminal-dock-content:not([hidden]) .xterm-rows').waitFor();
+    await page.waitForFunction(() => document.querySelector('.terminal-dock-content:not([hidden]) .xterm-rows').innerText.includes('BOTTOM_ROW'));
+    await checkGeometry(page, connection);
+    assert.ok(await original.evaluate(node => node.isConnected), 'Renderer fallback keeps the terminal instance');
+    await page.screenshot({path:`../tmp/ui-review/terminal-dom-fallback-${deviceScaleFactor}.png`});
+    await context.close();
+  }
+  const { context, page, connections } = await openTerminal({webgl:false});
+  await checkGeometry(page, connections[0]);
+  await page.waitForFunction(() => document.querySelector('.xterm-rows').innerText.includes('BOTTOM_ROW'));
+  await context.close();
+  assert.deepEqual(errors, []);
+  console.log('WebGL default, balanced cell padding, responsive bottom rows, resize stability, retained tabs/input and DOM fallbacks passed');
+} finally {
+  await browser.close();
+}

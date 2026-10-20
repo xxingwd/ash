@@ -17,8 +17,8 @@ pub use app::App;
 pub use config::AppConfig;
 pub use domain::*;
 pub use models::{
-    Config as ModelConfiguration, Model as ModelDefinition, ModelList, ModelOption, ModelSelection,
-    Models, Provider as ProviderDefinition,
+    Config as ModelConfiguration, Model as ModelDefinition, ModelList, ModelOption, Models,
+    Provider as ProviderDefinition,
 };
 pub use observation::{Observed, Observer};
 pub use project::canonical_working_dir;

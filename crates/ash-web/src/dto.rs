@@ -456,24 +456,24 @@ impl From<&core::Message> for Message {
             session_id: m.session_id.to_string(),
             branch_id: m.branch_id.to_string(),
             parent_id: m.parent_id.map(|id| id.to_string()),
-            role: match m.role {
+            role: match m.role() {
                 core::Role::User => Role::User,
                 core::Role::Assistant => Role::Assistant,
                 core::Role::System => Role::System,
             },
-            kind: match m.kind {
+            kind: match m.kind() {
                 core::MessageKind::Normal => MessageKind::Normal,
                 core::MessageKind::Compaction => MessageKind::Compaction,
             },
             parts: m.parts.iter().map(Into::into).collect(),
-            queue_order: m.queue_order.map(|o| o.0.to_string()),
-            queue: m.queue.as_ref().map(|q| match q {
+            queue_order: m.queue_order().map(|o| o.0.to_string()),
+            queue: m.delivery().map(|q| match q {
                 core::Delivery::Queued => Delivery::Queued,
                 core::Delivery::Claimed { by } => Delivery::Claimed { by: by.to_string() },
                 core::Delivery::Consumed { by } => Delivery::Consumed { by: by.into() },
                 core::Delivery::Withdrawn { at } => Delivery::Withdrawn { at: at.clone() },
             }),
-            execution: m.execution.as_ref().map(|e| match e {
+            execution: m.execution().map(|e| match e {
                 core::MessageExecution::Running { started_at, usage } => Execution::Running {
                     started_at: started_at.clone(),
                     usage: (*usage).into(),
@@ -539,28 +539,12 @@ impl From<&ash_app::BranchChange> for BranchChange {
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project {
-        project: Project,
-    },
-    Preferences {
-        model: String,
-    },
-    Session {
-        view: Box<Session>,
-    },
-    SessionDeleted {
-        session_id: String,
-    },
-    Branch {
-        branch: Branch,
-    },
-    MessageUpsert {
-        message: Box<Message>,
-    },
-    MessageDelete {
-        session_id: String,
-        message_id: String,
-    },
+    Project { project: Project },
+    Preferences { model: String },
+    Session { view: Box<Session> },
+    SessionDeleted { session_id: String },
+    Branch { branch: Branch },
+    MessageUpsert { message: Box<Message> },
 }
 impl From<&ash_app::Change> for Change {
     fn from(c: &ash_app::Change) -> Self {
@@ -582,13 +566,6 @@ impl From<&ash_app::Change> for Change {
             },
             ash_app::Change::MessageUpsert { message } => Self::MessageUpsert {
                 message: Box::new(message.as_ref().into()),
-            },
-            ash_app::Change::MessageDelete {
-                session_id,
-                message_id,
-            } => Self::MessageDelete {
-                session_id: session_id.to_string(),
-                message_id: message_id.to_string(),
             },
         }
     }

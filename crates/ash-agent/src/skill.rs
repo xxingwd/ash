@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use ash_core::{define_tool, with_tool_instructions, ModelId, Tool, ToolError, ToolOutput};
+use ash_core::{define_tool, with_tool_instructions, Tool, ToolError, ToolOutput};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tracing::warn;
@@ -27,7 +27,6 @@ struct SkillFrontmatter {
     name: String,
     description: String,
     tools: Option<Vec<String>>,
-    model: Option<ModelId>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +40,6 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub tools: Option<Vec<String>>,
-    pub model: Option<ModelId>,
     pub(crate) instructions: String,
     pub(crate) source: SkillSource,
 }
@@ -141,10 +139,27 @@ impl Skill {
         let (frontmatter, body) = parse_frontmatter(content)?;
         let metadata: SkillFrontmatter = serde_yaml::from_str(&frontmatter)
             .map_err(|e| ash_core::AshError::Config(format!("invalid skill frontmatter: {e}")))?;
-        if metadata.name.trim().is_empty() {
+        if metadata.name.is_empty()
+            || metadata.name.len() > 64
+            || !metadata.name.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            })
+        {
             return Err(ash_core::AshError::Config(
-                "skill name must not be empty".into(),
+                "skill name must be 1–64 lowercase ASCII letters or digits separated by single hyphens"
+                    .into(),
             ));
+        }
+        if let SkillSource::File(path) = &source {
+            if path.parent().and_then(Path::file_name) != Some(OsStr::new(&metadata.name)) {
+                return Err(ash_core::AshError::Config(format!(
+                    "skill name must match its directory: {}",
+                    path.display()
+                )));
+            }
         }
         if metadata.description.trim().is_empty() {
             return Err(ash_core::AshError::Config(
@@ -160,18 +175,9 @@ impl Skill {
             name: metadata.name,
             description: metadata.description,
             tools: metadata.tools,
-            model: metadata.model,
             instructions: body,
             source,
         })
-    }
-
-    #[must_use]
-    pub fn apply_overrides(&self, agent: crate::Agent) -> crate::Agent {
-        match &self.model {
-            Some(model) => agent.with_model(model.clone()),
-            None => agent,
-        }
     }
 
     pub fn activate_tools(&self, mut agent: crate::Agent) -> Result<crate::Agent, ToolError> {
@@ -383,6 +389,7 @@ fn parse_frontmatter(content: &str) -> Result<(String, String), ash_core::AshErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash_core::ModelId;
 
     #[tokio::test]
     async fn embedded_creator_is_disclosed_and_loads_without_a_source_directory() {
@@ -463,7 +470,6 @@ mod tests {
             name: "example".into(),
             description: "example description".into(),
             tools: None,
-            model: None,
             instructions: "specialized rules".into(),
             source: SkillSource::File(PathBuf::from("example.md")),
         };
@@ -497,7 +503,7 @@ mod tests {
         assert!(output.text.contains("already present"));
         assert!(output.text.contains("Base directory"));
         assert!(agent
-            .without_tools(&[SKILL_TOOL_NAME])
+            .restrict_tools(&[SKILL_TOOL_NAME])
             .system_prompt()
             .is_none());
         assert!(base.system_prompt().is_none());
@@ -607,20 +613,45 @@ mod tests {
     }
 
     #[test]
-    fn loads_existing_names_without_requiring_directory_match() {
+    fn rejects_nonstandard_names_and_mismatched_directories() {
+        for name in [
+            "Legacy_Name",
+            "UPPER",
+            "bad name",
+            "技能",
+            "-start",
+            "end-",
+            "two--hyphens",
+        ] {
+            assert!(
+                Skill::from_markdown(
+                    &Path::new(name).join("SKILL.md"),
+                    &format!("---\nname: {name}\ndescription: useful\n---\nInstructions"),
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+        for (length, accepted) in [(64, true), (65, false)] {
+            let name = "a".repeat(length);
+            assert_eq!(
+                Skill::from_markdown(
+                    &Path::new(&name).join("SKILL.md"),
+                    &format!("---\nname: {name}\ndescription: useful\n---\nInstructions"),
+                )
+                .is_ok(),
+                accepted
+            );
+        }
         let root = tempfile::tempdir().unwrap();
-        write_skill(root.path(), "directory-name", "compatible instructions");
+        write_skill(root.path(), "directory-name", "Instructions");
         std::fs::write(
             root.path().join("directory-name/SKILL.md"),
-            "---\nname: Legacy_Name\ndescription: useful\n---\nInstructions",
+            "---\nname: different-name\ndescription: useful\n---\nInstructions",
         )
         .unwrap();
-        let skills = Skill::load_from_dir(root.path()).unwrap();
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "Legacy_Name");
-        assert!(load_skill(&skills, "Legacy_Name", false)
-            .unwrap()
-            .contains("Instructions"));
+        assert!(Skill::load_file(&root.path().join("directory-name/SKILL.md")).is_err());
+        assert!(Skill::load_from_dir(root.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -690,7 +721,6 @@ mod tests {
             name: "review".into(),
             description: "review code".into(),
             tools: None,
-            model: None,
             instructions: "Review carefully.".into(),
             source: SkillSource::File(PathBuf::from(".agents/skills/review/SKILL.md")),
         };

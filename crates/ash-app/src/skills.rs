@@ -86,13 +86,6 @@ fn find_skills(
     if manifest.is_file() {
         let skill = Skill::from_markdown(&manifest, &std::fs::read_to_string(&manifest)?)?;
         anyhow::ensure!(
-            skill
-                .name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
-            "技能名称只能包含字母、数字、连字符和下划线"
-        );
-        anyhow::ensure!(
             !skills.contains_key(&skill.name),
             "仓库内技能名称重复：{}",
             skill.name
@@ -205,7 +198,7 @@ mod tests {
         let repository = root.path().join("repository");
         let target = root.path().join("installed");
         std::fs::create_dir(&target).unwrap();
-        skill(&repository.join("first"), "valid");
+        skill(&repository.join("valid"), "valid");
         skill(&repository.join("second"), "../invalid");
         assert!(install_repository(&repository, &target).is_err());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
@@ -215,7 +208,7 @@ mod tests {
     #[test]
     fn rolls_back_installation_when_a_repository_contains_unsupported_files() {
         let root = tempfile::tempdir().unwrap();
-        let repository = root.path().join("repository");
+        let repository = root.path().join("fixture");
         let target = root.path().join("installed");
         std::fs::create_dir(&target).unwrap();
         skill(&repository, "fixture");

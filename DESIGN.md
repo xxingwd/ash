@@ -29,7 +29,9 @@ operation registry, per-session actor or second message log.
 
 A Session owns project/configuration, parent/root Agent relationships, selected Branch and revision.
 A Branch is a cursor into a shared parent tree, plus the scope of its pending queue. A Message has
-stable identity, role, ordered Parts and optional delivery/execution facts. Part array order is the
+stable identity and ordered Parts. Its internal MessageState has User (queue order and Delivery),
+Assistant (Execution), or Compaction (Execution) variants; role and kind are derived. Public DTOs
+keep their flat role, kind, queue_order, queue and execution fields. Part array order is the
 only public content order. No Turn, Entry, response group, history sequence or per-Part status is
 exposed. Private SQL depth and Part position support indexed queries and array reconstruction.
 
@@ -62,7 +64,9 @@ saved before transport; unknown results reuse that identity. Reconnection never 
 The selected branch's FIFO head is claimed atomically. A reserved head blocks later inputs rather
 than allowing them to overtake it. Agent inputs and human inputs share the same queue. Single-message
 cancel releases reservations and continues eligible queued work; Failed/Interrupted pause it.
-Root stop disables scheduling, cancels and joins its scope, preserving queued inputs. Resume or a
+Runtime keeps scheduling eligibility, round-robin order and wakeups together in Scheduler.
+Root stop disables scheduling, cancels and joins its scope, preserving queued inputs. Pending branch
+operations settle before the stop barrier is released, so regenerated input also remains paused. Resume or a
 new genuine input enables work. No read, subscription, reconnect or unarchive activates execution.
 Startup marks running Messages Interrupted and starts all queues disabled; it never replays tools.
 
@@ -100,7 +104,10 @@ queued, consumed, withdrawn and summarized data. It requires an idle source, sta
 disabled, and does not clone live Agent children. Internal Message/Part/Branch references, summary
 coverage and structured received-input references are remapped; arbitrary tool JSON/prose strings
 are not. External references remain historical provenance and do not authorize tools. The complete
-copy is one transaction. An origin SessionId makes destination identity retries idempotent after
+copy is one transaction. Store accepts each complete Message in parent-depth order, writes its
+content while the database row is writable, then restores Delivery or seals Execution. These
+storage phases do not change the supplied Message or require temporary domain copies.
+An origin SessionId makes destination identity retries idempotent after
 the source changes. Fork/regenerate/edit similarly retain their immutable request fingerprint on
 the destination Branch; replay never reselects or enqueues again.
 

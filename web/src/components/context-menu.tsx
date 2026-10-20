@@ -3,7 +3,7 @@ import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
 import { ui, header, projects, facts } from '../store';
-import type { Project } from '../types';
+import type { Project } from '../protocol';
 import { modalOpen, setRenameSessionTarget } from '../overlays';
 
 let activeMenu: ((restoreFocus?: boolean) => void) | null = null;
@@ -77,7 +77,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
   const busy = () => {
     projects.version();
     header.version();
-    return ui.navigationBusy || !!props.project.error;
+    return ui.navigationBusy;
   };
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>

@@ -3,12 +3,11 @@
 Ash 是 Rust 编写的 coding agent：支持 Anthropic Messages、OpenAI Chat Completions 和
 Responses 的流式模型接口，文件/shell 工具、持久会话、直属子 Agent 协作，以及内嵌 Web 界面。
 
-新版本使用 SQLite + 单 Runtime + WebSocket JSON-RPC。Session 是持久数据，Agent 只在回合
-执行时存在；页面状态和输入调度均由事件推进。初期提供 Web 与非交互 CLI，TUI 延后作为普通
-RPC 客户端实现。旧 actor、JSONL 业务存储、会话 REST/SSE 和旧 TUI 已删除。
+Ash 使用 SQLite + 单 Runtime + WebSocket JSON-RPC。Session 保存持久数据，Branch 指向共享
+Message 历史，Part 保存有序内容；Agent 只在消息执行时存在。页面状态和输入调度均由事件推进。
+目前提供 Web 与非交互 CLI，TUI 将作为普通 RPC 客户端实现。
 
-当前源码已实现 Copy / Fork、完整会话订阅并删除 Undo；验收记录见 [todo.md](todo.md)。
-这是破坏性替换，SQLite schema 为 3，自动升级 schema 2，不导入更早旧会话；本地验证不等于远程 Release 已发布。
+数据库仅支持新建库和同版本 schema，不自动迁移。数据边界见 [MIGRATING.md](MIGRATING.md)。
 
 ## 下载与发布
 
@@ -72,7 +71,7 @@ providers:
 引用；只要求实际选择的模型凭据有效。未知配置字段和无效参数明确报错。
 
 启动选择依次为 --model、数据库中的有效默认模型、排序后的第一个模型。配置在启动时加载，
-Web 保存模型配置后更新可用模型，后续 Turn 使用新配置，活动 Turn 保留原执行环境。模型选择只在会话无活动 Turn 时修改，含装配和压缩阶段。
+Web 保存模型配置后更新可用模型，后续执行使用新配置，活动 Message 保留原执行环境。模型选择只在会话无活动 Message 时修改，含装配和压缩阶段。
 
 ## 运行
 
@@ -83,8 +82,8 @@ ash run -m gateway/your-model-id "inspect this project"
 cargo run -p ash-cli -- run "inspect this project"
 ```
 
-没有子命令时显示帮助，不启动旧 TUI。run 按确认的 Output 输出，等待根范围执行/队列完成；
-Ctrl+C 停止范围并退出。未确认预览不会混入 stdout。文件工具以工作目录解析相对路径，允许
+没有子命令时显示帮助。run 输出已确认的文本 Part，等待根范围执行/队列完成；
+Ctrl+C 停止范围并退出。临时尾部不会混入 stdout。文件工具以工作目录解析相对路径，允许
 绝对路径及目录外访问；shell 使用进程权限执行。工作目录不是沙箱。
 
 Web 通过“打开项目”登记已有服务器目录。登记是服务端持久事实，多个浏览器共享；移除项目仅
@@ -94,20 +93,20 @@ Web 通过“打开项目”登记已有服务器目录。登记是服务端持�
 
 ## 会话与恢复
 
-Session 保存配置、引用和标记；Turn 表示一次已认领执行；Entry 为 Input / Output / Summary。
-send 成功即已持久入队，无 Accepted 或操作回执。认领前可撤回用户输入；认领后按 TurnId
-取消。stop 等待根范围收尾并保留 Pending；resume 只继续这些未处理输入。
+Session 保存配置、分支和标记；Message 保存输入、回复或压缩结果，Part 保存正文、思考、
+工具调用、图片和摘要。send 成功即已持久入队；认领前可撤回用户输入，认领后按 assistant
+MessageId 取消。stop 等待根范围收尾并保留排队输入；resume 显式继续处理。
 
-Copy 全量复制会话，Fork 复制到所选历史位置，都创建独立新 Session，原会话及
-分支点之后的记录完整保留。“从这里重新开始”使用 Fork before Input，在新会话填回草稿，
-不自动发送。删除 Undo / Redo，不移动历史指针。复制不自动运行 Pending，不回滚文件 / 命令，
-也不重发历史协作消息。
-会话只有正常与归档两种状态；归档控制导航，取消归档不自动运行。丢弃会话会停止并永久删除会话及子 Agent，设置中的“归档会话”支持取消归档和永久删除。
+Copy 全量复制会话到独立新 Session，重映射内部引用并清除私有模型续接数据。Fork 在同一
+Session 内创建共享历史的 Branch，保留原分支后缀及其队列。重新生成在触发输入前分支并发送
+新输入；编辑已发送输入在其前分支，返回包含图片的草稿，不自动发送。这些操作不回滚
+文件 / 命令，也不重发历史协作消息；复制后的队列默认停止。
+会话只有正常与归档两种状态；归档控制导航，取消归档不自动运行。删除会话会停止并永久删除会话及子 Agent，设置中的“归档会话”支持取消归档和永久删除。
 
-宿主重启把未完成 Turn 记为 Interrupted，保留已提交输出和 Pending；不会重跑工具或自动
+宿主重启把未完成 Message 记为 Interrupted，保留已确认 Part 和排队输入；不会重跑工具或自动
 启动队列。外部工具效果与 SQLite 不构成分布式事务，崩溃前已发生但尚未提交的效果可能存在。
 
-上下文使用最新 Summary + 未覆盖后缀，覆盖边界与摘要插入顺序分离。当前交换和最近完整交换
+上下文使用最新摘要 + 未覆盖后缀，覆盖边界以 Message 身份表示。当前交换和最近完整交换
 不被摘要吞掉；摘要确认后才替换内存前缀。模型调用前检查上下文预算，达到阈值时自动压缩；
 空闲时也可手动压缩。订阅返回完整公共会话状态，后续只推变化；没有首屏截断、补读依赖
 和客户端事实淘汰。模型上下文预算不限制用户能看到的历史，渲染优化不应丢弃状态。
@@ -115,12 +114,13 @@ Copy 全量复制会话，Fork 复制到所选历史位置，都创建独立新 
 ## 项目规则、角色、Skills 与 MCP
 
 提示词按全局 ~/.ash/AGENTS.md、Git 根到工作目录的 AGENTS.md 顺序装配；没有 Git 根时只读
-工作目录。每个 Turn 使用新的 Agent 和上下文，有界缓存仅复用项目环境/模型等资源。
+工作目录。每次执行使用新的 Agent 和上下文，有界缓存仅复用项目环境/模型等资源。
 --profile 支持 default、explore、review；角色选择工具，不构成安全隔离。
 
 Skills 从内置、~/.agents/skills、工作目录 .agents/skills 发现，同名后者覆盖前者。Skill 的
-SKILL.md 包含 name、description 和可选 tools；按需 skill({"name":"..."}) 加载，--skill 可
-指定启动技能。每个 Turn 重新装配环境，磁盘技能或 AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。
+SKILL.md 包含 name、description 和可选 tools；名称为不超过 64 字符的小写字母、数字及单连字符，
+并与所在目录同名。按需 skill({"name":"..."}) 加载，--skill 可指定启动技能，模型由 --model 或
+会话设置选择。每次执行重新装配环境，AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。
 Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和缓存属于资源边界。
 
 ## 协作
@@ -128,10 +128,10 @@ Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和�
 根使用 agent({"message":"review the changes","profile":"review"}) 创建直属子，返回
 session_id；message({"session_id":"...","message":"..."}) 向父或直属子投递。
 wait_agent({"session_ids":["..."]}) 等所选已调度工作结束，在工具结果中接收未消费回复。
-消息保留源 Turn / Output / ToolCall 和可选回复引用，可直接用于通信视图。
+消息保留源 Session / Message / Part 和可选回复引用，可直接用于通信视图。
 
-多个 Session 不相互持有内存实体。等待不占模型/普通工具额度；消费与 Output 同事务确认，
-取消释放未确认预留。没有伪造的成功/失败消息；结果通过真实 Turn 事实呈现。
+多个 Session 不相互持有内存实体。等待不占模型/普通工具额度；消费与工具 Part 同事务确认，
+取消释放未确认预留。没有伪造的成功/失败消息；结果通过真实 Message 执行事实呈现。
 详细契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 ## 开发检查

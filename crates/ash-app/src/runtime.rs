@@ -1,6 +1,6 @@
 use crate::{
     context,
-    domain::BranchAction,
+    domain::{BranchAction, BranchPreparation},
     observation::{Observed, Watcher},
     project::{self, Environment},
     storage::{self, Result, Store},
@@ -270,9 +270,11 @@ impl Resources {
     }
     async fn agent(&self, session: Session, project: Project, models: &Models) -> Result<Agent> {
         let data = self.config.data_dir.clone();
-        let extensions = tokio::task::spawn_blocking(move || project::read_extensions(&data))
-            .await
-            .map_err(|e| AshError::Config(e.to_string()))??;
+        let extensions = tokio::task::spawn_blocking(move || {
+            crate::settings::read_extensions(&data.join("extensions.json"))
+        })
+        .await
+        .map_err(|e| AshError::Config(e.to_string()))??;
         let key = (project.id, storage::encode(&extensions)?);
         let cell = {
             let mut cache = self.environments.lock().await;
@@ -311,6 +313,33 @@ impl Resources {
             .map_err(|e| AshError::Config(e.to_string()))?
             .map(|agent| agent.pushing_tools(tools))
     }
+    async fn prepare_execution(
+        &self,
+        store: &Store,
+        session: Session,
+        models: &Models,
+        message: &Message,
+    ) -> Result<(Agent, engine::Context)> {
+        let route = session.config.model.as_str().to_owned();
+        let project = store.project(session.project_id).await?;
+        let agent = self.agent(session, project, models).await?;
+        let protocol = models
+            .protocol(&route)
+            .map_err(|e| AshError::Config(e.to_string()))?;
+        let model = models
+            .api_model(&route)
+            .map_err(|e| AshError::Config(e.to_string()))?;
+        let context = context::load(
+            store,
+            message.branch_id,
+            (message.kind() == MessageKind::Normal).then_some(message.id),
+            &route,
+            &protocol,
+            &model,
+        )
+        .await?;
+        Ok((agent, context))
+    }
 }
 pub(crate) struct Active {
     pub message: Arc<Message>,
@@ -320,8 +349,9 @@ pub(crate) struct Active {
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
 }
+/// The map key identifies the reserved input; owner identifies its execution.
 pub(crate) struct Reservation {
-    pub message_id: MessageId,
+    pub owner: MessageId,
     pub part_id: PartId,
     pub input: Arc<Message>,
 }
@@ -350,14 +380,55 @@ impl DeleteReply {
         }
     }
 }
+/// Keeps eligibility, fair iteration and wakeups in sync.
+#[derive(Default)]
+pub(crate) struct Scheduler {
+    enabled: BTreeSet<SessionId>,
+    order: VecDeque<SessionId>,
+    pending: bool,
+}
+impl Scheduler {
+    fn enable(&mut self, id: SessionId) {
+        if self.enabled.insert(id) {
+            self.order.push_back(id);
+        }
+        self.wake();
+    }
+    fn disable(&mut self, id: SessionId) {
+        self.enabled.remove(&id);
+        self.order.retain(|v| *v != id);
+    }
+    pub(crate) fn is_enabled(&self, id: &SessionId) -> bool {
+        self.enabled.contains(id)
+    }
+    fn wake(&mut self) {
+        self.pending = true;
+    }
+    fn take_pending(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+    fn next(&mut self) -> Option<SessionId> {
+        let id = self.order.pop_front()?;
+        self.order.push_back(id);
+        Some(id)
+    }
+    fn clear(&mut self) {
+        self.enabled.clear();
+        self.order.clear();
+        self.pending = false;
+    }
+}
+
 pub(crate) struct Runtime {
     pub store: Store,
     pub resources: Arc<Resources>,
     pub selected: String,
     models: Arc<Models>,
     pub active: HashMap<SessionId, Active>,
-    pub enabled: BTreeSet<SessionId>,
-    order: VecDeque<SessionId>,
+    pub(crate) scheduler: Scheduler,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
     pub reservations: HashMap<MessageId, Reservation>,
     pub waits: Vec<AgentWait>,
@@ -374,7 +445,6 @@ pub(crate) struct Runtime {
     limits: engine::Limits,
     shutting_down: bool,
     shutdown_reply: Option<Reply<()>>,
-    schedule: bool,
     settle_pending: bool,
 }
 impl Runtime {
@@ -391,8 +461,7 @@ impl Runtime {
             selected,
             models,
             active: HashMap::new(),
-            enabled: BTreeSet::new(),
-            order: VecDeque::new(),
+            scheduler: Scheduler::default(),
             stopping: HashMap::new(),
             reservations: HashMap::new(),
             waits: Vec::new(),
@@ -412,7 +481,6 @@ impl Runtime {
             },
             shutting_down: false,
             shutdown_reply: None,
-            schedule: false,
             settle_pending: false,
         }
     }
@@ -460,8 +528,7 @@ impl Runtime {
         controls: &mut mpsc::Receiver<Queued>,
     ) -> Result<()> {
         loop {
-            if self.schedule && !self.shutting_down {
-                self.schedule = false;
+            if !self.shutting_down && self.scheduler.take_pending() {
                 self.dispatch().await?;
             }
             if self.settle_pending {
@@ -766,7 +833,7 @@ impl Runtime {
             active_message_id,
             last_result: self.store.last_result(id).await?,
             queued: self.store.queued_count(id).await?,
-            dispatch_enabled: self.enabled.contains(&id),
+            dispatch_enabled: self.scheduler.is_enabled(&id),
             stopping,
             usage: self.store.usage(id).await?,
         })
@@ -788,16 +855,6 @@ impl Runtime {
             || self.branch_pending.contains_key(&session.id)
             || self.stopping.contains_key(&session.id)
             || self.stopping.contains_key(&session.root_id)
-    }
-    pub fn enable(&mut self, id: SessionId) {
-        if self.enabled.insert(id) {
-            self.order.push_back(id);
-        }
-        self.schedule = true;
-    }
-    pub(crate) fn disable(&mut self, id: SessionId) {
-        self.enabled.remove(&id);
-        self.order.retain(|v| *v != id);
     }
     pub async fn create_session(
         &mut self,
@@ -856,12 +913,7 @@ impl Runtime {
         source: Option<ToolContext>,
         branch: Option<BranchId>,
     ) -> Result<()> {
-        if input.is_empty() {
-            return Err(AshError::Config("input must not be empty".into()));
-        }
-        if input.byte_len() > 8 * 1024 * 1024 {
-            return Err(AppError::PayloadTooLarge.into());
-        }
+        input.validate()?;
         let session = self.store.session(session_id).await?;
         let source = if let Some(context) = source {
             self.validate_context(&context)?;
@@ -886,7 +938,7 @@ impl Runtime {
         } {
             return if existing.session_id == session_id
                 && branch.is_none_or(|b| existing.branch_id == b)
-                && existing.role == Role::User
+                && existing.role() == Role::User
                 && existing.input_content() == input
                 && existing.source == source
                 && existing.reply_to == reply_to
@@ -913,7 +965,7 @@ impl Runtime {
             )
             .await?;
         if fresh {
-            self.enable(session_id);
+            self.scheduler.enable(session_id);
             self.publish(Change::MessageUpsert { message }, Some(&session));
             self.publish_session(session_id).await?;
         }
@@ -950,24 +1002,20 @@ impl Runtime {
         Ok(session)
     }
     async fn dispatch(&mut self) -> Result<()> {
-        let count = self.order.len();
+        let count = self.scheduler.len();
         for _ in 0..count {
             if self.active.len() >= 32 {
                 break;
             }
-            let Some(id) = self.order.pop_front() else {
+            let Some(id) = self.scheduler.next() else {
                 break;
             };
-            if !self.enabled.contains(&id) {
-                continue;
-            }
-            self.order.push_back(id);
             if self.active.contains_key(&id) {
                 continue;
             }
             let session = self.store.session(id).await?;
             if self.is_stopping(&session) {
-                self.disable(id);
+                self.scheduler.disable(id);
                 continue;
             }
             let session = self.resolve_model(session).await?;
@@ -978,7 +1026,7 @@ impl Runtime {
                 .await?
             else {
                 if self.store.queued_count(id).await? == 0 {
-                    self.disable(id);
+                    self.scheduler.disable(id);
                     self.publish_session(id).await?;
                     self.settle_pending = true;
                 }
@@ -1015,24 +1063,37 @@ impl Runtime {
         let cancel = cancellation.clone();
         let saved = session.clone();
         let running = message.clone();
-        let handle=self.tasks.spawn(async move {
-            let committer=Committer::new(running.id,events.clone());
-            let route=saved.config.model.as_str().to_owned();
-            let setup=async {
-                let project=store.project(saved.project_id).await?;
-                let agent=resources.agent(saved,project,&models).await?;
-                let protocol=models.protocol(&route).map_err(|e|AshError::Config(e.to_string()))?;
-                let model=models.api_model(&route).map_err(|e|AshError::Config(e.to_string()))?;
-                let context=context::load(&store,running.branch_id,(running.kind==MessageKind::Normal).then_some(running.id),&route,&protocol,&model).await?;
-                Ok::<_,AshError>((agent,context))
+        let handle = self.tasks.spawn(async move {
+            let committer = Committer::new(running.id, events.clone());
+            let route = saved.config.model.as_str().to_owned();
+            let setup = resources.prepare_execution(&store, saved, &models, &running);
+            let setup = tokio::select! {
+                result = setup => result,
+                _ = cancel.cancelled() => Err(AshError::Cancelled),
             };
-            let setup=tokio::select! {result=setup=>result,_=cancel.cancelled()=>Err(AshError::Cancelled)};
             match setup {
-                Ok((agent,context)) if !cancel.is_cancelled()=>engine::run(models,agent,context,engine::Execution {
-                    session_id:running.session_id,kind:running.kind,committer,events:Events::new(running.id,route,events),cancellation:cancel,limits,
-                }).await,
-                Ok(_)|Err(AshError::Cancelled)=>committer.finish(MessageResult::Cancelled,Usage::default()),
-                Err(error)=>committer.finish(MessageResult::Failed(error.to_string()),Usage::default()),
+                Ok((agent, context)) if !cancel.is_cancelled() => {
+                    engine::run(
+                        models,
+                        agent,
+                        context,
+                        engine::Execution {
+                            session_id: running.session_id,
+                            kind: running.kind(),
+                            committer,
+                            events: Events::new(running.id, route, events),
+                            cancellation: cancel,
+                            limits,
+                        },
+                    )
+                    .await
+                }
+                Ok(_) | Err(AshError::Cancelled) => {
+                    committer.finish(MessageResult::Cancelled, Usage::default())
+                }
+                Err(error) => {
+                    committer.finish(MessageResult::Failed(error.to_string()), Usage::default())
+                }
             }
         });
         self.active.insert(
@@ -1064,7 +1125,7 @@ impl Runtime {
                 let consumed = self
                     .reservations
                     .values()
-                    .filter(|r| r.message_id == request.message_id && part_ids.contains(&r.part_id))
+                    .filter(|r| r.owner == request.message_id && part_ids.contains(&r.part_id))
                     .map(|r| (r.input.id, r.part_id))
                     .collect::<Vec<_>>();
                 match self
@@ -1079,7 +1140,7 @@ impl Runtime {
                 {
                     Ok(message) => {
                         self.reservations.retain(|_, r| {
-                            r.message_id != request.message_id || !part_ids.contains(&r.part_id)
+                            r.owner != request.message_id || !part_ids.contains(&r.part_id)
                         });
                         if let Some(active) = self.active.get_mut(&session.id) {
                             active.message = message.clone();
@@ -1098,7 +1159,7 @@ impl Runtime {
                         }
                         self.publish_session(session.id).await?;
                         let _ = request.reply.send(Ok(message));
-                        self.schedule = true;
+                        self.scheduler.wake();
                     }
                     Err(error) => {
                         let _ = request.reply.send(Err(error));
@@ -1172,9 +1233,9 @@ impl Runtime {
             .finish(outcome.message_id, outcome.result, outcome.usage)
             .await?;
         if message.result().is_some_and(MessageResult::pauses_queue) {
-            self.disable(id);
+            self.scheduler.disable(id);
         }
-        self.reservations.retain(|_, r| r.message_id != message.id);
+        self.reservations.retain(|_, r| r.owner != message.id);
         self.dirty_messages.remove(&message.id);
         self.publish(
             Change::MessageUpsert {
@@ -1191,7 +1252,7 @@ impl Runtime {
             };
             let _ = reply.send(result);
         }
-        self.schedule = true;
+        self.scheduler.wake();
         Ok(())
     }
     fn schedule_update(&mut self) {
@@ -1330,7 +1391,7 @@ impl Runtime {
         let session = self.store.session(session_id).await?;
         self.publish(Change::MessageUpsert { message }, Some(&session));
         self.publish_session(session_id).await?;
-        self.schedule = true;
+        self.scheduler.wake();
         Ok(())
     }
     async fn cancel(&mut self, session_id: SessionId, message_id: MessageId) -> Result<()> {
@@ -1365,7 +1426,7 @@ impl Runtime {
         }
         .await;
         match prepared {
-            Ok(true) => {
+            Ok(BranchPreparation::Replay) => {
                 let result = if let BranchAction::Edit { user, .. } = action {
                     match self.store.message(user).await {
                         Ok(user) => {
@@ -1388,8 +1449,8 @@ impl Runtime {
                 };
                 let _ = reply.send(result);
             }
-            Ok(false) => {
-                self.disable(session_id);
+            Ok(BranchPreparation::Apply) => {
+                self.scheduler.disable(session_id);
                 self.branch_pending
                     .insert(session_id, BranchPending { action, reply });
                 if let Some(active) = self.active.get(&session_id) {
@@ -1432,7 +1493,7 @@ impl Runtime {
                             .regenerate(assistant, branch_id, input, revision)
                             .await?;
                         if fresh {
-                            self.enable(session_id);
+                            self.scheduler.enable(session_id);
                         }
                         None
                     }
@@ -1491,7 +1552,7 @@ impl Runtime {
             .map(|v| v.session.id)
             .collect::<Vec<_>>();
         for target in affected {
-            self.disable(target);
+            self.scheduler.disable(target);
             if let Some(active) = self.active.get(&target) {
                 active.cancellation.cancel();
             }
@@ -1508,7 +1569,7 @@ impl Runtime {
         }
         for session in self.store.sessions(None, Some(root_id)).await? {
             if self.store.queued_count(session.id).await? > 0 {
-                self.enable(session.id);
+                self.scheduler.enable(session.id);
                 self.publish_session(session.id).await?;
             }
         }
@@ -1669,13 +1730,15 @@ impl Runtime {
         Ok(())
     }
     async fn settle(&mut self) -> Result<()> {
+        // A pending regeneration can enable work; settle it while Stop still owns its barrier.
+        self.settle_branches().await?;
         let barriers = self.stopping.keys().copied().collect::<Vec<_>>();
         for scope in barriers {
             let affected = self.store.sessions(None, Some(scope)).await?;
             let mut ids = affected.into_iter().map(|s| s.id).collect::<Vec<_>>();
             ids.push(scope);
             for id in &ids {
-                self.disable(*id);
+                self.scheduler.disable(*id);
             }
             if !ids.iter().any(|id| self.active.contains_key(id)) {
                 if let Some(replies) = self.stopping.remove(&scope) {
@@ -1706,7 +1769,6 @@ impl Runtime {
                 }
             }
         }
-        self.settle_branches().await?;
         self.settle_waits().await;
         let drains = std::mem::take(&mut self.drains);
         for (root, reply) in drains {
@@ -1719,7 +1781,7 @@ impl Runtime {
                     .sessions(None, Some(root))
                     .await?
                     .iter()
-                    .any(|s| self.enabled.contains(&s.id));
+                    .any(|s| self.scheduler.is_enabled(&s.id));
             if busy {
                 self.drains.push((root, reply));
             } else {
@@ -1733,8 +1795,7 @@ impl Runtime {
         if reply.is_some() {
             self.shutdown_reply = reply;
         }
-        self.enabled.clear();
-        self.order.clear();
+        self.scheduler.clear();
         for active in self.active.values() {
             active.cancellation.cancel();
         }

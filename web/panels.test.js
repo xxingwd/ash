@@ -1,27 +1,131 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir,writeFile } from 'node:fs/promises';
-import { mockConversation,waitForApp,rpcCall } from './test-helpers.js';
+import { execFileSync } from 'node:child_process';
+import { mockConversation,waitForApp,rpcCall,setTheme } from './test-helpers.js';
 const directory=process.env.ASH_WEB_TEST_PROJECT, base=process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 assert.ok(directory?.startsWith('/tmp/'));
 await mkdir(`${directory}/panel-fixture`,{recursive:true});await writeFile(`${directory}/panel-fixture/note.txt`,'Independent file\n');
+await writeFile(`${directory}/panel-fixture/long.txt`, Array.from({length: 200}, (_, index) => `Retained line ${index + 1}`).join('\n'));
+const git = (...args) => execFileSync('git', args, { cwd: directory, stdio: 'pipe' });
+git('init'); git('add', 'panel-fixture');
+git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'panel fixture');
+await writeFile(`${directory}/panel-fixture/note.txt`, 'Staged file\n');
+git('add', 'panel-fixture/note.txt');
+await writeFile(`${directory}/panel-fixture/note.txt`, 'Independent file\n');
 await rpcCall(base,'project/create',{directory});
+await mkdir('../tmp/ui-review', {recursive:true});
 const browser=await chromium.launch({executablePath:process.env.ASH_WEB_BROWSER_PATH,args:['--no-sandbox']});
 const page=await browser.newPage({viewport:{width:1440,height:960}}),errors=[];
 page.on('pageerror',e=>errors.push(e.message));
+let reads = 0;
+page.on('request', request => { if (new URL(request.url()).pathname.startsWith('/api/workspace/')) reads++; });
+const checkToggle = async (label, content) => {
+ const layout = page.locator('.resource-layout:visible');
+ const actionLabel = action => `${action}${label === 'Git 树' ? ' ' : ''}${label}`;
+ const button = layout.getByRole('button', { name: actionLabel('显示'), exact: true });
+ const navigation = await layout.locator('.resource-navigation').elementHandle();
+ const viewer = content ? await layout.locator(`.resource-detail:not([hidden]) ${content}`).elementHandle() : undefined;
+ const scrollTop = viewer ? await viewer.evaluate(node => node.scrollTop) : undefined;
+ const ratio = await layout.getAttribute('style');
+ const readsBefore = reads;
+ await layout.evaluate(node => {
+  window.removedResourceNodes = false;
+  const retained = [node.querySelector('.resource-navigation'), node.querySelector('.resource-detail:not([hidden])')].filter(Boolean);
+  window.resourceObserver = new MutationObserver(records => {
+   if (records.some(record => [...record.removedNodes].some(removed => retained.some(node => removed === node || removed.contains?.(node))))) window.removedResourceNodes = true;
+  });
+  window.resourceObserver.observe(node, { childList: true, subtree: true });
+ });
+ assert.equal(await button.getAttribute('aria-pressed'), 'true');
+ await button.click();
+ assert.equal(await button.getAttribute('aria-pressed'), 'false');
+ assert.equal(await button.getAttribute('title'), actionLabel('显示'));
+ assert.equal(await layout.locator('.resource-navigation').isVisible(), false);
+ assert.equal(await layout.getByRole('separator').count(), 0);
+ assert.ok(await layout.evaluate(node => {
+  const preview = node.querySelector('.resource-preview').getBoundingClientRect(), bounds = node.getBoundingClientRect();
+  return Math.abs(preview.width - bounds.width) <= 1;
+ }), 'Hiding the tree gives the detail the full panel width');
+ assert.ok(await button.evaluate(node => node === document.activeElement));
+ await button.press('Space');
+ assert.equal(await button.getAttribute('aria-pressed'), 'true');
+ assert.equal(await button.getAttribute('title'), actionLabel('隐藏'));
+ assert.equal(await layout.getAttribute('style'), ratio);
+ await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+ assert.ok(await navigation.evaluate(node => node.isConnected && getComputedStyle(node).display !== 'none'));
+ if (viewer) {
+  assert.ok(await viewer.evaluate(node => node.isConnected));
+  assert.equal(await viewer.evaluate(node => node.scrollTop), scrollTop, 'Toggling preserves the detail reading position');
+ }
+ assert.equal(reads, readsBefore, 'Toggling a retained tree does not refetch resources');
+ assert.equal(await page.evaluate(() => { window.resourceObserver.disconnect(); return window.removedResourceNodes; }), false, 'Navigation and detail nodes stay mounted throughout the toggle');
+};
 try {
- await mockConversation(page,'File: `panel-fixture/note.txt`\n\nWebsite: https://example.invalid/document',{directory});
+ await mockConversation(page,'File: `panel-fixture/note.txt`\n\nDirectory: `panel-fixture/`\n\nWebsite: https://example.invalid/document',{directory});
  await page.route('https://example.invalid/document',r=>r.fulfill({contentType:'text/html',body:'<h1>Bound browser</h1>'}));
  await page.goto(base);await waitForApp(page);
  const tab=name=>page.getByRole('tab',{name,exact:true});
- await tab('文件').click();await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).click();await page.getByRole('treeitem',{name:'note.txt',exact:true}).waitFor();
+ await tab('文件').click();
+ await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).waitFor();
+ await checkToggle('文件树');
+ await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).click();await page.getByRole('treeitem',{name:'note.txt',exact:true}).click();
+ await page.locator('.source-view:visible [data-content]').first().waitFor();
+ await checkToggle('文件树', '.source-view');
+ assert.equal(await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).getAttribute('aria-expanded'), 'true');
+ await page.getByRole('treeitem',{name:'long.txt',exact:true}).click();
+ await page.locator('.source-view:visible [data-content]').first().waitFor();
+ await page.locator('.source-view:visible').evaluate(node => node.scrollTop = 220);
+ assert.ok(await page.locator('.source-view:visible').evaluate(node => node.scrollTop > 0));
+ await checkToggle('文件树', '.source-view');
+ await page.getByRole('treeitem',{name:'note.txt',exact:true}).click();
  await page.locator('.resource-navigation:visible').evaluate(n=>window.originalTree=n);
  await page.getByRole('link',{name:'panel-fixture/note.txt',exact:true}).click();await page.locator('.standalone-preview:visible .source-view [data-content]').first().waitFor();
  assert.equal((await page.locator('.source-view:visible [data-content]').first().innerText()).trim(),'Independent file');
+ assert.equal(await page.getByRole('button',{name:'显示文件树',exact:true}).getAttribute('aria-pressed'), 'false', 'A bound file starts with its tree hidden');
+ await page.getByRole('button',{name:'显示文件树',exact:true}).click();
+ await page.getByRole('treeitem',{name:'note.txt',exact:true}).waitFor();
+ await checkToggle('文件树', '.source-view');
  const count=await page.locator('.workspace-tab-list [role=tab]').count();
  await page.getByRole('link',{name:'panel-fixture/note.txt',exact:true}).click();assert.equal(await page.locator('.workspace-tab-list [role=tab]').count(),count,'Repeated target reuses one panel');
  await tab('文件').click();assert.ok(await page.locator('.resource-navigation:visible').evaluate(n=>n===window.originalTree));
+ await page.getByRole('link',{name:'panel-fixture/',exact:true}).click();
+ await page.getByRole('treeitem',{name:'note.txt',exact:true}).waitFor();
+ await checkToggle('文件树');
+ await page.getByRole('treeitem',{name:'note.txt',exact:true}).click();
+ await page.locator('.source-view:visible [data-content]').first().waitFor();
+ await checkToggle('文件树', '.source-view');
+ await tab('Git').click();
+ const changes = page.getByRole('tree',{name:'Git 更改'});
+ await changes.getByRole('treeitem').first().waitFor();
+ await checkToggle('Git 树');
+ await changes.locator('[data-path="panel-fixture/note.txt"]').click();
+ await page.locator('.diff-view:visible [data-content]').filter({hasText:'Independent file'}).first().waitFor();
+ await page.getByRole('button',{name:'并排显示差异',exact:true}).click();
+ await page.locator('.diff-view:visible [data-diff-type="split"]').waitFor();
+ for (const theme of ['light', 'dark']) {
+  await setTheme(page, theme);
+  for (const width of [1440, 375, 320]) {
+   await page.setViewportSize({width,height:812});
+   if (width < 1000) await page.locator('#toggle-agents').click();
+   await checkToggle('Git 树', '.diff-view');
+   assert.equal(await page.getByRole('button',{name:'并排显示差异',exact:true}).getAttribute('aria-pressed'), 'true');
+   assert.ok(await page.locator('.resource-toolbar:visible .icon-button').evaluateAll(nodes => nodes.every(node => {
+    const box = node.getBoundingClientRect(), toolbar = node.closest('.resource-toolbar').getBoundingClientRect();
+    return box.left >= toolbar.left && box.right <= toolbar.right + 1 && box.right <= innerWidth && (innerWidth > 1000 || box.width >= 44 && box.height >= 44);
+   })), 'Tree and diff actions stay visible at desktop and touch widths');
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+   await page.screenshot({path:`../tmp/ui-review/panel-trees-${theme}-${width}.png`});
+   if (width < 1000) await page.getByRole('button',{name:'关闭状态侧栏',exact:true}).click();
+  }
+  await page.setViewportSize({width:1440,height:960});
+ }
+ await tab('暂存区').click();
+ await changes.locator('[data-path="panel-fixture/note.txt"]').click();
+ await page.locator('.diff-view:visible [data-content]').filter({hasText:'Staged file'}).first().waitFor();
+ await checkToggle('Git 树', '.diff-view');
+ assert.equal(await tab('暂存区').getAttribute('aria-selected'), 'true');
  await page.getByRole('link',{name:'https://example.invalid/document',exact:true}).click();await page.frameLocator('.web-preview:visible').getByRole('heading',{name:'Bound browser'}).waitFor();
  await page.setViewportSize({width:375,height:812});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
- assert.deepEqual(errors,[]);console.log('Bound file/web tabs, target deduplication, retained explorer ownership, real file reads and mobile layout pass');
+ assert.deepEqual(errors,[]);console.log('Built-in and bound tree toggles retain navigation/details without refetch; Git scope and diff mode, keyboard, desktop/mobile themes, bound tabs and ownership pass');
 }finally{await browser.close();}

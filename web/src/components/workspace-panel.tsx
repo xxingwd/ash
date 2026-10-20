@@ -1,7 +1,7 @@
 import { Tabs } from '@kobalte/core/tabs';
 import { Button } from '@kobalte/core/button';
 import { createSignal, createEffect, For, Show } from 'solid-js';
-import { PanelRightClose } from 'lucide-solid';
+import { Globe, PanelRightClose } from 'lucide-solid';
 import { Drawer } from './drawer';
 import { closeDrawer } from '../overlays';
 import { toggleSide } from '../layout';
@@ -13,11 +13,21 @@ import {
   panelTitle,
   panelDescription,
   findPanel,
+  type PanelInstance,
 } from '../panels';
 import { PanelContent } from './panel-plugins';
-import { ClosableTab } from './closable-tab';
+import { WorkspaceTab } from './workspace-tab';
 import { Icon } from './icon';
 import { WorkspaceHeaderMenu } from './workspace-menu';
+
+function PanelIcon(props: { panel: PanelInstance }) {
+  const kind = props.panel.spec.kind;
+  return kind === 'web' ? (
+    <Globe aria-hidden="true" />
+  ) : (
+    <Icon name={kind === 'agent' ? 'info' : kind === 'explorer' ? 'folder' : 'git'} />
+  );
+}
 
 /** The host owns tab lifecycle; content and resource state belong to each plugin instance. */
 export function WorkspacePanel() {
@@ -39,23 +49,14 @@ export function WorkspacePanel() {
                   {(id) => {
                     const panel = () => findPanel(id)!;
                     return (
-                      <Show
-                        when={panel().fixed}
-                        fallback={
-                          <ClosableTab
-                            value={id}
-                            title={panelTitle(panel())}
-                            description={panelDescription(panel())}
-                            selected={activePanel() === id}
-                            close={() => closePanel(id)}
-                          />
-                        }
-                      >
-                        <Tabs.Trigger class="workspace-tab" value={id} data-tab-value={id}>
-                          <Icon name={id === 'info' ? 'info' : id === 'files' ? 'folder' : 'git'} />
-                          {panelTitle(panel())}
-                        </Tabs.Trigger>
-                      </Show>
+                      <WorkspaceTab
+                        value={id}
+                        title={panelTitle(panel())}
+                        description={panelDescription(panel())}
+                        icon={<PanelIcon panel={panel()} />}
+                        selected={activePanel() === id}
+                        close={panel().fixed ? undefined : () => closePanel(id)}
+                      />
                     );
                   }}
                 </For>

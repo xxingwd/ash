@@ -79,6 +79,15 @@ pub enum Content {
 }
 
 impl Content {
+    /// Owned content bytes and structure overhead, without JSON expansion.
+    pub fn byte_len(&self) -> usize {
+        let payload = match self {
+            Self::Text(text) => text.len(),
+            Self::Image { media_type, data } => media_type.len().saturating_add(data.len()),
+        };
+        std::mem::size_of::<Self>().saturating_add(payload)
+    }
+
     #[must_use]
     pub fn display_text(&self) -> String {
         match self {

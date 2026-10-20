@@ -59,28 +59,18 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project {
-        project: Project,
-    },
-    Preferences {
-        model: String,
-    },
-    Session {
-        view: Box<SessionView>,
-    },
-    SessionDeleted {
-        session_id: SessionId,
-    },
-    Branch {
-        branch: Branch,
-    },
-    MessageUpsert {
-        message: Arc<Message>,
-    },
-    MessageDelete {
-        session_id: SessionId,
-        message_id: MessageId,
-    },
+    Project { project: Project },
+    Preferences { model: String },
+    Session { view: Box<SessionView> },
+    SessionDeleted { session_id: SessionId },
+    Branch { branch: Branch },
+    MessageUpsert { message: Arc<Message> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchPreparation {
+    Replay,
+    Apply,
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +93,7 @@ pub(crate) enum BranchAction {
     },
 }
 impl BranchAction {
-    pub fn id(&self) -> BranchId {
+    pub fn branch_id(&self) -> BranchId {
         match self {
             Self::Fork { branch_id, .. }
             | Self::Regenerate { branch_id, .. }

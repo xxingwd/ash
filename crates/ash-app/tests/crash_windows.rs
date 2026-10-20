@@ -133,7 +133,7 @@ async fn kill_window(mode: &str) -> Observed {
         outputs: history
             .messages
             .iter()
-            .filter(|view| view.role == Role::Assistant && !view.parts.is_empty())
+            .filter(|view| view.role() == Role::Assistant && !view.parts.is_empty())
             .count(),
         result: view.last_result,
         pending: app.message(entry).await.unwrap().is_pending(),

@@ -739,7 +739,6 @@ svg {
   font: 0.9em/1.5 var(--font-code);
 }
 .markdown a,
-.resource-reference,
 .tool-file {
   color: inherit;
   text-decoration: underline;
@@ -747,7 +746,7 @@ svg {
   text-underline-offset: 3px;
   overflow-wrap: anywhere;
 }
-:is(.markdown a, .resource-reference, .tool-file):hover {
+:is(.markdown a, .tool-file):hover {
   text-decoration-color: currentColor;
 }
 .markdown blockquote {

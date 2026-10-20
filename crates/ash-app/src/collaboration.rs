@@ -117,7 +117,7 @@ struct Spawn {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Message {
+struct SendMessage {
     session_id: SessionId,
     message: String,
     in_reply_to: Option<MessageId>,
@@ -281,7 +281,7 @@ impl Runtime {
                 Ok(json!({ "session_id":id}).to_string().into())
             }
             "message" => {
-                let request: Message = args(value)?;
+                let request: SendMessage = args(value)?;
                 self.send_input(
                     request.session_id,
                     MessageId::new(),
@@ -322,7 +322,7 @@ impl Runtime {
             let busy = wait
                 .targets
                 .iter()
-                .any(|id| self.active.contains_key(id) || self.enabled.contains(id));
+                .any(|id| self.active.contains_key(id) || self.scheduler.is_enabled(id));
             if busy {
                 self.waits.push(wait);
                 continue;
@@ -352,7 +352,7 @@ impl Runtime {
             reservations.push((
                 entry.id,
                 Reservation {
-                    message_id: wait.context.message_id,
+                    owner: wait.context.message_id,
                     part_id: wait.context.part_id,
                     input: entry,
                 },

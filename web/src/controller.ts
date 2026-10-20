@@ -22,7 +22,7 @@ import { copyText } from './clipboard';
 import { inputOf } from './state';
 import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
-import type { Project, Models } from './types';
+import type { Project, Models } from './protocol';
 import type { Change, Snapshot, BranchChange, Input } from './protocol';
 
 export function initialize() {
@@ -54,7 +54,6 @@ export function initialize() {
         if (event.message.source) dirty.add(messages);
         dirty.add(agents);
         break;
-      case 'message_delete':
       case 'branch':
         dirty.add(conversation);
         dirty.add(header);
@@ -196,7 +195,7 @@ export function initialize() {
       ui.message = draft.text || '';
       ui.attachments = draft.attachments || [];
     } catch {
-      ui.message = saved;
+      ui.message = '';
       ui.attachments = [];
     }
     try {
@@ -622,7 +621,6 @@ export function initialize() {
   bindActions({
     duplicateSession,
     branch,
-    restoreInput,
     confirmBranch: async () => {
       const pending = ui.pendingBranch;
       if (pending) await branch(pending.action, pending.target);

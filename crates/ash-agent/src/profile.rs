@@ -69,27 +69,12 @@ impl Profile {
         Self::parse(name, markdown)
     }
 
-    pub fn builtins() -> Result<Vec<Self>, AshError> {
-        BUILTINS
-            .iter()
-            .map(|(name, markdown)| Self::parse(name, markdown))
-            .collect()
-    }
-
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn description(&self) -> &str {
-        &self.description
-    }
-
     pub fn instructions(&self) -> &str {
         &self.instructions
-    }
-
-    pub fn tools(&self) -> Option<&[String]> {
-        self.tools.as_deref()
     }
 
     pub(crate) fn select_tools(
@@ -141,12 +126,12 @@ fn parse_tools(value: &str) -> Result<Vec<String>, AshError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Agent;
+    use crate::{Agent, AgentConfig};
     use ash_core::{define_tool, ModelId};
 
     #[test]
     fn loads_embedded_profiles_without_a_source_directory() {
-        let profiles = Profile::builtins().unwrap();
+        let profiles = ["default", "explore", "review"].map(|name| Profile::builtin(name).unwrap());
         assert_eq!(
             profiles.iter().map(Profile::name).collect::<Vec<_>>(),
             ["default", "explore", "review"]
@@ -154,8 +139,8 @@ mod tests {
         assert!(profiles
             .iter()
             .all(|profile| !profile.instructions().is_empty()));
-        assert_eq!(profiles[0].tools(), None);
-        assert_eq!(profiles[1].tools(), profiles[2].tools());
+        assert_eq!(profiles[0].tools, None);
+        assert_eq!(profiles[1].tools, profiles[2].tools);
     }
 
     #[test]
@@ -167,11 +152,11 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(parse("").tools(), None);
-        assert_eq!(parse("tools: ''").tools(), Some([].as_slice()));
+        assert_eq!(parse("").tools, None);
+        assert_eq!(parse("tools: ''").tools, Some(Vec::new()));
         assert_eq!(
-            parse("tools: 'read, bash, read'").tools(),
-            Some(["read".into(), "bash".into()].as_slice())
+            parse("tools: 'read, bash, read'").tools,
+            Some(vec!["read".into(), "bash".into()])
         );
     }
 
@@ -200,7 +185,9 @@ mod tests {
             ModelId::new("test"),
             vec![define_tool("read", "read", |_, ()| async { Ok("ok") }).unwrap()],
         );
-        assert!(agent.with_profile(profile).is_err());
+        assert!(agent
+            .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
+            .is_err());
     }
 
     #[test]
