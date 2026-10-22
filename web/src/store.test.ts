@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { facts, ui, projectRegistry, sessionsFor } from './store';
+import { visitSession, sessionViews } from './session-view';
 import type { Session } from './protocol';
 describe('single canonical session state', () => {
   it('projects navigation and selected view from the same session facts', () => {
@@ -27,8 +28,8 @@ describe('single canonical session state', () => {
     const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
     projectRegistry.set('p', project);
     facts.sessions.set('s', session);
-    ui.project = project;
-    ui.session = 's';
+    ui.current = visitSession('s', project);
+    expect(ui.project).toBe(project);
     expect(ui.view).toBe(session);
     expect(sessionsFor(project)).toEqual([{ id: 's', title: '新会话' }]);
     facts.sessions.set('s', { ...session, title: 'updated' });
@@ -44,9 +45,10 @@ describe('single canonical session state', () => {
       branches: [],
     });
     expect(ui.view).toBeNull();
+    ui.current = null;
+    expect(ui.project).toBeNull();
     facts.sessions.clear();
     projectRegistry.clear();
-    ui.session = null;
-    ui.project = null;
+    sessionViews.clear();
   });
 });

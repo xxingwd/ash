@@ -568,13 +568,14 @@ pub(super) struct Enqueued {
     pub message: Message,
     pub inserted: bool,
 }
+#[cfg(test)]
 pub(super) fn enqueue(c: &mut Connection, submission: Submission) -> Result<Enqueued> {
     let tx = c.transaction().map_err(db)?;
     let value = enqueue_in(&tx, submission)?;
     tx.commit().map_err(db)?;
     Ok(value)
 }
-fn enqueue_in(c: &Transaction<'_>, submission: Submission) -> Result<Enqueued> {
+pub(super) fn enqueue_in(c: &Transaction<'_>, submission: Submission) -> Result<Enqueued> {
     let value = branch(c, submission.branch_id)?;
     if let Some(existing) = c
         .query_row(

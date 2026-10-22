@@ -1,6 +1,9 @@
 import { createSignal } from 'solid-js';
 import { Projection } from './state';
-import type { Project, Models, Session, Content, Input } from './protocol';
+import { emptyLocalState, type SessionView } from './session-view';
+import { rpc } from './rpc';
+import { subscriptions } from './subscriptions';
+import type { Project, Models, Session } from './protocol';
 export type CopyRequest = {
   source_session_id: string;
   session_id: string;
@@ -43,40 +46,35 @@ export const header = channel(),
   messages = channel();
 export const facts = new Projection();
 export const projectRegistry = new Map<string, Project>();
-let projectId: string | null = null;
 export const ui = {
   get projects() {
     return [...projectRegistry.values()].filter((p) => !p.archived);
   },
   get project() {
-    return projectId ? (projectRegistry.get(projectId) ?? null) : null;
-  },
-  set project(value: Project | null) {
-    projectId = value?.id ?? null;
+    return this.current ? (projectRegistry.get(this.current.projectId) ?? null) : null;
   },
   get view() {
     return this.session ? (facts.sessions.get(this.session) ?? null) : null;
   },
-  session: null as string | null,
-  draft: false,
-  ready: false,
-  sending: false,
-  navigationBusy: false,
-  openingSession: null as string | null,
-  actionBusy: null as string | null,
-  modelBusy: false,
+  current: null as SessionView | null,
+  get session() {
+    return this.current && !this.current.draft ? this.current.id : null;
+  },
+  get draft() {
+    return this.current?.draft ?? false;
+  },
+  get local() {
+    return this.current ?? emptyLocalState;
+  },
+  get ready() {
+    return (
+      rpc.connected &&
+      (this.draft || (!!this.session && subscriptions.isReady({ kind: 'session', session_id: this.session })))
+    );
+  },
   models: null as Models | null,
-  message: '',
-  attachments: [] as Extract<Content, { kind: 'image' }>[],
-  uncertain: null as { id: string; session: string; branch: string; text: string; input: Input } | null,
-  pendingCopy: null as CopyRequest | null,
-  pendingBranch: null as BranchRequest | null,
-  following: true,
-  tailHoldUntil: 0,
-  version: 0,
   collapsedProjects: new Set<string>(),
   sessionLimits: new Map<string, number>(),
-  historyStarts: new Map<string, string>(),
 };
 export const unread = new Set<string>();
 export function observeView(view: Session) {

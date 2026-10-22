@@ -1,3 +1,4 @@
+import { createSignal } from 'solid-js';
 import { rpc, type RpcClient } from './rpc';
 import type { Change, Scope, Snapshot } from './protocol';
 
@@ -6,6 +7,14 @@ type Observation = { scope: Scope; users: number; id?: string; pending?: Promise
 export class Subscriptions {
   private readonly desired = new Map<string, Observation>();
   private generation = 0;
+  private readonly status = createSignal(0);
+  private publish() {
+    this.status[1]((version) => version + 1);
+  }
+  isReady(scope: Scope) {
+    this.status[0]();
+    return !!this.desired.get(JSON.stringify(scope))?.id;
+  }
   install: (snapshot: Snapshot) => void = () => {};
   change: (event: Change) => void = () => {};
   constructor(private readonly client: RpcClient) {}
@@ -29,6 +38,7 @@ export class Subscriptions {
         released = true;
         if (--current.users) return;
         if (this.desired.get(key) === current) this.desired.delete(key);
+        this.publish();
         if (current.id && this.client.connected) void this.client.unsubscribe(current.id).catch(() => {});
       },
     };
@@ -37,6 +47,7 @@ export class Subscriptions {
     const key = JSON.stringify({ kind: 'session', session_id: id });
     const observation = this.desired.get(key);
     this.desired.delete(key);
+    this.publish();
     if (observation?.id && this.client.connected)
       void this.client.unsubscribe(observation.id).catch(() => {});
   }
@@ -46,6 +57,7 @@ export class Subscriptions {
       observation.id = undefined;
       observation.pending = undefined;
     }
+    this.publish();
   }
   async restore() {
     const ordered = [...this.desired].sort(
@@ -70,8 +82,10 @@ export class Subscriptions {
         },
       )
       .then((id) => {
-        if (valid()) observation.id = id;
-        else if (generation === this.generation && this.client.connected)
+        if (valid()) {
+          observation.id = id;
+          this.publish();
+        } else if (generation === this.generation && this.client.connected)
           void this.client.unsubscribe(id).catch(() => {});
       })
       .finally(() => {

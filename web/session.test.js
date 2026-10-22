@@ -1,7 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { waitForApp, rpcCall, openSettings } from './test-helpers.js';
+import { waitForApp, rpcCall, openSettings, clickNewSession } from './test-helpers.js';
 const base=process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser=await chromium.launch({executablePath:process.env.ASH_WEB_BROWSER_PATH,args:['--no-sandbox']});
 const context=await browser.newContext({viewport:{width:1440,height:960}});
@@ -28,7 +28,7 @@ await page.routeWebSocket('**/rpc',route=>{
   });
 });
 try {
-  await page.goto(base);await waitForApp(page);await page.locator('.new-session').first().click();
+  await page.goto(base);await waitForApp(page);await clickNewSession(page);
   await page.locator('#message-input').fill('lost response');await page.locator('#message-input').press('Enter');
   await commit;await page.close();
   const scopes=[];
@@ -140,18 +140,23 @@ try {
   assert.equal(await current.locator('#message-input').inputValue(),'fail');
   assert.equal((await rpcCall(base,'session/read',{session_id:copy})).messages.filter(m=>m.role==='user'&&m.queue?.kind==='queued').length,0,'Retry forks before input and fills a draft without submitting');
   await current.getByRole('button',{name:'固定 root 面板',exact:true}).click();
-  await current.locator('.new-session').first().click();await current.locator('#message-input').fill('other agent view');await current.locator('#message-input').press('Enter');
+  await clickNewSession(current);await current.locator('#message-input').fill('other agent view');await current.locator('#message-input').press('Enter');
   await current.getByText('Fixture reply: other agent view',{exact:true}).waitFor();
   const other=await current.locator('.session-row.selected').getAttribute('data-session');
   assert.notEqual(other,copy);
+  // Return to the workspace with the bound panel for the reconnect check.
+  await current.locator(`.session-row[data-session="${copy}"]`).click();
+  await current.getByRole('tab',{name:'root',exact:true}).waitFor();
   const before=scopes.length;
-  await current.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));});
-  await current.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:false});document.dispatchEvent(new Event('visibilitychange'));});
+  await current.keyboard.press('Control+k');
+  await current.getByRole('option').filter({hasText:'刷新状态'}).click();
   await current.waitForFunction(()=>document.querySelector('#message-input') && !document.querySelector('#message-input').disabled);
-  // Each reconnect restores the active conversation and the independently bound Agent panel.
-  for(let i=0;i<100 && scopes.slice(before).filter(s=>s.kind==='session').length<2;i++) await new Promise(resolve=>setTimeout(resolve,20));
+  // The active conversation and its duplicate panel share a single subscription.
+  for(let i=0;i<100 && scopes.slice(before).filter(s=>s.kind==='session').length<1;i++) await new Promise(resolve=>setTimeout(resolve,20));
   const restored=scopes.slice(before).filter(s=>s.kind==='session').map(s=>s.session_id);
-  assert.ok(restored.includes(copy),'Bound Agent observation is restored');assert.ok(restored.includes(other),'Current Session observation is restored');
+  assert.deepEqual(restored,[copy],'The active conversation and pinned panel share one restored observation');assert.ok(!restored.includes(other),'Unmounted session observations are not restored');
+  await current.locator(`.session-row[data-session="${other}"]`).click();
+  await current.getByText('Fixture reply: other agent view',{exact:true}).waitFor();
   // Deleting another conversation preserves the current rows, content, controls and reading position.
   const disposable=crypto.randomUUID();
   await rpcCall(base,'session/copy',{source_session_id:identity.session,session_id:disposable});
@@ -236,4 +241,7 @@ try {
   await peer.close();
   assert.deepEqual(errors,[]);
   console.log('Pre-send durable identity, lost response/reload deduplication, full Copy UI, archive Settings restoration, permanent deletion and bound Agent reconnect pass');
+} catch (error) {
+  for (const page of context.pages()) console.error(page.url(), (await page.locator('body').innerText()).slice(0, 3000));
+  throw error;
 } finally {await browser.close();}

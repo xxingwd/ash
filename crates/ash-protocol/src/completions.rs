@@ -138,6 +138,9 @@ impl sse::Decoder for CompletionsDecoder {
 
         let chunk: Value = serde_json::from_str(data)
             .map_err(|error| ProtocolError::InvalidResponse(error.to_string()))?;
+        if chunk.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(stream_error(&chunk));
+        }
         let mut items = Vec::new();
         if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
             items.push(usage_event(
@@ -210,11 +213,43 @@ impl sse::Decoder for CompletionsDecoder {
     }
 }
 
+fn stream_error(chunk: &Value) -> ProtocolError {
+    let error = &chunk["error"];
+    let error_type = error["type"].as_str();
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("Chat Completions stream error");
+    match error_type {
+        Some("authentication_error" | "permission_error") => ProtocolError::Auth {
+            message: message.to_string(),
+        },
+        Some("rate_limit_error") => ProtocolError::RateLimited {
+            message: message.to_string(),
+        },
+        Some("server_error") => ProtocolError::Upstream {
+            status: 500,
+            message: message.to_string(),
+        },
+        Some(error_type) => ProtocolError::InvalidResponse(format!("{error_type}: {message}")),
+        None => ProtocolError::InvalidResponse(message.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
     use ash_core::{Content, Item, ToolCall, ToolCallId};
+
+    #[test]
+    fn stream_error_is_not_treated_as_an_empty_chunk() {
+        let decoded = CompletionsDecoder::default()
+            .decode(r#"{"error":{"message":"invalid key","type":"authentication_error"}}"#);
+        let Err(error) = decoded else {
+            panic!("expected a stream error");
+        };
+        assert!(matches!(error, ProtocolError::Auth { .. }));
+    }
 
     #[test]
     fn aggregates_fragmented_tool_call() {

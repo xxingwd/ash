@@ -92,7 +92,7 @@ const tests = [
     assert.ok(await focused.evaluate(node => node.isConnected && node === document.activeElement));
   }],
   ['returning to the tab preserves history, disclosures and selection', async ({ page, calls }) => {
-    await page.locator('.tool-card-header button.tool-name').click();
+    await page.locator('.tool-block').click();
     await page.locator('.tool-card-body').waitFor();
     await page.locator('#conversation').evaluate(node => { node.scrollTop = 200; }); await frames(page);
     await page.locator('#message-output [data-step="text"] .markdown p').first().evaluate(node => {
@@ -104,9 +104,9 @@ const tests = [
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.waitForFunction(() => !document.getElementById('message-input').disabled); await frames(page);
-    assert.equal(calls.filter(method => method === 'initialize').length, before + 1);
+    assert.equal(calls.filter(method => method === 'initialize').length, before, 'Tab visibility does not reconnect');
     assert.ok(await page.evaluate(() => window.savedParagraph.isConnected), 'Snapshots keep committed content nodes');
-    assert.equal(await page.locator('.tool-card-header button.tool-name').getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('.tool-block').getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('#conversation').evaluate(node => node.scrollTop), 200);
     assert.equal(await page.evaluate(() => window.getSelection().toString()), selected);
   }],

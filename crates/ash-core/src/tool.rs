@@ -67,24 +67,6 @@ impl ToolContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RepositoryInstruction {
-    pub path: std::path::PathBuf,
-    pub scope: std::path::PathBuf,
-    pub content: String,
-}
-
-impl RepositoryInstruction {
-    pub fn render(&self) -> String {
-        format!(
-            "Instructions from {} apply only to {} and descendants:\n{}",
-            self.path.display(),
-            self.scope.display(),
-            self.content
-        )
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LoopControl {
     #[default]
@@ -130,17 +112,10 @@ impl ToolOutput {
         content.extend(self.attachments.iter().cloned());
         for message in &self.messages {
             content.push(Content::Text("\n<received_message>".into()));
-            content.extend(message.model_input().content.iter().cloned());
+            content.extend(message.model_input().content);
             content.push(Content::Text("</received_message>".into()));
         }
         crate::Input { content }
-    }
-
-    pub fn display_text(&self) -> String {
-        std::iter::once(self.text.clone())
-            .chain(self.messages.iter().map(crate::ReceivedInput::display_text))
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     pub fn with_attachments(text: impl Into<String>, attachments: Vec<Content>) -> Self {
@@ -181,6 +156,10 @@ pub trait Tool: Send + Sync {
     }
     fn timeout(&self) -> ToolTimeout {
         ToolTimeout::Default
+    }
+    /// Collaboration tools opt out; every other tool occupies one tool permit.
+    fn acquires_tool_permit(&self) -> bool {
+        true
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
@@ -228,6 +207,10 @@ impl Tool for InstructedTool {
 
     fn timeout(&self) -> ToolTimeout {
         self.tool.timeout()
+    }
+
+    fn acquires_tool_permit(&self) -> bool {
+        self.tool.acquires_tool_permit()
     }
 
     fn definition(&self) -> ToolDefinition {

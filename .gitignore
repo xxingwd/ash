@@ -1,4 +1,6 @@
 /target/
+/.vite/
+/.worktrees/
 /.task/
 /tmp/
 /.env

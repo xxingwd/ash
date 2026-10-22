@@ -12,7 +12,7 @@ import { Icon, Spinner } from './icon';
 import { Brand } from './brand';
 import styles from './sidebar.module.css';
 import { toggleSide } from '../layout';
-import { primaryKey } from '../workspace-shortcuts';
+import { shortcutLabel } from '../shortcuts';
 import { PanelLeftClose } from 'lucide-solid';
 
 function SessionStatus(props: { view: Session | undefined; unread: boolean }) {
@@ -37,10 +37,6 @@ export function Sidebar() {
   const directories = createMemo(() => {
     projects.version();
     return ui.projects.map((project) => project.directory);
-  });
-  const busy = createMemo(() => {
-    projects.version();
-    return ui.navigationBusy;
   });
   return (
     <Drawer name="projects" class={`left-rail ${styles.root}`} label="项目与会话导航">
@@ -74,7 +70,7 @@ export function Sidebar() {
       >
         <Icon name="search" />
         <span>搜索</span>
-        <span class="shortcut-hint">{primaryKey} K</span>
+        <span class="shortcut-hint">{shortcutLabel('commandPalette')}</span>
       </Button>
       <div class="rail-heading">
         <span>项目</span>
@@ -94,7 +90,6 @@ export function Sidebar() {
         onScroll={() => closeContextMenu(false)}
         id="project-list"
         aria-label="项目列表"
-        aria-busy={busy()}
       >
         <For
           each={directories()}

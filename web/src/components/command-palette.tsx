@@ -11,7 +11,7 @@ import { ui, header, projects, projectName, sessionsFor } from '../store';
 import { actions } from '../actions';
 import { toggleSide } from '../layout';
 import { toggleTerminal, newTerminal } from '../terminal-state';
-import { primaryKey } from '../workspace-shortcuts';
+import { shortcutLabel } from '../shortcuts';
 import { Icon } from './icon';
 
 type Command = {
@@ -36,14 +36,13 @@ export function CommandPalette() {
     const project = ui.project;
     const hasProject = !!project;
     const canAct =
-      !!ui.session && ui.ready && !ui.view?.active_message_id && !ui.view?.queued && !ui.actionBusy;
+      !!ui.session && ui.ready && !ui.view?.active_message_id && !ui.view?.queued && !ui.local.actionBusy;
     return [
       {
         id: 'new-session',
         label: '新建会话',
         detail: '在当前项目中开始新的会话',
-        keys: 'Alt N',
-        disabled: !hasProject || ui.navigationBusy,
+        disabled: !hasProject,
         run: () => project && actions.newDraft(project),
       },
       { id: 'open-project', label: '打开项目', detail: '添加项目目录', run: openProjectDialog },
@@ -52,7 +51,7 @@ export function CommandPalette() {
         label: '全局设置',
         detail: '设置与偏好',
         keywords: 'settings',
-        keys: `${primaryKey} ,`,
+        keys: shortcutLabel('settings'),
         run: () => openSettings(),
       },
       {
@@ -91,18 +90,10 @@ export function CommandPalette() {
         run: () => openSettings('archived'),
       },
       {
-        id: 'refresh-projects',
-        label: '刷新项目列表',
-        detail: '重新加载项目与会话',
-        disabled: ui.navigationBusy,
-        run: () => void actions.refreshProjects(),
-      },
-      {
-        id: 'refresh-status',
-        label: '刷新会话状态',
-        detail: '重新连接当前会话',
-        disabled: !ui.session || ui.navigationBusy,
-        run: () => void actions.refreshStatus(),
+        id: 'refresh',
+        label: '刷新状态',
+        detail: '重新连接并同步项目与会话',
+        run: () => void actions.refresh(),
       },
       {
         id: 'compact',
@@ -115,7 +106,7 @@ export function CommandPalette() {
         id: 'left-sidebar',
         label: '显示 / 隐藏项目侧栏',
         detail: '调整工作区布局',
-        keys: `${primaryKey} B`,
+        keys: shortcutLabel('toggleNavigation'),
         run: () => toggleSide('left'),
       },
       {
@@ -123,7 +114,7 @@ export function CommandPalette() {
         label: '显示 / 隐藏工作区侧栏',
         detail: '文件、Git 与 Agent',
         disabled: !hasProject,
-        keys: `${primaryKey} Alt B`,
+        keys: shortcutLabel('toggleWorkspace'),
         run: () => toggleSide('right'),
       },
       {
@@ -132,7 +123,7 @@ export function CommandPalette() {
         detail: '底部终端面板',
         keywords: 'terminal',
         disabled: !hasProject,
-        keys: 'Ctrl `',
+        keys: shortcutLabel('toggleTerminal'),
         run: toggleTerminal,
       },
       {
@@ -141,7 +132,7 @@ export function CommandPalette() {
         detail: '新的终端标签页',
         keywords: 'terminal',
         disabled: !hasProject,
-        keys: 'Ctrl Shift `',
+        keys: shortcutLabel('newTerminal'),
         run: newTerminal,
       },
       ...ui.projects.flatMap((project) =>
@@ -151,8 +142,7 @@ export function CommandPalette() {
             id: `session:${row.id}`,
             label: row.title || '新会话',
             detail: `切换会话 · ${projectName(project)}`,
-            disabled: ui.navigationBusy,
-            run: () => void actions.navigate(project, row.id),
+            run: () => actions.navigate(project, row.id),
           })),
       ),
     ];

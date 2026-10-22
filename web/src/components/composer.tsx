@@ -8,7 +8,6 @@ import { createMemo, createSignal, For, Show } from 'solid-js';
 import { conversation, facts, header, ui, projectName } from '../store';
 import { inputText, inputOf } from '../state';
 import { mutateSession } from '../controller';
-import { shortNumber } from '../format';
 import { Icon, Spinner } from './icon';
 import { setNotice } from '../overlays';
 import { createMediaQuery } from '../media';
@@ -21,10 +20,10 @@ export function ConversationHeader() {
     return {
       project: ui.project,
       title: ui.view?.title || '新会话',
-      active: !!(ui.session || ui.draft),
+      active: !!ui.current,
       session: ui.session,
       selected: ui.view?.selected_branch_id,
-      busy: !!ui.actionBusy || !!ui.pendingBranch || !ui.ready,
+      busy: !!ui.local.actionBusy || !!ui.local.pendingBranch || !ui.ready,
       branches: [...facts.branches.values()].filter((b) => b.session_id === ui.session),
     };
   });
@@ -106,7 +105,7 @@ function PendingInputs() {
               };
               const disabled = () => {
                 header.version();
-                return cancelling() || !ui.ready || ui.navigationBusy || !!facts.messages.get(id)?.source;
+                return cancelling() || !ui.ready || !!facts.messages.get(id)?.source;
               };
               const cancel = async () => {
                 if (disabled()) return;
@@ -144,40 +143,68 @@ function PendingInputs() {
     </Show>
   );
 }
+function readFile(file: File, mode: 'data' | 'text') {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result);
+      resolve(mode === 'data' ? result.split(',')[1] : result);
+    };
+    reader.onerror = () => reject(new Error(`无法读取“${file.name}”。`));
+    if (mode === 'data') reader.readAsDataURL(file);
+    else reader.readAsText(file);
+  });
+}
 export function Composer() {
-  let imageInput: HTMLInputElement | undefined;
-  let imageReads = Promise.resolve();
-  const addImages = (files: File[]) => {
-    const session = ui.session,
-      project = ui.project?.id,
-      version = ui.version;
-    imageReads = imageReads.then(async () => {
-      if (!state().writable || state().uncertain || ui.sending || ui.version !== version) return;
-      const images = files.filter((f) =>
-        ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type),
-      );
+  let fileInput: HTMLInputElement | undefined;
+  let fileReads = Promise.resolve();
+  const imageType = (file: File) => {
+    if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) return file.type;
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    return { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }[
+      extension ?? ''
+    ];
+  };
+  const addFiles = (files: File[]) => {
+    const owner = ui.current,
+      session = ui.session,
+      project = ui.project?.id;
+    fileReads = fileReads.then(async () => {
+      if (!state().visible || state().uncertain || ui.local.sending || ui.current !== owner) return;
       try {
-        for (const file of images) {
-          const bytes =
-            new TextEncoder().encode(ui.message).length +
-            ui.attachments.reduce((size, image) => size + (image.data.length * 3) / 4 + 128, 128);
-          if (bytes + file.size + 128 > 8 * 1024 * 1024) throw new Error('消息和图片合计不能超过 8 MB。');
-          const data = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result).split(',')[1]);
-            reader.onerror = () => reject(new Error('无法读取图片。'));
-            reader.readAsDataURL(file);
-          });
+        for (const file of files) {
+          const used =
+            new TextEncoder().encode(ui.local.message).length +
+            ui.local.attachments.reduce(
+              (size, item) =>
+                size +
+                (item.kind === 'image'
+                  ? (item.data.length * 3) / 4
+                  : new TextEncoder().encode(`${item.name}\n${item.text}`).length) +
+                128,
+              128,
+            );
+          if (used + file.size + 128 > 8 * 1024 * 1024) throw new Error('消息和文件合计不能超过 8 MB。');
+          const type = imageType(file);
+          const attachment = type
+            ? {
+                kind: 'image' as const,
+                media_type: type,
+                data: await readFile(file, 'data'),
+              }
+            : { kind: 'file' as const, name: file.name, text: await readFile(file, 'text') };
+          if (attachment.kind === 'file' && attachment.text.includes('\0'))
+            throw new Error(`暂不支持二进制文件“${file.name}”。`);
           if (
             ui.session !== session ||
             ui.project?.id !== project ||
-            ui.version !== version ||
+            ui.current !== owner ||
             !state().writable ||
             state().uncertain ||
-            ui.sending
+            ui.local.sending
           )
             return;
-          ui.attachments = [...ui.attachments, { kind: 'image', media_type: file.type, data }];
+          ui.local.attachments = [...ui.local.attachments, attachment];
           actions.inputChanged();
         }
       } catch (error) {
@@ -189,16 +216,15 @@ export function Composer() {
   const state = createMemo(() => {
     header.version();
     const phase = ui.view?.stopping ? 'cancelling' : ui.view?.active_message_id ? 'running' : 'idle',
-      hasInput = !!ui.message.trim() || !!ui.uncertain || !!ui.attachments.length;
-    const stopping = phase === 'cancelling' || ui.actionBusy === 'cancel';
-    const stop = stopping || (phase === 'running' && !hasInput && !ui.sending);
-    const writable =
-      !ui.navigationBusy && !ui.modelBusy && ui.ready && (ui.draft || (!!ui.view && !ui.view.stopping));
+      hasInput = !!ui.local.message.trim() || !!ui.local.uncertain || !!ui.local.attachments.length;
+    const stopping = phase === 'cancelling' || ui.local.actionBusy === 'cancel';
+    const stop = stopping || (phase === 'running' && !hasInput && !ui.local.sending);
+    const writable = !ui.local.modelBusy && ui.ready && (ui.draft || (!!ui.view && !ui.view.stopping));
     const label = stopping
       ? '正在停止'
-      : ui.sending
+      : ui.local.sending
         ? '正在发送消息'
-        : ui.uncertain
+        : ui.local.uncertain
           ? '确认上次发送'
           : stop
             ? '停止执行'
@@ -210,14 +236,14 @@ export function Composer() {
       stop,
       label,
       writable,
-      working: stopping || ui.sending,
-      disabled: !writable || ui.sending || stopping || (stop ? ui.actionBusy === 'cancel' : !hasInput),
-      visible: !!(ui.session || ui.draft),
-      uncertain: !!ui.uncertain,
-      message: ui.message,
-      attachments: ui.attachments,
-      sending: ui.sending,
-      ready: ui.ready || ui.draft,
+      working: stopping || ui.local.sending,
+      disabled:
+        !writable || ui.local.sending || stopping || (stop ? ui.local.actionBusy === 'cancel' : !hasInput),
+      visible: !!ui.current,
+      uncertain: !!ui.local.uncertain,
+      message: ui.local.message,
+      attachments: ui.local.attachments,
+      sending: ui.local.sending,
     };
   });
   return (
@@ -226,9 +252,9 @@ export function Composer() {
       <form
         onPaste={(event) => {
           const files = Array.from(event.clipboardData?.files ?? []);
-          if (files.some((f) => f.type.startsWith('image/'))) {
+          if (files.length) {
             event.preventDefault();
-            addImages(files);
+            addFiles(files);
           }
         }}
         onDragOver={(event) => {
@@ -236,7 +262,7 @@ export function Composer() {
         }}
         onDrop={(event) => {
           event.preventDefault();
-          addImages(Array.from(event.dataTransfer?.files ?? []));
+          addFiles(Array.from(event.dataTransfer?.files ?? []));
         }}
         onSubmit={(event) => actions.submit(event)}
         class="composer"
@@ -247,9 +273,9 @@ export function Composer() {
       >
         <TextField
           value={state().message}
-          disabled={!state().writable || state().uncertain}
+          disabled={!state().visible || state().uncertain}
           onChange={(value) => {
-            ui.message = value;
+            ui.local.message = value;
             actions.inputChanged();
           }}
         >
@@ -264,26 +290,31 @@ export function Composer() {
               }
             }}
             id="message-input"
-            placeholder={
-              !state().visible ? '选择会话后发送消息…' : state().ready ? '向 Ash 发送消息…' : '等待会话连接…'
-            }
+            placeholder="向 Ash 发送消息…"
             rows="2"
           />
           <TextField.Description class="sr-only">Enter 发送，Shift + Enter 换行。</TextField.Description>
         </TextField>
         <Show when={state().attachments.length}>
-          <div class="composer-images">
+          <div class="composer-attachments">
             <For each={state().attachments}>
-              {(image) => (
-                <div class="composer-image">
-                  <img src={`data:${image.media_type};base64,${image.data}`} alt="待发送图片" />
+              {(attachment) => (
+                <div class={attachment.kind === 'image' ? 'composer-image' : 'composer-file'}>
+                  {attachment.kind === 'image' ? (
+                    <img src={`data:${attachment.media_type};base64,${attachment.data}`} alt="待发送图片" />
+                  ) : (
+                    <>
+                      <Icon name="file" />
+                      <span title={attachment.name}>{attachment.name}</span>
+                    </>
+                  )}
                   <Button
                     type="button"
                     class="icon-button"
-                    aria-label="移除图片"
+                    aria-label={attachment.kind === 'image' ? '移除图片' : `移除 ${attachment.name}`}
                     disabled={state().uncertain || state().sending}
                     onClick={() => {
-                      ui.attachments = ui.attachments.filter((i) => i !== image);
+                      ui.local.attachments = ui.local.attachments.filter((item) => item !== attachment);
                       actions.inputChanged();
                     }}
                   >
@@ -297,32 +328,26 @@ export function Composer() {
         <div class="composer-footer">
           <div class="composer-controls">
             <input
-              ref={imageInput}
+              ref={fileInput}
               type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
               multiple
               hidden
               onChange={(event) => {
-                addImages(Array.from(event.currentTarget.files ?? []));
+                addFiles(Array.from(event.currentTarget.files ?? []));
                 event.currentTarget.value = '';
               }}
             />
             <Button
               class="icon-button"
               type="button"
-              aria-label="添加图片"
-              title="添加图片"
-              disabled={!state().writable || state().uncertain || state().sending}
-              onClick={() => imageInput?.click()}
+              aria-label="添加文件"
+              title="添加文件"
+              disabled={!state().visible || state().uncertain || state().sending}
+              onClick={() => fileInput?.click()}
             >
-              <Icon name="image" />
+              <Icon name="attach" />
             </Button>
             <ModelSelect />
-            <div class="composer-hints">
-              <span id="draft-count">
-                {state().message.length ? `${shortNumber(state().message.length)} 字符` : ''}
-              </span>
-            </div>
           </div>
           <div class="composer-actions">
             <Show when={state().phase === 'running' && !state().stop}>

@@ -1,54 +1,42 @@
-import { Show } from 'solid-js';
-import { header, ui } from '../store';
+import { lazy } from 'solid-js';
 import type { PanelInstance } from '../panels';
-import { AgentPlugin } from './agent-plugin';
-import { ExplorerPanel } from './explorer-panel';
-import { GitPanel } from './git-panel';
-import { PreviewPanel } from './preview-panel';
-import { DiffPanel } from './diff-panel';
+import { createResourceView } from '../detail-state';
+import { createBrowserState } from '../panel-state';
 
-/** Plugins resolve an explicit source; only this boundary knows about the current project. */
+const Agent = lazy(() => import('./agent-plugin').then((m) => ({ default: m.AgentPlugin })));
+const Explorer = lazy(() => import('./explorer-panel').then((m) => ({ default: m.ExplorerPanel })));
+const Git = lazy(() => import('./git-panel').then((m) => ({ default: m.GitPanel })));
+const Preview = lazy(() => import('./preview-panel').then((m) => ({ default: m.PreviewPanel })));
+const Diff = lazy(() => import('./diff-panel').then((m) => ({ default: m.DiffPanel })));
+
+/** Every target is explicit. Passive state survives unmounting; effects do not. */
 export function PanelContent(props: { panel: PanelInstance; active: boolean }) {
   const spec = props.panel.spec;
   switch (spec.kind) {
     case 'agent':
-      return <AgentPlugin source={spec.source} active={props.active} />;
+      return <Agent sessionId={spec.sessionId} active={props.active} />;
     case 'web':
-      return <PreviewPanel target={{ kind: 'url', url: spec.url }} active={props.active} />;
+      return <Preview target={{ kind: 'url', url: spec.url }} />;
     case 'diff':
-      return <DiffPanel target={spec.target} />;
+      return <Diff target={spec.target} view={(props.panel.view ??= createResourceView())} />;
     case 'explorer':
-    case 'git': {
-      const directory = () => {
-        if (spec.source.mode === 'bound') return spec.source.directory;
-        header.version();
-        return ui.project?.directory;
-      };
       return (
-        <Show when={directory()} keyed fallback={<p class="resource-empty">选择项目后使用工作区工具。</p>}>
-          {(dir) => (
-            <Show
-              when={spec.kind === 'explorer'}
-              fallback={
-                <GitPanel
-                  directory={dir}
-                  path={spec.source.mode === 'bound' ? spec.source.path : undefined}
-                  active={props.active}
-                  storageKey={props.panel.fixed ? undefined : `ash:split:${props.panel.id}`}
-                />
-              }
-            >
-              <ExplorerPanel
-                directory={dir}
-                path={spec.source.mode === 'bound' ? spec.source.path : undefined}
-                line={props.panel.spec.kind === 'explorer' ? props.panel.spec.line : undefined}
-                active={props.active}
-                storageKey={props.panel.fixed ? undefined : `ash:split:${props.panel.id}`}
-              />
-            </Show>
-          )}
-        </Show>
+        <Explorer
+          directory={spec.directory}
+          path={spec.path}
+          line={props.panel.spec.kind === 'explorer' ? props.panel.spec.line : undefined}
+          state={(props.panel.browser ??= createBrowserState())}
+          active={props.active}
+        />
       );
-    }
+    case 'git':
+      return (
+        <Git
+          directory={spec.directory}
+          path={spec.path}
+          state={(props.panel.browser ??= createBrowserState())}
+          active={props.active}
+        />
+      );
   }
 }

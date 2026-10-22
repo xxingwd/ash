@@ -36,7 +36,7 @@ try {
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await openSettings(page);
   assert.deepEqual(await page.getByLabel('配色', { exact: true }).locator('option').allTextContents(), ['系统', '深色', '浅色']);
-  assert.equal(await page.locator('.appearance-field').count(), 3);
+  assert.equal(await page.locator('.appearance-field').count(), 4);
   assert.equal(await page.locator('.theme-config, .theme-preview, .font-search[placeholder]').count(), 0);
   assert.equal(await page.getByLabel('代码配色', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: '移除 Inter', exact: true }).isVisible(), true);
@@ -47,10 +47,10 @@ try {
   const heading = await page.locator('.thought-block .markdown :is(h2,h3,h4)').evaluate(node => getComputedStyle(node).color);
   const reply = await page.locator('.conversation-step[data-step="text"] .markdown p').evaluate(node => getComputedStyle(node).color);
   assert.equal(thinking, heading); assert.notEqual(thinking, reply);
-  await page.locator('.tool-card-header button.tool-name').click(); await page.locator('.tool-output pre').waitFor();
+  await page.locator('.tool-block').click(); await page.locator('.tool-output pre').waitFor();
   assert.equal(await page.locator('.tool-input pre').isVisible(), true);
   assert.match(await page.locator('.tool-input pre').innerText(), /pwd/);
-  await page.locator('.tool-card-header button.tool-name').focus(); await page.keyboard.press('Enter');
+  await page.locator('.tool-block').focus(); await page.keyboard.press('Enter');
   await page.locator('.tool-card-body').waitFor({state:'detached'});
   const light = await tokens(page);
   assert.equal(light['--text'], '#242424'); assert.equal(light['--skill'], '#695b8c');
@@ -64,21 +64,21 @@ try {
   assert.deepEqual(await tokens(sibling), light);
   for (const variant of ['light', 'dark']) {
     await setTheme(page, variant);
-    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-card-header button.tool-name').click();
+    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-block').click();
     await page.locator('#conversation').evaluate(node => node.scrollTop = 0);
     await page.screenshot({path:`../tmp/ui-review/tools-theme-${variant}.png`});
-    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-card-header button.tool-name').click();
+    await page.locator('.thought-block .disclosure-trigger').click(); await page.locator('.tool-block').click();
   }
   await page.emulateMedia({reducedMotion:'reduce'});
   for (const size of [{width:375,height:812},{width:812,height:375}]) {
     await page.setViewportSize(size); await page.evaluate(() => document.documentElement.style.fontSize = '20px');
-    await page.locator('.tool-card-header button.tool-name').click(); await page.locator('.tool-input pre').waitFor();
+    await page.locator('.tool-block').click(); await page.locator('.tool-input pre').waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.ok((await page.locator('.tool-card-header').boundingBox()).height >= 44);
     assert.ok((await page.locator('[data-copy-output]').boundingBox()).height >= 44);
     await page.locator('[data-copy-output]').evaluate(node => node.scrollIntoView({block:'center'}));
     await page.screenshot({path:`../tmp/ui-review/tools-theme-${size.width}.png`});
-    await page.locator('.tool-card-header button.tool-name').click();
+    await page.locator('.tool-block').click();
   }
   assert.deepEqual(errors, []);
   console.log('Compact tools, secondary thinking colors, theme persistence, cross-tab sync and responsive controls pass');

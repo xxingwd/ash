@@ -31,6 +31,7 @@ pub enum EngineEvent {
     Tail {
         message_id: MessageId,
         parts: Vec<Part>,
+        usage: Usage,
     },
     Tool {
         message_id: MessageId,
@@ -51,12 +52,13 @@ impl Events {
             sender,
         }
     }
-    async fn tail(&self, parts: Vec<Part>) {
+    async fn tail(&self, parts: Vec<Part>, usage: Usage) {
         let _ = self
             .sender
             .send(EngineEvent::Tail {
                 message_id: self.message_id,
                 parts,
+                usage,
             })
             .await;
     }
@@ -248,9 +250,10 @@ impl Runner {
         prepared: PreparedModelRequest<'_>,
         stream_tail: bool,
     ) -> Result<ModelResponse, AshError> {
-        for attempt in 0..=MAX_RETRIES {
+        let mut attempt = 0;
+        loop {
             if stream_tail {
-                self.events.tail(Vec::new()).await;
+                self.events.tail(Vec::new(), self.usage).await;
             }
             let permit = tokio::select! {
                 _ = self.cancellation.cancelled() => return Err(AshError::Cancelled),
@@ -261,6 +264,7 @@ impl Runner {
                     collect_response(
                         &mut stream,
                         stream_tail.then_some(&self.events),
+                        self.usage,
                         &self.cancellation,
                     )
                     .await
@@ -272,86 +276,78 @@ impl Runner {
             };
             drop(permit);
             self.usage = self.usage.saturating_add(response.stats());
-            let retry = matches!(&response,ModelResponse::Failed{error,..} if retryable(error))
-                || matches!(response, ModelResponse::Truncated { .. });
-            if !retry || attempt == MAX_RETRIES {
+            if !should_retry(&response) || attempt == MAX_RETRIES {
                 return Ok(response);
             }
             if stream_tail {
-                self.events.tail(Vec::new()).await;
+                self.events.tail(Vec::new(), self.usage).await;
             }
             tokio::select! {
                 _ = self.cancellation.cancelled() => return Err(AshError::Cancelled),
                 _ = tokio::time::sleep(retry_delay(attempt)) => {},
             }
+            attempt += 1;
         }
-        Err(AshError::Config("model retry exhausted".into()))
     }
     async fn output(&mut self, mut parts: Vec<Part>, execute: bool) -> Result<bool, AshError> {
-        let mut ids = HashSet::new();
-        if parts
-            .iter()
-            .any(|p| matches!(&p.body, PartBody::Tool { call_id,.. } if !ids.insert(call_id)))
-        {
-            return Err(ProtocolError::InvalidResponse(
-                "duplicate tool call id in one response".into(),
-            )
-            .into());
-        }
+        reject_duplicate_tool_calls(&parts)?;
         if execute {
-            // Each batch still runs tools in parallel; results keep the original Part order.
-            for batch in parts.chunks_mut(8) {
-                let completed = join_all(
-                    batch
-                        .iter()
-                        .filter(|p| matches!(p.body, PartBody::Tool { .. }))
-                        .map(|p| self.tool(p)),
-                )
-                .await;
-                for part in completed {
-                    if let Some(target) = batch.iter_mut().find(|p| p.id == part.id) {
-                        *target = part;
-                    }
-                }
-            }
+            self.execute_tool_batches(&mut parts).await;
         } else {
             parts.retain(Part::is_confirmable);
         }
-        let yielded = parts.iter().filter_map(Part::tool_call).any(|c| {
-            c.result
-                .as_ref()
-                .is_ok_and(|v| v.control == ash_core::LoopControl::Yield)
-        });
-        if !parts.is_empty() {
-            if parts
-                .iter()
-                .map(Part::byte_len)
-                .fold(0usize, usize::saturating_add)
-                > MAX_OUTPUT_BYTES
-            {
-                return Err(AppError::PayloadTooLarge.into());
-            }
-            let items = parts
-                .iter()
-                .flat_map(|p| {
-                    let (protocol, model) = p
-                        .provider
-                        .as_ref()
-                        .map(|d| (d.protocol.as_str(), d.model.as_str()))
-                        .unwrap_or(("", ""));
-                    p.model_items(&self.events.route, protocol, model)
-                })
-                .collect::<Vec<_>>();
-            self.committer.commit(parts, self.usage).await?;
-            self.agent.apply_items(&items)?;
-            self.context
-                .model
-                .append_current(items.into_iter().map(Arc::new))?;
-            if context_bytes(&self.context.model) > MAX_OUTPUT_BYTES {
-                return Err(AppError::PayloadTooLarge.into());
+        let yielded = tool_calls_yielded(&parts);
+        self.confirm_parts(parts).await?;
+        Ok(yielded)
+    }
+    async fn execute_tool_batches(&self, parts: &mut [Part]) {
+        for batch in parts.chunks_mut(8) {
+            let completed = join_all(
+                batch
+                    .iter()
+                    .filter(|part| matches!(part.body, PartBody::Tool { .. }))
+                    .map(|part| self.tool(part)),
+            )
+            .await;
+            for part in completed {
+                if let Some(target) = batch.iter_mut().find(|candidate| candidate.id == part.id) {
+                    *target = part;
+                }
             }
         }
-        Ok(yielded)
+    }
+    async fn confirm_parts(&mut self, parts: Vec<Part>) -> Result<(), AshError> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        if parts
+            .iter()
+            .map(Part::byte_len)
+            .fold(0usize, usize::saturating_add)
+            > MAX_OUTPUT_BYTES
+        {
+            return Err(AppError::PayloadTooLarge.into());
+        }
+        let items = parts
+            .iter()
+            .flat_map(|part| {
+                let (protocol, model) = part
+                    .provider
+                    .as_ref()
+                    .map(|data| (data.protocol.as_str(), data.model.as_str()))
+                    .unwrap_or(("", ""));
+                part.model_items(&self.events.route, protocol, model)
+            })
+            .collect::<Vec<_>>();
+        self.committer.commit(parts, self.usage).await?;
+        self.agent.apply_items(&items)?;
+        self.context
+            .model
+            .append_current(items.into_iter().map(Arc::new))?;
+        if context_bytes(&self.context.model) > MAX_OUTPUT_BYTES {
+            return Err(AppError::PayloadTooLarge.into());
+        }
+        Ok(())
     }
     async fn tool(&self, part: &Part) -> Part {
         let mut part = part.clone();
@@ -408,12 +404,7 @@ impl Runner {
         };
         context
             .run(async {
-                let _permit = if matches!(
-                    name,
-                    "wait_agent" | "message" | "agent" | "agent_status" | "remove_agent"
-                ) {
-                    None
-                } else {
+                let _permit = if tool.acquires_tool_permit() {
                     Some(
                         self.limits
                             .tools
@@ -421,6 +412,8 @@ impl Runner {
                             .await
                             .map_err(|_| ToolError::Cancelled)?,
                     )
+                } else {
+                    None
                 };
                 let output = tool.execute(context.clone(), arguments).await?;
                 self.agent.validate_output(&output)?;
@@ -541,6 +534,7 @@ impl ModelResponse {
 async fn collect_response(
     stream: &mut ModelStream,
     events: Option<&Events>,
+    base_usage: Usage,
     cancellation: &CancellationToken,
 ) -> ModelResponse {
     let mut accumulator = ResponseAccumulator::new();
@@ -553,7 +547,12 @@ async fn collect_response(
         match item {
             Ok(ModelEvent::Stop(reason)) => {
                 if let Some(events) = events {
-                    events.tail(accumulator.content.clone()).await;
+                    events
+                        .tail(
+                            accumulator.content.clone(),
+                            base_usage.saturating_add(accumulator.stats()),
+                        )
+                        .await;
                 }
                 return accumulator.finish(ResponseEnd::Stopped(reason));
             }
@@ -571,7 +570,7 @@ async fn collect_response(
                         ProtocolError::InvalidResponse("model output limit exceeded".into()),
                     ));
                 }
-                accumulator.apply(events, item).await;
+                accumulator.apply(events, item, base_usage).await;
             }
             Err(error) => return accumulator.finish(ResponseEnd::Failed(error)),
         }
@@ -602,7 +601,8 @@ impl ResponseAccumulator {
             output_tokens: 0,
         }
     }
-    async fn apply(&mut self, events: Option<&Events>, event: ModelEvent) {
+    async fn apply(&mut self, events: Option<&Events>, event: ModelEvent, base_usage: Usage) {
+        let usage_changed = matches!(event, ModelEvent::Usage { .. });
         match event {
             ModelEvent::Continuation(data) => {
                 self.finish_thought();
@@ -665,11 +665,17 @@ impl ResponseAccumulator {
             ModelEvent::Stop(_) => {}
         }
         if let Some(events) = events {
-            if self
-                .last_published
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(50))
+            if usage_changed
+                || self
+                    .last_published
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(50))
             {
-                events.tail(self.content.clone()).await;
+                events
+                    .tail(
+                        self.content.clone(),
+                        base_usage.saturating_add(self.stats()),
+                    )
+                    .await;
                 self.last_published = Some(Instant::now());
             }
         }
@@ -733,6 +739,36 @@ const fn retryable(error: &ProtocolError) -> bool {
             ..
         }
     )
+}
+
+fn should_retry(response: &ModelResponse) -> bool {
+    match response {
+        ModelResponse::Failed { error, .. } => retryable(error),
+        ModelResponse::Truncated { .. } => true,
+        ModelResponse::Stopped { .. } | ModelResponse::Cancelled { .. } => false,
+    }
+}
+
+fn reject_duplicate_tool_calls(parts: &[Part]) -> Result<(), AshError> {
+    let mut ids = HashSet::new();
+    if parts
+        .iter()
+        .any(|part| matches!(&part.body, PartBody::Tool { call_id, .. } if !ids.insert(call_id)))
+    {
+        return Err(ProtocolError::InvalidResponse(
+            "duplicate tool call id in one response".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn tool_calls_yielded(parts: &[Part]) -> bool {
+    parts.iter().filter_map(Part::tool_call).any(|call| {
+        call.result
+            .as_ref()
+            .is_ok_and(|output| output.control == ash_core::LoopControl::Yield)
+    })
 }
 
 fn retry_delay(attempt: u32) -> Duration {
@@ -873,6 +909,86 @@ mod tests {
             }
         }
         (task.await.unwrap(), message.parts)
+    }
+    #[tokio::test]
+    async fn streaming_tail_includes_cumulative_usage() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let events = Events::new(MessageId::new(), "test".into(), sender);
+        let base = Usage {
+            input_tokens: 5,
+            output_tokens: 2,
+            generation_ms: 10,
+        };
+        let mut accumulator = ResponseAccumulator::new();
+        accumulator
+            .apply(Some(&events), ModelEvent::Text("streaming".into()), base)
+            .await;
+        receiver.recv().await.unwrap();
+        accumulator.last_published = Some(Instant::now());
+        accumulator
+            .apply(
+                Some(&events),
+                ModelEvent::Usage {
+                    input_tokens: 12,
+                    output_tokens: 7,
+                },
+                base,
+            )
+            .await;
+        let EngineEvent::Tail { usage, .. } =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected a streaming tail");
+        };
+        assert_eq!(usage.input_tokens, 17);
+        assert_eq!(usage.output_tokens, 9);
+        assert!(usage.generation_ms >= base.generation_ms);
+    }
+    #[tokio::test]
+    async fn retry_keeps_usage_without_committing_the_failed_attempts_content() {
+        struct Retried(AtomicUsize);
+        impl ModelClient for Retried {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                let (text, input_tokens, output_tokens) = if first {
+                    ("discarded", 5, 2)
+                } else {
+                    ("confirmed", 12, 7)
+                };
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::Text(text.into())),
+                    Ok(ModelEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                    }),
+                    if first {
+                        Err(ProtocolError::Request("retry this attempt".into()))
+                    } else {
+                        Ok(ModelEvent::Stop(StopReason::EndTurn))
+                    },
+                ])))
+            }
+        }
+        let model = Arc::new(Retried(AtomicUsize::new(0)));
+        let (outcome, parts) = recorded_execution(
+            model.clone(),
+            Context {
+                model: ModelContext::default().with_current(Input::user("input"), Vec::new()),
+                compaction: None,
+            },
+            "unused".into(),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        assert_eq!(model.0.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+        assert_eq!(outcome.usage.input_tokens, 17);
+        assert_eq!(outcome.usage.output_tokens, 9);
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(&parts[0].body, PartBody::Text { text } if text == "confirmed"));
     }
     struct Budgeted {
         preparations: AtomicUsize,
@@ -1037,7 +1153,9 @@ mod tests {
         let (input, items) = resumed.current().unwrap();
         assert_eq!(input.text(), "current");
         assert!(items.iter().any(|item| matches!(item.as_ref(), ash_core::Item::Thought { text, .. } if text == "thought")));
-        assert!(items.iter().any(|item| item.text() == Some("working")));
+        assert!(items
+            .iter()
+            .any(|item| matches!(item.as_ref(), ash_core::Item::Text(text) if text == "working")));
         assert_eq!(
             items
                 .iter()

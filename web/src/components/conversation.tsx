@@ -1,17 +1,30 @@
-import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'solid-js';
+import {
+  children,
+  createEffect,
+  createMemo,
+  createSignal,
+  mapArray,
+  on,
+  onCleanup,
+  For,
+  Show,
+  type JSX,
+} from 'solid-js';
 import { Button } from '@kobalte/core/button';
 import { conversation, facts, ui, header } from '../store';
 import { inputText, inputOf, messageText } from '../state';
 import { actions } from '../actions';
+import { openCommandPalette, openProjectDialog } from '../overlays';
 import { readGroups, toolOf } from '../tool-display';
-import type { Message, Part, PartBody } from '../protocol';
-import { shortNumber } from '../format';
+import { transcriptDensity } from '../transcript-density';
+import type { Message, MessageResult, Part, PartBody } from '../protocol';
+import { shortNumber, formatTokensPerSecond, formatDuration } from '../format';
 import { Markdown } from './markdown';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
 import { AshLogo } from './brand';
 import { ToolDetail } from './tool-call';
-import { openProjectDialog, openCommandPalette } from '../overlays';
+import { revealExpansion } from '../reading';
 
 export function Conversation() {
   const allEntries = createMemo(() => {
@@ -24,7 +37,7 @@ export function Conversation() {
   const [expanding, setExpanding] = createSignal(false);
   const history = createMemo((previous?: { session: string | null; ids: string[]; start: number }) => {
     const ids = allEntries();
-    const saved = ui.session ? ui.historyStarts.get(ui.session) : undefined;
+    const saved = ui.local.historyStart;
     const index = saved ? ids.indexOf(saved) : -1;
     const boundary = index < 0 ? Math.max(0, ids.length - pageSize) : index;
     // Keep already loaded entries visible as new history arrives.
@@ -37,7 +50,7 @@ export function Conversation() {
   const entries = () => history().ids;
   createEffect(() => {
     const ids = allEntries();
-    if (ui.session && ids.length) ui.historyStarts.set(ui.session, ids[start()]);
+    if (ui.session && ids.length) ui.local.historyStart = ids[start()];
   });
   const expandHistory = (host: HTMLElement) => {
     if (!ui.session || !start() || expanding() || scrollDragging) return;
@@ -46,9 +59,9 @@ export function Conversation() {
       (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
     );
     const offset = anchor?.getBoundingClientRect().top;
-    ui.following = false;
+    ui.local.following = false;
     setExpanding(true);
-    ui.historyStarts.set(session, allEntries()[Math.max(0, start() - pageSize)]);
+    ui.local.historyStart = allEntries()[Math.max(0, start() - pageSize)];
     conversation.publish();
     requestAnimationFrame(() => {
       if (ui.session === session && anchor?.isConnected && offset !== undefined)
@@ -67,22 +80,35 @@ export function Conversation() {
   });
   const active = () => {
     conversation.version();
-    return !!(ui.session || ui.draft);
+    return !!ui.current;
   };
+  let shown = ui.current;
+  let restoring = false;
   createEffect(() => {
     conversation.version();
+    const view = ui.current;
+    const switched = view !== shown;
+    shown = view;
+    if (switched) restoring = true;
     requestAnimationFrame(() => {
+      if (ui.current !== view) return;
       const host = document.getElementById('conversation');
-      if (host && ui.following && performance.now() >= ui.tailHoldUntil && !window.getSelection()?.toString())
-        host.scrollTop = host.scrollHeight;
+      if (host && view) {
+        if (switched && !view.following) host.scrollTop = view.scrollTop;
+        if (view.following && performance.now() >= view.tailHoldUntil && !window.getSelection()?.toString())
+          host.scrollTop = host.scrollHeight;
+      }
+      restoring = false;
     });
   });
   const updateScroll = (host: HTMLElement) => {
+    if (restoring) return;
     const atBottom = host.scrollHeight - host.clientHeight - host.scrollTop <= 24;
-    if (!atBottom || scrollDragging) ui.following = false;
-    else if (performance.now() >= ui.tailHoldUntil) ui.following = true;
+    ui.local.scrollTop = host.scrollTop;
+    if (!atBottom || scrollDragging) ui.local.following = false;
+    else if (performance.now() >= ui.local.tailHoldUntil) ui.local.following = true;
     document.getElementById('scroll-bottom')?.classList.toggle('hidden', atBottom);
-    if (host.scrollTop <= 96 && !ui.following) expandHistory(host);
+    if (host.scrollTop <= 96 && !ui.local.following) expandHistory(host);
   };
   return (
     <ScrollArea
@@ -94,12 +120,12 @@ export function Conversation() {
       onScroll={(event) => updateScroll(event.currentTarget)}
       onScrollDragChange={(dragging) => {
         scrollDragging = dragging;
-        if (dragging) ui.following = false;
+        if (dragging) ui.local.following = false;
         else updateScroll(viewport);
       }}
       onWheel={(event) => {
         if (event.deltaY < 0) {
-          ui.following = false;
+          ui.local.following = false;
           if (event.currentTarget.scrollTop <= 96) expandHistory(event.currentTarget);
         }
       }}
@@ -107,7 +133,7 @@ export function Conversation() {
       <Show
         when={(() => {
           conversation.version();
-          return ui.pendingCopy;
+          return ui.local.pendingCopy;
         })()}
       >
         <Button class="secondary-button" onClick={() => actions.confirmCopy()}>
@@ -117,7 +143,7 @@ export function Conversation() {
       <Show
         when={(() => {
           conversation.version();
-          return ui.pendingBranch;
+          return ui.local.pendingBranch;
         })()}
       >
         <Button class="secondary-button" onClick={() => actions.confirmBranch()}>
@@ -134,7 +160,7 @@ export function Conversation() {
           <Button
             class="secondary-button"
             onClick={() => {
-              if (ui.project) void actions.navigate(ui.project, origin().session_id);
+              if (ui.project) actions.navigate(ui.project, origin().session_id);
             }}
           >
             打开源会话
@@ -183,7 +209,25 @@ export function Conversation() {
             </Button>
           </div>
         </Show>
-        <Show when={!entries().length}>
+        <Show
+          when={(() => {
+            conversation.version();
+            return !!ui.session && !ui.local.loaded;
+          })()}
+        >
+          <p class="resource-empty" role="status">
+            <Spinner /> 正在加载会话…
+          </p>
+        </Show>
+        <Show
+          when={
+            !entries().length &&
+            (() => {
+              conversation.version();
+              return ui.draft || ui.local.loaded;
+            })()
+          }
+        >
           <div class="welcome draft-welcome">
             <AshLogo />
             <h2>想做点什么？</h2>
@@ -202,7 +246,7 @@ export function Conversation() {
                   <Button
                     class="suggestion"
                     onClick={() => {
-                      ui.message = item.text;
+                      ui.local.message = item.text;
                       actions.inputChanged();
                       document.getElementById('message-input')?.focus();
                     }}
@@ -235,7 +279,7 @@ export function Conversation() {
     </ScrollArea>
   );
 }
-type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary' | 'notice';
+type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary';
 
 function Step(props: { kind: StepKind; children: JSX.Element; actions?: JSX.Element; user?: boolean }) {
   return (
@@ -256,32 +300,71 @@ function CopyStep(props: { text: string }) {
     </Show>
   );
 }
+function resultLabel(result?: MessageResult): string {
+  switch (result?.kind) {
+    case 'failed':
+      return `Failed: ${result.error}`;
+    case 'cancelled':
+      return 'Cancel';
+    case 'interrupted':
+      return 'Interrupted';
+    case 'truncated':
+      return 'Truncated';
+    case 'stopped':
+      return result.reason === 'max_tokens' ? 'Limit reached' : 'Worked';
+    case 'yielded':
+      return 'Worked';
+    case undefined:
+      return '';
+  }
+}
+function phaseLabel(message: Message) {
+  const last = message.parts.findLast(
+    ({ body }) => (body.kind !== 'reasoning' && body.kind !== 'text') || !!body.text,
+  );
+  return last?.body.kind === 'reasoning' ? 'Thinking' : 'Working';
+}
 function MessageRow(props: { message: Message; reads: ReturnType<typeof readGroups>; latest: boolean }) {
   const busy = () => {
     header.version();
-    return !!ui.actionBusy || !!ui.pendingBranch || !ui.ready;
+    return !!ui.local.actionBusy || !!ui.local.pendingBranch || !ui.ready;
   };
-  const running = () => props.message.execution?.kind === 'running';
+  const running = createMemo(() => props.message.execution?.kind === 'running');
+  const startedAt = createMemo(() => Date.parse(props.message.execution?.started_at ?? ''));
+  const [now, setNow] = createSignal(Date.now());
+  createEffect(() => {
+    if (!running() || !Number.isFinite(startedAt())) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+  const elapsed = createMemo(() => {
+    const execution = props.message.execution;
+    const end = execution?.kind === 'finished' ? Date.parse(execution.finished_at) : now();
+    return formatDuration(Math.max(0, end - startedAt()));
+  });
   const result = () => {
     const e = props.message.execution;
     return e?.kind === 'finished' ? e.result : undefined;
   };
   const text = () => messageText(props.message);
+  const label = () => (running() ? phaseLabel(props.message) : resultLabel(result()));
+  const concise = () => transcriptDensity() === 'concise';
+  const canToggle = createMemo(
+    () => concise() && segments(props.message.parts, running()).some((row) => row.kind === 'process'),
+  );
+  const [open, setOpen] = createSignal(running() || !concise());
+  createEffect(
+    on(
+      () => [transcriptDensity(), running()] as const,
+      ([mode, live], previous) => {
+        if (mode !== 'concise') setOpen(true);
+        else if (!previous || previous[0] !== mode || previous[1] !== live) setOpen(live);
+      },
+    ),
+  );
   const ids = createMemo(() => props.message.parts.map((p) => p.id));
-  const resultLabel = () => {
-    const r = result();
-    return r?.kind === 'failed'
-      ? r.error
-      : r?.kind === 'cancelled'
-        ? '已取消'
-        : r?.kind === 'interrupted'
-          ? '执行已中断'
-          : r?.kind === 'truncated'
-            ? '输出已截断'
-            : r?.kind === 'stopped' && r.reason === 'max_tokens'
-              ? '达到输出上限'
-              : '';
-  };
+  const toolCount = createMemo(() => props.message.parts.filter((part) => part.body.kind === 'tool').length);
   return (
     <div
       class="conversation-entry"
@@ -295,31 +378,30 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
         fallback={
           <div
             class="conversation-message assistant-message"
-            classList={{ 'has-copy-text': !!text().trim() }}
+            classList={{
+              concise: concise(),
+              'has-copy-text': !running() && !!text().trim(),
+            }}
           >
-            <For each={ids()}>
-              {(id) => {
-                const part = () => props.message.parts.find((p) => p.id === id)!;
-                return <PartView part={part()} streaming={running()} reads={props.reads} />;
-              }}
-            </For>
-            <Show when={running() && !ids().length}>
-              <Step kind="notice">
-                <span role="status">
-                  <Spinner />
-                  正在处理
-                </span>
-              </Step>
-            </Show>
-            <Show when={resultLabel()}>
-              <Step kind="notice">
-                <p
-                  classList={{ 'resource-error': result()?.kind === 'failed' }}
-                  role={result()?.kind === 'failed' ? 'alert' : 'status'}
-                >
-                  {resultLabel()}
-                </p>
-              </Step>
+            <Transcript message={props.message} streaming={running()} reads={props.reads} open={open()} />
+            <Show when={props.message.execution}>
+              {(execution) => (
+                <StatusContent
+                  label={label()}
+                  running={running()}
+                  failed={result()?.kind === 'failed'}
+                  elapsed={elapsed()}
+                  execution={execution()}
+                  tools={toolCount()}
+                  toggle={canToggle()}
+                  open={open()}
+                  onToggle={() => {
+                    const next = !open();
+                    setOpen(next);
+                    if (next) revealExpansion(document.getElementById(`message-${props.message.id}`));
+                  }}
+                />
+              )}
             </Show>
             <Show when={result()?.kind === 'failed' && props.message.reply_to}>
               <Button
@@ -330,26 +412,17 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                 重试输入
               </Button>
             </Show>
-            <Show when={props.message.execution}>
-              {(execution) => (
-                <div class="message-usage">
-                  <span>
-                    {shortNumber(execution().usage.input_tokens)} 输入 ·{' '}
-                    {shortNumber(execution().usage.output_tokens)} 输出
-                  </span>
-                </div>
-              )}
-            </Show>
             <Show
               when={
                 props.latest &&
+                !running() &&
                 (text().trim() ||
                   props.message.parts.some((p) => p.body.kind === 'tool' || p.body.kind === 'image'))
               }
             >
               <div class="message-actions">
                 <CopyStep text={text()} />
-                <Show when={!running() && props.message.role === 'assistant'}>
+                <Show when={props.message.role === 'assistant'}>
                   <Button
                     class="step-action"
                     aria-label="重新生成"
@@ -371,17 +444,15 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
           actions={
             props.message.source ? undefined : (
               <>
-                <Show when={!props.message.source}>
-                  <Button
-                    class="step-action"
-                    aria-label="撤回输入"
-                    title="撤回编辑"
-                    disabled={busy()}
-                    onClick={() => actions.branch('edit', props.message.id)}
-                  >
-                    <Icon name="undo" />
-                  </Button>
-                </Show>
+                <Button
+                  class="step-action"
+                  aria-label="撤回输入"
+                  title="撤回编辑"
+                  disabled={busy()}
+                  onClick={() => actions.branch('edit', props.message.id)}
+                >
+                  <Icon name="undo" />
+                </Button>
                 <Button
                   class="step-action"
                   aria-label="从此消息分支"
@@ -421,17 +492,246 @@ function InputPart(props: { part: Part }) {
   const text = () => (props.part.body.kind === 'text' ? props.part.body.text : '');
   return <div class="prose">{text()}</div>;
 }
-function PartView(props: { part: Part; streaming: boolean; reads: ReturnType<typeof readGroups> }) {
+function visiblePart(part: Part) {
+  return part.body.kind === 'text' || part.body.kind === 'reasoning' ? !!part.body.text.trim() : true;
+}
+type Segment = { key: string; kind: 'process'; ids: string[] } | { key: string; kind: 'part' };
+/** While running, every part stays in the scroller. Only a finished reply can know its last Text. */
+function segments(parts: readonly Part[], running: boolean): Segment[] {
+  const visible = parts.filter(visiblePart);
+  if (running)
+    return visible.length
+      ? [{ key: `process:${visible[0].id}`, kind: 'process', ids: visible.map((part) => part.id) }]
+      : [];
+  const last = visible.at(-1);
+  const answer = last?.body.kind === 'text' ? last.id : undefined;
+  const rows: Segment[] = [];
+  let process: string[] | undefined;
+  const flush = () => {
+    if (!process) return;
+    rows.push({ key: `process:${process[0]}`, kind: 'process', ids: process });
+    process = undefined;
+  };
+  for (const part of visible) {
+    if (part.id === answer || part.body.kind === 'summary') {
+      flush();
+      rows.push({ key: part.id, kind: 'part' });
+    } else (process ??= []).push(part.id);
+  }
+  flush();
+  return rows;
+}
+function StatusContent(props: {
+  label: string;
+  running: boolean;
+  failed: boolean;
+  elapsed: string;
+  execution: NonNullable<Message['execution']>;
+  tools: number;
+  toggle: boolean;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div
+      class="message-status"
+      classList={{ 'message-status-toggle': props.toggle }}
+      role={props.toggle ? 'button' : undefined}
+      tabIndex={props.toggle ? 0 : undefined}
+      aria-expanded={props.toggle ? props.open : undefined}
+      aria-label={props.toggle ? (props.open ? '收起过程' : '展开过程') : undefined}
+      title={props.toggle ? (props.open ? '收起过程' : '展开过程') : undefined}
+      onClick={() => props.toggle && props.onToggle()}
+      onKeyDown={(event) => {
+        if (!props.toggle || (event.key !== 'Enter' && event.key !== ' ')) return;
+        event.preventDefault();
+        props.onToggle();
+      }}
+    >
+      <span
+        class="message-result"
+        classList={{
+          'text-shimmer': props.running,
+          'message-complete': props.label === 'Worked',
+          'message-error': props.failed,
+        }}
+        role={props.failed ? 'alert' : 'status'}
+      >
+        {props.label}
+      </span>
+      <span class="message-stats" aria-label="执行统计">
+        <Show when={props.elapsed}>
+          <span role="timer">{props.elapsed}</span>
+        </Show>
+        <Show when={props.execution.usage.input_tokens > 0}>
+          <span>{shortNumber(props.execution.usage.input_tokens)} in</span>
+        </Show>
+        <Show when={props.execution.usage.output_tokens > 0}>
+          <span>{shortNumber(props.execution.usage.output_tokens)} out</span>
+        </Show>
+        <Show when={props.tools > 0}>
+          <span>{shortNumber(props.tools)} tools</span>
+        </Show>
+        <Show when={props.execution.usage.output_tokens > 0 && props.execution.usage.generation_ms > 0}>
+          <span>
+            {formatTokensPerSecond(props.execution.usage.output_tokens, props.execution.usage.generation_ms)}{' '}
+            tok/s
+          </span>
+        </Show>
+      </span>
+    </div>
+  );
+}
+function Transcript(props: {
+  message: Message;
+  streaming: boolean;
+  reads: ReturnType<typeof readGroups>;
+  open: boolean;
+}) {
+  // Parts own their components; changing process groups only moves their existing nodes.
+  const parts = mapArray(
+    () => props.message.parts.map((part) => part.id),
+    (id) => {
+      const content = children(() => (
+        <PartStep
+          part={props.message.parts.find((part) => part.id === id)}
+          streaming={props.streaming}
+          reads={props.reads}
+        />
+      ));
+      onCleanup(() => {
+        for (const node of content.toArray()) if (node instanceof Element) node.remove();
+      });
+      return { id, content };
+    },
+  );
+  const content = createMemo(() => new Map(parts().map((part) => [part.id, part.content])));
+  const rows = createMemo(() => segments(props.message.parts, props.streaming));
+  const concise = () => transcriptDensity() === 'concise';
+  return (
+    <div class="transcript">
+      <Show
+        when={concise()}
+        fallback={<For each={parts()}>{(part) => <PartMount content={part.content()} />}</For>}
+      >
+        <For each={rows().map((item) => item.key)}>
+          {(key) => {
+            const current = () => rows().find((item) => item.key === key)!;
+            const process = () => {
+              const item = current();
+              return item.kind === 'process' ? item.ids : undefined;
+            };
+            return (
+              <Show when={process()} fallback={<PartMount content={content().get(key)?.()} />}>
+                {(ids) => (
+                  <ProcessWindow
+                    parts={props.message.parts}
+                    hidden={!props.open}
+                    follow={props.open && props.streaming}
+                  >
+                    <For each={ids()}>{(id) => <PartMount content={content().get(id)?.()} />}</For>
+                  </ProcessWindow>
+                )}
+              </Show>
+            );
+          }}
+        </For>
+      </Show>
+    </div>
+  );
+}
+function PartMount(props: { content: JSX.Element }) {
+  return <div class="part-mount">{props.content}</div>;
+}
+function ProcessWindow(props: {
+  parts: readonly Part[];
+  children: JSX.Element;
+  hidden: boolean;
+  follow: boolean;
+}) {
+  let host!: HTMLDivElement;
+  let stick = true;
+  let scrollTop = 0;
+  let frame = 0;
+  const following = createMemo(() => props.follow);
+  const follow = () => {
+    frame = 0;
+    if (!following() || !stick || !host) return;
+    const selection = window.getSelection();
+    if (selection?.toString() && selection.anchorNode && host.contains(selection.anchorNode)) return;
+    host.scrollTop = host.scrollHeight;
+  };
+  createEffect(() => {
+    props.parts;
+    if (!following()) return;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(follow);
+  });
+  onCleanup(() => cancelAnimationFrame(frame));
+  return (
+    <div
+      class="process-window"
+      hidden={props.hidden}
+      ref={host}
+      onScroll={() => {
+        const top = host.scrollTop;
+        if (following() && top !== scrollTop) stick = host.scrollHeight - host.clientHeight - top <= 24;
+        scrollTop = top;
+      }}
+      onWheel={(event) => {
+        if (!following() || !host) return;
+        const upward = event.deltaY < 0;
+        const atTop = host.scrollTop <= 0;
+        const atBottom = host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
+        if ((upward && !atTop) || (!upward && !atBottom)) event.stopPropagation();
+      }}
+    >
+      {props.children}
+    </div>
+  );
+}
+function stepKind(part: Part): StepKind {
+  switch (part.body.kind) {
+    case 'reasoning':
+      return 'thought';
+    case 'tool':
+      return 'tool';
+    case 'summary':
+      return 'summary';
+    default:
+      return 'text';
+  }
+}
+function PartStep(props: { part?: Part; streaming: boolean; reads: ReturnType<typeof readGroups> }) {
+  const visible = () => {
+    const part = props.part;
+    if (!part) return;
+    const absorbed =
+      part.body.kind === 'tool' &&
+      part.body.name === 'read' &&
+      part.body.progress.kind === 'finished' &&
+      !(props.reads.get(part.id)?.length ?? 1);
+    return absorbed ? undefined : part;
+  };
+  return (
+    <Show when={visible()}>
+      {(part) => (
+        <Step kind={stepKind(part())}>
+          <PartContent part={part()} streaming={props.streaming} reads={props.reads} />
+        </Step>
+      )}
+    </Show>
+  );
+}
+function PartContent(props: { part: Part; streaming: boolean; reads: ReturnType<typeof readGroups> }) {
   switch (props.part.body.kind) {
     case 'text': {
       const text = () => (props.part.body.kind === 'text' ? props.part.body.text : '');
       return (
         <Show when={text()}>
-          <Step kind="text">
-            <div data-part={props.part.id}>
-              <Markdown text={text()} streaming={props.streaming} directory={ui.project?.directory} />
-            </div>
-          </Step>
+          <div data-part={props.part.id}>
+            <Markdown text={text()} streaming={props.streaming} directory={ui.project?.directory} />
+          </div>
         </Show>
       );
     }
@@ -439,14 +739,16 @@ function PartView(props: { part: Part; streaming: boolean; reads: ReturnType<typ
       const body = () => props.part.body as Extract<PartBody, { kind: 'reasoning' }>;
       return (
         <Show when={body().text}>
-          <Step kind="thought">
-            <details class="thought-block" data-part={props.part.id}>
-              <summary class="disclosure-trigger">思考 · {body().elapsed_seconds}s</summary>
-              <div class="disclosure-content">
-                <Markdown text={body().text} streaming={props.streaming} />
-              </div>
-            </details>
-          </Step>
+          <details
+            class="thought-block"
+            data-part={props.part.id}
+            onToggle={(event) => revealExpansion(event.currentTarget)}
+          >
+            <summary class="disclosure-trigger">Thinking · {body().elapsed_seconds}s</summary>
+            <div class="disclosure-content">
+              <Markdown text={body().text} streaming={props.streaming} />
+            </div>
+          </details>
         </Show>
       );
     }
@@ -455,38 +757,30 @@ function PartView(props: { part: Part; streaming: boolean; reads: ReturnType<typ
       const tool = createMemo(() => toolOf(props.part)!);
       const finished = () => body().progress.kind === 'finished';
       return (
-        <Show
-          when={!finished() || body().name !== 'read' || (props.reads.get(props.part.id)?.length ?? 1) > 0}
-        >
-          <Step kind="tool">
-            <div data-part={props.part.id}>
-              <ToolDetail
-                tool={tool()}
-                calls={finished() ? (props.reads.get(props.part.id) ?? [tool()]) : undefined}
-                directory={ui.project?.directory}
-                running={!finished()}
-              />
-            </div>
-          </Step>
-        </Show>
+        <div data-part={props.part.id}>
+          <ToolDetail
+            tool={tool()}
+            calls={finished() ? (props.reads.get(props.part.id) ?? [tool()]) : undefined}
+            directory={ui.project?.directory}
+            running={!finished()}
+          />
+        </div>
       );
     }
     case 'summary': {
       const text = () => (props.part.body.kind === 'summary' ? props.part.body.text : '');
       return (
-        <Step kind="summary">
-          <details class="summary-card" data-part={props.part.id}>
-            <summary class="disclosure-trigger">上下文摘要</summary>
-            <Markdown text={text()} />
-          </details>
-        </Step>
+        <details
+          class="summary-card"
+          data-part={props.part.id}
+          onToggle={(event) => revealExpansion(event.currentTarget)}
+        >
+          <summary class="disclosure-trigger">上下文摘要</summary>
+          <Markdown text={text()} />
+        </details>
       );
     }
     case 'image':
-      return (
-        <Step kind="text">
-          <InputPart part={props.part} />
-        </Step>
-      );
+      return <InputPart part={props.part} />;
   }
 }

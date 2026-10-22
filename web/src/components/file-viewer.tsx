@@ -9,7 +9,7 @@ import {
 } from '@pierre/diffs';
 import { codeStyles, codeTheme, useCodeTheme } from '../code-view';
 
-export function FileViewer(props: { text: string; path: string; line?: number }) {
+export function FileViewer(props: { text: string; path: string; line?: number; position?: { top: number } }) {
   let scroll!: HTMLDivElement;
   let content!: HTMLDivElement;
   const theme = useCodeTheme();
@@ -54,7 +54,13 @@ export function FileViewer(props: { text: string; path: string; line?: number })
     });
   });
   return (
-    <ScrollArea class="source-view resource-scroll" ref={scroll} tabIndex={0} aria-label="文件内容">
+    <ScrollArea
+      position={props.position}
+      class="source-view resource-scroll"
+      ref={scroll}
+      tabIndex={0}
+      aria-label="文件内容"
+    >
       <div class="code-content" ref={content} />
     </ScrollArea>
   );

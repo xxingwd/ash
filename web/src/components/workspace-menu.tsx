@@ -1,18 +1,19 @@
 import { ContextMenu } from '@kobalte/core/context-menu';
 import { createSignal, type Component, type JSX } from 'solid-js';
-import { activePanel, findPanel, closePanel, panelDescription } from '../panels';
+import { panelDescription, type Workspace } from '../panels';
 import { toggleSide } from '../layout';
 import { actions } from '../actions';
 import { MenuTrigger } from './context-menu';
 import { modalOpen } from '../overlays';
 
 export function WorkspaceHeaderMenu(props: {
+  workspace: Workspace;
   children: (Trigger: Component<{ children: JSX.Element }>) => JSX.Element;
 }) {
-  const [target, setTarget] = createSignal(activePanel());
+  const [target, setTarget] = createSignal(props.workspace.active());
   const focus = { restore: true };
   let trigger!: HTMLDivElement;
-  const panel = () => findPanel(target());
+  const panel = () => props.workspace.find(target());
   const Trigger: Component<{ children: JSX.Element }> = (triggerProps) => (
     <MenuTrigger
       class="workspace-panel-heading"
@@ -20,7 +21,7 @@ export function WorkspaceHeaderMenu(props: {
       focus={focus}
       onTarget={(element) => {
         const tab = element instanceof Element ? element.closest<HTMLElement>('[data-tab-value]') : null;
-        setTarget(tab?.dataset.tabValue ?? activePanel());
+        setTarget(tab?.dataset.tabValue ?? props.workspace.active());
       }}
     >
       {triggerProps.children}
@@ -41,7 +42,7 @@ export function WorkspaceHeaderMenu(props: {
             const tab =
               trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(target())}"]`) ??
               trigger.querySelector<HTMLElement>(
-                `[role="tab"][data-tab-value="${CSS.escape(activePanel())}"]`,
+                `[role="tab"][data-tab-value="${CSS.escape(props.workspace.active())}"]`,
               );
             tab?.focus({ preventScroll: true });
           }}
@@ -50,7 +51,7 @@ export function WorkspaceHeaderMenu(props: {
             as="button"
             type="button"
             disabled={!panel() || panel()!.fixed}
-            onSelect={() => closePanel(target())}
+            onSelect={() => props.workspace.close(target())}
           >
             关闭面板
           </ContextMenu.Item>

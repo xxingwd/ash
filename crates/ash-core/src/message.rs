@@ -166,6 +166,26 @@ pub enum ToolProgress {
     },
 }
 
+struct JsonByteCount(usize);
+
+impl std::io::Write for JsonByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Compact JSON length. `Value`'s `Display` uses the same writer, without allocating it.
+fn json_byte_len(value: &serde_json::Value) -> usize {
+    let mut counter = JsonByteCount(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 impl Part {
     /// Owned payload bytes, counting image content without JSON integer arrays.
     pub fn byte_len(&self) -> usize {
@@ -188,13 +208,12 @@ impl Part {
             } => {
                 let payload = match progress {
                     ToolProgress::Preparing { input_text } => input_text.len(),
-                    ToolProgress::Running { input } => input.to_string().len(),
-                    ToolProgress::Finished { input, result } => {
-                        input.to_string().len().saturating_add(match result {
+                    ToolProgress::Running { input } => json_byte_len(input),
+                    ToolProgress::Finished { input, result } => json_byte_len(input)
+                        .saturating_add(match result {
                             Ok(output) => output.byte_len(),
                             Err(error) => error.len(),
-                        })
-                    }
+                        }),
                 };
                 call_id
                     .as_str()
@@ -208,7 +227,7 @@ impl Part {
                 .len()
                 .saturating_add(data.protocol.len())
                 .saturating_add(data.model.len())
-                .saturating_add(data.data.to_string().len())
+                .saturating_add(json_byte_len(&data.data))
         });
         std::mem::size_of::<Self>()
             .saturating_add(payload)
@@ -586,6 +605,17 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn json_byte_len_matches_compact_display_without_allocating_the_string() {
+        for value in [
+            json!(null),
+            json!("quote \" and 界"),
+            json!({"nested": [1, true]}),
+        ] {
+            assert_eq!(json_byte_len(&value), value.to_string().len());
+        }
+    }
 
     #[test]
     fn role_state_roundtrips_and_rejects_mixed_delivery_and_execution() {

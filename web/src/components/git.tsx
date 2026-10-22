@@ -2,13 +2,14 @@ import { ResourceHeader } from './resource-header';
 import { Button } from '@kobalte/core/button';
 import { Tabs } from '@kobalte/core/tabs';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { createSignal, createMemo, Show } from 'solid-js';
+import { createMemo, Show } from 'solid-js';
 import { List, FolderTree, GitBranch } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readGit } from '../workspace-api';
 import { changedTree, flattenTree } from '../file-tree';
 import type { PreviewTarget } from '../inspector';
 import { FileTree } from './file-tree';
+import type { BrowserState } from '../panel-state';
 import { Icon, Spinner } from './icon';
 
 const labels: Record<string, string> = {
@@ -23,6 +24,7 @@ const labels: Record<string, string> = {
 
 export function Git(props: {
   directory: string;
+  state: BrowserState;
   root?: string;
   active?: string;
   onOpen: (target: Extract<PreviewTarget, { kind: 'git' }>) => void;
@@ -31,9 +33,9 @@ export function Git(props: {
     () => ({ directory: props.directory, path: props.root || '' }),
     (source, signal) => readGit(source.directory, signal, source.path),
   );
-  const [area, setArea] = createSignal('worktree');
-  const [list, setList] = createSignal(false);
-  const [collapsed, setCollapsed] = createSignal(new Set<string>());
+  const [area, setArea] = props.state.area;
+  const [list, setList] = props.state.list;
+  const [collapsed, setCollapsed] = props.state.collapsed;
   const files = createMemo(() =>
     git.error
       ? []

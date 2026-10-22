@@ -63,14 +63,12 @@ async fn edit_file(
     deadline: Instant,
 ) -> Result<PathBuf, ToolError> {
     let requested = requested.to_string();
-    crate::path::ensure_running(&cancellation, deadline)?;
     let path = workspace.path(&requested);
     crate::path::run_file_mutation(cancellation, deadline, move |cancellation, deadline| {
         let reported_path = path.full_path().to_path_buf();
         let path = path
             .write_target()
             .map_err(|error| ToolError::Execution(format!("cannot edit file: {error}")))?;
-        crate::path::ensure_running(&cancellation, deadline)?;
         let mut file = path.open_regular("open", &cancellation, deadline)?;
 
         let permissions = file

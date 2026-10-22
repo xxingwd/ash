@@ -2,7 +2,7 @@ import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { ui, header, projects, facts } from '../store';
+import { ui, header, facts } from '../store';
 import type { Project } from '../protocol';
 import { modalOpen, setRenameSessionTarget } from '../overlays';
 
@@ -75,9 +75,8 @@ export function RowMenu(props: { project: Project; session?: string; children: J
   let trigger!: HTMLDivElement;
   const focus = { restore: true };
   const busy = () => {
-    projects.version();
     header.version();
-    return ui.navigationBusy;
+    return !!ui.local.actionBusy;
   };
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>
@@ -103,7 +102,6 @@ export function RowMenu(props: { project: Project; session?: string; children: J
                   as="button"
                   type="button"
                   data-menu-action="new"
-                  disabled={busy()}
                   onSelect={() => actions.newDraft(props.project)}
                 >
                   新建会话
@@ -120,7 +118,6 @@ export function RowMenu(props: { project: Project; session?: string; children: J
                   as="button"
                   type="button"
                   data-menu-action="remove"
-                  disabled={busy()}
                   onSelect={() => actions.removeProject(props.project.directory)}
                 >
                   移出项目列表
@@ -132,7 +129,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
               as="button"
               type="button"
               data-menu-action="rename"
-              disabled={busy() || !!ui.actionBusy}
+              disabled={busy()}
               onSelect={() => {
                 const id = props.session!;
                 const title = facts.sessions.get(id)?.title || '新会话';
@@ -145,7 +142,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="copy-session"
-              disabled={busy() || !!facts.sessions.get(props.session!)?.active_message_id || !!ui.actionBusy}
+              disabled={busy() || !!facts.sessions.get(props.session!)?.active_message_id}
               onSelect={() => actions.duplicateSession(props.session!)}
             >
               复制会话
@@ -153,7 +150,6 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="archive"
-              disabled={busy()}
               onSelect={() => actions.setSessionMark(props.session!, 'archived', true)}
             >
               归档会话
@@ -161,7 +157,6 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="delete"
-              disabled={busy()}
               onSelect={() => actions.deleteSession(props.session!)}
             >
               删除会话

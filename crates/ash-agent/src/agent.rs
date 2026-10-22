@@ -66,7 +66,7 @@ impl Agent {
         }
     }
 
-    /// Apply session configuration and refresh environment and repository instructions.
+    /// Apply session configuration and refresh environment and AGENTS.md.
     /// This performs synchronous filesystem IO; async runtimes use blocking workers.
     pub fn configure(mut self, config: &AgentConfig) -> Result<Self, AshError> {
         self.system_prompt = config.system_prompt.clone();
@@ -280,13 +280,13 @@ mod tests {
     }
 
     #[test]
-    fn configuration_propagates_repository_reload_errors() {
+    fn configuration_propagates_agents_reload_errors() {
         let directory = tempfile::tempdir().unwrap();
         let global = tempfile::tempdir().unwrap();
         let path = directory.path().join("AGENTS.md");
         std::fs::write(&path, "original rule").unwrap();
         let base = Agent::new(ModelId::new("test"), Vec::new()).with_prompt_context(
-            PromptContext::load_from(directory.path(), global.path()).unwrap(),
+            PromptContext::load_from(directory.path(), Some(global.path())).unwrap(),
         );
         // A reload would now fail with invalid UTF-8.
         std::fs::write(&path, [0xff]).unwrap();
@@ -308,15 +308,18 @@ mod tests {
                 Some("fixed instructions".into()),
             ))
             .unwrap()
-            .with_prompt_context(PromptContext::load_from(old.path(), global.path()).unwrap());
+            .with_prompt_context(
+                PromptContext::load_from(old.path(), Some(global.path())).unwrap(),
+            );
         let snapshot = original.config();
         let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json.get("observed_instructions").is_none());
         assert!(json.get("tools").is_none());
         assert!(json.get("prompt_context").is_none());
         std::fs::write(global.path().join("AGENTS.md"), "current global rule").unwrap();
-        let current = Agent::new(ModelId::new("test"), Vec::new())
-            .with_prompt_context(PromptContext::load_from(current.path(), global.path()).unwrap());
+        let current = Agent::new(ModelId::new("test"), Vec::new()).with_prompt_context(
+            PromptContext::load_from(current.path(), Some(global.path())).unwrap(),
+        );
         let restored = current.configure(&snapshot).unwrap();
         let prompt = restored.system_prompt().unwrap();
         assert!(prompt.contains("fixed instructions"));

@@ -30,7 +30,7 @@ enum PreparedImage {
     },
 }
 
-pub fn tool_output(media_type: &str, bytes: &[u8]) -> Result<ToolOutput, ToolError> {
+pub fn tool_output(media_type: &str, bytes: Vec<u8>) -> Result<ToolOutput, ToolError> {
     match prepare(bytes, media_type, DEFAULT_LIMITS)? {
         PreparedImage::Inline {
             media_type,
@@ -50,11 +50,11 @@ pub fn tool_output(media_type: &str, bytes: &[u8]) -> Result<ToolOutput, ToolErr
 }
 
 fn prepare(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     source_media_type: &str,
     limits: Limits,
 ) -> Result<PreparedImage, ToolError> {
-    let image = decode(bytes)?;
+    let image = decode(&bytes)?;
     let (source_width, source_height) = image.dimensions();
     if fits_inline(
         source_width,
@@ -65,7 +65,7 @@ fn prepare(
     ) {
         return Ok(PreparedImage::Inline {
             media_type: source_media_type.to_string(),
-            data: bytes.to_vec(),
+            data: bytes,
             notes: Vec::new(),
         });
     }
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn keeps_small_supported_images() {
         let bytes = png_bytes(8, 4);
-        let output = tool_output("image/png", &bytes).unwrap();
+        let output = tool_output("image/png", bytes.clone()).unwrap();
 
         assert_eq!(output.text, "Read image file [image/png]");
         assert!(matches!(
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn converts_bmp_even_when_small() {
-        let output = tool_output("image/bmp", &bmp_bytes(4, 4)).unwrap();
+        let output = tool_output("image/bmp", bmp_bytes(4, 4)).unwrap();
 
         assert!(output.text.contains("Read image file [image/jpeg]"));
         assert!(output
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn resizes_images_that_exceed_the_dimension_limit() {
         let prepared = prepare(
-            &png_bytes(40, 20),
+            png_bytes(40, 20),
             "image/png",
             Limits {
                 max_dimension: 20,
@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn omits_images_that_remain_over_the_encoded_size_limit() {
         let prepared = prepare(
-            &png_bytes(8, 8),
+            png_bytes(8, 8),
             "image/png",
             Limits {
                 max_dimension: 8,
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn rejects_undecodable_bytes() {
-        let error = tool_output("image/png", b"not-an-image").unwrap_err();
+        let error = tool_output("image/png", b"not-an-image".to_vec()).unwrap_err();
         assert!(matches!(
             error,
             ToolError::Execution(message) if message.contains("cannot decode image")

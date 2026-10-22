@@ -26,7 +26,7 @@ try {
   await mockConversation(page, '# 标题\n\nAsh 中文与 English `inline`。\n\n- 列表\n\n| Table |\n| --- |\n| Value |\n\n```rust\nfn main() {}\n```', {tools:[{id:'font-tool',name:'bash',arguments:{command:'pwd'},result:{kind:'ok',text:'done',attachments:[],messages:[]}}]});
   const origin = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178';
   await page.goto(origin); await waitForApp(page);
-  await page.locator('.tool-card-header button.tool-name').click();
+  await page.locator('.tool-block').click();
   await page.locator('.tool-output pre').waitFor();
   await page.locator('.markdown p').first().evaluate(n => window.originalParagraph = n);
   await assertTypography(); await openSettings(page);

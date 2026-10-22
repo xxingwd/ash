@@ -411,9 +411,10 @@ impl Store {
             }
             let title = input
                 .title()
-                .map(|t| t.chars().take(100).collect::<String>());
-            let submitted = messages::enqueue(
-                c,
+                .map(|text| text.chars().take(100).collect::<String>());
+            let tx = c.transaction().map_err(db)?;
+            let submitted = messages::enqueue_in(
+                &tx,
                 messages::Submission {
                     id,
                     branch_id,
@@ -424,12 +425,13 @@ impl Store {
                 },
             )?;
             if submitted.inserted {
-                c.execute(
+                tx.execute(
                     "UPDATE sessions SET title=coalesce(title,?2) WHERE id=?1",
                     params![submitted.message.session_id.to_string(), title],
                 )
                 .map_err(db)?;
             }
+            tx.commit().map_err(db)?;
             Ok((Arc::new(submitted.message), submitted.inserted))
         })
         .await

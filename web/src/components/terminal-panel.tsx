@@ -1,5 +1,6 @@
+import { useWorkspace } from '../workspace-context';
 import { Button } from '@kobalte/core/button';
-import { createSignal, createEffect, onCleanup, onMount, Show } from 'solid-js';
+import { createSignal, createEffect, createMemo, onCleanup, onMount, Show } from 'solid-js';
 import type { Terminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
 import { inspect } from '../inspector';
@@ -12,6 +13,7 @@ export function TerminalPanel(props: {
   focusRequest?: number;
   onExit: () => void;
 }) {
+  const workspace = useWorkspace();
   let host!: HTMLDivElement;
   let terminal: Terminal | undefined, fit: FitAddon | undefined, socket: WebSocket | undefined;
   let disposed = false,
@@ -20,6 +22,7 @@ export function TerminalPanel(props: {
     frame = 0;
   const [status, setStatus] = createSignal<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const [error, setError] = createSignal('');
+  const focusRequest = createMemo(() => props.focusRequest);
   const fitTerminal = () => {
     const element = terminal?.element;
     const screen = element?.querySelector<HTMLElement>('.xterm-screen');
@@ -96,6 +99,8 @@ export function TerminalPanel(props: {
   };
   async function start() {
     if (status() === 'connecting' || status() === 'connected') return;
+    socket?.close();
+    socket = undefined;
     setStatus('connecting');
     setError('');
     try {
@@ -119,7 +124,7 @@ export function TerminalPanel(props: {
         terminal.loadAddon(
           new WebLinksAddon((event, url) => {
             event.preventDefault();
-            inspect({ kind: 'url', url });
+            inspect(workspace(), { kind: 'url', url });
           }),
         );
         terminal.open(host);
@@ -154,15 +159,16 @@ export function TerminalPanel(props: {
       socket = connection;
       connection.binaryType = 'arraybuffer';
       connection.onopen = () => {
-        if (disposed) {
+        if (disposed || socket !== connection) {
           connection.close();
           return;
         }
         setStatus('connected');
         resize();
-        if (props.focusRequest) terminal?.focus();
+        if (focusRequest()) terminal?.focus();
       };
       connection.onmessage = (event) => {
+        if (disposed || socket !== connection) return;
         if (event.data instanceof ArrayBuffer) terminal?.write(new Uint8Array(event.data));
         else {
           try {
@@ -179,6 +185,7 @@ export function TerminalPanel(props: {
         }
       };
       connection.onerror = () => {
+        if (disposed || socket !== connection) return;
         setError('无法连接终端，请检查服务后重试。');
         setStatus('error');
       };
@@ -201,7 +208,7 @@ export function TerminalPanel(props: {
     onCleanup(() => window.removeEventListener('ash-font-change', updateFont));
   });
   createEffect(() => {
-    if (props.focusRequest && terminal) {
+    if (focusRequest() && terminal) {
       resize();
       terminal.focus();
     }

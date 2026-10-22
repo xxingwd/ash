@@ -63,6 +63,9 @@ impl Tool for AgentTool {
     fn timeout(&self) -> ToolTimeout {
         ToolTimeout::Disabled
     }
+    fn acquires_tool_permit(&self) -> bool {
+        false
+    }
     fn parameters_schema(&self) -> Value {
         let properties = match self.name {
             "agent" => {

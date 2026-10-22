@@ -16,13 +16,16 @@ import { ShortcutsList } from './dialogs';
 import { ModelsSettings } from './settings-models';
 import { ExtensionsSettings } from './settings-extensions';
 import { ArchivedSessionsSettings } from './settings-sessions';
+import { NotificationsSettings } from './settings-notifications';
 import { Icon } from './icon';
 import { AshLogo } from './brand';
 import { fontGroups, fonts, selectFonts } from '../fonts';
+import { selectDensity, transcriptDensity, type Density } from '../transcript-density';
 import { createMediaQuery } from '../media';
 
 const sections = [
   { id: 'appearance', label: '外观', icon: 'appearance' },
+  { id: 'notifications', label: '通知', icon: 'bell' },
   { id: 'shortcuts', label: '快捷键', icon: 'keyboard' },
   { id: 'models', label: '模型管理', icon: 'models' },
   { id: 'extensions', label: '扩展', icon: 'extensions' },
@@ -64,7 +67,7 @@ export function SettingsDialog() {
               <Dialog.Title>全局设置</Dialog.Title>
             </div>
             <Dialog.Description class="sr-only">
-              外观、快捷键、模型管理、扩展与归档会话设置
+              外观、通知、快捷键、模型管理、扩展与归档会话设置
             </Dialog.Description>
             <Dialog.CloseButton
               id="close-settings"
@@ -104,6 +107,9 @@ export function SettingsDialog() {
                     {'description' in section && <p class="settings-description">{section.description}</p>}
                     <Show when={section.id === 'appearance'}>
                       <AppearanceSettings />
+                    </Show>
+                    <Show when={section.id === 'notifications'}>
+                      <NotificationsSettings />
                     </Show>
                     <Show when={section.id === 'shortcuts'}>
                       <ShortcutsList />
@@ -147,6 +153,17 @@ function AppearanceSettings() {
           <option value="system">系统</option>
           <option value="dark">深色</option>
           <option value="light">浅色</option>
+        </select>
+      </label>
+      <label class="appearance-field">
+        <span>会话详略</span>
+        <select
+          aria-label="会话详略"
+          value={transcriptDensity()}
+          onChange={(event) => selectDensity(event.currentTarget.value as Density)}
+        >
+          <option value="concise">简洁</option>
+          <option value="detailed">详细</option>
         </select>
       </label>
       <For each={fontGroups}>{(group) => <FontSelect group={group} />}</For>

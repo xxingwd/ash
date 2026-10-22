@@ -31,10 +31,9 @@ impl App {
                 Some(project) => {
                     crate::project::canonical_working_dir(project)?.join(".agents/skills")
                 }
-                None => directories::BaseDirs::new()
+                None => ash_core::user_agents_dir()
                     .context("无法确定用户目录")?
-                    .home_dir()
-                    .join(".agents/skills"),
+                    .join("skills"),
             };
             std::fs::create_dir_all(&target)?;
             let staging = tempfile::Builder::new()

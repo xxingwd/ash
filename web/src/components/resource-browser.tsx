@@ -1,22 +1,25 @@
 import { ToggleButton } from '@kobalte/core/toggle-button';
 import { FolderTree } from 'lucide-solid';
-import { createEffect, createSignal, Show, type JSX } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, Show, type JSX } from 'solid-js';
 import { SplitPane } from './split-pane';
 import { ResourceHeader } from './resource-header';
-import { createDetails, ResourceDetails } from './resource-details';
+import { ResourceDetails } from './resource-details';
+import type { BrowserState } from '../panel-state';
+import { registerShortcut, shortcutLabel } from '../shortcuts';
 
 /** Tree visibility belongs to the browser; hiding it retains navigation and details. */
 export function ResourceBrowser(props: {
   name: 'files' | 'git';
-  storageKey?: string;
   initialTreeVisible?: boolean;
   title: JSX.Element;
   navigation: JSX.Element;
-  state: ReturnType<typeof createDetails>;
+  browser: BrowserState;
   active: boolean;
   empty: string;
 }) {
-  const [treeVisible, setTreeVisible] = createSignal(props.initialTreeVisible ?? true);
+  const active = createMemo(() => props.active);
+  const [treeVisible, setTreeVisible] = props.browser.treeVisible;
+  if (treeVisible() === undefined) setTreeVisible(props.initialTreeVisible ?? true);
   const [treeOpened, setTreeOpened] = createSignal(treeVisible());
   createEffect(() => {
     if (treeVisible()) setTreeOpened(true);
@@ -25,13 +28,30 @@ export function ResourceBrowser(props: {
     props.name === 'git'
       ? { show: '显示 Git 树', hide: '隐藏 Git 树' }
       : { show: '显示文件树', hide: '隐藏文件树' };
+  const toggleTree = () => {
+    setTreeVisible((visible) => !visible);
+    const focused = document.activeElement;
+    if (treeVisible() || !(focused instanceof Element)) return;
+    const navigation = focused.closest('.resource-navigation, .tree-resize');
+    if (!navigation) return;
+    // The browser remains focusable when its navigation is hidden.
+    (navigation.parentElement as HTMLElement | null)?.focus({ preventScroll: true });
+  };
+  onCleanup(
+    registerShortcut({
+      command: 'toggleNavigation',
+      scope: 'workspace',
+      enabled: active,
+      run: toggleTree,
+    }),
+  );
   const toggle = () => (
     <ToggleButton
       class="icon-button"
       pressed={treeVisible()}
-      onChange={setTreeVisible}
+      onChange={toggleTree}
       aria-label={labels.show}
-      title={treeVisible() ? labels.hide : labels.show}
+      title={`${treeVisible() ? labels.hide : labels.show}（${shortcutLabel('toggleNavigation')}）`}
     >
       <FolderTree />
     </ToggleButton>
@@ -39,14 +59,14 @@ export function ResourceBrowser(props: {
   return (
     <SplitPane
       name={props.name}
-      storageKey={props.storageKey}
+      ratio={props.browser.ratio}
       collapsed={!treeVisible()}
       navigation={<Show when={treeOpened()}>{props.navigation}</Show>}
     >
-      <Show when={!props.state.selected()}>
+      <Show when={!props.browser.details.selected()}>
         <ResourceHeader actions={toggle()}>{props.title}</ResourceHeader>
       </Show>
-      <ResourceDetails state={props.state} active={props.active} empty={props.empty} navigation={toggle()} />
+      <ResourceDetails state={props.browser.details} empty={props.empty} navigation={toggle()} />
     </SplitPane>
   );
 }

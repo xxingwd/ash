@@ -52,8 +52,7 @@ impl Skill {
     ///
     /// Returns `AshError` when a skill directory cannot be read.
     pub fn discover(working_dir: &Path) -> Result<Vec<Self>, ash_core::AshError> {
-        let user_skills = directories::BaseDirs::new()
-            .map(|directories| directories.home_dir().join(".agents/skills"));
+        let user_skills = ash_core::user_agents_dir().map(|dir| dir.join("skills"));
         Self::discover_from(working_dir, user_skills.as_deref())
     }
 

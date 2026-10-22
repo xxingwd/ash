@@ -30,12 +30,23 @@ try {
  await page.locator('#message-input').focus();
  const originalText=await latest.locator('[data-step="text"] .markdown p').first().elementHandle();
  const live=output('live',[text('Streaming prefix','live-text')],true);await emit(live);await page.getByText('Streaming prefix',{exact:true}).waitFor();
- assert.equal(await copyButtons().count(),1);assert.deepEqual(await latest.boundingBox(),initialBox);assert.ok(await originalText.evaluate(n=>n.isConnected));
+ const liveMessage=page.locator('#message-live .assistant-message');
+ assert.equal(await copyButtons().count(),0,'A running reply has no action bar');
+ assert.equal(await liveMessage.locator('.message-actions').count(),0);
+ assert.equal(await liveMessage.evaluate(node=>getComputedStyle(node).paddingBottom),'0px','A running reply does not reserve action-bar space');
+ assert.deepEqual(await latest.boundingBox(),initialBox);assert.ok(await originalText.evaluate(n=>n.isConnected));
  const stable=await page.locator('#message-live .markdown p').elementHandle();
+ await stable.evaluate(node=>{const range=document.createRange();range.setStart(node.firstChild,0);range.setEnd(node.firstChild,9);getSelection().removeAllRanges();getSelection().addRange(range);});
  live.parts=[text('Streaming prefix extended','live-text'),text('Newest streaming text','next-text')];await emit(live);await page.getByText('Newest streaming text',{exact:true}).waitFor();assert.ok(await stable.evaluate(n=>n.isConnected));
- await page.locator('#message-live .assistant-message').hover();await copyButtons().click();assert.equal(await page.evaluate(()=>window.copiedMessage),'Newest streaming text');
+ assert.equal(await page.evaluate(()=>getSelection().toString()),'Streaming','Appending a new Text preserves the selected prefix');
+ await page.evaluate(()=>getSelection().removeAllRanges());
+ assert.equal(await copyButtons().count(),0,'Streaming updates do not mount the action bar');
  live.parts=[text('Streaming prefix extended','live-text')];await emit(live);await page.getByText('Newest streaming text',{exact:true}).waitFor({state:'detached'});assert.ok(await stable.evaluate(n=>n.isConnected),'Full replacement removes only the temporary tail');
- live.execution={...live.execution,kind:'finished',finished_at:'',result:{kind:'cancelled'}};live.parts=[];await emit(live);await page.getByText('已取消',{exact:true}).waitFor();assert.equal(await copyButtons().count(),0,'An empty cancellation has no action bar');
+ live.execution={...live.execution,kind:'finished',finished_at:'',result:{kind:'stopped',reason:'end_turn'}};await emit(live);await page.locator('#message-live').getByText('Worked',{exact:true}).waitFor();
+ assert.equal(await copyButtons().count(),1,'Completion mounts the action bar once');
+ assert.ok(await stable.evaluate(n=>n.isConnected),'Completion keeps the streamed text node');
+ await liveMessage.hover();await copyButtons().click();assert.equal(await page.evaluate(()=>window.copiedMessage),'Streaming prefix extended');
+ live.execution={...live.execution,kind:'finished',finished_at:'',result:{kind:'cancelled'}};live.parts=[];await emit(live);await page.getByText('Cancel',{exact:true}).waitFor();assert.equal(await copyButtons().count(),0,'An empty cancellation has no action bar');
  await emit(output('empty-last-text',[text('Do not fall back','first'),text('')]));assert.equal(await copyButtons().count(),0);
  await emit(output('whitespace-last-text',[text('Do not fall back','first-space'),text(' \n ')]));assert.equal(await copyButtons().count(),0);
  await emit(output('tool-only',[tool]));assert.equal(await copyButtons().count(),0);
@@ -98,7 +109,7 @@ try {
   await touchPage.close();
   assert.deepEqual(errors, []);
   console.log(
-    'Message copy ownership, no empty bars, active-turn commit gaps, last Text, hover, stable height, preview content, keyboard and responsive geometry pass',
+    'Message copy ownership, no empty bars, running replies hide actions until completion, last Text, hover, stable height, preview content, keyboard and responsive geometry pass',
   );
 } finally {
   await browser.close();

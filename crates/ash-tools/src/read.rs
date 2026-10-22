@@ -161,10 +161,8 @@ async fn read_file(
     deadline: Instant,
 ) -> Result<ToolOutput, ToolError> {
     let requested = requested.to_string();
-    crate::path::ensure_running(&cancellation, deadline)?;
     let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
-        crate::path::ensure_running(&cancellation, deadline)?;
         let mut file = path.open_regular("read", &cancellation, deadline)?;
         if let Some(media_type) = image_media_type(path.full_path()) {
             let bytes = crate::path::read_limited(
@@ -173,7 +171,7 @@ async fn read_file(
                 &cancellation,
                 deadline,
             )?;
-            return crate::image::tool_output(media_type, &bytes);
+            return crate::image::tool_output(media_type, bytes);
         }
         render_reader(file, offset, limit, &cancellation, deadline).map(Into::into)
     })

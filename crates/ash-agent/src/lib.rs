@@ -1,11 +1,11 @@
 mod agent;
+mod agents;
 mod context;
 pub mod engine;
 mod frontmatter;
 mod mcp;
 mod profile;
 mod prompt;
-pub mod repository;
 mod skill;
 
 pub use agent::{Agent, AgentConfig, DEFAULT_MAX_CONTEXT_TOKENS};

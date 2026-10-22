@@ -1,3 +1,4 @@
+import { useWorkspace } from '../workspace-context';
 import { Portal } from 'solid-js/web';
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
@@ -39,6 +40,7 @@ function patch(node: Node, desired: Node): Node {
   return node;
 }
 export function Markdown(props: { text: string; streaming?: boolean; directory?: string }) {
+  const workspace = useWorkspace();
   let host!: HTMLDivElement;
   const [toolbars, setToolbars] = createSignal<HTMLElement[]>([]);
   const view = (
@@ -53,12 +55,12 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
           /^https?:\/\//i.test(element.getAttribute('href') ?? '')
         ) {
           event.preventDefault();
-          inspect({ kind: 'url', url: element.href });
+          inspect(workspace(), { kind: 'url', url: element.href });
         } else if (props.directory && element && !element.closest('pre')) {
           const path = element.getAttribute('data-resource-path');
           if (path) {
             event.preventDefault();
-            inspect({
+            inspect(workspace(), {
               kind: 'file',
               directory: props.directory,
               path,

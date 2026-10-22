@@ -15,6 +15,10 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor });
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'warning' && message.text().includes('will never be disposed'))
+      errors.push(message.text());
+  });
   if (!webgl) await page.addInitScript(() => {
     const getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (type, ...args) {
@@ -24,7 +28,9 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
   await mockConversation(page, 'Terminal rendering fixture');
   const connections = [];
   await page.routeWebSocket('**/api/workspace/terminal?*', socket => {
-    const connection = { socket, sizes: [], input: '' };
+    const closed = Promise.withResolvers();
+    const connection = { socket, sizes: [], input: '', closed: closed.promise };
+    socket.onClose(() => closed.resolve());
     connections.push(connection);
     socket.onMessage(raw => {
       if (typeof raw !== 'string') { connection.input += raw.toString(); return; }
@@ -102,6 +108,16 @@ try {
     await page.getByRole('tab', {name:'终端 1',exact:true}).click();
     await checkGeometry(page, connection);
     assert.equal(connections.length, 2, 'Switching and restoring terminals retains their connections');
+    await page.getByRole('tab', {name:'文件',exact:true}).click();
+    const treeToggle = page.getByRole('button', {name:'显示文件树',exact:true});
+    await treeToggle.waitFor();
+    await page.locator('.xterm-helper-textarea:visible').focus();
+    await page.keyboard.press('Control+b');
+    assert.equal(await page.locator('.left-rail').isVisible(), false, 'Terminal focus keeps Ctrl+B on the global sidebar action');
+    assert.equal(await treeToggle.getAttribute('aria-pressed'), 'true', 'A selected workspace tree does not handle terminal keys');
+    await page.keyboard.press('Control+b');
+    await page.keyboard.press('Control+c');
+    assert.ok(connection.input.includes('\x03'), 'Ctrl+C still reaches the terminal');
     await page.locator('.xterm-helper-textarea:visible').focus();
     await page.keyboard.type('echo input');
     assert.ok(connection.input.includes('echo input'), 'WebGL keeps PTY keyboard input working');
@@ -119,6 +135,19 @@ try {
   const { context, page, connections } = await openTerminal({webgl:false});
   await checkGeometry(page, connections[0]);
   await page.waitForFunction(() => document.querySelector('.xterm-rows').innerText.includes('BOTTOM_ROW'));
+  connections[0].socket.send('invalid terminal control');
+  await page.locator('.terminal-pane[data-status="error"]').waitFor();
+  await page.getByRole('button', {name:'重新连接',exact:true}).click();
+  await page.locator('.terminal-pane[data-status="connected"]').waitFor();
+  assert.equal(connections.length, 2, 'Retry creates one replacement connection');
+  let closeTimeout;
+  try {
+    await Promise.race([
+      connections[0].closed,
+      new Promise((_, reject) => { closeTimeout = setTimeout(() => reject(new Error('Retry must close the old terminal connection')), 1000); }),
+    ]);
+  } finally { clearTimeout(closeTimeout); }
+  await checkGeometry(page, connections[1]);
   await context.close();
   assert.deepEqual(errors, []);
   console.log('WebGL default, balanced cell padding, responsive bottom rows, resize stability, retained tabs/input and DOM fallbacks passed');

@@ -1,0 +1,18 @@
+import { describe, expect, it } from 'vitest';
+import { parseRoute, projectPath, sessionPath } from './navigation';
+
+describe('browser routes', () => {
+  it('parses resource paths and tolerates a trailing slash', () => {
+    expect(parseRoute('/')).toEqual({ kind: 'home' });
+    expect(parseRoute('/projects/project-one/')).toEqual({ kind: 'project', projectId: 'project-one' });
+    expect(parseRoute('/sessions/session-1')).toEqual({ kind: 'session', sessionId: 'session-1' });
+  });
+
+  it('rejects malformed paths and encodes resource identifiers', () => {
+    expect(parseRoute('/sessions/one/two')).toEqual({ kind: 'unknown' });
+    expect(parseRoute('/projects/project%2Fone')).toEqual({ kind: 'unknown' });
+    expect(parseRoute('/sessions/%E0%A4%A')).toEqual({ kind: 'unknown' });
+    expect(projectPath('project/one')).toBe('/projects/project%2Fone');
+    expect(sessionPath('session one')).toBe('/sessions/session%20one');
+  });
+});

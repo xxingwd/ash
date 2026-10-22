@@ -668,6 +668,113 @@ async fn obsolete_session_http_paths_are_deleted_and_origins_are_checked() {
     app.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn browser_resource_paths_fall_back_to_the_embedded_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let routes = router(app.clone());
+    for path in ["/", "/sessions/session-1", "/projects/project-1"] {
+        let response = request(&routes, "GET", path, Value::Null).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+    }
+    for path in ["/api", "/api/missing", "/assets/missing.js", "/missing.css"] {
+        assert_eq!(
+            request(&routes, "GET", path, Value::Null).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_origin_accepts_https_behind_a_proxy_and_rejects_foreign_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let routes = router(app.clone());
+    for (origin, site, status) in [
+        ("http://ash.golang.love", "same-origin", StatusCode::OK),
+        ("https://ash.golang.love", "same-origin", StatusCode::OK),
+        (
+            "https://foreign.example",
+            "same-origin",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "https://ash.golang.love:5178",
+            "same-origin",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "https://ash.golang.love",
+            "cross-site",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "wss://ash.golang.love",
+            "same-origin",
+            StatusCode::FORBIDDEN,
+        ),
+        ("null", "same-origin", StatusCode::FORBIDDEN),
+    ] {
+        let response = routes
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::HOST, "ash.golang.love")
+                    .header(header::ORIGIN, origin)
+                    .header("sec-fetch-site", site)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{origin}, {site}");
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_initializes_with_a_same_host_https_origin() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, routes).await.unwrap();
+    });
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::HOST, "ash.golang.love".parse().unwrap());
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, "https://ash.golang.love".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version": 1}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "init").await["result"]["protocol_version"],
+        1
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
 struct CompactHold {
     started: tokio::sync::Notify,
 }

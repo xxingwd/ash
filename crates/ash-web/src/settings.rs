@@ -1,6 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, str::FromStr, time::Duration};
 
 use ash_app::{ExtensionConfiguration, ModelConfiguration, ModelDefinition};
+use ash_protocol::Protocol;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -158,26 +159,19 @@ pub(super) async fn discover(
     State(state): State<WebState>,
     Json(request): Json<DiscoverRequest>,
 ) -> Result<Json<Vec<RemoteModel>>, ApiError> {
-    let anthropic = match request.protocol.as_str() {
-        "anthropic" => true,
-        "openai" | "openai-responses" => false,
-        _ => return Err(ApiError::BadRequest("未知模型协议".into())),
-    };
+    let protocol = Protocol::from_str(&request.protocol)
+        .map_err(|_| ApiError::BadRequest("未知模型协议".into()))?;
+    let anthropic = matches!(protocol, Protocol::AnthropicMessages);
     let key = state
         .app
         .provider_key(&request.provider, request.api_key.as_deref())
         .await
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    let default = if anthropic {
-        "https://api.anthropic.com"
-    } else {
-        "https://api.openai.com"
-    };
     let base = request
         .base_url
         .as_deref()
         .filter(|url| !url.trim().is_empty())
-        .unwrap_or(default)
+        .unwrap_or(protocol.default_base_url())
         .trim_end_matches('/');
     let url = reqwest::Url::parse(&format!("{base}/v1/models"))
         .map_err(|_| ApiError::BadRequest("请输入有效的供应商地址".into()))?;
@@ -206,13 +200,7 @@ pub(super) async fn discover(
                 }
             }
             let mut call = client.get(page_url);
-            if anthropic {
-                call = call
-                    .header("x-api-key", &key)
-                    .header("anthropic-version", "2023-06-01");
-            } else {
-                call = call.bearer_auth(&key);
-            }
+            call = protocol.apply_auth(call, &key);
             let response = call
                 .send()
                 .await

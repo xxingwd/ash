@@ -69,6 +69,8 @@ Stop 保留队列；读取、订阅、重连、取消归档和副本创建均不
 
 Usage 的 input_tokens / output_tokens 来自 Provider；generation_ms 是本地从首次输出到响应结束的
 累计毫秒数，包含重试与压缩调用。0 表示没有计时输出或不足 1 ms，字段不表示 Provider 报告值。
+Running Message 的推送和快照包含当前已收到的累计用量，更新频率取决于 Provider 的 Usage 事件。
+流式用量随临时内容投影，确认或结束执行时持久化；取消会保留已产生的用量。
 
 Part 是 Text/Image/Reasoning/Tool/Summary。Tool 持有 provider call_id、名称及 Preparing、Running
 或 Finished progress；Finished 结果包含文本、图片附件和收到的结构化 Agent 输入。

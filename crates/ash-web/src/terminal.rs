@@ -59,6 +59,8 @@ impl Pty {
         command.cwd(directory);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        // The host may disable log colors; the interactive PTY has its own color support.
+        command.env_remove("NO_COLOR");
         let mut child = pair.slave.spawn_command(command)?;
         let guard = ChildGuard(child.clone_killer());
         drop(pair.slave);

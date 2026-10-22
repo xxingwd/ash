@@ -20,7 +20,7 @@ use strum::{Display, EnumString};
 /// `openai`, `openai-responses`) are the stable configuration values.
 /// Both serde and `strum::EnumString` accept exactly those serialized forms, so
 /// `Protocol` round-trips through JSON, YAML, and string parsing with the same vocabulary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
 pub enum Protocol {
     /// Anthropic Messages API.
     #[serde(rename = "anthropic")]
@@ -34,6 +34,46 @@ pub enum Protocol {
     #[serde(rename = "openai-responses")]
     #[strum(serialize = "openai-responses")]
     Responses,
+}
+
+/// Anthropic Messages API version sent with every Anthropic request.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+impl Protocol {
+    /// Default provider host before an explicit `base_url`.
+    #[must_use]
+    pub const fn default_base_url(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "https://api.anthropic.com",
+            Self::Completions | Self::Responses => "https://api.openai.com",
+        }
+    }
+
+    /// Tag stored on continuation payloads.
+    ///
+    /// This is not the configuration name: Responses stores `responses`, while
+    /// configuration and `Display` use `openai-responses`.
+    #[must_use]
+    pub const fn continuation_protocol(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => anthropic::CONTINUATION_PROTOCOL,
+            Self::Completions => "openai",
+            Self::Responses => responses::CONTINUATION_PROTOCOL,
+        }
+    }
+
+    pub fn apply_auth(
+        self,
+        request: reqwest::RequestBuilder,
+        key: &str,
+    ) -> reqwest::RequestBuilder {
+        match self {
+            Self::AnthropicMessages => request
+                .header("x-api-key", key)
+                .header("anthropic-version", ANTHROPIC_VERSION),
+            Self::Completions | Self::Responses => request.bearer_auth(key),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -134,21 +174,19 @@ impl HttpAdapter {
         let body = serde_json::to_vec(&self.body(req)?)
             .map_err(|error| ash_core::ProtocolError::InvalidRequest(error.to_string()))?;
         let tokens = body.len().div_ceil(4);
-        let (default, path) = match self.config.protocol {
-            Protocol::AnthropicMessages => ("https://api.anthropic.com", "/v1/messages"),
-            Protocol::Completions => ("https://api.openai.com", "/v1/chat/completions"),
-            Protocol::Responses => ("https://api.openai.com", "/v1/responses"),
+        let path = match self.config.protocol {
+            Protocol::AnthropicMessages => "/v1/messages",
+            Protocol::Completions => "/v1/chat/completions",
+            Protocol::Responses => "/v1/responses",
         };
-        let request = self
-            .client
-            .post(format!("{}{path}", self.config.base_url(default)));
-        let key = self.config.api_key.expose_secret();
-        let request = match self.config.protocol {
-            Protocol::AnthropicMessages => request
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01"),
-            Protocol::Completions | Protocol::Responses => request.bearer_auth(key),
-        };
+        let request = self.config.protocol.apply_auth(
+            self.client.post(format!(
+                "{}{path}",
+                self.config
+                    .base_url(self.config.protocol.default_base_url())
+            )),
+            self.config.api_key.expose_secret(),
+        );
         Ok((
             request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -164,7 +202,7 @@ impl ModelClient for HttpAdapter {
         req: ModelRequest,
     ) -> Result<PreparedModelRequest<'_>, ash_core::ProtocolError> {
         let (request, tokens) = self.request(req.view())?;
-        let protocol = self.config.protocol.clone();
+        let protocol = self.config.protocol;
         let model = req.model;
         Ok(PreparedModelRequest::new(Some(tokens), move || {
             let request = request.try_clone().ok_or_else(|| {
@@ -217,7 +255,7 @@ fn split_tool_output(call: &ash_core::ToolCall) -> (String, Vec<Content>) {
         .iter()
         .any(|content| matches!(content, Content::Image { .. }))
     {
-        return (projection.text(), Vec::new());
+        return (projection.into_text(), Vec::new());
     }
     // The tool result keeps output.text; the remaining content stays beside its images.
     let content = std::iter::once(Content::Text(format!(
@@ -271,6 +309,36 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use ash_core::Content;
+
+    #[test]
+    fn continuation_identity_is_the_tag_adapters_store() {
+        assert_eq!(
+            Protocol::Responses.continuation_protocol(),
+            responses::CONTINUATION_PROTOCOL
+        );
+        assert_eq!(Protocol::Responses.continuation_protocol(), "responses");
+        assert_ne!(
+            Protocol::Responses.to_string(),
+            Protocol::Responses.continuation_protocol()
+        );
+        assert_eq!(
+            Protocol::AnthropicMessages.continuation_protocol(),
+            anthropic::CONTINUATION_PROTOCOL
+        );
+        assert_eq!(
+            Protocol::AnthropicMessages.continuation_protocol(),
+            "anthropic"
+        );
+        assert_eq!(Protocol::Completions.continuation_protocol(), "openai");
+        assert_eq!(
+            Protocol::AnthropicMessages.default_base_url(),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            Protocol::Responses.default_base_url(),
+            "https://api.openai.com"
+        );
+    }
 
     #[test]
     fn adjacent_tools_are_serialized_as_ordered_call_result_pairs() {
@@ -491,7 +559,7 @@ mod tests {
             Protocol::Completions,
             Protocol::Responses,
         ] {
-            let json = serde_json::to_value(&protocol).unwrap();
+            let json = serde_json::to_value(protocol).unwrap();
             assert_eq!(json.as_str(), Some(protocol.to_string().as_str()));
             let round_tripped: Protocol = serde_json::from_value(json).unwrap();
             assert_eq!(round_tripped, protocol);
@@ -743,7 +811,7 @@ mod http_tests {
                     .to_string();
                 let adapter = HttpAdapter {
                     config: ProviderConfig {
-                        protocol: protocol.clone(),
+                        protocol,
                         api_key: secrecy::SecretString::from("test-key"),
                         base_url,
                         model_config: ModelConfig::from_options(serde_json::Map::from_iter([(

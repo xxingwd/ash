@@ -1,12 +1,20 @@
 # Ash Web client
 
 The production client uses Message/Part with shared Branch cursors.
-Implementation and breaking-switch details are recorded in [todo2.md](../todo2.md) and [MIGRATING.md](../MIGRATING.md).
+Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
 `web/` is a SolidJS + strict TypeScript client built with Vite. Kobalte supplies unstyled
 accessible buttons, text fields, menus, dialogs/drawers, collapsibles, tabs, toggles, alerts,
 toasts and the context meter; Lucide icons are compiled as inline SVG. Component CSS Modules and semantic
 CSS variables preserve the custom appearance and system/light/dark themes.
+
+Navigation uses Solid Router with resource paths: `/` is the workspace home, `/projects/:id`
+represents a project's local draft, and `/sessions/:id` identifies a durable conversation.
+The router owns browser history and direct page entry; the store and `SessionView` retain server
+facts and local interaction state across route changes. The Rust asset fallback serves the embedded
+application shell for these page paths while keeping API and asset errors as 404 responses.
+Startup resolves the current browser location after project snapshots load. The selected project
+is derived from the current `SessionView`; it has no separate selection state.
 
 All runtime resources are local: scripts, CSS, selected Shiki grammars and both code
 themes, xterm.js and its fit/link/WebGL addons. Terminals prefer WebGL, with DOM rendering
@@ -29,12 +37,17 @@ Use `task dev WEB_PORT=5179 API_PORT=8082` to override ports, or run `task dev:b
 and `task dev:frontend` separately. For a breaking schema switch, pass
 `DATA_DIR=/path/to/new-data` to `task dev` / `task dev:backend`.
 
+`task preview` builds and serves only the production frontend on `0.0.0.0:5178`.
+It proxies `/api` and `/rpc` to the existing API on `127.0.0.1:8081` and does not
+start the backend. Use `WEB_PORT` and `API_PORT` to override these ports.
+
 The equivalent manual commands (run Vite and Cargo in separate terminals) are:
 
 ```sh
 npm --prefix web ci
 npm --prefix web run dev       # 0.0.0.0:5173, proxies /api and /rpc to 127.0.0.1:8081
 npm --prefix web run build     # strict typecheck and production assets in ignored web/dist/
+npm --prefix web run preview   # serves web/dist and proxies the same API
 cargo run -p ash-cli -- --data-dir /path/to/new-data web --port 8081
 ```
 
@@ -46,9 +59,36 @@ revalidate HTML/bootstrap, and cache content-hashed chunks immutably.
 
 The source stays flat: `protocol.ts` is generated from the explicit Rust DTOs in
 `ash-web/src/dto.rs` and imported directly. `state.ts` owns canonical facts by identity,
-`rpc.ts` owns one JSON-RPC WebSocket, and `controller.ts` owns subscriptions, navigation and local
-drafts. `actions.ts` connects components to those operations. There is no session REST/SSE fallback
+`rpc.ts` owns one JSON-RPC WebSocket. `subscriptions.ts` shares and releases scoped observations,
+rejects obsolete callbacks, and derives synchronization readiness. `controller.ts` owns selection and
+business operations; selecting a conversation performs no network request itself. `actions.ts` connects components to those operations. There is no session REST/SSE fallback
 or periodic status query. Vite proxies both `/rpc` and resource `/api` requests, including PTYs.
+
+`session-view.ts` creates in-memory view state only for visited sessions, keyed by the actual
+SessionId (allocated before a draft is sent). Each view owns its input, pending operations, reading
+position and workspace; server facts remain solely in `state.ts`. Draft creation keeps that same
+view and workspace. Returning to a cached session displays its transcript immediately; sending
+waits for its current subscription, while drafting remains available offline. Model catalogs load
+at connection/preferences boundaries, independently of navigation.
+
+`panels.ts` creates a workspace with explicit session and directory targets. `WorkspacePanel`
+receives that workspace, and `WorkspaceContext` passes its owner to links inside panel content.
+Panels load their code and mount on first display. Switching sessions unmounts the old sidebar
+and releases its subscriptions and requests; passive browser state (tabs, file selection, tree
+expansion, split ratio and preview mode) remains with its panel instance. No extra persistence or
+background components are used for visited sessions. Layout widths remain application preferences;
+PTYs retain their existing project lifecycle.
+
+Application keybindings live in `src/shortcuts.ts`; matching, tooltips, command hints and
+shortcut help share that table. Components register command callbacks with a scope and an
+`enabled` accessor, and unregister them with `onCleanup`. `workspace-shortcuts.ts` owns
+the single keyboard listener, overlay guards and scope resolution through
+`data-shortcut-scope`. The selected file/Git browser handles `toggleNavigation` inside
+the workspace, including its tab strip; other areas fall back to the global sidebar action.
+Buttons call the same functions directly. To change a shortcut everywhere, edit its binding
+in the table, including any alternate bindings.
+Keyboard events inside sandboxed HTML/web preview iframes stay in those documents;
+application shortcuts resume when focus returns to the surrounding workspace controls.
 
 ## Host and client semantics
 
@@ -60,9 +100,17 @@ submission MessageId and BranchId before network calls; reconnect does not autom
 
 One host owns each data directory. A second CLI/Web host fails rather than becoming read-only.
 Idle Sessions have no resident Agent. A new durable Input enables their work. Background pages
-disconnect; foreground pages resnapshot. Ordinary reconnect attempts are finite and backed off;
+keep the shared connection for live status and completion notifications. Ordinary reconnect attempts are finite and backed off;
 manual refresh can reconnect again. Disconnect does not cancel accepted execution or resume a
 stopped queue.
+
+Settings → Notifications enables browser task notifications after an explicit permission request.
+The existing project observations detect completion and failure without opening session detail stores.
+The focused conversation, child Agents, manual cancellation and initial history do not notify.
+Overlapping scopes share canonical state, and notification tags coalesce alerts across tabs.
+A small Service Worker displays notifications and opens their session through the existing router;
+it does not intercept requests or cache resources. HTTPS (or localhost) and browser notification support
+are required. The page must remain open; server Web Push for closed pages is not implemented.
 
 The client subscribes to the project registry, complete project summaries and complete
 Session state. A Session snapshot contains the selected Message path and queue, all Branch cursors,
@@ -81,6 +129,15 @@ tail with confirmed content. Stable MessageId/PartId identities preserve unchang
 prefix nodes. Rendering may window DOM nodes, but must not evict facts or truncate history to fit
 a byte budget. Public attachments are complete; private provider continuation and credentials stay
 on the host. Queue order fields use decimal strings and BigInt.
+
+Running assistant messages show animated Working/Thinking text followed by elapsed time, input/output
+tokens, tool count and average generation speed, separated by dots. Metrics use compact k/m/b units; usage updates follow the
+provider's reporting cadence. Zero or unavailable metrics stay hidden. Successful completion shows
+Worked with the final elapsed time from the execution timestamps, including tool and retry time.
+Worked keeps the running label's size and uses the statistics' quiet color without animation.
+Running tool names share the same three-second text sweep; completed tools return to their normal style.
+Reduced motion disables the animation, and forced colors keeps
+the animated text visible. Cancellation retains the execution's usage and shows Cancel.
 
 Copy physically duplicates all durable branches and messages into an independent new Session,
 remaps internal references and clears provider continuation. Fork adds a Branch cursor in the same
@@ -164,6 +221,8 @@ export ASH_WEB_TEST_PROJECT=/tmp/ash-browser-EXAMPLE/workspace
 # Optional: export ASH_WEB_BROWSER_PATH=/path/to/chromium
 npm --prefix web run test:browser
 npm --prefix web run test:images
+npm --prefix web run test:controller
+npm --prefix web run test:notifications
 npm --prefix web run test:session
 npm --prefix web run test:reconnect
 npm --prefix web run test:stability
@@ -183,8 +242,12 @@ npm --prefix web run test:theme
 stop/reload/resume, Fork/restart and source preservation. `test:session` verifies durable request
 identity before transmission, a committed send with its response lost across page reload, Copy UI,
 archiving/deletion, failed-input draft refill and bound Agent reconnect. Rust tests cover
-full state beyond previous cutoffs and transactional copying; see N01–N12 in todo.md.
+full snapshots and transactional copying.
 `test:images` covers upload/paste/drop, image-only messages, draft recovery, editing and regeneration.
+`test:controller` covers stale model responses, per-session branch confirmations and attachment isolation after deleting a session.
+`test:notifications` uses full Chromium with browser notification permissions and a real Service Worker;
+it verifies delivery, quiet cases, duplicate scopes, click routing, snapshot recovery and settings.
+Chromium Headless Shell always denies notifications and cannot run this test.
 `test:reconnect` withdraws queued input through another client while offline and verifies snapshot recovery preserves the transcript, selection and draft.
 Render/theme/font tests intercept the current WebSocket DTO, without REST/SSE emulation.
 Workspace/settings tests keep real resource APIs, Git and PTY IO. Run settings last or on a separate

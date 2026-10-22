@@ -7,7 +7,6 @@ use std::{
 };
 
 use ash_core::{define_tool, CancellationToken, Tool, ToolError};
-use ignore::overrides::OverrideBuilder;
 use regex::Regex;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -150,18 +149,9 @@ fn collect_matches(
         )));
     }
     let builder = crate::path::file_walker(full);
-    let include =
-        if let Some(pattern) = include {
-            let mut overrides = OverrideBuilder::new(full);
-            overrides.add(pattern).map_err(|error| {
-                ToolError::Execution(format!("invalid include pattern: {error}"))
-            })?;
-            Some(overrides.build().map_err(|error| {
-                ToolError::Execution(format!("invalid include pattern: {error}"))
-            })?)
-        } else {
-            None
-        };
+    let include = include
+        .map(|pattern| crate::path::compile_overrides(full, pattern, "include"))
+        .transpose()?;
     for entry in builder.build() {
         crate::path::ensure_running(cancellation, deadline)?;
         let entry =
@@ -223,13 +213,7 @@ fn render_matches(
 
 fn file_matches(path: &Path, pattern: &str) -> Result<bool, ToolError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut overrides = OverrideBuilder::new(parent);
-    overrides
-        .add(pattern)
-        .map_err(|error| ToolError::Execution(format!("invalid include pattern: {error}")))?;
-    let overrides = overrides
-        .build()
-        .map_err(|error| ToolError::Execution(format!("invalid include pattern: {error}")))?;
+    let overrides = crate::path::compile_overrides(parent, pattern, "include")?;
     Ok(overrides.matched(path, false).is_whitelist())
 }
 
@@ -252,11 +236,8 @@ fn search_file(
         if line_read == LineRead::EndOfFile {
             return Ok(SearchProgress::Complete);
         }
-        if buffer.contains(&0) {
-            return Ok(SearchProgress::Complete);
-        }
         line += 1;
-        if line_read == LineRead::Oversized {
+        if buffer.contains(&0) || line_read == LineRead::Oversized {
             continue;
         }
         while matches!(buffer.last(), Some(b'\n' | b'\r')) {
@@ -463,6 +444,32 @@ mod tests {
             MAX_MATCHES
         );
         assert!(output.contains("Results truncated at 100 matching lines"));
+    }
+
+    #[test]
+    fn skips_a_null_line_without_hiding_later_matches() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("notes.txt"),
+            "before needle\n\0binary needle\nlater needle\n",
+        )
+        .unwrap();
+
+        let output = search(
+            root.path(),
+            ".",
+            "needle",
+            None,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_mins(1),
+        )
+        .unwrap();
+
+        assert!(output.contains("Found 2 matching lines"), "{output}");
+        assert!(output.contains("Line 1: before needle"), "{output}");
+        assert!(output.contains("Line 3: later needle"), "{output}");
+        assert!(!output.contains("binary"), "{output}");
+        assert!(!output.contains("more available"), "{output}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession } from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -29,7 +29,7 @@ async function clickUserAction(name) {
 try {
   await page.goto(base);
   await waitForApp(page);
-  await page.locator('.new-session').first().click();
+  await clickNewSession(page);
   await page.locator('#message-input').fill('durable browser draft');
   await page.reload();
   await waitForApp(page);

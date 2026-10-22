@@ -4,6 +4,7 @@ import { createEffect, onCleanup, onMount, For } from 'solid-js';
 import { TerminalPanel } from './terminal-panel';
 import { WorkspaceTab } from './workspace-tab';
 import { Icon } from './icon';
+import { shortcutLabel } from '../shortcuts';
 import {
   terminalTabs,
   activeTerminal,
@@ -45,6 +46,7 @@ export function TerminalDock(props: { directory: string }) {
     <section
       ref={dock}
       class="terminal-dock"
+      data-shortcut-scope="terminal"
       hidden={!terminalOpen()}
       style={{ height: `${terminalHeight()}px` }}
       aria-label="底部终端面板"
@@ -106,7 +108,7 @@ export function TerminalDock(props: { directory: string }) {
           <Button
             class="icon-button"
             aria-label="新建终端"
-            title="新建终端（Ctrl+Shift+`）"
+            title={`新建终端（${shortcutLabel('newTerminal')}）`}
             onClick={newTerminal}
           >
             <Icon name="plus" />
@@ -114,7 +116,7 @@ export function TerminalDock(props: { directory: string }) {
           <Button
             class="icon-button"
             aria-label="隐藏终端面板"
-            title="隐藏终端面板（Ctrl+`）"
+            title={`隐藏终端面板（${shortcutLabel('toggleTerminal')}）`}
             onClick={hideTerminal}
           >
             <Icon name="close" />

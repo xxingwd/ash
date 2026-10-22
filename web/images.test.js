@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession } from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -15,9 +15,9 @@ const previewCount = (count) =>
 try {
   await page.goto(base);
   await waitForApp(page);
-  await page.locator('.new-session').first().click();
+  await clickNewSession(page);
   await page
-    .locator('input[type="file"][accept^="image/"]')
+    .locator('#composer input[type="file"]')
     .setInputFiles({ name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64') });
   await previewCount(1);
   await page.reload();

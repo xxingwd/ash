@@ -34,17 +34,26 @@ pub async fn run(mut cli: Cli) -> Result<()> {
     shutdown?;
     Ok(())
 }
+async fn read_prompt_line() -> Result<String> {
+    let mut input = String::new();
+    tokio::io::BufReader::new(tokio::io::stdin())
+        .read_line(&mut input)
+        .await?;
+    if input.ends_with('\n') {
+        input.pop();
+        if input.ends_with('\r') {
+            input.pop();
+        }
+    }
+    Ok(input)
+}
 async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     let input = match prompt {
         Some(prompt) => prompt,
-        None => {
-            let mut input = String::new();
-            tokio::io::BufReader::new(tokio::io::stdin())
-                .read_line(&mut input)
-                .await?;
-            input
-        }
+        None => read_prompt_line().await?,
     };
+    let input = ash_core::Input::from(input);
+    input.validate()?;
     let project = app.create_project(std::env::current_dir()?, None).await?;
     let id = SessionId::new();
     app.create_session(id, project.id, None, None).await?;
@@ -54,7 +63,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     app.send(
         app.session(id).await?.session.selected_branch_id,
         MessageId::new(),
-        input.into(),
+        input,
         None,
     )
     .await?;

@@ -1,8 +1,8 @@
 # Ash architecture
 
-The Message/Part cutover is the production architecture. See [todo2.md](todo2.md) for
-implementation decisions and [PROTOCOL.md](PROTOCOL.md) for the wire contract. This is a
-breaking schema/API replacement; [MIGRATING.md](MIGRATING.md) describes the data boundary.
+The Message/Part cutover is the production architecture. [PROTOCOL.md](PROTOCOL.md) is the
+wire contract. This is a breaking schema/API replacement; [MIGRATING.md](MIGRATING.md)
+describes the data boundary.
 
 One host owns a data directory. SQLite owns durable facts, one private Runtime orders mutations
 and scheduling, and App exposes operations. Sessions have no resident actors. An Agent and its
@@ -116,6 +116,18 @@ not duplicate usage. Branch history and context follow the selected parent path.
 fork, token-offset fork or partial-message usage reconstruction.
 
 ## Observation and clients
+
+The Web client keeps one canonical fact projection. A SessionId gets an in-memory view only on
+first visit; drafts allocate that id before creation and keep the same view afterward. Each view
+owns input, pending operations, reading state and a workspace. Selection is synchronous; a scoped
+subscription supplies fresh facts independently. Cached content stays visible during resubscription,
+but commands require a live scope. Model catalogs are independent of navigation.
+
+Workspace panels receive explicit targets and keep passive state with their owning view. Components
+and resource requests load on first display; leaving the view releases mounted effects and scopes.
+A bound panel can observe another session without changing its owner. Shared scope reference counts,
+reconnect and obsolete callback rejection belong to the subscription manager. New view/panel state
+has no persistence layer; existing command identities and draft storage retain their contracts.
 
 Projects/project/session scopes return complete public snapshots followed by changes. A session
 snapshot contains the selected path, selected pending queue, all branch cursors, related Agent

@@ -2,10 +2,11 @@ import { ResourceHeader } from './resource-header';
 import { ScrollArea } from './scroll-area';
 import { Button } from '@kobalte/core/button';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { Show, lazy, createSignal, createEffect, type JSX } from 'solid-js';
+import { Show, lazy, createSignal, type JSX } from 'solid-js';
 import { Globe } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readFile } from '../workspace-api';
+import type { ResourceView } from '../detail-state';
 import { type PreviewTarget } from '../inspector';
 import { copyText } from '../clipboard';
 import { displayUrl } from '../tool-display';
@@ -17,15 +18,11 @@ const Source = lazy(() => import('./file-viewer').then((module) => ({ default: m
 
 function FileContent(props: {
   target: Extract<PreviewTarget, { kind: 'file' }>;
-  active: boolean;
   navigation?: JSX.Element;
+  view?: ResourceView;
 }) {
   const [result, { refetch }] = createAbortableResource(() => props.target, readFile);
-  const [reading, setReading] = createSignal(true);
-  createEffect(() => {
-    props.target;
-    if (props.active) setReading(true);
-  });
+  const [reading, setReading] = props.view?.reading ?? createSignal(true);
   const text = () => (result.error ? '' : (result()?.text ?? ''));
   return (
     <>
@@ -83,7 +80,12 @@ function FileContent(props: {
               fallback={
                 <Show when={file.image} fallback={<p class="resource-empty">二进制文件暂不支持预览。</p>}>
                   {(image) => (
-                    <ScrollArea class="image-preview resource-scroll" tabIndex={0} aria-label="图片预览">
+                    <ScrollArea
+                      position={props.view?.scroll}
+                      class="image-preview resource-scroll"
+                      tabIndex={0}
+                      aria-label="图片预览"
+                    >
                       <img src={String(image())} alt={props.target.path} />
                     </ScrollArea>
                   )}
@@ -92,12 +94,20 @@ function FileContent(props: {
             >
               <Show
                 when={reading() && /\.(md|markdown|html?)$/i.test(props.target.path)}
-                fallback={<Source text={text()} path={props.target.path} line={props.target.line} />}
+                fallback={
+                  <Source
+                    position={props.view?.scroll}
+                    text={text()}
+                    path={props.target.path}
+                    line={props.target.line}
+                  />
+                }
               >
                 <Show
                   when={/\.html?$/i.test(props.target.path)}
                   fallback={
                     <ScrollArea
+                      position={props.view?.scroll}
                       class="markdown-preview resource-scroll"
                       tabIndex={0}
                       aria-label="Markdown 预览"
@@ -125,8 +135,8 @@ function FileContent(props: {
 
 export function PreviewPanel(props: {
   target: Extract<PreviewTarget, { kind: 'file' | 'url' }>;
-  active: boolean;
   navigation?: JSX.Element;
+  view?: ResourceView;
 }) {
   return (
     <div class="resource-pane">
@@ -134,9 +144,7 @@ export function PreviewPanel(props: {
         when={props.target.kind === 'url' ? props.target : undefined}
         fallback={
           <Show when={props.target.kind === 'file' ? props.target : undefined}>
-            {(target) => (
-              <FileContent target={target()} active={props.active} navigation={props.navigation} />
-            )}
+            {(target) => <FileContent target={target()} navigation={props.navigation} view={props.view} />}
           </Show>
         }
       >

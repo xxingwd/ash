@@ -1,44 +1,28 @@
 import { Button } from '@kobalte/core/button';
-import { createSignal, onCleanup, type JSX } from 'solid-js';
+import { onCleanup, type JSX, type Signal } from 'solid-js';
 
-/** Two retained panes with a saved ratio; each pane owns its scroll position. */
+/** Two retained panes; each panel owns its ratio and scroll position. */
 export function SplitPane(props: {
   name: 'files' | 'git';
-  storageKey?: string;
+  ratio: Signal<number | undefined>;
   collapsed?: boolean;
   navigation: JSX.Element;
   children: JSX.Element;
 }) {
-  const key = props.storageKey ?? `ash:split:${props.name}`;
   const clamp = (value: number) => Math.max(10, Math.min(60, value));
-  const [ratio, setRatio] = createSignal(
-    (() => {
-      try {
-        const saved = Number(localStorage.getItem(key));
-        return saved ? clamp(saved) : 34;
-      } catch {
-        return 34;
-      }
-    })(),
-  );
+  const [savedRatio, setRatio] = props.ratio;
+  const ratio = () => savedRatio() ?? 34;
   let root!: HTMLDivElement;
   let drag: { x: number; ratio: number; width: number; pointer: number } | undefined;
-  const save = () => {
-    try {
-      localStorage.setItem(key, String(ratio()));
-    } catch {
-      /* Storage is optional. */
-    }
-  };
   const finish = () => {
     drag = undefined;
     document.documentElement.classList.remove('resizing-panels');
-    save();
   };
   onCleanup(finish);
   return (
     <div
       class="resource-layout"
+      tabIndex={-1}
       data-resource={props.name}
       classList={{ 'tree-hidden': props.collapsed }}
       ref={root}
@@ -57,7 +41,6 @@ export function SplitPane(props: {
         aria-valuenow={Math.round(ratio())}
         onDblClick={() => {
           setRatio(34);
-          save();
         }}
         onPointerDown={(event) => {
           if (event.button !== 0) return;
@@ -79,7 +62,6 @@ export function SplitPane(props: {
             setRatio(clamp(ratio() + (event.key === 'ArrowRight' ? 1 : -1) * (event.shiftKey ? 10 : 2)));
           else return;
           event.preventDefault();
-          save();
         }}
       />
       <div class="resource-preview">{props.children}</div>

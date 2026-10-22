@@ -13,6 +13,7 @@ export type DiffChanges = { additions: number; deletions: number };
 
 export function DiffViewer(props: {
   text: string;
+  position?: { top: number };
   style: 'unified' | 'split';
   onChanges?: (changes: DiffChanges | undefined) => void;
 }) {
@@ -97,6 +98,7 @@ export function DiffViewer(props: {
   });
   return (
     <ScrollArea
+      position={props.position}
       class="resource-scroll diff-view"
       ref={scroll}
       tabIndex={0}

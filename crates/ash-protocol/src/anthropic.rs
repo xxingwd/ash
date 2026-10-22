@@ -11,6 +11,8 @@ use crate::{
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
+pub(crate) const CONTINUATION_PROTOCOL: &str = "anthropic";
+
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
@@ -35,12 +37,7 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     for (input, items) in context_messages(req.context) {
         messages.push(json!({
             "role": "user",
-            "content": input.content.iter().map(|content| match content {
-                ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
-                ash_core::Content::Image { media_type, data } => {
-                    anthropic_image_block(media_type, data)
-                }
-            }).collect::<Vec<Value>>(),
+            "content": anthropic_blocks(&input.content),
         }));
         push_items(&mut messages, items, req.model.as_str());
     }
@@ -73,12 +70,33 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     body
 }
 
+fn anthropic_blocks(contents: &[ash_core::Content]) -> Vec<Value> {
+    contents
+        .iter()
+        .map(|content| match content {
+            ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
+            ash_core::Content::Image { media_type, data } => {
+                anthropic_image_block(media_type, data)
+            }
+        })
+        .collect()
+}
+
+fn append_json_string(value: &mut Value, field: &str, extra: &str) {
+    match value.get_mut(field) {
+        Some(Value::String(current)) => current.push_str(extra),
+        _ => value[field] = Value::String(extra.to_string()),
+    }
+}
+
 fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
     let mut assistant = Vec::new();
     for item in items {
         match item.as_ref() {
             Item::Text(text) => assistant.push(json!({"type": "text", "text": text})),
-            Item::Continuation(data) if data.protocol == "anthropic" && data.model == model => {
+            Item::Continuation(data)
+                if data.protocol == CONTINUATION_PROTOCOL && data.model == model =>
+            {
                 assistant.push(data.data.clone())
             }
             Item::Thought { .. } | Item::Continuation(_) => {}
@@ -94,16 +112,7 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
                     Ok(output) => (output.model_input(), false),
                     Err(error) => (ash_core::Input::user(error), true),
                 };
-                let content = projection
-                    .content
-                    .iter()
-                    .map(|attachment| match attachment {
-                        ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
-                        ash_core::Content::Image { media_type, data } => {
-                            anthropic_image_block(media_type, data)
-                        }
-                    })
-                    .collect::<Vec<_>>();
+                let content = anthropic_blocks(&projection.content);
                 messages.push(json!({
                     "role": "user", "content": [{
                         "type": "tool_result", "tool_use_id": call.id.as_str(),
@@ -228,9 +237,7 @@ impl AnthropicDecoder {
                 let signature = delta["signature"].as_str().ok_or_else(|| {
                     ProtocolError::InvalidResponse("signature delta is missing signature".into())
                 })?;
-                let mut value = block["signature"].as_str().unwrap_or_default().to_string();
-                value.push_str(signature);
-                block["signature"] = json!(value);
+                append_json_string(block, "signature", signature);
             }
             Some("thinking_delta") => {
                 if let Some(text) = delta["thinking"].as_str() {
@@ -240,9 +247,7 @@ impl AnthropicDecoder {
                             "thinking delta references unknown block".into(),
                         )
                     })?;
-                    let mut value = block["thinking"].as_str().unwrap_or_default().to_string();
-                    value.push_str(text);
-                    block["thinking"] = json!(value);
+                    append_json_string(block, "thinking", text);
                     items.push(ModelEvent::Reasoning(text.to_string()));
                 }
             }
@@ -278,7 +283,7 @@ impl AnthropicDecoder {
                 ));
             }
             items.push(ModelEvent::Continuation(ash_core::Continuation {
-                protocol: "anthropic".into(),
+                protocol: CONTINUATION_PROTOCOL.into(),
                 model: self.model.clone(),
                 data,
             }));

@@ -1,21 +1,23 @@
 import { ResourceHeader } from './resource-header';
 import { Button } from '@kobalte/core/button';
 import { ListCollapse } from 'lucide-solid';
-import { createEffect, createMemo, createSignal, onCleanup, Show } from 'solid-js';
-import { readTree, type DirectoryTree } from '../workspace-api';
+import { createEffect, createMemo, createSignal, untrack, onCleanup, Show } from 'solid-js';
+import { readTree } from '../workspace-api';
 import { flattenTree, type TreeRow } from '../file-tree';
 import type { PreviewTarget } from '../inspector';
 import { FileTree } from './file-tree';
+import type { BrowserState } from '../panel-state';
 import { Icon, Spinner } from './icon';
 
 export function Explorer(props: {
   directory: string;
+  state: BrowserState;
   root?: string;
   active?: string;
   onOpen: (target: Extract<PreviewTarget, { kind: 'file' }>) => void;
 }) {
-  const [trees, setTrees] = createSignal(new Map<string, DirectoryTree>());
-  const [expanded, setExpanded] = createSignal(new Set<string>());
+  const [trees, setTrees] = props.state.trees;
+  const [expanded, setExpanded] = props.state.expanded;
   const [pending, setPending] = createSignal(new Set<string>());
   const [error, setError] = createSignal('');
   const requests = new Map<string, AbortController>();
@@ -42,7 +44,7 @@ export function Explorer(props: {
     }
   };
   createEffect(() => {
-    void load('');
+    for (const path of new Set(['', ...untrack(expanded)])) void load(path);
   });
   const rows = createMemo(() => flattenTree('', (path) => trees().get(path)?.entries ?? [], expanded()));
   const toggle = (row: TreeRow) => {

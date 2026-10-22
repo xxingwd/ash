@@ -2,7 +2,7 @@ use std::{io::Write, path::Path};
 
 use anyhow::{Context, Result};
 
-/// Replace the file atomically; callers synchronize the directory after publishing memory.
+/// Sync the contents before atomically replacing a configuration file.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let directory = path
         .parent()

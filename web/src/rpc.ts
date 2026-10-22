@@ -81,8 +81,13 @@ export class RpcClient {
                 new RpcError(message.error.message, message.error.data?.kind, message.error.code),
               );
             else {
-              pending.result?.(message.result);
-              pending.resolve(message.result);
+              try {
+                pending.result?.(message.result);
+                pending.resolve(message.result);
+              } catch (error) {
+                pending.reject(error instanceof Error ? error : new Error(String(error)));
+                throw error;
+              }
             }
           }
         } catch {

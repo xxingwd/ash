@@ -1,5 +1,6 @@
+import { useWorkspace } from '../workspace-context';
 import { ResourceHeader } from './resource-header';
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createMemo, createSignal, onCleanup, For, Show } from 'solid-js';
 import { Button } from '@kobalte/core/button';
 import { ScrollArea } from './scroll-area';
 import { AshLogo } from './brand';
@@ -7,17 +8,18 @@ import { Icon, Spinner } from './icon';
 import { facts, agents, messages, ui, phaseLabel } from '../store';
 import { actions } from '../actions';
 import { rpc } from '../rpc';
-import { openPanel } from '../panels';
+import { openPanel } from '../inspector';
 
 import { inputText, inputOf } from '../state';
 import { Markdown } from './markdown';
 import { shortNumber } from '../format';
 import { setNotice } from '../overlays';
 
-export function AgentPanel(props: { sessionId?: string }) {
+export function AgentPanel(props: { sessionId: string }) {
+  const workspace = useWorkspace();
   const session = createMemo(() => {
     agents.version();
-    return facts.sessions.get(props.sessionId ?? ui.session ?? '');
+    return facts.sessions.get(props.sessionId);
   });
   const list = createMemo(() => {
     agents.version();
@@ -31,6 +33,10 @@ export function AgentPanel(props: { sessionId?: string }) {
       .filter((e) => !!e.source && (e.session_id === session()?.id || e.source.session_id === session()?.id))
       .map((entry) => entry.id);
   });
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+  });
   const [resuming, setResuming] = createSignal(false);
   const resume = async () => {
     if (resuming() || !session()) return;
@@ -38,7 +44,7 @@ export function AgentPanel(props: { sessionId?: string }) {
     try {
       await rpc.call('session/resume', { root_id: session()!.root_id });
     } catch (e) {
-      setNotice(String(e));
+      if (!disposed) setNotice(String(e));
     } finally {
       setResuming(false);
     }
@@ -51,7 +57,7 @@ export function AgentPanel(props: { sessionId?: string }) {
             class="icon-button"
             aria-label="刷新状态"
             title="刷新状态"
-            onClick={() => actions.refreshStatus()}
+            onClick={() => actions.refresh()}
           >
             <Icon name="refresh" />
           </Button>
@@ -136,7 +142,7 @@ export function AgentPanel(props: { sessionId?: string }) {
                       classList={{ selected: id === session()?.id }}
                       onClick={() => {
                         const project = ui.projects.find((p) => p.id === agent().project_id);
-                        if (project) void actions.navigate(project, id);
+                        if (project) actions.navigate(project, id);
                       }}
                     >
                       <span>{agent().name}</span>
@@ -147,14 +153,10 @@ export function AgentPanel(props: { sessionId?: string }) {
                       title={`固定 ${agent().name} 面板`}
                       aria-label={`固定 ${agent().name} 面板`}
                       onClick={() =>
-                        openPanel({
+                        openPanel(workspace(), {
                           kind: 'agent',
-                          source: {
-                            mode: 'bound',
-                            sessionId: agent().root_id,
-                            agentId: id,
-                            name: agent().name,
-                          },
+                          sessionId: id,
+                          name: agent().name,
                         })
                       }
                     >
@@ -185,7 +187,7 @@ export function AgentPanel(props: { sessionId?: string }) {
                 const open = (id: string | undefined) => {
                   const target = id ? facts.sessions.get(id) : undefined;
                   const project = ui.projects.find((p) => p.id === target?.project_id);
-                  if (target && project) void actions.navigate(project, target.id);
+                  if (target && project) actions.navigate(project, target.id);
                 };
                 return (
                   <div class="agent-message" data-communication={entry().id}>

@@ -8,7 +8,7 @@ export const [renameSessionTarget, setRenameSessionTarget] = createSignal<{
   returnFocus: HTMLElement | null;
 } | null>(null);
 export const [projectDialogOpen, setProjectDialogOpen] = createSignal(false);
-export type SettingsTab = 'appearance' | 'shortcuts' | 'models' | 'extensions' | 'archived';
+export type SettingsTab = 'appearance' | 'notifications' | 'shortcuts' | 'models' | 'extensions' | 'archived';
 export const [settingsOpen, setSettingsOpen] = createSignal(false);
 export const [settingsTab, setSettingsTab] = createSignal<SettingsTab>('appearance');
 export const [commandPaletteOpen, setCommandPaletteOpen] = createSignal(false);

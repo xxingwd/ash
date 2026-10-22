@@ -1,15 +1,14 @@
 import { Git } from './git';
 import { ResourceBrowser } from './resource-browser';
-import { createDetails } from './resource-details';
+import type { BrowserState } from '../panel-state';
 
 /** A browser owns its change selection, never the application's project directory. */
-export function GitPanel(props: { directory: string; path?: string; active: boolean; storageKey?: string }) {
-  const details = createDetails();
+export function GitPanel(props: { directory: string; path?: string; active: boolean; state: BrowserState }) {
+  const details = props.state.details;
   return (
     <ResourceBrowser
       name="git"
-      storageKey={props.storageKey}
-      state={details}
+      browser={props.state}
       active={props.active}
       empty="选择更改查看差异"
       title={
@@ -18,7 +17,13 @@ export function GitPanel(props: { directory: string; path?: string; active: bool
         </span>
       }
       navigation={
-        <Git directory={props.directory} root={props.path} active={details.path()} onOpen={details.select} />
+        <Git
+          state={props.state}
+          directory={props.directory}
+          root={props.path}
+          active={details.path()}
+          onOpen={details.select}
+        />
       }
     />
   );

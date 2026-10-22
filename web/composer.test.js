@@ -132,6 +132,15 @@ try {
       if (viewport.width <= 1050) assert.ok(geometry.send >= 44, 'Mobile controls retain touch targets');
     }
   }
+  await page.locator('#composer input[type="file"]').setInputFiles({
+    name: 'note.rs',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('fn main() {}'),
+  });
+  await page.locator('.composer-file').filter({ hasText: 'note.rs' }).waitFor();
+  assert.equal(await page.locator('#draft-count').count(), 0, 'The composer does not count characters');
+  await page.getByRole('button', { name: '移除 note.rs', exact: true }).click();
+  await page.locator('.composer-file').waitFor({ state: 'detached' });
   await page.locator('#message-input').fill('Start working');
   await page.locator('#send').click();
   await page.locator('#send[aria-label="正在发送消息"] .loading-spinner').waitFor();

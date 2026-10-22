@@ -107,6 +107,15 @@
   padding: 6px;
   color: var(--quiet);
 }
+:where(.root) :global(.sidebar-add) {
+  opacity: 0;
+  pointer-events: none;
+}
+:where(.root) :global(.rail-heading):is(:hover, :focus-within) :global(.sidebar-add),
+:where(.root) :global(.project-heading):is(:hover, :focus-within) :global(.sidebar-add) {
+  opacity: 1;
+  pointer-events: auto;
+}
 :where(.root) :global(.sidebar-add svg),
 :where(.root) :global(.agent-expand svg) {
   width: 15px;
@@ -114,6 +123,9 @@
 }
 :where(.root) :global(.agent-expand[aria-expanded='true'] svg) {
   transform: rotate(90deg);
+}
+:where(.root) :global(.session-heading .icon-button.agent-expand:is(:hover, :focus-visible)) {
+  background: transparent;
 }
 :where(.root) :global(.agent-list) {
   margin-left: 10px;
@@ -165,5 +177,11 @@
     height: 44px;
     min-width: 44px;
     min-height: 44px;
+  }
+}
+@media (max-width: 1050px), (pointer: coarse), (hover: none) {
+  :where(.root) :global(.sidebar-add) {
+    opacity: 1;
+    pointer-events: auto;
   }
 }

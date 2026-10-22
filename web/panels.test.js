@@ -17,6 +17,7 @@ await rpcCall(base,'project/create',{directory});
 await mkdir('../tmp/ui-review', {recursive:true});
 const browser=await chromium.launch({executablePath:process.env.ASH_WEB_BROWSER_PATH,args:['--no-sandbox']});
 const page=await browser.newPage({viewport:{width:1440,height:960}}),errors=[];
+await page.addInitScript(() => Object.defineProperty(navigator, 'platform', {value:'Linux x86_64'}));
 page.on('pageerror',e=>errors.push(e.message));
 let reads = 0;
 page.on('request', request => { if (new URL(request.url()).pathname.startsWith('/api/workspace/')) reads++; });
@@ -40,7 +41,7 @@ const checkToggle = async (label, content) => {
  assert.equal(await button.getAttribute('aria-pressed'), 'true');
  await button.click();
  assert.equal(await button.getAttribute('aria-pressed'), 'false');
- assert.equal(await button.getAttribute('title'), actionLabel('显示'));
+ assert.equal(await button.getAttribute('title'), `${actionLabel('显示')}（Ctrl+B）`);
  assert.equal(await layout.locator('.resource-navigation').isVisible(), false);
  assert.equal(await layout.getByRole('separator').count(), 0);
  assert.ok(await layout.evaluate(node => {
@@ -50,7 +51,7 @@ const checkToggle = async (label, content) => {
  assert.ok(await button.evaluate(node => node === document.activeElement));
  await button.press('Space');
  assert.equal(await button.getAttribute('aria-pressed'), 'true');
- assert.equal(await button.getAttribute('title'), actionLabel('隐藏'));
+ assert.equal(await button.getAttribute('title'), `${actionLabel('隐藏')}（Ctrl+B）`);
  assert.equal(await layout.getAttribute('style'), ratio);
  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
  assert.ok(await navigation.evaluate(node => node.isConnected && getComputedStyle(node).display !== 'none'));
@@ -60,25 +61,120 @@ const checkToggle = async (label, content) => {
  }
  assert.equal(reads, readsBefore, 'Toggling a retained tree does not refetch resources');
  assert.equal(await page.evaluate(() => { window.resourceObserver.disconnect(); return window.removedResourceNodes; }), false, 'Navigation and detail nodes stay mounted throughout the toggle');
+ const focused = content
+  ? layout.locator(`.resource-detail:not([hidden]) ${content}`)
+  : layout.getByRole('treeitem').first();
+ await focused.focus();
+ await page.keyboard.press('Control+b');
+ assert.equal(await button.getAttribute('aria-pressed'), 'false', 'Ctrl+B hides only the focused browser tree');
+ assert.equal(await page.locator('.left-rail').isVisible(), page.viewportSize().width > 700);
+ if (content) assert.ok(await focused.evaluate(node => node === document.activeElement));
+ else assert.ok(await layout.evaluate(node => node === document.activeElement), 'Hiding a focused tree keeps focus in its browser');
+ await page.keyboard.press('Control+b');
+ assert.equal(await button.getAttribute('aria-pressed'), 'true', 'The next Ctrl+B reopens the same tree');
+ if (viewer) {
+  assert.ok(await viewer.evaluate(node => node.isConnected));
+  assert.equal(await viewer.evaluate(node => node.scrollTop), scrollTop, 'Keyboard toggles preserve reading position');
+ }
+ assert.equal(reads, readsBefore, 'Keyboard toggles do not refetch resources');
+ for (const region of [
+  layout.locator('.resource-navigation .resource-heading'),
+  layout.locator('.resource-preview > .resource-toolbar .resource-heading, .resource-detail:not([hidden]) .resource-heading'),
+  layout.locator('.resource-navigation'),
+ ]) {
+  await page.locator('#message-input').focus();
+  if (await region.getAttribute('class') === 'resource-navigation') {
+   const box = await region.boundingBox();
+   await region.click({position:{x:box.width / 2,y:box.height - 12}});
+  } else {
+   const box = await region.boundingBox();
+   await region.click({position:{x:box.width - 2,y:box.height - 2}});
+  }
+  assert.ok(await layout.evaluate(node => node.contains(document.activeElement)), 'Clicking a header or blank space activates the whole browser');
+  await page.keyboard.press('Control+b');
+  assert.equal(await button.getAttribute('aria-pressed'), 'false', 'Ctrl+B also works after clicking noninteractive browser areas');
+  await page.keyboard.press('Control+b');
+  assert.equal(await button.getAttribute('aria-pressed'), 'true');
+ }
+ assert.equal(reads, readsBefore, 'Activating the whole browser does not refetch resources');
 };
 try {
  await mockConversation(page,'File: `panel-fixture/note.txt`\n\nDirectory: `panel-fixture/`\n\nWebsite: https://example.invalid/document',{directory});
  await page.route('https://example.invalid/document',r=>r.fulfill({contentType:'text/html',body:'<h1>Bound browser</h1>'}));
  await page.goto(base);await waitForApp(page);
  const tab=name=>page.getByRole('tab',{name,exact:true});
- await tab('文件').click();
+ const checkTabShortcut = async (name, label) => {
+  const selectedTab = tab(name);
+  await selectedTab.click();
+  const toggle = page.getByRole('button',{name:label,exact:true});
+  await toggle.waitFor();
+  const before = await toggle.getAttribute('aria-pressed');
+  assert.ok(await selectedTab.evaluate(node => node === document.activeElement));
+  await page.keyboard.press('Control+b');
+  assert.equal(await toggle.getAttribute('aria-pressed'), before === 'true' ? 'false' : 'true', 'Switching tabs immediately activates its tree shortcut');
+  assert.ok(await selectedTab.evaluate(node => node === document.activeElement), 'The shortcut preserves tab focus and arrow navigation');
+  assert.equal(await page.locator('.left-rail').isVisible(),true);
+  await page.keyboard.press('Control+b');
+  assert.equal(await toggle.getAttribute('aria-pressed'), before);
+ };
+ const composer = page.locator('#message-input');
+ await composer.fill('Keep this unsent draft');
+ const message = await page.getByRole('link',{name:'panel-fixture/note.txt',exact:true}).elementHandle();
+ await checkTabShortcut('文件','显示文件树');
  await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).waitFor();
  await checkToggle('文件树');
+ const separator = page.getByRole('separator',{name:'调整文件树与预览比例'});
+ await separator.focus();
+ await page.keyboard.press('Control+b');
+ assert.ok(await page.locator('.resource-layout:visible').evaluate(node => node === document.activeElement), 'Hiding a focused divider keeps the tree shortcut in its browser');
+ await page.keyboard.press('Control+b');
+ await separator.waitFor();
  await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).click();await page.getByRole('treeitem',{name:'note.txt',exact:true}).click();
  await page.locator('.source-view:visible [data-content]').first().waitFor();
  await checkToggle('文件树', '.source-view');
  assert.equal(await page.getByRole('treeitem',{name:'panel-fixture',exact:true}).getAttribute('aria-expanded'), 'true');
+ await composer.focus();
+ await composer.evaluate(node => node.setSelectionRange(5, 9));
+ const treeButton = page.locator('button[aria-label="显示文件树"]:visible');
+ await page.keyboard.press('Control+b');
+ assert.equal(await page.locator('.left-rail').isVisible(), false, 'Ctrl+B in the conversation keeps its existing sidebar behavior');
+ assert.equal(await treeButton.getAttribute('aria-pressed'), 'true', 'A conversation shortcut does not toggle the resource tree');
+ assert.equal(await composer.inputValue(), 'Keep this unsent draft');
+ assert.deepEqual(await composer.evaluate(node => [node.selectionStart,node.selectionEnd,node === document.activeElement]), [5,9,true]);
+ await page.keyboard.press('Control+b');
+ assert.equal(await page.locator('.left-rail').isVisible(), true);
+ await page.locator('.source-view:visible').focus();
+ await page.keyboard.press('Control+Shift+b');
+ await page.keyboard.press('Control+Alt+b');
+ assert.equal(await page.locator('.right-rail').isVisible(), false, 'Ctrl+Alt+B still toggles the workspace sidebar');
+ await page.keyboard.press('Control+Alt+b');
+ assert.equal(await page.locator('.right-rail').isVisible(), true);
+ assert.equal(await treeButton.getAttribute('aria-pressed'), 'true');
+ await page.locator('.source-view:visible').focus();
+ await page.keyboard.press('Control+k');
+ const commandInput = page.getByRole('combobox');
+ await commandInput.waitFor();
+ await page.keyboard.press('Control+b');
+ assert.equal(await treeButton.getAttribute('aria-pressed'), 'true', 'An open command palette does not toggle background trees');
+ await page.keyboard.press('Escape');
  await page.getByRole('treeitem',{name:'long.txt',exact:true}).click();
  await page.locator('.source-view:visible [data-content]').first().waitFor();
  await page.locator('.source-view:visible').evaluate(node => node.scrollTop = 220);
  assert.ok(await page.locator('.source-view:visible').evaluate(node => node.scrollTop > 0));
  await checkToggle('文件树', '.source-view');
  await page.getByRole('treeitem',{name:'note.txt',exact:true}).click();
+ await page.locator('.source-view:visible [data-content]').filter({hasText:'Independent file'}).first().waitFor();
+ assert.ok(await treeButton.isVisible(), 'Returning to a retained file keeps its tree toggle');
+ await tab('文件').click({button:'right'});
+ const workspaceMenu = page.getByRole('menu',{name:'工作区标签操作'});
+ await workspaceMenu.waitFor();
+ await page.keyboard.press('Control+b');
+ assert.equal(await treeButton.getAttribute('aria-pressed'), 'true', 'A workspace context menu blocks background tree shortcuts');
+ await page.keyboard.press('Control+k');
+ await commandInput.waitFor();
+ await workspaceMenu.waitFor({state:'hidden'});
+ await page.keyboard.press('Escape');
+ await page.waitForFunction(() => document.activeElement?.matches('[role="tab"][data-tab-value="files"]'));
  await page.locator('.resource-navigation:visible').evaluate(n=>window.originalTree=n);
  await page.getByRole('link',{name:'panel-fixture/note.txt',exact:true}).click();await page.locator('.standalone-preview:visible .source-view [data-content]').first().waitFor();
  assert.equal((await page.locator('.source-view:visible [data-content]').first().innerText()).trim(),'Independent file');
@@ -95,7 +191,13 @@ try {
  await page.getByRole('treeitem',{name:'note.txt',exact:true}).click();
  await page.locator('.source-view:visible [data-content]').first().waitFor();
  await checkToggle('文件树', '.source-view');
- await tab('Git').click();
+ await checkTabShortcut('Git','显示 Git 树');
+ await page.keyboard.press('ArrowLeft');
+ assert.equal(await tab('文件').getAttribute('aria-selected'),'true');
+ await page.keyboard.press('Control+b');
+ assert.equal(await page.getByRole('button',{name:'显示文件树',exact:true}).getAttribute('aria-pressed'),'false', 'Keyboard tab switching also activates the selected tree');
+ await page.keyboard.press('Control+b');
+ await checkTabShortcut('Git','显示 Git 树');
  const changes = page.getByRole('tree',{name:'Git 更改'});
  await changes.getByRole('treeitem').first().waitFor();
  await checkToggle('Git 树');
@@ -125,7 +227,34 @@ try {
  await page.locator('.diff-view:visible [data-content]').filter({hasText:'Staged file'}).first().waitFor();
  await checkToggle('Git 树', '.diff-view');
  assert.equal(await tab('暂存区').getAttribute('aria-selected'), 'true');
+ await tab('信息').click();
+ await page.keyboard.press('Control+b');
+ assert.equal(await page.locator('.left-rail').isVisible(), false, 'A workspace view without a tree falls back to the sidebar shortcut');
+ await page.keyboard.press('Control+b');
+ await tab('panel-fixture').click();
+ await page.getByRole('button',{name:'关闭 panel-fixture',exact:true}).click();
+ await checkTabShortcut('Git','显示 Git 树');
+ assert.equal(await page.locator('.workspace-tab-list [role=tab]').filter({hasText:'panel-fixture'}).count(),0, 'Closing a bound browser disposes its shortcut owner');
+ assert.equal(await composer.inputValue(), 'Keep this unsent draft');
+ assert.ok(await message.evaluate(node => node.isConnected), 'Resource shortcuts preserve the conversation DOM');
  await page.getByRole('link',{name:'https://example.invalid/document',exact:true}).click();await page.frameLocator('.web-preview:visible').getByRole('heading',{name:'Bound browser'}).waitFor();
  await page.setViewportSize({width:375,height:812});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+ const macPage = await browser.newPage({viewport:{width:1440,height:960}});
+ macPage.on('pageerror',e=>errors.push(e.message));
+ await macPage.addInitScript(() => Object.defineProperty(navigator, 'platform', {value:'MacIntel'}));
+ await mockConversation(macPage,'Mac shortcut fixture',{directory});
+ await macPage.goto(base);await waitForApp(macPage);
+ const macTab = macPage.getByRole('tab',{name:'文件',exact:true});
+ await macTab.click();
+ const macToggle = macPage.getByRole('button',{name:'显示文件树',exact:true});
+ await macToggle.waitFor();
+ assert.equal(await macToggle.getAttribute('title'),'隐藏文件树（⌘+B）');
+ await macPage.keyboard.press('Control+b');
+ assert.equal(await macToggle.getAttribute('aria-pressed'),'true', 'Mac leaves explicit Ctrl+B available to the focused control');
+ await macPage.keyboard.press('Meta+b');
+ assert.equal(await macToggle.getAttribute('aria-pressed'),'false', 'Mac uses Cmd+B for the selected browser immediately after tab activation');
+ assert.ok(await macTab.evaluate(node => node === document.activeElement));
+ assert.equal(await macPage.locator('.left-rail').isVisible(),true);
+ await macPage.close();
  assert.deepEqual(errors,[]);console.log('Built-in and bound tree toggles retain navigation/details without refetch; Git scope and diff mode, keyboard, desktop/mobile themes, bound tabs and ownership pass');
 }finally{await browser.close();}

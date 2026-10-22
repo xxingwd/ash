@@ -159,21 +159,15 @@ impl Models {
         Ok(self.entry(id)?.context_window)
     }
 
-    pub fn display_name(&self, id: &str) -> Result<String> {
-        Ok(self.entry(id)?.name.clone())
-    }
-
-    pub fn provider_name(&self, id: &str) -> Result<String> {
-        self.entry(id)?;
-        Ok(provider_id(id).to_owned())
-    }
-
     pub(crate) fn api_model(&self, id: &str) -> Result<String> {
         Ok(self.entry(id)?.model_id.as_str().to_owned())
     }
 
-    pub fn protocol(&self, id: &str) -> Result<String> {
-        Ok(self.entry(id)?.provider.protocol.to_string())
+    /// Continuation tag written by the selected model's adapter.
+    ///
+    /// Responses stores `responses`, not the configuration name `openai-responses`.
+    pub(crate) fn continuation_protocol(&self, id: &str) -> Result<&'static str> {
+        Ok(self.entry(id)?.provider.protocol.continuation_protocol())
     }
 
     pub fn choices(&self, current: &str, recent: &[String]) -> Vec<ModelOption> {
@@ -396,13 +390,12 @@ providers:
         let entry = models.entry("gateway/coding").unwrap();
         assert_eq!(entry.model_id.as_str(), "coding");
         assert_eq!(entry.name, "Coding Display");
-        assert_eq!(
-            models.display_name("gateway/coding").unwrap(),
-            "Coding Display"
-        );
-        assert_eq!(models.provider_name("gateway/coding").unwrap(), "gateway");
         assert_eq!(entry.context_window, 32000);
         assert_eq!(entry.provider.protocol, Protocol::Responses);
+        assert_eq!(
+            models.continuation_protocol("gateway/coding").unwrap(),
+            "responses"
+        );
         assert_eq!(
             entry.provider.base_url.as_deref(),
             Some("https://example.test")
@@ -461,11 +454,6 @@ providers:
         let entry = models.entry("p/vendor/model").unwrap();
         assert_eq!(entry.model_id.as_str(), "vendor/model");
         assert_eq!(entry.name, "vendor/model");
-        assert_eq!(
-            models.display_name("p/vendor/model").unwrap(),
-            "vendor/model"
-        );
-        assert_eq!(models.provider_name("p/vendor/model").unwrap(), "p");
         assert_eq!(
             models.choices("p/vendor/model", &[])[0].name,
             "vendor/model"

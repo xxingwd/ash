@@ -15,7 +15,7 @@ export function ArchivedSessionsSettings() {
   });
   const busy = () => {
     projects.version();
-    return !rpc.connected || !!ui.actionBusy;
+    return !rpc.connected || !!ui.local.actionBusy;
   };
   return (
     <ul class="archived-sessions" aria-label="归档会话">

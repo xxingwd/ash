@@ -311,12 +311,14 @@ try {
     const timer = setTimeout(() => { socket.close(); reject(new Error('PTY protocol timeout')); }, 10000);
     socket.onopen = () => {
       socket.send(JSON.stringify({ type: 'resize', cols: 120, rows: 35 }));
-      socket.send(new TextEncoder().encode("printf '\\nASH_SHELL_PID=%s\\n' \"$$\"; printf 'ASH_SIZE='; stty size; printf 'ASH_UTF8=中文✓\\n'\r"));
+      socket.send(new TextEncoder().encode("printf '\\nASH_SHELL_PID=%s\\n' \"$$\"; printf 'ASH_SIZE='; stty size; printf 'ASH_UTF8=中文✓\\n'; printf 'ASH_COLOR_ENV=%s,%s,%s\\n' \"$TERM\" \"$COLORTERM\" \"${NO_COLOR-unset}\"\r"));
     };
     socket.onmessage = event => {
       if (event.data instanceof ArrayBuffer) output += decoder.decode(event.data, { stream: true });
       const match = /ASH_SHELL_PID=(\d+)/.exec(output);
-      if (match && /ASH_SIZE=35 120/.test(output) && /\r?\nASH_UTF8=中文✓\r?\n/.test(output)) { clearTimeout(timer); socket.close(); resolve(Number(match[1])); }
+      const colorEnv = /\r?\nASH_COLOR_ENV=([^\r\n]*)/.exec(output);
+      if (colorEnv && colorEnv[1] !== 'xterm-256color,truecolor,unset') { clearTimeout(timer); socket.close(); reject(new Error(`Unexpected PTY color environment: ${colorEnv[1]}`)); return; }
+      if (match && colorEnv && /ASH_SIZE=35 120/.test(output) && /\r?\nASH_UTF8=中文✓\r?\n/.test(output)) { clearTimeout(timer); socket.close(); resolve(Number(match[1])); }
     };
     socket.onerror = () => { clearTimeout(timer); socket.close(); reject(new Error('PTY protocol connection failed')); };
   }), directory);
@@ -354,7 +356,7 @@ try {
     await setTheme(messagePage, theme);
     await messagePage.screenshot({ path: `../tmp/ui-review/message-links-${theme}.png` });
   }
-  await messagePage.locator('.tool-card[data-tool=edit]').getByRole('button', {name:'preview-fixture/note.txt', exact:true}).click();
+  await messagePage.locator('.tool-card[data-tool=edit] .tool-block').click();
   await messagePage.locator('.diff-view:visible [data-line-type="change-addition"]').filter({ hasText: 'new fragment' }).first().waitFor();
   await messagePage.locator('.markdown a').filter({ hasText: 'Website' }).click();
   await messagePage.locator('.web-preview:visible').waitFor(); assert.equal(await messagePage.locator('.web-preview:visible').getAttribute('src'), url);

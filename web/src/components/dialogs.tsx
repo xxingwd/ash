@@ -14,7 +14,7 @@ import { errorDetails } from '../api';
 import { rpc } from '../rpc';
 import type { Project } from '../protocol';
 import { Icon } from './icon';
-import { primaryKey } from '../workspace-shortcuts';
+import { shortcutKeys } from '../shortcuts';
 import { For } from 'solid-js';
 
 export function RenameSessionDialog() {
@@ -240,15 +240,14 @@ export function ShortcutsList() {
       <dl class="shortcut-list">
         <For
           each={[
-            { label: '打开命令面板', keys: [primaryKey, 'K'] },
-            { label: '打开全局设置', keys: [primaryKey, ','] },
-            { label: '新建当前项目会话', keys: ['Alt', 'N'] },
-            { label: '显示 / 隐藏项目侧栏', keys: [primaryKey, 'B'] },
-            { label: '显示 / 隐藏工作区侧栏', keys: [primaryKey, 'Alt', 'B'] },
-            { label: '显示 / 隐藏终端', keys: ['Ctrl', '`'] },
-            { label: '显示 / 隐藏底部面板', keys: [primaryKey, 'J'] },
-            { label: '新建终端', keys: ['Ctrl', 'Shift', '`'] },
-            { label: '新建终端（备用）', keys: ['Ctrl', 'Alt', 'T'] },
+            { label: '打开命令面板', keys: shortcutKeys('commandPalette') },
+            { label: '打开全局设置', keys: shortcutKeys('settings') },
+            { label: '显示 / 隐藏项目侧栏或当前文件／Git 树', keys: shortcutKeys('toggleNavigation') },
+            { label: '显示 / 隐藏工作区侧栏', keys: shortcutKeys('toggleWorkspace') },
+            { label: '显示 / 隐藏终端', keys: shortcutKeys('toggleTerminal') },
+            { label: '显示 / 隐藏底部面板', keys: shortcutKeys('toggleTerminal', 1) },
+            { label: '新建终端', keys: shortcutKeys('newTerminal') },
+            { label: '新建终端（备用）', keys: shortcutKeys('newTerminal', 1) },
             { label: '发送消息', keys: ['Enter'] },
             { label: '换行', keys: ['Shift', 'Enter'] },
             { label: '关闭弹窗与侧栏', keys: ['Esc'] },

@@ -23,11 +23,12 @@ struct Cli {
     data_dir: Option<std::path::PathBuf>,
 
     /// Skill to activate
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     skill: Option<String>,
 
     #[arg(
         long,
+        global = true,
         default_value = "default",
         help = "Agent role: default, explore, or review"
     )]
@@ -181,6 +182,19 @@ mod tests {
                 .unwrap()
                 .profile,
             "review"
+        );
+        assert_eq!(
+            Cli::try_parse_from(["ash", "run", "--profile", "review", "inspect"])
+                .unwrap()
+                .profile,
+            "review"
+        );
+        assert_eq!(
+            Cli::try_parse_from(["ash", "run", "--skill", "refactoring", "inspect"])
+                .unwrap()
+                .skill
+                .as_deref(),
+            Some("refactoring")
         );
     }
 

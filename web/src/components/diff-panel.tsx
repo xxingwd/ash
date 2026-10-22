@@ -5,6 +5,7 @@ import { Show, lazy, createSignal, type JSX } from 'solid-js';
 import { Columns2, Rows2 } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readDiff } from '../workspace-api';
+import type { ResourceView } from '../detail-state';
 import type { PreviewTarget } from '../inspector';
 import { copyText } from '../clipboard';
 import { ResourceTitle } from './resource-title';
@@ -17,9 +18,10 @@ const Diff = lazy(() => import('./diff-viewer').then((module) => ({ default: mod
 export function DiffPanel(props: {
   target: Extract<PreviewTarget, { kind: 'git' | 'edit' }>;
   navigation?: JSX.Element;
+  view: ResourceView;
 }) {
   const [result, { refetch }] = createAbortableResource(() => props.target, readDiff);
-  const [split, setSplit] = createSignal(false);
+  const [split, setSplit] = props.view.split;
   const [changes, setChanges] = createSignal<DiffChanges>();
   const text = () => (result.error ? '' : (result()?.diff ?? ''));
   return (
@@ -105,7 +107,12 @@ export function DiffPanel(props: {
             </p>
           }
         >
-          <Diff text={text()} style={split() ? 'split' : 'unified'} onChanges={setChanges} />
+          <Diff
+            position={props.view.scroll}
+            text={text()}
+            style={split() ? 'split' : 'unified'}
+            onChanges={setChanges}
+          />
         </Show>
       </Show>
     </div>

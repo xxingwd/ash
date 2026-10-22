@@ -2,11 +2,9 @@ import { For, Show, type JSX } from 'solid-js';
 import { PreviewPanel } from './preview-panel';
 import { DiffPanel } from './diff-panel';
 
-export { createDetails } from '../detail-state';
 import { createDetails } from '../detail-state';
 export function ResourceDetails(props: {
   state: ReturnType<typeof createDetails>;
-  active: boolean;
   empty: string;
   navigation?: JSX.Element;
 }) {
@@ -22,16 +20,23 @@ export function ResourceDetails(props: {
               switch (target.kind) {
                 case 'git':
                 case 'edit':
-                  return <DiffPanel target={target} navigation={props.navigation} />;
+                  return (
+                    <DiffPanel
+                      view={props.state.view(target)}
+                      target={target}
+                      navigation={props.navigation}
+                    />
+                  );
                 case 'file':
-                case 'url':
                   return (
                     <PreviewPanel
                       target={target}
+                      view={props.state.view(target)}
                       navigation={props.navigation}
-                      active={props.active && props.state.selected() === target}
                     />
                   );
+                case 'url':
+                  return <PreviewPanel target={target} navigation={props.navigation} />;
               }
             })()}
           </div>

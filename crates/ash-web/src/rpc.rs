@@ -252,15 +252,29 @@ fn value(v: impl Serialize) -> RpcResult {
 }
 fn business(error: AshError) -> Error {
     let kind = match &error {
-        AshError::App(kind) => format!("{kind:?}"),
-        AshError::Config(_) => "InvalidParams".into(),
-        AshError::Cancelled => "Cancelled".into(),
-        _ => "StorageUnavailable".into(),
+        AshError::App(kind) => app_error_kind(*kind),
+        AshError::Config(_) => "InvalidParams",
+        AshError::Cancelled => "Cancelled",
+        AshError::Protocol(_) | AshError::Tool(_) | AshError::Io(_) | AshError::Storage(_) => {
+            "StorageUnavailable"
+        }
     };
     Error {
         code: ErrorCode::ServerError(-32000),
         message: error.to_string(),
-        data: Some(json!({"kind":kind})),
+        data: Some(json!({"kind": kind})),
+    }
+}
+const fn app_error_kind(kind: ash_core::AppError) -> &'static str {
+    match kind {
+        ash_core::AppError::Busy => "Busy",
+        ash_core::AppError::Conflict => "Conflict",
+        ash_core::AppError::NotFound => "NotFound",
+        ash_core::AppError::Forbidden => "Forbidden",
+        ash_core::AppError::Overloaded => "Overloaded",
+        ash_core::AppError::PayloadTooLarge => "PayloadTooLarge",
+        ash_core::AppError::StorageUnavailable => "StorageUnavailable",
+        ash_core::AppError::OutcomeUnknown => "OutcomeUnknown",
     }
 }
 fn parse<T: serde::de::DeserializeOwned>(params: Params) -> Result<T, Error> {

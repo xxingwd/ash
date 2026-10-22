@@ -12,9 +12,9 @@ use ash_agent::{
     Agent, AgentConfig, Profile, BASE_INSTRUCTIONS,
 };
 use ash_core::{
-    AppError, AshError, BranchId, CancellationToken, Input, Message, MessageId, MessageKind,
-    MessageRef, MessageResult, Part, PartId, ProjectId, Role, SessionId, ToolContext, ToolOutput,
-    Usage,
+    AppError, AshError, BranchId, CancellationToken, Input, Message, MessageExecution, MessageId,
+    MessageKind, MessageRef, MessageResult, MessageState, Part, PartId, ProjectId, Role, SessionId,
+    ToolContext, ToolOutput, Usage,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -324,7 +324,7 @@ impl Resources {
         let project = store.project(session.project_id).await?;
         let agent = self.agent(session, project, models).await?;
         let protocol = models
-            .protocol(&route)
+            .continuation_protocol(&route)
             .map_err(|e| AshError::Config(e.to_string()))?;
         let model = models
             .api_model(&route)
@@ -334,7 +334,7 @@ impl Resources {
             message.branch_id,
             (message.kind() == MessageKind::Normal).then_some(message.id),
             &route,
-            &protocol,
+            protocol,
             &model,
         )
         .await?;
@@ -344,6 +344,7 @@ impl Resources {
 pub(crate) struct Active {
     pub message: Arc<Message>,
     pub temporary_parts: Vec<Part>,
+    pub live_usage: Usage,
     pub session: Session,
     pub cancellation: CancellationToken,
     pub task_id: tokio::task::Id,
@@ -1099,6 +1100,7 @@ impl Runtime {
         self.active.insert(
             session.id,
             Active {
+                live_usage: message.usage(),
                 message,
                 temporary_parts: Vec::new(),
                 session,
@@ -1145,6 +1147,7 @@ impl Runtime {
                         if let Some(active) = self.active.get_mut(&session.id) {
                             active.message = message.clone();
                             active.temporary_parts.clear();
+                            active.live_usage = message.usage();
                         }
                         self.dirty_messages.remove(&request.message_id);
                         self.publish(
@@ -1166,13 +1169,18 @@ impl Runtime {
                     }
                 }
             }
-            EngineEvent::Tail { message_id, parts } => {
+            EngineEvent::Tail {
+                message_id,
+                parts,
+                usage,
+            } => {
                 if let Some(active) = self
                     .active
                     .values_mut()
                     .find(|a| a.message.id == message_id)
                 {
                     active.temporary_parts = parts;
+                    active.live_usage = usage;
                     self.dirty_messages.insert(message_id);
                 }
                 self.schedule_update();
@@ -1216,7 +1224,7 @@ impl Runtime {
                     engine::Outcome {
                         message_id: active.message.id,
                         result: MessageResult::Failed(format!("execution task failed: {error}")),
-                        usage: active.message.usage(),
+                        usage: active.live_usage,
                     },
                 )
             }
@@ -1261,10 +1269,19 @@ impl Runtime {
         }
     }
     fn active_view(active: &Active) -> Arc<Message> {
-        if active.temporary_parts.is_empty() {
+        if active.temporary_parts.is_empty() && active.live_usage == active.message.usage() {
             return active.message.clone();
         }
         let mut message = (*active.message).clone();
+        match &mut message.state {
+            MessageState::Assistant {
+                execution: MessageExecution::Running { usage, .. },
+            }
+            | MessageState::Compaction {
+                execution: MessageExecution::Running { usage, .. },
+            } => *usage = active.live_usage,
+            _ => {}
+        }
         message.parts.extend(active.temporary_parts.iter().cloned());
         Arc::new(message)
     }

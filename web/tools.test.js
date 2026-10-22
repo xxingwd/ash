@@ -59,7 +59,7 @@ async function checkReadContinuity() {
   assert.ok(await originalHeader.evaluate(node => node.isConnected), 'Appending a failed read retains the existing header');
   assert.ok(await originalLink.evaluate(node => node.isConnected && node === document.activeElement), 'Appending a failed read preserves the focused file link');
   assert.equal(await readsPage.evaluate(() => { window.readObserver.disconnect(); return window.readLinkRemoved; }), false, 'The focused link is never removed during the update');
-  const disclosure = group.locator('button.tool-name');
+  const disclosure = group.locator('button.tool-read-file');
   assert.equal(await disclosure.getAttribute('aria-label'), 'Read，1 次工具调用失败');
   await disclosure.focus(); await readsPage.keyboard.press('Enter');
   await group.getByRole('alert').getByText('Read failed after successful calls', { exact: true }).waitFor();
@@ -72,8 +72,15 @@ async function checkReadContinuity() {
     for (const width of [1440, 375, 320]) {
       await readsPage.setViewportSize({ width, height: 812 });
       const links = group.locator('.tool-card-header a');
-      const boxes = await links.evaluateAll(nodes => nodes.map(node => { const box = node.getBoundingClientRect(); return { left: box.left, right: box.right, width: box.width, height: box.height }; }));
-      assert.ok(boxes.every((box, index) => !index || box.left >= boxes[index - 1].right), 'Read link hit areas never overlap');
+      const boxes = await links.evaluateAll(nodes => nodes.map(node => { const box = node.getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height }; }));
+      const name = await group.locator('.tool-name').boundingBox();
+      assert.ok(name.y < boxes[0].bottom && name.y + name.height > boxes[0].top, 'Read stays on the first file line');
+      assert.ok(boxes.every((box, index) => {
+        if (!index) return true;
+        const previous = boxes[index - 1];
+        return box.top >= previous.bottom - 1 ? Math.abs(box.left - boxes[0].left) < 2 : box.left >= previous.right - 1;
+      }), 'Read files fill the current line and wrap below the first file');
+      assert.ok(boxes.every((box, index) => !index || box.top >= boxes[index - 1].bottom - 1 || box.left >= boxes[index - 1].right - 1), 'Read link hit areas never overlap');
       if (width <= 1050) assert.ok(boxes.every(box => box.width >= 44 && box.height >= 44), 'Every read link keeps a full touch target');
       await links.first().focus();
       for (const link of await links.all()) {
@@ -95,10 +102,11 @@ async function checkReadContinuity() {
         assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'Opening a file does not expand tool details');
         if (width <= 1050) await readsPage.getByRole('button', { name: '关闭状态侧栏', exact: true }).click();
       }
-      await group.locator('.tool-files').evaluate(node => node.scrollLeft = 0);
-      await group.locator('.tool-files').hover(); await readsPage.mouse.wheel(400, 0);
-      await readsPage.waitForFunction(() => document.querySelector('.tool-files').scrollLeft > 0);
-      await group.locator('.tool-files').evaluate(node => node.scrollLeft = 0);
+      assert.equal(await group.locator('.tool-files').evaluate(node => node.scrollWidth <= node.clientWidth + 1), true, 'Read files wrap instead of scrolling sideways');
+      assert.ok(await group.locator('.tool-file-label').evaluateAll(nodes => nodes.every(node => {
+        const style = getComputedStyle(node);
+        return style.whiteSpace === 'nowrap' && node.getBoundingClientRect().height <= parseFloat(style.lineHeight) + 4;
+      })), 'Each read path stays on one line');
       await readsPage.screenshot({ path: `../tmp/ui-review/read-group-${theme}-${width}.png` });
     }
   }
@@ -113,11 +121,11 @@ try {
   await waitForApp(page);
   const tool = name => page.locator(`.tool-card[data-tool="${name}"]`);
   const header = name => tool(name).locator(':scope > .tool-card-header');
-  assert.equal(await header('bash').locator('svg, button:not(.tool-name)').count(), 0, 'Default tool headers stay plain without trailing controls');
+  assert.equal(await header('bash').locator('svg').count(), 0, 'Default tool headers stay plain without trailing controls');
+  assert.equal(await header('bash').locator('.tool-block').count(), 1, 'The content block is the only control');
   for (const name of ['edit', 'write']) {
-    assert.equal(await tool(name).locator('.tool-card-header button.tool-name').count(), 0, 'Tools with a resource target do not expand');
-    assert.equal(await header(name).locator('.tool-disclosure').count(), 0);
-    await header(name).first().locator('.tool-name').click();
+    assert.equal(await header(name).locator('button.tool-name, a.tool-name').count(), 0, 'Tool names are labels inside the content block');
+    assert.equal(await header(name).locator('.tool-block').count(), await header(name).count());
     assert.equal(await tool(name).locator('.tool-card-body').count(), 0);
   }
   assert.match(await header('bash').innerText(), /printf "hello" && git status --short/);
@@ -126,19 +134,21 @@ try {
   assert.match(await header('mcp__fixture__query').innerText(), /query: project notes/);
   assert.equal(await tool('read').count(), 2, 'Adjacent reads share one row');
   const reads = tool('read').first();
-  assert.equal(await reads.locator('.tool-card-header a').count(), 2);
-  const readFailure = reads.locator('.tool-card-header .tool-name');
+  assert.equal(await reads.locator('.tool-read-file').count(), 2);
+  assert.equal(await reads.locator('.tool-card-header a').count(), 1, 'Only a successful grouped read opens from its file name');
+  const readFailure = reads.locator('button.tool-read-file');
   assert.equal(await readFailure.getAttribute('aria-label'), 'Read，1 次工具调用失败', 'Grouped reads retain an accessible failure description');
   assert.equal(await reads.locator('.tool-card-header svg').count(), 0, 'Failed tool headers stay plain without an icon');
   assert.doesNotMatch(await reads.locator('.tool-card-header').innerText(), /失败/);
   assert.equal(await header('bash').getByRole('img').count(), 0, 'Successful tools have no failure indicator');
-  assert.equal(await header('webfetch').last().locator('a').count(), 0, 'Non-HTTP URLs stay inert');
+  assert.equal(await header('webfetch').last().locator('a').count(), 0, 'Non-HTTP URLs do not open a preview');
 
   const fileLink = reads.getByRole('link', { name: 'tool-fixture/a.txt:10–12', exact: true });
   assert.equal(new URL(await fileLink.getAttribute('href'), base).searchParams.get('path'), `${directory}/tool-fixture/a.txt`, 'Relative labels retain the original read target');
   const outsidePath = `${directory.slice(0, directory.lastIndexOf('/'))}/missing.txt`;
-  const outsideLink = reads.getByRole('link', { name: outsidePath, exact: true });
-  assert.equal(new URL(await outsideLink.getAttribute('href'), base).searchParams.get('path'), '../missing.txt', 'Outside labels are absolute while navigation retains the original path');
+  assert.ok((await readFailure.innerText()).includes(outsidePath), 'Failed read labels stay absolute');
+  await reads.locator('.tool-name').click();
+  assert.equal(await readFailure.getAttribute('aria-expanded'), 'false', 'The grouped Read label does not expand details');
   await fileLink.click();
   await page.locator('.source-view:visible [data-content]').first().waitFor();
   assert.equal(await readFailure.getAttribute('aria-expanded'), 'false', 'Opening a file does not toggle tool details');
@@ -152,11 +162,19 @@ try {
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.toolCopy = value; } } }));
   await reads.locator('[data-call="read-a"]').getByRole('button', { name: '复制结果', exact: true }).click();
   assert.equal(await page.evaluate(() => window.toolCopy), 'Historical read output');
-  await reads.locator('.tool-card-header .tool-name').click();
+  await readFailure.click();
+  await reads.locator('.tool-card-body').waitFor({ state: 'detached' });
 
   for (const name of ['bash', 'grep', 'glob']) {
     assert.equal(await header(name).getByRole('link').count(), 0, 'Ordinary tool parameters remain plain text');
-    await header(name).locator('.tool-name').click();
+    const block = header(name).locator('.tool-block');
+    const box = await block.boundingBox();
+    const row = await header(name).boundingBox();
+    if (row.x + row.width - (box.x + box.width) > 12) {
+      await page.mouse.click(box.x + box.width + 8, box.y + box.height / 2);
+      assert.equal(await tool(name).locator('.tool-card-body').count(), 0, 'Blank space beside a tool does not expand it');
+    }
+    await block.click();
     const output = tool(name).locator('.tool-output pre');
     await output.waitFor();
     assert.equal(await output.textContent(), tools.find(tool => tool.name === name).result.text, 'Ordinary outputs retain their original formatting');
@@ -165,14 +183,14 @@ try {
     assert.equal(await page.locator('.workspace-tab-list [role=tab]').count(), tabs, 'Clicking plain output does not open a resource panel');
     await tool(name).getByRole('button', { name: '复制结果', exact: true }).click();
     assert.equal(await page.evaluate(() => window.toolCopy), tools.find(tool => tool.name === name).result.text);
-    await header(name).locator('.tool-name').click();
+    await block.click();
   }
   assert.equal(await page.getByText('查看修改', { exact: true }).count(), 0);
   assert.equal(await header('edit').first().locator('.tool-changes').innerText(), '−2 +2', 'Counts exclude shared context and sum this call only');
   assert.equal(await header('edit').last().locator('.tool-changes').innerText(), '−1 +1', 'Later edits have independent counts');
   let gitDiffReads = 0;
   page.on('request', request => { if (new URL(request.url()).pathname === '/api/workspace/git/diff') gitDiffReads++; });
-  await header('edit').first().getByRole('button', { name: 'tool-fixture/b.txt', exact: true }).click();
+  await header('edit').first().locator('.tool-block').click();
   await page.locator('.diff-view:visible [data-content]').first().waitFor();
   await page.locator('.diff-view:visible [data-line-type="change-addition"]').filter({ hasText: 'Updated' }).first().waitFor();
   await page.locator('.diff-view:visible [data-line-type="change-addition"]').filter({ hasText: 'new tail' }).first().waitFor();
@@ -181,27 +199,31 @@ try {
   assert.equal(await tool('edit').first().locator('.tool-card-body').count(), 0, 'Clicking an edit path does not toggle tool details');
   assert.equal(await page.locator('.diff-view:visible').getByText('Latest edit only', { exact: true }).count(), 0);
   const firstDiff = await page.locator('.diff-view:visible').elementHandle();
-  await header('edit').last().getByRole('button', { name: 'tool-fixture/b.txt', exact: true }).click();
+  await header('edit').last().locator('.tool-block').click();
   await page.locator('.diff-view:visible [data-line-type="change-addition"]').filter({ hasText: 'Latest edit only' }).first().waitFor();
   assert.equal(await page.locator('.diff-pane:visible .resource-toolbar .diff-summary').getAttribute('aria-label'), '新增 1 行，删除 1 行', 'Each edit title shows its own counts');
   assert.equal(await page.locator('.diff-view:visible').getByText('new tail', { exact: true }).count(), 0, 'The next edit opens only its own replacements');
   assert.equal(gitDiffReads, 0, 'Edit previews never read the complete working-tree diff');
-  await header('edit').first().getByRole('button', { name: 'tool-fixture/b.txt', exact: true }).click();
+  await header('edit').first().locator('.tool-block').click();
   assert.ok(await firstDiff.evaluate(node => node.isConnected && node.offsetParent), 'Reopening an edit retains its own diff component');
+  await header('write').locator('.tool-block').click();
+  assert.equal((await page.locator('.source-view:visible [data-content]').first().innerText()).trim(), 'Other file', 'Write opens the file instead of a diff');
+  assert.equal(await tool('write').locator('.tool-card-body').count(), 0, 'Opening a written file does not expand tool details');
 
-  const webLink = header('webfetch').first().getByRole('link', { name: 'https://example.invalid/中文?q=测试%2F', exact: true });
+  const webLink = header('webfetch').first().locator('.tool-block');
+  assert.match(await webLink.innerText(), /https:\/\/example\.invalid\/中文\?q=测试%2F/);
   assert.equal(await webLink.getAttribute('href'), 'https://example.invalid/%E4%B8%AD%E6%96%87?q=%E6%B5%8B%E8%AF%95%2F');
   await webLink.click();
   await page.frameLocator('.web-preview:visible').getByRole('heading', { name: 'Tool website' }).waitFor();
   assert.equal(await page.locator('.web-preview:visible').getAttribute('src'), await webLink.getAttribute('href'), 'Readable URL labels preserve the original navigation target');
-  assert.equal(await tool('webfetch').first().locator('.tool-card-header button.tool-name').count(), 0, 'Web previews open directly without a second disclosure');
-  assert.equal(await tool('webfetch').last().locator('.tool-card-header button.tool-name').count(), 1, 'Invalid or failed previews retain error details');
-  await header('webfetch').last().locator('button.tool-name').click();
+  assert.equal(await tool('webfetch').first().locator('button.tool-block').count(), 0, 'Web previews open directly without a second disclosure');
+  assert.equal(await tool('webfetch').last().locator('button.tool-block').count(), 1, 'Invalid or failed previews retain error details');
+  await header('webfetch').last().locator('.tool-block').click();
   await tool('webfetch').last().getByRole('alert').getByText('Invalid URL', { exact: true }).waitFor();
-  await header('webfetch').last().locator('button.tool-name').click();
+  await header('webfetch').last().locator('.tool-block').click();
 
   const fallback = tool('mcp__fixture__query');
-  const fallbackHeader = header('mcp__fixture__query').locator('button.tool-name');
+  const fallbackHeader = header('mcp__fixture__query').locator('.tool-block');
   const originalHeader = await fallbackHeader.elementHandle();
   await fallbackHeader.focus();
   await page.keyboard.press('Enter');
@@ -220,7 +242,7 @@ try {
   await page.keyboard.press('Space');
   await fallback.locator('.tool-card-body').waitFor({ state: 'detached' });
   assert.ok(await originalHeader.evaluate(node => node.isConnected && node === document.activeElement), 'Collapsing an unknown tool preserves its header and keyboard focus');
-  await header('bash').locator('button.tool-name').focus();
+  await header('bash').locator('.tool-block').focus();
   await page.keyboard.press('Enter');
   await tool('bash').getByText('hello', { exact: true }).waitFor();
   await page.keyboard.press('Enter');
@@ -237,13 +259,24 @@ try {
   fixture.emit(makeMessage('live','render-session',[{id:'live-tool',body:{kind:'tool',call_id:'live-call',name:'bash',progress:{kind:'running',input:{command:'cargo check --workspace'}}}}],{parent_id:'output-entry',execution:{kind:'running',started_at:'',usage:zeroUsage}}));
   const live = page.locator('#message-live .tool-card');
   await live.getByText('cargo check --workspace', { exact: true }).waitFor();
-  assert.equal(await live.getByRole('status', { name: '执行中' }).count(), 1);
-  assert.equal(await live.locator('.tool-card-header svg, .tool-card-header button:not(.tool-name)').count(), 0);
-  await live.locator('.tool-card-header button.tool-name').click();
+  assert.equal(await live.getByRole('status', { name: 'Bash，执行中', exact: true }).count(), 1);
+  assert.equal(await live.locator('.tool-card-header svg').count(), 0);
+  await live.locator('.tool-block').click();
   await live.locator('.tool-input pre').waitFor();
   assert.match(await live.locator('.tool-input pre').innerText(), /cargo check --workspace/);
   assert.equal(await live.locator('.tool-output').count(), 0, 'A running tool shows its input before output is available');
-  await live.locator('.tool-card-header button.tool-name').click();
+  await live.locator('.tool-block').click();
+  const liveRead = makeMessage('live-read','render-session',[{id:'live-read',body:{kind:'tool',call_id:'live-read',name:'read',progress:{kind:'running',input:{path:'tool-fixture/b.txt'}}}}],{parent_id:'output-entry',execution:{kind:'running',started_at:'',usage:zeroUsage}});
+  fixture.emit(liveRead);
+  const finishing = page.locator('#message-live-read .tool-card');
+  await finishing.locator('.tool-block').click();
+  await finishing.locator('.tool-input pre').waitFor();
+  liveRead.parts=[toolPart(read('live-read'))];
+  liveRead.execution={kind:'finished',started_at:'',finished_at:'',usage:zeroUsage,result:{kind:'stopped',reason:'end_turn'}};
+  fixture.emit(liveRead);
+  await finishing.locator('.tool-card-body').waitFor({ state: 'detached' });
+  assert.equal(await finishing.locator('a.tool-block').count(), 1, 'A finished read opens its file instead of retaining the running disclosure');
+  fixture.emit(fixture.message);
 
   await mkdir('../tmp/ui-review', { recursive: true });
   for (const theme of ['light', 'dark']) {
@@ -254,7 +287,11 @@ try {
       const rows = await page.locator('.tool-card > .tool-card-header').evaluateAll(nodes => nodes.map(node => {
         return { tool: node.parentElement.dataset.tool, height: node.getBoundingClientRect().height, line: parseFloat(getComputedStyle(node).lineHeight) };
       }));
-      assert.ok(rows.every(row => row.height <= Math.max(row.line + 6, width <= 1050 ? 50 : 34)), `Tool headers remain compact single rows: ${JSON.stringify(rows)}`);
+      assert.ok(rows.filter(row => row.tool !== 'read').every(row => row.height <= Math.max(row.line + 6, width <= 1050 ? 50 : 34)), `Tool headers remain compact single rows: ${JSON.stringify(rows)}`);
+      assert.ok(await page.locator('.tool-read-file .tool-file-label').evaluateAll(nodes => nodes.every(node => {
+        const style = getComputedStyle(node);
+        return style.whiteSpace === 'nowrap' && node.getBoundingClientRect().height <= parseFloat(style.lineHeight) + 4;
+      })), 'Grouped read paths stay on one line while the list wraps');
       const command = header('bash').first().locator('.tool-command');
       assert.equal(await command.getAttribute('title'), tools.find(tool => tool.id === 'bash').arguments.command, 'Truncated commands retain their complete hover text');
       assert.ok(await command.evaluate(node => node.scrollWidth > node.clientWidth), 'Long commands are truncated within the available width');

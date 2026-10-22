@@ -34,11 +34,25 @@ await page.addInitScript(project=>{
 const row=id=>page.locator(`.session-row[data-session="${id}"]`);
 const toggle=id=>row(id).locator('..').locator('.agent-expand');
 const children=id=>page.locator(`#session-agents-${id}`);
-const selected=id=>page.waitForFunction(id=>document.querySelector(`.session-row[data-session="${id}"]`)?.getAttribute('aria-current')==='true'&&document.querySelector('#project-list').getAttribute('aria-busy')==='false',id);
+const selected=id=>page.waitForFunction(id=>document.querySelector(`.session-row[data-session="${id}"]`)?.getAttribute('aria-current')==='true',id);
 async function checkPlusButtons(){
   const geometry=await page.locator('.sidebar-add').evaluateAll(nodes=>nodes.map(node=>{const box=node.getBoundingClientRect(),icon=node.querySelector('svg'),style=getComputedStyle(icon);return {width:box.width,height:box.height,right:box.right,iconWidth:icon.getBoundingClientRect().width,stroke:style.strokeWidth};}));
   assert.equal(geometry.length,2);
   assert.deepEqual(geometry[0],geometry[1],'Project and new-session plus buttons share size, icon stroke and alignment');
+  const visibility=()=>page.locator('.sidebar-add').evaluateAll(nodes=>nodes.map(node=>{const style=getComputedStyle(node);return {opacity:style.opacity,events:style.pointerEvents};}));
+  if(page.viewportSize().width>1050){
+    assert.deepEqual(await visibility(),[{opacity:'0',events:'none'},{opacity:'0',events:'none'}],'Plus buttons stay hidden until their heading is hovered');
+    await page.locator('.rail-heading').hover();
+    assert.deepEqual(await visibility(),[{opacity:'1',events:'auto'},{opacity:'0',events:'none'}]);
+    await page.locator('.project-heading').first().hover();
+    assert.deepEqual(await visibility(),[{opacity:'0',events:'none'},{opacity:'1',events:'auto'}]);
+    await page.mouse.move(0,0);
+    await page.locator('.new-session').first().focus();
+    assert.equal((await visibility())[1].opacity,'1','Keyboard focus keeps the new-session action visible');
+    await page.evaluate(()=>document.activeElement?.blur());
+  }else{
+    assert.deepEqual(await visibility(),[{opacity:'1',events:'auto'},{opacity:'1',events:'auto'}],'Narrow and touch layouts keep plus buttons available');
+  }
 }
 try{
   await page.goto(process.env.ASH_WEB_TEST_URL||'http://127.0.0.1:5178');await waitForApp(page);await selected('root');
@@ -56,6 +70,15 @@ try{
   assert.equal(await toggle('root').getAttribute('aria-expanded'),'true');
   assert.equal(await toggle('child').getAttribute('aria-expanded'),'false','Selecting an Agent does not expand its children');
   await toggle('child').focus();await page.keyboard.press('Space');await row('grandchild').waitFor();
+  await toggle('child').hover();
+  const controls=await page.evaluate(()=>['.new-session','.agent-expand'].flatMap(selector=>[...document.querySelectorAll(selector)].map(node=>{
+    const box=node.getBoundingClientRect(),icon=node.querySelector('svg'),style=getComputedStyle(node);
+    return {selector,width:box.width,height:box.height,padding:style.padding,icon:icon.getBoundingClientRect().width,stroke:getComputedStyle(icon).strokeWidth};
+  })));
+  assert.equal(controls.length,3);
+  assert.deepEqual(controls[1],{...controls[0],selector:'.agent-expand'},'Root Agent expand matches the project plus button');
+  assert.deepEqual(controls[2],{...controls[0],selector:'.agent-expand'},'Nested Agent expand matches the project plus button');
+  assert.equal(await toggle('child').evaluate(node=>getComputedStyle(node).backgroundColor),'rgba(0, 0, 0, 0)','Agent expand hover does not paint a button box');
   await row('grandchild').click();await selected('grandchild');
   await page.reload();await waitForApp(page);await selected('grandchild');
   assert.equal(await toggle('root').getAttribute('aria-expanded'),'true','Reload reveals the selected Agent ancestry');

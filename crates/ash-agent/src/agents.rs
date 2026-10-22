@@ -1,10 +1,24 @@
-//! Shared discovery and bounded reading of repository instructions.
+//! Bounded reading of one `AGENTS.md`.
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
 
-use ash_core::RepositoryInstruction;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentsFile {
+    pub path: PathBuf,
+    pub content: String,
+}
+
+impl AgentsFile {
+    pub(crate) fn render(&self) -> String {
+        format!(
+            "Instructions from {}:\n{}",
+            self.path.display(),
+            self.content
+        )
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{path}: {source}")]
@@ -16,23 +30,7 @@ struct InstructionReadError {
 
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
 
-/// The repository-root-to-directory chain; without a repository, only directory.
-pub fn project_directories(directory: &Path) -> Vec<PathBuf> {
-    let root = directory
-        .ancestors()
-        .find(|path| path.join(".git").exists())
-        .unwrap_or(directory);
-    let mut directories = directory
-        .ancestors()
-        .take_while(|path| *path != root)
-        .map(Path::to_path_buf)
-        .collect::<Vec<_>>();
-    directories.push(root.to_path_buf());
-    directories.reverse();
-    directories
-}
-
-pub fn read_instruction(directory: &Path) -> std::io::Result<Option<RepositoryInstruction>> {
+pub(crate) fn read(directory: &Path) -> std::io::Result<Option<AgentsFile>> {
     let path = directory.join("AGENTS.md");
     let with_path = |source: std::io::Error| {
         std::io::Error::new(
@@ -43,11 +41,24 @@ pub fn read_instruction(directory: &Path) -> std::io::Result<Option<RepositoryIn
             },
         )
     };
-    let file = match std::fs::File::open(&path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = match options.open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(with_path(error)),
     };
+    if !file.metadata().map_err(&with_path)?.is_file() {
+        return Err(with_path(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "instructions must be a regular file",
+        )));
+    }
     let mut bytes = Vec::new();
     file.take((MAX_INSTRUCTION_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -66,9 +77,8 @@ pub fn read_instruction(directory: &Path) -> std::io::Result<Option<RepositoryIn
     }
     let content = String::from_utf8(bytes)
         .map_err(|error| with_path(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
-    Ok(Some(RepositoryInstruction {
+    Ok(Some(AgentsFile {
         path,
-        scope: directory.to_path_buf(),
         content: format!(
             "{}{}",
             content.trim(),
@@ -85,12 +95,45 @@ pub fn read_instruction(directory: &Path) -> std::io::Result<Option<RepositoryIn
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_fifo_without_waiting_for_its_writer() {
+        use std::{os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("AGENTS.md");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&path)
+            .unwrap();
+        let directory = temp.path().to_path_buf();
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || send.send(read(&directory)).unwrap());
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        // Release a blocked reader even if this regression returns.
+        drop(writer);
+        worker.join().unwrap();
+        let error = result
+            .expect("reading instructions must not block")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(path.to_str().unwrap()));
+    }
+
     #[test]
     fn read_errors_include_the_instruction_path_and_preserve_the_source() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("AGENTS.md");
         std::fs::create_dir(&path).unwrap();
-        let error = read_instruction(temp.path()).unwrap_err();
+        let error = read(temp.path()).unwrap_err();
         assert!(error.to_string().contains(path.to_str().unwrap()));
         let contextual = error
             .get_ref()
@@ -99,28 +142,5 @@ mod tests {
             .unwrap();
         assert_eq!(error.kind(), contextual.source.kind());
         assert!(std::error::Error::source(contextual).is_some());
-    }
-
-    #[test]
-    fn returns_directories_from_project_root_to_working_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().join("project");
-        let working_dir = project.join("src/module");
-        std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::fs::create_dir_all(&working_dir).unwrap();
-
-        assert_eq!(
-            project_directories(&working_dir),
-            vec![project.clone(), project.join("src"), working_dir]
-        );
-    }
-
-    #[test]
-    fn uses_working_directory_when_project_root_is_unknown() {
-        let temp = tempfile::tempdir().unwrap();
-        let working_dir = temp.path().join("workspace");
-        std::fs::create_dir_all(&working_dir).unwrap();
-
-        assert_eq!(project_directories(&working_dir), vec![working_dir]);
     }
 }

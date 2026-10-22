@@ -1,8 +1,6 @@
 use crate::storage::Store;
 use ash_agent::engine::{Compaction, Context};
-use ash_core::{
-    AshError, Content, Delivery, Input, Message, MessageId, MessageState, ModelContext, Role,
-};
+use ash_core::{AshError, Delivery, Input, Message, MessageId, MessageState, ModelContext, Role};
 use std::sync::Arc;
 
 /// Only the selected parent path contributes to a request. Queued input is separate.
@@ -71,14 +69,11 @@ fn projection(
                 }
                 let mut next = message.input_content();
                 if let Some(source) = &message.source {
-                    next.content.insert(
-                        0,
-                        Content::Text(format!(
-                            "<agent_message session_id=\"{}\" message_id=\"{}\">",
-                            source.session_id, source.message_id
-                        )),
+                    next.content = ash_core::wrap_agent_message(
+                        next.content,
+                        source.session_id,
+                        source.message_id,
                     );
-                    next.content.push(Content::Text("</agent_message>".into()));
                 }
                 input = Some(next);
                 owner = match delivery {

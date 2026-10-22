@@ -105,6 +105,7 @@ async fn renaming_a_session_persists_its_display_title_without_interrupting_work
         .unwrap();
     fake.started.notified().await;
     let before = app.session(id).await.unwrap();
+    assert_eq!(before.session.title.as_deref(), Some("original"));
     app.rename_session(id, "  新名称  ".into(), before.session.revision)
         .await
         .unwrap();
@@ -1666,12 +1667,22 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
                         name: "bash".into(),
                         arguments: serde_json::json!({"command":"printf confirmed"}).to_string(),
                     }),
+                    Ok(ModelEvent::Usage {
+                        input_tokens: 7,
+                        output_tokens: 3,
+                    }),
                     Ok(ModelEvent::Stop(StopReason::EndTurn)),
                 ])));
             }
             Ok(Box::pin(
-                futures::stream::once(async { Ok(ModelEvent::Text("unconfirmed attempt".into())) })
-                    .chain(futures::stream::pending()),
+                futures::stream::iter([
+                    Ok(ModelEvent::Text("unconfirmed attempt".into())),
+                    Ok(ModelEvent::Usage {
+                        input_tokens: 11,
+                        output_tokens: 5,
+                    }),
+                ])
+                .chain(futures::stream::pending()),
             ))
         }
     }
@@ -1689,7 +1700,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
         loop {
             if let Some(Observed::Change { change, .. }) = observer.recv().await {
                 if let Change::MessageUpsert { message } = change.as_ref() {
-                    if message.parts.iter().any(
+                    if message.usage().output_tokens == 8 && message.parts.iter().any(
                         |p| matches!(&p.body,PartBody::Text{text} if text=="unconfirmed attempt"),
                     ) {
                         break message.clone();
@@ -1701,7 +1712,20 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     .await
     .unwrap();
     assert_eq!(preview.parts.len(), 2);
+    assert_eq!(preview.usage().input_tokens, 18);
+    let snapshot = app.read_session(id).await.unwrap();
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .find(|m| m.id == preview.id)
+            .unwrap()
+            .usage(),
+        preview.usage()
+    );
     let confirmed = app.message(preview.id).await.unwrap();
+    assert_eq!(confirmed.usage().input_tokens, 7);
+    assert_eq!(confirmed.usage().output_tokens, 3);
     assert_eq!(confirmed.parts.len(), 1);
     assert!(confirmed.parts[0].tool_call().unwrap().result.is_ok());
     app.cancel(id, preview.id).await.unwrap();
@@ -1709,6 +1733,8 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     let finished = app.message(preview.id).await.unwrap();
     assert_eq!(finished.parts, confirmed.parts);
     assert_eq!(finished.result(), Some(&MessageResult::Cancelled));
+    assert_eq!(finished.usage().input_tokens, 18);
+    assert_eq!(finished.usage().output_tokens, 8);
     let snapshot = app.read_session(id).await.unwrap();
     assert_eq!(
         snapshot
@@ -1719,6 +1745,71 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
             .parts,
         confirmed.parts
     );
+    app.shutdown().await.unwrap();
+    let reopened = open(dir.path(), Fake::new(true)).await;
+    assert_eq!(
+        reopened.message(finished.id).await.unwrap().usage(),
+        finished.usage()
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn usage_updates_are_visible_before_any_content_is_received() {
+    use futures::StreamExt;
+    struct UsageOnly;
+    impl ModelClient for UsageOnly {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            Ok(Box::pin(
+                futures::stream::iter([Ok(ModelEvent::Usage {
+                    input_tokens: 1200,
+                    output_tokens: 0,
+                })])
+                .chain(futures::stream::pending()),
+            ))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Arc::new(UsageOnly)).await;
+    let id = root(&app, dir.path()).await;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+        .await
+        .unwrap();
+    send(&app, id, MessageId::new(), "usage only".into(), None)
+        .await
+        .unwrap();
+    let preview = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(Observed::Change { change, .. }) = observer.recv().await {
+                if let Change::MessageUpsert { message } = change.as_ref() {
+                    if message.usage().input_tokens == 1200 {
+                        break message.clone();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(preview.parts.is_empty());
+    assert!(preview.is_running());
+    assert_eq!(
+        app.read_session(id)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.id == preview.id)
+            .unwrap()
+            .usage(),
+        preview.usage()
+    );
+    app.cancel(id, preview.id).await.unwrap();
+    app.drain(id).await.unwrap();
+    let finished = app.message(preview.id).await.unwrap();
+    assert_eq!(finished.usage(), preview.usage());
+    assert_eq!(finished.result(), Some(&MessageResult::Cancelled));
     app.shutdown().await.unwrap();
 }
 

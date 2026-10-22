@@ -24,14 +24,11 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
             let cancellation = ctx.cancellation;
             async move {
                 let deadline = deadline?;
+                let bytes = args.content.len();
                 let result =
-                    write_file(&working_dir, &args.path, &args.content, cancellation, deadline)
+                    write_file(&working_dir, &args.path, args.content, cancellation, deadline)
                         .await?;
-                let text = format!(
-                    "Wrote {} bytes to {}.",
-                    args.content.len(),
-                    result.display()
-                );
+                let text = format!("Wrote {bytes} bytes to {}.", result.display());
                 Ok(ToolOutput::from(text))
             }
         },
@@ -41,20 +38,18 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
 async fn write_file(
     workspace: &Workspace,
     requested: &str,
-    content: &str,
+    content: impl Into<String>,
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<PathBuf, ToolError> {
     let requested = requested.to_string();
-    let content = content.to_string();
-    crate::path::ensure_running(&cancellation, deadline)?;
+    let content = content.into();
     let path = workspace.path(&requested);
     crate::path::run_file_mutation(cancellation, deadline, move |cancellation, deadline| {
         let reported_path = path.full_path().to_path_buf();
         let path = path
             .write_target()
             .map_err(|error| ToolError::Execution(format!("cannot write file: {error}")))?;
-        crate::path::ensure_running(&cancellation, deadline)?;
         path.atomic_write(content.as_bytes(), None, &cancellation, deadline)?;
         Ok(reported_path)
     })

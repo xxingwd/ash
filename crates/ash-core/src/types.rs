@@ -22,17 +22,10 @@ macro_rules! id {
         )]
         #[schemars(inline)]
         pub struct $name(#[schemars(with = "String")] Uuid);
+        #[allow(clippy::new_without_default)] // `Default` would mint a random id, not a zero value.
         impl $name {
             pub fn new() -> Self {
                 Self(Uuid::new_v4())
-            }
-            pub fn from_u128(value: u128) -> Self {
-                Self(Uuid::from_u128(value))
-            }
-        }
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
             }
         }
         impl std::str::FromStr for $name {

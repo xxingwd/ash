@@ -10,16 +10,25 @@ export function ModelSelect() {
     header.version();
     return {
       models: ui.models,
-      busy: ui.modelBusy,
+      current: ui.view?.model ?? ui.models?.current,
+      busy: ui.local.modelBusy,
       disabled:
-        ui.modelBusy ||
-        ui.sending ||
-        ui.navigationBusy ||
-        (!ui.draft && (!ui.ready || !!ui.view?.active_message_id || !!ui.view?.queued)),
+        ui.local.modelBusy ||
+        ui.local.sending ||
+        (!ui.draft && (!ui.view || !!ui.view.active_message_id || !!ui.view.queued)),
     };
   });
-  const choices = () => state().models?.choices ?? [];
-  const selected = () => choices().find((choice) => choice.id === state().models?.current);
+  const choices = () => {
+    const options = state().models?.choices ?? [];
+    const current = state().current;
+    return !current || options.some((option) => option.id === current)
+      ? options
+      : [
+          { id: current, name: current, provider: current.split('/')[0], current: true, recent: false },
+          ...options,
+        ];
+  };
+  const selected = () => choices().find((choice) => choice.id === state().current);
   return (
     <Show when={choices().length}>
       <Select<ModelOption>
@@ -30,7 +39,7 @@ export function ModelSelect() {
         optionTextValue="name"
         disabled={state().disabled}
         onChange={(choice) => {
-          if (choice && choice.id !== state().models?.current) actions.selectModel(choice.id);
+          if (choice && choice.id !== state().current) actions.selectModel(choice.id);
         }}
         placement="top-start"
         gutter={8}

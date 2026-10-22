@@ -89,7 +89,7 @@ Ctrl+C 停止范围并退出。临时尾部不会混入 stdout。文件工具以
 Web 通过“打开项目”登记已有服务器目录。登记是服务端持久事实，多个浏览器共享；移除项目仅
 隐藏导航，重新打开相同目录恢复原登记。首条非空输入才创建 Session，未发送草稿留在浏览器。
 页面断开不取消任务；后台断开后，前台重连以新快照同步，不自动发草稿或恢复停止的队列。
-开发使用 task dev 或见 [web/README.md](web/README.md)。
+开发使用 task dev，生产构建预览使用 task preview，详见 [web/README.md](web/README.md)。
 
 ## 会话与恢复
 
@@ -113,14 +113,16 @@ Session 内创建共享历史的 Branch，保留原分支后缀及其队列。�
 
 ## 项目规则、角色、Skills 与 MCP
 
-提示词按全局 ~/.ash/AGENTS.md、Git 根到工作目录的 AGENTS.md 顺序装配；没有 Git 根时只读
-工作目录。每次执行使用新的 Agent 和上下文，有界缓存仅复用项目环境/模型等资源。
+提示词按全局 ~/.agents/AGENTS.md、当前工作目录的 AGENTS.md 顺序装配，不扫描父目录；
+没有用户主目录时跳过全局文件。每次执行使用新的 Agent 和上下文，有界缓存仅复用项目环境/模型等资源。
+读取、截断和错误行为见 [AGENTS.md](docs/agents.md)。
 --profile 支持 default、explore、review；角色选择工具，不构成安全隔离。
 
 Skills 从内置、~/.agents/skills、工作目录 .agents/skills 发现，同名后者覆盖前者。Skill 的
 SKILL.md 包含 name、description 和可选 tools；名称为不超过 64 字符的小写字母、数字及单连字符，
 并与所在目录同名。按需 skill({"name":"..."}) 加载，--skill 可指定启动技能，模型由 --model 或
 会话设置选择。每次执行重新装配环境，AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。
+发现、加载和安装见 [Skills](docs/skills.md)。
 Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和缓存属于资源边界。
 
 ## 协作
@@ -147,5 +149,5 @@ npm --prefix web run build
 ```
 
 浏览器 fixture 和资源回归命令见 [web/README.md](web/README.md)。架构约束见
-[DESIGN.md](DESIGN.md)，网络契约见 [PROTOCOL.md](PROTOCOL.md)，实施记录见 [todo.md](todo.md)。
+[DESIGN.md](DESIGN.md)，网络契约见 [PROTOCOL.md](PROTOCOL.md)。
 当前交付单用户本地宿主、多客户端；不包含账号、多租户、看板或多执行宿主。

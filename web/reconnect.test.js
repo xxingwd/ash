@@ -1,15 +1,17 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({ executablePath: process.env.ASH_WEB_BROWSER_PATH, args: ['--no-sandbox'] });
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [], calls = [];
-let onDisconnect;
+let offline = false, disconnect;
 page.on('pageerror', error => errors.push(error.message));
 await page.routeWebSocket('**/rpc', route => {
+  if (offline) { void route.close(); return; }
   const server = route.connectToServer();
+  disconnect = async () => { await route.close(); await server.close(); };
   route.onMessage(raw => {
     const request = JSON.parse(String(raw));
     for (const call of Array.isArray(request) ? request : [request]) calls.push(call.method);
@@ -17,14 +19,13 @@ await page.routeWebSocket('**/rpc', route => {
   });
   route.onClose((code, reason) => {
     void server.close({ code, reason });
-    onDisconnect?.();
   });
 });
 let session;
 try {
   await page.goto(base);
   await waitForApp(page);
-  await page.locator('.new-session').first().click();
+  await clickNewSession(page);
   await page.locator('#message-input').fill('reconnect queue');
   await page.locator('#message-input').press('Enter');
   const paragraph = page.getByText('Fixture reply: reconnect queue', { exact: true });
@@ -52,23 +53,23 @@ try {
     window.reconnectView = { node, removed, observer, selected: selection.toString() };
   });
   const before = calls.length;
-  const disconnected = new Promise(resolve => { onDisconnect = resolve; });
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await disconnected;
-  onDisconnect = undefined;
-  await page.waitForFunction(() => document.getElementById('message-input').disabled);
+  offline = true;
+  await disconnect();
+  await page.waitForFunction(() => document.querySelector('#composer button[type=submit]').disabled);
+  assert.equal(await page.locator('#message-input').isEnabled(), true, 'Draft editing remains available offline');
   await rpcCall(base, 'session/withdraw', { session_id: session, message_id: queued });
   const server = await rpcCall(base, 'session/read', { session_id: session });
   assert.ok(!server.messages.some(message => message.id === queued));
   assert.equal(await row.count(), 1, 'The disconnected client has not received withdrawal');
+  offline = false;
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.waitForFunction(() => !document.getElementById('message-input').disabled);
   await row.waitFor({ state: 'detached' });
   assert.equal(await page.locator('#message-input').inputValue(), 'keep my draft');
   assert.ok(await page.evaluate(() => {

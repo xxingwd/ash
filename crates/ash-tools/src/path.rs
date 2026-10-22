@@ -82,6 +82,20 @@ impl Workspace {
     }
 }
 
+pub(crate) fn compile_overrides(
+    root: &Path,
+    pattern: &str,
+    kind: &str,
+) -> Result<ignore::overrides::Override, ToolError> {
+    let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+    overrides
+        .add(pattern)
+        .map_err(|error| ToolError::Execution(format!("invalid {kind} pattern: {error}")))?;
+    overrides
+        .build()
+        .map_err(|error| ToolError::Execution(format!("invalid {kind} pattern: {error}")))
+}
+
 pub fn file_walker(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder

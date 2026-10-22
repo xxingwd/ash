@@ -259,6 +259,7 @@ fn render_tail_window(
     start: u64,
     length: u64,
 ) -> Result<(String, bool, Option<LimitKind>), ToolError> {
+    let mid_line = starts_mid_line(output, start)?;
     output
         .as_file_mut()
         .seek(SeekFrom::Start(start))
@@ -273,7 +274,7 @@ fn render_tail_window(
     let mut rendered = truncated.content;
     let mut partial_line = truncated.partial_line;
     let limited_by = truncated.limited_by;
-    if start > 0 && !truncated.truncated {
+    if mid_line && !truncated.truncated {
         if let Some(newline) = rendered.find('\n') {
             if newline + 1 < rendered.len() {
                 rendered.drain(..=newline);
@@ -285,6 +286,23 @@ fn render_tail_window(
         }
     }
     Ok((rendered, partial_line, limited_by))
+}
+
+/// `start` is inside a line only when the previous byte exists and is not a newline.
+fn starts_mid_line(output: &mut tempfile::NamedTempFile, start: u64) -> Result<bool, ToolError> {
+    if start == 0 {
+        return Ok(false);
+    }
+    let mut byte = [0_u8; 1];
+    output
+        .as_file_mut()
+        .seek(SeekFrom::Start(start - 1))
+        .map_err(output_error)?;
+    output
+        .as_file_mut()
+        .read_exact(&mut byte)
+        .map_err(output_error)?;
+    Ok(byte[0] != b'\n')
 }
 
 /// Byte length of the oversized line that begins at or before `start` and runs
@@ -697,6 +715,43 @@ mod tests {
         let rendered = render_output(file).unwrap();
 
         assert!(rendered.len() < DEFAULT_MAX_BYTES + 512);
+        let path = rendered
+            .rsplit_once("Full output: ")
+            .map(|(_, path)| path.trim_end_matches(']'))
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_complete_line_when_the_byte_window_starts_on_a_boundary() {
+        let line = format!("{}\n", "a".repeat(DEFAULT_MAX_BYTES - 1));
+        assert_eq!(line.len(), DEFAULT_MAX_BYTES);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"head\n").unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+
+        let rendered = render_output(file).unwrap();
+
+        assert!(rendered.starts_with('a'), "{rendered}");
+        assert!(!rendered.contains("oversized line"), "{rendered}");
+        let path = rendered
+            .rsplit_once("Full output: ")
+            .map(|(_, path)| path.trim_end_matches(']'))
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn drops_only_the_partial_first_line_of_a_byte_window() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"xxxxDROP_ME\nKEEP_THIS\n").unwrap();
+        let padding = DEFAULT_MAX_BYTES + 7 - "xxxxDROP_ME\nKEEP_THIS\n".len();
+        file.write_all(&vec![b'p'; padding]).unwrap();
+
+        let rendered = render_output(file).unwrap();
+
+        assert!(rendered.contains("KEEP_THIS"), "{rendered}");
+        assert!(!rendered.contains("DROP_ME"), "{rendered}");
         let path = rendered
             .rsplit_once("Full output: ")
             .map(|(_, path)| path.trim_end_matches(']'))

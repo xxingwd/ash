@@ -1,7 +1,6 @@
 use std::{fmt::Write as _, sync::Arc, time::Instant};
 
 use ash_core::{define_tool, CancellationToken, Tool, ToolError};
-use ignore::overrides::OverrideBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -65,13 +64,7 @@ fn find_files_in_workspace(
         )));
     }
 
-    let mut overrides = OverrideBuilder::new(search.full_path());
-    overrides
-        .add(pattern)
-        .map_err(|error| ToolError::Execution(format!("invalid glob pattern: {error}")))?;
-    let overrides = overrides
-        .build()
-        .map_err(|error| ToolError::Execution(format!("invalid glob pattern: {error}")))?;
+    let overrides = crate::path::compile_overrides(search.full_path(), pattern, "glob")?;
     let builder = crate::path::file_walker(search.full_path());
 
     let mut files = Vec::new();

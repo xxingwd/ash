@@ -3,7 +3,7 @@ import { createAbortableResource } from '../resource';
 import { readPath } from '../workspace-api';
 import { Explorer } from './explorer';
 import { ResourceBrowser } from './resource-browser';
-import { createDetails } from './resource-details';
+import type { BrowserState } from '../panel-state';
 import { Spinner } from './icon';
 
 /** A browser owns its root and selection, never the application's project directory. */
@@ -12,7 +12,7 @@ export function ExplorerPanel(props: {
   path?: string;
   line?: number;
   active: boolean;
-  storageKey?: string;
+  state: BrowserState;
 }) {
   const [entry] = createAbortableResource(
     () => (props.path ? { directory: props.directory, path: props.path } : false),
@@ -42,7 +42,7 @@ export function ExplorerPanel(props: {
               initial={initial}
               line={props.line}
               active={props.active}
-              storageKey={props.storageKey}
+              state={props.state}
             />
           )}
         </Show>
@@ -55,16 +55,18 @@ function ExplorerContent(props: {
   initial: { path: string; directory: boolean };
   line?: number;
   active: boolean;
-  storageKey?: string;
+  state: BrowserState;
 }) {
   const root = props.initial.directory
     ? props.initial.path
     : props.initial.path.slice(0, props.initial.path.lastIndexOf('/')) || '/';
-  const details = createDetails(
-    props.initial.directory
+  const details = props.state.details;
+  if (!details.selected()) {
+    const initial = props.initial.directory
       ? undefined
-      : { kind: 'file', directory: props.directory, path: props.initial.path, line: props.line },
-  );
+      : { kind: 'file' as const, directory: props.directory, path: props.initial.path, line: props.line };
+    if (initial) details.select(initial);
+  }
   createEffect(
     on(
       () => props.line,
@@ -78,9 +80,8 @@ function ExplorerContent(props: {
   return (
     <ResourceBrowser
       name="files"
-      storageKey={props.storageKey}
       initialTreeVisible={props.initial.directory}
-      state={details}
+      browser={props.state}
       active={props.active}
       empty="选择文件查看内容"
       title={
@@ -89,7 +90,13 @@ function ExplorerContent(props: {
         </span>
       }
       navigation={
-        <Explorer directory={props.directory} root={root} active={details.path()} onOpen={details.select} />
+        <Explorer
+          state={props.state}
+          directory={props.directory}
+          root={root}
+          active={details.path()}
+          onOpen={details.select}
+        />
       }
     />
   );

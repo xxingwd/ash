@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inspect } from './inspector';
-import { activePanel, closePanel, findPanel, fixedPanels, openPanel, panelList, resetPanels } from './panels';
+import { createWorkspace, type Workspace } from './panels';
 import { createDetails } from './detail-state';
 
-beforeEach(() => vi.stubGlobal('innerWidth', 1440));
+let workspace: Workspace;
+beforeEach(() => {
+  vi.stubGlobal('innerWidth', 1440);
+  workspace = createWorkspace('session', '/project');
+});
 afterEach(() => {
-  resetPanels();
   vi.unstubAllGlobals();
 });
 const file = (path = '/project/a.md', line?: number) => ({
@@ -17,56 +20,74 @@ const file = (path = '/project/a.md', line?: number) => ({
 
 describe('panel instances', () => {
   it('keeps fixed panels open and opens links as independent browsers', async () => {
-    const id = inspect(file())!;
+    const id = inspect(workspace, file())!;
     await Promise.resolve();
-    expect(activePanel()).toBe(id);
-    closePanel('files');
-    expect(panelList()).toHaveLength(4);
-    expect(fixedPanels).toHaveLength(3);
-    expect(findPanel(id)?.spec).toEqual({
+    expect(workspace.active()).toBe(id);
+    workspace.close('files');
+    expect(workspace.panels()).toHaveLength(4);
+    expect(workspace.panels().filter((panel) => panel.fixed)).toHaveLength(3);
+    expect(workspace.find(id)?.spec).toEqual({
       kind: 'explorer',
-      source: { mode: 'bound', directory: '/project', path: '/project/a.md' },
+      directory: '/project',
+      path: '/project/a.md',
       line: undefined,
     });
   });
   it('reuses relative and absolute file links and updates the requested line', () => {
-    const id = inspect(file('a.md', 2))!;
-    expect(inspect(file('/project/a.md', 42))).toBe(id);
-    expect(panelList()).toHaveLength(4);
-    expect(findPanel(id)?.spec).toMatchObject({ line: 42 });
+    const id = inspect(workspace, file('a.md', 2))!;
+    expect(inspect(workspace, file('/project/a.md', 42))).toBe(id);
+    expect(workspace.panels()).toHaveLength(4);
+    expect(workspace.find(id)?.spec).toMatchObject({ line: 42 });
   });
-  it('binds independent agent instances to both parent session and agent id', () => {
+  it('binds independent agent instances to explicit session ids', () => {
     const spec = {
       kind: 'agent' as const,
-      source: { mode: 'bound' as const, sessionId: 'parent', agentId: 'child', name: 'worker' },
+      sessionId: 'child',
+      name: 'worker',
     };
-    const id = openPanel(spec)!;
-    expect(openPanel({ ...spec, source: { ...spec.source, name: 'renamed' } })).toBe(id);
-    expect(openPanel({ ...spec, source: { ...spec.source, sessionId: 'other' } })).not.toBe(id);
-    expect(findPanel('info')?.spec).toEqual({ kind: 'agent', source: { mode: 'current' } });
+    const id = workspace.open(spec)!;
+    expect(workspace.open({ ...spec, name: 'renamed' })).toBe(id);
+    expect(workspace.open({ ...spec, sessionId: 'other' })).not.toBe(id);
+    expect(workspace.find('info')?.spec).toEqual({ kind: 'agent', sessionId: 'session', name: '信息' });
   });
   it('keeps staged diffs and working-tree diffs distinct', () => {
     const target = { kind: 'git' as const, directory: '/project', path: '/project/a.md', staged: false };
-    expect(inspect(target)).not.toBe(inspect({ ...target, staged: true }));
+    expect(inspect(workspace, target)).not.toBe(inspect(workspace, { ...target, staged: true }));
   });
   it('closes the active instance and selects a surviving tab', async () => {
-    const id = inspect(file())!;
+    const id = inspect(workspace, file())!;
     await Promise.resolve();
-    closePanel(id);
-    expect(findPanel(id)).toBeUndefined();
-    expect(activePanel()).toBe('git');
+    workspace.close(id);
+    expect(workspace.find(id)).toBeUndefined();
+    expect(workspace.active()).toBe('git');
   });
   it('bounds retained instances without evicting fixed panels', () => {
-    for (let i = 0; i < 20; i++) inspect(file(`/project/${i}.txt`));
-    expect(panelList()).toHaveLength(11);
-    expect(panelList().slice(0, 3)).toEqual(fixedPanels);
-    expect(findPanel(inspect(file('/project/19.txt'))!)).toBeDefined();
+    for (let i = 0; i < 20; i++) inspect(workspace, file(`/project/${i}.txt`));
+    expect(workspace.panels()).toHaveLength(11);
+    expect(
+      workspace
+        .panels()
+        .slice(0, 3)
+        .map((panel) => panel.id),
+    ).toEqual(['info', 'files', 'git']);
+    expect(workspace.find(inspect(workspace, file('/project/19.txt'))!)).toBeDefined();
   });
   it('rejects unsafe and malformed web links', () => {
-    inspect({ kind: 'url', url: 'https://example.invalid' });
-    inspect({ kind: 'url', url: 'javascript:alert(1)' });
-    inspect({ kind: 'url', url: 'invalid' });
-    expect(panelList()).toHaveLength(4);
+    inspect(workspace, { kind: 'url', url: 'https://example.invalid' });
+    inspect(workspace, { kind: 'url', url: 'javascript:alert(1)' });
+    inspect(workspace, { kind: 'url', url: 'invalid' });
+    expect(workspace.panels()).toHaveLength(4);
+  });
+  it('isolates targets, active tabs and panel lifetime between sessions', async () => {
+    const other = createWorkspace('other', '/other');
+    const id = inspect(workspace, file())!;
+    await Promise.resolve();
+    expect(other.panels()).toHaveLength(3);
+    expect(other.active()).toBe('info');
+    expect(other.find('files')?.spec).toEqual({ kind: 'explorer', directory: '/other' });
+    other.close(id);
+    expect(workspace.find(id)).toBeDefined();
+    expect(workspace.active()).toBe(id);
   });
   it('does not share resource selections or histories across browsers', () => {
     const first = createDetails(),
@@ -88,5 +109,16 @@ describe('panel instances', () => {
     state.select(file(undefined, 42));
     expect(state.entries()).toHaveLength(2);
     expect(state.selected()).toEqual(file(undefined, 42));
+  });
+  it('preserves resource reading state when reopening at another line', () => {
+    const details = createDetails();
+    const target = file(undefined, 2);
+    details.select(target);
+    const view = details.view(target);
+    view.reading[1](false);
+    view.scroll.top = 300;
+    details.select(file(undefined, 42));
+    expect(details.view(details.selected()!)).toBe(view);
+    expect(details.view(details.selected()!).scroll.top).toBe(300);
   });
 });

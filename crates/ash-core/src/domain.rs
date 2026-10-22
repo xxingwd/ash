@@ -1,4 +1,4 @@
-use crate::{Input, SessionId};
+use crate::{Content, Input, SessionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -13,15 +13,30 @@ pub struct ReceivedInput {
 }
 impl ReceivedInput {
     pub fn model_input(&self) -> Input {
-        let mut content = vec![crate::Content::Text(format!(
-            "<agent_message session_id=\"{}\" message_id=\"{}\">",
-            self.session_id, self.message_id
-        ))];
-        content.extend(self.input.content.iter().cloned());
-        content.push(crate::Content::Text("</agent_message>".into()));
-        Input { content }
+        Input {
+            content: wrap_agent_message(
+                self.input.content.clone(),
+                self.session_id,
+                self.message_id,
+            ),
+        }
     }
-    pub fn display_text(&self) -> String {
-        format!("Agent {}: {}", self.session_id, self.input.text())
-    }
+}
+
+/// Wrap content in the model-visible agent envelope. Callers supply the ids that
+/// belong to their own fact: a received input uses its local ids, while a sourced
+/// user message uses the origin ids.
+pub fn wrap_agent_message(
+    mut content: Vec<Content>,
+    session_id: impl std::fmt::Display,
+    message_id: impl std::fmt::Display,
+) -> Vec<Content> {
+    content.insert(
+        0,
+        Content::Text(format!(
+            "<agent_message session_id=\"{session_id}\" message_id=\"{message_id}\">"
+        )),
+    );
+    content.push(Content::Text("</agent_message>".into()));
+    content
 }

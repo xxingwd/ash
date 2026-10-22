@@ -5,6 +5,7 @@ import { widths, resizeSide, saveWidths, resetWidth, type Side } from '../layout
 export function ResizeHandle(props: { side: Side }) {
   let drag: { x: number; width: number; pointer: number } | undefined;
   function finish() {
+    if (!drag) return;
     drag = undefined;
     document.documentElement.classList.remove('resizing-panels');
     saveWidths();

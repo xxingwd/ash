@@ -1,4 +1,5 @@
-import { openPanel } from './panels';
+import type { PanelSpec, Workspace } from './panels';
+import { revealRight } from './layout';
 export type Edit = { oldText: string; newText: string };
 export type PreviewTarget =
   | { kind: 'file'; directory: string; path: string; line?: number }
@@ -7,19 +8,20 @@ export type PreviewTarget =
   | { kind: 'git'; directory: string; path: string; staged: boolean };
 
 /** Link and tool actions open bound instances without changing application context. */
-export function inspect(target: PreviewTarget) {
+export function inspect(workspace: Workspace | undefined, target: PreviewTarget) {
   switch (target.kind) {
     case 'file':
-      return openPanel({
+      return openPanel(workspace, {
         kind: 'explorer',
-        source: { mode: 'bound', directory: target.directory, path: target.path },
+        directory: target.directory,
+        path: target.path,
         line: target.line,
       });
     case 'url':
-      return openPanel({ kind: 'web', url: target.url });
+      return openPanel(workspace, { kind: 'web', url: target.url });
     case 'git':
     case 'edit':
-      return openPanel({ kind: 'diff', target });
+      return openPanel(workspace, { kind: 'diff', target });
   }
 }
 
@@ -34,4 +36,10 @@ export function editsOf(value: import('./protocol').Json | undefined): Edit[] {
       typeof edit.oldText === 'string' &&
       typeof edit.newText === 'string',
   );
+}
+
+export function openPanel(workspace: Workspace | undefined, spec: PanelSpec) {
+  const id = workspace?.open(spec);
+  if (id) revealRight();
+  return id;
 }

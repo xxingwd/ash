@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { waitForApp, openSettings, rpcCall } from './test-helpers.js';
+import { waitForApp, openSettings, rpcCall, clickNewSession } from './test-helpers.js';
 
 const browser = await chromium.launch({
   headless: true,
@@ -296,7 +296,7 @@ try {
   await page.locator('#project-directory').fill(directory);
   await page.locator('#save-project').click();
   await page.locator('#project-dialog').waitFor({ state: 'hidden' });
-  await page.locator('.new-session').first().click();
+  await clickNewSession(page);
   await page.locator('#message-input').focus();
   await page.keyboard.press('Control+k');
   await page.keyboard.press('ArrowDown');

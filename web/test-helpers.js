@@ -1,5 +1,11 @@
 export async function waitForApp(page) {
-  await page.waitForFunction(() => document.querySelector('.app-shell').getAttribute('aria-busy') === 'false');
+  await page.waitForFunction(() => document.querySelector('.app-shell')?.getAttribute('aria-busy') === 'false');
+}
+
+export async function clickNewSession(page) {
+  const button = page.locator('.new-session').first();
+  await button.locator('..').hover();
+  await button.click();
 }
 
 // Observe PTY output independently of xterm's DOM or WebGL renderer.

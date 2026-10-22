@@ -1,6 +1,25 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { markdown } from './format';
+import { shortNumber, formatTokensPerSecond, formatDuration, markdown } from './format';
+
+test('formats execution metrics with compact English units', () => {
+  assert.equal(shortNumber(999), '999');
+  assert.equal(shortNumber(1_200), '1.2k');
+  assert.equal(shortNumber(2_400_000), '2.4m');
+  assert.equal(shortNumber(1_200_000_000), '1.2b');
+  assert.equal(formatTokensPerSecond(40, 2_000), '20.0');
+  assert.equal(formatTokensPerSecond(0, 2_000), '—');
+});
+
+test('formats wall-clock duration with English time units', () => {
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(12_900), '12s');
+  assert.equal(formatDuration(59_999), '59s');
+  assert.equal(formatDuration(60_000), '1m 0s');
+  assert.equal(formatDuration(3_723_000), '1h 2m 3s');
+  assert.equal(formatDuration(NaN), '');
+  assert.equal(formatDuration(-1000), '');
+});
 
 test('renders readable headings, lists, quotes and inline code', () => {
   const html = markdown('# Result\n\n**Changed** `app.rs`\n\n- First\n- Second\n\n> Verified');

@@ -103,4 +103,22 @@ describe('shared observation ownership', () => {
     held.forEach((h) => h.release());
     expect(client.released).toHaveLength(25);
   });
+  it('derives readiness from the live shared lease and invalidates it on disconnect', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const first = owner.retain(snapshot.scope);
+    expect(owner.isReady(snapshot.scope)).toBe(false);
+    await first.ready;
+    const second = owner.retain(snapshot.scope);
+    expect(owner.isReady(snapshot.scope)).toBe(true);
+    first.release();
+    expect(owner.isReady(snapshot.scope)).toBe(true);
+    owner.reset();
+    expect(owner.isReady(snapshot.scope)).toBe(false);
+    await owner.restore();
+    expect(owner.isReady(snapshot.scope)).toBe(true);
+    second.release();
+    expect(owner.isReady(snapshot.scope)).toBe(false);
+  });
 });

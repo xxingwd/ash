@@ -1,42 +1,85 @@
-import { batch, createSignal } from 'solid-js';
-import { revealRight } from './layout';
+import { batch, createSignal, type Signal } from 'solid-js';
 import type { PreviewTarget } from './inspector';
+import type { BrowserState } from './panel-state';
+import type { ResourceView } from './detail-state';
 
-export type ProjectBinding = { mode: 'current' } | { mode: 'bound'; directory: string; path: string };
 export type PanelSpec =
-  | {
-      kind: 'agent';
-      source: { mode: 'current' } | { mode: 'bound'; sessionId: string; agentId: string; name: string };
-    }
-  | { kind: 'explorer'; source: ProjectBinding; line?: number }
-  | { kind: 'git'; source: ProjectBinding }
+  | { kind: 'agent'; sessionId: string; name: string }
+  | { kind: 'explorer'; directory: string; path?: string; line?: number }
+  | { kind: 'git'; directory: string; path?: string }
   | { kind: 'web'; url: string }
   | { kind: 'diff'; target: Extract<PreviewTarget, { kind: 'git' | 'edit' }> };
-export type PanelInstance = { id: string; fixed: boolean; spec: PanelSpec };
-export const fixedPanels: readonly PanelInstance[] = [
-  { id: 'info', fixed: true, spec: { kind: 'agent', source: { mode: 'current' } } },
-  { id: 'files', fixed: true, spec: { kind: 'explorer', source: { mode: 'current' } } },
-  { id: 'git', fixed: true, spec: { kind: 'git', source: { mode: 'current' } } },
-];
-const [instances, setInstances] = createSignal<PanelInstance[]>([]);
-export const panelList = () => [...fixedPanels, ...instances()];
-export const [activePanel, setActivePanel] = createSignal('info');
-export const findPanel = (id: string) => panelList().find((panel) => panel.id === id);
+export type PanelInstance = {
+  id: string;
+  fixed: boolean;
+  spec: PanelSpec;
+  opened: Signal<boolean>;
+  browser?: BrowserState;
+  view?: ResourceView;
+};
+export type Workspace = ReturnType<typeof createWorkspace>;
+
+/** Passive, session-owned state. Components own requests and subscriptions while mounted. */
+export function createWorkspace(sessionId: string, directory: string) {
+  const fixed: PanelInstance[] = [
+    {
+      id: 'info',
+      fixed: true,
+      opened: createSignal(false),
+      spec: { kind: 'agent', sessionId, name: '信息' },
+    },
+    { id: 'files', fixed: true, opened: createSignal(false), spec: { kind: 'explorer', directory } },
+    { id: 'git', fixed: true, opened: createSignal(false), spec: { kind: 'git', directory } },
+  ];
+  const [panels, setPanels] = createSignal(fixed);
+  const [active, select] = createSignal('info');
+  const find = (id: string) => panels().find((panel) => panel.id === id);
+  function open(spec: PanelSpec) {
+    if (spec.kind === 'web') {
+      try {
+        if (!['http:', 'https:'].includes(new URL(spec.url).protocol)) return;
+      } catch {
+        return;
+      }
+    }
+    const id = `panel:${encodeURIComponent(JSON.stringify(identity(spec)))}`;
+    setPanels((previous) => {
+      const existing = previous.find((panel) => panel.id === id);
+      const panel = existing ?? { id, fixed: false, opened: createSignal(false), spec };
+      // Preserve instance state when a link requests another line of the same file.
+      panel.spec = spec;
+      return [...fixed, ...[...previous.filter((item) => !item.fixed && item.id !== id), panel].slice(-8)];
+    });
+    // Kobalte registers the new tab before selecting it.
+    queueMicrotask(() => {
+      if (find(id)) select(id);
+    });
+    return id;
+  }
+  function close(id: string) {
+    const panel = find(id);
+    if (!panel || panel.fixed) return;
+    const index = panels().indexOf(panel);
+    batch(() => {
+      setPanels((previous) => previous.filter((item) => item !== panel));
+      if (active() === id) select(panels()[Math.max(0, index - 1)]?.id ?? 'info');
+    });
+  }
+  return { panels, active, select, find, open, close };
+}
 
 function identity(spec: PanelSpec) {
   switch (spec.kind) {
     case 'agent':
-      return spec.source.mode === 'bound' ? ['agent', spec.source.sessionId, spec.source.agentId] : ['agent'];
+      return ['agent', spec.sessionId];
     case 'explorer':
     case 'git': {
-      const source = spec.source;
-      const path =
-        source.mode === 'bound'
-          ? source.path.startsWith('/')
-            ? source.path
-            : `${source.directory.replace(/\/$/, '')}/${source.path}`
-          : '';
-      return [spec.kind, source.mode, source.mode === 'bound' ? source.directory : '', path];
+      const path = !spec.path
+        ? ''
+        : spec.path.startsWith('/')
+          ? spec.path
+          : `${spec.directory.replace(/\/$/, '')}/${spec.path}`;
+      return [spec.kind, spec.directory, path];
     }
     case 'web':
       return ['web', spec.url];
@@ -44,60 +87,14 @@ function identity(spec: PanelSpec) {
       return ['diff', spec.target];
   }
 }
-export function openPanel(spec: PanelSpec) {
-  if (spec.kind === 'web') {
-    try {
-      if (!['http:', 'https:'].includes(new URL(spec.url).protocol)) return;
-    } catch {
-      return;
-    }
-  }
-  const id = `panel:${encodeURIComponent(JSON.stringify(identity(spec)))}`;
-  setInstances((previous) => {
-    const existing = previous.find((panel) => panel.id === id);
-    const same =
-      existing &&
-      (spec.kind !== 'explorer' || existing.spec.kind !== 'explorer' || spec.line === existing.spec.line);
-    const panel = same ? existing : { id, fixed: false, spec };
-    return [...previous.filter((item) => item.id !== id), panel].slice(-8);
-  });
-  // Kobalte must register a new tab before it can be selected.
-  queueMicrotask(() => {
-    if (findPanel(id)) setActivePanel(id);
-  });
-  revealRight();
-  return id;
-}
-export function closePanel(id: string) {
-  const panel = findPanel(id);
-  if (!panel || panel.fixed) return;
-  const index = panelList().findIndex((item) => item.id === id);
-  batch(() => {
-    setInstances((previous) => previous.filter((item) => item.id !== id));
-    if (activePanel() === id) setActivePanel(panelList()[Math.max(0, index - 1)]?.id ?? 'info');
-  });
-}
-export function resetPanels() {
-  batch(() => {
-    setInstances([]);
-    setActivePanel('info');
-  });
-}
-
 export function panelDescription(panel: PanelInstance): string {
   const spec = panel.spec;
   switch (spec.kind) {
     case 'agent':
-      return spec.source.mode === 'current'
-        ? '当前 Agent 信息'
-        : `${spec.source.name} · ${spec.source.agentId}`;
+      return `${spec.name} · ${spec.sessionId}`;
     case 'explorer':
     case 'git':
-      return spec.source.mode === 'current'
-        ? spec.kind === 'git'
-          ? '当前项目 Git'
-          : '当前项目文件'
-        : spec.source.path || spec.source.directory;
+      return spec.path || spec.directory;
     case 'web':
       return spec.url;
     case 'diff':
@@ -107,7 +104,7 @@ export function panelDescription(panel: PanelInstance): string {
 export function panelTitle(panel: PanelInstance): string {
   if (panel.fixed) return panel.id === 'info' ? '信息' : panel.id === 'files' ? '文件' : 'Git';
   const spec = panel.spec;
-  if (spec.kind === 'agent') return spec.source.mode === 'bound' ? spec.source.name : 'Agent';
+  if (spec.kind === 'agent') return spec.name;
   if (spec.kind === 'web') return new URL(spec.url).hostname;
   return panelDescription(panel).split('/').filter(Boolean).at(-1) || '/';
 }

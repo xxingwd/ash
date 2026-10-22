@@ -2,9 +2,18 @@ import { createSignal, onCleanup, onMount, splitProps, type JSX } from 'solid-js
 
 /** A native scrollport with a draggable vertical thumb that takes no layout space. */
 export function ScrollArea(
-  props: JSX.HTMLAttributes<HTMLDivElement> & { onScrollDragChange?: (dragging: boolean) => void },
+  props: JSX.HTMLAttributes<HTMLDivElement> & {
+    onScrollDragChange?: (dragging: boolean) => void;
+    position?: { top: number };
+  },
 ) {
-  const [local, attributes] = splitProps(props, ['children', 'class', 'ref', 'onScrollDragChange']);
+  const [local, attributes] = splitProps(props, [
+    'children',
+    'class',
+    'ref',
+    'onScrollDragChange',
+    'position',
+  ]);
   let viewport!: HTMLDivElement;
   let track!: HTMLDivElement;
   const [metrics, setMetrics] = createSignal({ height: 0, top: 0, overflow: false });
@@ -49,12 +58,14 @@ export function ScrollArea(
     local.onScrollDragChange?.(false);
   };
   const scroll = () => {
+    if (local.position) local.position.top = viewport.scrollTop;
     schedule();
     setActive(true);
     clearTimeout(timer);
     timer = setTimeout(() => setActive(false), 900);
   };
   onMount(() => {
+    if (local.position) viewport.scrollTop = local.position.top;
     const resize = new ResizeObserver(schedule);
     // Observe content sizes too: fonts and async previews can change without DOM mutations.
     const observeContent = () => {

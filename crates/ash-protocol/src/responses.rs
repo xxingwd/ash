@@ -11,6 +11,8 @@ use crate::{
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
+pub(crate) const CONTINUATION_PROTOCOL: &str = "responses";
+
 pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut input = Vec::new();
     if let Some(summary) = req.context.summary() {
@@ -67,7 +69,9 @@ fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
             input.push(json!({"role": "assistant", "content": std::mem::take(&mut text)}));
         }
         match item.as_ref() {
-            Item::Continuation(data) if data.protocol == "responses" && data.model == model => {
+            Item::Continuation(data)
+                if data.protocol == CONTINUATION_PROTOCOL && data.model == model =>
+            {
                 input.push(data.data.clone())
             }
             Item::ToolCall(call) => {
@@ -377,7 +381,7 @@ impl ResponsesDecoder {
         let item = &event["item"];
         if item["type"].as_str() == Some("reasoning") {
             items.push(ModelEvent::Continuation(ash_core::Continuation {
-                protocol: "responses".into(),
+                protocol: CONTINUATION_PROTOCOL.into(),
                 model: self.model.clone(),
                 data: item.clone(),
             }));

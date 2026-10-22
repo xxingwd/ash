@@ -32,7 +32,10 @@ struct WebState {
 enum ApiError {
     BadRequest(String),
     NotFound(String),
+    Forbidden(String),
     Conflict(String),
+    PayloadTooLarge(String),
+    Unavailable(String),
     Internal(anyhow::Error),
 }
 impl ApiError {
@@ -45,24 +48,37 @@ impl ApiError {
 }
 impl From<ash_core::AshError> for ApiError {
     fn from(error: ash_core::AshError) -> Self {
+        let message = error.to_string();
         match error {
-            ash_core::AshError::App(ash_core::AppError::NotFound) => {
-                Self::NotFound(error.to_string())
+            ash_core::AshError::App(ash_core::AppError::NotFound) => Self::NotFound(message),
+            ash_core::AshError::App(ash_core::AppError::Forbidden) => Self::Forbidden(message),
+            ash_core::AshError::App(ash_core::AppError::PayloadTooLarge) => {
+                Self::PayloadTooLarge(message)
             }
-            ash_core::AshError::App(_) => Self::Conflict(error.to_string()),
-            ash_core::AshError::Config(_) => Self::BadRequest(error.to_string()),
-            _ => Self::Internal(error.into()),
+            ash_core::AshError::App(
+                ash_core::AppError::Overloaded | ash_core::AppError::StorageUnavailable,
+            ) => Self::Unavailable(message),
+            ash_core::AshError::App(
+                ash_core::AppError::Conflict
+                | ash_core::AppError::Busy
+                | ash_core::AppError::OutcomeUnknown,
+            ) => Self::Conflict(message),
+            ash_core::AshError::Config(_) => Self::BadRequest(message),
+            other => Self::Internal(other.into()),
         }
     }
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            Self::BadRequest(s) => (StatusCode::BAD_REQUEST, s),
-            Self::NotFound(s) => (StatusCode::NOT_FOUND, s),
-            Self::Conflict(s) => (StatusCode::CONFLICT, s),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::PayloadTooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message),
+            Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Internal(error) => {
-                tracing::error!(%error,"web request failed");
+                tracing::error!(%error, "web request failed");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".into(),
@@ -131,7 +147,7 @@ async fn same_origin(request: Request, next: Next) -> Response {
             .and_then(|host| host.to_str().ok());
         match (origin, host) {
             (Some(origin), Some(host)) => {
-                origin.scheme_str() != Some("http")
+                !matches!(origin.scheme_str(), Some("http" | "https"))
                     || origin.authority().map(|authority| authority.as_str()) != Some(host)
             }
             _ => true,

@@ -72,11 +72,38 @@ impl Input {
             .join("\n")
     }
 
+    /// Same text as [`Self::text`], moving the only text segment instead of cloning it.
+    #[must_use]
+    pub fn into_text(self) -> String {
+        let mut contents = self.content.into_iter();
+        let Some(first) = contents.next() else {
+            return String::new();
+        };
+        let Some(second) = contents.next() else {
+            return match first {
+                Content::Text(text) => text,
+                Content::Image { media_type, .. } => format!("[image: {media_type}]"),
+            };
+        };
+        let mut text = first.display_text();
+        text.push('\n');
+        text.push_str(&second.display_text());
+        for content in contents {
+            text.push('\n');
+            text.push_str(&content.display_text());
+        }
+        text
+    }
+
+    /// First non-blank text, without surrounding whitespace. Internal newlines stay.
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.content.iter().find_map(|content| match content {
-            Content::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
-            Content::Text(_) | Content::Image { .. } => None,
+            Content::Text(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            Content::Image { .. } => None,
         })
     }
 }
@@ -125,13 +152,6 @@ impl Item {
         match self {
             Self::ToolCall(call) => Some(call),
             _ => None,
-        }
-    }
-    #[must_use]
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Text(text) => Some(text),
-            Self::Thought { .. } | Self::ToolCall(_) | Self::Continuation(_) => None,
         }
     }
 }
@@ -284,6 +304,37 @@ fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_drops_surrounding_whitespace_but_keeps_internal_newlines() {
+        let input = Input {
+            content: vec![
+                Content::Image {
+                    media_type: "image/png".into(),
+                    data: std::sync::Arc::<[u8]>::from(vec![1]),
+                },
+                Content::Text("  \nHello\nworld  ".into()),
+            ],
+        };
+        assert_eq!(input.title(), Some("Hello\nworld"));
+        assert_eq!(Input::user("   ").title(), None);
+    }
+
+    #[test]
+    fn into_text_moves_a_single_segment_and_joins_the_rest() {
+        let single = Input::user("answer");
+        assert_eq!(single.clone().into_text(), single.text());
+        let mixed = Input {
+            content: vec![
+                Content::Text("a".into()),
+                Content::Image {
+                    media_type: "image/png".into(),
+                    data: std::sync::Arc::<[u8]>::from(vec![1]),
+                },
+            ],
+        };
+        assert_eq!(mixed.clone().into_text(), mixed.text());
+    }
 
     fn continuation() -> Item {
         Item::Continuation(Continuation {

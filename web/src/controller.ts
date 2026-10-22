@@ -1,5 +1,6 @@
 import { v4 as newId } from 'uuid';
-import { batch } from 'solid-js';
+import { batch, createMemo, createEffect, onCleanup } from 'solid-js';
+import { composerFromInput, messageInput, sessionViews, visitSession } from './session-view';
 import { rpc, RpcError } from './rpc';
 import { subscriptions } from './subscriptions';
 import { bindActions } from './actions';
@@ -24,23 +25,31 @@ import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
 import type { Project, Models } from './protocol';
 import type { Change, Snapshot, BranchChange, Input } from './protocol';
+import { parseRoute, projectPath, sessionPath } from './navigation';
+import { notifyCompletion } from './notifications';
 
-export function initialize() {
+type NavigationPort = {
+  path: () => string;
+  navigate: (path: string, replace: boolean) => void;
+};
+
+type Controller = {
+  routeChanged: (path: string) => void;
+  dispose: () => void;
+};
+
+export function initialize(navigation: NavigationPort): Controller {
   let starting = false;
   let disposed = false,
     frame: number | null = null,
     reconnect: ReturnType<typeof setTimeout> | null = null,
     attempts = 0;
+  let hydrated = false;
   const projectSubscriptions = new Map<string, ReturnType<typeof subscriptions.retain>>();
-  let detail: ReturnType<typeof subscriptions.retain> | null = null,
-    navigation = 0;
-  function publish() {
+  const channels = [header, projects, conversation, agents, messages] as const;
+  function publish(...selected: readonly { publish: () => void }[]) {
     batch(() => {
-      header.publish();
-      projects.publish();
-      conversation.publish();
-      agents.publish();
-      messages.publish();
+      for (const channel of selected.length ? selected : channels) channel.publish();
     });
   }
   const dirty = new Set<{ publish: () => void }>();
@@ -55,8 +64,10 @@ export function initialize() {
         dirty.add(agents);
         break;
       case 'branch':
-        dirty.add(conversation);
-        dirty.add(header);
+        if (event.branch.session_id === ui.session) {
+          dirty.add(conversation);
+          dirty.add(header);
+        }
         break;
       case 'session_deleted':
         dirty.add(projects);
@@ -103,7 +114,12 @@ export function initialize() {
       for (const project of snapshot.projects) projectRegistry.set(project.id, project);
     }
     const known = new Set(facts.sessions.keys());
+    for (const session of snapshot.sessions) void notifyCompletion(facts.sessions.get(session.id), session);
     facts.install(snapshot);
+    if (snapshot.scope.kind === 'session') {
+      const view = sessionViews.get(snapshot.scope.session_id);
+      if (view) view.loaded = true;
+    }
     for (const id of known) if (!facts.sessions.has(id)) forgetSession(id);
     confirmInput();
     publish();
@@ -111,18 +127,11 @@ export function initialize() {
   function forgetSession(id: string) {
     subscriptions.forgetSession(id);
     unread.delete(id);
-    ui.historyStarts.delete(id);
+    sessionViews.delete(id);
     for (const key of ['draft', 'uncertain', 'copy', 'branch']) writePreference(`ash.${key}.${id}`, null);
     if (ui.session === id) {
-      navigation++;
-      void clearDetails();
-      ui.session = null;
-      ui.draft = false;
-      ui.message = '';
-      ui.uncertain = null;
-      ui.pendingCopy = null;
-      ui.pendingBranch = null;
-      ui.version++;
+      ui.current = null;
+      setPath('/', true);
       writePreference('ash.last-session', null);
     }
   }
@@ -133,7 +142,10 @@ export function initialize() {
       if (!projectSubscriptions.has(event.project.id)) void watchProject(event.project.id).catch(report);
     }
     if (event.kind === 'preferences') void loadModels().catch(report);
-    if (event.kind === 'session') observeView(event.view);
+    if (event.kind === 'session') {
+      observeView(event.view);
+      void notifyCompletion(facts.sessions.get(event.view.id), event.view);
+    }
     facts.apply(event);
     if (event.kind === 'session_deleted') forgetSession(event.session_id);
     confirmInput();
@@ -141,7 +153,7 @@ export function initialize() {
   }
   const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
   function confirmInput() {
-    const pending = ui.uncertain;
+    const pending = ui.local.uncertain;
     if (!pending || pending.session !== ui.session) return;
     const message = facts.messages.get(pending.id);
     if (
@@ -153,10 +165,10 @@ export function initialize() {
     )
       return;
     writePreference(`ash.uncertain.${pending.session}`, null);
-    ui.uncertain = null;
-    if (ui.message === pending.text) {
-      ui.message = '';
-      ui.attachments = [];
+    ui.local.uncertain = null;
+    if (ui.local.message === pending.text) {
+      ui.local.message = '';
+      ui.local.attachments = [];
       saveDraft();
       resizeComposer();
     }
@@ -171,123 +183,178 @@ export function initialize() {
     }
     await observation.ready;
   }
-  async function clearDetails() {
-    detail?.release();
-    detail = null;
-  }
-  async function watchDetail(id: string, version = navigation) {
-    await clearDetails();
+  const selectedSession = createMemo(() => {
+    header.version();
+    return ui.session;
+  });
+  createEffect(() => {
+    const id = selectedSession();
+    if (!id) return;
     const observation = subscriptions.retain({ kind: 'session', session_id: id });
-    detail = observation;
-    await observation.ready;
-    if (version !== navigation || ui.session !== id) {
+    let disposed = false;
+    void observation.ready.catch((error) => {
+      if (!disposed) report(error);
+    });
+    onCleanup(() => {
+      disposed = true;
       observation.release();
-      return;
+    });
+  });
+  async function waitForSession(id: string) {
+    const observation = subscriptions.retain({ kind: 'session', session_id: id });
+    try {
+      await observation.ready;
+    } finally {
+      observation.release();
     }
-    ui.ready = true;
-    publish();
   }
-  const draftKey = () => `ash.draft.${ui.session ?? ui.project?.id ?? ''}`;
+  const draftKey = (view = ui.current) => `ash.draft.${view ? (view.draft ? view.projectId : view.id) : ''}`;
   function restoreDraft() {
     const saved = readPreference(draftKey()) || '';
     try {
       const draft = JSON.parse(saved);
-      ui.message = draft.text || '';
-      ui.attachments = draft.attachments || [];
+      ui.local.message = draft.text || '';
+      ui.local.attachments = draft.attachments || [];
     } catch {
-      ui.message = '';
-      ui.attachments = [];
+      ui.local.message = '';
+      ui.local.attachments = [];
     }
     try {
-      ui.uncertain = JSON.parse(readPreference(`ash.uncertain.${ui.session ?? ''}`) || 'null');
-      ui.pendingCopy = JSON.parse(readPreference(`ash.copy.${ui.session ?? ''}`) || 'null');
-      ui.pendingBranch = JSON.parse(readPreference(`ash.branch.${ui.session ?? ''}`) || 'null');
-      if (ui.uncertain && !ui.message) {
-        ui.message = ui.uncertain.text;
-        ui.attachments = ui.uncertain.input.content.filter(
-          (p): p is Extract<typeof p, { kind: 'image' }> => p.kind === 'image',
-        );
+      ui.local.uncertain = JSON.parse(readPreference(`ash.uncertain.${ui.session ?? ''}`) || 'null');
+      ui.local.pendingCopy = JSON.parse(readPreference(`ash.copy.${ui.session ?? ''}`) || 'null');
+      ui.local.pendingBranch = JSON.parse(readPreference(`ash.branch.${ui.session ?? ''}`) || 'null');
+      if (ui.local.uncertain && !ui.local.message && !ui.local.attachments.length) {
+        const restored = composerFromInput(ui.local.uncertain.input);
+        ui.local.message = restored.message;
+        ui.local.attachments = restored.attachments;
       }
     } catch {
-      ui.uncertain = null;
-      ui.pendingCopy = null;
-      ui.pendingBranch = null;
+      ui.local.uncertain = null;
+      ui.local.pendingCopy = null;
+      ui.local.pendingBranch = null;
     }
     resizeComposer();
   }
-  function saveDraft() {
+  function saveDraft(view = ui.current) {
+    if (!view) return;
     writePreference(
-      draftKey(),
-      ui.message || ui.attachments.length
-        ? JSON.stringify({ text: ui.message, attachments: ui.attachments })
+      draftKey(view),
+      view.message || view.attachments.length
+        ? JSON.stringify({ text: view.message, attachments: view.attachments })
         : null,
     );
   }
-  async function navigate(project: Project, id: string) {
-    if (ui.project?.id === project.id && ui.session === id && detail) {
+  function selectView(project: Project, id: string, draft = false) {
+    saveDraft();
+    const cached = sessionViews.has(id);
+    ui.current = visitSession(id, project, draft);
+    if (!cached) restoreDraft();
+    else resizeComposer();
+    unread.delete(id);
+    setNotice('');
+    publish(header, projects, conversation);
+    closeContextMenu(false);
+    closeDrawer(false);
+  }
+
+  function setPath(path: string, replace = false) {
+    if (navigation.path() !== path) navigation.navigate(path, replace);
+  }
+
+  function clearView() {
+    if (!ui.current) return;
+    saveDraft();
+    ui.current = null;
+    publish(header, projects, conversation);
+  }
+
+  function openSession(project: Project, id: string, replace = false) {
+    selectView(project, id);
+    setPath(sessionPath(id), replace);
+    writePreference('ash.last-session', JSON.stringify({ project: project.id, id }));
+  }
+
+  function openDraft(project: Project, replace = false) {
+    const id = readPreference(`ash.draft-id.${project.id}`) || newId();
+    writePreference(`ash.draft-id.${project.id}`, id);
+    selectView(project, id, true);
+    setPath(projectPath(project.id), replace);
+    writePreference('ash.last-project', project.id);
+    writePreference('ash.last-session', null);
+    document.getElementById('message-input')?.focus();
+  }
+
+  function resolveRoute(path: string, initial = false) {
+    const route = parseRoute(path);
+    switch (route.kind) {
+      case 'home': {
+        if (initial) {
+          const saved = JSON.parse(readPreference('ash.last-session') || 'null');
+          const session = saved?.id ? facts.sessions.get(saved.id) : undefined;
+          const project = session ? projectRegistry.get(session.project_id) : undefined;
+          if (session && project) {
+            openSession(project, session.id, true);
+            return;
+          }
+          const draftProject = ui.projects.find((p) => p.id === readPreference('ash.last-project'));
+          if (draftProject) {
+            openDraft(draftProject, true);
+            return;
+          }
+        }
+        clearView();
+        return;
+      }
+      case 'project': {
+        const project = projectRegistry.get(route.projectId);
+        if (!project) {
+          setNotice('找不到该项目。');
+          setPath('/', true);
+          clearView();
+          return;
+        }
+        if (!ui.draft || ui.project?.id !== project.id) openDraft(project, true);
+        return;
+      }
+      case 'session': {
+        const session = facts.sessions.get(route.sessionId);
+        const project = session && projectRegistry.get(session.project_id);
+        if (!session || !project) {
+          setNotice('找不到该会话。');
+          setPath('/', true);
+          clearView();
+          return;
+        }
+        if (ui.session !== session.id || ui.project?.id !== project.id) selectView(project, session.id);
+        return;
+      }
+      case 'unknown':
+        setNotice('页面地址无效。');
+        setPath('/', true);
+        clearView();
+    }
+  }
+
+  function navigate(project: Project, id: string) {
+    if (ui.project?.id === project.id && ui.session === id) {
       closeDrawer(false);
       return;
     }
-    if (ui.navigationBusy) return;
-    const version = ++navigation;
-    unread.delete(id);
-    saveDraft();
-    ui.navigationBusy = true;
-    ui.openingSession = id;
-    ui.ready = false;
-    publish();
-    try {
-      await watchProject(project.id);
-      await clearDetails();
-      if (version !== navigation) return;
-      ui.project = project;
-      ui.session = id;
-      ui.draft = false;
-      ui.following = true;
-      ui.version++;
-      restoreDraft();
-      await watchDetail(id, version);
-      if (version !== navigation) return;
-      writePreference('ash.last-session', JSON.stringify({ project: project.id, id }));
-      await loadModels();
-      closeDrawer(false);
-    } catch (error) {
-      report(error);
-    } finally {
-      ui.navigationBusy = false;
-      ui.openingSession = null;
-      publish();
-    }
+    openSession(project, id);
   }
-  let draftId: string | null = null;
-  function newDraft(project: Project) {
-    saveDraft();
-    navigation++;
-    void clearDetails().catch(report);
-    ui.project = project;
-    ui.session = null;
-    ui.draft = true;
-    ui.ready = rpc.connected;
-    ui.version++;
-    ui.uncertain = null;
-    draftId = readPreference(`ash.draft-id.${project.id}`) || newId();
-    writePreference(`ash.draft-id.${project.id}`, draftId);
-    restoreDraft();
-    writePreference('ash.last-project', project.id);
-    writePreference('ash.last-session', null);
-    publish();
-    void loadModels().catch(report);
-    closeContextMenu(false);
-    closeDrawer(false);
-    document.getElementById('message-input')?.focus();
-  }
+  let modelRequest = 0;
   async function loadModels() {
-    ui.models = await rpc.call<Models>('model/list', { current: ui.view?.model ?? null });
+    const request = ++modelRequest;
+    const models = await rpc.call<Models>('model/list', { current: null });
+    if (disposed || request !== modelRequest) return;
+    ui.models = models;
     header.publish();
   }
   async function selectModel(model: string) {
-    if (ui.modelBusy || ui.view?.active_message_id) return;
-    ui.modelBusy = true;
+    const owner = ui.current;
+    const local = ui.local;
+    if (local.modelBusy || ui.view?.active_message_id) return;
+    local.modelBusy = true;
     header.publish();
     try {
       if (ui.view)
@@ -299,61 +366,57 @@ export function initialize() {
       else await rpc.call('model/setDefault', { model });
       await loadModels();
     } catch (error) {
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      ui.modelBusy = false;
+      local.modelBusy = false;
       header.publish();
     }
   }
   async function submit(event: SubmitEvent) {
+    const owner = ui.current;
+    const local = ui.local;
     event.preventDefault();
     if (
-      ui.sending ||
+      local.sending ||
       !ui.ready ||
       !ui.project ||
-      (!ui.uncertain && !ui.message.trim() && !ui.attachments.length)
+      (!local.uncertain && !local.message.trim() && !local.attachments.length)
     )
       return;
-    const text = ui.uncertain?.text ?? ui.message,
-      input: Input = ui.uncertain?.input ?? {
-        content: [
-          ...(ui.message.trim() ? [{ kind: 'text' as const, text: ui.message }] : []),
-          ...ui.attachments,
-        ],
-      },
+    const text = local.uncertain?.text ?? local.message,
+      input: Input = local.uncertain?.input ?? messageInput(local.message, local.attachments),
       sourceDraftKey = draftKey(),
       savedDraft = readPreference(sourceDraftKey),
-      project = ui.project,
-      version = navigation;
+      project = ui.project;
     let sessionId = ui.session,
       messageId: string | null = null;
-    ui.sending = true;
+    local.sending = true;
     header.publish();
     try {
       if (!sessionId) {
-        sessionId = draftId ?? newId();
-        draftId = sessionId;
+        sessionId = ui.current!.id;
         writePreference(`ash.draft-id.${project.id}`, sessionId);
         await rpc.call('session/create', {
           session_id: sessionId,
           project_id: project.id,
           model: ui.models?.current ?? null,
         });
-        if (version !== navigation) return;
-        ui.session = sessionId;
-        ui.draft = false;
-        writePreference(`ash.draft.${sessionId}`, JSON.stringify({ text, attachments: ui.attachments }));
+        owner!.draft = false;
+        writePreference(`ash.draft.${sessionId}`, JSON.stringify({ text, attachments: local.attachments }));
+        if (ui.current !== owner) return;
+        header.publish();
+        await waitForSession(sessionId);
+        if (ui.current !== owner) return;
         writePreference('ash.last-session', JSON.stringify({ project: project.id, id: sessionId }));
-        await watchDetail(sessionId, version);
-        if (version !== navigation) return;
+        setPath(sessionPath(sessionId), true);
       }
-      const uncertain = ui.uncertain;
+      const uncertain = local.uncertain;
       messageId = uncertain?.session === sessionId && uncertain.text === text ? uncertain.id : newId();
       const branch = uncertain?.branch ?? facts.sessions.get(sessionId)?.selected_branch_id;
       if (!branch) throw new Error('分支尚未就绪，请刷新后重试。');
       const submission = { id: messageId, session: sessionId, branch, text, input };
       persistSubmission(`ash.uncertain.${sessionId}`, submission);
-      if (version === navigation) ui.uncertain = submission;
+      local.uncertain = submission;
       await rpc.call('session/send', {
         branch_id: branch,
         message_id: messageId,
@@ -362,31 +425,30 @@ export function initialize() {
       writePreference(`ash.uncertain.${sessionId}`, null);
       if (readPreference(sourceDraftKey) === savedDraft) writePreference(sourceDraftKey, null);
       writePreference(`ash.draft-id.${project.id}`, null);
-      if (version === navigation) {
-        draftId = null;
-        ui.uncertain = null;
-        if (ui.message === text) {
-          ui.message = '';
-          ui.attachments = [];
-          saveDraft();
-          resizeComposer();
-        }
+      local.uncertain = null;
+      if (local.message === text) {
+        local.message = '';
+        local.attachments = [];
+        saveDraft(owner);
+        if (ui.current === owner) resizeComposer();
       }
     } catch (error) {
       if (messageId && sessionId && error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
         writePreference(`ash.uncertain.${sessionId}`, null);
-        if (version === navigation) ui.uncertain = null;
+        local.uncertain = null;
       }
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      ui.sending = false;
-      publish();
+      local.sending = false;
+      publish(header);
     }
   }
   async function duplicateSession(source: string) {
-    if (ui.actionBusy) return;
+    const owner = ui.current;
+    const local = ui.local;
+    if (local.actionBusy) return;
     const key = `ash.copy.${source}`;
-    ui.actionBusy = 'copy';
+    local.actionBusy = 'copy';
     header.publish();
     try {
       const request = JSON.parse(readPreference(key) || 'null') ?? {
@@ -394,27 +456,33 @@ export function initialize() {
         session_id: newId(),
       };
       persistSubmission(key, request);
-      if (ui.session === source) ui.pendingCopy = request;
+      if (ui.session === source) local.pendingCopy = request;
       await rpc.call('session/copy', request);
       writePreference(key, null);
-      if (ui.session === source) ui.pendingCopy = null;
+      if (local.pendingCopy?.source_session_id === source) local.pendingCopy = null;
       const project = ui.projects.find((p) => p.id === facts.sessions.get(source)?.project_id);
-      if (project) await navigate(project, request.session_id);
+      if (project && ui.current === owner) {
+        await waitForSession(request.session_id);
+        if (ui.current === owner) navigate(project, request.session_id);
+      }
     } catch (error) {
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      ui.actionBusy = null;
-      publish();
+      local.actionBusy = null;
+      publish(header, conversation);
     }
   }
-  function restoreInput(input: Input) {
-    const text = input.content.flatMap((c) => (c.kind === 'text' ? [c.text] : [])).join('\n');
-    ui.message = ui.message.trim() ? `${text}\n\n${ui.message}` : text;
-    ui.attachments = [
-      ...input.content.filter((c): c is Extract<typeof c, { kind: 'image' }> => c.kind === 'image'),
-      ...ui.attachments,
-    ];
-    saveDraft();
+  function restoreInput(input: Input, view = ui.current) {
+    if (!view) return;
+    const restored = composerFromInput(input);
+    view.message = view.message.trim()
+      ? restored.message
+        ? `${restored.message}\n\n${view.message}`
+        : view.message
+      : restored.message;
+    view.attachments = [...restored.attachments, ...view.attachments];
+    saveDraft(view);
+    if (ui.current !== view) return;
     resizeComposer();
     header.publish();
     requestAnimationFrame(() => {
@@ -424,10 +492,12 @@ export function initialize() {
     });
   }
   async function branch(action: 'fork' | 'edit' | 'regenerate' | 'select', target: string) {
+    const owner = ui.current;
+    const local = ui.local;
     const session = ui.view;
-    if (!session || ui.actionBusy) return;
+    if (!session || local.actionBusy) return;
     const key = `ash.branch.${session.id}`;
-    ui.actionBusy = action;
+    local.actionBusy = action;
     header.publish();
     try {
       const saved = JSON.parse(readPreference(key) || 'null');
@@ -450,7 +520,7 @@ export function initialize() {
         },
       };
       persistSubmission(key, request);
-      ui.pendingBranch = request;
+      local.pendingBranch = request;
       const result = await rpc.call<BranchChange>(
         action === 'select' ? 'branch/select' : `session/${action}`,
         request.params,
@@ -458,26 +528,28 @@ export function initialize() {
       if (ui.session === session.id) {
         // The subscription may already have delivered a newer update for this branch.
         if (ui.view?.selected_branch_id !== request.params.branch_id) install(result.snapshot);
-        if (result.draft) restoreInput(result.draft);
-        ui.following = true;
+        local.following = true;
       }
+      if (result.draft) restoreInput(result.draft, owner);
       writePreference(key, null);
-      ui.pendingBranch = null;
+      local.pendingBranch = null;
     } catch (error) {
       if (error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
         writePreference(key, null);
-        ui.pendingBranch = null;
+        local.pendingBranch = null;
       }
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      ui.actionBusy = null;
-      publish();
+      local.actionBusy = null;
+      publish(header, conversation);
     }
   }
   async function setSessionMark(id: string, mark: 'archived', value: boolean) {
+    const owner = ui.current;
+    const local = ui.local;
     const view = facts.sessions.get(id);
-    if (!view || ui.actionBusy) return;
-    ui.actionBusy = `archive:${id}`;
+    if (!view || local.actionBusy) return;
+    local.actionBusy = `archive:${id}`;
     schedulePublish(header, projects);
     try {
       await rpc.call('session/setMark', { session_id: id, mark, value, expected_revision: view.revision });
@@ -485,35 +557,39 @@ export function initialize() {
       if (!value && project?.archived)
         await rpc.call('project/create', { directory: project.directory, name: project.name });
     } catch (error) {
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      ui.actionBusy = null;
+      local.actionBusy = null;
       schedulePublish(header, projects);
     }
   }
   async function deleteSession(id: string) {
+    const owner = ui.current;
+    const local = ui.local;
     const view = facts.sessions.get(id);
     if (
       !view ||
-      ui.actionBusy ||
+      local.actionBusy ||
       !window.confirm(`永久删除“${view.title || '新会话'}”？会话及其子 Agent 的记录将被删除，无法恢复。`)
     )
       return;
-    ui.actionBusy = `delete:${id}`;
+    local.actionBusy = `delete:${id}`;
     schedulePublish(header, projects);
     try {
       await rpc.call('session/delete', { session_id: id, expected_revision: view.revision });
     } catch (error) {
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      ui.actionBusy = null;
+      local.actionBusy = null;
       schedulePublish(header, projects);
     }
   }
   async function sessionAction(action: 'cancel' | 'compact') {
+    const owner = ui.current;
+    const local = ui.local;
     const session = ui.view;
-    if (!session || (ui.actionBusy && (action !== 'cancel' || ui.actionBusy === 'cancel'))) return;
-    ui.actionBusy = action;
+    if (!session || (local.actionBusy && (action !== 'cancel' || local.actionBusy === 'cancel'))) return;
+    local.actionBusy = action;
     header.publish();
     try {
       if (action === 'cancel') {
@@ -525,9 +601,9 @@ export function initialize() {
         await rpc.call('session/compact', { session_id: session.id, expected_revision: session.revision });
       }
     } catch (error) {
-      report(error);
+      if (ui.current === owner) report(error);
     } finally {
-      if (ui.actionBusy === action) ui.actionBusy = null;
+      if (local.actionBusy === action) local.actionBusy = null;
       schedulePublish(header);
     }
   }
@@ -541,40 +617,30 @@ export function initialize() {
     });
   }
   function returnToBottom() {
-    ui.following = true;
+    ui.local.following = true;
     const container = document.getElementById('conversation');
     if (container) container.scrollTop = container.scrollHeight;
     document.getElementById('scroll-bottom')?.classList.add('hidden');
   }
   let globalObservation: ReturnType<typeof subscriptions.retain> | null = null;
   async function start() {
-    if (disposed || document.hidden || starting) return;
+    if (disposed || starting) return;
     starting = true;
-    ui.ready = false;
     subscriptions.reset();
-    publish();
+    publish(header, conversation);
     try {
       await rpc.connect();
       if (disposed) return;
       if (!globalObservation) globalObservation = subscriptions.retain({ kind: 'projects' });
-      await globalObservation.ready;
       await subscriptions.restore();
-      for (const project of projectRegistry.values()) await watchProject(project.id);
-      if ((ui.session && ui.project) || ui.draft) ui.ready = true;
-      else {
-        const saved = JSON.parse(readPreference('ash.last-session') || 'null');
-        const project = ui.projects.find((p) => p.id === saved?.project);
-        if (project && saved?.id && facts.sessions.has(saved.id)) await navigate(project, saved.id);
-        else {
-          const draftProject = ui.projects.find((p) => p.id === readPreference('ash.last-project'));
-          if (draftProject) newDraft(draftProject);
-          else if (ui.draft) ui.ready = true;
-        }
-      }
-      await loadModels();
-      attempts = 0;
+      await Promise.all([...projectRegistry.values()].map((project) => watchProject(project.id)));
       setNotice('');
-      publish();
+      const initial = !hydrated;
+      hydrated = true;
+      resolveRoute(navigation.path(), initial);
+      void loadModels().catch(report);
+      attempts = 0;
+      publish(header, conversation);
     } catch (error) {
       report(error);
       recover();
@@ -584,9 +650,8 @@ export function initialize() {
     }
   }
   function recover() {
-    ui.ready = false;
-    publish();
-    if (disposed || document.hidden || reconnect) return;
+    publish(header, conversation);
+    if (disposed || reconnect) return;
     if (attempts >= 3) {
       setNotice('连接已断开，请刷新状态重连。草稿已保留。');
       return;
@@ -604,29 +669,29 @@ export function initialize() {
     recover();
   };
   const visibility = () => {
-    if (document.hidden) {
-      saveDraft();
-      subscriptions.reset();
-      rpc.disconnect();
-      if (reconnect) clearTimeout(reconnect);
-      reconnect = null;
-      ui.ready = false;
-      publish();
-    } else {
+    if (document.hidden) saveDraft();
+    else if (!rpc.connected) {
       attempts = 0;
       void start();
     }
   };
+  const notificationClick = (event: MessageEvent) => {
+    if (event.data?.type !== 'ash:open-session' || typeof event.data.sessionId !== 'string') return;
+    const path = sessionPath(event.data.sessionId);
+    setPath(path);
+    if (hydrated) resolveRoute(path);
+  };
+  navigator.serviceWorker?.addEventListener('message', notificationClick);
   document.addEventListener('visibilitychange', visibility);
   bindActions({
     duplicateSession,
     branch,
     confirmBranch: async () => {
-      const pending = ui.pendingBranch;
+      const pending = ui.local.pendingBranch;
       if (pending) await branch(pending.action, pending.target);
     },
     confirmCopy: async () => {
-      const pending = ui.pendingCopy;
+      const pending = ui.local.pendingCopy;
       if (pending) await duplicateSession(pending.source_session_id);
     },
     renameSession: async (id, title) => {
@@ -637,7 +702,7 @@ export function initialize() {
     setSessionMark,
     deleteSession,
     navigate,
-    newDraft,
+    newDraft: openDraft,
     selectModel,
     submit,
     sessionAction,
@@ -650,25 +715,18 @@ export function initialize() {
     addProject: async (project) => {
       projectRegistry.set(project.id, project);
       await watchProject(project.id);
-      newDraft(project);
+      openDraft(project);
     },
     removeProject: (directory) => {
       const project = ui.projects.find((p) => p.directory === directory);
       if (!project) return;
       void rpc.call('project/remove', { project_id: project.id }).catch(report);
       if (ui.project?.id === project.id) {
-        void clearDetails();
-        ui.project = null;
-        ui.session = null;
-        ui.draft = false;
-        publish();
+        clearView();
+        setPath('/', true);
       }
     },
-    refreshProjects: async () => {
-      attempts = 0;
-      await start();
-    },
-    refreshStatus: async () => {
+    refresh: async () => {
       attempts = 0;
       await start();
     },
@@ -678,9 +736,9 @@ export function initialize() {
       header.publish();
     },
     jumpToMessage: (id) => {
-      ui.following = false;
+      ui.local.following = false;
       if (ui.session && !document.getElementById(`message-${id}`)) {
-        ui.historyStarts.set(ui.session, id);
+        ui.local.historyStart = id;
         conversation.publish();
       }
       document
@@ -690,22 +748,27 @@ export function initialize() {
     },
     returnToBottom,
     pauseTailFollow: () => {
-      ui.following = false;
-      ui.tailHoldUntil = performance.now() + 1000;
+      ui.local.following = false;
+      ui.local.tailHoldUntil = performance.now() + 1000;
     },
   });
   void start();
-  return () => {
-    disposed = true;
-    saveDraft();
-    if (reconnect) clearTimeout(reconnect);
-    if (frame !== null) cancelAnimationFrame(frame);
-    detail?.release();
-    globalObservation?.release();
-    for (const observation of projectSubscriptions.values()) observation.release();
-    subscriptions.reset();
-    rpc.disconnect();
-    document.removeEventListener('visibilitychange', visibility);
+  return {
+    routeChanged: (path: string) => {
+      if (hydrated) resolveRoute(path);
+    },
+    dispose: () => {
+      disposed = true;
+      saveDraft();
+      if (reconnect) clearTimeout(reconnect);
+      if (frame !== null) cancelAnimationFrame(frame);
+      globalObservation?.release();
+      for (const observation of projectSubscriptions.values()) observation.release();
+      subscriptions.reset();
+      rpc.disconnect();
+      document.removeEventListener('visibilitychange', visibility);
+      navigator.serviceWorker?.removeEventListener('message', notificationClick);
+    },
   };
 }
 export async function mutateSession(method: string, params: object = {}): Promise<boolean> {

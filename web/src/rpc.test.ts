@@ -43,6 +43,23 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RPC connection boundaries', () => {
+  it('rejects a subscription when installing its snapshot throws', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const subscription = client.subscribe(
+      { kind: 'projects' },
+      () => {
+        throw new Error('Invalid snapshot');
+      },
+      () => {},
+    );
+    const rejected = expect(subscription).rejects.toThrow('Invalid snapshot');
+    socket.respond({ subscription_id: '1', snapshot: {} });
+    await rejected;
+    expect(socket.readyState).toBe(3);
+    client.disconnect();
+  });
+
   it('installs the snapshot before the next notification can arrive', async () => {
     const client = new RpcClient();
     const socket = await connect(client);

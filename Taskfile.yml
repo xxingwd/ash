@@ -25,6 +25,20 @@ tasks:
     cmds:
       - npm run dev -- --host 0.0.0.0 --port {{.WEB_PORT}} --strictPort
 
+  preview:
+    desc: Build and serve the production frontend against the existing API
+    deps: [preview:frontend]
+
+  preview:frontend:
+    desc: Serve the production build and proxy the existing API
+    dir: web
+    deps: [web:install]
+    env:
+      ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT}}'
+    cmds:
+      - npm run build
+      - npm run preview -- --host 0.0.0.0 --port {{.WEB_PORT}} --strictPort
+
   web:install:
     internal: true
     dir: web
