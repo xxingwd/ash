@@ -41,11 +41,25 @@ export function openProjectDialog() {
   setProjectDialogOpen(true);
 }
 
+let primaryInput: HTMLTextAreaElement | null = null;
+
+/** The primary composer registers its own field. Callers do not search the document. */
+export function bindPrimaryInput(input: HTMLTextAreaElement) {
+  primaryInput = input;
+  return () => {
+    if (primaryInput === input) primaryInput = null;
+  };
+}
+
+export function focusPrimaryInput(options?: FocusOptions) {
+  primaryInput?.focus(options);
+}
+
 export function restoreOverlayFocus(previous: HTMLElement | null) {
   if (modalOpen()) return;
   const candidates = [
     previous,
-    document.getElementById('message-input'),
+    primaryInput,
     document.getElementById('show-settings'),
     document.getElementById('toggle-projects'),
   ];

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { facts, ui, projectRegistry, sessionsFor } from './store';
+import { facts, openedProject, openedSession, projectRegistry, sessionsFor, ui } from './store';
 import { visitSession, sessionViews } from './session-view';
 import type { Session } from './protocol';
 describe('single canonical session state', () => {
@@ -24,16 +24,17 @@ describe('single canonical session state', () => {
       dispatch_enabled: false,
       stopping: false,
       usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+      current_step: null,
     };
     const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
     projectRegistry.set('p', project);
     facts.sessions.set('s', session);
-    ui.current = visitSession('s', project);
-    expect(ui.project).toBe(project);
-    expect(ui.view).toBe(session);
+    ui.opened = visitSession('s', project);
+    expect(openedProject()).toBe(project);
+    expect(openedSession()).toBe(session);
     expect(sessionsFor(project)).toEqual([{ id: 's', title: '新会话' }]);
     facts.sessions.set('s', { ...session, title: 'updated' });
-    expect(ui.view?.title).toBe('updated');
+    expect(openedSession()?.title).toBe('updated');
     expect(sessionsFor(project)[0].title).toBe('updated');
     facts.sessions.set('s', { ...session, archived: true });
     expect(sessionsFor(project)).toEqual([]);
@@ -44,11 +45,12 @@ describe('single canonical session state', () => {
       messages: [],
       branches: [],
     });
-    expect(ui.view).toBeNull();
-    ui.current = null;
-    expect(ui.project).toBeNull();
+    expect(openedSession()).toBeNull();
+    ui.opened = null;
+    expect(openedProject()).toBeNull();
     facts.sessions.clear();
     projectRegistry.clear();
     sessionViews.clear();
+    ui.surface = { kind: 'session' };
   });
 });

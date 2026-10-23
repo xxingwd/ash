@@ -147,6 +147,26 @@ fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
         },
     ))
 }
+/// Load only the selected head's last Part, including its image content.
+pub(super) fn head_part(c: &Connection, session: SessionId) -> Result<Option<Part>> {
+    let part = c.query_row(
+        "SELECT * FROM message_parts WHERE message_id=(SELECT head_message_id FROM branches WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1)) ORDER BY position DESC LIMIT 1",
+        [session.to_string()],
+        part_row,
+    ).optional().map_err(db)?;
+    let Some((_, mut part)) = part else {
+        return Ok(None);
+    };
+    let bytes = query(
+        c,
+        "SELECT data FROM part_images WHERE part_id=?1 ORDER BY position",
+        [part.id.to_string()],
+        |row| row.get::<_, Vec<u8>>(0).map(Into::into),
+    )?;
+    super::images::restore(&mut part.body, bytes)?;
+    Ok(Some(part))
+}
+
 fn load_parts(c: &Connection, mut messages: Vec<Message>) -> Result<Vec<Message>> {
     if messages.is_empty() {
         return Ok(messages);

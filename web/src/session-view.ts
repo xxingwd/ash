@@ -40,6 +40,20 @@ export function composerFromInput(input: Input): { message: string; attachments:
   return { message: texts.join('\n'), attachments };
 }
 
+export type SessionActionKind =
+  'fork' | 'edit' | 'regenerate' | 'select' | 'cancel' | 'compact' | 'stop' | 'resume';
+
+/** Concurrent send and model changes stay separate; exclusive actions share one ticket. */
+export type InFlight = {
+  send: object | null;
+  model: object | null;
+  action: { kind: SessionActionKind; ticket: object } | null;
+};
+
+function createInFlight(): InFlight {
+  return { send: null, model: null, action: null };
+}
+
 function createLocalState() {
   return {
     message: '',
@@ -47,14 +61,8 @@ function createLocalState() {
     uncertain: null as { id: string; session: string; branch: string; text: string; input: Input } | null,
     pendingCopy: null as CopyRequest | null,
     pendingBranch: null as BranchRequest | null,
-    sending: false,
-    actionBusy: null as string | null,
-    modelBusy: false,
-    following: true,
-    tailHoldUntil: 0,
-    scrollTop: 0,
+    inflight: createInFlight(),
     loaded: false,
-    historyStart: undefined as string | undefined,
   };
 }
 export type SessionView = ReturnType<typeof createSessionView>;
@@ -70,7 +78,6 @@ function createSessionView(id: string, project: Project, draft: boolean) {
 
 /** Only visited sessions have local state. Canonical server facts remain in Projection. */
 export const sessionViews = new Map<string, SessionView>();
-export const emptyLocalState = createLocalState();
 export function visitSession(id: string, project: Project, draft = false) {
   let view = sessionViews.get(id);
   if (!view) {
@@ -79,4 +86,19 @@ export function visitSession(id: string, project: Project, draft = false) {
   }
   if (!draft) view.draft = false;
   return view;
+}
+
+export function beginAction(view: SessionView, kind: SessionActionKind, replace = false) {
+  if (view.inflight.action && !replace) return null;
+  const ticket = {};
+  view.inflight.action = { kind, ticket };
+  return ticket;
+}
+
+export function endAction(view: SessionView, ticket: object) {
+  if (view.inflight.action?.ticket === ticket) view.inflight.action = null;
+}
+
+export function draftStorageKey(view: SessionView) {
+  return `ash.draft.${view.draft ? view.projectId : view.id}`;
 }

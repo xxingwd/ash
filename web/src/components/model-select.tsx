@@ -2,20 +2,26 @@ import { Select } from '@kobalte/core/select';
 import { createMemo, Show } from 'solid-js';
 import { actions } from '../actions';
 import { header, ui } from '../store';
+import { usePane } from '../session-context';
+import { sessionOf, viewOf } from '../pane-target';
 import type { ModelOption } from '../protocol';
 import { Icon, Spinner } from './icon';
 
 export function ModelSelect() {
+  const pane = usePane();
   const state = createMemo(() => {
     header.version();
+    const target = pane.target();
+    const local = viewOf(target);
+    const view = sessionOf(target);
     return {
       models: ui.models,
-      current: ui.view?.model ?? ui.models?.current,
-      busy: ui.local.modelBusy,
+      current: view?.model ?? ui.models?.current,
+      busy: !!local?.inflight.model,
       disabled:
-        ui.local.modelBusy ||
-        ui.local.sending ||
-        (!ui.draft && (!ui.view || !!ui.view.active_message_id || !!ui.view.queued)),
+        !!local?.inflight.model ||
+        !!local?.inflight.send ||
+        (target.kind !== 'draft' && (!view || !!view.active_message_id || !!view.queued)),
     };
   });
   const choices = () => {
@@ -39,7 +45,9 @@ export function ModelSelect() {
         optionTextValue="name"
         disabled={state().disabled}
         onChange={(choice) => {
-          if (choice && choice.id !== state().current) actions.selectModel(choice.id);
+          const view = viewOf(pane.target());
+          if (choice && view && choice.id !== state().current)
+            actions.selectModel(choice.id, { paneId: pane.paneId, view });
         }}
         placement="top-start"
         gutter={8}

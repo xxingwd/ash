@@ -194,6 +194,7 @@ pub struct Session {
     pub dispatch_enabled: bool,
     pub stopping: bool,
     pub usage: Usage,
+    pub current_step: Option<Part>,
 }
 impl From<&ash_app::SessionView> for Session {
     fn from(v: &ash_app::SessionView) -> Self {
@@ -220,6 +221,7 @@ impl From<&ash_app::SessionView> for Session {
             dispatch_enabled: v.dispatch_enabled,
             stopping: v.stopping,
             usage: v.usage.into(),
+            current_step: v.current_step.as_ref().map(Into::into),
         }
     }
 }

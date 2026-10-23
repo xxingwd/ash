@@ -1,6 +1,6 @@
 import { createSignal } from 'solid-js';
 import type { Session } from './protocol';
-import { readPreference, ui, writePreference } from './store';
+import { openedSessionId, readPreference, writePreference } from './store';
 import { setNotice } from './overlays';
 import { sessionPath } from './navigation';
 
@@ -64,7 +64,7 @@ function shouldNotify(session: Session) {
     notificationsSupported &&
     readPreference(preference) === 'true' &&
     Notification.permission === 'granted' &&
-    (document.hidden || !document.hasFocus() || ui.session !== session.id)
+    (document.hidden || !document.hasFocus() || openedSessionId() !== session.id)
   );
 }
 export async function notifyCompletion(previous: Session | undefined, session: Session) {

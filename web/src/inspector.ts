@@ -1,5 +1,6 @@
 import type { PanelSpec, Workspace } from './panels';
 import { revealRight } from './layout';
+import { createContext } from 'solid-js';
 export type Edit = { oldText: string; newText: string };
 export type PreviewTarget =
   | { kind: 'file'; directory: string; path: string; line?: number }
@@ -7,8 +8,18 @@ export type PreviewTarget =
   | { kind: 'edit'; directory: string; path: string; edits: Edit[] }
   | { kind: 'git'; directory: string; path: string; staged: boolean };
 
+export const ResourceHost = createContext<((target: PreviewTarget) => void) | undefined>();
+
 /** Link and tool actions open bound instances without changing application context. */
-export function inspect(workspace: Workspace | undefined, target: PreviewTarget) {
+export function inspect(
+  workspace: Workspace | undefined,
+  target: PreviewTarget,
+  host?: (target: PreviewTarget) => void,
+) {
+  if (host) {
+    host(target);
+    return;
+  }
   switch (target.kind) {
     case 'file':
       return openPanel(workspace, {

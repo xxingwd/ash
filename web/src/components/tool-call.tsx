@@ -1,8 +1,8 @@
 import { useWorkspace } from '../workspace-context';
-import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
+import { createMemo, createSignal, For, Show, useContext, type JSX } from 'solid-js';
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
-import { editsOf, inspect, type PreviewTarget } from '../inspector';
+import { editsOf, inspect, ResourceHost, type PreviewTarget } from '../inspector';
 import { revealExpansion } from '../reading';
 import { inputText } from '../state';
 import {
@@ -81,6 +81,7 @@ function ToolControl(props: {
   children: JSX.Element;
 }) {
   const workspace = useWorkspace();
+  const resourceHost = useContext(ResourceHost);
   const href = () => {
     const value = props.target;
     return value ? resourceHref(value) : undefined;
@@ -89,7 +90,7 @@ function ToolControl(props: {
     if (!plainClick(event)) return;
     event.preventDefault();
     const value = props.target;
-    if (value) inspect(workspace(), value);
+    if (value) inspect(workspace(), value, resourceHost);
     else props.onToggle(event.currentTarget as HTMLElement);
   };
   const title = () => {
@@ -259,8 +260,10 @@ export function ToolDetail(props: {
   calls?: readonly ToolCall[];
   directory?: string;
   running?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [expanded, setExpanded] = createSignal(false);
+  const [expanded, setExpanded] = createSignal(props.open ?? false);
   const name = () => props.tool.name.charAt(0).toUpperCase() + props.tool.name.slice(1);
   const failed = createMemo(() => props.calls?.filter((call) => call.result.kind === 'error').length ?? 0);
   const groupedReads = () => props.tool.name === 'read' && (props.calls?.length ?? 0) > 1;
@@ -268,6 +271,7 @@ export function ToolDetail(props: {
   const toggle = (control: HTMLElement) => {
     const next = !expanded();
     setExpanded(next);
+    props.onOpenChange?.(next);
     if (next) revealExpansion(control.closest('.tool-card') ?? control);
   };
   return (

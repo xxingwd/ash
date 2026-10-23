@@ -1,4 +1,4 @@
-import { ui } from './store';
+import { readingFor } from './pane-state';
 
 const margin = 16;
 
@@ -17,18 +17,17 @@ export function revealShift(
 }
 
 export function revealExpansion(node: HTMLElement | null | undefined) {
-  const host = document.getElementById('conversation');
+  const host = node?.closest<HTMLElement>('.conversation');
   if (!node || !host) return;
-  const view = ui.current;
   const scrollTop = host.scrollTop;
   const height = host.scrollHeight;
-  const following = ui.local.following;
+  const following = hostFollowing(host);
   requestAnimationFrame(() => {
     if (
       !node.isConnected ||
-      ui.current !== view ||
+      !host.isConnected ||
       !!window.getSelection()?.toString() ||
-      (host.scrollTop !== scrollTop && host.scrollHeight === height && !ui.local.following)
+      (host.scrollTop !== scrollTop && host.scrollHeight === height && !hostFollowing(host))
     )
       return;
     const revealed = node.getBoundingClientRect();
@@ -40,4 +39,11 @@ export function revealExpansion(node: HTMLElement | null | undefined) {
     if (shift === 'bottom') host.scrollTop = host.scrollHeight;
     else host.scrollTop += shift;
   });
+}
+
+function hostFollowing(host: HTMLElement) {
+  const paneId = host.dataset.pane;
+  const sessionId = host.dataset.session;
+  if (!paneId || !sessionId) return false;
+  return readingFor(paneId, sessionId).following;
 }

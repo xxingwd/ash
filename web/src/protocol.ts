@@ -36,6 +36,7 @@ export type Session = {
   dispatch_enabled: boolean;
   stopping: boolean;
   usage: Usage;
+  current_step: Part | null;
 };
 export type Branch = {
   id: string;

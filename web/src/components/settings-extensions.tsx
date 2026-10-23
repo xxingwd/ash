@@ -2,7 +2,7 @@ import { Button } from '@kobalte/core/button';
 import { createMemo, createSignal, createUniqueId, For, onMount, Show } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
-import { header, ui } from '../store';
+import { header, openedProject } from '../store';
 import { useSettingsRequest, type ExtensionConfiguration, type McpServer, type Skill } from '../settings-api';
 import { SettingsFeedback } from './settings-models';
 import { Icon, Spinner } from './icon';
@@ -38,7 +38,7 @@ export function ExtensionsSettings() {
   const [scope, setScope] = createSignal('project');
   const directory = createMemo(() => {
     header.version();
-    return ui.project?.directory;
+    return openedProject()?.directory;
   });
   const keys = createMemo(() => servers().map((s) => s.key));
   const skillUrl = () =>

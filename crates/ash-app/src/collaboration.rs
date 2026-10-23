@@ -228,11 +228,13 @@ impl Runtime {
             }
             .await;
             match result {
-                Ok(targets) => self.waits.push(AgentWait {
-                    context,
-                    targets,
-                    reply,
-                }),
+                Ok(targets) => {
+                    self.waits.push(AgentWait {
+                        context: context.clone(),
+                        targets,
+                        reply,
+                    });
+                }
                 Err(error) => {
                     let _ = reply.send(Err(error));
                 }

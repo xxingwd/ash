@@ -241,7 +241,9 @@ try {
   await count(40);
   await page.evaluate(async () => {
     const { actions } = await import('/src/actions.ts');
-    actions.jumpToMessage('history-session-0');
+    const { ui } = await import('/src/store.ts');
+    if (!ui.opened) throw new Error('没有打开的会话');
+    actions.jumpToMessage('history-session-0', { paneId: 'primary', view: ui.opened });
   });
   await page.locator('#message-history-session-0 .conversation-step').waitFor();
   await frames();

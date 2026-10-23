@@ -32,7 +32,8 @@
     "test:panels": "node panels.test.js",
     "test:session": "node session.test.js",
     "test:reconnect": "node reconnect.test.js",
-    "test:stability": "node stability.test.js"
+    "test:stability": "node stability.test.js",
+    "test:board": "node board.test.js"
   },
   "devDependencies": {
     "@types/node": "26.6.5",

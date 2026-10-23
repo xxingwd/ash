@@ -1,4 +1,5 @@
 import { batch, createSignal } from 'solid-js';
+import { focusPrimaryInput } from './overlays';
 
 export type TerminalTab = { id: string; title: string };
 export const [terminalTabs, setTerminalTabs] = createSignal<TerminalTab[]>([]);
@@ -41,7 +42,7 @@ export function selectTerminal(id: string) {
 }
 export function hideTerminal() {
   setTerminalOpen(false);
-  document.getElementById('message-input')?.focus({ preventScroll: true });
+  focusPrimaryInput({ preventScroll: true });
 }
 export function toggleTerminal() {
   if (terminalOpen()) hideTerminal();

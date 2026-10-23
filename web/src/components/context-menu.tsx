@@ -2,7 +2,7 @@ import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { ui, header, facts } from '../store';
+import { facts, header, interactionLocked } from '../store';
 import type { Project } from '../protocol';
 import { modalOpen, setRenameSessionTarget } from '../overlays';
 
@@ -76,7 +76,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
   const focus = { restore: true };
   const busy = () => {
     header.version();
-    return !!ui.local.actionBusy;
+    return interactionLocked();
   };
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>

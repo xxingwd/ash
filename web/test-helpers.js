@@ -44,7 +44,7 @@ export async function setTheme(page, value) {
 
 export const zeroUsage = { input_tokens: 0, output_tokens: 0, generation_ms: 0 };
 export function makeSession(id, projectId, values = {}) {
-  return { id, project_id: projectId, parent_id: null, root_id: id, name: 'root', title: '渲染检查', model: 'fixture/coding', profile: null, archived: false, revision: '1', origin: null, created_at: '2026-10-16T00:00:00Z', selected_branch_id: `${id}-branch`, active_message_id: null, last_result: null, queued: 0, dispatch_enabled: false, stopping: false, usage: zeroUsage, ...values };
+  return { id, project_id: projectId, parent_id: null, root_id: id, name: 'root', title: '渲染检查', model: 'fixture/coding', profile: null, archived: false, revision: '1', origin: null, created_at: '2026-10-16T00:00:00Z', selected_branch_id: `${id}-branch`, active_message_id: null, last_result: null, queued: 0, dispatch_enabled: false, stopping: false, usage: zeroUsage, current_step: null, ...values };
 }
 export async function mockRpc(page, handler) {
   const sockets = new Set();

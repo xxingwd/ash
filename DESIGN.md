@@ -119,9 +119,11 @@ fork, token-offset fork or partial-message usage reconstruction.
 
 The Web client keeps one canonical fact projection. A SessionId gets an in-memory view only on
 first visit; drafts allocate that id before creation and keep the same view afterward. Each view
-owns input, pending operations, reading state and a workspace. Selection is synchronous; a scoped
-subscription supplies fresh facts independently. Cached content stays visible during resubscription,
-but commands require a live scope. Model catalogs are independent of navigation.
+owns input, pending operations and a workspace. Reading position, follow and expansion belong to
+the pane instance, so the same session can be open twice without sharing scroll state. Selection
+is synchronous; a scoped subscription supplies fresh facts independently. Cached content stays
+visible during resubscription, but commands require a live scope. Model catalogs are independent
+of navigation.
 
 Workspace panels receive explicit targets and keep passive state with their owning view. Components
 and resource requests load on first display; leaving the view releases mounted effects and scopes.
@@ -132,7 +134,11 @@ has no persistence layer; existing command identities and draft storage retain t
 Projects/project/session scopes return complete public snapshots followed by changes. A session
 snapshot contains the selected path, selected pending queue, all branch cursors, related Agent
 summaries and actual communications. Other branches' payloads are loaded when selected. No content
-fetch, cursor history API, polling or separate collaboration log is required to render it.
+fetch, cursor history API, polling or separate collaboration log is required to render it. Session
+views include the current Part from the live execution or the selected head. It is not stored
+separately or summarized. Cards reuse the conversation Step renderer. Project subscribers receive
+this Part with session changes, coalesced with the existing 50 ms message publication; only the
+session scope receives the complete execution transcript.
 
 Snapshot capture and registration share Runtime's mutation boundary. Matching registrations are
 fixed at publication; a connection writer preserves response/event order. Branch changes send a
@@ -147,3 +153,7 @@ Archive affects navigation only. Permanent deletion cancels/joins the selected A
 atomically deletes its sessions, branches and messages. Other sessions keep independent copies
 and delivered messages, whose provenance may refer to deleted records. Shutdown cancels/joins,
 drains necessary commits, closes resources and Store, then releases the directory lock.
+
+Agent display status is a coarse hint derived by the shared Web agent-status module from Session
+facts. Sidebar, Agent summaries and board filters use the same idle/running/waiting judgment.
+The latest Part supplies a useful hint; parallel tools do not require an exact aggregate state.

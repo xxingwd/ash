@@ -6,7 +6,19 @@ import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
-import { ui, projects, facts, projectName, sessionsFor, phaseLabel, unread, isRunning } from '../store';
+import {
+  facts,
+  header,
+  isRunning,
+  openedSession,
+  openedSessionId,
+  phaseLabel,
+  projectName,
+  projects,
+  sessionsFor,
+  ui,
+  unread,
+} from '../store';
 import type { Project, Session } from '../protocol';
 import { Icon, Spinner } from './icon';
 import { Brand } from './brand';
@@ -61,6 +73,32 @@ export function Sidebar() {
           </Button>
         </div>
       </header>
+      <div class="mode-switch" role="tablist" aria-label="导航模式">
+        <Button
+          type="button"
+          role="tab"
+          class="mode-tab"
+          aria-selected={(() => {
+            header.version();
+            return ui.surface.kind !== 'board';
+          })()}
+          onClick={() => actions.showSessions()}
+        >
+          会话
+        </Button>
+        <Button
+          type="button"
+          role="tab"
+          class="mode-tab"
+          aria-selected={(() => {
+            header.version();
+            return ui.surface.kind === 'board';
+          })()}
+          onClick={() => actions.showBoard()}
+        >
+          Agent 看板
+        </Button>
+      </div>
       <Button
         onClick={openCommandPalette}
         id="show-commands"
@@ -137,7 +175,7 @@ function ProjectGroup(props: { directory: string }) {
     projects.version();
     const all = sessions(),
       rows = all.slice(0, ui.sessionLimits.get(props.directory) ?? 8);
-    const selected = all.find((row) => row.id === (ui.view?.root_id ?? ui.session));
+    const selected = all.find((row) => row.id === (openedSession()?.root_id ?? openedSessionId()));
     if (selected && !rows.includes(selected)) rows.push(selected);
     return rows.map((row) => row.id);
   });
@@ -165,6 +203,9 @@ function ProjectGroup(props: { directory: string }) {
             data-project-label={props.directory}
             aria-label={`${expanded() ? '折叠' : '展开'} ${name()}`}
             title={props.directory}
+            onClick={() => {
+              if (ui.surface.kind === 'board') actions.filterBoard({ projectId: project().id });
+            }}
           >
             <Icon name="folder" />
             <span class="project-name">{name()}</span>
@@ -217,7 +258,7 @@ function SessionNode(props: { project: Project; id: string }) {
   });
   const selected = () => {
     projects.version();
-    return ui.session === props.id;
+    return openedSessionId() === props.id;
   };
   const hasUnread = () => {
     projects.version();
@@ -227,7 +268,7 @@ function SessionNode(props: { project: Project; id: string }) {
   const [expanded, setExpanded] = createSignal(false);
   const containsSelection = createMemo(() => {
     projects.version();
-    let current = ui.view;
+    let current = openedSession();
     while (current?.parent_id) {
       if (current.parent_id === props.id) return true;
       current = facts.sessions.get(current.parent_id) ?? null;
