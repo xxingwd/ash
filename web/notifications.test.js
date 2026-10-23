@@ -72,12 +72,12 @@ try {
   await page.goto(base); await waitForApp(page);
   assert.equal(await page.evaluate(() => window.permissionRequests), 0, 'Startup never requests permission');
   assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistration().then(Boolean)), false);
-  await openSettings(page, '通知');
-  await page.getByRole('button', { name: '开启任务通知', exact: true }).click();
-  await page.getByRole('button', { name: '关闭任务通知', exact: true }).waitFor();
-  assert.equal(await page.evaluate(() => window.permissionRequests), 1);
+  const prompt = page.getByRole('region', {name: '开启任务通知', exact: true});
+  await prompt.waitFor();
+  await prompt.getByRole('button', { name: '开启通知', exact: true }).click();
+  await prompt.waitFor({state: 'detached'});
+  assert.equal(await page.evaluate(() => window.permissionRequests), 0, 'Existing permission is reused');
   assert.deepEqual(await notifications(), [], 'Historical results do not notify');
-  await page.locator('#close-settings').click();
   await run('a'); await finish('a');
   await run('b'); await finish('b');
   await waitForCount(1);
@@ -149,7 +149,7 @@ try {
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.getByText('通知已被浏览器阻止，请先在网站权限中允许通知。', {exact: true}).waitFor();
   assert.equal(await page.getByRole('button', {name: '开启任务通知', exact: true}).isDisabled(), true);
-  assert.equal(await page.evaluate(() => window.permissionRequests), 1, 'Denied permission is never requested repeatedly');
+  assert.equal(await page.evaluate(() => window.permissionRequests), 0, 'Denied permission is never requested repeatedly');
   const unsupported = await context.newPage();
   unsupported.on('pageerror', error => errors.push(error.message));
   await unsupported.addInitScript(() => Object.defineProperty(window, 'Notification', {value: undefined}));
@@ -158,6 +158,55 @@ try {
   await openSettings(unsupported, '通知');
   await unsupported.getByText('当前环境不支持系统通知，请使用支持通知的浏览器并通过 HTTPS 或 localhost 访问。', {exact: true}).waitFor();
   assert.equal(await unsupported.getByRole('button', {name: '开启任务通知', exact: true}).isDisabled(), true);
+  assert.equal(await unsupported.locator('.notification-prompt').count(), 0);
+  // Browser decisions are the only simulated boundary; the prompt, preferences and worker stay real.
+  for (const result of ['granted', 'denied', 'default', 'decline']) {
+    const onboardingContext = await browser.newContext({permissions: ['notifications']});
+    const onboarding = await onboardingContext.newPage();
+    onboarding.on('pageerror', error => errors.push(error.message));
+    await onboarding.addInitScript(result => {
+      let permission = 'default';
+      window.permissionRequests = 0;
+      Object.defineProperty(Notification, 'permission', {get: () => permission});
+      Notification.requestPermission = async () => {
+        window.permissionRequests++;
+        permission = result;
+        return permission;
+      };
+    }, result);
+    await mockRpc(onboarding, handleRpc);
+    await onboarding.goto(new URL('/sessions/a', base).href); await waitForApp(onboarding);
+    const offer = onboarding.getByRole('region', {name: '开启任务通知', exact: true});
+    await offer.waitFor();
+    if (result === 'granted') {
+      for (const [width, height, theme] of [[1440, 960, 'light'], [375, 812, 'dark'], [320, 568, 'light']]) {
+        await onboarding.setViewportSize({width, height});
+        await onboarding.evaluate(theme => window.dispatchEvent(new CustomEvent('ash-set-theme', {detail: theme})), theme);
+        assert.ok(await offer.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'First-entry prompt fits the viewport');
+        await onboarding.screenshot({path: new URL(`prompt-${width}-${theme}.png`, artifacts).pathname});
+        if (width < 700) assert.ok((await offer.getByRole('button', {name: '开启通知', exact: true}).boundingBox()).height >= 44);
+      }
+      await onboarding.setViewportSize({width: 1440, height: 960});
+    }
+    await onboarding.locator('#message-input').fill('Draft during permission request');
+    const input = await onboarding.locator('#message-input').elementHandle();
+    await offer.getByRole('button', {name: result === 'decline' ? '暂不开启' : '开启通知', exact: true}).click();
+    await offer.waitFor({state: 'detached'});
+    assert.equal(await onboarding.evaluate(() => window.permissionRequests), result === 'decline' ? 0 : 1);
+    assert.equal(await onboarding.locator('#message-input').inputValue(), 'Draft during permission request');
+    assert.ok(await input.evaluate(node => node.isConnected), 'Permission choice retains the composer');
+    assert.ok(await input.evaluate(node => node === document.activeElement), 'Closing the offer restores keyboard focus');
+    assert.equal(await onboarding.evaluate(() => localStorage.getItem('ash.notifications')), String(result === 'granted'));
+    await onboarding.reload(); await waitForApp(onboarding);
+    assert.equal(await onboarding.locator('.notification-prompt').count(), 0, 'The first-entry choice survives reload');
+    assert.equal(await onboarding.evaluate(() => window.permissionRequests), 0, 'Reload never asks again');
+    if (result === 'decline') {
+      await openSettings(onboarding, '通知');
+      await onboarding.getByRole('button', {name: '开启任务通知', exact: true}).click();
+      assert.equal(await onboarding.evaluate(() => window.permissionRequests), 1, 'Settings can request permission after declining the first offer');
+    }
+    await onboardingContext.close();
+  }
   assert.deepEqual(errors, []);
   console.log('Notifications: explicit permission, real worker delivery, background connection, deduplication, quiet cases, click routing, draft retention, snapshot recovery, denied/unsupported environments and responsive settings pass');
 } finally { await context.close(); await browser.close(); }

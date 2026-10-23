@@ -7,11 +7,18 @@ import { sessionPath } from './navigation';
 const preference = 'ash.notifications';
 export const notificationsSupported =
   globalThis.isSecureContext === true && typeof Notification !== 'undefined' && 'serviceWorker' in navigator;
-const [notificationsEnabled, setEnabled] = createSignal(readPreference(preference) === 'true');
+const readChoice = () => {
+  const saved = readPreference(preference);
+  return saved === null ? null : saved === 'true';
+};
+const [choice, setChoice] = createSignal(readChoice());
 const [notificationPermission, setPermission] = createSignal<NotificationPermission>(
   notificationsSupported ? Notification.permission : 'default',
 );
-export { notificationsEnabled, notificationPermission };
+export const notificationsEnabled = () => choice() === true;
+export const notificationSetupNeeded = () =>
+  notificationsSupported && choice() === null && notificationPermission() !== 'denied';
+export { notificationPermission };
 let registration: Promise<ServiceWorkerRegistration> | undefined;
 function worker() {
   return (registration ??= navigator.serviceWorker
@@ -24,17 +31,25 @@ function worker() {
 }
 export function refreshNotificationPermission() {
   setPermission(notificationsSupported ? Notification.permission : 'default');
-  setEnabled(readPreference(preference) === 'true');
+  setChoice(readChoice());
 }
 export async function enableNotifications(enabled: boolean) {
   if (enabled) {
     if (!notificationsSupported) return;
     // Permission must be requested directly from the user's click, before other IO.
-    setPermission(await Notification.requestPermission());
-    if (notificationPermission() !== 'granted') return;
+    setPermission(
+      Notification.permission === 'default'
+        ? await Notification.requestPermission()
+        : Notification.permission,
+    );
+    if (notificationPermission() !== 'granted') {
+      setChoice(false);
+      writePreference(preference, 'false');
+      return;
+    }
     await worker();
   }
-  setEnabled(enabled);
+  setChoice(enabled);
   writePreference(preference, String(enabled));
 }
 

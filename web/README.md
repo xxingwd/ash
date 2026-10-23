@@ -104,7 +104,10 @@ keep the shared connection for live status and completion notifications. Ordinar
 manual refresh can reconnect again. Disconnect does not cancel accepted execution or resume a
 stopped queue.
 
-Settings → Notifications enables browser task notifications after an explicit permission request.
+On first entry, an inline prompt offers task notifications. Its enable button requests browser
+permission directly from the click. Enabling, declining or dismissing the permission request
+remembers the choice; blocked or unsupported browsers do not show the prompt.
+Settings → Notifications can change the choice later.
 The existing project observations detect completion and failure without opening session detail stores.
 The focused conversation, child Agents, manual cancellation and initial history do not notify.
 Overlapping scopes share canonical state, and notification tags coalesce alerts across tabs.

@@ -16,6 +16,7 @@ import { ProjectDialog, RenameSessionDialog } from './components/dialogs';
 import { SettingsDialog } from './components/settings-dialog';
 import { CommandPalette } from './components/command-palette';
 import { Notice, ToastRegion } from './components/feedback';
+import { NotificationPrompt } from './components/notification-prompt';
 import { Button } from '@kobalte/core/button';
 import { actions } from './actions';
 import { TerminalDock } from './components/terminal-dock';
@@ -76,6 +77,7 @@ export function App() {
             <main id="main-content" class="center-workspace" tabIndex="-1">
               <div class="conversation-pane" data-shortcut-scope="conversation">
                 <ConversationHeader />
+                <NotificationPrompt />
                 <Notice />
                 <div class="transcript-frame">
                   <Conversation />
