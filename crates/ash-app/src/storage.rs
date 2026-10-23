@@ -543,6 +543,9 @@ impl Store {
     pub async fn usage(&self, session: SessionId) -> Result<Usage> {
         self.call(move|c|c.query_row("SELECT coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(generation_ms),0) generation_ms FROM messages WHERE session_id=?1",[session.to_string()],|r|Ok(Usage{input_tokens:natural(r,"input_tokens")?,output_tokens:natural(r,"output_tokens")?,generation_ms:natural(r,"generation_ms")?})).map_err(db)).await
     }
+    pub async fn head_part(&self, session: SessionId) -> Result<Option<Part>> {
+        self.call(move |c| messages::head_part(c, session)).await
+    }
     pub async fn wait_inputs(
         &self,
         session: SessionId,

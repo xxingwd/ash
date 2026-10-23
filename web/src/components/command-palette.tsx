@@ -7,7 +7,17 @@ import {
   openSettings,
   openProjectDialog,
 } from '../overlays';
-import { ui, header, projects, projectName, sessionsFor } from '../store';
+import {
+  header,
+  interactionLocked,
+  openedProject,
+  openedReady,
+  openedSession,
+  projects,
+  projectName,
+  sessionsFor,
+  ui,
+} from '../store';
 import { actions } from '../actions';
 import { toggleSide } from '../layout';
 import { toggleTerminal, newTerminal } from '../terminal-state';
@@ -33,10 +43,11 @@ export function CommandPalette() {
   const commands = createMemo<Command[]>(() => {
     header.version();
     projects.version();
-    const project = ui.project;
+    const project = openedProject();
     const hasProject = !!project;
+    const session = openedSession();
     const canAct =
-      !!ui.session && ui.ready && !ui.view?.active_message_id && !ui.view?.queued && !ui.local.actionBusy;
+      !!session && openedReady() && !session.active_message_id && !session.queued && !interactionLocked();
     return [
       {
         id: 'new-session',
@@ -100,7 +111,10 @@ export function CommandPalette() {
         label: '压缩会话历史',
         detail: '整理当前会话上下文',
         disabled: !canAct,
-        run: () => void actions.sessionAction('compact'),
+        run: () => {
+          const view = ui.opened;
+          if (view) void actions.sessionAction('compact', { paneId: 'primary', view });
+        },
       },
       {
         id: 'left-sidebar',

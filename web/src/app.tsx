@@ -4,21 +4,17 @@ import { closeContextMenu } from './components/context-menu';
 import { createMemo, createEffect, on, Show, onMount, onCleanup } from 'solid-js';
 import { initialize } from './controller';
 import { Sidebar } from './components/sidebar';
-import { Conversation } from './components/conversation';
-import { ConversationHeader, Composer } from './components/composer';
+import { SessionPane } from './components/session-pane';
+import { AgentBoard } from './components/agent-board';
 import { WorkspacePanel } from './components/workspace-panel';
 import { ResizeHandle } from './components/resize-handle';
 import { collapsed, widths, constrainWidths } from './layout';
 import { WorkspaceContext } from './workspace-context';
-import { header, ui } from './store';
-import { Icon } from './components/icon';
+import { header, openedProject, ui } from './store';
 import { ProjectDialog, RenameSessionDialog } from './components/dialogs';
 import { SettingsDialog } from './components/settings-dialog';
 import { CommandPalette } from './components/command-palette';
-import { Notice, ToastRegion } from './components/feedback';
-import { NotificationPrompt } from './components/notification-prompt';
-import { Button } from '@kobalte/core/button';
-import { actions } from './actions';
+import { ToastRegion } from './components/feedback';
 import { TerminalDock } from './components/terminal-dock';
 import { terminalTabs, resetTerminals } from './terminal-state';
 import { installWorkspaceShortcuts } from './workspace-shortcuts';
@@ -28,15 +24,15 @@ export function App() {
   const routerNavigate = useNavigate();
   const hasConversation = createMemo(() => {
     header.version();
-    return !!ui.current;
+    return !!ui.opened;
   });
   const workspace = createMemo(() => {
     header.version();
-    return ui.current?.workspace;
+    return ui.opened?.workspace;
   });
   const directory = createMemo(() => {
     header.version();
-    return ui.project?.directory;
+    return openedProject()?.directory;
   });
   createEffect(on(directory, resetTerminals, { defer: true }));
   onMount(() => {
@@ -75,24 +71,21 @@ export function App() {
           >
             <Sidebar />
             <main id="main-content" class="center-workspace" tabIndex="-1">
-              <div class="conversation-pane" data-shortcut-scope="conversation">
-                <ConversationHeader />
-                <NotificationPrompt />
-                <Notice />
-                <div class="transcript-frame">
-                  <Conversation />
-                  <Button
-                    onClick={() => actions.returnToBottom()}
-                    id="scroll-bottom"
-                    class="scroll-bottom hidden"
-                    type="button"
-                    aria-label="回到底部"
-                  >
-                    <Icon name="down" />
-                  </Button>
-                </div>
-                <Composer />
-              </div>
+              <Show
+                when={(() => {
+                  header.version();
+                  return ui.surface.kind !== 'board';
+                })()}
+                fallback={<AgentBoard />}
+              >
+                <SessionPane
+                  paneId="primary"
+                  target={() => {
+                    header.version();
+                    return ui.opened;
+                  }}
+                />
+              </Show>
               <Show when={directory()} keyed>
                 {(dir) => (
                   <Show when={terminalTabs().length > 0}>

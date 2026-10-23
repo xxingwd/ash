@@ -1,6 +1,18 @@
 import { v4 as newId } from 'uuid';
-import { batch, createMemo, createEffect, onCleanup } from 'solid-js';
-import { composerFromInput, messageInput, sessionViews, visitSession } from './session-view';
+import { batch } from 'solid-js';
+import {
+  beginAction,
+  composerFromInput,
+  draftStorageKey,
+  endAction,
+  messageInput,
+  sessionViews,
+  visitSession,
+} from './session-view';
+import type { SessionView } from './session-view';
+import { forgetReadings, readingFor, requestPaneFocus, boardFilters, saveBoardFilters } from './pane-state';
+import { viewReady } from './pane-target';
+import type { PaneOrigin } from './actions';
 import { rpc, RpcError } from './rpc';
 import { subscriptions } from './subscriptions';
 import { bindActions } from './actions';
@@ -17,15 +29,21 @@ import {
   unread,
   readPreference,
   writePreference,
+  openedSessionId,
+  previewSessionId,
+  sessionWatched,
+  boardPreview,
+  interactionLocked,
+  paneShows,
   persistSubmission,
 } from './store';
 import { copyText } from './clipboard';
 import { inputOf } from './state';
 import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
-import type { Project, Models } from './protocol';
-import type { Change, Snapshot, BranchChange, Input } from './protocol';
-import { parseRoute, projectPath, sessionPath } from './navigation';
+import type { Project, Models, BranchChange, Input } from './protocol';
+import type { Change, Snapshot } from './protocol';
+import { parseRoute, projectPath, sessionPath, boardPath } from './navigation';
 import { notifyCompletion } from './notifications';
 
 type NavigationPort = {
@@ -53,10 +71,10 @@ export function initialize(navigation: NavigationPort): Controller {
     });
   }
   const dirty = new Set<{ publish: () => void }>();
-  function schedule(event: Change, currentSession: string | null) {
+  function schedule(event: Change) {
     switch (event.kind) {
       case 'message_upsert':
-        if (event.message.session_id === ui.session) {
+        if (sessionWatched(event.message.session_id)) {
           dirty.add(conversation);
           dirty.add(header);
         }
@@ -64,14 +82,14 @@ export function initialize(navigation: NavigationPort): Controller {
         dirty.add(agents);
         break;
       case 'branch':
-        if (event.branch.session_id === ui.session) {
+        if (sessionWatched(event.branch.session_id)) {
           dirty.add(conversation);
           dirty.add(header);
         }
         break;
       case 'session_deleted':
         dirty.add(projects);
-        if (event.session_id === currentSession) {
+        if (event.session_id === openedSessionId() || event.session_id === previewSessionId()) {
           dirty.add(header);
           dirty.add(conversation);
         }
@@ -82,7 +100,7 @@ export function initialize(navigation: NavigationPort): Controller {
         dirty.add(projects);
         dirty.add(agents);
         dirty.add(messages);
-        if (event.view.id === ui.session) {
+        if (sessionWatched(event.view.id)) {
           dirty.add(header);
           dirty.add(conversation);
         }
@@ -97,8 +115,8 @@ export function initialize(navigation: NavigationPort): Controller {
     }
     schedulePublish();
   }
-  function schedulePublish(...channels: { publish: () => void }[]) {
-    for (const channel of channels) dirty.add(channel);
+  function schedulePublish(...selected: { publish: () => void }[]) {
+    for (const channel of selected) dirty.add(channel);
     if (frame !== null || !dirty.size) return;
     frame = requestAnimationFrame(() => {
       frame = null;
@@ -128,15 +146,20 @@ export function initialize(navigation: NavigationPort): Controller {
     subscriptions.forgetSession(id);
     unread.delete(id);
     sessionViews.delete(id);
+    forgetReadings(id);
     for (const key of ['draft', 'uncertain', 'copy', 'branch']) writePreference(`ash.${key}.${id}`, null);
-    if (ui.session === id) {
-      ui.current = null;
-      setPath('/', true);
+    if (openedSessionId() === id) {
+      ui.opened = null;
+      if (ui.surface.kind !== 'board') setPath('/', true);
       writePreference('ash.last-session', null);
+    }
+    const preview = boardPreview();
+    if (preview.kind !== 'closed' && preview.id === id) {
+      ui.surface = { kind: 'board', preview: { kind: 'missing', id } };
+      publish(header, conversation);
     }
   }
   function change(event: Change) {
-    const currentSession = ui.session;
     if (event.kind === 'project') {
       projectRegistry.set(event.project.id, event.project);
       if (!projectSubscriptions.has(event.project.id)) void watchProject(event.project.id).catch(report);
@@ -149,28 +172,29 @@ export function initialize(navigation: NavigationPort): Controller {
     facts.apply(event);
     if (event.kind === 'session_deleted') forgetSession(event.session_id);
     confirmInput();
-    schedule(event, currentSession);
+    schedule(event);
   }
   const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
   function confirmInput() {
-    const pending = ui.local.uncertain;
-    if (!pending || pending.session !== ui.session) return;
-    const message = facts.messages.get(pending.id);
-    if (
-      !message ||
-      message.session_id !== pending.session ||
-      message.role !== 'user' ||
-      message.source ||
-      JSON.stringify(inputOf(message)) !== JSON.stringify(pending.input)
-    )
-      return;
-    writePreference(`ash.uncertain.${pending.session}`, null);
-    ui.local.uncertain = null;
-    if (ui.local.message === pending.text) {
-      ui.local.message = '';
-      ui.local.attachments = [];
-      saveDraft();
-      resizeComposer();
+    for (const view of sessionViews.values()) {
+      const pending = view.uncertain;
+      if (!pending || pending.session !== view.id) continue;
+      const message = facts.messages.get(pending.id);
+      if (
+        !message ||
+        message.session_id !== pending.session ||
+        message.role !== 'user' ||
+        message.source ||
+        JSON.stringify(inputOf(message)) !== JSON.stringify(pending.input)
+      )
+        continue;
+      writePreference(`ash.uncertain.${pending.session}`, null);
+      view.uncertain = null;
+      if (view.message === pending.text) {
+        view.message = '';
+        view.attachments = [];
+        saveDraft(view);
+      }
     }
   }
   subscriptions.install = install;
@@ -183,23 +207,6 @@ export function initialize(navigation: NavigationPort): Controller {
     }
     await observation.ready;
   }
-  const selectedSession = createMemo(() => {
-    header.version();
-    return ui.session;
-  });
-  createEffect(() => {
-    const id = selectedSession();
-    if (!id) return;
-    const observation = subscriptions.retain({ kind: 'session', session_id: id });
-    let disposed = false;
-    void observation.ready.catch((error) => {
-      if (!disposed) report(error);
-    });
-    onCleanup(() => {
-      disposed = true;
-      observation.release();
-    });
-  });
   async function waitForSession(id: string) {
     const observation = subscriptions.retain({ kind: 'session', session_id: id });
     try {
@@ -208,48 +215,47 @@ export function initialize(navigation: NavigationPort): Controller {
       observation.release();
     }
   }
-  const draftKey = (view = ui.current) => `ash.draft.${view ? (view.draft ? view.projectId : view.id) : ''}`;
-  function restoreDraft() {
-    const saved = readPreference(draftKey()) || '';
+  function restoreDraft(view: SessionView) {
+    const saved = readPreference(draftStorageKey(view)) || '';
     try {
       const draft = JSON.parse(saved);
-      ui.local.message = draft.text || '';
-      ui.local.attachments = draft.attachments || [];
+      view.message = draft.text || '';
+      view.attachments = draft.attachments || [];
     } catch {
-      ui.local.message = '';
-      ui.local.attachments = [];
+      view.message = '';
+      view.attachments = [];
     }
+    const sessionId = view.draft ? '' : view.id;
     try {
-      ui.local.uncertain = JSON.parse(readPreference(`ash.uncertain.${ui.session ?? ''}`) || 'null');
-      ui.local.pendingCopy = JSON.parse(readPreference(`ash.copy.${ui.session ?? ''}`) || 'null');
-      ui.local.pendingBranch = JSON.parse(readPreference(`ash.branch.${ui.session ?? ''}`) || 'null');
-      if (ui.local.uncertain && !ui.local.message && !ui.local.attachments.length) {
-        const restored = composerFromInput(ui.local.uncertain.input);
-        ui.local.message = restored.message;
-        ui.local.attachments = restored.attachments;
+      view.uncertain = JSON.parse(readPreference(`ash.uncertain.${sessionId}`) || 'null');
+      view.pendingCopy = JSON.parse(readPreference(`ash.copy.${sessionId}`) || 'null');
+      view.pendingBranch = JSON.parse(readPreference(`ash.branch.${sessionId}`) || 'null');
+      if (view.uncertain && !view.message && !view.attachments.length) {
+        const restored = composerFromInput(view.uncertain.input);
+        view.message = restored.message;
+        view.attachments = restored.attachments;
       }
     } catch {
-      ui.local.uncertain = null;
-      ui.local.pendingCopy = null;
-      ui.local.pendingBranch = null;
+      view.uncertain = null;
+      view.pendingCopy = null;
+      view.pendingBranch = null;
     }
-    resizeComposer();
   }
-  function saveDraft(view = ui.current) {
+  function saveDraft(view: SessionView | null) {
     if (!view) return;
     writePreference(
-      draftKey(view),
+      draftStorageKey(view),
       view.message || view.attachments.length
         ? JSON.stringify({ text: view.message, attachments: view.attachments })
         : null,
     );
   }
   function selectView(project: Project, id: string, draft = false) {
-    saveDraft();
+    saveDraft(ui.opened);
+    ui.surface = { kind: 'session' };
     const cached = sessionViews.has(id);
-    ui.current = visitSession(id, project, draft);
-    if (!cached) restoreDraft();
-    else resizeComposer();
+    ui.opened = visitSession(id, project, draft);
+    if (!cached) restoreDraft(ui.opened);
     unread.delete(id);
     setNotice('');
     publish(header, projects, conversation);
@@ -262,9 +268,10 @@ export function initialize(navigation: NavigationPort): Controller {
   }
 
   function clearView() {
-    if (!ui.current) return;
-    saveDraft();
-    ui.current = null;
+    if (!ui.opened && ui.surface.kind === 'session') return;
+    saveDraft(ui.opened);
+    ui.surface = { kind: 'session' };
+    ui.opened = null;
     publish(header, projects, conversation);
   }
 
@@ -281,7 +288,8 @@ export function initialize(navigation: NavigationPort): Controller {
     setPath(projectPath(project.id), replace);
     writePreference('ash.last-project', project.id);
     writePreference('ash.last-session', null);
-    document.getElementById('message-input')?.focus();
+    requestPaneFocus('primary', id);
+    header.publish();
   }
 
   function resolveRoute(path: string, initial = false) {
@@ -296,7 +304,7 @@ export function initialize(navigation: NavigationPort): Controller {
             openSession(project, session.id, true);
             return;
           }
-          const draftProject = ui.projects.find((p) => p.id === readPreference('ash.last-project'));
+          const draftProject = ui.projects.find((item) => item.id === readPreference('ash.last-project'));
           if (draftProject) {
             openDraft(draftProject, true);
             return;
@@ -313,7 +321,9 @@ export function initialize(navigation: NavigationPort): Controller {
           clearView();
           return;
         }
-        if (!ui.draft || ui.project?.id !== project.id) openDraft(project, true);
+        ui.surface = { kind: 'session' };
+        if (!ui.opened?.draft || ui.opened.projectId !== project.id) openDraft(project, true);
+        else publish(header);
         return;
       }
       case 'session': {
@@ -325,18 +335,38 @@ export function initialize(navigation: NavigationPort): Controller {
           clearView();
           return;
         }
-        if (ui.session !== session.id || ui.project?.id !== project.id) selectView(project, session.id);
+        ui.surface = { kind: 'session' };
+        if (openedSessionId() !== session.id || ui.opened?.projectId !== project.id)
+          selectView(project, session.id);
+        else publish(header, projects);
         return;
       }
       case 'unknown':
         setNotice('页面地址无效。');
         setPath('/', true);
         clearView();
+        return;
+      case 'board': {
+        const previewId = route.previewId;
+        ui.surface = {
+          kind: 'board',
+          preview: !previewId
+            ? { kind: 'closed' }
+            : hydrated && !facts.sessions.has(previewId)
+              ? { kind: 'missing', id: previewId }
+              : { kind: 'session', id: previewId },
+        };
+        writePreference('ash.last-board', boardPath(previewId));
+        publish(header, projects, conversation);
+        closeContextMenu(false);
+        closeDrawer(false);
+        return;
+      }
     }
   }
 
   function navigate(project: Project, id: string) {
-    if (ui.project?.id === project.id && ui.session === id) {
+    if (ui.surface.kind === 'session' && ui.opened?.projectId === project.id && openedSessionId() === id) {
       closeDrawer(false);
       return;
     }
@@ -350,130 +380,17 @@ export function initialize(navigation: NavigationPort): Controller {
     ui.models = models;
     header.publish();
   }
-  async function selectModel(model: string) {
-    const owner = ui.current;
-    const local = ui.local;
-    if (local.modelBusy || ui.view?.active_message_id) return;
-    local.modelBusy = true;
-    header.publish();
-    try {
-      if (ui.view)
-        await rpc.call('session/setModel', {
-          session_id: ui.view.id,
-          model,
-          expected_revision: ui.view.revision,
-        });
-      else await rpc.call('model/setDefault', { model });
-      await loadModels();
-    } catch (error) {
-      if (ui.current === owner) report(error);
-    } finally {
-      local.modelBusy = false;
-      header.publish();
-    }
+  function beginNavigation(busy: NonNullable<typeof ui.busy>) {
+    if (interactionLocked()) return false;
+    ui.busy = busy;
+    return true;
   }
-  async function submit(event: SubmitEvent) {
-    const owner = ui.current;
-    const local = ui.local;
-    event.preventDefault();
-    if (
-      local.sending ||
-      !ui.ready ||
-      !ui.project ||
-      (!local.uncertain && !local.message.trim() && !local.attachments.length)
-    )
-      return;
-    const text = local.uncertain?.text ?? local.message,
-      input: Input = local.uncertain?.input ?? messageInput(local.message, local.attachments),
-      sourceDraftKey = draftKey(),
-      savedDraft = readPreference(sourceDraftKey),
-      project = ui.project;
-    let sessionId = ui.session,
-      messageId: string | null = null;
-    local.sending = true;
-    header.publish();
-    try {
-      if (!sessionId) {
-        sessionId = ui.current!.id;
-        writePreference(`ash.draft-id.${project.id}`, sessionId);
-        await rpc.call('session/create', {
-          session_id: sessionId,
-          project_id: project.id,
-          model: ui.models?.current ?? null,
-        });
-        owner!.draft = false;
-        writePreference(`ash.draft.${sessionId}`, JSON.stringify({ text, attachments: local.attachments }));
-        if (ui.current !== owner) return;
-        header.publish();
-        await waitForSession(sessionId);
-        if (ui.current !== owner) return;
-        writePreference('ash.last-session', JSON.stringify({ project: project.id, id: sessionId }));
-        setPath(sessionPath(sessionId), true);
-      }
-      const uncertain = local.uncertain;
-      messageId = uncertain?.session === sessionId && uncertain.text === text ? uncertain.id : newId();
-      const branch = uncertain?.branch ?? facts.sessions.get(sessionId)?.selected_branch_id;
-      if (!branch) throw new Error('分支尚未就绪，请刷新后重试。');
-      const submission = { id: messageId, session: sessionId, branch, text, input };
-      persistSubmission(`ash.uncertain.${sessionId}`, submission);
-      local.uncertain = submission;
-      await rpc.call('session/send', {
-        branch_id: branch,
-        message_id: messageId,
-        input,
-      });
-      writePreference(`ash.uncertain.${sessionId}`, null);
-      if (readPreference(sourceDraftKey) === savedDraft) writePreference(sourceDraftKey, null);
-      writePreference(`ash.draft-id.${project.id}`, null);
-      local.uncertain = null;
-      if (local.message === text) {
-        local.message = '';
-        local.attachments = [];
-        saveDraft(owner);
-        if (ui.current === owner) resizeComposer();
-      }
-    } catch (error) {
-      if (messageId && sessionId && error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
-        writePreference(`ash.uncertain.${sessionId}`, null);
-        local.uncertain = null;
-      }
-      if (ui.current === owner) report(error);
-    } finally {
-      local.sending = false;
-      publish(header);
-    }
+
+  function endNavigation(ticket: object) {
+    if (ui.busy?.ticket === ticket) ui.busy = null;
   }
-  async function duplicateSession(source: string) {
-    const owner = ui.current;
-    const local = ui.local;
-    if (local.actionBusy) return;
-    const key = `ash.copy.${source}`;
-    local.actionBusy = 'copy';
-    header.publish();
-    try {
-      const request = JSON.parse(readPreference(key) || 'null') ?? {
-        source_session_id: source,
-        session_id: newId(),
-      };
-      persistSubmission(key, request);
-      if (ui.session === source) local.pendingCopy = request;
-      await rpc.call('session/copy', request);
-      writePreference(key, null);
-      if (local.pendingCopy?.source_session_id === source) local.pendingCopy = null;
-      const project = ui.projects.find((p) => p.id === facts.sessions.get(source)?.project_id);
-      if (project && ui.current === owner) {
-        await waitForSession(request.session_id);
-        if (ui.current === owner) navigate(project, request.session_id);
-      }
-    } catch (error) {
-      if (ui.current === owner) report(error);
-    } finally {
-      local.actionBusy = null;
-      publish(header, conversation);
-    }
-  }
-  function restoreInput(input: Input, view = ui.current) {
-    if (!view) return;
+
+  function restoreComposer(view: SessionView, input: Input, paneId: string) {
     const restored = composerFromInput(input);
     view.message = view.message.trim()
       ? restored.message
@@ -482,22 +399,153 @@ export function initialize(navigation: NavigationPort): Controller {
       : restored.message;
     view.attachments = [...restored.attachments, ...view.attachments];
     saveDraft(view);
-    if (ui.current !== view) return;
-    resizeComposer();
+    if (!paneShows(paneId, view.id)) return;
+    requestPaneFocus(paneId, view.id, true);
     header.publish();
-    requestAnimationFrame(() => {
-      const field = document.querySelector<HTMLTextAreaElement>('#message-input');
-      field?.focus();
-      field?.setSelectionRange(field.value.length, field.value.length);
-    });
   }
-  async function branch(action: 'fork' | 'edit' | 'regenerate' | 'select', target: string) {
-    const owner = ui.current;
-    const local = ui.local;
-    const session = ui.view;
-    if (!session || local.actionBusy) return;
+
+  async function selectModel(model: string, origin: PaneOrigin) {
+    const owner = origin.view;
+    if (owner.inflight.model) return;
+    const session = owner.draft ? null : facts.sessions.get(owner.id);
+    if (session?.active_message_id) return;
+    const ticket = {};
+    const sessionId = session?.id;
+    const revision = session?.revision;
+    owner.inflight.model = ticket;
+    header.publish();
+    try {
+      if (sessionId && revision)
+        await rpc.call('session/setModel', {
+          session_id: sessionId,
+          model,
+          expected_revision: revision,
+        });
+      else if (owner.draft) await rpc.call('model/setDefault', { model });
+      if (owner.inflight.model !== ticket) return;
+      await loadModels();
+    } catch (error) {
+      if (owner.inflight.model === ticket && paneShows(origin.paneId, origin.view.id)) report(error);
+    } finally {
+      if (owner.inflight.model === ticket) owner.inflight.model = null;
+      header.publish();
+    }
+  }
+
+  async function submit(event: SubmitEvent, origin: PaneOrigin) {
+    const owner = origin.view;
+    event.preventDefault();
+    const project = projectRegistry.get(owner.projectId);
+    if (
+      owner.inflight.send ||
+      !viewReady(owner) ||
+      !project ||
+      (!owner.uncertain && !owner.message.trim() && !owner.attachments.length)
+    )
+      return;
+    const text = owner.uncertain?.text ?? owner.message;
+    const input: Input = owner.uncertain?.input ?? messageInput(owner.message, owner.attachments);
+    const sourceDraftKey = draftStorageKey(owner);
+    const savedDraft = readPreference(sourceDraftKey);
+    let sessionId = owner.draft ? null : owner.id;
+    let messageId: string | null = null;
+    const ticket = {};
+    owner.inflight.send = ticket;
+    header.publish();
+    try {
+      if (!sessionId) {
+        sessionId = owner.id;
+        writePreference(`ash.draft-id.${project.id}`, sessionId);
+        await rpc.call('session/create', {
+          session_id: sessionId,
+          project_id: project.id,
+          model: ui.models?.current ?? null,
+        });
+        owner.draft = false;
+        writePreference(`ash.draft.${sessionId}`, JSON.stringify({ text, attachments: owner.attachments }));
+        if (!paneShows(origin.paneId, origin.view.id)) return;
+        header.publish();
+        await waitForSession(sessionId);
+        if (!paneShows(origin.paneId, origin.view.id)) return;
+        writePreference('ash.last-session', JSON.stringify({ project: project.id, id: sessionId }));
+        if (ui.surface.kind !== 'board') setPath(sessionPath(sessionId), true);
+      }
+      const uncertain = owner.uncertain;
+      messageId = uncertain?.session === sessionId && uncertain.text === text ? uncertain.id : newId();
+      const branch = uncertain?.branch ?? facts.sessions.get(sessionId)?.selected_branch_id;
+      if (!branch) throw new Error('分支尚未就绪，请刷新后重试。');
+      const submission = { id: messageId, session: sessionId, branch, text, input };
+      persistSubmission(`ash.uncertain.${sessionId}`, submission);
+      owner.uncertain = submission;
+      await rpc.call('session/send', {
+        branch_id: branch,
+        message_id: messageId,
+        input,
+      });
+      writePreference(`ash.uncertain.${sessionId}`, null);
+      if (readPreference(sourceDraftKey) === savedDraft) writePreference(sourceDraftKey, null);
+      writePreference(`ash.draft-id.${project.id}`, null);
+      owner.uncertain = null;
+      if (owner.message === text) {
+        owner.message = '';
+        owner.attachments = [];
+        saveDraft(owner);
+      }
+    } catch (error) {
+      if (messageId && sessionId && error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
+        writePreference(`ash.uncertain.${sessionId}`, null);
+        owner.uncertain = null;
+      }
+      if (paneShows(origin.paneId, origin.view.id)) report(error);
+    } finally {
+      if (owner.inflight.send === ticket) owner.inflight.send = null;
+      publish(header);
+    }
+  }
+
+  async function duplicateSession(source: string) {
+    const opened = ui.opened;
+    const ticket = {};
+    if (!beginNavigation({ kind: 'copy', sourceId: source, ticket })) return;
+    const key = `ash.copy.${source}`;
+    header.publish();
+    try {
+      const request = JSON.parse(readPreference(key) || 'null') ?? {
+        source_session_id: source,
+        session_id: newId(),
+      };
+      persistSubmission(key, request);
+      const sourceView = opened && !opened.draft && opened.id === source ? opened : null;
+      if (sourceView) sourceView.pendingCopy = request;
+      await rpc.call('session/copy', request);
+      writePreference(key, null);
+      if (sourceView?.pendingCopy?.source_session_id === source) sourceView.pendingCopy = null;
+      const project = ui.projects.find((item) => item.id === facts.sessions.get(source)?.project_id);
+      if (project && ui.opened === opened) {
+        await waitForSession(request.session_id);
+        if (ui.opened === opened) navigate(project, request.session_id);
+      }
+    } catch (error) {
+      if (ui.opened === opened) report(error);
+    } finally {
+      endNavigation(ticket);
+      publish(header, conversation);
+    }
+  }
+
+  async function branch(
+    action: 'fork' | 'edit' | 'regenerate' | 'select',
+    target: string,
+    origin: PaneOrigin,
+  ) {
+    const owner = origin.view;
+    const session = owner.draft ? undefined : facts.sessions.get(owner.id);
+    if (!session || owner.inflight.action) return;
     const key = `ash.branch.${session.id}`;
-    local.actionBusy = action;
+    const revision = session.revision;
+    const sessionId = session.id;
+    const ticket = beginAction(owner, action);
+    if (!ticket) return;
     header.publish();
     try {
       const saved = JSON.parse(readPreference(key) || 'null');
@@ -507,9 +555,9 @@ export function initialize(navigation: NavigationPort): Controller {
         action,
         target,
         params: {
-          session_id: session.id,
+          session_id: sessionId,
           branch_id: action === 'select' ? target : newId(),
-          expected_revision: session.revision,
+          expected_revision: revision,
           ...(action === 'fork'
             ? { after_message_id: target }
             : action === 'edit'
@@ -520,36 +568,33 @@ export function initialize(navigation: NavigationPort): Controller {
         },
       };
       persistSubmission(key, request);
-      local.pendingBranch = request;
+      owner.pendingBranch = request;
       const result = await rpc.call<BranchChange>(
         action === 'select' ? 'branch/select' : `session/${action}`,
         request.params,
       );
-      if (ui.session === session.id) {
-        // The subscription may already have delivered a newer update for this branch.
-        if (ui.view?.selected_branch_id !== request.params.branch_id) install(result.snapshot);
-        local.following = true;
-      }
-      if (result.draft) restoreInput(result.draft, owner);
+      install(result.snapshot);
+      if (paneShows(origin.paneId, origin.view.id)) readingFor(origin.paneId, sessionId).following = true;
+      if (result.draft) restoreComposer(owner, result.draft, origin.paneId);
       writePreference(key, null);
-      local.pendingBranch = null;
+      owner.pendingBranch = null;
     } catch (error) {
       if (error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
         writePreference(key, null);
-        local.pendingBranch = null;
+        owner.pendingBranch = null;
       }
-      if (ui.current === owner) report(error);
+      if (paneShows(origin.paneId, origin.view.id)) report(error);
     } finally {
-      local.actionBusy = null;
+      endAction(owner, ticket);
       publish(header, conversation);
     }
   }
+
   async function setSessionMark(id: string, mark: 'archived', value: boolean) {
-    const owner = ui.current;
-    const local = ui.local;
+    const opened = ui.opened;
     const view = facts.sessions.get(id);
-    if (!view || local.actionBusy) return;
-    local.actionBusy = `archive:${id}`;
+    const ticket = {};
+    if (!view || !beginNavigation({ kind: 'archive', sessionId: id, ticket })) return;
     schedulePublish(header, projects);
     try {
       await rpc.call('session/setMark', { session_id: id, mark, value, expected_revision: view.revision });
@@ -557,70 +602,76 @@ export function initialize(navigation: NavigationPort): Controller {
       if (!value && project?.archived)
         await rpc.call('project/create', { directory: project.directory, name: project.name });
     } catch (error) {
-      if (ui.current === owner) report(error);
+      if (ui.opened === opened) report(error);
     } finally {
-      local.actionBusy = null;
+      endNavigation(ticket);
       schedulePublish(header, projects);
     }
   }
+
   async function deleteSession(id: string) {
-    const owner = ui.current;
-    const local = ui.local;
+    const opened = ui.opened;
     const view = facts.sessions.get(id);
     if (
       !view ||
-      local.actionBusy ||
+      interactionLocked() ||
       !window.confirm(`永久删除“${view.title || '新会话'}”？会话及其子 Agent 的记录将被删除，无法恢复。`)
     )
       return;
-    local.actionBusy = `delete:${id}`;
+    const ticket = {};
+    if (!beginNavigation({ kind: 'delete', sessionId: id, ticket })) return;
     schedulePublish(header, projects);
     try {
       await rpc.call('session/delete', { session_id: id, expected_revision: view.revision });
     } catch (error) {
-      if (ui.current === owner) report(error);
+      if (ui.opened === opened) report(error);
     } finally {
-      local.actionBusy = null;
+      endNavigation(ticket);
       schedulePublish(header, projects);
     }
   }
-  async function sessionAction(action: 'cancel' | 'compact') {
-    const owner = ui.current;
-    const local = ui.local;
-    const session = ui.view;
-    if (!session || (local.actionBusy && (action !== 'cancel' || local.actionBusy === 'cancel'))) return;
-    local.actionBusy = action;
+
+  async function sessionAction(action: 'cancel' | 'compact', origin: PaneOrigin) {
+    const owner = origin.view;
+    const session = owner.draft ? undefined : facts.sessions.get(owner.id);
+    if (!session) return;
+    if (owner.inflight.action && (action !== 'cancel' || owner.inflight.action.kind === 'cancel')) return;
+    const sessionId = session.id;
+    const revision = session.revision;
+    const active = session.active_message_id;
+    const ticket = beginAction(owner, action, action === 'cancel');
+    if (!ticket) return;
     header.publish();
     try {
       if (action === 'cancel') {
-        const active = session.active_message_id;
-        if (active) {
-          await rpc.call('session/cancel', { session_id: session.id, message_id: active });
-        }
+        if (active) await rpc.call('session/cancel', { session_id: sessionId, message_id: active });
       } else {
-        await rpc.call('session/compact', { session_id: session.id, expected_revision: session.revision });
+        await rpc.call('session/compact', { session_id: sessionId, expected_revision: revision });
       }
     } catch (error) {
-      if (ui.current === owner) report(error);
+      if (paneShows(origin.paneId, origin.view.id)) report(error);
     } finally {
-      if (local.actionBusy === action) local.actionBusy = null;
+      endAction(owner, ticket);
       schedulePublish(header);
     }
   }
-  function resizeComposer() {
-    requestAnimationFrame(() => {
-      const input = document.querySelector<HTMLTextAreaElement>('#message-input');
-      if (input) {
-        input.style.height = 'auto';
-        input.style.height = `${input.scrollHeight}px`;
-      }
-    });
-  }
-  function returnToBottom() {
-    ui.local.following = true;
-    const container = document.getElementById('conversation');
-    if (container) container.scrollTop = container.scrollHeight;
-    document.getElementById('scroll-bottom')?.classList.add('hidden');
+
+  async function rootAction(action: 'stop' | 'resume', origin: PaneOrigin) {
+    const owner = origin.view;
+    const session = owner.draft ? undefined : facts.sessions.get(owner.id);
+    if (!session) return;
+    const rootId = session.root_id;
+    const ticket = beginAction(owner, action);
+    if (!ticket) return;
+    header.publish();
+    try {
+      await rpc.call(action === 'stop' ? 'session/stop' : 'session/resume', { root_id: rootId });
+    } catch (error) {
+      if (owner.inflight.action?.ticket === ticket && paneShows(origin.paneId, origin.view.id)) report(error);
+    } finally {
+      endAction(owner, ticket);
+      schedulePublish(header);
+    }
   }
   let globalObservation: ReturnType<typeof subscriptions.retain> | null = null;
   async function start() {
@@ -669,7 +720,7 @@ export function initialize(navigation: NavigationPort): Controller {
     recover();
   };
   const visibility = () => {
-    if (document.hidden) saveDraft();
+    if (document.hidden) saveDraft(ui.opened);
     else if (!rpc.connected) {
       attempts = 0;
       void start();
@@ -686,12 +737,12 @@ export function initialize(navigation: NavigationPort): Controller {
   bindActions({
     duplicateSession,
     branch,
-    confirmBranch: async () => {
-      const pending = ui.local.pendingBranch;
-      if (pending) await branch(pending.action, pending.target);
+    confirmBranch: async (origin) => {
+      const pending = origin.view.pendingBranch;
+      if (pending) await branch(pending.action, pending.target, origin);
     },
-    confirmCopy: async () => {
-      const pending = ui.local.pendingCopy;
+    confirmCopy: async (origin) => {
+      const pending = origin.view.pendingCopy;
       if (pending) await duplicateSession(pending.source_session_id);
     },
     renameSession: async (id, title) => {
@@ -718,10 +769,10 @@ export function initialize(navigation: NavigationPort): Controller {
       openDraft(project);
     },
     removeProject: (directory) => {
-      const project = ui.projects.find((p) => p.directory === directory);
+      const project = ui.projects.find((item) => item.directory === directory);
       if (!project) return;
       void rpc.call('project/remove', { project_id: project.id }).catch(report);
-      if (ui.project?.id === project.id) {
+      if (ui.opened?.projectId === project.id) {
         clearView();
         setPath('/', true);
       }
@@ -730,27 +781,56 @@ export function initialize(navigation: NavigationPort): Controller {
       attempts = 0;
       await start();
     },
-    inputChanged: () => {
-      saveDraft();
-      resizeComposer();
+    inputChanged: (view) => {
+      saveDraft(view);
       header.publish();
     },
-    jumpToMessage: (id) => {
-      ui.local.following = false;
-      if (ui.session && !document.getElementById(`message-${id}`)) {
-        ui.local.historyStart = id;
-        conversation.publish();
-      }
-      document
-        .getElementById(`message-${id}`)
-        ?.querySelector('.conversation-step')
-        ?.scrollIntoView({ block: 'center' });
+    jumpToMessage: (id, origin) => {
+      const reading = readingFor(origin.paneId, origin.view.id);
+      reading.following = false;
+      reading.jumpTo = id;
+      conversation.publish();
     },
-    returnToBottom,
-    pauseTailFollow: () => {
-      ui.local.following = false;
-      ui.local.tailHoldUntil = performance.now() + 1000;
+    showBoard: () => {
+      const saved = readPreference('ash.last-board');
+      setPath(saved && parseRoute(saved).kind === 'board' ? saved : boardPath());
     },
+    showSessions: () => {
+      const saved = JSON.parse(readPreference('ash.last-session') || 'null');
+      const session = saved?.id
+        ? facts.sessions.get(saved.id)
+        : ui.opened && !ui.opened.draft
+          ? facts.sessions.get(ui.opened.id)
+          : undefined;
+      if (session) setPath(sessionPath(session.id));
+      else if (ui.opened?.draft) setPath(projectPath(ui.opened.projectId));
+      else setPath('/');
+    },
+    previewSession: (id) => {
+      ui.surface = { kind: 'board', preview: { kind: 'session', id } };
+      setPath(boardPath(id));
+      writePreference('ash.last-board', boardPath(id));
+    },
+    openPreviewed: () => {
+      const preview = boardPreview();
+      if (preview.kind !== 'session') return;
+      const session = facts.sessions.get(preview.id);
+      const project = session && projectRegistry.get(session.project_id);
+      if (!session || !project) return;
+      openSession(project, session.id);
+    },
+    closePreview: () => {
+      ui.surface = { kind: 'board', preview: { kind: 'closed' } };
+      setPath(boardPath());
+      writePreference('ash.last-board', boardPath());
+      publish(header, conversation);
+    },
+    filterBoard: (patch) => {
+      const next = { ...boardFilters(), ...patch };
+      saveBoardFilters(next);
+      publish(header, projects);
+    },
+    rootAction,
   });
   void start();
   return {
@@ -759,7 +839,7 @@ export function initialize(navigation: NavigationPort): Controller {
     },
     dispose: () => {
       disposed = true;
-      saveDraft();
+      saveDraft(ui.opened);
       if (reconnect) clearTimeout(reconnect);
       if (frame !== null) cancelAnimationFrame(frame);
       globalObservation?.release();
@@ -771,11 +851,14 @@ export function initialize(navigation: NavigationPort): Controller {
     },
   };
 }
-export async function mutateSession(method: string, params: object = {}): Promise<boolean> {
-  const view = ui.view;
-  if (!view) return false;
+
+export async function mutateSession(
+  method: string,
+  sessionId: string,
+  params: object = {},
+): Promise<boolean> {
   try {
-    await rpc.call(method, { session_id: view.id, ...params });
+    await rpc.call(method, { session_id: sessionId, ...params });
     return true;
   } catch (error) {
     setNotice(error instanceof Error ? error.message : String(error));

@@ -4,51 +4,66 @@ import { collapsed, toggleSide } from '../layout';
 import { ModelSelect } from './model-select';
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
-import { createMemo, createSignal, For, Show } from 'solid-js';
-import { conversation, facts, header, ui, projectName } from '../store';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { conversation, facts, header, interactionLocked, projectName } from '../store';
+import { usePane } from '../session-context';
+import { projectOf, sessionIdOf, sessionOf, targetReady, viewOf, viewReady } from '../pane-target';
+import { readingFor } from '../pane-state';
 import { inputText, inputOf } from '../state';
 import { mutateSession } from '../controller';
 import { Icon, Spinner } from './icon';
-import { setNotice } from '../overlays';
+import { bindPrimaryInput, setNotice } from '../overlays';
 import { createMediaQuery } from '../media';
 
-export function ConversationHeader() {
+export function ConversationHeader(props: { shell?: boolean }) {
+  const pane = usePane();
   const mobile = createMediaQuery('(max-width: 700px)');
   const narrow = createMediaQuery('(max-width: 1050px)');
+  const shell = () => props.shell !== false;
   const state = createMemo(() => {
     header.version();
+    const target = pane.target();
+    const session = sessionIdOf(target);
+    const view = viewOf(target);
     return {
-      project: ui.project,
-      title: ui.view?.title || '新会话',
-      active: !!ui.current,
-      session: ui.session,
-      selected: ui.view?.selected_branch_id,
-      busy: !!ui.local.actionBusy || !!ui.local.pendingBranch || !ui.ready,
-      branches: [...facts.branches.values()].filter((b) => b.session_id === ui.session),
+      project: projectOf(target),
+      title: sessionOf(target)?.title || '新会话',
+      active: !!view,
+      session,
+      selected: sessionOf(target)?.selected_branch_id,
+      busy: interactionLocked(view) || !!view?.pendingBranch || !targetReady(target),
+      branches: [...facts.branches.values()].filter((branch) => branch.session_id === session),
+      origin: view ? { paneId: pane.paneId, view } : null,
     };
   });
   return (
     <header class="conversation-header">
-      <Button
-        id="toggle-projects"
-        onClick={() => toggleSide('left')}
-        class="icon-button mobile-toggle"
-        classList={{ 'collapsed-toggle': collapsed().left }}
-        aria-label="项目与会话"
-        aria-expanded={drawer() === 'projects' || (!mobile() && !collapsed().left)}
-        title="项目与会话"
-        type="button"
-      >
-        <Icon name="menu" />
-      </Button>
+      <Show when={shell()}>
+        <Button
+          id="toggle-projects"
+          onClick={() => toggleSide('left')}
+          class="icon-button mobile-toggle"
+          classList={{ 'collapsed-toggle': collapsed().left }}
+          aria-label="项目与会话"
+          aria-expanded={drawer() === 'projects' || (!mobile() && !collapsed().left)}
+          title="项目与会话"
+          type="button"
+        >
+          <Icon name="menu" />
+        </Button>
+      </Show>
       <div class="conversation-heading">
-        <span id="session-project" class="header-project" title={state().project?.directory || ''}>
+        <span
+          id={pane.domId('session-project')}
+          class="header-project"
+          title={state().project?.directory || ''}
+        >
           {state().active && state().project ? projectName(state().project!) : ''}
         </span>
         <span class="header-separator" aria-hidden="true">
           /
         </span>
-        <h1 id="session-title" class="conversation-title" title={state().title}>
+        <h1 id={pane.domId('session-title')} class="conversation-title" title={state().title}>
           <Show when={state().active} fallback={<>工作区</>}>
             {state().title}
           </Show>
@@ -60,32 +75,39 @@ export function ConversationHeader() {
           aria-label="会话分支"
           value={state().selected}
           disabled={state().busy}
-          onChange={(event) => actions.branch('select', event.currentTarget.value)}
+          onChange={(event) => {
+            const origin = state().origin;
+            if (origin) actions.branch('select', event.currentTarget.value, origin);
+          }}
         >
           <For each={state().branches}>
             {(branch, index) => <option value={branch.id}>分支 {index() + 1}</option>}
           </For>
         </select>
       </Show>
-      <Button
-        id="toggle-agents"
-        onClick={() => toggleSide('right')}
-        class="icon-button workspace-toggle"
-        aria-label="工作区侧栏"
-        aria-expanded={drawer() === 'agents' || (!narrow() && !collapsed().right)}
-        title="工作区侧栏"
-        type="button"
-        disabled={!state().project}
-      >
-        <Icon name="panel" />
-      </Button>
+      <Show when={shell()}>
+        <Button
+          id="toggle-agents"
+          onClick={() => toggleSide('right')}
+          class="icon-button workspace-toggle"
+          aria-label="工作区侧栏"
+          aria-expanded={drawer() === 'agents' || (!narrow() && !collapsed().right)}
+          title="工作区侧栏"
+          type="button"
+          disabled={!state().project}
+        >
+          <Icon name="panel" />
+        </Button>
+      </Show>
     </header>
   );
 }
 function PendingInputs() {
+  const pane = usePane();
   const entries = createMemo(() => {
     conversation.version();
-    return ui.session ? facts.queued(ui.session).map((m) => m.id) : [];
+    const session = sessionIdOf(pane.target());
+    return session ? facts.queued(session).map((m) => m.id) : [];
   });
   return (
     <Show when={entries().length}>
@@ -105,13 +127,15 @@ function PendingInputs() {
               };
               const disabled = () => {
                 header.version();
-                return cancelling() || !ui.ready || !!facts.messages.get(id)?.source;
+                return cancelling() || !targetReady(pane.target()) || !!facts.messages.get(id)?.source;
               };
               const cancel = async () => {
                 if (disabled()) return;
+                const session = sessionIdOf(pane.target());
+                if (!session) return;
                 setCancelling(true);
                 try {
-                  await mutateSession('session/withdraw', { message_id: id });
+                  await mutateSession('session/withdraw', session, { message_id: id });
                 } finally {
                   setCancelling(false);
                 }
@@ -156,6 +180,11 @@ function readFile(file: File, mode: 'data' | 'text') {
   });
 }
 export function Composer() {
+  const pane = usePane();
+  const origin = () => {
+    const view = viewOf(pane.target());
+    return view ? { paneId: pane.paneId, view } : null;
+  };
   let fileInput: HTMLInputElement | undefined;
   let fileReads = Promise.resolve();
   const imageType = (file: File) => {
@@ -166,16 +195,18 @@ export function Composer() {
     ];
   };
   const addFiles = (files: File[]) => {
-    const owner = ui.current,
-      session = ui.session,
-      project = ui.project?.id;
+    const started = pane.target();
+    const owner = viewOf(started);
+    const session = sessionIdOf(started);
+    const project = projectOf(started)?.id;
     fileReads = fileReads.then(async () => {
-      if (!state().visible || state().uncertain || ui.local.sending || ui.current !== owner) return;
+      const current = viewOf(pane.target());
+      if (!owner || !state().visible || state().uncertain || owner.inflight.send || current !== owner) return;
       try {
         for (const file of files) {
           const used =
-            new TextEncoder().encode(ui.local.message).length +
-            ui.local.attachments.reduce(
+            new TextEncoder().encode(owner.message).length +
+            owner.attachments.reduce(
               (size, item) =>
                 size +
                 (item.kind === 'image'
@@ -195,36 +226,59 @@ export function Composer() {
             : { kind: 'file' as const, name: file.name, text: await readFile(file, 'text') };
           if (attachment.kind === 'file' && attachment.text.includes('\0'))
             throw new Error(`暂不支持二进制文件“${file.name}”。`);
+          const next = pane.target();
           if (
-            ui.session !== session ||
-            ui.project?.id !== project ||
-            ui.current !== owner ||
+            sessionIdOf(next) !== session ||
+            projectOf(next)?.id !== project ||
+            viewOf(next) !== owner ||
             !state().writable ||
             state().uncertain ||
-            ui.local.sending
+            owner.inflight.send
           )
             return;
-          ui.local.attachments = [...ui.local.attachments, attachment];
-          actions.inputChanged();
+          owner.attachments = [...owner.attachments, attachment];
+          actions.inputChanged(owner);
         }
       } catch (error) {
-        setNotice(error instanceof Error ? error.message : String(error));
+        if (viewOf(pane.target()) === owner)
+          setNotice(error instanceof Error ? error.message : String(error));
       }
     });
   };
 
+  const hidden = {
+    phase: 'idle' as const,
+    stop: false,
+    label: '发送消息',
+    writable: false,
+    working: false,
+    disabled: true,
+    visible: false,
+    uncertain: false,
+    message: '',
+    attachments: [],
+    sending: false,
+  };
   const state = createMemo(() => {
     header.version();
-    const phase = ui.view?.stopping ? 'cancelling' : ui.view?.active_message_id ? 'running' : 'idle',
-      hasInput = !!ui.local.message.trim() || !!ui.local.uncertain || !!ui.local.attachments.length;
-    const stopping = phase === 'cancelling' || ui.local.actionBusy === 'cancel';
-    const stop = stopping || (phase === 'running' && !hasInput && !ui.local.sending);
-    const writable = !ui.local.modelBusy && ui.ready && (ui.draft || (!!ui.view && !ui.view.stopping));
+    const target = pane.target();
+    const local = viewOf(target);
+    if (!local) return hidden;
+    const factsView = sessionOf(target);
+    const phase = factsView?.stopping ? 'cancelling' : factsView?.active_message_id ? 'running' : 'idle';
+    const hasInput = !!local.message.trim() || !!local.uncertain || !!local.attachments.length;
+    const cancelling = local.inflight.action?.kind === 'cancel';
+    const stopping = phase === 'cancelling' || cancelling;
+    const stop = stopping || (phase === 'running' && !hasInput && !local.inflight.send);
+    const writable =
+      !local.inflight.model &&
+      viewReady(local) &&
+      (target.kind === 'draft' || (!!factsView && !factsView.stopping));
     const label = stopping
       ? '正在停止'
-      : ui.local.sending
+      : local.inflight.send
         ? '正在发送消息'
-        : ui.local.uncertain
+        : local.uncertain
           ? '确认上次发送'
           : stop
             ? '停止执行'
@@ -236,15 +290,40 @@ export function Composer() {
       stop,
       label,
       writable,
-      working: stopping || ui.local.sending,
-      disabled:
-        !writable || ui.local.sending || stopping || (stop ? ui.local.actionBusy === 'cancel' : !hasInput),
-      visible: !!ui.current,
-      uncertain: !!ui.local.uncertain,
-      message: ui.local.message,
-      attachments: ui.local.attachments,
-      sending: ui.local.sending,
+      working: stopping || !!local.inflight.send,
+      disabled: !writable || !!local.inflight.send || stopping || (stop ? cancelling : !hasInput),
+      visible: true,
+      uncertain: !!local.uncertain,
+      message: local.message,
+      attachments: local.attachments,
+      sending: !!local.inflight.send,
     };
+  });
+  createEffect(() => {
+    state().message;
+    state().attachments.length;
+    const field = pane.refs.input;
+    if (!field) return;
+    requestAnimationFrame(() => {
+      if (pane.refs.input !== field) return;
+      field.style.height = 'auto';
+      field.style.height = `${field.scrollHeight}px`;
+    });
+  });
+  createEffect(() => {
+    const view = viewOf(pane.target());
+    if (!view) return;
+    const reading = readingFor(pane.paneId, view.id);
+    const focus = reading.focus;
+    if (!focus) return;
+    reading.focus = undefined;
+    const field = pane.refs.input;
+    field?.focus();
+    if (focus === 'end') field?.setSelectionRange(field.value.length, field.value.length);
+  });
+  onMount(() => {
+    if (pane.paneId !== 'primary' || !pane.refs.input) return;
+    onCleanup(bindPrimaryInput(pane.refs.input));
   });
   return (
     <>
@@ -264,10 +343,17 @@ export function Composer() {
           event.preventDefault();
           addFiles(Array.from(event.dataTransfer?.files ?? []));
         }}
-        onSubmit={(event) => actions.submit(event)}
+        onSubmit={(event) => {
+          const current = origin();
+          if (!current) {
+            event.preventDefault();
+            return;
+          }
+          actions.submit(event, current);
+        }}
         class="composer"
         classList={{ hidden: !state().visible }}
-        id="composer"
+        id={pane.domId('composer')}
         data-phase={state().phase}
         aria-busy={state().sending}
       >
@@ -275,21 +361,26 @@ export function Composer() {
           value={state().message}
           disabled={!state().visible || state().uncertain}
           onChange={(value) => {
-            ui.local.message = value;
-            actions.inputChanged();
+            const view = viewOf(pane.target());
+            if (!view) return;
+            view.message = value;
+            actions.inputChanged(view);
           }}
         >
-          <TextField.Label class="sr-only" for="message-input">
+          <TextField.Label class="sr-only" for={pane.domId('message-input')}>
             向 Ash 发送消息
           </TextField.Label>
           <TextField.TextArea
+            ref={(element) => {
+              pane.refs.input = element;
+            }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }
             }}
-            id="message-input"
+            id={pane.domId('message-input')}
             placeholder="向 Ash 发送消息…"
             rows="2"
           />
@@ -314,8 +405,10 @@ export function Composer() {
                     aria-label={attachment.kind === 'image' ? '移除图片' : `移除 ${attachment.name}`}
                     disabled={state().uncertain || state().sending}
                     onClick={() => {
-                      ui.local.attachments = ui.local.attachments.filter((item) => item !== attachment);
-                      actions.inputChanged();
+                      const view = viewOf(pane.target());
+                      if (!view) return;
+                      view.attachments = view.attachments.filter((item) => item !== attachment);
+                      actions.inputChanged(view);
                     }}
                   >
                     <Icon name="close" />
@@ -357,17 +450,21 @@ export function Composer() {
                 aria-label="停止执行"
                 title="停止执行"
                 disabled={!state().writable || state().working}
-                onClick={() => actions.sessionAction('cancel')}
+                onClick={() => {
+                  const current = origin();
+                  if (current) actions.sessionAction('cancel', current);
+                }}
               >
                 <Icon name="stop" />
               </Button>
             </Show>
             <Button
-              id="send"
+              id={pane.domId('send')}
               onClick={(event) => {
                 if (state().stop) {
                   event.preventDefault();
-                  actions.sessionAction('cancel');
+                  const current = origin();
+                  if (current) actions.sessionAction('cancel', current);
                 }
               }}
               class="send-button"

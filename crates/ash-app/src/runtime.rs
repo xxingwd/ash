@@ -349,6 +349,7 @@ pub(crate) struct Active {
     pub cancellation: CancellationToken,
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
+    view: Option<SessionView>,
 }
 /// The map key identifies the reserved input; owner identifies its execution.
 pub(crate) struct Reservation {
@@ -564,7 +565,11 @@ impl Runtime {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
-                } => self.flush_messages(),
+                } => {
+                    if self.next_update.is_some_and(|at| at <= Instant::now()) {
+                        self.flush_messages();
+                    }
+                }
             }
         }
     }
@@ -829,6 +834,14 @@ impl Runtime {
         let session = self.store.session(id).await?;
         let active_message_id = self.active.get(&id).map(|v| v.message.id);
         let stopping = self.is_stopping(&session);
+        let current_step = match self.active.get(&id) {
+            Some(active) => active
+                .temporary_parts
+                .last()
+                .or_else(|| active.message.parts.last())
+                .cloned(),
+            None => self.store.head_part(id).await?,
+        };
         Ok(SessionView {
             session,
             active_message_id,
@@ -837,6 +850,7 @@ impl Runtime {
             dispatch_enabled: self.scheduler.is_enabled(&id),
             stopping,
             usage: self.store.usage(id).await?,
+            current_step,
         })
     }
     async fn views(
@@ -1107,6 +1121,7 @@ impl Runtime {
                 cancellation,
                 task_id: handle.id(),
                 compact_reply,
+                view: None,
             },
         );
     }
@@ -1288,12 +1303,22 @@ impl Runtime {
     fn flush_messages(&mut self) {
         self.next_update = None;
         for id in std::mem::take(&mut self.dirty_messages) {
-            if let Some((message, session)) = self
+            if let Some((message, session, view)) = self
                 .active
                 .values()
                 .find(|a| a.message.id == id)
-                .map(|a| (Self::active_view(a), a.session.clone()))
+                .map(|active| {
+                    let message = Self::active_view(active);
+                    let view = active.view.clone().map(|mut view| {
+                        view.current_step = message.parts.last().cloned();
+                        Box::new(view)
+                    });
+                    (message, active.session.clone(), view)
+                })
             {
+                if let Some(view) = view {
+                    self.publish(Change::Session { view }, Some(&session));
+                }
                 self.publish(Change::MessageUpsert { message }, Some(&session));
             }
         }
@@ -1322,6 +1347,13 @@ impl Runtime {
     }
     pub async fn publish_session(&mut self, id: SessionId) -> Result<()> {
         let view = self.view(id).await?;
+        if let Some(active) = self.active.get_mut(&id) {
+            // Streaming updates reuse these facts without querying SQLite on each flush.
+            active.view = Some(SessionView {
+                current_step: None,
+                ..view.clone()
+            });
+        }
         let session = view.session.clone();
         self.publish(
             Change::Session {

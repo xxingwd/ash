@@ -257,6 +257,71 @@ async fn cancelling_active_execution_wakes_the_next_queued_input() {
 }
 
 #[tokio::test]
+async fn project_overview_streams_the_current_part_without_loading_session_history() {
+    struct Streaming;
+    impl ModelClient for Streaming {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            use futures::StreamExt;
+            Ok(Box::pin(
+                futures::stream::once(async { Ok(ModelEvent::Text("current step".into())) })
+                    .chain(futures::stream::pending()),
+            ))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Arc::new(Streaming)).await;
+    let id = root(&app, dir.path()).await;
+    let project_id = app.session(id).await.unwrap().session.project_id;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Project { project_id })
+        .await
+        .unwrap();
+    send(&app, id, MessageId::new(), "task".into(), None)
+        .await
+        .unwrap();
+    let part = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = observer.recv().await {
+            if let Observed::Change { change, .. } = event {
+                assert!(!matches!(&*change, Change::MessageUpsert { .. }));
+                if let Change::Session { view } = &*change {
+                    if let Some(part) = &view.current_step {
+                        return part.clone();
+                    }
+                }
+            }
+        }
+        panic!("project observation closed before receiving its current step")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(&part.body, PartBody::Text { text } if text == "current step"));
+    assert_eq!(
+        app.session(id).await.unwrap().current_step.as_ref(),
+        Some(&part)
+    );
+    app.stop(id).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_overview_restores_the_selected_heads_last_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(false);
+    let app = open(dir.path(), fake.clone()).await;
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "task".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let part = app.session(id).await.unwrap().current_step.unwrap();
+    assert!(matches!(&part.body, PartBody::Text { text } if text == "answer"));
+    app.shutdown().await.unwrap();
+    let app = open(dir.path(), fake).await;
+    assert_eq!(app.session(id).await.unwrap().current_step, Some(part));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn stop_preserves_pending_without_reviving_claimed_input_or_reactivating_on_read() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(true);
@@ -1280,6 +1345,10 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let restored = store.message(assistant.id).await.unwrap();
+    assert_eq!(
+        store.head_part(source).await.unwrap().as_ref(),
+        restored.parts.last()
+    );
     let restored_output = restored.parts[0].tool_call().unwrap().result.unwrap();
     assert_eq!(restored_output.attachments, vec![image.clone()]);
     assert_eq!(restored_output.messages[0].input, input);

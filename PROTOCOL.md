@@ -85,7 +85,12 @@ Agent 概览和真实通信；不加载无关分支的正文。切分支时重�
 
 订阅注册与快照捕获共享 Runtime 的串行边界，先安装 subscribe response 的 Snapshot，再处理
 后续 event。项目概览和会话订阅可重叠；旧通知的注册集合在发布时固定。Change 为
-project、preferences、session、session_deleted、branch、message_upsert。
+project、preferences、session、session_deleted、branch、message_upsert。Session 视图的
+current_step 是运行中执行或所选分支头的最后一个 Part，复用已有 Part 协议，不另存活动概览。
+客户端可据此和现有执行字段派生通用的粗粒度 Agent 显示状态；状态不限于看板使用，
+也不要求准确聚合每个并发工具的瞬时状态。
+项目 scope 在快照和 session 变化里收到当前 Step，流式更新与已有消息发布共用约 50ms 的
+合并节奏；只有会话 scope 接收完整 message_upsert。前端卡片复用会话 Step 的渲染。
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"subscription_id":"sub-1","event":{"kind":"message_upsert","message":{}}}}

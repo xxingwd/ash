@@ -320,6 +320,239 @@ svg {
   width: 18px;
   height: 18px;
 }
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 8px 0;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.mode-tab {
+  min-height: 30px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.mode-tab[aria-selected='true'] {
+  background: var(--canvas);
+  color: var(--text);
+}
+.pane-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-height: 0;
+  padding: 0 20px;
+}
+.pane-toolbar:empty {
+  display: none;
+}
+.root-actions,
+.board-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.board-layout {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.board-list {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.board-header,
+.agent-group-title,
+.preview-resource-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+}
+.board-header h1,
+.agent-group-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+.group-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  background: transparent;
+  color: var(--quiet);
+}
+.group-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+.group-toggle[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.board-header {
+  flex-wrap: wrap;
+  height: auto;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.board-filters select,
+.board-filters input {
+  height: 30px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8125rem;
+}
+.board-filters input {
+  width: 140px;
+  padding: 0 8px;
+}
+.board-filters input:focus,
+.board-filters select:focus {
+  background: var(--surface-3);
+  outline: none;
+}
+.board-stale {
+  color: var(--warning, var(--muted));
+  font-size: 0.75rem;
+}
+.board-scroll {
+  overflow: auto;
+  min-height: 0;
+  padding: 0 12px 12px;
+}
+.agent-group {
+  margin-bottom: 12px;
+}
+.agent-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.agent-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-height: 88px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+}
+.agent-card:hover,
+.agent-card.selected {
+  background: var(--surface-2);
+}
+.agent-card-title,
+.agent-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.agent-role,
+.agent-card-status,
+.agent-meta {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.agent-step {
+  max-height: 12lh;
+  overflow: auto;
+  min-width: 0;
+}
+.agent-step .conversation-step {
+  margin: 0;
+}
+.agent-card.child {
+  background: transparent;
+}
+.board-resize {
+  flex: 0 0 4px;
+  cursor: col-resize;
+}
+.board-preview {
+  display: flex;
+  flex-direction: column;
+  width: var(--preview-width);
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+}
+.board-preview .conversation-pane {
+  flex: 1;
+}
+.board-missing {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+}
+.preview-resource {
+  display: flex;
+  flex-direction: column;
+  max-height: 40%;
+  min-height: 160px;
+  border-top: 1px solid var(--line);
+}
+.board-back {
+  display: none;
+}
+@media (max-width: 900px) {
+  .board-layout.preview-open .board-list,
+  .board-layout.preview-open .board-resize {
+    display: none;
+  }
+  .board-layout.preview-open .board-preview {
+    width: 100%;
+    border-left: 0;
+  }
+  .board-back {
+    display: inline-flex;
+  }
+  .board-filters input {
+    width: 100%;
+  }
+}
 .conversation-pane,
 .center-workspace {
   display: flex;
@@ -328,7 +561,8 @@ svg {
   min-height: 0;
   overflow: hidden;
 }
-.center-workspace > .conversation-pane {
+.center-workspace > .conversation-pane,
+.center-workspace > .board-layout {
   flex: 1;
 }
 .conversation-header {

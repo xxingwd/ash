@@ -45,6 +45,26 @@ export function toggleSide(side: Side) {
     if (!collapsed()[side]) constrainWidths();
   }
 }
+export function resizePreview(width: number) {
+  const next = Math.max(360, Math.min(800, width));
+  setPreviewWidth(next);
+}
+export function savePreviewWidth() {
+  try {
+    localStorage.setItem('ash:width:board-preview', String(previewWidth()));
+  } catch {
+    /* Private browsing can disable storage. */
+  }
+}
+function savedPreview() {
+  try {
+    const value = Number(localStorage.getItem('ash:width:board-preview'));
+    return value ? Math.max(360, Math.min(800, value)) : 480;
+  } catch {
+    return 480;
+  }
+}
+export const [previewWidth, setPreviewWidth] = createSignal(savedPreview());
 export function constrainWidths() {
   resizeSide('left', widths().left);
   resizeSide('right', widths().right);

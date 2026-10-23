@@ -1,5 +1,7 @@
 use ash_agent::AgentConfig;
-use ash_core::{Branch, BranchId, Message, MessageId, MessageResult, ProjectId, SessionId, Usage};
+use ash_core::{
+    Branch, BranchId, Message, MessageId, MessageResult, Part, ProjectId, SessionId, Usage,
+};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
@@ -35,6 +37,7 @@ pub struct SessionView {
     pub dispatch_enabled: bool,
     pub stopping: bool,
     pub usage: Usage,
+    pub current_step: Option<Part>,
 }
 /// Provenance only: a copy owns all its records independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

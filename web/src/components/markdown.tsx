@@ -2,10 +2,10 @@ import { useWorkspace } from '../workspace-context';
 import { Portal } from 'solid-js/web';
 import { Button } from '@kobalte/core/button';
 import { actions } from '../actions';
-import { createRenderEffect, createSignal, For, onCleanup } from 'solid-js';
+import { createRenderEffect, createSignal, For, onCleanup, useContext } from 'solid-js';
 import { markdown } from '../format';
 import type { CodeHighlighter } from '../highlight';
-import { inspect } from '../inspector';
+import { inspect, ResourceHost } from '../inspector';
 import { Icon } from './icon';
 
 // Only rich-text HTML needs a DOM patcher. Solid owns the shell, messages and controls.
@@ -41,6 +41,7 @@ function patch(node: Node, desired: Node): Node {
 }
 export function Markdown(props: { text: string; streaming?: boolean; directory?: string }) {
   const workspace = useWorkspace();
+  const resourceHost = useContext(ResourceHost);
   let host!: HTMLDivElement;
   const [toolbars, setToolbars] = createSignal<HTMLElement[]>([]);
   const view = (
@@ -55,17 +56,21 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
           /^https?:\/\//i.test(element.getAttribute('href') ?? '')
         ) {
           event.preventDefault();
-          inspect(workspace(), { kind: 'url', url: element.href });
+          inspect(workspace(), { kind: 'url', url: element.href }, resourceHost);
         } else if (props.directory && element && !element.closest('pre')) {
           const path = element.getAttribute('data-resource-path');
           if (path) {
             event.preventDefault();
-            inspect(workspace(), {
-              kind: 'file',
-              directory: props.directory,
-              path,
-              line: Number(element.getAttribute('data-resource-line')) || undefined,
-            });
+            inspect(
+              workspace(),
+              {
+                kind: 'file',
+                directory: props.directory,
+                path,
+                line: Number(element.getAttribute('data-resource-line')) || undefined,
+              },
+              resourceHost,
+            );
           }
         }
       }}

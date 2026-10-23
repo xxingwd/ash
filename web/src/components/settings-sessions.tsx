@@ -1,7 +1,7 @@
 import { Button } from '@kobalte/core/button';
 import { createMemo, For } from 'solid-js';
 import { actions } from '../actions';
-import { facts, projects, projectRegistry, projectName, ui } from '../store';
+import { facts, interactionLocked, projectName, projectRegistry, projects } from '../store';
 import { Icon } from './icon';
 import { rpc } from '../rpc';
 
@@ -15,7 +15,7 @@ export function ArchivedSessionsSettings() {
   });
   const busy = () => {
     projects.version();
-    return !rpc.connected || !!ui.local.actionBusy;
+    return !rpc.connected || interactionLocked();
   };
   return (
     <ul class="archived-sessions" aria-label="归档会话">
