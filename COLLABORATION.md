@@ -5,7 +5,7 @@ Message 时存在；冷会话也能收到持久输入。Message/Part 与人类�
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| agent | message、profile?、model? | 根创建直属子并投递首条输入，返回 session_id |
+| agent | message、profile? | 根使用当前默认模型创建直属子并投递首条输入，返回 session_id |
 | message | session_id、message、in_reply_to? | 向父或直属子投递，不等待执行/回复 |
 | agent_status | 空对象 | 查询自己、父和直属子当前状态 |
 | wait_agent | session_ids | 等选中直属子的已调度工作结束，接收未消费回复 |

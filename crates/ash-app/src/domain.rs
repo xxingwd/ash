@@ -26,6 +26,9 @@ pub struct Session {
     pub revision: u64,
     pub origin: Option<Origin>,
     pub created_at: String,
+    /// Maximum creation, message submission or execution completion time; never moves backwards.
+    /// Reads and metadata edits do not change it.
+    pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionView {

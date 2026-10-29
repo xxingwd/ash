@@ -1,10 +1,11 @@
+import { IconButton } from './icon-button';
 import { TextField } from '@kobalte/core/text-field';
-import { drawer } from '../overlays';
-import { collapsed, toggleSide } from '../layout';
+import { FileField } from '@kobalte/core/file-field';
 import { ModelSelect } from './model-select';
-import { Button } from '@kobalte/core/button';
+import { SelectField } from './select-field';
+import styles from './composer.module.css';
 import { actions } from '../actions';
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from 'solid-js';
 import { conversation, facts, header, interactionLocked, projectName } from '../store';
 import { usePane } from '../session-context';
 import { projectOf, sessionIdOf, sessionOf, targetReady, viewOf, viewReady } from '../pane-target';
@@ -13,12 +14,10 @@ import { inputText, inputOf } from '../state';
 import { mutateSession } from '../controller';
 import { Icon, Spinner } from './icon';
 import { bindPrimaryInput, setNotice } from '../overlays';
-import { createMediaQuery } from '../media';
+import { SidebarToggle } from './sidebar-toggle';
 
 export function ConversationHeader(props: { shell?: boolean }) {
   const pane = usePane();
-  const mobile = createMediaQuery('(max-width: 700px)');
-  const narrow = createMediaQuery('(max-width: 1050px)');
   const shell = () => props.shell !== false;
   const state = createMemo(() => {
     header.version();
@@ -39,18 +38,7 @@ export function ConversationHeader(props: { shell?: boolean }) {
   return (
     <header class="conversation-header">
       <Show when={shell()}>
-        <Button
-          id="toggle-projects"
-          onClick={() => toggleSide('left')}
-          class="icon-button mobile-toggle"
-          classList={{ 'collapsed-toggle': collapsed().left }}
-          aria-label="项目与会话"
-          aria-expanded={drawer() === 'projects' || (!mobile() && !collapsed().left)}
-          title="项目与会话"
-          type="button"
-        >
-          <Icon name="menu" />
-        </Button>
+        <SidebarToggle side="left" />
       </Show>
       <div class="conversation-heading">
         <span
@@ -70,34 +58,23 @@ export function ConversationHeader(props: { shell?: boolean }) {
         </h1>
       </div>
       <Show when={state().branches.length > 1}>
-        <select
-          class="branch-select"
-          aria-label="会话分支"
-          value={state().selected}
+        <SelectField
+          class={styles.branchSelect}
+          label="会话分支"
+          value={state().selected ?? ''}
           disabled={state().busy}
-          onChange={(event) => {
+          options={state().branches.map((branch, index) => ({
+            value: branch.id,
+            label: `分支 ${index + 1}`,
+          }))}
+          onChange={(value) => {
             const origin = state().origin;
-            if (origin) actions.branch('select', event.currentTarget.value, origin);
+            if (origin) actions.branch('select', value, origin);
           }}
-        >
-          <For each={state().branches}>
-            {(branch, index) => <option value={branch.id}>分支 {index() + 1}</option>}
-          </For>
-        </select>
+        />
       </Show>
       <Show when={shell()}>
-        <Button
-          id="toggle-agents"
-          onClick={() => toggleSide('right')}
-          class="icon-button workspace-toggle"
-          aria-label="工作区侧栏"
-          aria-expanded={drawer() === 'agents' || (!narrow() && !collapsed().right)}
-          title="工作区侧栏"
-          type="button"
-          disabled={!state().project}
-        >
-          <Icon name="panel" />
-        </Button>
+        <SidebarToggle side="right" disabled={!state().project} />
       </Show>
     </header>
   );
@@ -145,19 +122,21 @@ function PendingInputs() {
                   <span class="pending-order" aria-hidden="true">
                     {index() + 1}
                   </span>
-                  <div class="pending-text">{text()}</div>
-                  <Button
+                  <div class="pending-text" title={text()}>
+                    {text()}
+                  </div>
+                  <IconButton
                     type="button"
                     class="icon-button"
                     aria-label="取消待执行消息"
-                    title="取消待执行消息"
+                    tooltip={facts.messages.get(id)?.source ? 'Agent 投递不能在这里取消' : '取消待执行消息'}
                     disabled={disabled()}
                     onClick={cancel}
                   >
                     <Show when={cancelling()} fallback={<Icon name="close" />}>
                       <Spinner />
                     </Show>
-                  </Button>
+                  </IconButton>
                 </li>
               );
             }}
@@ -179,13 +158,39 @@ function readFile(file: File, mode: 'data' | 'text') {
     else reader.readAsText(file);
   });
 }
+function FilePickerControls() {
+  const context = useContext(FileField.Context);
+  return (
+    <>
+      <FileField.HiddenInput
+        tabIndex={-1}
+        onChange={(event) => {
+          const input = event.currentTarget;
+          // Kobalte processes the change after this handler; release its File cache afterwards.
+          queueMicrotask(() => {
+            input.value = '';
+            for (const file of [...(context?.acceptedFiles ?? [])]) context?.removeFile(file);
+          });
+        }}
+      />
+      <FileField.Trigger
+        as={IconButton}
+        class="icon-button"
+        type="button"
+        aria-label="添加文件"
+        tooltip="添加文件"
+      >
+        <Icon name="attach" />
+      </FileField.Trigger>
+    </>
+  );
+}
 export function Composer() {
   const pane = usePane();
   const origin = () => {
     const view = viewOf(pane.target());
     return view ? { paneId: pane.paneId, view } : null;
   };
-  let fileInput: HTMLInputElement | undefined;
   let fileReads = Promise.resolve();
   const imageType = (file: File) => {
     if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) return file.type;
@@ -195,18 +200,15 @@ export function Composer() {
     ];
   };
   const addFiles = (files: File[]) => {
-    const started = pane.target();
-    const owner = viewOf(started);
-    const session = sessionIdOf(started);
-    const project = projectOf(started)?.id;
+    const owner = viewOf(pane.target());
     fileReads = fileReads.then(async () => {
       const current = viewOf(pane.target());
-      if (!owner || !state().visible || state().uncertain || owner.inflight.send || current !== owner) return;
+      if (!owner || owner.uncertain || owner.inflight.send || current !== owner) return;
       try {
         for (const file of files) {
           const used =
-            new TextEncoder().encode(owner.message).length +
-            owner.attachments.reduce(
+            new TextEncoder().encode(owner.composer.message).length +
+            owner.composer.attachments.reduce(
               (size, item) =>
                 size +
                 (item.kind === 'image'
@@ -226,18 +228,9 @@ export function Composer() {
             : { kind: 'file' as const, name: file.name, text: await readFile(file, 'text') };
           if (attachment.kind === 'file' && attachment.text.includes('\0'))
             throw new Error(`暂不支持二进制文件“${file.name}”。`);
-          const next = pane.target();
-          if (
-            sessionIdOf(next) !== session ||
-            projectOf(next)?.id !== project ||
-            viewOf(next) !== owner ||
-            !state().writable ||
-            state().uncertain ||
-            owner.inflight.send
-          )
-            return;
-          owner.attachments = [...owner.attachments, attachment];
-          actions.inputChanged(owner);
+          if (viewOf(pane.target()) !== owner || owner.uncertain || owner.inflight.send) return;
+          owner.setComposer('attachments', (items) => [...items, attachment]);
+          actions.draftChanged(owner);
         }
       } catch (error) {
         if (viewOf(pane.target()) === owner)
@@ -246,6 +239,11 @@ export function Composer() {
     });
   };
 
+  const composer = createMemo(() => viewOf(pane.target())?.composer);
+  const hasInput = createMemo(() => {
+    const draft = composer();
+    return !!draft?.message.trim() || !!draft?.attachments.length;
+  });
   const hidden = {
     phase: 'idle' as const,
     stop: false,
@@ -255,8 +253,6 @@ export function Composer() {
     disabled: true,
     visible: false,
     uncertain: false,
-    message: '',
-    attachments: [],
     sending: false,
   };
   const state = createMemo(() => {
@@ -266,14 +262,14 @@ export function Composer() {
     if (!local) return hidden;
     const factsView = sessionOf(target);
     const phase = factsView?.stopping ? 'cancelling' : factsView?.active_message_id ? 'running' : 'idle';
-    const hasInput = !!local.message.trim() || !!local.uncertain || !!local.attachments.length;
+    const input = hasInput() || !!local.uncertain;
     const cancelling = local.inflight.action?.kind === 'cancel';
     const stopping = phase === 'cancelling' || cancelling;
-    const stop = stopping || (phase === 'running' && !hasInput && !local.inflight.send);
+    const stop = stopping || (phase === 'running' && !input && !local.inflight.send);
     const writable =
-      !local.inflight.model &&
+      !interactionLocked(local) &&
       viewReady(local) &&
-      (target.kind === 'draft' || (!!factsView && !factsView.stopping));
+      (target.kind === 'project' || (!!factsView && !factsView.stopping));
     const label = stopping
       ? '正在停止'
       : local.inflight.send
@@ -291,34 +287,21 @@ export function Composer() {
       label,
       writable,
       working: stopping || !!local.inflight.send,
-      disabled: !writable || !!local.inflight.send || stopping || (stop ? cancelling : !hasInput),
+      disabled: !writable || stopping || (stop ? cancelling : !input),
       visible: true,
       uncertain: !!local.uncertain,
-      message: local.message,
-      attachments: local.attachments,
       sending: !!local.inflight.send,
     };
   });
   createEffect(() => {
-    state().message;
-    state().attachments.length;
-    const field = pane.refs.input;
-    if (!field) return;
-    requestAnimationFrame(() => {
-      if (pane.refs.input !== field) return;
-      field.style.height = 'auto';
-      field.style.height = `${field.scrollHeight}px`;
-    });
-  });
-  createEffect(() => {
     const view = viewOf(pane.target());
     if (!view) return;
-    const reading = readingFor(pane.paneId, view.id);
+    const reading = readingFor(pane.paneId, view.key);
     const focus = reading.focus;
     if (!focus) return;
     reading.focus = undefined;
     const field = pane.refs.input;
-    field?.focus();
+    field?.focus({ preventScroll: true });
     if (focus === 'end') field?.setSelectionRange(field.value.length, field.value.length);
   });
   onMount(() => {
@@ -358,13 +341,13 @@ export function Composer() {
         aria-busy={state().sending}
       >
         <TextField
-          value={state().message}
+          value={composer()?.message ?? ''}
           disabled={!state().visible || state().uncertain}
           onChange={(value) => {
             const view = viewOf(pane.target());
             if (!view) return;
-            view.message = value;
-            actions.inputChanged(view);
+            view.setComposer('message', value);
+            actions.draftChanged(view);
           }}
         >
           <TextField.Label class="sr-only" for={pane.domId('message-input')}>
@@ -382,13 +365,13 @@ export function Composer() {
             }}
             id={pane.domId('message-input')}
             placeholder="向 Ash 发送消息…"
-            rows="2"
+            rows="1"
           />
           <TextField.Description class="sr-only">Enter 发送，Shift + Enter 换行。</TextField.Description>
         </TextField>
-        <Show when={state().attachments.length}>
+        <Show when={composer()?.attachments.length}>
           <div class="composer-attachments">
-            <For each={state().attachments}>
+            <For each={composer()?.attachments}>
               {(attachment) => (
                 <div class={attachment.kind === 'image' ? 'composer-image' : 'composer-file'}>
                   {attachment.kind === 'image' ? (
@@ -399,7 +382,7 @@ export function Composer() {
                       <span title={attachment.name}>{attachment.name}</span>
                     </>
                   )}
-                  <Button
+                  <IconButton
                     type="button"
                     class="icon-button"
                     aria-label={attachment.kind === 'image' ? '移除图片' : `移除 ${attachment.name}`}
@@ -407,12 +390,15 @@ export function Composer() {
                     onClick={() => {
                       const view = viewOf(pane.target());
                       if (!view) return;
-                      view.attachments = view.attachments.filter((item) => item !== attachment);
-                      actions.inputChanged(view);
+                      view.setComposer(
+                        'attachments',
+                        view.composer.attachments.filter((item) => item !== attachment),
+                      );
+                      actions.draftChanged(view);
                     }}
                   >
                     <Icon name="close" />
-                  </Button>
+                  </IconButton>
                 </div>
               )}
             </For>
@@ -420,35 +406,23 @@ export function Composer() {
         </Show>
         <div class="composer-footer">
           <div class="composer-controls">
-            <input
-              ref={fileInput}
-              type="file"
+            <FileField
               multiple
-              hidden
-              onChange={(event) => {
-                addFiles(Array.from(event.currentTarget.files ?? []));
-                event.currentTarget.value = '';
-              }}
-            />
-            <Button
-              class="icon-button"
-              type="button"
-              aria-label="添加文件"
-              title="添加文件"
+              maxFiles={Number.POSITIVE_INFINITY}
               disabled={!state().visible || state().uncertain || state().sending}
-              onClick={() => fileInput?.click()}
+              onFileAccept={addFiles}
             >
-              <Icon name="attach" />
-            </Button>
+              <FilePickerControls />
+            </FileField>
             <ModelSelect />
           </div>
           <div class="composer-actions">
             <Show when={state().phase === 'running' && !state().stop}>
-              <Button
+              <IconButton
                 type="button"
                 class="icon-button composer-stop"
                 aria-label="停止执行"
-                title="停止执行"
+                tooltip="停止执行"
                 disabled={!state().writable || state().working}
                 onClick={() => {
                   const current = origin();
@@ -456,9 +430,9 @@ export function Composer() {
                 }}
               >
                 <Icon name="stop" />
-              </Button>
+              </IconButton>
             </Show>
-            <Button
+            <IconButton
               id={pane.domId('send')}
               onClick={(event) => {
                 if (state().stop) {
@@ -471,14 +445,14 @@ export function Composer() {
               classList={{ 'is-stop': state().stop }}
               type={state().stop ? 'button' : 'submit'}
               data-action={state().stop ? 'stop' : 'send'}
-              title={state().stop ? state().label : `${state().label} · Enter`}
+              tooltip={state().stop ? state().label : `${state().label} · Enter`}
               aria-label={state().label}
               disabled={state().disabled}
             >
               <Show when={state().working || state().stop} fallback={<Icon name="send" />}>
                 <Spinner />
               </Show>
-            </Button>
+            </IconButton>
           </div>
         </div>
       </form>

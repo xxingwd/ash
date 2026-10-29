@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { waitForApp, setTheme, mockConversation, rpcCall, trackTerminalOutput } from './test-helpers.js';
+import { waitForApp, setTheme, mockConversation, rpcCall, trackTerminalOutput, expandProcesses } from './test-helpers.js';
 
 const directory = process.env.ASH_WEB_TEST_PROJECT;
 assert.ok(directory?.startsWith('/tmp/'), 'Use an isolated browser fixture project');
@@ -13,6 +13,7 @@ await writeFile(`${sample}/README.md`, '# Preview fixture\n\n**Local markdown**\
 const git = (...args) => execFileSync('git', args, { cwd: directory, stdio: 'pipe' });
 git('init'); git('add', 'preview-fixture');
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'browser fixture');
+git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'browser follow-up');
 await writeFile(`${sample}/note.txt`, 'staged fixture\n'); git('add', 'preview-fixture/note.txt');
 await writeFile(`${sample}/note.txt`, 'working fixture\n');
 await writeFile(`${sample}/new.txt`, 'new fixture\n');
@@ -27,6 +28,51 @@ const tab = name => page.getByRole('tab', { name, exact: true });
 const source = () => page.locator('.source-view:visible');
 const sourceHasScrolled = () => [...document.querySelectorAll('.source-view')].some(node => node.offsetParent && node.scrollTop > 0);
 const diff = () => page.locator('.diff-view:visible');
+const assertRefreshKeepsPanel = async (page, button, request, content) => {
+  const viewer = await content.elementHandle();
+  const layout = await page.locator('.resource-layout:visible').elementHandle();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let markArrived;
+  const arrived = new Promise(resolve => { markArrived = resolve; });
+  await page.route(request, async route => {
+    markArrived();
+    await held;
+    await route.continue();
+  });
+  const click = page.getByRole('button', { name: button, exact: true }).click();
+  await arrived;
+  assert.equal(await page.locator('.workspace-tab-content:not([hidden])').getByText('正在加载面板…').count(), 0, 'Refreshing data does not replace the panel with its loading state');
+  assert.ok(await viewer.evaluate(node => node.isConnected), 'Refreshing data keeps the viewer mounted');
+  assert.ok(await layout.evaluate(node => node.isConnected), 'Refreshing data keeps the resource layout mounted');
+  release();
+  await click;
+  await page.waitForFunction(name => {
+    const button = [...document.querySelectorAll('.workspace-tab-content:not([hidden]) button')].find(node => node.getAttribute('aria-label') === name);
+    return button && !button.disabled;
+  }, button);
+  await page.unroute(request);
+  assert.ok(await viewer.evaluate(node => node.isConnected), 'A completed refresh keeps the same viewer');
+};
+const assertOpenKeepsCurrent = async (open, request, current) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let markArrived;
+  const arrived = new Promise(resolve => { markArrived = resolve; });
+  await page.route(request, async route => {
+    markArrived();
+    await held;
+    await route.continue();
+  });
+  const click = open();
+  await arrived;
+  const pane = page.locator('.workspace-tab-content:not([hidden])');
+  assert.equal(await pane.getByText(/正在读取/).count(), 0, 'Opening an unseen resource does not flash a loading state');
+  assert.equal(await pane.getByText(current, { exact: true }).count(), 1, 'The current detail stays until the new resource can render');
+  release();
+  await click;
+  await page.unroute(request);
+};
 const checkResourceHeaders = async (target = page) => {
   const layouts = await target.locator('.resource-toolbar:visible').evaluateAll(nodes => nodes.map(node => {
     const bar = node.getBoundingClientRect();
@@ -99,17 +145,47 @@ try {
   let directoryReads = 0;
   page.on('request', request => { const url = new URL(request.url()); if (url.pathname === '/api/workspace/tree' && url.searchParams.get('path')?.endsWith('/preview-fixture')) directoryReads++; });
   const folder = page.getByRole('treeitem', { name: 'preview-fixture', exact: true });
-  await folder.click();
+  const folderRow = await folder.elementHandle();
+  let releaseFolder;
+  const folderHeld = new Promise(resolve => { releaseFolder = resolve; });
+  await page.route('**/api/workspace/tree?**', async route => {
+    if (new URL(route.request().url()).searchParams.get('path')?.endsWith('/preview-fixture')) await folderHeld;
+    await route.continue();
+  });
+  const opening = folder.click();
+  await page.waitForRequest(request => new URL(request.url()).searchParams.get('path')?.endsWith('/preview-fixture'));
+  assert.equal(await folder.locator('.loading-spinner').count(), 0, 'Expanding a folder does not replace its row with a loading icon');
+  assert.ok(await folderRow.evaluate(node => node.isConnected), 'Expanding a folder keeps the original row');
+  releaseFolder();
+  await opening;
+  await page.unroute('**/api/workspace/tree?**');
   await page.getByRole('treeitem', { name: 'note.txt', exact: true }).waitFor();
   await folder.click(); await folder.click();
   await page.getByRole('treeitem', { name: 'note.txt', exact: true }).waitFor();
   assert.equal(directoryReads, 1, 'Reopening a folder uses cached entries');
   await folder.focus(); await page.keyboard.press('ArrowRight');
   assert.equal(await page.locator(`[role=treeitem][data-path="${sample}/README.md"]`).evaluate(node => node === document.activeElement), true, 'Tree supports keyboard navigation');
-  await page.getByRole('button', { name: '刷新文件列表', exact: true }).click();
+  let releaseRefresh;
+  const refreshHeld = new Promise(resolve => { releaseRefresh = resolve; });
+  await page.route('**/api/workspace/tree?**', async route => {
+    await refreshHeld;
+    await route.continue();
+  });
+  const refreshButton = page.getByRole('button', { name: '刷新文件列表', exact: true });
+  const refreshing = refreshButton.click();
+  await page.waitForRequest(request => request.url().includes('/api/workspace/tree'));
+  assert.equal(await refreshButton.locator('.loading-spinner').count(), 0, 'Refreshing the file list keeps the refresh icon');
+  assert.equal(await refreshButton.getAttribute('aria-busy'), 'true');
+  releaseRefresh();
+  await refreshing;
+  await page.unroute('**/api/workspace/tree?**');
   await page.waitForFunction(() => !document.querySelector('[aria-label="刷新文件列表"]').disabled);
   assert.equal(await folder.getAttribute('aria-expanded'), 'true', 'Refreshing retains expanded folders');
-  await page.getByRole('treeitem', { name: 'note.txt', exact: true }).click();
+  await assertOpenKeepsCurrent(
+    () => page.getByRole('treeitem', { name: 'note.txt', exact: true }).click(),
+    '**/api/workspace/file?**',
+    '选择文件查看内容',
+  );
   await source().waitFor(); await source().locator('[data-content]').first().waitFor();
   assert.equal((await source().locator('[data-content]').first().innerText()).trim(), 'working fixture');
   await checkResourceHeaders();
@@ -119,7 +195,7 @@ try {
   assert.ok(await page.locator('.resource-navigation:visible').evaluate(node => node.getBoundingClientRect().right <= node.parentElement.querySelector('.resource-preview').getBoundingClientRect().left), 'Tree remains to the left of its detail');
   assert.equal(await page.locator('.workspace-tab-list [role=tab]').count(), 3);
   await source().evaluate(node => window.retainedSource = node);
-  
+  await assertRefreshKeepsPanel(page, '刷新预览', '**/api/workspace/file?**', source());
   await page.getByRole('treeitem', { name: 'note.txt', exact: true }).waitFor();
   assert.equal(await folder.getAttribute('aria-expanded'), 'true', 'Explorer remains expanded beside preview');
   await folder.evaluate(node => window.retainedFolder = node);
@@ -144,7 +220,8 @@ try {
   assert.ok(Number(await filesSplit.getAttribute('aria-valuenow')) > splitBefore, 'Internal file split supports pointer dragging');
   await filesSplit.focus(); await page.keyboard.press('Home'); await page.keyboard.press('ArrowRight');
   assert.equal(await filesSplit.getAttribute('aria-valuenow'), '36');
-  assert.equal(await page.evaluate(() => localStorage.getItem('ash:split:files')), '36');
+  await tab('Git').click(); await tab('文件').click();
+  assert.equal(await filesSplit.getAttribute('aria-valuenow'), '36', 'The file split ratio survives workspace tab switches');
   await writeFile(`${sample}/page.html`, '<style>h1{color:rgb(12,34,56)}</style><h1>Rendered local HTML</h1><script>document.body.dataset.ready="yes"</script>');
   await page.getByRole('button', { name: '刷新文件列表', exact: true }).click();
   await page.getByRole('treeitem', { name: 'page.html', exact: true }).click();
@@ -159,12 +236,15 @@ try {
   const gitSplit = page.getByRole('separator', { name: '调整 Git 树与差异比例', exact: true });
   await gitSplit.focus(); await page.keyboard.press('ArrowLeft');
   assert.equal(await gitSplit.getAttribute('aria-valuenow'), '32');
-  assert.equal(await page.evaluate(() => localStorage.getItem('ash:split:git')), '32');
+  await tab('文件').click(); await tab('Git').click();
+  assert.equal(await gitSplit.getAttribute('aria-valuenow'), '32', 'The Git split ratio survives workspace tab switches');
   await page.getByRole('tree', { name: 'Git 更改' }).locator('[role=treeitem][data-path="preview-fixture/note.txt"]').click();
   await diff().locator('[data-line-type="change-addition"]').filter({ hasText: 'working fixture' }).first().waitFor();
   assert.equal(await page.locator('.diff-pane:visible .resource-toolbar .diff-summary').getAttribute('aria-label'), '新增 1 行，删除 1 行', 'Git line counts appear in the title toolbar');
   assert.equal(await diff().locator('.diff-summary').count(), 0, 'Git content has no separate statistics row');
   await checkDiffHeader();
+  await assertRefreshKeepsPanel(page, '刷新 Git 状态', '**/api/workspace/git?**', page.getByRole('tree', { name: 'Git 更改' }));
+  await assertRefreshKeepsPanel(page, '刷新预览', '**/api/workspace/git/diff?**', diff());
   const diffRequest = '**/api/workspace/git/diff?**';
   await page.route(diffRequest, route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'fixture diff failure' }) }));
   await page.getByRole('button', { name: '刷新预览', exact: true }).click();
@@ -217,6 +297,24 @@ try {
   await tab('暂存区').click(); await page.getByRole('tree', { name: 'Git 更改' }).locator('[role=treeitem][data-path="preview-fixture/note.txt"]').click();
   await diff().locator('[data-line-type="change-addition"]').filter({ hasText: 'staged fixture' }).first().waitFor();
   assert.equal(await tab('Git').getAttribute('aria-selected'), 'true', 'Staged diff remains in Git');
+
+  await tab('历史').click();
+  const commits = page.locator('.commit-row');
+  await commits.first().waitFor();
+  await checkResourceHeaders();
+  assert.ok((await commits.count()) >= 2, 'History lists the repository commits');
+  assert.equal(await commits.locator('.commit-graph circle').count(), await commits.count(), 'Every commit has a graph node');
+  assert.ok(await commits.locator('.commit-graph line, .commit-graph path').count() >= 2, 'Lane edges connect the commits');
+  await commits.first().click();
+  await page.locator('.diff-pane:visible').getByText('该提交没有文本差异。', { exact: true }).waitFor();
+  const headHash = await commits.first().getAttribute('data-hash');
+  assert.ok((await page.locator('.diff-pane:visible .resource-title').getAttribute('title')).startsWith(headHash), 'Commit title names the selected commit');
+  await commits.last().click();
+  await diff().locator('[data-line-type="change-addition"]').filter({ hasText: 'original' }).first().waitFor();
+  assert.equal(await page.locator('.diff-pane:visible .resource-filename').textContent(), 'browser fixture', 'Commit title keeps the subject when the hash yields space');
+  await checkResourceHeaders();
+  await tab('工作区').click();
+  await page.getByText('选择更改查看差异', { exact: true }).waitFor();
   
   await tab('信息').click();
   await page.keyboard.press('Control+Backquote');
@@ -336,7 +434,8 @@ try {
   await messagePage.route(url, route => route.fulfill({ contentType: 'text/html', body: '<h1>Local web preview fixture</h1>' }));
   await mockConversation(messagePage, `File: \`preview-fixture/note.txt:1\`\n\n正文：preview-fixture/note.txt:1，绝对路径 ${sample}/note.txt。\n\n定位：preview-fixture/lines.txt:42。 [\`查看源码\`](preview-fixture/lines.txt:42)\n\n网址：${url}，继续查看文件。 [Website](${url}) \`${url}\``, { directory,
     tools: [{ id: 'edit-preview', name: 'edit', arguments: { path: 'preview-fixture/note.txt', edits: [{ oldText: 'old fragment\n', newText: 'new fragment\n' }] }, result: { kind: 'ok', text: 'Edited preview-fixture/note.txt', attachments: [], messages: [] } }] });
-  await messagePage.goto(page.url()); await waitForApp(messagePage);
+  await messagePage.goto(new URL('/', page.url()).href); await waitForApp(messagePage);
+  await expandProcesses(messagePage);
   await messagePage.locator('.markdown a[data-resource-path]').first().click(); await messagePage.locator('.source-view:visible').waitFor();
   assert.equal((await messagePage.locator('.source-view:visible [data-content]').first().innerText()).trim(), 'working fixture');
   await messagePage.getByRole('button', { name: '折叠工作区侧栏', exact: true }).click();
@@ -345,7 +444,9 @@ try {
   await messagePage.locator('.source-view:visible').waitFor();
   assert.equal(await messagePage.locator('.workspace-tab-list [role=tab]').count(), 4, 'Repeated file links reuse a standalone preview tab');
   assert.equal(await messagePage.locator('.resource-navigation:visible').count(), 0, 'Message previews have the full pane width');
-  assert.ok(await bareFile.evaluate(node => getComputedStyle(node).textDecorationLine.includes('underline')));
+  assert.equal(await bareFile.evaluate(node => getComputedStyle(node).textDecorationLine), 'none', 'File links stay plain until hover');
+  await bareFile.hover();
+  assert.ok(await bareFile.evaluate(node => getComputedStyle(node).textDecorationLine.includes('underline')), 'File links underline on hover');
   await messagePage.getByRole('link', { name: `${sample}/note.txt`, exact: true }).click();
   assert.equal((await messagePage.locator('.source-view:visible [data-content]').first().innerText()).trim(), 'working fixture', 'Absolute file paths reach the preview API unchanged');
   await messagePage.getByRole('link', { name: 'preview-fixture/lines.txt:42', exact: true }).click();
@@ -382,7 +483,7 @@ try {
   touchPage.on('pageerror', error => errors.push(error.message));
   await touchPage.addInitScript(() => localStorage.setItem('ash:width:right', '280'));
   await mockConversation(touchPage, 'File: `preview-fixture/README.md`', { directory });
-  await touchPage.goto(page.url()); await waitForApp(touchPage);
+  await touchPage.goto(new URL('/', page.url()).href); await waitForApp(touchPage);
   await touchPage.getByRole('link', { name: 'preview-fixture/README.md', exact: true }).click();
   await touchPage.locator('.standalone-preview:visible .markdown-preview').waitFor();
   await touchPage.getByRole('button', { name: '显示文件树', exact: true }).click();
@@ -407,7 +508,7 @@ try {
     else socket.connectToServer();
   });
   const retryPage = await retryContext.newPage(); retryPage.on('pageerror', error => errors.push(error.message));
-  await retryPage.goto(page.url()); await waitForApp(retryPage);
+  await retryPage.goto(new URL('/', page.url()).href); await waitForApp(retryPage);
   await retryPage.keyboard.press('Control+Backquote');
   await retryPage.getByRole('alert').filter({ hasText: '终端连接已断开' }).waitFor();
   assert.equal(await retryPage.getByRole('tab', { name: '终端 1', exact: true }).count(), 1, 'Connection failure keeps the tab for retry');

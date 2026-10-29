@@ -1,6 +1,7 @@
 import { createSignal } from 'solid-js';
 import type { Session } from './protocol';
-import { openedSessionId, readPreference, writePreference } from './store';
+import { openedSessionId } from './store';
+import { readPreference, writePreference } from './preferences';
 import { setNotice } from './overlays';
 import { sessionPath } from './navigation';
 
@@ -15,11 +16,12 @@ const [choice, setChoice] = createSignal(readChoice());
 const [notificationPermission, setPermission] = createSignal<NotificationPermission>(
   notificationsSupported ? Notification.permission : 'default',
 );
-export const notificationsEnabled = () => choice() === true;
-export const notificationSetupNeeded = () =>
-  notificationsSupported && choice() === null && notificationPermission() !== 'denied';
 export { notificationPermission };
+export const notificationsEnabled = () => choice() === true;
 let registration: Promise<ServiceWorkerRegistration> | undefined;
+let firstOpenActivation: (() => void) | undefined;
+let permissionRequest: Promise<NotificationPermission> | undefined;
+let notificationOperation = 0;
 function worker() {
   return (registration ??= navigator.serviceWorker
     .register('/notifications.js')
@@ -33,24 +35,68 @@ export function refreshNotificationPermission() {
   setPermission(notificationsSupported ? Notification.permission : 'default');
   setChoice(readChoice());
 }
+function remember(enabled: boolean) {
+  setChoice(enabled);
+  writePreference(preference, String(enabled));
+}
+/** Start the first-open prompt only after a user activation; later changes stay in Settings. */
+export function requestNotificationsOnFirstOpen() {
+  if (!notificationsSupported || choice() !== null) return;
+  if (Notification.permission === 'denied') {
+    remember(false);
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    void enableNotifications(true).catch(() => {
+      // A worker failure after grant stays unset and retries on the next startup.
+    });
+    return;
+  }
+  // Permission requests need a user activation in browsers such as Firefox. Do not
+  // turn an unprompted browser refusal into a persisted preference; the first user
+  // interaction supplies the activation and opens the normal permission prompt.
+  firstOpenActivation = () => {
+    clearFirstOpenActivation();
+    void enableNotifications(true).catch(() => {
+      // Permission failure is handled by enableNotifications; worker failure stays unset.
+    });
+  };
+  window.addEventListener('pointerdown', firstOpenActivation, { once: true, capture: true });
+  window.addEventListener('keydown', firstOpenActivation, { once: true, capture: true });
+}
+function clearFirstOpenActivation() {
+  if (!firstOpenActivation) return;
+  window.removeEventListener('pointerdown', firstOpenActivation, true);
+  window.removeEventListener('keydown', firstOpenActivation, true);
+  firstOpenActivation = undefined;
+}
+function requestPermission() {
+  return (permissionRequest ??= Promise.resolve(
+    Notification.permission === 'default' ? Notification.requestPermission() : Notification.permission,
+  ).finally(() => {
+    permissionRequest = undefined;
+  }));
+}
 export async function enableNotifications(enabled: boolean) {
+  clearFirstOpenActivation();
+  const operation = ++notificationOperation;
   if (enabled) {
     if (!notificationsSupported) return;
-    // Permission must be requested directly from the user's click, before other IO.
-    setPermission(
-      Notification.permission === 'default'
-        ? await Notification.requestPermission()
-        : Notification.permission,
-    );
+    try {
+      setPermission(await requestPermission());
+    } catch (error) {
+      if (operation === notificationOperation) remember(false);
+      throw error;
+    }
+    if (operation !== notificationOperation) return;
     if (notificationPermission() !== 'granted') {
-      setChoice(false);
-      writePreference(preference, 'false');
+      remember(false);
       return;
     }
     await worker();
+    if (operation !== notificationOperation) return;
   }
-  setChoice(enabled);
-  writePreference(preference, String(enabled));
+  remember(enabled);
 }
 
 /** Compare canonical facts, so overlapping subscriptions and reconnect snapshots deduplicate naturally. */

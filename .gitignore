@@ -6,6 +6,7 @@
 /.env
 /.env.*
 /test
+/test-scratch.txt
 *.local
 *.log
 /a.out
@@ -13,6 +14,7 @@
 /*-todo.md
 *.pending-snap
 
+/node_modules/
 /web/node_modules/
 
 /web/dist/

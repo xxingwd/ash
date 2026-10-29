@@ -1,37 +1,77 @@
-import { lazy } from 'solid-js';
+import { createSignal, Show, type Component } from 'solid-js';
 import type { PanelInstance } from '../panels';
 import { createResourceView } from '../detail-state';
 import { createBrowserState } from '../panel-state';
 
-const Agent = lazy(() => import('./agent-plugin').then((m) => ({ default: m.AgentPlugin })));
-const Explorer = lazy(() => import('./explorer-panel').then((m) => ({ default: m.ExplorerPanel })));
-const Git = lazy(() => import('./git-panel').then((m) => ({ default: m.GitPanel })));
-const Preview = lazy(() => import('./preview-panel').then((m) => ({ default: m.PreviewPanel })));
-const Diff = lazy(() => import('./diff-panel').then((m) => ({ default: m.DiffPanel })));
+// A refreshing resource suspends its ancestor. Keep module loading outside Suspense.
+function loader(load: () => Promise<Component<any>>) {
+  const [component, setComponent] = createSignal<Component<any>>();
+  let pending: Promise<void> | undefined;
+  return () => {
+    pending ??= load().then((component) => {
+      setComponent(() => component);
+    });
+    return component();
+  };
+}
+
+const panels = {
+  agent: loader(() => import('./agent-plugin').then((module) => module.AgentPlugin)),
+  web: loader(() => import('./preview-panel').then((module) => module.PreviewPanel)),
+  diff: loader(() => import('./diff-panel').then((module) => module.DiffPanel)),
+  explorer: loader(() => import('./explorer-panel').then((module) => module.ExplorerPanel)),
+  git: loader(() => import('./git-panel').then((module) => module.GitPanel)),
+};
 
 /** Every target is explicit. Passive state survives unmounting; effects do not. */
-export function PanelContent(props: { panel: PanelInstance; active: boolean }) {
+export function PanelContent(props: {
+  panel: PanelInstance;
+  active: boolean;
+  selectAgent?: (id: string) => void;
+}) {
+  const spec = props.panel.spec;
+  return (
+    <Show when={panels[spec.kind]()} fallback={<p class="resource-empty">正在加载面板…</p>}>
+      {(component) => (
+        <PanelBody
+          component={component()}
+          panel={props.panel}
+          active={props.active}
+          selectAgent={props.selectAgent}
+        />
+      )}
+    </Show>
+  );
+}
+
+function PanelBody(props: {
+  component: Component<any>;
+  panel: PanelInstance;
+  active: boolean;
+  selectAgent?: (id: string) => void;
+}) {
+  const Panel = props.component;
   const spec = props.panel.spec;
   switch (spec.kind) {
     case 'agent':
-      return <Agent sessionId={spec.sessionId} active={props.active} />;
+      return <Panel sessionId={spec.sessionId} active={props.active} select={props.selectAgent} />;
     case 'web':
-      return <Preview target={{ kind: 'url', url: spec.url }} />;
+      return <Panel target={{ kind: 'url', url: spec.url }} />;
     case 'diff':
-      return <Diff target={spec.target} view={(props.panel.view ??= createResourceView())} />;
+      return <Panel target={spec.target} view={(props.panel.view ??= createResourceView())} />;
     case 'explorer':
       return (
-        <Explorer
+        <Panel
           directory={spec.directory}
           path={spec.path}
-          line={props.panel.spec.kind === 'explorer' ? props.panel.spec.line : undefined}
+          line={spec.line}
           state={(props.panel.browser ??= createBrowserState())}
           active={props.active}
         />
       );
     case 'git':
       return (
-        <Git
+        <Panel
           directory={spec.directory}
           path={spec.path}
           state={(props.panel.browser ??= createBrowserState())}

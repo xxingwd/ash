@@ -1,5 +1,11 @@
+import { IconButton } from './icon-button';
+import { FormField } from './form-field';
+import { SettingsAdvanced } from './settings-advanced';
+import { TextField } from '@kobalte/core/text-field';
+import { NumberField } from '@kobalte/core/number-field';
 import { Button } from '@kobalte/core/button';
-import { createMemo, createSignal, createUniqueId, For, onMount, Show } from 'solid-js';
+import { Collapsible } from '@kobalte/core/collapsible';
+import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
 import {
@@ -12,6 +18,9 @@ import {
   type ProviderDefinition,
 } from '../settings-api';
 import { Icon, Spinner } from './icon';
+import { SelectField } from './select-field';
+
+const protocolOptions = protocols.map((protocol) => ({ value: protocol.id, label: protocol.label }));
 
 type ModelDraft = ModelDefinition & { key: string; id: string };
 type ProviderDraft = Omit<ProviderDefinition, 'models'> & {
@@ -206,7 +215,6 @@ function ProviderEditor(props: {
   const [selectedProtocol, setProtocol] = createSignal<Protocol>();
   const protocol = () => selectedProtocol() ?? props.provider.models[0]?.protocol ?? 'openai';
   const [showRemote, setShowRemote] = createSignal(false);
-  const panelId = createUniqueId();
   const modelKeys = createMemo(() => props.provider.models.map((m) => m.key));
   const updateModel = (key: string, change: Partial<ModelDraft>) =>
     props.onChange({ models: props.provider.models.map((m) => (m.key === key ? { ...m, ...change } : m)) });
@@ -234,71 +242,81 @@ function ProviderEditor(props: {
     }
   }
   return (
-    <section class="provider-section">
+    <Collapsible
+      as="section"
+      class="provider-section"
+      open={expanded()}
+      onOpenChange={setExpanded}
+      forceMount
+    >
       <div class="provider-heading">
-        <Button
-          class="provider-trigger"
-          type="button"
-          aria-expanded={expanded()}
-          aria-controls={panelId}
-          onClick={() => setExpanded((v) => !v)}
-        >
+        <Collapsible.Trigger class="provider-trigger" type="button">
           <Icon name="chevron" />
           <strong>{props.provider.id || '新供应商'}</strong>
           <span>{props.provider.models.length} 个模型</span>
-        </Button>
-        <Button class="icon-button" type="button" aria-label="拉取模型" title="拉取模型" onClick={discover}>
+        </Collapsible.Trigger>
+        <IconButton
+          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+          class="icon-button"
+          type="button"
+          aria-label="拉取模型"
+          tooltip="拉取模型"
+          onClick={discover}
+        >
           <Icon name="refresh" />
-        </Button>
-        <Button
+        </IconButton>
+        <IconButton
+          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
           class="icon-button danger-text"
           type="button"
           aria-label="移除供应商"
-          title="移除供应商"
+          tooltip="移除供应商"
           onClick={props.onRemove}
         >
           <Icon name="trash" />
-        </Button>
+        </IconButton>
       </div>
-      <div id={panelId} class="provider-content" hidden={!expanded()}>
+      <Collapsible.Content class="provider-content" hidden={!expanded()}>
         <div class={`provider-fields${props.provider.fresh ? ' fresh' : ''}`}>
           <Show when={props.provider.fresh}>
-            <label>
-              供应商名称
-              <input
-                aria-label="供应商名称"
-                value={props.provider.id}
-                onInput={(e) => props.onChange({ id: e.currentTarget.value })}
-                placeholder="例如 openai"
-              />
-            </label>
+            <FormField
+              label="供应商名称"
+              value={props.provider.id}
+              disabled={props.request.busy()}
+              onChange={(value) => props.onChange({ id: value })}
+            >
+              <TextField.Input placeholder="例如 openai" />
+            </FormField>
           </Show>
-          <label>
-            API 地址
-            <input
-              aria-label="供应商 API 地址"
-              value={props.provider.base_url ?? ''}
-              onInput={(e) => props.onChange({ base_url: e.currentTarget.value })}
-              placeholder="留空使用官方地址"
-            />
-          </label>
-          <label>
-            API 密钥
-            <input
+          <FormField
+            label="API 地址"
+            accessibleLabel="供应商 API 地址"
+            value={props.provider.base_url ?? ''}
+            disabled={props.request.busy()}
+            onChange={(value) => props.onChange({ base_url: value })}
+          >
+            <TextField.Input placeholder="留空使用官方地址" />
+          </FormField>
+          <FormField
+            label="API 密钥"
+            accessibleLabel="供应商 API 密钥"
+            value={props.provider.api_key ?? ''}
+            disabled={props.request.busy()}
+            onChange={(value) => props.onChange({ api_key: value })}
+          >
+            <TextField.Input
               type="password"
               autocomplete="new-password"
-              aria-label="供应商 API 密钥"
-              value={props.provider.api_key ?? ''}
-              onInput={(e) => props.onChange({ api_key: e.currentTarget.value })}
               placeholder={props.provider.has_api_key ? '已配置，留空保留原密钥' : 'API Key 或 {env:变量名}'}
             />
-          </label>
+          </FormField>
         </div>
         <div class="model-list">
           <For each={modelKeys()} fallback={<p class="settings-empty">暂无模型</p>}>
             {(key) => (
               <ModelEditor
                 model={props.provider.models.find((m) => m.key === key)!}
+                disabled={props.request.busy()}
                 onChange={(change) => updateModel(key, change)}
                 onRemove={() =>
                   props.onChange({ models: props.provider.models.filter((m) => m.key !== key) })
@@ -316,70 +334,66 @@ function ProviderEditor(props: {
             <div class="settings-field-grid">
               <label>
                 拉取协议
-                <select
-                  aria-label="拉取协议"
+                <SelectField
+                  label="拉取协议"
                   value={protocol()}
-                  onChange={(e) => setProtocol(e.currentTarget.value as Protocol)}
-                >
-                  <For each={protocols}>{(p) => <option value={p.id}>{p.label}</option>}</For>
-                </select>
-              </label>
-              <label>
-                筛选模型
-                <input
-                  aria-label="筛选拉取的模型"
-                  value={query()}
-                  onInput={(e) => setQuery(e.currentTarget.value)}
+                  disabled={props.request.busy()}
+                  onChange={(value) => setProtocol(value as Protocol)}
+                  options={protocolOptions}
                 />
               </label>
+              <FormField
+                label="筛选模型"
+                accessibleLabel="筛选拉取的模型"
+                value={query()}
+                disabled={props.request.busy()}
+                onChange={setQuery}
+              >
+                <TextField.Input />
+              </FormField>
             </div>
             <div class="remote-model-list">
               <For each={remote().filter((m) => m.id.toLowerCase().includes(query().toLowerCase()))}>
                 {(m) => (
                   <div>
                     <span>{m.id}</span>
-                    <Button
+                    <IconButton
+                      portalMount={() => document.getElementById('settings-dialog') ?? undefined}
                       class="icon-button"
                       type="button"
                       aria-label={
                         props.provider.models.some((added) => added.id === m.id) ? '已添加' : '添加'
                       }
-                      title="添加模型"
+                      tooltip="添加模型"
                       disabled={props.provider.models.some((added) => added.id === m.id)}
                       onClick={() => addModel(m.id)}
                     >
                       <Icon
                         name={props.provider.models.some((added) => added.id === m.id) ? 'check' : 'plus'}
                       />
-                    </Button>
+                    </IconButton>
                   </div>
                 )}
               </For>
             </div>
           </div>
         </Show>
-      </div>
-    </section>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }
 
 function ModelEditor(props: {
   model: ModelDraft;
+  disabled: boolean;
   onChange: (change: Partial<ModelDraft>) => void;
   onRemove: () => void;
 }) {
   const [expanded, setExpanded] = createSignal(!props.model.id);
-  const panelId = createUniqueId();
   return (
-    <div class="model-editor">
+    <Collapsible class="model-editor" open={expanded()} onOpenChange={setExpanded} forceMount>
       <div class="settings-item-row">
-        <Button
-          class="settings-item-trigger"
-          type="button"
-          aria-expanded={expanded()}
-          aria-controls={panelId}
-          onClick={() => setExpanded((v) => !v)}
-        >
+        <Collapsible.Trigger class="settings-item-trigger" type="button">
           <Icon name="chevron" />
           <span class="model-identity">
             <strong>{props.model.name || props.model.id || '新模型'}</strong>
@@ -388,81 +402,73 @@ function ModelEditor(props: {
             </Show>
           </span>
           <span class="model-protocol">{protocols.find((p) => p.id === props.model.protocol)?.label}</span>
-        </Button>
-        <Button
+        </Collapsible.Trigger>
+        <IconButton
+          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
           class="icon-button danger-text"
           type="button"
           aria-label="移除模型"
-          title="移除模型"
+          tooltip="移除模型"
           onClick={props.onRemove}
         >
           <Icon name="trash" />
-        </Button>
+        </IconButton>
       </div>
-      <div id={panelId} class="model-editor-content" hidden={!expanded()}>
+      <Collapsible.Content class="model-editor-content" hidden={!expanded()}>
         <div class="model-primary-fields">
-          <label>
-            模型 ID
-            <input
-              aria-label="模型 ID"
-              value={props.model.id}
-              onInput={(e) => props.onChange({ id: e.currentTarget.value })}
-              placeholder="供应商的模型 ID"
-            />
-          </label>
-          <label>
-            显示名称
-            <input
-              aria-label="模型显示名称"
-              value={props.model.name ?? ''}
-              onInput={(e) => props.onChange({ name: e.currentTarget.value })}
-              placeholder="留空使用模型 ID"
-            />
-          </label>
+          <FormField
+            label="模型 ID"
+            value={props.model.id}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ id: value })}
+          >
+            <TextField.Input placeholder="供应商的模型 ID" />
+          </FormField>
+          <FormField
+            label="显示名称"
+            accessibleLabel="模型显示名称"
+            value={props.model.name ?? ''}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ name: value })}
+          >
+            <TextField.Input placeholder="留空使用模型 ID" />
+          </FormField>
           <label>
             协议
-            <select
-              aria-label="模型协议"
+            <SelectField
+              label="模型协议"
               value={props.model.protocol}
-              onChange={(e) => props.onChange({ protocol: e.currentTarget.value as Protocol })}
-            >
-              <For each={protocols}>{(p) => <option value={p.id}>{p.label}</option>}</For>
-            </select>
-          </label>
-          <label>
-            上下文窗口（tokens）
-            <input
-              type="number"
-              min="1"
-              step="1"
-              aria-label="模型上下文窗口"
-              value={props.model.context_window ?? ''}
-              onInput={(e) =>
-                props.onChange({
-                  context_window: e.currentTarget.value ? Number(e.currentTarget.value) : null,
-                })
-              }
-              placeholder="使用默认值"
+              disabled={props.disabled}
+              onChange={(value) => props.onChange({ protocol: value as Protocol })}
+              options={protocolOptions}
             />
           </label>
+          <NumberField
+            class="form-field"
+            value={props.model.context_window?.toString() ?? ''}
+            disabled={props.disabled}
+            minValue={1}
+            step={1}
+            format={false}
+            changeOnWheel={false}
+            onChange={(value) => props.onChange({ context_window: value ? Number(value) : null })}
+          >
+            <NumberField.Label aria-label="模型上下文窗口">上下文窗口（tokens）</NumberField.Label>
+            <NumberField.Input placeholder="使用默认值" />
+          </NumberField>
         </div>
-        <details class="settings-advanced">
-          <summary>
-            <Icon name="chevron" class="disclosure-chevron" />
-            高级参数
-          </summary>
-          <label>
-            模型参数（JSON）
-            <textarea
-              aria-label="模型参数"
-              rows="3"
-              spellcheck={false}
-              value={props.model.optionsText ?? JSON.stringify(props.model.options, null, 2)}
-              onInput={(e) => props.onChange({ optionsText: e.currentTarget.value })}
-            />
-          </label>
-        </details>
-      </div>
-    </div>
+        <SettingsAdvanced label="高级参数">
+          <FormField
+            label="模型参数（JSON）"
+            accessibleLabel="模型参数"
+            value={props.model.optionsText ?? JSON.stringify(props.model.options, null, 2)}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ optionsText: value })}
+          >
+            <TextField.TextArea rows="3" spellcheck={false} />
+          </FormField>
+        </SettingsAdvanced>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }

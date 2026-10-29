@@ -1,6 +1,6 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
 use ash_core::{
-    AppError, AshError, BranchId, Delivery, Message, MessageId, MessageResult, ModelClient,
+    AppError, AshError, BranchId, Delivery, Input, Message, MessageId, MessageResult, ModelClient,
     ModelEvent, ModelRequest, ModelStream, Part, PartBody, ProtocolError, SessionId, StopReason,
     ToolProgress, Usage,
 };
@@ -9,6 +9,15 @@ use std::sync::{
     Arc,
 };
 use tokio::sync::Notify;
+
+#[test]
+fn generated_timestamps_are_fixed_width_utc_nanoseconds() {
+    let value = crate::storage::now();
+    assert_eq!(value.len(), 30);
+    assert_eq!(value.as_bytes()[19], b'.');
+    assert!(value[20..29].bytes().all(|byte| byte.is_ascii_digit()));
+    assert!(value.ends_with('Z'));
+}
 struct Fake {
     calls: AtomicUsize,
     started: Notify,
@@ -157,25 +166,34 @@ async fn registering_a_project_requires_an_existing_directory_and_creates_nothin
 }
 
 #[tokio::test]
-async fn unknown_schemas_are_rejected_without_modifying_the_database() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ash.sqlite3");
-    let database = rusqlite::Connection::open(&path).unwrap();
-    database.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('preserved'); PRAGMA user_version=99;").unwrap();
-    assert!(Store::open(dir.path()).await.is_err());
-    assert_eq!(
+async fn obsolete_and_unknown_schemas_are_rejected_without_modifying_the_database() {
+    for version in [6, 99] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ash.sqlite3");
+        let database = rusqlite::Connection::open(&path).unwrap();
         database
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        99
-    );
-    assert_eq!(
+            .execute_batch(
+                "CREATE TABLE original(value TEXT); INSERT INTO original VALUES('preserved');",
+            )
+            .unwrap();
         database
-            .query_row("SELECT value FROM original", [], |row| row
-                .get::<_, String>(0))
-            .unwrap(),
-        "preserved"
-    );
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert!(Store::open(dir.path()).await.is_err());
+        assert_eq!(
+            database
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+        assert_eq!(
+            database
+                .query_row("SELECT value FROM original", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "preserved"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -257,7 +275,7 @@ async fn cancelling_active_execution_wakes_the_next_queued_input() {
 }
 
 #[tokio::test]
-async fn project_overview_streams_the_current_part_without_loading_session_history() {
+async fn project_overview_reports_a_new_step_without_loading_session_history() {
     struct Streaming;
     impl ModelClient for Streaming {
         fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -300,6 +318,219 @@ async fn project_overview_streams_the_current_part_without_loading_session_histo
         Some(&part)
     );
     app.stop(id).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_overviews_report_step_boundaries_without_streaming_content() {
+    struct Streaming {
+        receiver: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ModelEvent>>>,
+        started: Notify,
+    }
+    impl ModelClient for Streaming {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let receiver = self.receiver.lock().unwrap().take().unwrap();
+            self.started.notify_one();
+            Ok(Box::pin(futures::stream::unfold(
+                receiver,
+                |mut receiver| async { receiver.recv().await.map(|event| (Ok(event), receiver)) },
+            )))
+        }
+    }
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let model = Arc::new(Streaming {
+        receiver: std::sync::Mutex::new(Some(receiver)),
+        started: Notify::new(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), model.clone()).await;
+    let id = root(&app, dir.path()).await;
+    let project_id = app.session(id).await.unwrap().session.project_id;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Project { project_id })
+        .await
+        .unwrap();
+    app.subscribe(observer.id(), 2, Scope::Session { session_id: id })
+        .await
+        .unwrap();
+    send(&app, id, MessageId::new(), "task".into(), None)
+        .await
+        .unwrap();
+    model.started.notified().await;
+    while let Some(event) = observer.recv().await {
+        if matches!(event, Observed::Change { change, .. } if matches!(&*change, Change::Session { view } if view.active_message_id.is_some()))
+        {
+            break;
+        }
+    }
+    tokio::time::pause();
+    for (delta, expected) in [("first", "first"), (" second", "first second")] {
+        sender.send(ModelEvent::Text(delta.into())).unwrap();
+        // Usage forces the engine's tail publication without relying on its wall-clock throttle.
+        sender
+            .send(ModelEvent::Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+            })
+            .unwrap();
+        let mut steps = Vec::new();
+        loop {
+            if let Observed::Change {
+                registrations,
+                change,
+            } = observer.recv().await.unwrap()
+            {
+                match &*change {
+                    Change::Session { view } => {
+                        assert_eq!(registrations, vec![1, 2]);
+                        steps.push(view.current_step.clone());
+                    }
+                    Change::MessageUpsert { message }
+                        if message.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text == expected)) => {
+                            assert_eq!(registrations, vec![2]);
+                            break;
+                        }
+                    _ => {}
+                }
+            }
+        }
+        if delta == "first" {
+            assert_eq!(steps.len(), 1, "a new step publishes one overview");
+            assert!(
+                matches!(&steps[0], Some(Part { body: PartBody::Text { text }, .. }) if text == "first")
+            );
+        } else {
+            assert!(
+                steps.is_empty(),
+                "text and usage changes within a step do not publish overviews"
+            );
+        }
+    }
+    // No delayed overview follows a burst of content updates, even after the old 200ms window.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    app.session(id).await.unwrap();
+    while let Ok(event) = observer.receiver.try_recv() {
+        assert!(
+            !matches!(event, Observed::Change { change, .. } if matches!(&*change, Change::Session { .. }))
+        );
+    }
+    sender
+        .send(ModelEvent::Reasoning("next step".into()))
+        .unwrap();
+    loop {
+        if let Observed::Change { change, .. } = observer.recv().await.unwrap() {
+            if let Change::Session { view } = &*change {
+                assert!(
+                    matches!(&view.current_step, Some(Part { body: PartBody::Reasoning { text, .. }, .. }) if text == "next step")
+                );
+                break;
+            }
+        }
+    }
+    let finishing = tokio::time::Instant::now();
+    {
+        let completion = async {
+            sender.send(ModelEvent::Stop(StopReason::EndTurn)).unwrap();
+            loop {
+                if let Observed::Change { change, .. } = observer.recv().await.unwrap() {
+                    if let Change::Session { view } = &*change {
+                        if view.active_message_id.is_none() && view.last_result.is_some() {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::pin!(completion);
+        // Keep virtual time fixed while SQLite finishes on its blocking worker.
+        loop {
+            tokio::select! {
+                _ = &mut completion => break,
+                _ = tokio::task::yield_now() => {},
+            }
+        }
+    }
+    assert_eq!(tokio::time::Instant::now(), finishing);
+    assert!(
+        matches!(app.session(id).await.unwrap().current_step, Some(Part { body: PartBody::Reasoning { text, .. }, .. }) if text == "next step")
+    );
+    while observer.receiver.try_recv().is_ok() {}
+    tokio::time::advance(std::time::Duration::from_millis(300)).await;
+    app.session(id).await.unwrap();
+    while let Ok(event) = observer.receiver.try_recv() {
+        if let Observed::Change { change, .. } = event {
+            if let Change::Session { view } = &*change {
+                assert!(
+                    view.active_message_id.is_none(),
+                    "completion must not publish a stale active overview"
+                );
+            }
+        }
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_overviews_report_current_tool_phases_without_republishing_other_tools() {
+    struct Tools(AtomicUsize);
+    impl ModelClient for Tools {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let mut events = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                ["missing_first", "missing_last"]
+                    .into_iter()
+                    .map(|name| ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![ModelEvent::Text("done".into())]
+            };
+            // Unknown tools exercise the ordinary running/finished path without external IO.
+            events.push(ModelEvent::Stop(StopReason::EndTurn));
+            Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Arc::new(Tools(AtomicUsize::new(0)))).await;
+    let id = root(&app, dir.path()).await;
+    let project_id = app.session(id).await.unwrap().session.project_id;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Project { project_id })
+        .await
+        .unwrap();
+    send(&app, id, MessageId::new(), "tools".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let mut phases = Vec::new();
+    let mut step_id = None;
+    while let Ok(event) = observer.receiver.try_recv() {
+        if let Observed::Change { change, .. } = event {
+            assert!(!matches!(&*change, Change::MessageUpsert { .. }));
+            if let Change::Session { view } = &*change {
+                if let Some(Part {
+                    id,
+                    body: PartBody::Tool { name, progress, .. },
+                    ..
+                }) = &view.current_step
+                {
+                    if name != "missing_last" {
+                        continue;
+                    }
+                    assert_eq!(*step_id.get_or_insert(*id), *id);
+                    phases.push(match progress {
+                        ToolProgress::Preparing { .. } => "preparing",
+                        ToolProgress::Running { .. } => "running",
+                        ToolProgress::Finished { .. } => "finished",
+                    });
+                }
+            }
+        }
+    }
+    // The last finished view is the content commit, not another tool's progress notification.
+    assert_eq!(phases, ["preparing", "running", "finished", "finished"]);
     app.shutdown().await.unwrap();
 }
 
@@ -438,6 +669,7 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
 async fn store_root(store: &Store, path: &std::path::Path) -> SessionId {
     let project = store.register_project(path.into(), None).await.unwrap();
     let id = SessionId::new();
+    let created_at = crate::storage::now();
     store
         .create_session(Session {
             id,
@@ -451,12 +683,135 @@ async fn store_root(store: &Store, path: &std::path::Path) -> SessionId {
             archived: false,
             revision: 0,
             origin: None,
-            created_at: crate::storage::now(),
+            updated_at: created_at.clone(),
+            created_at,
         })
         .await
         .unwrap();
     id
 }
+#[tokio::test]
+async fn session_activity_survives_reopen_without_changing_on_reads_or_metadata_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let created = store.session(id).await.unwrap();
+    assert_eq!(created.updated_at, created.created_at);
+    let branch = created.selected_branch_id;
+    let (input, _) = store
+        .send(
+            branch,
+            MessageId::new(),
+            Input::user("question"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let submitted = store.session(id).await.unwrap();
+    assert_eq!(submitted.updated_at, input.created_at);
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .confirm(
+            assistant.id,
+            vec![Part::text("answer")],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.session(id).await.unwrap().updated_at,
+        submitted.updated_at
+    );
+    let finished = store
+        .finish(assistant.id, MessageResult::Yielded, Usage::default())
+        .await
+        .unwrap();
+    let ash_core::MessageExecution::Finished { finished_at, .. } = finished.execution().unwrap()
+    else {
+        panic!("execution must be finished");
+    };
+    let mut session = store.session(id).await.unwrap();
+    assert_eq!(&session.updated_at, finished_at);
+    session.title = Some("renamed".into());
+    session.archived = true;
+    store
+        .update_session(session.clone(), session.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.session(id).await.unwrap().updated_at,
+        session.updated_at
+    );
+    let copy = SessionId::new();
+    store.copy_session(id, copy).await.unwrap();
+    let copied = store.session(copy).await.unwrap();
+    assert_eq!(copied.updated_at, copied.created_at);
+    store.close().await.unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    assert_eq!(
+        store.session(id).await.unwrap().updated_at,
+        session.updated_at
+    );
+    assert_eq!(
+        store.session(copy).await.unwrap().updated_at,
+        copied.updated_at
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn schema_five_is_rejected_without_adding_activity_or_rewriting_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    let (input, _) = store
+        .send(
+            branch,
+            MessageId::new(),
+            Input::user("preserved"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
+    database
+        .execute_batch("ALTER TABLE sessions DROP COLUMN updated_at; PRAGMA user_version=5;")
+        .unwrap();
+
+    assert!(Store::open(dir.path()).await.is_err());
+    assert_eq!(
+        database
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        database
+            .query_row("SELECT id FROM messages", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        input.id.to_string()
+    );
+    assert_eq!(
+        database
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='updated_at'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn deleting_a_running_root_removes_its_children_and_history_after_cancellation() {
     let dir = tempfile::tempdir().unwrap();
@@ -689,8 +1044,11 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
     assert_eq!(store.session(id).await.unwrap().revision, revision);
     let compact = store.compact(branch).await.unwrap();
     let summary = Part::new(PartBody::Summary {
-        text: "summary".into(),
-        covered_through: assistant.id,
+        progress: ash_core::SummaryProgress::Finished {
+            text: "summary".into(),
+            covered_through: assistant.id,
+            elapsed_seconds: 0,
+        },
     });
     let usage = Usage {
         input_tokens: 5,
@@ -828,6 +1186,67 @@ async fn removing_a_child_agent_permanently_deletes_it_before_the_tool_returns()
         .any(|p| matches!(&p.body, PartBody::Text{text} if text=="child removed"))));
     app.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn child_agents_use_the_current_default_model_instead_of_the_parent_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Collaborative {
+        parent: std::sync::Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let models = Models::from_config(
+        serde_json::from_value(serde_json::json!({
+            "providers": {
+                "p": {
+                    "api_key": "test",
+                    "models": {
+                        "parent": { "protocol": "openai", "context_window": 200000 },
+                        "default": { "protocol": "openai", "context_window": 200000 }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .with_client("p/parent", fake.clone())
+    .unwrap()
+    .with_client("p/default", fake)
+    .unwrap();
+    let app = App::open(
+        AppConfig {
+            data_dir: dir.path().into(),
+            model: Some("p/parent".into()),
+            ..Default::default()
+        },
+        Arc::new(models),
+    )
+    .await
+    .unwrap();
+    let id = root(&app, dir.path()).await;
+    app.set_default_model("p/default".into()).await.unwrap();
+    send(&app, id, MessageId::new(), "collaborate".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), app.drain(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let sessions = app.sessions(None, Some(id)).await.unwrap();
+    let children = sessions
+        .iter()
+        .filter(|view| view.session.parent_id == Some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    assert!(children
+        .iter()
+        .all(|view| view.session.config.model.as_str() == "p/default"));
+    assert_eq!(
+        app.session(id).await.unwrap().session.config.model.as_str(),
+        "p/parent"
+    );
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn child_wait_consumes_durable_replies_in_the_confirmed_tool_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -1005,6 +1424,35 @@ async fn an_observer_retains_changes_without_blocking_execution() {
 }
 
 #[tokio::test]
+async fn manual_compaction_of_one_exchange_covers_the_answer_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "input".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let before = app.read_session(id).await.unwrap();
+    let covered = before.messages.last().unwrap().id;
+    app.compact(id, app.session(id).await.unwrap().session.revision)
+        .await
+        .unwrap();
+    let history = app.read_session(id).await.unwrap();
+    let summary = history.messages.last().unwrap();
+    assert_eq!(summary.kind(), ash_core::MessageKind::Compaction);
+    assert!(matches!(summary.parts[0].body, PartBody::Summary {
+        progress: ash_core::SummaryProgress::Finished { covered_through, .. },
+    } if covered_through == covered));
+    app.shutdown().await.unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    assert_eq!(
+        app.read_session(id).await.unwrap().messages.last(),
+        Some(summary)
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -1059,6 +1507,64 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
         .unwrap();
     assert_eq!(context.model.summary(), None);
     assert_eq!(context.model.history().len(), 2);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_summary_without_uncovered_history_is_not_a_compaction_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let (_, covered) = stored_response(&store, id, "covered").await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    summary(&store, branch, covered.id, "existing summary").await;
+    let idle = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+        .await
+        .unwrap();
+    assert_eq!(idle.model.summary(), Some("existing summary"));
+    assert!(idle.model.history().is_empty());
+    assert!(idle.compaction.is_none());
+
+    store
+        .send(branch, MessageId::new(), Input::user("current"), None, None)
+        .await
+        .unwrap();
+    let (_, current) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let active = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m")
+        .await
+        .unwrap();
+    assert_eq!(active.model.current().unwrap().0.text(), "current");
+    assert_eq!(active.model.summary(), Some("existing summary"));
+    assert!(active.compaction.is_none());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_compaction_includes_the_latest_completed_exchange_when_an_execution_is_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let (_, retained) = stored_response(&store, id, "retained").await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    store
+        .send(branch, MessageId::new(), Input::user("current"), None, None)
+        .await
+        .unwrap();
+    let (_, current) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let context = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m")
+        .await
+        .unwrap();
+    let plan = context.compaction.unwrap();
+    assert_eq!(plan.covered_through, retained.id);
+    assert_eq!(plan.prefix.history().len(), 1);
     store.close().await.unwrap();
 }
 #[tokio::test]
@@ -1567,8 +2073,11 @@ async fn summary(store: &Store, branch: BranchId, covered_through: MessageId, te
         .confirm(
             message.id,
             vec![Part::new(PartBody::Summary {
-                text: text.into(),
-                covered_through,
+                progress: ash_core::SummaryProgress::Finished {
+                    text: text.into(),
+                    covered_through,
+                    elapsed_seconds: 0,
+                },
             })],
             Usage::default(),
             vec![],

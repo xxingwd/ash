@@ -1,0 +1,12 @@
+.branchSelect {
+  max-width: 120px;
+}
+.branchSelect :global(.select-trigger) {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-size: 0.75rem;
+  padding: 4px;
+}

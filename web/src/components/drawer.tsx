@@ -1,5 +1,5 @@
-import { children, onCleanup, onMount, Show, type JSX } from 'solid-js';
-import { Dialog } from '@kobalte/core/dialog';
+import { children, onCleanup, onMount, Show, untrack, type JSX } from 'solid-js';
+import * as Dialog from '@kobalte/core/dialog';
 import { drawer, closeDrawer, shouldRestoreDrawerFocus, type DrawerName } from '../overlays';
 
 export function Drawer(props: { name: DrawerName; class: string; label: string; children: JSX.Element }) {
@@ -22,7 +22,7 @@ export function Drawer(props: { name: DrawerName; class: string; label: string; 
         </aside>
       }
     >
-      <Dialog
+      <Dialog.Root
         open
         onOpenChange={(value) => {
           if (!value) closeDrawer();
@@ -37,12 +37,19 @@ export function Drawer(props: { name: DrawerName; class: string; label: string; 
             aria-modal="true"
             onOpenAutoFocus={(event) => {
               event.preventDefault();
-              document
-                .querySelector<HTMLElement>('.drawer-panel [data-close-drawer]')
-                ?.focus({ preventScroll: true });
+              // Focus dispatches DOM events synchronously. The close button's
+              // tooltip reads its open signal here; tracking that would rerun
+              // Kobalte's focus-scope effect and restore the background.
+              untrack(() =>
+                document
+                  .querySelector<HTMLElement>('.drawer-panel [data-close-drawer]')
+                  ?.focus({ preventScroll: true }),
+              );
             }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
+              // Kobalte dispatches this from the scope unmount timer, outside
+              // the focus-scope effect, so this focus is not tracked.
               if (shouldRestoreDrawerFocus())
                 document.getElementById(`toggle-${props.name}`)?.focus({ preventScroll: true });
             }}
@@ -50,7 +57,7 @@ export function Drawer(props: { name: DrawerName; class: string; label: string; 
             {content()}
           </Dialog.Content>
         </Dialog.Portal>
-      </Dialog>
+      </Dialog.Root>
     </Show>
   );
 }

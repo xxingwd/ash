@@ -1,11 +1,18 @@
+import { IconButton } from './icon-button';
+import { CheckField } from './check-field';
+import { FormField } from './form-field';
+import { SettingsAdvanced } from './settings-advanced';
+import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
-import { createMemo, createSignal, createUniqueId, For, onMount, Show } from 'solid-js';
+import { Collapsible } from '@kobalte/core/collapsible';
+import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
 import { header, openedProject } from '../store';
 import { useSettingsRequest, type ExtensionConfiguration, type McpServer, type Skill } from '../settings-api';
 import { SettingsFeedback } from './settings-models';
 import { Icon, Spinner } from './icon';
+import { SelectField } from './select-field';
 
 type EditableServer = McpServer & { key: string; argsText?: string; envText?: string };
 function jsonObject(value: string): Record<string, string> | null {
@@ -174,6 +181,7 @@ export function ExtensionsSettings() {
                 {(key) => (
                   <ServerEditor
                     server={servers().find((s) => s.key === key)!}
+                    disabled={request.busy()}
                     onChange={(change) => update(key, change)}
                     onRemove={() => setServers((values) => values.filter((s) => s.key !== key))}
                   />
@@ -193,24 +201,22 @@ export function ExtensionsSettings() {
                 添加 MCP
               </Button>
             </div>
-            <details class="settings-advanced">
-              <summary>
-                <Icon name="chevron" class="disclosure-chevron" />
-                导入 MCP 配置
-              </summary>
-              <label>
-                配置 JSON
-                <textarea
-                  aria-label="导入 MCP 配置 JSON"
+            <SettingsAdvanced label="导入 MCP 配置">
+              <FormField
+                label="配置 JSON"
+                accessibleLabel="导入 MCP 配置 JSON"
+                value={importText()}
+                disabled={request.busy()}
+                onChange={setImportText}
+              >
+                <TextField.TextArea
                   rows="4"
                   spellcheck={false}
-                  value={importText()}
-                  onInput={(e) => setImportText(e.currentTarget.value)}
                   placeholder={
                     '{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/path"]}}}'
                   }
                 />
-              </label>
+              </FormField>
               <Button
                 class="secondary-button"
                 type="button"
@@ -219,20 +225,21 @@ export function ExtensionsSettings() {
               >
                 导入配置
               </Button>
-            </details>
+            </SettingsAdvanced>
             <div class="settings-section-title">
               <h4>技能</h4>
               <div class="settings-heading-actions">
                 <span>{skills().length} 个</span>
-                <Button
+                <IconButton
+                  portalMount={() => document.getElementById('settings-dialog') ?? undefined}
                   class="icon-button"
                   type="button"
                   aria-label="刷新技能"
-                  title="重新加载本地技能"
+                  tooltip="重新加载本地技能"
                   onClick={refreshSkills}
                 >
                   <Icon name="refresh" />
-                </Button>
+                </IconButton>
               </div>
             </div>
             <div class="settings-list">
@@ -241,6 +248,7 @@ export function ExtensionsSettings() {
                   <SkillRow
                     skill={skill}
                     enabled={!disabled().includes(skill.name)}
+                    disabled={request.busy()}
                     onToggle={(enabled) =>
                       setDisabled((values) =>
                         enabled ? values.filter((name) => name !== skill.name) : [...values, skill.name],
@@ -255,38 +263,39 @@ export function ExtensionsSettings() {
                   <div class="skill-install">
                     <div class="settings-card-heading">
                       <strong>从 Git 安装技能</strong>
-                      <Button
+                      <IconButton
+                        portalMount={() => document.getElementById('settings-dialog') ?? undefined}
                         class="icon-button"
                         type="button"
                         aria-label="取消添加技能"
-                        title="取消添加技能"
+                        tooltip="取消添加技能"
                         onClick={() => setInstallOpen(false)}
                       >
                         <Icon name="close" />
-                      </Button>
+                      </IconButton>
                     </div>
-                    <label>
-                      Git 仓库地址
-                      <input
-                        aria-label="技能 Git 地址"
-                        value={gitUrl()}
-                        onInput={(e) => setGitUrl(e.currentTarget.value)}
-                        placeholder="https://github.com/owner/skills.git"
-                      />
-                    </label>
+                    <FormField
+                      label="Git 仓库地址"
+                      accessibleLabel="技能 Git 地址"
+                      value={gitUrl()}
+                      disabled={request.busy()}
+                      onChange={setGitUrl}
+                    >
+                      <TextField.Input placeholder="https://github.com/owner/skills.git" />
+                    </FormField>
                     <div class="settings-install-actions">
                       <label>
                         安装到
-                        <select
-                          aria-label="技能安装位置"
+                        <SelectField
+                          label="技能安装位置"
                           value={directory() ? scope() : 'user'}
-                          onChange={(e) => setScope(e.currentTarget.value)}
-                        >
-                          <Show when={directory()}>
-                            <option value="project">当前项目</option>
-                          </Show>
-                          <option value="user">用户目录</option>
-                        </select>
+                          disabled={request.busy()}
+                          onChange={setScope}
+                          options={[
+                            ...(directory() ? [{ value: 'project', label: '当前项目' }] : []),
+                            { value: 'user', label: '用户目录' },
+                          ]}
+                        />
                       </label>
                       <Button
                         class="secondary-button"
@@ -334,125 +343,114 @@ export function ExtensionsSettings() {
 
 function ServerEditor(props: {
   server: EditableServer;
+  disabled: boolean;
   onChange: (change: Partial<EditableServer>) => void;
   onRemove: () => void;
 }) {
   const [expanded, setExpanded] = createSignal(!props.server.name);
-  const panelId = createUniqueId();
   return (
-    <div class="mcp-setting">
+    <Collapsible class="mcp-setting" open={expanded()} onOpenChange={setExpanded} forceMount>
       <div class="settings-item-row">
-        <label class="settings-check">
-          <input
-            type="checkbox"
-            aria-label={`启用 MCP ${props.server.name || '新服务'}`}
-            checked={props.server.enabled}
-            onChange={(e) => props.onChange({ enabled: e.currentTarget.checked })}
-          />
-        </label>
-        <Button
-          class="settings-item-trigger"
-          type="button"
-          aria-expanded={expanded()}
-          aria-controls={panelId}
-          onClick={() => setExpanded((v) => !v)}
-        >
+        <CheckField
+          label={`启用 MCP ${props.server.name || '新服务'}`}
+          checked={props.server.enabled}
+          disabled={props.disabled}
+          onChange={(enabled) => props.onChange({ enabled })}
+        />
+        <Collapsible.Trigger class="settings-item-trigger" type="button">
           <Icon name="chevron" />
           <strong>{props.server.name || '新 MCP 服务'}</strong>
-        </Button>
-        <Button
+        </Collapsible.Trigger>
+        <IconButton
+          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
           class="icon-button danger-text"
           type="button"
           aria-label="移除 MCP"
-          title="移除 MCP 服务"
+          tooltip="移除 MCP 服务"
           onClick={props.onRemove}
         >
           <Icon name="trash" />
-        </Button>
+        </IconButton>
       </div>
-      <div id={panelId} class="settings-item-content" hidden={!expanded()}>
+      <Collapsible.Content class="settings-item-content" hidden={!expanded()}>
         <div class="settings-field-grid">
-          <label>
-            服务名称
-            <input
-              aria-label="MCP 名称"
-              value={props.server.name}
-              onInput={(e) => props.onChange({ name: e.currentTarget.value })}
-              placeholder="例如 filesystem"
-            />
-          </label>
-          <label>
-            启动命令
-            <input
-              aria-label="MCP 启动命令"
-              value={props.server.command}
-              onInput={(e) => props.onChange({ command: e.currentTarget.value })}
-              placeholder="例如 npx 或 uvx"
-            />
-          </label>
+          <FormField
+            label="服务名称"
+            accessibleLabel="MCP 名称"
+            value={props.server.name}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ name: value })}
+          >
+            <TextField.Input placeholder="例如 filesystem" />
+          </FormField>
+          <FormField
+            label="启动命令"
+            accessibleLabel="MCP 启动命令"
+            value={props.server.command}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ command: value })}
+          >
+            <TextField.Input placeholder="例如 npx 或 uvx" />
+          </FormField>
         </div>
-        <details class="settings-advanced">
-          <summary>
-            <Icon name="chevron" class="disclosure-chevron" />
-            参数与环境变量
-          </summary>
+        <SettingsAdvanced label="参数与环境变量">
           <div class="settings-field-grid">
-            <label>
-              启动参数（JSON 数组）
-              <textarea
-                aria-label="MCP 参数"
-                rows="3"
-                spellcheck={false}
-                value={props.server.argsText ?? JSON.stringify(props.server.args, null, 2)}
-                onInput={(e) => props.onChange({ argsText: e.currentTarget.value })}
-              />
-            </label>
-            <label>
-              环境变量（JSON 对象）
-              <textarea
-                aria-label="MCP 环境变量"
-                rows="3"
-                spellcheck={false}
-                value={props.server.envText ?? JSON.stringify(props.server.env ?? {}, null, 2)}
-                onInput={(e) => props.onChange({ envText: e.currentTarget.value })}
-              />
-            </label>
+            <FormField
+              label="启动参数（JSON 数组）"
+              accessibleLabel="MCP 参数"
+              value={props.server.argsText ?? JSON.stringify(props.server.args, null, 2)}
+              disabled={props.disabled}
+              onChange={(value) => props.onChange({ argsText: value })}
+            >
+              <TextField.TextArea rows="3" spellcheck={false} />
+            </FormField>
+            <FormField
+              label="环境变量（JSON 对象）"
+              accessibleLabel="MCP 环境变量"
+              value={props.server.envText ?? JSON.stringify(props.server.env ?? {}, null, 2)}
+              disabled={props.disabled}
+              onChange={(value) => props.onChange({ envText: value })}
+            >
+              <TextField.TextArea rows="3" spellcheck={false} />
+            </FormField>
           </div>
-        </details>
-      </div>
-    </div>
+        </SettingsAdvanced>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }
 
-function SkillRow(props: { skill: Skill; enabled: boolean; onToggle: (enabled: boolean) => void }) {
+function SkillRow(props: {
+  skill: Skill;
+  enabled: boolean;
+  disabled: boolean;
+  onToggle: (enabled: boolean) => void;
+}) {
   const [expanded, setExpanded] = createSignal(false);
-  const panelId = createUniqueId();
   return (
-    <div class="skill-setting">
+    <Collapsible class="skill-setting" open={expanded()} onOpenChange={setExpanded} forceMount>
       <div class="settings-item-row">
-        <label class="settings-check settings-grow">
-          <input
-            type="checkbox"
-            checked={props.enabled}
-            onChange={(e) => props.onToggle(e.currentTarget.checked)}
-          />
+        <CheckField
+          class="settings-grow"
+          label={props.skill.name}
+          checked={props.enabled}
+          disabled={props.disabled}
+          onChange={props.onToggle}
+        >
           <strong>{props.skill.name}</strong>
-        </label>
-        <Button
+        </CheckField>
+        <Collapsible.Trigger
           class="icon-button settings-detail-trigger"
           type="button"
           aria-label={`查看 ${props.skill.name} 详情`}
           title="查看技能详情"
-          aria-expanded={expanded()}
-          aria-controls={panelId}
-          onClick={() => setExpanded((v) => !v)}
         >
           <Icon name="chevron" />
-        </Button>
+        </Collapsible.Trigger>
       </div>
-      <p id={panelId} class="skill-description" hidden={!expanded()}>
+      <Collapsible.Content as="p" class="skill-description" hidden={!expanded()}>
         {props.skill.description}
-      </p>
-    </div>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }

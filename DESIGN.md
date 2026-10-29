@@ -40,12 +40,17 @@ Consumed by a confirmed tool Part, or Withdrawn. Its FIFO queue_order is immutab
 Queued/consumed/withdrawn messages have no parent; claiming attaches a user Message to the selected
 head and creates its assistant child in one transaction. A session has at most one running Message.
 Assistant and manual compaction messages have Running/Finished execution with usage and a terminal
-result. These are facts; transient preparation, model calls and tool calls do not add public phases.
+result. These are facts; transient preparation and model calls do not add message phases.
 
 Parts contain Text, Image, Reasoning, Tool or Summary. Tool progress distinguishes incomplete JSON,
 parsed running input and a finished result. Tool call IDs belong to provider exchanges; PartId is
 the durable application identity. Tool results preserve images and structured received inputs.
-Summary coverage references an ancestor Message, not insertion time or a numeric public sequence.
+Summary progress is Running, Finished, Failed or Cancelled. Manual and automatic triggers use the
+same engine operation and stable PartId from live preview to durable result. Running summaries are
+temporary; terminal summaries are confirmed. Only Finished summaries replace model context and
+invalidate covered provider continuations; only that variant carries text and covered_through.
+Their coverage references an ancestor Message, not insertion
+time or a numeric public sequence. Failed and cancelled summaries preserve the original context.
 
 SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images.
 All typed images, including tool attachments and received Agent inputs, use BLOBs. Headers and
@@ -117,8 +122,10 @@ fork, token-offset fork or partial-message usage reconstruction.
 
 ## Observation and clients
 
-The Web client keeps one canonical fact projection. A SessionId gets an in-memory view only on
-first visit; drafts allocate that id before creation and keep the same view afterward. Each view
+The Web client keeps one canonical fact projection. Each project has one local new-session view,
+with no SessionId until creation succeeds. The first send saves the complete creation request;
+uncertain retries reuse it. Creation transfers the same view and input to the server SessionId.
+Existing sessions get an in-memory view only on first visit. Each view
 owns input, pending operations and a workspace. Reading position, follow and expansion belong to
 the pane instance, so the same session can be open twice without sharing scroll state. Selection
 is synchronous; a scoped subscription supplies fresh facts independently. Cached content stays
@@ -137,8 +144,15 @@ summaries and actual communications. Other branches' payloads are loaded when se
 fetch, cursor history API, polling or separate collaboration log is required to render it. Session
 views include the current Part from the live execution or the selected head. It is not stored
 separately or summarized. Cards reuse the conversation Step renderer. Project subscribers receive
-this Part with session changes, coalesced with the existing 50 ms message publication; only the
-session scope receives the complete execution transcript.
+this Part with session changes. Overviews publish at step identity changes, tool or summary phase
+changes, content commits and execution lifecycle or other session data changes. Text, tool argument,
+reasoning duration and usage deltas within a step do not publish overviews. There is no overview
+refresh timer or separate Step subscription. The engine publishes new Parts immediately, while
+throttling content deltas within a Part. Active executions own confirmed messages and temporary
+Parts, with no cached Session view. Step transitions are detected by borrowing the previous and next
+Parts before mutation; only a transition rebuilds and publishes the ordinary Session view from the
+same source as snapshots and lifecycle events. Complete Message upserts retain their 50 ms cadence
+and go only to session scopes. Queue changes update session data, not execution status.
 
 Snapshot capture and registration share Runtime's mutation boundary. Matching registrations are
 fixed at publication; a connection writer preserves response/event order. Branch changes send a

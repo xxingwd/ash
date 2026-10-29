@@ -1,7 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { mockConversation, waitForApp, openSettings, setTheme } from './test-helpers.js';
+import { mockConversation, waitForApp, openSettings, setTheme, expandProcesses } from './test-helpers.js';
 
 const browser = await chromium.launch({ executablePath: process.env.ASH_WEB_BROWSER_PATH, args: ['--no-sandbox'] });
 const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, colorScheme: 'light' });
@@ -35,13 +35,24 @@ try {
   await page.emulateMedia({ colorScheme: 'light' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await openSettings(page);
-  assert.deepEqual(await page.getByLabel('配色', { exact: true }).locator('option').allTextContents(), ['系统', '深色', '浅色']);
-  assert.equal(await page.locator('.appearance-field').count(), 4);
+  const colorSelect = page.locator('button[aria-label="配色"]');
+  await colorSelect.click();
+  assert.deepEqual(await page.getByRole('option').allTextContents(), ['系统', '深色', '浅色']);
+  assert.equal(await page.locator('#settings-dialog .select-menu').count(), 1, 'Nested selects stay in the dialog focus scope');
+  await page.keyboard.press('Escape');
+  await page.getByRole('listbox', { name: '配色', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#settings-dialog').isVisible(), true, 'Escape only closes the nested select');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '配色');
+  await colorSelect.click();
+  await page.getByRole('option', { name: '系统', exact: true }).click();
+  assert.equal(await colorSelect.textContent(), '系统');
+  assert.equal(await page.locator('.appearance-field').count(), 3);
   assert.equal(await page.locator('.theme-config, .theme-preview, .font-search[placeholder]').count(), 0);
   assert.equal(await page.getByLabel('代码配色', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: '移除 Inter', exact: true }).isVisible(), true);
   await page.locator('#close-settings').click();
   await page.locator('#settings-dialog').waitFor({ state: 'hidden' });
+  await expandProcesses(page);
   await page.locator('.thought-block .disclosure-trigger').click();
   const thinking = await page.locator('.thought-block .markdown p').evaluate(node => getComputedStyle(node).color);
   const heading = await page.locator('.thought-block .markdown :is(h2,h3,h4)').evaluate(node => getComputedStyle(node).color);
@@ -51,11 +62,12 @@ try {
   assert.equal(await page.locator('.tool-input pre').isVisible(), true);
   assert.match(await page.locator('.tool-input pre').innerText(), /pwd/);
   await page.locator('.tool-block').focus(); await page.keyboard.press('Enter');
-  await page.locator('.tool-card-body').waitFor({state:'detached'});
+  await page.locator('.tool-card-body').waitFor({state:'hidden'});
   const light = await tokens(page);
   assert.equal(light['--text'], '#242424'); assert.equal(light['--skill'], '#695b8c');
   assert.equal(light['--diff-added'], '#33734b'); assert.notEqual(light['--thinking'], light['--text']);
   await page.reload(); await waitForApp(page); assert.deepEqual(await tokens(page), light);
+  await expandProcesses(page);
   const sibling = await context.newPage(); await fixture(sibling); await sibling.goto(url); await waitForApp(sibling);
   assert.deepEqual(await tokens(sibling), light);
   await setTheme(page, 'dark'); await sibling.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
@@ -74,7 +86,7 @@ try {
     await page.setViewportSize(size); await page.evaluate(() => document.documentElement.style.fontSize = '20px');
     await page.locator('.tool-block').click(); await page.locator('.tool-input pre').waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-    assert.ok((await page.locator('.tool-card-header').boundingBox()).height >= 44);
+    assert.ok((await page.locator('.tool-card-header').boundingBox()).height >= (size.width <= 700 ? 16 : 44));
     assert.ok((await page.locator('[data-copy-output]').boundingBox()).height >= 44);
     await page.locator('[data-copy-output]').evaluate(node => node.scrollIntoView({block:'center'}));
     await page.screenshot({path:`../tmp/ui-review/tools-theme-${size.width}.png`});

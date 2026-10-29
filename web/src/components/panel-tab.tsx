@@ -1,9 +1,9 @@
 import { Tabs } from '@kobalte/core/tabs';
-import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
 import { Icon } from './icon';
 import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 
-export function WorkspaceTab(props: {
+export function PanelTab(props: {
   value: string;
   title: string;
   description?: string;
@@ -53,14 +53,14 @@ export function WorkspaceTab(props: {
         <span class="workspace-tab-label">{props.title}</span>
       </Tabs.Trigger>
       <Show when={props.close}>
-        <Button
+        <IconButton
           class="tab-close"
           aria-label={`关闭 ${props.title}`}
-          title={`关闭 ${props.title}`}
+          tooltip={`关闭 ${props.title}`}
           onClick={props.close}
         >
           <Icon name="close" />
-        </Button>
+        </IconButton>
       </Show>
     </div>
   );

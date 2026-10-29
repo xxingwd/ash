@@ -1,0 +1,13 @@
+.content {
+  z-index: 80;
+  max-width: min(24rem, calc(100vw - 16px));
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-3);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}

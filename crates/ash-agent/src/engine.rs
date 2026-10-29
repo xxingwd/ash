@@ -5,10 +5,10 @@ use crate::{
 use ash_core::{
     AppError, AshError, CancellationToken, Input, Message, MessageId, MessageKind, MessageResult,
     ModelClient, ModelContext, ModelEvent, ModelRequest, ModelStream, Part, PartBody, PartId,
-    PreparedModelRequest, ProtocolError, ProviderData, SessionId, StopReason, ToolContext,
-    ToolError, ToolOutput, ToolProgress, ToolTimeout, Usage,
+    PreparedModelRequest, ProtocolError, ProviderData, SessionId, StopReason, SummaryProgress,
+    ToolContext, ToolError, ToolOutput, ToolProgress, ToolTimeout, Usage,
 };
-use futures::{future::join_all, StreamExt};
+use futures::{stream, StreamExt};
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -153,7 +153,7 @@ pub async fn run(
         limits,
     } = execution;
     let mut runner = Runner {
-        model,
+        model: model.as_ref(),
         agent,
         context,
         session_id,
@@ -178,8 +178,8 @@ pub async fn run(
     };
     runner.committer.finish(result, runner.usage)
 }
-struct Runner {
-    model: Arc<dyn ModelClient>,
+struct Runner<'a> {
+    model: &'a dyn ModelClient,
     agent: Agent,
     context: Context,
     session_id: SessionId,
@@ -189,37 +189,38 @@ struct Runner {
     limits: Limits,
     usage: Usage,
 }
-impl Runner {
-    fn request(&self) -> ModelRequest {
+impl<'a> Runner<'a> {
+    fn request(&self, context: ModelContext) -> ModelRequest {
         ModelRequest {
             model: self.agent.model().clone(),
             session_id: Some(self.session_id),
             system: self.agent.system_prompt(),
-            context: self.context.model.clone(),
+            context,
             tools: self.agent.tool_definitions(),
             max_tokens: None,
         }
     }
     async fn run_loop(&mut self) -> Result<MessageResult, AshError> {
-        let model = self.model.clone();
         loop {
             if self.cancellation.is_cancelled() {
                 return Err(AshError::Cancelled);
             }
-            let (mut prepared, mut tokens) = prepare_request(model.as_ref(), self.request())?;
-            if needs_compaction(tokens, self.agent.max_context_tokens())
+            let (prepared, tokens) =
+                prepare_request(self.model, self.request(self.context.model.clone()))?;
+            let prepared = if needs_compaction(tokens, self.agent.max_context_tokens())
                 && self.context.compaction.is_some()
             {
                 drop(prepared);
-                self.compact().await?;
-                (prepared, tokens) = prepare_request(model.as_ref(), self.request())?;
-            }
-            if tokens > self.agent.max_context_tokens() {
-                return Err(AshError::Config(format!(
-                    "context {tokens} exceeds model limit {}",
-                    self.agent.max_context_tokens()
-                )));
-            }
+                self.compact().await?
+            } else {
+                if tokens > self.agent.max_context_tokens() {
+                    return Err(AshError::Config(format!(
+                        "context {tokens} exceeds model limit {}",
+                        self.agent.max_context_tokens()
+                    )));
+                }
+                prepared
+            };
             match self.call(prepared, true).await? {
                 ModelResponse::Cancelled { .. } => return Err(AshError::Cancelled),
                 ModelResponse::Failed { error, .. } => return Err(error.into()),
@@ -302,18 +303,9 @@ impl Runner {
     }
     async fn execute_tool_batches(&self, parts: &mut [Part]) {
         for batch in parts.chunks_mut(8) {
-            let completed = join_all(
-                batch
-                    .iter()
-                    .filter(|part| matches!(part.body, PartBody::Tool { .. }))
-                    .map(|part| self.tool(part)),
-            )
-            .await;
-            for part in completed {
-                if let Some(target) = batch.iter_mut().find(|candidate| candidate.id == part.id) {
-                    *target = part;
-                }
-            }
+            stream::iter(batch)
+                .for_each_concurrent(None, |part| self.tool(part))
+                .await;
         }
     }
     async fn confirm_parts(&mut self, parts: Vec<Part>) -> Result<(), AshError> {
@@ -349,13 +341,12 @@ impl Runner {
         }
         Ok(())
     }
-    async fn tool(&self, part: &Part) -> Part {
-        let mut part = part.clone();
+    async fn tool(&self, part: &mut Part) {
         let PartBody::Tool { name, progress, .. } = &mut part.body else {
-            return part;
+            return;
         };
         let ToolProgress::Preparing { input_text } = progress else {
-            return part;
+            return;
         };
         let parsed = serde_json::from_str(input_text)
             .map_err(|e| ToolError::Execution(format!("invalid tool arguments: {e}")));
@@ -374,11 +365,10 @@ impl Runner {
         };
         let result = limit_tool_result(result).map_err(|e| e.to_string());
         let PartBody::Tool { progress, .. } = &mut part.body else {
-            return part;
+            return;
         };
         *progress = ToolProgress::Finished { input, result };
         self.events.tool(part.clone()).await;
-        part
     }
     async fn execute_tool(
         &self,
@@ -421,20 +411,66 @@ impl Runner {
             })
             .await?
     }
-    async fn compact(&mut self) -> Result<(), AshError> {
+    async fn compact(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
         let plan = self
             .context
             .compaction
             .take()
             .ok_or_else(|| AshError::Config("no complete history prefix to compact".into()))?;
-        let prompt = plan
-            .prefix
+        let started = Instant::now();
+        let mut part = Part::new(PartBody::Summary {
+            progress: SummaryProgress::Running {
+                started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            },
+        });
+        self.events.tail(vec![part.clone()], self.usage).await;
+        let result = self.compact_text(&plan.prefix).await.and_then(|summary| {
+            self.compacted_context(&plan, &summary)
+                .map(|(context, prepared)| (summary, context, prepared))
+        });
+        let elapsed_seconds = started.elapsed().as_secs();
+        let progress = match &result {
+            Ok((text, _, _)) => SummaryProgress::Finished {
+                text: text.clone(),
+                covered_through: plan.covered_through,
+                elapsed_seconds,
+            },
+            Err(AshError::Cancelled) => SummaryProgress::Cancelled { elapsed_seconds },
+            Err(error) => SummaryProgress::Failed {
+                elapsed_seconds,
+                error: error.to_string(),
+            },
+        };
+        part.body = PartBody::Summary { progress };
+        self.committer.commit(vec![part], self.usage).await?;
+        let (_, context, prepared) = result?;
+        self.context.model = context;
+        Ok(prepared)
+    }
+
+    fn compacted_context(
+        &self,
+        plan: &Compaction,
+        summary: &str,
+    ) -> Result<(ModelContext, PreparedModelRequest<'a>), AshError> {
+        let mut context = self.context.model.clone();
+        context.compact(plan.prefix.history().len(), summary.to_owned())?;
+        let (prepared, tokens) = prepare_request(self.model, self.request(context.clone()))?;
+        if tokens > self.agent.max_context_tokens() {
+            return Err(AshError::Config(format!(
+                "context {tokens} exceeds model limit {} after compaction",
+                self.agent.max_context_tokens()
+            )));
+        }
+        Ok((context, prepared))
+    }
+    async fn compact_text(&mut self, prefix: &ModelContext) -> Result<String, AshError> {
+        let prompt = prefix
             .compact_prompt()
             .map_err(|e| AshError::Config(e.to_string()))?
             .ok_or_else(|| AshError::Config("no history to compact".into()))?;
-        let model = self.model.clone();
         let (prepared, tokens) = prepare_request(
-            model.as_ref(),
+            self.model,
             ModelRequest {
                 model: self.agent.model().clone(),
                 session_id: Some(self.session_id),
@@ -447,21 +483,7 @@ impl Runner {
         if tokens > self.agent.max_context_tokens() {
             return Err(AppError::PayloadTooLarge.into());
         }
-        let response = self.call(prepared, false).await?;
-        let text = summary_text(response)?;
-        self.committer
-            .commit(
-                vec![Part::new(PartBody::Summary {
-                    covered_through: plan.covered_through,
-                    text: text.clone(),
-                })],
-                self.usage,
-            )
-            .await?;
-        self.context
-            .model
-            .compact(plan.prefix.history().len(), text)?;
-        Ok(())
+        summary_text(self.call(prepared, false).await?)
     }
 }
 fn prepare_request(
@@ -570,7 +592,7 @@ async fn collect_response(
                         ProtocolError::InvalidResponse("model output limit exceeded".into()),
                     ));
                 }
-                accumulator.apply(events, item, base_usage).await;
+                accumulator.update(events, item, base_usage).await;
             }
             Err(error) => return accumulator.finish(ResponseEnd::Failed(error)),
         }
@@ -601,8 +623,7 @@ impl ResponseAccumulator {
             output_tokens: 0,
         }
     }
-    async fn apply(&mut self, events: Option<&Events>, event: ModelEvent, base_usage: Usage) {
-        let usage_changed = matches!(event, ModelEvent::Usage { .. });
+    fn apply(&mut self, event: ModelEvent, route: &str) {
         match event {
             ModelEvent::Continuation(data) => {
                 self.finish_thought();
@@ -612,7 +633,7 @@ impl ResponseAccumulator {
                     elapsed_seconds: 0,
                 });
                 part.provider = Some(ProviderData {
-                    route: events.map_or("", |e| e.route.as_str()).into(),
+                    route: route.into(),
                     protocol: data.protocol,
                     model: data.model,
                     data: data.data,
@@ -630,7 +651,11 @@ impl ResponseAccumulator {
             ModelEvent::Reasoning(text) => {
                 self.first_output_at.get_or_insert_with(Instant::now);
                 match self.content.last_mut().map(|p| &mut p.body) {
-                    Some(PartBody::Reasoning { text: existing, .. }) => existing.push_str(&text),
+                    Some(PartBody::Reasoning { text: existing, .. })
+                        if self.thought_started_at.is_some() =>
+                    {
+                        existing.push_str(&text);
+                    }
                     _ => {
                         self.thought_started_at = Some(Instant::now());
                         self.content.push(Part::new(PartBody::Reasoning {
@@ -664,12 +689,19 @@ impl ResponseAccumulator {
             }
             ModelEvent::Stop(_) => {}
         }
+    }
+    async fn update(&mut self, events: Option<&Events>, event: ModelEvent, base_usage: Usage) {
+        let usage_changed = matches!(event, ModelEvent::Usage { .. });
+        let part_count = self.content.len();
+        self.apply(event, events.map_or("", |events| events.route.as_str()));
         if let Some(events) = events {
-            if usage_changed
+            if self.content.len() != part_count
+                || usage_changed
                 || self
                     .last_published
                     .is_none_or(|at| at.elapsed() >= Duration::from_millis(50))
             {
+                self.stamp_thought();
                 events
                     .tail(
                         self.content.clone(),
@@ -707,16 +739,20 @@ impl ResponseAccumulator {
             generation_ms: elapsed_generation_ms(self.first_output_at),
         }
     }
-    fn finish_thought(&mut self) {
-        let Some(started) = self.thought_started_at.take() else {
+    fn stamp_thought(&mut self) {
+        let Some(started) = self.thought_started_at else {
             return;
         };
         if let Some(PartBody::Reasoning {
             elapsed_seconds, ..
-        }) = self.content.last_mut().map(|p| &mut p.body)
+        }) = self.content.last_mut().map(|part| &mut part.body)
         {
             *elapsed_seconds = started.elapsed().as_secs();
         }
+    }
+    fn finish_thought(&mut self) {
+        self.stamp_thought();
+        self.thought_started_at = None;
     }
 }
 fn has_tool_calls(content: &[Part]) -> bool {
@@ -822,6 +858,125 @@ mod tests {
         },
     };
 
+    #[tokio::test]
+    async fn publishes_thought_elapsed_before_completion() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let events = Events::new(MessageId::new(), "test/model".into(), sender);
+        let mut response = ResponseAccumulator::new();
+        response
+            .update(
+                Some(&events),
+                ModelEvent::Reasoning("first".into()),
+                Usage::default(),
+            )
+            .await;
+        receiver.recv().await.unwrap();
+        response.thought_started_at = Some(Instant::now() - Duration::from_secs(2));
+        response.last_published = None;
+        response
+            .update(
+                Some(&events),
+                ModelEvent::Reasoning(" second".into()),
+                Usage::default(),
+            )
+            .await;
+        let EngineEvent::Tail { parts, .. } = receiver.recv().await.unwrap() else {
+            panic!("expected streamed parts");
+        };
+        assert!(
+            matches!(&parts[0].body, PartBody::Reasoning { text, elapsed_seconds }
+            if text == "first second" && *elapsed_seconds >= 2)
+        );
+        assert!(response.thought_started_at.is_some());
+    }
+
+    #[test]
+    fn freezes_thought_elapsed_when_text_starts() {
+        let mut response = ResponseAccumulator::new();
+        response.apply(ModelEvent::Reasoning("thought".into()), "");
+        response.thought_started_at = Some(Instant::now() - Duration::from_secs(3));
+        response.apply(ModelEvent::Text("answer".into()), "");
+        let thought = response.content[0].clone();
+        response.stamp_thought();
+        assert_eq!(response.content[0], thought);
+        assert!(response.thought_started_at.is_none());
+        assert!(
+            matches!(thought.body, PartBody::Reasoning { elapsed_seconds, .. } if elapsed_seconds >= 3)
+        );
+    }
+
+    #[test]
+    fn starts_thought_timer_after_private_continuation() {
+        let mut response = ResponseAccumulator::new();
+        response.apply(
+            ModelEvent::Continuation(ash_core::Continuation {
+                protocol: "test".into(),
+                model: "model".into(),
+                data: serde_json::json!({"private": "opaque"}),
+            }),
+            "",
+        );
+        response.apply(ModelEvent::Reasoning("visible".into()), "");
+        assert_eq!(response.content.len(), 2);
+        assert!(response.content[0].provider.is_some());
+        assert!(response.content[1].provider.is_none());
+        assert!(response.thought_started_at.is_some());
+    }
+
+    #[test]
+    fn applies_model_events_without_publication() {
+        let mut response = ResponseAccumulator::new();
+        let call_id = ash_core::ToolCallId::new();
+        for event in [
+            ModelEvent::Reasoning("first".into()),
+            ModelEvent::Reasoning(" thought".into()),
+            ModelEvent::Text("an".into()),
+            ModelEvent::Text(" answer".into()),
+            ModelEvent::ToolCall {
+                id: call_id.clone(),
+                name: "effect".into(),
+                arguments: "{\"value\":1}".into(),
+            },
+            ModelEvent::Continuation(ash_core::Continuation {
+                protocol: "test".into(),
+                model: "model".into(),
+                data: serde_json::json!({"private": "opaque"}),
+            }),
+            ModelEvent::Usage {
+                input_tokens: 12,
+                output_tokens: 7,
+            },
+            ModelEvent::Usage {
+                input_tokens: 5,
+                output_tokens: 9,
+            },
+            ModelEvent::Stop(StopReason::EndTurn),
+        ] {
+            response.apply(event, "test/model");
+        }
+        assert_eq!(response.content.len(), 4);
+        assert!(matches!(&response.content[0].body,
+            PartBody::Reasoning { text, .. } if text == "first thought"));
+        assert!(matches!(&response.content[1].body,
+            PartBody::Text { text } if text == "an answer"));
+        assert!(matches!(&response.content[2].body,
+            PartBody::Tool { call_id: id, name, progress: ToolProgress::Preparing { input_text } }
+            if id == &call_id && name == "effect" && input_text == "{\"value\":1}"));
+        assert_eq!(
+            response.content[3].provider,
+            Some(ProviderData {
+                route: "test/model".into(),
+                protocol: "test".into(),
+                model: "model".into(),
+                data: serde_json::json!({"private": "opaque"}),
+            })
+        );
+        assert_eq!(response.stats().input_tokens, 12);
+        assert_eq!(response.stats().output_tokens, 9);
+        assert!(response.last_published.is_none());
+        assert!(response.thought_started_at.is_none());
+    }
+
     struct Scripted {
         responses: Mutex<VecDeque<Vec<ModelEvent>>>,
         requests: Mutex<Vec<ModelRequest>>,
@@ -911,6 +1066,60 @@ mod tests {
         (task.await.unwrap(), message.parts)
     }
     #[tokio::test]
+    async fn streaming_part_boundaries_bypass_the_content_throttle() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let events = Events::new(MessageId::new(), "test".into(), sender);
+        let mut accumulator = ResponseAccumulator::new();
+        for event in [
+            ModelEvent::Reasoning("thinking".into()),
+            ModelEvent::Text("answer".into()),
+            ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        ] {
+            // A boundary must reach Runtime even immediately after the previous publication.
+            accumulator.last_published = Some(Instant::now() + Duration::from_secs(60));
+            accumulator
+                .update(Some(&events), event, Usage::default())
+                .await;
+            let EngineEvent::Tail { parts, .. } =
+                receiver.try_recv().expect("new Part publishes immediately")
+            else {
+                panic!("expected a streaming tail");
+            };
+            assert_eq!(
+                parts.last().unwrap().id,
+                accumulator.content.last().unwrap().id
+            );
+        }
+        accumulator.last_published = Some(Instant::now() + Duration::from_secs(60));
+        accumulator
+            .update(
+                Some(&events),
+                ModelEvent::Text("next".into()),
+                Usage::default(),
+            )
+            .await;
+        receiver
+            .try_recv()
+            .expect("switching from a tool to text publishes immediately");
+        accumulator.last_published = Some(Instant::now() + Duration::from_secs(60));
+        accumulator
+            .update(
+                Some(&events),
+                ModelEvent::Text(" delta".into()),
+                Usage::default(),
+            )
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "content within a Part remains throttled"
+        );
+    }
+
+    #[tokio::test]
     async fn streaming_tail_includes_cumulative_usage() {
         let (sender, mut receiver) = mpsc::channel(2);
         let events = Events::new(MessageId::new(), "test".into(), sender);
@@ -921,12 +1130,12 @@ mod tests {
         };
         let mut accumulator = ResponseAccumulator::new();
         accumulator
-            .apply(Some(&events), ModelEvent::Text("streaming".into()), base)
+            .update(Some(&events), ModelEvent::Text("streaming".into()), base)
             .await;
         receiver.recv().await.unwrap();
         accumulator.last_published = Some(Instant::now());
         accumulator
-            .apply(
+            .update(
                 Some(&events),
                 ModelEvent::Usage {
                     input_tokens: 12,
@@ -1055,6 +1264,240 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn manual_and_automatic_compaction_publish_the_same_block_lifecycle() {
+        #[derive(Clone, Copy)]
+        enum Completion {
+            Success,
+            Failure,
+            Cancel,
+        }
+        struct SummaryModel(Completion);
+        impl ModelClient for SummaryModel {
+            fn prepare(
+                &self,
+                request: ModelRequest,
+            ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
+                Ok(PreparedModelRequest::new(Some(85), move || {
+                    self.stream(request.clone())
+                }))
+            }
+            fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                if request.system.as_deref() == Some(COMPACTION_SYSTEM_PROMPT) {
+                    match self.0 {
+                        Completion::Failure => {
+                            return Ok(Box::pin(futures::stream::once(async {
+                                Err(ProtocolError::InvalidResponse("summary failed".into()))
+                            })))
+                        }
+                        Completion::Cancel => return Ok(Box::pin(futures::stream::pending())),
+                        Completion::Success => {}
+                    }
+                }
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::Text("summary or answer".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ])))
+            }
+        }
+        for kind in [MessageKind::Compaction, MessageKind::Normal] {
+            for completion in [Completion::Success, Completion::Failure, Completion::Cancel] {
+                let (sender, mut receiver) = mpsc::channel(8);
+                let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
+                let mut message = Message::compaction(MessageId::new(), &branch, String::new());
+                let cancellation = CancellationToken::new();
+                let mut prefix = ModelContext::default();
+                prefix.push(Input::user("old input"), Vec::new());
+                let task = tokio::spawn(run(
+                    Arc::new(SummaryModel(completion)),
+                    Agent::new(ash_core::ModelId::new("test"), vec![]).with_max_context_tokens(100),
+                    Context {
+                        model: prefix
+                            .clone()
+                            .with_current(Input::user("current"), Vec::new()),
+                        compaction: Some(Compaction {
+                            covered_through: MessageId::new(),
+                            prefix,
+                        }),
+                    },
+                    Execution {
+                        session_id: branch.session_id,
+                        kind,
+                        committer: Committer::new(message.id, sender.clone()),
+                        events: Events::new(message.id, "test".into(), sender),
+                        cancellation: cancellation.clone(),
+                        limits: Limits {
+                            models: Arc::new(Semaphore::new(1)),
+                            tools: Arc::new(Semaphore::new(1)),
+                        },
+                    },
+                ));
+                let mut running_id = None;
+                while let Some(event) = receiver.recv().await {
+                    match event {
+                        EngineEvent::Tail { parts, .. } => {
+                            if let Some(part) = parts.iter().find(|p| {
+                                matches!(
+                                    p.body,
+                                    PartBody::Summary {
+                                        progress: SummaryProgress::Running { .. },
+                                        ..
+                                    }
+                                )
+                            }) {
+                                running_id = Some(part.id);
+                                if matches!(completion, Completion::Cancel) {
+                                    cancellation.cancel();
+                                }
+                            }
+                        }
+                        EngineEvent::Commit(request) => {
+                            message.confirm(request.parts, request.usage).unwrap();
+                            request.reply.send(Ok(Arc::new(message.clone()))).unwrap();
+                        }
+                        EngineEvent::Tool { .. } => panic!("compaction never invokes a tool"),
+                    }
+                }
+                let outcome = task.await.unwrap();
+                let part = message
+                    .parts
+                    .iter()
+                    .find(|p| Some(p.id) == running_id)
+                    .unwrap();
+                match (&part.body, completion) {
+                    (
+                        PartBody::Summary {
+                            progress: SummaryProgress::Finished { text, .. },
+                        },
+                        Completion::Success,
+                    ) => {
+                        assert_eq!(text, "summary or answer");
+                        assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+                    }
+                    (
+                        PartBody::Summary {
+                            progress: SummaryProgress::Failed { error, .. },
+                            ..
+                        },
+                        Completion::Failure,
+                    ) => {
+                        assert!(error.contains("summary failed"));
+                        assert!(matches!(outcome.result, MessageResult::Failed(_)));
+                    }
+                    (
+                        PartBody::Summary {
+                            progress: SummaryProgress::Cancelled { .. },
+                            ..
+                        },
+                        Completion::Cancel,
+                    ) => {
+                        assert_eq!(outcome.result, MessageResult::Cancelled);
+                    }
+                    _ => panic!("unexpected compaction completion"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_starts_the_request_validated_before_confirmation() {
+        let model = Arc::new(Budgeted {
+            preparations: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+            tokens: 85,
+            compaction_tokens: Some(20),
+            retry: false,
+        });
+        let mut prefix = ModelContext::default();
+        prefix.push(Input::user("old"), Vec::new());
+        let (outcome, parts) = recorded_execution(
+            model.clone(),
+            Context {
+                model: prefix
+                    .clone()
+                    .with_current(Input::user("current"), Vec::new()),
+                compaction: Some(Compaction {
+                    covered_through: MessageId::new(),
+                    prefix,
+                }),
+            },
+            "unused".into(),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+        assert!(matches!(
+            parts[0].body,
+            PartBody::Summary {
+                progress: SummaryProgress::Finished { .. },
+            }
+        ));
+        // Initial request, summary request, then the accepted continuation request.
+        assert_eq!(model.preparations.load(Ordering::SeqCst), 3);
+        assert_eq!(model.streams.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rejected_summary_commit_never_starts_the_validated_request() {
+        let model = Arc::new(Budgeted {
+            preparations: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+            tokens: 85,
+            compaction_tokens: Some(20),
+            retry: false,
+        });
+        let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
+        let id = MessageId::new();
+        let mut prefix = ModelContext::default();
+        prefix.push(Input::user("old"), Vec::new());
+        let (sender, mut receiver) = mpsc::channel(8);
+        let task = tokio::spawn(run(
+            model.clone(),
+            Agent::new(ash_core::ModelId::new("test"), vec![]).with_max_context_tokens(100),
+            Context {
+                model: prefix
+                    .clone()
+                    .with_current(Input::user("current"), Vec::new()),
+                compaction: Some(Compaction {
+                    covered_through: MessageId::new(),
+                    prefix,
+                }),
+            },
+            Execution {
+                session_id: branch.session_id,
+                kind: MessageKind::Normal,
+                committer: Committer::new(id, sender.clone()),
+                events: Events::new(id, "test".into(), sender),
+                cancellation: CancellationToken::new(),
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(1)),
+                },
+            },
+        ));
+        while let Some(event) = receiver.recv().await {
+            if let EngineEvent::Commit(request) = event {
+                assert!(matches!(
+                    request.parts[0].body,
+                    PartBody::Summary {
+                        progress: SummaryProgress::Finished { .. },
+                    }
+                ));
+                request
+                    .reply
+                    .send(Err(AppError::StorageUnavailable.into()))
+                    .unwrap();
+            }
+        }
+        let outcome = task.await.unwrap();
+        assert_eq!(
+            outcome.result,
+            MessageResult::Failed(AppError::StorageUnavailable.to_string())
+        );
+        assert_eq!(model.preparations.load(Ordering::SeqCst), 3);
+        assert_eq!(model.streams.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn compaction_rejects_prepared_wire_budget_before_starting_a_stream() {
         let model = Arc::new(Budgeted {
             preparations: AtomicUsize::new(0),
@@ -1087,6 +1530,49 @@ mod tests {
         assert_eq!(model.preparations.load(Ordering::SeqCst), 2);
         assert_eq!(model.streams.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn compaction_does_not_publish_a_finished_summary_when_the_reduced_request_still_overflows(
+    ) {
+        let model = Arc::new(Budgeted {
+            preparations: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+            tokens: 101,
+            compaction_tokens: Some(20),
+            retry: false,
+        });
+        let mut prefix = ModelContext::default();
+        prefix.push(Input::user("old"), Vec::new());
+        let (outcome, parts) = recorded_execution(
+            model,
+            Context {
+                model: prefix
+                    .clone()
+                    .with_current(Input::user("current"), Vec::new()),
+                compaction: Some(Compaction {
+                    covered_through: MessageId::new(),
+                    prefix,
+                }),
+            },
+            "unused".into(),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+
+        assert!(
+            matches!(outcome.result, MessageResult::Failed(error) if error.contains("after compaction"))
+        );
+        assert!(matches!(
+            parts.as_slice(),
+            [Part {
+                body: PartBody::Summary {
+                    progress: SummaryProgress::Failed { error, .. },
+                },
+                ..
+            }] if error.contains("after compaction")
+        ));
+    }
+
     fn tool_event() -> ModelEvent {
         ModelEvent::ToolCall {
             id: ash_core::ToolCallId::new(),
@@ -1307,6 +1793,193 @@ mod tests {
         ));
         (task, receiver, calls, effects)
     }
+    fn batch_runner(
+        model: &dyn ModelClient,
+        tool: Arc<dyn ash_core::Tool>,
+        cancellation: CancellationToken,
+    ) -> (Runner<'_>, mpsc::Receiver<EngineEvent>) {
+        let (sender, receiver) = mpsc::channel(64);
+        let id = MessageId::new();
+        (
+            Runner {
+                model,
+                agent: Agent::new(ash_core::ModelId::new("test"), vec![tool]),
+                context: Context {
+                    model: ModelContext::default(),
+                    compaction: None,
+                },
+                session_id: SessionId::new(),
+                committer: Committer::new(id, sender.clone()),
+                events: Events::new(id, "test".into(), sender),
+                cancellation,
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(8)),
+                },
+                usage: Usage::default(),
+            },
+            receiver,
+        )
+    }
+
+    #[tokio::test]
+    async fn tool_leaves_non_preparing_parts_unchanged_without_events() {
+        let tool = ash_core::define_tool("effect", "effect", |_, _: serde_json::Value| async {
+            Ok::<_, ToolError>(ToolOutput::default())
+        })
+        .unwrap();
+        let model = Fake {
+            calls: Arc::new(AtomicUsize::new(0)),
+            duplicate: false,
+        };
+        let (runner, mut receiver) = batch_runner(&model, tool, CancellationToken::new());
+        let mut parts = vec![Part::text("unchanged")];
+        for progress in [
+            ToolProgress::Running {
+                input: serde_json::json!({"running": true}),
+            },
+            ToolProgress::Finished {
+                input: serde_json::json!({"finished": true}),
+                result: Ok(ToolOutput::default()),
+            },
+        ] {
+            parts.push(Part::new(PartBody::Tool {
+                call_id: ash_core::ToolCallId::new(),
+                name: "effect".into(),
+                progress,
+            }));
+        }
+        let original = parts.clone();
+        for part in &mut parts {
+            runner.tool(part).await;
+        }
+        assert_eq!(parts, original);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_batches_preserve_part_order_and_wait_at_original_chunk_boundaries() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(6));
+        let tool = ash_core::define_tool("effect", "effect", {
+            let running = running.clone();
+            let maximum = maximum.clone();
+            let completed = completed.clone();
+            move |_, index: usize| {
+                let running = running.clone();
+                let maximum = maximum.clone();
+                let completed = completed.clone();
+                let barrier = barrier.clone();
+                async move {
+                    maximum.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    if index < 8 {
+                        barrier.wait().await;
+                    } else {
+                        assert_eq!(completed.load(Ordering::SeqCst), 6);
+                    }
+                    for _ in 0..17 - index {
+                        tokio::task::yield_now().await;
+                    }
+                    if index < 8 {
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, ToolError>(index.to_string())
+                }
+            }
+        })
+        .unwrap();
+        let model = Fake {
+            calls: Arc::new(AtomicUsize::new(0)),
+            duplicate: false,
+        };
+        let (runner, _receiver) = batch_runner(&model, tool, CancellationToken::new());
+        let mut parts = (0..17)
+            .map(|index| {
+                if matches!(index, 0 | 7) {
+                    Part::text(format!("text {index}"))
+                } else {
+                    Part::new(PartBody::Tool {
+                        call_id: ash_core::ToolCallId::new(),
+                        name: "effect".into(),
+                        progress: ToolProgress::Preparing {
+                            input_text: index.to_string(),
+                        },
+                    })
+                }
+            })
+            .collect::<Vec<_>>();
+        let original = parts.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_tool_batches(&mut parts),
+        )
+        .await
+        .expect("tools in the first chunk run concurrently");
+        assert_eq!(maximum.load(Ordering::SeqCst), 8);
+        for (index, (part, original)) in parts.iter().zip(&original).enumerate() {
+            assert_eq!(part.id, original.id);
+            if matches!(index, 0 | 7) {
+                assert_eq!(part, original);
+            } else {
+                assert_eq!(
+                    part.tool_call().unwrap().result.as_ref().unwrap().text,
+                    index.to_string()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_batches_finish_cancelled_calls_including_later_chunks() {
+        let effects = Arc::new(AtomicUsize::new(0));
+        let tool = ash_core::define_tool("effect", "effect", {
+            let effects = effects.clone();
+            move |context, _: serde_json::Value| {
+                effects.fetch_add(1, Ordering::SeqCst);
+                context.cancellation.cancel();
+                std::future::pending::<Result<ToolOutput, ToolError>>()
+            }
+        })
+        .unwrap();
+        let model = Fake {
+            calls: Arc::new(AtomicUsize::new(0)),
+            duplicate: false,
+        };
+        let (runner, mut receiver) = batch_runner(&model, tool, CancellationToken::new());
+        let mut parts = (0..9)
+            .map(|_| {
+                Part::new(PartBody::Tool {
+                    call_id: ash_core::ToolCallId::new(),
+                    name: "effect".into(),
+                    progress: ToolProgress::Preparing {
+                        input_text: "{}".into(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_tool_batches(&mut parts),
+        )
+        .await
+        .expect("cancellation finishes all batches");
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        assert!(parts.iter().all(|part| matches!(&part.body,
+            PartBody::Tool { progress: ToolProgress::Finished { result: Err(error), .. }, .. }
+            if error == &ToolError::Cancelled.to_string())));
+        let mut publications = 0;
+        while receiver.try_recv().is_ok() {
+            publications += 1;
+        }
+        assert_eq!(publications, 18);
+    }
+
     #[tokio::test]
     async fn duplicate_tool_ids_fail_before_executing_effects() {
         let (task, mut events, calls, effects) = execution(true);

@@ -1,5 +1,6 @@
+import { Tooltip, TooltipTrigger } from './tooltip';
 import { ScrollArea } from './scroll-area';
-import { Dialog } from '@kobalte/core/dialog';
+import * as Dialog from '@kobalte/core/dialog';
 import { Tabs } from '@kobalte/core/tabs';
 import { Combobox } from '@kobalte/core/combobox';
 import { Button } from '@kobalte/core/button';
@@ -19,8 +20,8 @@ import { ArchivedSessionsSettings } from './settings-sessions';
 import { NotificationsSettings } from './settings-notifications';
 import { Icon } from './icon';
 import { AshLogo } from './brand';
+import { SelectField } from './select-field';
 import { fontGroups, fonts, selectFonts } from '../fonts';
-import { selectDensity, transcriptDensity, type Density } from '../transcript-density';
 import { createMediaQuery } from '../media';
 
 const sections = [
@@ -49,7 +50,7 @@ export function SettingsDialog() {
     if (settingsOpen()) returnFocus = document.activeElement as HTMLElement;
   });
   return (
-    <Dialog open={settingsOpen()} onOpenChange={setSettingsOpen} translations={{ dismiss: '关闭' }}>
+    <Dialog.Root open={settingsOpen()} onOpenChange={setSettingsOpen} translations={{ dismiss: '关闭' }}>
       <Dialog.Portal>
         <Dialog.Overlay class="dialog-overlay" />
         <Dialog.Content
@@ -69,14 +70,19 @@ export function SettingsDialog() {
             <Dialog.Description class="sr-only">
               外观、通知、快捷键、模型管理、扩展与归档会话设置
             </Dialog.Description>
-            <Dialog.CloseButton
-              id="close-settings"
-              class="icon-button"
-              aria-label="关闭全局设置"
-              title="关闭全局设置"
+            <Tooltip
+              portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+              content="关闭全局设置"
             >
-              <Icon name="close" />
-            </Dialog.CloseButton>
+              <TooltipTrigger
+                as={Dialog.CloseButton}
+                id="close-settings"
+                class="icon-button"
+                aria-label="关闭全局设置"
+              >
+                <Icon name="close" />
+              </TooltipTrigger>
+            </Tooltip>
           </header>
           <Tabs
             class="settings-layout"
@@ -130,7 +136,7 @@ export function SettingsDialog() {
           </Tabs>
         </Dialog.Content>
       </Dialog.Portal>
-    </Dialog>
+    </Dialog.Root>
   );
 }
 
@@ -143,28 +149,16 @@ function AppearanceSettings() {
     <div class="appearance-settings">
       <label class="appearance-field">
         <span>配色</span>
-        <select
-          aria-label="配色"
+        <SelectField
+          label="配色"
           value={theme()}
-          onChange={(event) =>
-            window.dispatchEvent(new CustomEvent('ash-set-theme', { detail: event.currentTarget.value }))
-          }
-        >
-          <option value="system">系统</option>
-          <option value="dark">深色</option>
-          <option value="light">浅色</option>
-        </select>
-      </label>
-      <label class="appearance-field">
-        <span>会话详略</span>
-        <select
-          aria-label="会话详略"
-          value={transcriptDensity()}
-          onChange={(event) => selectDensity(event.currentTarget.value as Density)}
-        >
-          <option value="concise">简洁</option>
-          <option value="detailed">详细</option>
-        </select>
+          onChange={(value) => window.dispatchEvent(new CustomEvent('ash-set-theme', { detail: value }))}
+          options={[
+            { value: 'system', label: '系统' },
+            { value: 'dark', label: '深色' },
+            { value: 'light', label: '浅色' },
+          ]}
+        />
       </label>
       <For each={fontGroups}>{(group) => <FontSelect group={group} />}</For>
       <div class="appearance-preview">
@@ -237,9 +231,14 @@ function FontSelect(props: { group: (typeof fontGroups)[number] }) {
               </For>
               <Combobox.Input class="font-search" />
             </div>
-            <Combobox.Trigger class="font-trigger" aria-label="展开">
-              <Icon name="chevron" />
-            </Combobox.Trigger>
+            <Tooltip
+              portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+              content="展开字体列表"
+            >
+              <TooltipTrigger as={Combobox.Trigger} class="font-trigger" aria-label="展开">
+                <Icon name="chevron" />
+              </TooltipTrigger>
+            </Tooltip>
           </>
         )}
       </Combobox.Control>

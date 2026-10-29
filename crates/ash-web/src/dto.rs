@@ -188,6 +188,7 @@ pub struct Session {
     pub revision: String,
     pub origin: Option<Origin>,
     pub created_at: String,
+    pub updated_at: String,
     pub active_message_id: Option<String>,
     pub last_result: Option<MessageResult>,
     pub queued: usize,
@@ -215,6 +216,7 @@ impl From<&ash_app::SessionView> for Session {
                 session_id: o.session_id.to_string(),
             }),
             created_at: s.created_at.clone(),
+            updated_at: s.updated_at.clone(),
             active_message_id: v.active_message_id.map(|id| id.to_string()),
             last_result: v.last_result.as_ref().map(Into::into),
             queued: v.queued,
@@ -329,14 +331,64 @@ pub enum ToolProgress {
         input_text: String,
     },
     Running {
-        #[ts(type = "Record<string, Json>")]
+        #[ts(type = "Json")]
         input: serde_json::Value,
     },
     Finished {
-        #[ts(type = "Record<string, Json>")]
+        #[ts(type = "Json")]
         input: serde_json::Value,
         result: ToolResult,
     },
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SummaryProgress {
+    Running {
+        started_at: String,
+    },
+    Finished {
+        text: String,
+        covered_through: String,
+        #[ts(type = "number")]
+        elapsed_seconds: u64,
+    },
+    Failed {
+        #[ts(type = "number")]
+        elapsed_seconds: u64,
+        error: String,
+    },
+    Cancelled {
+        #[ts(type = "number")]
+        elapsed_seconds: u64,
+    },
+}
+impl From<&core::SummaryProgress> for SummaryProgress {
+    fn from(progress: &core::SummaryProgress) -> Self {
+        match progress {
+            core::SummaryProgress::Running { started_at } => Self::Running {
+                started_at: started_at.clone(),
+            },
+            core::SummaryProgress::Finished {
+                text,
+                covered_through,
+                elapsed_seconds,
+            } => Self::Finished {
+                text: text.clone(),
+                covered_through: covered_through.to_string(),
+                elapsed_seconds: *elapsed_seconds,
+            },
+            core::SummaryProgress::Failed {
+                elapsed_seconds,
+                error,
+            } => Self::Failed {
+                elapsed_seconds: *elapsed_seconds,
+                error: error.clone(),
+            },
+            core::SummaryProgress::Cancelled { elapsed_seconds } => Self::Cancelled {
+                elapsed_seconds: *elapsed_seconds,
+            },
+        }
+    }
 }
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -360,8 +412,7 @@ pub enum PartBody {
         progress: ToolProgress,
     },
     Summary {
-        text: String,
-        covered_through: String,
+        progress: SummaryProgress,
     },
 }
 #[derive(Clone, Serialize, TS)]
@@ -391,12 +442,8 @@ impl From<&core::Part> for Part {
                     text: text.clone(),
                     elapsed_seconds: *elapsed_seconds,
                 },
-                core::PartBody::Summary {
-                    text,
-                    covered_through,
-                } => PartBody::Summary {
-                    text: text.clone(),
-                    covered_through: covered_through.to_string(),
+                core::PartBody::Summary { progress } => PartBody::Summary {
+                    progress: progress.into(),
                 },
                 core::PartBody::Tool {
                     call_id,
@@ -593,6 +640,7 @@ pub(crate) fn typescript() -> String {
         ReceivedInput::decl(&config),
         ToolResult::decl(&config),
         ToolProgress::decl(&config),
+        SummaryProgress::decl(&config),
         PartBody::decl(&config),
         Part::decl(&config),
         Role::decl(&config),

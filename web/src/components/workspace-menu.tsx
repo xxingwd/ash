@@ -7,13 +7,15 @@ import { MenuTrigger } from './context-menu';
 import { modalOpen } from '../overlays';
 
 export function WorkspaceHeaderMenu(props: {
-  workspace: Workspace;
+  workspace?: Workspace;
+  value: string;
   children: (Trigger: Component<{ children: JSX.Element }>) => JSX.Element;
 }) {
-  const [target, setTarget] = createSignal(props.workspace.active());
+  const active = () => props.value;
+  const [target, setTarget] = createSignal(active());
   const focus = { restore: true };
   let trigger!: HTMLDivElement;
-  const panel = () => props.workspace.find(target());
+  const panel = () => props.workspace?.find(target());
   const Trigger: Component<{ children: JSX.Element }> = (triggerProps) => (
     <MenuTrigger
       class="workspace-panel-heading"
@@ -21,7 +23,7 @@ export function WorkspaceHeaderMenu(props: {
       focus={focus}
       onTarget={(element) => {
         const tab = element instanceof Element ? element.closest<HTMLElement>('[data-tab-value]') : null;
-        setTarget(tab?.dataset.tabValue ?? props.workspace.active());
+        setTarget(tab?.dataset.tabValue ?? active());
       }}
     >
       {triggerProps.children}
@@ -41,9 +43,7 @@ export function WorkspaceHeaderMenu(props: {
             if (!focus.restore || modalOpen()) return;
             const tab =
               trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(target())}"]`) ??
-              trigger.querySelector<HTMLElement>(
-                `[role="tab"][data-tab-value="${CSS.escape(props.workspace.active())}"]`,
-              );
+              trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(active())}"]`);
             tab?.focus({ preventScroll: true });
           }}
         >
@@ -51,7 +51,7 @@ export function WorkspaceHeaderMenu(props: {
             as="button"
             type="button"
             disabled={!panel() || panel()!.fixed}
-            onSelect={() => props.workspace.close(target())}
+            onSelect={() => props.workspace?.close(target())}
           >
             关闭面板
           </ContextMenu.Item>

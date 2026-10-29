@@ -4,7 +4,7 @@ import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
 import { facts, header, interactionLocked } from '../store';
 import type { Project } from '../protocol';
-import { modalOpen, setRenameSessionTarget } from '../overlays';
+import { modalOpen, setDeleteSessionTarget, setRenameSessionTarget } from '../overlays';
 
 let activeMenu: ((restoreFocus?: boolean) => void) | null = null;
 export function isMenuOpen() {
@@ -102,7 +102,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
                   as="button"
                   type="button"
                   data-menu-action="new"
-                  onSelect={() => actions.newDraft(props.project)}
+                  onSelect={() => actions.openProject(props.project)}
                 >
                   新建会话
                 </ContextMenu.Item>
@@ -157,7 +157,13 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="delete"
-              onSelect={() => actions.deleteSession(props.session!)}
+              disabled={busy()}
+              onSelect={() => {
+                const id = props.session!;
+                const title = facts.sessions.get(id)?.title || '新会话';
+                const returnFocus = trigger.querySelector<HTMLElement>('button');
+                setTimeout(() => setDeleteSessionTarget({ id, title, returnFocus }), 0);
+              }}
             >
               删除会话
             </ContextMenu.Item>

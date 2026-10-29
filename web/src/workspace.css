@@ -232,6 +232,10 @@
   min-height: 0;
   overflow: hidden;
 }
+.resource-navigation,
+.resource-preview {
+  container-type: inline-size;
+}
 .resource-pane {
   display: flex;
   flex-direction: column;
@@ -382,6 +386,12 @@
   background: var(--canvas);
   color: var(--text);
 }
+/* Counts are secondary; at narrow widths the scope names keep their full labels. */
+@container (max-width: 240px) {
+  .resource-switch button > span {
+    display: none;
+  }
+}
 .resource-blank {
   display: flex;
   flex-direction: column;
@@ -407,14 +417,21 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 8px;
 }
 .agent-identity {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: 0.8125rem;
   font-weight: 500;
+}
+.agent-identity > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .agent-identity .ash-logo {
   width: 22px;
@@ -423,34 +440,95 @@
 .agent-phase {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
   color: var(--muted);
   font-size: 0.75rem;
 }
-.agent-metrics {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-  padding-bottom: 12px;
-  margin: 0 0 12px;
-  border-bottom: 1px solid var(--line);
-}
-.agent-metrics dt {
-  margin-bottom: 5px;
+.agent-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 8px;
   color: var(--quiet);
   font-size: 0.75rem;
 }
-.agent-metrics dd {
-  margin: 0;
+.agent-meta-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-meta > .icon-button {
+  margin-left: auto;
+}
+.agent-fold-toggle {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 3px;
+  color: var(--quiet);
+}
+.agent-fold-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+.agent-fold-toggle[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.agent-fold-toggle:is(:hover, :focus-visible) {
+  background: transparent;
   color: var(--text);
-  font-size: 1.0625rem;
-  font-variant-numeric: tabular-nums;
 }
-.agent-section-title {
-  margin: 16px 0 6px;
+.agent-fold-gap {
+  display: block;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+}
+.agent-tree {
+  margin-left: 10px;
+}
+.agent-sent-list {
+  margin-top: 8px;
+}
+.agent-sent-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.8125rem;
+  text-align: left;
+}
+.agent-sent-row > svg {
+  flex: 0 0 22px;
+  width: 14px;
+  height: 14px;
   color: var(--quiet);
-  font-size: 0.75rem;
-  font-weight: 500;
+}
+.agent-sent-row[aria-expanded='true'] > svg {
+  transform: rotate(90deg);
+}
+.agent-sent-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-sent-messages {
+  padding-left: 26px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.agent-sent-messages .agent-preview {
+  padding-left: 4px;
 }
 .agent-row {
   display: flex;
@@ -473,16 +551,73 @@
   color: var(--text);
 }
 .agent-row small {
+  flex-shrink: 0;
   color: var(--quiet);
   font-size: 0.75rem;
 }
+.agent-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .agent-message {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
   margin: 0;
-  padding: 10px 0;
+  padding: 6px 0;
   border-bottom: 1px solid var(--line);
-  color: var(--muted);
+}
+.agent-route {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 28px;
+}
+.agent-route > svg {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--quiet);
+}
+.agent-route-end {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: inherit;
   font-size: 0.8125rem;
-  overflow-wrap: anywhere;
+}
+.agent-route-end:is(:hover, :focus-visible) {
+  background: var(--surface);
+}
+.agent-route-status {
+  flex-shrink: 0;
+  margin-left: 4px;
+  color: var(--quiet);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+.agent-preview {
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  line-height: 1.5;
 }
 .file-tree {
   position: relative;
@@ -558,6 +693,170 @@
 }
 .git-status:is([data-status='A'], [data-status='?']) {
   color: var(--success);
+}
+:root {
+  --git-lane-1: var(--accent);
+  --git-lane-2: var(--skill);
+  --git-lane-3: var(--amber);
+  --git-lane-4: var(--success);
+  --git-lane-5: var(--diff-removed);
+  --git-lane-6: var(--tool);
+}
+.resource-layout[data-resource='git'].history-navigation {
+  grid-template-columns: clamp(150px, var(--tree-ratio, 48%), calc(100% - 120px)) 4px minmax(0, 1fr);
+}
+.commit-list {
+  position: relative;
+  min-width: 0;
+}
+.commit-row {
+  position: absolute;
+  left: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 6px 0 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+}
+.commit-row:hover,
+.commit-row:focus-visible {
+  background: var(--surface);
+}
+.commit-row[data-selected] {
+  background: var(--surface-2);
+}
+.commit-graph {
+  flex-shrink: 0;
+}
+.commit-text {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+  padding: 3px 0;
+}
+.commit-subject {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+}
+.commit-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--quiet);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+.commit-meta code {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-family: var(--font-code);
+  font-size: 0.6875rem;
+}
+.commit-author {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.commit-refs {
+  display: flex;
+  flex: 0 1 auto;
+  gap: 3px;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+}
+.commit-ref {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 96px;
+  overflow: hidden;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.6875rem;
+  line-height: 1.4;
+}
+.commit-ref[data-kind='head'] {
+  color: var(--accent);
+}
+.commit-ref[data-kind='tag'] {
+  color: var(--amber);
+}
+.commit-time {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+/* Refs identify the checked-out branch and tags; time and author yield first. */
+@container (max-width: 300px) {
+  .commit-time {
+    display: none;
+  }
+}
+@container (max-width: 240px) {
+  .commit-author,
+  .commit-refs .commit-ref:not(:first-child) {
+    display: none;
+  }
+}
+.commit-hash {
+  margin-right: 6px;
+  color: var(--quiet);
+  font-family: var(--font-code);
+  font-size: 0.6875rem;
+}
+/* The subject is a commit's identity; secondary labels yield before it truncates. */
+@container (max-width: 320px) {
+  .diff-pane[data-kind='commit'] .commit-hash {
+    display: none;
+  }
+}
+@container (max-width: 260px) {
+  .diff-pane[data-kind='commit'] :is(.diff-summary, .resource-kind) {
+    display: none;
+  }
+}
+.commit-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: calc(100% - 12px);
+  min-height: 28px;
+  margin: 4px 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.commit-more:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+}
+.commit-limit {
+  margin: 4px 6px 8px;
+  color: var(--quiet);
+  font-size: 0.6875rem;
+  text-align: center;
 }
 .source-view,
 .diff-view {
@@ -781,8 +1080,16 @@
   .tab-close,
   .resource-switch button,
   .terminal-reconnect,
-  .agent-row {
+  .agent-row,
+  .agent-route-end,
+  .agent-fold-toggle,
+  .agent-sent-row {
     min-height: 44px;
+  }
+  .agent-fold-toggle,
+  .agent-fold-gap {
+    flex-basis: 44px;
+    width: 44px;
   }
   .tab-close {
     min-width: 44px;

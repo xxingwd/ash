@@ -4,7 +4,6 @@ import { readPath } from '../workspace-api';
 import { Explorer } from './explorer';
 import { ResourceBrowser } from './resource-browser';
 import type { BrowserState } from '../panel-state';
-import { Spinner } from './icon';
 
 /** A browser owns its root and selection, never the application's project directory. */
 export function ExplorerPanel(props: {
@@ -27,14 +26,7 @@ export function ExplorerPanel(props: {
         </p>
       }
     >
-      <Show
-        when={!props.path || entry()}
-        fallback={
-          <p class="resource-empty">
-            <Spinner /> 正在读取路径…
-          </p>
-        }
-      >
+      <Show when={!props.path || entry()}>
         <Show when={props.path ? entry() : { path: props.directory, directory: true }} keyed>
           {(initial) => (
             <ExplorerContent

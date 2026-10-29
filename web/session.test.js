@@ -5,7 +5,7 @@ import { waitForApp, rpcCall, openSettings, clickNewSession } from './test-helpe
 const base=process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser=await chromium.launch({executablePath:process.env.ASH_WEB_BROWSER_PATH,args:['--no-sandbox']});
 const context=await browser.newContext({viewport:{width:1440,height:960}});
-const errors=[];context.on('page',page=>page.on('pageerror',error=>errors.push(error.message)));
+const errors=[];context.on('page',page=>page.on('pageerror',error=>{errors.push(error.message);if(errors.length===1)console.error(error.stack);}));
 const page=await context.newPage();
 let blocked,identity,committed;
 const commit=new Promise(resolve=>{committed=resolve;});
@@ -32,12 +32,22 @@ try {
   await page.locator('#message-input').fill('lost response');await page.locator('#message-input').press('Enter');
   await commit;await page.close();
   const scopes=[];
-  let deleteGate, deleteStarted;
+  let deleteGate, deleteStarted, rejectDelete = false;
+  const deletions = [];
+  const confirmation = current => current.getByRole('alertdialog', { name: '永久删除会话', exact: true });
   const current=await context.newPage();
   await current.routeWebSocket('**/rpc',route=>{
     const server=route.connectToServer();
     route.onMessage(async raw=>{const request=JSON.parse(String(raw));if(request.method==='subscription/subscribe')scopes.push(request.params.scope);
-      if(request.method==='session/delete' && deleteGate) {deleteStarted?.(); await deleteGate;}
+      if(request.method==='session/delete') {
+        deletions.push(request.params.session_id);
+        if(rejectDelete) {
+          rejectDelete=false;
+          route.send(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,message:'fixture deletion denied'}}));
+          return;
+        }
+        if(deleteGate) {deleteStarted?.(); await deleteGate;}
+      }
       if(request.method==='session/copy' || request.method==='session/fork') {
         const saved=await current.evaluate(source=>JSON.parse(localStorage.getItem(`ash.copy.${source}`)),request.params.source_session_id);
         assert.equal(saved.session_id,request.params.session_id,'Copy identity is saved before network submission');
@@ -178,10 +188,18 @@ try {
   let releaseDelete;
   const deletionStarted=new Promise(resolve=>{deleteStarted=resolve;});
   deleteGate=new Promise(resolve=>{releaseDelete=resolve;});
-  current.once('dialog',dialog=>dialog.accept());
   await disposableRow.click({button:'right'});
   await current.locator('[data-menu-action="delete"]').click();
+  const deleteDialog=confirmation(current);
+  await deleteDialog.waitFor();
+  assert.ok(await deleteDialog.getByRole('button',{name:'取消',exact:true}).evaluate(node=>node===document.activeElement),'Destructive confirmation defaults to Cancel');
+  assert.ok((await deleteDialog.innerText()).includes('无法恢复'));
+  await deleteDialog.getByRole('button',{name:'永久删除',exact:true}).click();
   await deletionStarted;
+  assert.ok(await deleteDialog.getByRole('button',{name:'正在删除…',exact:true}).isDisabled());
+  await current.keyboard.press('Escape');
+  assert.ok(await deleteDialog.isVisible(),'A pending deletion cannot be dismissed or repeated');
+  assert.equal(deletions.length,1);
   assert.ok(await current.evaluate(()=>window.deletionView.content.every(node=>node.isConnected)),'Busy state keeps existing controls mounted');
   releaseDelete();deleteGate=null;
   await disposableRow.waitFor({state:'detached'});
@@ -193,13 +211,55 @@ try {
       document.getElementById('conversation').scrollTop===scrollTop;
   },disposable),'Deletion only removes its own row and preserves the transcript');
   assert.equal(scopes.length,subscriptionsBeforeDelete,'Deletion does not reconnect or reload snapshots');
+  // A shared deletion closes an obsolete confirmation, including while our request is pending.
+  for (const pending of [false, true]) {
+    const remoteDeleted=crypto.randomUUID();
+    await rpcCall(base,'session/copy',{source_session_id:identity.session,session_id:remoteDeleted});
+    const remoteRow=current.locator(`.session-row[data-session="${remoteDeleted}"]`);
+    await remoteRow.waitFor();
+    await remoteRow.click({button:'right'});
+    await current.locator('[data-menu-action="delete"]').click();
+    await confirmation(current).waitFor();
+    const writesBefore=deletions.length;
+    let release;
+    if(pending) {
+      const started=new Promise(resolve=>{deleteStarted=resolve;});
+      deleteGate=new Promise(resolve=>{release=resolve;});
+      await confirmation(current).getByRole('button',{name:'永久删除',exact:true}).click();
+      await started;
+    }
+    const snapshot=await rpcCall(base,'session/read',{session_id:remoteDeleted});
+    const revision=snapshot.sessions.find(session=>session.id===remoteDeleted).revision;
+    await rpcCall(base,'session/delete',{session_id:remoteDeleted,expected_revision:revision});
+    await remoteRow.waitFor({state:'detached'});
+    await confirmation(current).waitFor({state:'hidden'});
+    await current.waitForFunction(()=>document.activeElement===document.getElementById('message-input'));
+    assert.equal(deletions.length,writesBefore+(pending?1:0),'Remote deletion never retries a write');
+    release?.();deleteGate=null;
+  }
   // Discard deletes immediately after confirmation; it never enters a restorable list.
   const peer=await context.newPage();
   await peer.goto(base);await waitForApp(peer);
+  const writesBeforeCancel=deletions.length;
   await current.locator('.session-row.selected').click({button:'right'});
   await current.locator('[data-menu-action="delete"]').click();
-  // Dismissing the confirmation preserves the current conversation.
+  // Dismissing the confirmation preserves the current conversation without a write.
+  await confirmation(current).waitFor();
+  await current.keyboard.press('Escape');
+  await confirmation(current).waitFor({state:'hidden'});
   await current.locator(`.session-row[data-session="${other}"]`).waitFor();
+  assert.equal(deletions.length,writesBeforeCancel);
+  await current.waitForFunction(()=>document.activeElement===document.querySelector('.session-row.selected'));
+  assert.ok(await current.locator('.session-row.selected').evaluate(node=>node===document.activeElement),'Cancel restores the invoking row');
+  // A rejected deletion stays open and leaves the session available for retry.
+  rejectDelete=true;
+  await current.locator('.session-row.selected').click({button:'right'});
+  await current.locator('[data-menu-action="delete"]').click();
+  await confirmation(current).getByRole('button',{name:'永久删除',exact:true}).click();
+  await confirmation(current).getByRole('alert').getByText('fixture deletion denied',{exact:true}).waitFor();
+  assert.ok(await current.locator(`.session-row[data-session="${other}"]`).isVisible());
+  await confirmation(current).getByRole('button',{name:'取消',exact:true}).click();
+  await confirmation(current).waitFor({state:'hidden'});
   await peer.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));});
   await current.evaluate(id=>{
     const states=[];
@@ -211,9 +271,9 @@ try {
     observer.observe(document.querySelector('.app-shell'),{subtree:true,childList:true,attributes:true});
     window.currentDeletion={states,observer};
   },other);
-  current.once('dialog',dialog=>dialog.accept());
   await current.locator('.session-row.selected').click({button:'right'});
   await current.locator('[data-menu-action="delete"]').click();
+  await confirmation(current).getByRole('button',{name:'永久删除',exact:true}).click();
   await current.locator(`.session-row[data-session="${other}"]`).waitFor({state:'detached'});
   await current.getByRole('heading',{name:'从一个想法开始',exact:true}).waitFor();
   assert.ok(await current.evaluate(()=>{
@@ -231,17 +291,77 @@ try {
   await openSettings(current,'归档会话');
   const deleting=current.locator(`.archived-session[data-session="${copy}"]`);
   await deleting.waitFor();
-  current.once('dialog',dialog=>dialog.accept());
   await deleting.getByRole('button',{name:'永久删除',exact:true}).click();
+  await confirmation(current).waitFor();
+  for(const viewport of [{width:1440,height:960},{width:375,height:812},{width:320,height:568},{width:812,height:375}]) {
+    await current.setViewportSize(viewport);
+    for(const theme of ['light','dark']) {
+      await current.evaluate(theme=>window.dispatchEvent(new CustomEvent('ash-set-theme',{detail:theme})),theme);
+      const dialog=confirmation(current);
+      const bounds=await dialog.boundingBox();
+      assert.ok(bounds.x>=0 && bounds.x+bounds.width<=viewport.width && bounds.y>=0 && bounds.y+bounds.height<=viewport.height,'Delete confirmation fits the viewport');
+      assert.ok(await dialog.evaluate(node=>node.scrollWidth<=node.clientWidth),'Delete confirmation has no horizontal overflow');
+      await dialog.getByRole('button',{name:'取消',exact:true}).focus();
+      await current.keyboard.press('Shift+Tab');
+      await current.waitForFunction(()=>document.activeElement?.closest('#delete-session-dialog'));
+      assert.ok(await dialog.getByRole('button',{name:'永久删除',exact:true}).evaluate(node=>node===document.activeElement),'Tab wraps within the destructive confirmation');
+      if(viewport.width<=700) {
+        for(const button of await dialog.getByRole('button').all()) {
+          const box=await button.boundingBox();
+          assert.ok(box.width>=44 && box.height>=44,'Confirmation touch targets remain usable');
+        }
+      }
+      await current.screenshot({path:new URL(`delete-${viewport.width}-${theme}.png`,artifacts).pathname});
+    }
+  }
+  await current.setViewportSize({width:1440,height:960});
+  await current.keyboard.press('Escape');
+  await confirmation(current).waitFor({state:'hidden'});
+  await current.getByRole('dialog',{name:'全局设置',exact:true}).waitFor();
+  assert.ok(await current.getByRole('dialog',{name:'全局设置',exact:true}).isVisible(),'Escape only closes the nested confirmation');
+  await current.waitForFunction(id=>document.activeElement===document.querySelector(`.archived-session[data-session="${id}"] button[aria-label="永久删除"]`),copy);
+  assert.ok(await deleting.getByRole('button',{name:'永久删除',exact:true}).evaluate(node=>node===document.activeElement),'Nested cancel restores the invoking button');
+  await deleting.getByRole('button',{name:'永久删除',exact:true}).click();
+  await confirmation(current).getByRole('button',{name:'永久删除',exact:true}).click();
   await deleting.waitFor({state:'detached'});
+  await confirmation(current).waitFor({state:'hidden'});
+  await current.waitForFunction(()=>document.activeElement===document.getElementById('close-settings'));
+  assert.ok(await current.locator('#close-settings').evaluate(node=>node===document.activeElement),'Deleted invoking button falls back to Settings close');
   await assert.rejects(rpcCall(base,'session/read',{session_id:copy}),/not found/);
   await current.reload();await waitForApp(current);
   await openSettings(current,'归档会话');
   assert.equal(await current.locator(`.archived-session[data-session="${copy}"]`).count(),0);
+  await current.locator('#close-settings').click();
+  const mobileDisposable=crypto.randomUUID();
+  await rpcCall(base,'session/copy',{source_session_id:identity.session,session_id:mobileDisposable});
+  await current.setViewportSize({width:375,height:812});
+  await current.locator('#toggle-projects').click();
+  const mobileDrawer=current.getByRole('dialog',{name:'项目与会话导航',exact:true});
+  const mobileRow=mobileDrawer.locator(`.session-row[data-session="${mobileDisposable}"]`);
+  await mobileRow.waitFor();
+  await mobileRow.click({button:'right'});
+  await current.locator('[data-menu-action="delete"]').click();
+  await confirmation(current).waitFor();
+  await current.keyboard.press('Escape');
+  await confirmation(current).waitFor({state:'hidden'});
+  await current.waitForFunction(id=>document.activeElement===document.querySelector(`.session-row[data-session="${id}"]`),mobileDisposable);
+  await mobileDrawer.waitFor();
+  assert.ok(await mobileDrawer.isVisible(),'Cancelling deletion keeps the mobile drawer open');
+  await mobileRow.click({button:'right'});
+  await current.locator('[data-menu-action="delete"]').click();
+  await confirmation(current).getByRole('button',{name:'永久删除',exact:true}).click();
+  await mobileRow.waitFor({state:'detached'});
+  await confirmation(current).waitFor({state:'hidden'});
+  await current.waitForFunction(()=>document.activeElement===document.querySelector('.drawer-panel [data-close-drawer]'));
+  await mobileDrawer.waitFor();
+  assert.ok(await mobileDrawer.isVisible(),'Deletion leaves mobile navigation usable');
   await peer.close();
   assert.deepEqual(errors,[]);
   console.log('Pre-send durable identity, lost response/reload deduplication, full Copy UI, archive Settings restoration, permanent deletion and bound Agent reconnect pass');
 } catch (error) {
-  for (const page of context.pages()) console.error(page.url(), (await page.locator('body').innerText()).slice(0, 3000));
+  for (const page of context.pages()) {
+    console.error(page.url(), (await page.locator('body').innerText()).slice(0, 3000));
+    console.error('Focused element:', await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,300)));
+  }
   throw error;
 } finally {await browser.close();}

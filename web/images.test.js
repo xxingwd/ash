@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall, clickNewSession } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession, selectField } from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -16,9 +16,17 @@ try {
   await page.goto(base);
   await waitForApp(page);
   await clickNewSession(page);
-  await page
-    .locator('#composer input[type="file"]')
-    .setInputFiles({ name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64') });
+  const upload = { name: 'pixel.png', mimeType: 'image/png', buffer: Buffer.from(data, 'base64') };
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: '添加文件', exact: true }).click();
+  const chooser = await chooserPromise;
+  assert.equal(chooser.isMultiple(), true);
+  await chooser.setFiles([upload, upload]);
+  await previewCount(2);
+  await page.locator('#composer input[type="file"]').setInputFiles(upload);
+  await previewCount(3);
+  await page.getByRole('button', { name: '移除图片', exact: true }).last().click();
+  await page.getByRole('button', { name: '移除图片', exact: true }).last().click();
   await previewCount(1);
   await page.reload();
   await waitForApp(page);
@@ -70,20 +78,19 @@ try {
   const regenerate = page.getByRole('button', { name: '重新生成', exact: true });
   await regenerate.focus();
   await page.keyboard.press('Enter');
-  await page.waitForFunction(
-    () =>
-      document.querySelector('select[aria-label="会话分支"]')?.options.length === 3 &&
-      document.querySelector('#composer')?.dataset.phase === 'idle',
-  );
+  await page.waitForFunction(() => document.querySelector('#composer')?.dataset.phase === 'idle');
+  const branchSelect = page.locator('button[aria-label="会话分支"]');
+  await branchSelect.click();
+  assert.equal(await page.getByRole('option').count(), 3);
+  await page.keyboard.press('Escape');
+  await page.getByRole('listbox').waitFor({ state: 'hidden' });
   const regenerated = await rpcCall(base, 'session/read', { session_id: session });
   assert.ok(
     regenerated.messages
       .find((m) => m.role === 'user')
       .parts.every((p) => p.body.kind === 'image' && p.body.data === data),
   );
-  await page
-    .getByLabel('会话分支', { exact: true })
-    .selectOption(original.sessions.find((s) => s.id === session).selected_branch_id);
+  await selectField(page, '会话分支', original.sessions.find((s) => s.id === session).selected_branch_id);
   await page.locator(`#message-${user.id}`).waitFor();
   assert.deepEqual(
     (await rpcCall(base, 'session/read', { session_id: session })).messages,

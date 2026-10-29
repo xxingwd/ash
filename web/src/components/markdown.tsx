@@ -1,6 +1,6 @@
 import { useWorkspace } from '../workspace-context';
 import { Portal } from 'solid-js/web';
-import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
 import { actions } from '../actions';
 import { createRenderEffect, createSignal, For, onCleanup, useContext } from 'solid-js';
 import { markdown } from '../format';
@@ -130,17 +130,17 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
       <For each={toolbars()}>
         {(toolbar) => (
           <Portal mount={toolbar}>
-            <Button
+            <IconButton
               class="copy-button"
               data-copy-code
               aria-label="复制代码"
-              title="复制代码"
+              tooltip="复制代码"
               onClick={() =>
                 actions.copyText(toolbar.closest('.code-card')?.querySelector('code')?.textContent ?? '')
               }
             >
               <Icon name="copy" />
-            </Button>
+            </IconButton>
           </Portal>
         )}
       </For>

@@ -31,7 +31,7 @@ export class Subscriptions {
     const owner = this;
     return {
       get ready() {
-        return owner.ensure(key, current);
+        return released ? Promise.resolve() : owner.ensure(key, current);
       },
       release: () => {
         if (released) return;
@@ -67,7 +67,8 @@ export class Subscriptions {
       if (this.desired.get(key) === observation) await this.ensure(key, observation);
   }
   private ensure(key: string, observation: Observation): Promise<void> {
-    if (!this.client.connected || observation.id) return Promise.resolve();
+    if (!this.client.connected || this.desired.get(key) !== observation || observation.id)
+      return Promise.resolve();
     if (observation.pending) return observation.pending;
     const generation = this.generation;
     const valid = () => generation === this.generation && this.desired.get(key) === observation;

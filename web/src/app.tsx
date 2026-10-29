@@ -4,20 +4,18 @@ import { closeContextMenu } from './components/context-menu';
 import { createMemo, createEffect, on, Show, onMount, onCleanup } from 'solid-js';
 import { initialize } from './controller';
 import { Sidebar } from './components/sidebar';
-import { SessionPane } from './components/session-pane';
-import { AgentBoard } from './components/agent-board';
-import { WorkspacePanel } from './components/workspace-panel';
+import { SessionLayout } from './components/session-layout';
+import { BoardLayout } from './components/agent-board';
 import { ResizeHandle } from './components/resize-handle';
 import { collapsed, widths, constrainWidths } from './layout';
-import { WorkspaceContext } from './workspace-context';
 import { header, openedProject, ui } from './store';
-import { ProjectDialog, RenameSessionDialog } from './components/dialogs';
+import { DeleteSessionDialog, ProjectDialog, RenameSessionDialog } from './components/dialogs';
 import { SettingsDialog } from './components/settings-dialog';
 import { CommandPalette } from './components/command-palette';
 import { ToastRegion } from './components/feedback';
-import { TerminalDock } from './components/terminal-dock';
-import { terminalTabs, resetTerminals } from './terminal-state';
+import { resetTerminals } from './terminal-state';
 import { installWorkspaceShortcuts } from './workspace-shortcuts';
+import { BandwidthMeter } from './components/bandwidth-meter';
 
 export function App() {
   const location = useLocation();
@@ -26,9 +24,9 @@ export function App() {
     header.version();
     return !!ui.opened;
   });
-  const workspace = createMemo(() => {
+  const board = createMemo(() => {
     header.version();
-    return ui.opened?.workspace;
+    return ui.surface.kind === 'board';
   });
   const directory = createMemo(() => {
     header.version();
@@ -41,7 +39,7 @@ export function App() {
       navigate: (path, replace) => routerNavigate(path, { replace, scroll: false }),
     });
     createEffect(on(() => location.pathname, controller.routeChanged));
-    const disposeShortcuts = installWorkspaceShortcuts(() => !!directory());
+    const disposeShortcuts = installWorkspaceShortcuts(() => !board() && !!directory());
     const closeMenu = () => closeContextMenu();
     window.addEventListener('resize', closeMenu);
     constrainWidths();
@@ -58,57 +56,30 @@ export function App() {
       <Link class="skip-link" href="#main-content">
         跳到主内容
       </Link>
-      <WorkspaceContext.Provider value={workspace}>
-        <div class="app-shell" classList={{ 'has-conversation': hasConversation() }} aria-busy="true">
-          <div
-            class="workspace-grid"
-            classList={{
-              'left-collapsed': collapsed().left,
-              'right-collapsed': collapsed().right,
-              'without-project': !directory(),
-            }}
-            style={{ '--left-width': `${widths().left}px`, '--right-width': `${widths().right}px` }}
-          >
-            <Sidebar />
-            <main id="main-content" class="center-workspace" tabIndex="-1">
-              <Show
-                when={(() => {
-                  header.version();
-                  return ui.surface.kind !== 'board';
-                })()}
-                fallback={<AgentBoard />}
-              >
-                <SessionPane
-                  paneId="primary"
-                  target={() => {
-                    header.version();
-                    return ui.opened;
-                  }}
-                />
-              </Show>
-              <Show when={directory()} keyed>
-                {(dir) => (
-                  <Show when={terminalTabs().length > 0}>
-                    <TerminalDock directory={dir} />
-                  </Show>
-                )}
-              </Show>
-            </main>
-            <Show
-              when={workspace()}
-              keyed
-              fallback={<aside class="right-rail workspace-rail" aria-label="工作区侧栏" />}
-            >
-              {(value) => <WorkspacePanel workspace={value} />}
-            </Show>
-            <ResizeHandle side="left" />
-            <ResizeHandle side="right" />
-          </div>
+      <div class="app-shell" classList={{ 'has-conversation': hasConversation() }} aria-busy="true">
+        <div
+          class="workspace-grid"
+          classList={{
+            'left-collapsed': collapsed().left,
+            'right-collapsed': collapsed().right,
+            'without-project': !board() && !directory(),
+            'board-workspace': board(),
+          }}
+          style={{ '--left-width': `${widths().left}px`, '--right-width': `${widths().right}px` }}
+        >
+          <Sidebar />
+          <Show when={board()} fallback={<SessionLayout />}>
+            <BoardLayout />
+          </Show>
+          <ResizeHandle side="left" />
+          <ResizeHandle side="right" />
         </div>
-      </WorkspaceContext.Provider>
+      </div>
+      <BandwidthMeter />
       <ProjectDialog />
       <RenameSessionDialog />
       <SettingsDialog />
+      <DeleteSessionDialog />
       <CommandPalette />
       <ToastRegion />
     </>

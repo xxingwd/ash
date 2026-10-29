@@ -1,38 +1,288 @@
 import { useWorkspace } from '../workspace-context';
 import { ResourceHeader } from './resource-header';
-import { createMemo, createSignal, onCleanup, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onCleanup, For, Show } from 'solid-js';
 import { Button } from '@kobalte/core/button';
+import { Collapsible } from '@kobalte/core/collapsible';
 import { ScrollArea } from './scroll-area';
 import { AshLogo } from './brand';
 import { Icon, Spinner } from './icon';
+import { IconButton } from './icon-button';
+import { Tooltip, TooltipTrigger } from './tooltip';
 import { facts, agents, messages, ui, phaseLabel } from '../store';
 import { actions } from '../actions';
+import { creationOrder } from '../session-order';
+import { formatLocalTime } from '../time';
 import { rpc } from '../rpc';
 import { openPanel } from '../inspector';
 
 import { inputText, inputOf } from '../state';
-import { Markdown } from './markdown';
 import { shortNumber } from '../format';
 import { setNotice } from '../overlays';
+import type { Message } from '../protocol';
 
-export function AgentPanel(props: { sessionId: string }) {
+function deliveryLabel(message: Message) {
+  switch (message.queue?.kind) {
+    case 'withdrawn':
+      return '已撤回';
+    case 'queued':
+      return '待处理';
+    case 'claimed':
+      return '执行中';
+    default:
+      return '已消费';
+  }
+}
+
+function AgentTree(props: {
+  id: string;
+  viewed: string | null;
+  family: () => ReadonlyMap<string, readonly string[]>;
+  open: (id: string) => void;
+}) {
   const workspace = useWorkspace();
+  const view = createMemo(() => {
+    agents.version();
+    return facts.sessions.get(props.id);
+  });
+  const children = () => props.family().get(props.id) ?? [];
+  const label = () => view()?.name || 'Agent';
+  const [expanded, setExpanded] = createSignal(true);
+  const containsSelection = createMemo(() => {
+    agents.version();
+    let current = props.viewed === null ? undefined : facts.sessions.get(props.viewed);
+    while (current?.parent_id) {
+      if (current.parent_id === props.id) return true;
+      current = facts.sessions.get(current.parent_id);
+    }
+    return false;
+  });
+  createEffect(
+    on(containsSelection, (value) => {
+      if (value) setExpanded(true);
+    }),
+  );
+  return (
+    <Show when={view()}>
+      <Collapsible
+        class="agent-fold"
+        data-collaboration={props.id}
+        open={expanded()}
+        onOpenChange={setExpanded}
+        forceMount
+      >
+        <div class="agent-member">
+          <Show when={children().length} fallback={<span class="agent-fold-gap" />}>
+            <Tooltip content={`${expanded() ? '收起' : '展开'}子 Agent`}>
+              <TooltipTrigger
+                as={Collapsible.Trigger}
+                class="icon-button agent-fold-toggle"
+                type="button"
+                aria-label={`${expanded() ? '收起' : '展开'} ${label()}`}
+              >
+                <Icon name="chevron" />
+              </TooltipTrigger>
+            </Tooltip>
+          </Show>
+          <Button
+            class="agent-row"
+            classList={{ selected: props.id === props.viewed }}
+            onClick={() => props.open(props.id)}
+          >
+            <span>{label()}</span>
+            <small>{phaseLabel(view())}</small>
+          </Button>
+          <IconButton
+            class="icon-button"
+            aria-label={`固定 ${label()} 面板`}
+            onClick={() =>
+              openPanel(workspace(), {
+                kind: 'agent',
+                sessionId: props.id,
+                name: label(),
+              })
+            }
+          >
+            <Icon name="panel" />
+          </IconButton>
+        </div>
+        <Collapsible.Content
+          class="agent-tree"
+          role="group"
+          aria-label={`${label()} 的子 Agent`}
+          hidden={!expanded()}
+        >
+          <For each={children()}>
+            {(id) => <AgentTree id={id} viewed={props.viewed} family={props.family} open={props.open} />}
+          </For>
+        </Collapsible.Content>
+      </Collapsible>
+    </Show>
+  );
+}
+
+function SentMessages(props: { ids: readonly string[]; open: (id: string) => void }) {
+  let list: HTMLDivElement | undefined;
+  createEffect(() => {
+    props.ids;
+    if (!list) return;
+    const height = [...list.children]
+      .slice(0, 3)
+      .reduce((sum, item) => sum + (item instanceof HTMLElement ? item.offsetHeight : 0), 0);
+    if (height) list.style.maxHeight = `${height}px`;
+  });
+  return (
+    <div class="agent-sent-messages" ref={list}>
+      <For each={props.ids}>{(id) => <CollaborationMessage id={id} open={props.open} />}</For>
+    </div>
+  );
+}
+
+function AgentSent(props: { id: string; ids: readonly string[]; open: (id: string) => void }) {
+  const view = createMemo(() => {
+    agents.version();
+    return facts.sessions.get(props.id);
+  });
+  const label = () => view()?.name || 'Agent';
+  const [expanded, setExpanded] = createSignal(true);
+  return (
+    <Show when={view() && props.ids.length}>
+      <Collapsible
+        class="agent-sent"
+        data-sent={props.id}
+        open={expanded()}
+        onOpenChange={setExpanded}
+        forceMount
+      >
+        <Collapsible.Trigger
+          class="agent-sent-row"
+          aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的消息`}
+        >
+          <Icon name="chevron" />
+          <span>{label()}</span>
+        </Collapsible.Trigger>
+        <Collapsible.Content hidden={!expanded()}>
+          <SentMessages ids={props.ids} open={props.open} />
+        </Collapsible.Content>
+      </Collapsible>
+    </Show>
+  );
+}
+
+function CollaborationMessage(props: { id: string; open: (id: string) => void }) {
+  const initial = facts.messages.get(props.id)!;
+  const entry = createMemo(() => {
+    messages.version();
+    return facts.messages.get(props.id) ?? initial;
+  });
+  const sender = () => entry().source?.session_id;
+  const name = (id: string | undefined) => {
+    agents.version();
+    return id ? facts.sessions.get(id)?.name || 'Agent' : 'Agent';
+  };
+  const preview = () => inputText(inputOf(entry())).replace(/\s+/g, ' ').trim();
+  return (
+    <div class="agent-message" data-communication={entry().id}>
+      <div class="agent-route">
+        <Button
+          class="agent-route-end"
+          title={name(sender())}
+          onClick={() => {
+            const from = sender();
+            if (from) props.open(from);
+          }}
+        >
+          {name(sender())}
+        </Button>
+        <Icon name="right" />
+        <Button
+          class="agent-route-end"
+          title={name(entry().session_id)}
+          onClick={() => props.open(entry().session_id)}
+        >
+          {name(entry().session_id)}
+        </Button>
+        <span class="agent-route-status" title={formatLocalTime(new Date(entry().created_at))}>
+          {deliveryLabel(entry())}
+        </span>
+      </div>
+      <Show when={preview()}>
+        <p class="agent-preview" title={preview()}>
+          {preview()}
+        </p>
+      </Show>
+    </div>
+  );
+}
+
+export function AgentPanel(props: { sessionId: string | null; select?: (id: string) => void }) {
   const session = createMemo(() => {
     agents.version();
-    return facts.sessions.get(props.sessionId);
+    return props.sessionId === null ? undefined : facts.sessions.get(props.sessionId);
   });
-  const list = createMemo(() => {
+  const family = createMemo(() => {
     agents.version();
     const root = session()?.root_id;
-    return [...facts.sessions.values()].filter((s) => s.root_id === root).map((s) => s.id);
+    const children = new Map<string, string[]>();
+    const roots: string[] = [];
+    const members = [...facts.sessions.values()]
+      .filter((item) => item.root_id === root && !item.archived)
+      .sort(creationOrder);
+    for (const item of members) {
+      if (!item.parent_id) roots.push(item.id);
+      else {
+        const list = children.get(item.parent_id);
+        if (list) list.push(item.id);
+        else children.set(item.parent_id, [item.id]);
+      }
+    }
+    return { roots, children };
   });
   const entries = createMemo(() => {
     messages.version();
     agents.version();
+    const viewed = session()?.id;
     return [...facts.messages.values()]
-      .filter((e) => !!e.source && (e.session_id === session()?.id || e.source.session_id === session()?.id))
+      .filter((entry) => {
+        const source = entry.source?.session_id;
+        return (
+          !!source &&
+          !!viewed &&
+          (entry.session_id === viewed || source === viewed) &&
+          facts.sessions.has(entry.session_id) &&
+          facts.sessions.has(source)
+        );
+      })
       .map((entry) => entry.id);
   });
+  const sent = createMemo(() => {
+    const grouped = new Map<string, string[]>();
+    for (const id of entries()) {
+      const sender = facts.messages.get(id)?.source?.session_id;
+      if (!sender) continue;
+      const list = grouped.get(sender);
+      if (list) list.push(id);
+      else grouped.set(sender, [id]);
+    }
+    return grouped;
+  });
+  const senders = createMemo(() => {
+    const order: string[] = [];
+    const visit = (id: string) => {
+      if (sent().has(id)) order.push(id);
+      for (const child of family().children.get(id) ?? []) visit(child);
+    };
+    for (const id of family().roots) visit(id);
+    return order;
+  });
+  const open = (id: string) => {
+    if (props.select) {
+      props.select(id);
+      return;
+    }
+    const target = facts.sessions.get(id);
+    const project = ui.projects.find((item) => item.id === target?.project_id);
+    if (target && project) actions.navigate(project, id);
+  };
   let disposed = false;
   onCleanup(() => {
     disposed = true;
@@ -53,14 +303,9 @@ export function AgentPanel(props: { sessionId: string }) {
     <div class="agent-info-panel resource-pane">
       <ResourceHeader
         actions={
-          <Button
-            class="icon-button"
-            aria-label="刷新状态"
-            title="刷新状态"
-            onClick={() => actions.refresh()}
-          >
+          <IconButton class="icon-button" aria-label="刷新状态" onClick={() => actions.refresh()}>
             <Icon name="refresh" />
-          </Button>
+          </IconButton>
         }
       >
         <span class="resource-path">会话概览</span>
@@ -80,7 +325,7 @@ export function AgentPanel(props: { sessionId: string }) {
               <div class="agent-overview">
                 <span class="agent-identity">
                   <AshLogo />
-                  {view().name || 'Ash'}
+                  <span>{view().name || 'Ash'}</span>
                 </span>
                 <span class="agent-phase">
                   <Show when={view().active_message_id}>
@@ -89,149 +334,41 @@ export function AgentPanel(props: { sessionId: string }) {
                   {phaseLabel(view())}
                 </span>
               </div>
-              <dl class="agent-metrics">
-                <div>
-                  <dt>输入 tokens</dt>
-                  <dd>{shortNumber(view().usage.input_tokens)}</dd>
-                </div>
-                <div>
-                  <dt>输出 tokens</dt>
-                  <dd>{shortNumber(view().usage.output_tokens)}</dd>
-                </div>
-              </dl>
-              <Show when={view().queued > 0}>
-                <div class="agent-overview">
-                  <span class="empty-copy">{view().queued} 条待执行</span>
-                  <Show when={!view().active_message_id}>
-                    <Button
-                      class="icon-button"
-                      onClick={resume}
-                      disabled={resuming()}
-                      aria-label="继续待执行输入"
-                      title="继续待执行输入"
-                    >
-                      <Show when={resuming()} fallback={<Icon name="right" />}>
-                        <Spinner />
-                      </Show>
-                    </Button>
-                  </Show>
-                </div>
-              </Show>
+              <div class="agent-meta">
+                <span class="agent-meta-text">
+                  {shortNumber(view().usage.input_tokens)} 入 · {shortNumber(view().usage.output_tokens)} 出
+                  <Show when={view().queued > 0}>{` · ${view().queued} 待执行`}</Show>
+                </span>
+                <Show when={view().queued > 0 && !view().active_message_id}>
+                  <IconButton
+                    class="icon-button"
+                    onClick={resume}
+                    disabled={resuming()}
+                    aria-busy={resuming()}
+                    aria-label="继续待执行输入"
+                  >
+                    <Icon name="right" />
+                  </IconButton>
+                </Show>
+              </div>
               <Show when={view().last_result?.kind === 'failed'}>
-                <p class="resource-error">上轮执行失败。重试正文会创建新输入。</p>
+                <p class="resource-error">上轮失败，重试会创建新输入。</p>
               </Show>
             </>
           )}
         </Show>
-        <Show when={list().length}>
-          <section aria-label="Agent 状态">
-            <h2 class="agent-section-title">
-              协作成员 <span>{list().length}</span>
-            </h2>
-            <For each={list()}>
-              {(id) => {
-                const initial = facts.sessions.get(id)!;
-                const agent = createMemo(() => {
-                  agents.version();
-                  return facts.sessions.get(id) ?? initial;
-                });
-                return (
-                  <div class="agent-member">
-                    <Button
-                      class="agent-row"
-                      classList={{ selected: id === session()?.id }}
-                      onClick={() => {
-                        const project = ui.projects.find((p) => p.id === agent().project_id);
-                        if (project) actions.navigate(project, id);
-                      }}
-                    >
-                      <span>{agent().name}</span>
-                      <small>{phaseLabel(agent())}</small>
-                    </Button>
-                    <Button
-                      class="icon-button"
-                      title={`固定 ${agent().name} 面板`}
-                      aria-label={`固定 ${agent().name} 面板`}
-                      onClick={() =>
-                        openPanel(workspace(), {
-                          kind: 'agent',
-                          sessionId: id,
-                          name: agent().name,
-                        })
-                      }
-                    >
-                      <Icon name="panel" />
-                    </Button>
-                  </div>
-                );
-              }}
+        <Show when={family().roots.length}>
+          <section aria-label="协作成员">
+            <For each={family().roots}>
+              {(id) => (
+                <AgentTree id={id} viewed={props.sessionId} family={() => family().children} open={open} />
+              )}
             </For>
           </section>
         </Show>
-        <Show when={entries().length}>
-          <section aria-label="Agent 消息">
-            <h2 class="agent-section-title">协作消息</h2>
-            <For each={entries()}>
-              {(id) => {
-                const initial = facts.messages.get(id)!;
-                const entry = createMemo(() => {
-                  messages.version();
-                  return facts.messages.get(id) ?? initial;
-                });
-                const processing = () => entry().queue;
-                const sender = () => entry().source?.session_id;
-                const name = (id: string | undefined) => {
-                  agents.version();
-                  return id ? facts.sessions.get(id)?.name || id : 'Agent';
-                };
-                const open = (id: string | undefined) => {
-                  const target = id ? facts.sessions.get(id) : undefined;
-                  const project = ui.projects.find((p) => p.id === target?.project_id);
-                  if (target && project) actions.navigate(project, target.id);
-                };
-                return (
-                  <div class="agent-message" data-communication={entry().id}>
-                    <div>
-                      <Button class="step-action" onClick={() => open(sender())}>
-                        {name(sender())}
-                      </Button>{' '}
-                      →{' '}
-                      <Button class="step-action" onClick={() => open(entry().session_id)}>
-                        {name(entry().session_id)}
-                      </Button>
-                    </div>
-                    <small>
-                      {entry().queue?.kind === 'withdrawn'
-                        ? '已撤回'
-                        : entry().queue?.kind === 'queued'
-                          ? '待处理'
-                          : entry().queue?.kind === 'claimed'
-                            ? '已发起执行'
-                            : '已消费'}{' '}
-                      · {new Date(entry().created_at).toLocaleString()}
-                    </small>
-                    <Show when={entry().reply_to?.message_id}>
-                      <div>
-                        <small>回复 {entry().reply_to?.message_id}</small>
-                      </div>
-                    </Show>
-                    <Show
-                      when={(() => {
-                        const value = processing();
-                        return value?.kind === 'consumed' ? value : undefined;
-                      })()}
-                    >
-                      {(value) => (
-                        <div>
-                          <small>消费于 {value().by.message_id}</small>
-                        </div>
-                      )}
-                    </Show>
-                    <Markdown text={inputText(inputOf(entry()))} />
-                  </div>
-                );
-              }}
-            </For>
+        <Show when={senders().length}>
+          <section class="agent-sent-list" aria-label="协作消息">
+            <For each={senders()}>{(id) => <AgentSent id={id} ids={sent().get(id) ?? []} open={open} />}</For>
           </section>
         </Show>
       </ScrollArea>

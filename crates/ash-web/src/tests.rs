@@ -328,6 +328,137 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
         .contains("+working"));
 }
 
+#[tokio::test]
+async fn workspace_git_history_lists_commits_and_returns_diffs() {
+    let directory = tempfile::tempdir().unwrap();
+    async fn git(directory: &std::path::Path, args: &[&str]) {
+        assert!(tokio::process::Command::new("git")
+            .current_dir(directory)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .unwrap()
+            .success());
+    }
+    async fn commit(directory: &std::path::Path, message: &str) {
+        git(
+            directory,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                message,
+            ],
+        )
+        .await;
+    }
+    git(directory.path(), &["init"]).await;
+    std::fs::write(directory.path().join("root.txt"), "root\n").unwrap();
+    git(directory.path(), &["add", "."]).await;
+    commit(directory.path(), "root commit").await;
+    git(directory.path(), &["checkout", "-b", "side"]).await;
+    std::fs::write(directory.path().join("side.txt"), "side\n").unwrap();
+    git(directory.path(), &["add", "side.txt"]).await;
+    commit(directory.path(), "side commit").await;
+    git(directory.path(), &["checkout", "-"]).await;
+    std::fs::write(directory.path().join("main.txt"), "main\n").unwrap();
+    git(directory.path(), &["add", "main.txt"]).await;
+    commit(directory.path(), "main commit").await;
+    git(
+        directory.path(),
+        &["merge", "--no-ff", "side", "-m", "merge commit"],
+    )
+    .await;
+    let routes = router(embedded(directory.path()).await);
+    let log = |limit: usize| {
+        format!(
+            "/api/workspace/git/log?directory={}&limit={limit}",
+            directory.path().display()
+        )
+    };
+    let page = json(request(&routes, "GET", &log(2), serde_json::Value::Null).await).await;
+    assert_eq!(page["commits"].as_array().unwrap().len(), 2);
+    assert_eq!(page["has_more"], true);
+    let merge = page["commits"][0].clone();
+    assert_eq!(merge["subject"], "merge commit");
+    assert_eq!(merge["parents"].as_array().unwrap().len(), 2);
+    let all = json(request(&routes, "GET", &log(10), serde_json::Value::Null).await).await;
+    let commits = all["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 4);
+    assert_eq!(all["has_more"], false);
+    assert!(commits.last().unwrap()["parents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(commits.iter().any(|commit| commit["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|name| name.as_str().unwrap().contains("HEAD"))));
+    let hash = merge["hash"].as_str().unwrap();
+    let detail = json(
+        request(
+            &routes,
+            "GET",
+            &format!(
+                "/api/workspace/git/commit?directory={}&hash={hash}",
+                directory.path().display()
+            ),
+            serde_json::Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(detail["commit"]["hash"], hash);
+    assert!(detail["diff"].as_str().unwrap().contains("+side"));
+    let invalid = request(
+        &routes,
+        "GET",
+        &format!(
+            "/api/workspace/git/commit?directory={}&hash=--all",
+            directory.path().display()
+        ),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let missing = request(
+        &routes,
+        "GET",
+        &format!(
+            "/api/workspace/git/commit?directory={}&hash=deadbeef",
+            directory.path().display()
+        ),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json(missing).await["error"], "无法预览：找不到提交");
+    let empty = tempfile::tempdir().unwrap();
+    git(empty.path(), &["init"]).await;
+    let empty_router = router(embedded(empty.path()).await);
+    let history = json(
+        request(
+            &empty_router,
+            "GET",
+            &format!(
+                "/api/workspace/git/log?directory={}",
+                empty.path().display()
+            ),
+            serde_json::Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(history["commits"], serde_json::json!([]));
+    assert_eq!(history["has_more"], false);
+}
+
 async fn settings_app(data: &std::path::Path) -> Arc<App> {
     std::fs::write(data.join("model.yaml"), "providers:\n  test:\n    api_key: private-fixture-key\n    models:\n      model: {protocol: openai, context_window: 8192}\n").unwrap();
     Arc::new(
@@ -832,6 +963,15 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     tokio::time::timeout(Duration::from_secs(5), model.started.notified())
         .await
         .unwrap();
+    let live = app.read_session(id).await.unwrap();
+    let live_part = live.messages.last().unwrap().parts.last().unwrap();
+    assert!(matches!(
+        live_part.body,
+        ash_core::PartBody::Summary {
+            progress: ash_core::SummaryProgress::Running { .. },
+            ..
+        }
+    ));
     send_rpc(
         &mut socket,
         "stop",
@@ -850,6 +990,16 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         app.session(id).await.unwrap().last_result,
         Some(ash_core::MessageResult::Cancelled)
     );
+    let finished = app.read_session(id).await.unwrap();
+    let part = finished.messages.last().unwrap().parts.last().unwrap();
+    assert_eq!(part.id, live_part.id);
+    assert!(matches!(
+        part.body,
+        ash_core::PartBody::Summary {
+            progress: ash_core::SummaryProgress::Cancelled { .. },
+            ..
+        }
+    ));
     socket.close(None).await.unwrap();
     server.abort();
     app.shutdown().await.unwrap();

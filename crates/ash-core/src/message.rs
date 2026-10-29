@@ -146,8 +146,27 @@ pub enum PartBody {
         progress: ToolProgress,
     },
     Summary {
+        progress: SummaryProgress,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SummaryProgress {
+    Running {
+        started_at: String,
+    },
+    Finished {
         text: String,
         covered_through: MessageId,
+        elapsed_seconds: u64,
+    },
+    Failed {
+        elapsed_seconds: u64,
+        error: String,
+    },
+    Cancelled {
+        elapsed_seconds: u64,
     },
 }
 
@@ -190,9 +209,13 @@ impl Part {
     /// Owned payload bytes, counting image content without JSON integer arrays.
     pub fn byte_len(&self) -> usize {
         let payload = match &self.body {
-            PartBody::Text { text }
-            | PartBody::Reasoning { text, .. }
-            | PartBody::Summary { text, .. } => text.len(),
+            PartBody::Text { text } | PartBody::Reasoning { text, .. } => text.len(),
+            PartBody::Summary { progress } => match progress {
+                SummaryProgress::Running { started_at } => started_at.len(),
+                SummaryProgress::Finished { text, .. } => text.len(),
+                SummaryProgress::Failed { error, .. } => error.len(),
+                SummaryProgress::Cancelled { .. } => 0,
+            },
             PartBody::Image {
                 media_type,
                 data,
@@ -250,8 +273,24 @@ impl Part {
             PartBody::Tool {
                 progress: ToolProgress::Preparing { .. } | ToolProgress::Running { .. },
                 ..
+            } | PartBody::Summary {
+                progress: SummaryProgress::Running { .. },
+                ..
             }
         )
+    }
+    pub fn summary(&self) -> Option<(&str, MessageId)> {
+        match &self.body {
+            PartBody::Summary {
+                progress:
+                    SummaryProgress::Finished {
+                        text,
+                        covered_through,
+                        ..
+                    },
+            } => Some((text, *covered_through)),
+            _ => None,
+        }
     }
     pub fn content(&self) -> Option<Content> {
         match &self.body {
@@ -605,6 +644,21 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_summaries_cannot_be_confirmed_and_require_explicit_progress() {
+        assert!(serde_json::from_value::<PartBody>(json!({
+            "kind": "summary", "text": "old summary", "covered_through": MessageId::new(),
+        }))
+        .is_err());
+        let part = Part::new(PartBody::Summary {
+            progress: SummaryProgress::Running {
+                started_at: String::new(),
+            },
+        });
+        assert!(!part.is_confirmable());
+        assert_eq!(part.summary(), None);
+    }
 
     #[test]
     fn json_byte_len_matches_compact_display_without_allocating_the_string() {

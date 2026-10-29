@@ -23,6 +23,19 @@ const snapshot: Snapshot = {
   branches: [],
 };
 describe('shared observation ownership', () => {
+  it('never reactivates a released observation when its ready handle is read later', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const released = owner.retain(snapshot.scope);
+    released.release();
+    const current = owner.retain(snapshot.scope);
+    await Promise.all([released.ready, current.ready]);
+    expect(client.calls).toHaveLength(1);
+    current.release();
+    expect(client.released).toEqual(['1']);
+  });
+
   it('reconciles project snapshots before restoring a deleted bound session', async () => {
     const client = new Client();
     client.connected = true;
@@ -45,6 +58,32 @@ describe('shared observation ownership', () => {
     panel.release();
     project.release();
     expect(client.released).toContain('restored-project');
+  });
+  it('ignores a released handle after reset while another owner still holds the scope', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const released = owner.retain(snapshot.scope);
+    const current = owner.retain(snapshot.scope);
+    await released.ready;
+    released.release();
+    owner.reset();
+    await released.ready;
+    expect(client.calls).toHaveLength(1);
+    await current.ready;
+    expect(client.calls).toHaveLength(2);
+    current.release();
+    expect(client.released).toEqual(['2']);
+  });
+  it('cannot restore a forgotten session through a stale panel handle', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const panel = owner.retain(snapshot.scope);
+    owner.forgetSession('agent');
+    await panel.ready;
+    expect(client.calls).toHaveLength(0);
+    panel.release();
   });
   it('shares a scope and restores bound panels after disconnect without accepting old callbacks', async () => {
     const client = new Client();

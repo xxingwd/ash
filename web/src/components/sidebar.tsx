@@ -4,6 +4,7 @@ import { Drawer } from './drawer';
 import { RowMenu, closeContextMenu } from './context-menu';
 import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from '../overlays';
 import { Button } from '@kobalte/core/button';
+import { Link } from '@kobalte/core/link';
 import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import {
@@ -20,10 +21,22 @@ import {
   unread,
 } from '../store';
 import type { Project, Session } from '../protocol';
+import { creationOrder } from '../session-order';
 import { Icon, Spinner } from './icon';
+import { IconButton } from './icon-button';
+import { Tooltip, TooltipTrigger } from './tooltip';
+import { FileIcon } from './file-icon';
 import { Brand } from './brand';
 import styles from './sidebar.module.css';
 import { toggleSide } from '../layout';
+import {
+  agentExpanded,
+  projectCollapsed,
+  sessionLimit,
+  setAgentExpanded,
+  setProjectCollapsed,
+  setSessionLimit,
+} from '../sidebar-state';
 import { shortcutLabel } from '../shortcuts';
 import { PanelLeftClose } from 'lucide-solid';
 
@@ -55,14 +68,14 @@ export function Sidebar() {
       <header class="sidebar-header">
         <Brand />
         <div class="sidebar-actions">
-          <Button
+          <IconButton
             class="icon-button desktop-left-toggle"
             aria-label="折叠项目侧栏"
             onClick={() => toggleSide('left')}
           >
             <PanelLeftClose />
-          </Button>
-          <Button
+          </IconButton>
+          <IconButton
             class="icon-button drawer-close"
             type="button"
             data-close-drawer
@@ -70,35 +83,41 @@ export function Sidebar() {
             aria-label="关闭项目侧栏"
           >
             <Icon name="close" />
-          </Button>
+          </IconButton>
         </div>
       </header>
-      <div class="mode-switch" role="tablist" aria-label="导航模式">
-        <Button
-          type="button"
-          role="tab"
+      <nav class="mode-switch" aria-label="导航模式">
+        <Link
+          href="/"
           class="mode-tab"
-          aria-selected={(() => {
+          aria-current={(() => {
             header.version();
-            return ui.surface.kind !== 'board';
+            return ui.surface.kind !== 'board' ? 'page' : undefined;
           })()}
-          onClick={() => actions.showSessions()}
+          onClick={(event) => {
+            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            actions.showSessions();
+          }}
         >
           会话
-        </Button>
-        <Button
-          type="button"
-          role="tab"
+        </Link>
+        <Link
+          href="/board"
           class="mode-tab"
-          aria-selected={(() => {
+          aria-current={(() => {
             header.version();
-            return ui.surface.kind === 'board';
+            return ui.surface.kind === 'board' ? 'page' : undefined;
           })()}
-          onClick={() => actions.showBoard()}
+          onClick={(event) => {
+            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            actions.showBoard();
+          }}
         >
           Agent 看板
-        </Button>
-      </div>
+        </Link>
+      </nav>
       <Button
         onClick={openCommandPalette}
         id="show-commands"
@@ -112,16 +131,16 @@ export function Sidebar() {
       </Button>
       <div class="rail-heading">
         <span>项目</span>
-        <Button
+        <IconButton
           onClick={openProjectDialog}
           id="add-project"
           class="icon-button sidebar-add"
           type="button"
           aria-label="添加项目"
-          title="添加项目"
+          tooltip="添加项目"
         >
           <Icon name="plus" />
-        </Button>
+        </IconButton>
       </div>
       <ScrollArea
         role="navigation"
@@ -157,16 +176,25 @@ export function Sidebar() {
     </Drawer>
   );
 }
+function focusBeforeCollapse(content: HTMLElement | undefined, trigger: HTMLElement | undefined) {
+  if (content?.contains(document.activeElement)) trigger?.focus();
+}
+
 function ProjectGroup(props: { directory: string }) {
   const project = createMemo(() => {
     projects.version();
     return ui.projects.find((project) => project.directory === props.directory)!;
   });
   const name = () => projectName(project());
-  const expanded = createMemo(() => {
-    projects.version();
-    return !ui.collapsedProjects.has(props.directory);
-  });
+  let projectTrigger: HTMLButtonElement | undefined;
+  let projectContent: HTMLDivElement | undefined;
+  const [expanded, setExpanded] = createSignal(!projectCollapsed(props.directory));
+  const [limit, setLimit] = createSignal(sessionLimit(props.directory));
+  const changeExpanded = (value: boolean) => {
+    if (!value) focusBeforeCollapse(projectContent, projectTrigger);
+    setExpanded(value);
+    setProjectCollapsed(props.directory, !value);
+  };
   const sessions = createMemo(() => {
     projects.version();
     return sessionsFor(project());
@@ -174,7 +202,7 @@ function ProjectGroup(props: { directory: string }) {
   const visible = createMemo(() => {
     projects.version();
     const all = sessions(),
-      rows = all.slice(0, ui.sessionLimits.get(props.directory) ?? 8);
+      rows = all.slice(0, limit());
     const selected = all.find((row) => row.id === (openedSession()?.root_id ?? openedSessionId()));
     if (selected && !rows.includes(selected)) rows.push(selected);
     return rows.map((row) => row.id);
@@ -186,16 +214,17 @@ function ProjectGroup(props: { directory: string }) {
       class="project-group"
       data-project-directory={props.directory}
       open={expanded()}
-      onOpenChange={(value) => actions.setProjectCollapsed(props.directory, !value)}
+      onOpenChange={changeExpanded}
       forceMount
     >
       <RowMenu project={project()}>
         <div class="project-heading" data-project-menu={props.directory}>
           <Collapsible.Trigger
-            onKeyDown={(event) => {
+            ref={projectTrigger}
+            onKeyDown={(event: KeyboardEvent) => {
               if (['ArrowLeft', 'ArrowRight'].includes(event.key)) {
                 event.preventDefault();
-                actions.setProjectCollapsed(props.directory, event.key === 'ArrowLeft');
+                changeExpanded(event.key === 'ArrowRight');
               }
             }}
             class="project-label"
@@ -207,22 +236,22 @@ function ProjectGroup(props: { directory: string }) {
               if (ui.surface.kind === 'board') actions.filterBoard({ projectId: project().id });
             }}
           >
-            <Icon name="folder" />
+            <FileIcon directory expanded={expanded()} />
             <span class="project-name">{name()}</span>
           </Collapsible.Trigger>
-          <Button
+          <IconButton
             class="icon-button sidebar-add new-session"
             type="button"
             data-new={props.directory}
-            onClick={() => actions.newDraft(project())}
+            onClick={() => actions.openProject(project())}
             aria-label={`在 ${name()} 中新建会话`}
-            title="新建会话"
+            tooltip="新建会话"
           >
             <Icon name="plus" />
-          </Button>
+          </IconButton>
         </div>
       </RowMenu>
-      <Collapsible.Content class="session-list" id={listId()} hidden={!expanded()}>
+      <Collapsible.Content ref={projectContent} class="session-list" id={listId()} hidden={!expanded()}>
         <For each={visible()}>{(id) => <SessionNode project={project()} id={id} />}</For>
         <Show when={sessions().length > visible().length}>
           <Button
@@ -230,8 +259,9 @@ function ProjectGroup(props: { directory: string }) {
             type="button"
             data-more={props.directory}
             onClick={() => {
-              ui.sessionLimits.set(props.directory, (ui.sessionLimits.get(props.directory) ?? 8) + 20);
-              projects.publish();
+              const next = limit() + 20;
+              setLimit(next);
+              setSessionLimit(props.directory, next);
             }}
           >
             更多会话
@@ -254,6 +284,7 @@ function SessionNode(props: { project: Project; id: string }) {
         (session) =>
           session.project_id === props.project.id && session.parent_id === props.id && !session.archived,
       )
+      .sort(creationOrder)
       .map((session) => session.id);
   });
   const selected = () => {
@@ -265,25 +296,35 @@ function SessionNode(props: { project: Project; id: string }) {
     return unread.has(props.id);
   };
   const label = () => (view()?.parent_id ? view()?.name || 'Agent' : view()?.title || '新会话');
-  const [expanded, setExpanded] = createSignal(false);
-  const containsSelection = createMemo(() => {
+  let agentTrigger: HTMLButtonElement | undefined;
+  let agentContent: HTMLDivElement | undefined;
+  const [expanded, setExpanded] = createSignal(agentExpanded(props.project.id, props.id));
+  const changeExpanded = (value: boolean) => {
+    if (!value) focusBeforeCollapse(agentContent, agentTrigger);
+    setExpanded(value);
+    setAgentExpanded(props.project.id, props.id, value);
+  };
+  // Mount descendants on first reveal, then retain their local expansion state.
+  const mounted = createMemo((mounted) => mounted || expanded(), false);
+  const selectionInTree = createMemo(() => {
     projects.version();
     let current = openedSession();
+    const id = current?.id;
     while (current?.parent_id) {
-      if (current.parent_id === props.id) return true;
+      if (current.parent_id === props.id) return id;
       current = facts.sessions.get(current.parent_id) ?? null;
     }
-    return false;
+    return undefined;
   });
   // Reveal the selected Agent's ancestors, while allowing deliberate manual collapse.
   createEffect(
-    on(containsSelection, (value) => {
+    on(selectionInTree, (value) => {
       if (value) setExpanded(true);
     }),
   );
   const listId = () => `session-agents-${props.id}`;
   return (
-    <div class="session-node">
+    <Collapsible class="session-node" open={expanded()} onOpenChange={changeExpanded} forceMount>
       <RowMenu project={props.project} session={props.id}>
         <div class="session-heading" classList={{ selected: selected() }}>
           <Button
@@ -301,31 +342,32 @@ function SessionNode(props: { project: Project; id: string }) {
             <SessionStatus view={view()} unread={hasUnread()} />
           </Button>
           <Show when={children().length}>
-            <Button
-              class="icon-button agent-expand"
-              type="button"
-              aria-expanded={expanded()}
-              aria-controls={listId()}
-              aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的子 Agent`}
-              title={`${expanded() ? '收起' : '展开'}子 Agent（${children().length}）`}
-              onClick={() => setExpanded((value) => !value)}
-            >
-              <Icon name="chevron" />
-            </Button>
+            <Tooltip content={`${expanded() ? '收起' : '展开'}子 Agent（${children().length}）`}>
+              <TooltipTrigger
+                as={Collapsible.Trigger}
+                ref={agentTrigger}
+                class="icon-button agent-expand"
+                type="button"
+                aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的子 Agent`}
+              >
+                <Icon name="chevron" />
+              </TooltipTrigger>
+            </Tooltip>
           </Show>
         </div>
       </RowMenu>
-      <div
+      <Collapsible.Content
+        ref={agentContent}
         id={listId()}
         class="agent-list"
         role="group"
         aria-label={`${label()} 的子 Agent`}
         hidden={!expanded()}
       >
-        <Show when={expanded()}>
+        <Show when={mounted()}>
           <For each={children()}>{(id) => <SessionNode project={props.project} id={id} />}</For>
         </Show>
-      </div>
-    </div>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }

@@ -5,13 +5,11 @@ import { For, Show, createMemo, createSignal, onMount, onCleanup } from 'solid-j
 import { ArrowUpRight } from 'lucide-solid';
 import type { TreeRow } from '../file-tree';
 import { FileIcon } from './file-icon';
-import { Spinner } from './icon';
 
 export function FileTree(props: {
   rows: readonly TreeRow[];
   active?: string;
   label: string;
-  busy?: (path: string) => boolean;
   status?: (path: string) => { code: string; label: string } | undefined;
   onToggle: (row: TreeRow) => void;
   onOpen: (row: TreeRow) => void;
@@ -124,9 +122,7 @@ export function FileTree(props: {
                   <For each={Array.from({ length: row().depth })}>
                     {(_, index) => <span class="tree-guide" style={{ left: `${14 + index() * 12}px` }} />}
                   </For>
-                  <Show when={!props.busy?.(path)} fallback={<Spinner />}>
-                    <FileIcon directory={row().directory} expanded={row().expanded} />
-                  </Show>
+                  <FileIcon directory={row().directory} expanded={row().expanded} />
                   <span class="tree-label">{row().name}</span>
                   <Show when={row().symlink}>
                     <ArrowUpRight class="tree-symlink" />

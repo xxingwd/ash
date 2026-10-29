@@ -53,7 +53,7 @@ impl Tool for AgentTool {
     }
     fn description(&self) -> &str {
         match self.name {
-            "agent" => "Create a direct child agent in the same project and enqueue its initial message. Only the root agent can create children.",
+            "agent" => "Create a direct child agent using the current default model in the same project and enqueue its initial message. Only the root agent can create children.",
             "message" => "Enqueue a message for your parent or direct child using its session_id. Messages are durable and may arrive while the receiver is running.",
             "agent_status" => "Read the current state of yourself, your parent and your direct children.",
             "remove_agent" => "Stop a direct child, wait for its active work to end, and permanently delete its session and history. Delivered messages in other sessions remain available.",
@@ -69,7 +69,7 @@ impl Tool for AgentTool {
     fn parameters_schema(&self) -> Value {
         let properties = match self.name {
             "agent" => {
-                json!({ "message":{ "type":"string"} ,"profile":{ "type":"string"} ,"model":{ "type":"string"} })
+                json!({ "message":{ "type":"string"} ,"profile":{ "type":"string"} })
             }
             "message" => {
                 json!({ "session_id":{ "type":"string"} ,"message":{ "type":"string"} ,"in_reply_to":{ "type":"string"} })
@@ -116,7 +116,6 @@ impl Tool for AgentTool {
 struct Spawn {
     message: String,
     profile: Option<String>,
-    model: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -269,9 +268,7 @@ impl Runtime {
                     source.project_id,
                     Some(source.id),
                     request.profile,
-                    request
-                        .model
-                        .or_else(|| Some(source.config.model.to_string())),
+                    None,
                 )
                 .await?;
                 self.send_input(
@@ -368,5 +365,46 @@ impl Runtime {
             messages,
             ..ToolOutput::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_schema_only_exposes_message_and_profile() {
+        let (sender, _) = mpsc::channel(1);
+        let tool = AgentTool {
+            name: "agent",
+            instructions: None,
+            sender: sender.downgrade(),
+            bytes: Arc::new(Semaphore::new(1)),
+        };
+        insta::assert_json_snapshot!(tool.parameters_schema(), @r#"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        }
+        "#);
+    }
+
+    #[test]
+    fn agent_rejects_model_overrides() {
+        assert!(matches!(
+            args::<Spawn>(json!({"message": "work", "model": "p/other"})),
+            Err(AshError::Config(error)) if error.contains("unknown field `model`")
+        ));
     }
 }

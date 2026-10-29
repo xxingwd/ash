@@ -30,6 +30,7 @@ export type Session = {
   revision: string;
   origin: Origin | null;
   created_at: string;
+  updated_at: string;
   active_message_id: string | null;
   last_result: MessageResult | null;
   queued: number;
@@ -59,14 +60,19 @@ export type ToolResult =
   | { kind: 'error'; error: string };
 export type ToolProgress =
   | { kind: 'preparing'; input_text: string }
-  | { kind: 'running'; input: Record<string, Json> }
-  | { kind: 'finished'; input: Record<string, Json>; result: ToolResult };
+  | { kind: 'running'; input: Json }
+  | { kind: 'finished'; input: Json; result: ToolResult };
+export type SummaryProgress =
+  | { kind: 'running'; started_at: string }
+  | { kind: 'finished'; text: string; covered_through: string; elapsed_seconds: number }
+  | { kind: 'failed'; elapsed_seconds: number; error: string }
+  | { kind: 'cancelled'; elapsed_seconds: number };
 export type PartBody =
   | { kind: 'text'; text: string }
   | { kind: 'image'; media_type: string; data: string; alt: string | null }
   | { kind: 'reasoning'; text: string; elapsed_seconds: number }
   | { kind: 'tool'; call_id: string; name: string; progress: ToolProgress }
-  | { kind: 'summary'; text: string; covered_through: string };
+  | { kind: 'summary'; progress: SummaryProgress };
 export type Part = { id: string; body: PartBody };
 export type Role = 'user' | 'assistant' | 'system';
 export type MessageKind = 'normal' | 'compaction';

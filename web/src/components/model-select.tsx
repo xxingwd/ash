@@ -1,11 +1,11 @@
 import { Select } from '@kobalte/core/select';
 import { createMemo, Show } from 'solid-js';
 import { actions } from '../actions';
-import { header, ui } from '../store';
+import { header, interactionLocked, ui } from '../store';
 import { usePane } from '../session-context';
 import { sessionOf, viewOf } from '../pane-target';
 import type { ModelOption } from '../protocol';
-import { Icon, Spinner } from './icon';
+import { Icon } from './icon';
 
 export function ModelSelect() {
   const pane = usePane();
@@ -14,14 +14,16 @@ export function ModelSelect() {
     const target = pane.target();
     const local = viewOf(target);
     const view = sessionOf(target);
+    const pending = local?.target();
+    const creating = pending?.kind === 'creating';
     return {
       models: ui.models,
-      current: view?.model ?? ui.models?.current,
-      busy: !!local?.inflight.model,
+      current: view?.model ?? (creating ? pending.request.model : ui.models?.current),
+      creating,
       disabled:
-        !!local?.inflight.model ||
-        !!local?.inflight.send ||
-        (target.kind !== 'draft' && (!view || !!view.active_message_id || !!view.queued)),
+        creating ||
+        interactionLocked(local) ||
+        (target.kind !== 'project' && (!view || !!view.active_message_id || !!view.queued)),
     };
   });
   const choices = () => {
@@ -70,12 +72,15 @@ export function ModelSelect() {
         <Select.Trigger
           class="model-trigger"
           aria-label="切换模型"
-          title={state().disabled ? '执行结束后可切换模型' : selected()?.name}
+          title={
+            state().creating
+              ? '确认会话创建结果后可切换模型'
+              : state().disabled
+                ? '执行结束后可切换模型'
+                : selected()?.name
+          }
         >
           <Select.Value<ModelOption>>{(value) => value.selectedOption()?.name ?? '选择模型'}</Select.Value>
-          <Show when={state().busy}>
-            <Spinner />
-          </Show>
         </Select.Trigger>
         <Select.Portal>
           <Select.Content class="model-menu">

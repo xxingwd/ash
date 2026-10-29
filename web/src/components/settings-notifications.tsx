@@ -1,4 +1,4 @@
-import { Button } from '@kobalte/core/button';
+import { ToggleButton } from '@kobalte/core/toggle-button';
 import { createSignal, onCleanup, onMount } from 'solid-js';
 import {
   enableNotifications,
@@ -20,10 +20,10 @@ export function NotificationsSettings() {
       : notificationPermission() === 'denied'
         ? '通知已被浏览器阻止，请先在网站权限中允许通知。'
         : '任务完成或失败时提醒；正在查看的会话不打扰，手动取消和子 Agent 不单独提醒。';
-  async function toggle() {
+  async function toggle(pressed: boolean) {
     setBusy(true);
     try {
-      await enableNotifications(!notificationsEnabled());
+      await enableNotifications(pressed);
     } catch {
       setNotice('无法开启通知，请检查浏览器网站权限后重试。');
     } finally {
@@ -33,17 +33,17 @@ export function NotificationsSettings() {
   return (
     <>
       <p class="settings-description">{description()}</p>
-      <Button
+      <ToggleButton
         class="secondary-button"
-        aria-pressed={notificationsEnabled() && notificationPermission() === 'granted'}
+        pressed={notificationsEnabled()}
         disabled={
           busy() ||
           (!notificationsEnabled() && (!notificationsSupported || notificationPermission() === 'denied'))
         }
-        onClick={toggle}
+        onChange={toggle}
       >
         {notificationsEnabled() ? '关闭任务通知' : '开启任务通知'}
-      </Button>
+      </ToggleButton>
       <p class="settings-description">需要保持页面打开；关闭页面后不会发送离线推送。</p>
     </>
   );

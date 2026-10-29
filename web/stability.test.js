@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeMessage, makeBranch, textPart, toolPart, makeSession, mockRpc, openSettings, waitForApp, zeroUsage } from './test-helpers.js';
+import { makeMessage, makeBranch, textPart, toolPart, makeSession, mockRpc, openSettings, waitForApp, zeroUsage, expandProcesses } from './test-helpers.js';
 const browser = await chromium.launch({ executablePath: process.env.ASH_WEB_BROWSER_PATH, args: ['--no-sandbox'] });
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 async function fixture() {
@@ -10,7 +10,7 @@ async function fixture() {
   const project = { id: 'project', directory: '/fixture/stability', name: '连续性检查', archived: false };
   const sessions = [makeSession('root', project.id), makeSession('child', project.id, { parent_id: 'root', root_id: 'root', name: 'atlas' }), makeSession('archived', project.id, { archived: true, title: '归档检查' })];
   const input=makeMessage('queued-input','root',[textPart('input-text','检查状态更新')],{role:'user',queue_order:'1',queue:{kind:'queued'},execution:null});
-  const output=makeMessage('output','root',[{id:'thought',body:{kind:'reasoning',text:'保留展开状态',elapsed_seconds:1}},textPart('output-text',Array.from({length:80},(_,i)=>`历史段落 ${i}，选区、阅读位置和内容节点应保持稳定。`).join('\n\n')),toolPart({id:'read',name:'bash',arguments:{command:'pwd'},result:{kind:'ok',text:'fixture',messages:[],attachments:[]}})]);
+  const output=makeMessage('output','root',[toolPart({id:'read',name:'bash',arguments:{command:'pwd'},result:{kind:'ok',text:'fixture',messages:[],attachments:[]}}),{id:'thought',body:{kind:'reasoning',text:'保留展开状态',elapsed_seconds:1}},textPart('output-text',Array.from({length:80},(_,i)=>`历史段落 ${i}，选区、阅读位置和内容节点应保持稳定。`).join('\n\n'))]);
   let registration = 0, projectSubscription, detailSubscription;
   await page.addInitScript(project => localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' })), project);
   const sockets = await mockRpc(page, call => {
@@ -26,7 +26,7 @@ async function fixture() {
     }
     throw new Error(`Unexpected stability RPC: ${call.method}`);
   });
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'); await waitForApp(page); await page.locator('#message-output [data-step="text"] .markdown p').first().waitFor(); await frames(page);
+  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'); await waitForApp(page); await expandProcesses(page); await page.locator('#message-output [data-step="text"] .markdown p').first().waitFor(); await frames(page);
   async function emit(event) {
     for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: event.kind === 'session' ? projectSubscription : detailSubscription, event } }));
     await frames(page);
@@ -45,8 +45,32 @@ const tests = [
     const button = page.locator('.agent-member .agent-row').first(); await button.focus(); const original = await button.elementHandle();
     sessions[0] = { ...sessions[0], revision: '2', usage: { ...zeroUsage, input_tokens: 123 } };
     await emit({ kind: 'session', view: sessions[0] });
-    await page.locator('.agent-metrics dd').first().filter({ hasText: '123' }).waitFor();
+    await page.locator('.agent-meta').filter({ hasText: '123' }).waitFor();
     assert.ok(await original.evaluate(node => node.isConnected && node === document.activeElement));
+  }],
+  ['Agent folds retain descendant state and sent-message nodes', async ({ page, input, emit }) => {
+    await emit({ kind: 'session', view: makeSession('grandchild', 'project', { parent_id: 'child', root_id: 'root', name: 'nova' }) });
+    const root = page.locator('[data-collaboration="root"]');
+    const child = page.locator('[data-collaboration="child"]');
+    const toggle = node => node.locator(':scope > .agent-member > .agent-fold-toggle');
+    const grandchild = await page.locator('[data-collaboration="grandchild"]').elementHandle();
+    await toggle(child).click();
+    await toggle(root).click();
+    assert.ok(await grandchild.evaluate(node => node.isConnected));
+    await toggle(root).click();
+    assert.equal(await toggle(child).getAttribute('aria-expanded'), 'false', 'Reopening an ancestor retains the manually collapsed child');
+    assert.equal(await page.locator('[data-collaboration="grandchild"]').isVisible(), false);
+    await toggle(child).click();
+    assert.ok(await grandchild.evaluate(node => node === document.querySelector('[data-collaboration="grandchild"]')));
+    const communication = { ...input, id: 'fold-message', source: { session_id: 'root', message_id: 'output', part_id: 'send' } };
+    await emit({ kind: 'message_upsert', message: communication });
+    const message = await page.locator('[data-communication="fold-message"]').elementHandle();
+    const sender = page.locator('[data-sent="root"] .agent-sent-row');
+    await sender.click();
+    assert.ok(await message.evaluate(node => node.isConnected));
+    assert.equal(await page.locator('[data-communication="fold-message"]').isVisible(), false);
+    await sender.click();
+    assert.ok(await message.evaluate(node => node === document.querySelector('[data-communication="fold-message"]')));
   }],
   ['archived metadata updates retain the focused action', async ({ page, sessions, emit }) => {
     await openSettings(page, '归档会话');
@@ -79,15 +103,43 @@ const tests = [
     await page.locator('[data-pending-entry="queued-input"]').waitFor({ state: 'detached' });
     assert.ok(await output.evaluate(node => node.isConnected), 'Existing history stays mounted when queued input starts');
   }],
-  ['Agent message processing updates retain the focused message', async ({ page, input, emit }) => {
+  ['Agent message processing updates retain the focused message', async ({ page, sessions, input, emit }) => {
     const communication={...input,id:'communication',source:{session_id:'root',message_id:'output',part_id:'send'}};
     await emit({kind:'message_upsert',message:communication});
+    const fold = page.locator('[data-collaboration="root"]');
+    assert.equal(await page.locator('[data-collaboration="child"]').count(), 1, 'Child Agents start expanded');
+    assert.equal(await page.locator('[data-communication="communication"]').count(), 1, 'Sent messages start expanded');
+    const sent = page.locator('[data-sent="root"]');
     const row = page.locator('[data-communication="communication"]');
+    sessions[0] = { ...sessions[0], revision: '3', name: '一个很长的发送方名称不应该把方向拆成多行' };
+    await emit({ kind: 'session', view: sessions[0] });
+    assert.equal(await fold.locator('.agent-fold-toggle').getAttribute('aria-expanded'), 'true', 'Status updates keep a manual fold');
+    assert.equal(await sent.locator('.agent-sent-row').getAttribute('aria-expanded'), 'true', 'Status updates keep sent messages open');
+    for (const id of ['communication-2', 'communication-3', 'communication-4']) {
+      await emit({ kind: 'message_upsert', message: { ...communication, id } });
+    }
+    const fit = await sent.locator('.agent-sent-messages').evaluate((node) => {
+      const visible = [...node.children].slice(0, 3).reduce((sum, item) => sum + item.getBoundingClientRect().height, 0);
+      return { count: node.children.length, overflow: node.scrollHeight - node.clientHeight, delta: Math.abs(node.clientHeight - visible) };
+    });
+    assert.equal(fit.count, 4, 'All sent messages stay mounted');
+    assert.ok(fit.overflow > 1, 'Messages beyond three scroll inside the sender list');
+    assert.ok(fit.delta <= 1, `Sender list should show three messages, off by ${fit.delta}px`);
+    const route = row.locator('.agent-route');
+    await route.getByRole('button', { name: sessions[0].name }).first().waitFor();
+    const geometry = await route.evaluate((node) => ({
+      wrap: getComputedStyle(node).flexWrap,
+      overflow: node.scrollWidth - node.clientWidth,
+      ends: [...node.querySelectorAll('.agent-route-end')].map((end) => getComputedStyle(end).whiteSpace),
+    }));
+    assert.equal(geometry.wrap, 'nowrap', 'Agent routes stay on one line');
+    assert.ok(geometry.overflow <= 1, `Agent route overflows by ${geometry.overflow}px`);
+    assert.ok(geometry.ends.every((value) => value === 'nowrap'));
     const button = row.getByRole('button').first(); await button.focus();
     const original = await row.elementHandle();
     const focused = await button.elementHandle();
     await emit({kind:'message_upsert',message:{...communication,queue:{kind:'consumed',by:{session_id:'root',message_id:'output',part_id:'read'}}}});
-    await row.getByText('消费于 output', { exact: true }).waitFor();
+    await row.getByText('已消费', { exact: true }).waitFor();
     assert.ok(await original.evaluate(node => node.isConnected));
     assert.ok(await focused.evaluate(node => node.isConnected && node === document.activeElement));
   }],

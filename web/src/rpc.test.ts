@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcClient } from './rpc';
 import type { Snapshot } from './protocol';
+import { bandwidth } from './bandwidth';
 
 class Socket {
   static OPEN = 1;
@@ -43,6 +44,24 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RPC connection boundaries', () => {
+  it('meters each raw frame once and ignores traffic from a replaced connection', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const before = bandwidth.sample();
+    const request = client.call('model/list', { name: '中文🙂' });
+    const text = JSON.stringify(socket.sent.at(-1));
+    const response = [{ jsonrpc: '2.0', id: socket.sent.at(-1)!.id, result: null }];
+    socket.receive(response);
+    await request;
+    const after = bandwidth.sample();
+    const encoder = new TextEncoder();
+    expect(after.sent - before.sent).toBe(encoder.encode(text).byteLength);
+    expect(after.received - before.received).toBe(encoder.encode(JSON.stringify(response)).byteLength);
+    client.disconnect();
+    socket.receive(response);
+    expect(bandwidth.sample().received).toBe(after.received);
+  });
+
   it('rejects a subscription when installing its snapshot throws', async () => {
     const client = new RpcClient();
     const socket = await connect(client);

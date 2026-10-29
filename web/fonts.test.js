@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, mockConversation, openSettings } from './test-helpers.js';
+import { waitForApp, mockConversation, openSettings, expandProcesses } from './test-helpers.js';
 const browser = await chromium.launch({ executablePath: process.env.ASH_WEB_BROWSER_PATH, args: ['--no-sandbox'] });
 const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
 const page = await context.newPage(), errors = [], fontRequests = [];
@@ -26,6 +26,7 @@ try {
   await mockConversation(page, '# 标题\n\nAsh 中文与 English `inline`。\n\n- 列表\n\n| Table |\n| --- |\n| Value |\n\n```rust\nfn main() {}\n```', {tools:[{id:'font-tool',name:'bash',arguments:{command:'pwd'},result:{kind:'ok',text:'done',attachments:[],messages:[]}}]});
   const origin = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178';
   await page.goto(origin); await waitForApp(page);
+  await expandProcesses(page);
   await page.locator('.tool-block').click();
   await page.locator('.tool-output pre').waitFor();
   await page.locator('.markdown p').first().evaluate(n => window.originalParagraph = n);

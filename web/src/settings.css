@@ -3,7 +3,7 @@
   display: flex;
   flex-direction: column;
   width: min(1120px, calc(100vw - 48px));
-  height: min(780px, calc(100dvh - 48px));
+  height: min(780px, var(--dialog-max-height));
   padding: 0;
   overflow: hidden;
 }
@@ -132,7 +132,7 @@
   font-size: 0.8125rem;
   font-weight: 500;
 }
-.settings-dialog :is(input, select, textarea) {
+.settings-dialog :is(input:not([type='checkbox']), textarea, .select-trigger) {
   width: 100%;
   min-height: 36px;
 }
@@ -143,15 +143,25 @@
 .settings-dialog label {
   margin-block: 12px 6px;
 }
-.settings-dialog select {
-  cursor: pointer;
+.settings-dialog .select-field {
+  max-width: none;
+}
+.settings-dialog .select-trigger {
+  border: 0;
+  border-radius: 7px;
+  background: var(--surface);
+  padding: 7px 10px;
+  text-align: left;
+}
+.settings-dialog .select-trigger:is(:hover, :focus-visible, [data-expanded]) {
+  background: var(--surface-2);
 }
 .settings-dialog textarea {
   min-height: 96px;
   resize: vertical;
   font: 0.75rem/1.7 var(--font-code);
 }
-.settings-dialog label > :is(input, select, textarea) {
+.settings-dialog label > .select-field {
   display: block;
   margin-top: 6px;
 }
@@ -167,6 +177,9 @@
   margin: 0;
   padding: 12px 0;
   border-bottom: 1px solid var(--line);
+}
+.settings-dialog .appearance-field > .select-field {
+  margin-top: 0;
 }
 .settings-dialog .appearance-label {
   margin: 0;
@@ -344,13 +357,19 @@
 .settings-item-trigger:hover {
   background: var(--surface);
 }
-:is(.provider-trigger, .settings-item-trigger, .settings-advanced > summary) > svg {
+:is(.provider-trigger, .settings-item-trigger, .settings-advanced-trigger) > svg {
   flex-shrink: 0;
   width: 14px;
   height: 14px;
   color: var(--muted);
 }
-:is(.provider-trigger, .settings-item-trigger, .settings-detail-trigger)[aria-expanded='true'] > svg {
+:is(
+    .provider-trigger,
+    .settings-item-trigger,
+    .settings-detail-trigger,
+    .settings-advanced-trigger
+  )[aria-expanded='true']
+  > svg {
   transform: rotate(90deg);
 }
 :is(.provider-trigger, .settings-item-trigger) strong {
@@ -377,13 +396,7 @@
   align-items: start;
   gap: 0 12px;
 }
-.provider-fields {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.provider-fields.fresh {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.provider-fields.fresh > label:first-child {
+.provider-fields.fresh > .form-field:first-child {
   grid-column: 1 / -1;
 }
 :is(.settings-field-grid, .provider-fields) > * {
@@ -392,11 +405,15 @@
 .settings-dialog :is(.provider-content, .settings-item-content, .skill-install) label {
   margin-block: 6px;
 }
-.settings-dialog
-  :is(.provider-content, .settings-item-content, .skill-install)
-  label
-  > :is(input, select, textarea) {
-  margin-top: 4px;
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 6px 0;
+}
+.settings-dialog .form-field > label {
+  margin: 0;
 }
 .settings-field-hint {
   display: block;
@@ -448,19 +465,23 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 12px;
 }
-.model-primary-fields > label {
+.model-primary-fields > :is(label, .form-field) {
   min-width: 0;
 }
 .settings-advanced {
   padding-block: 4px;
 }
-.settings-advanced > summary {
+.settings-advanced-trigger {
   display: flex;
   align-items: center;
   gap: 8px;
   min-height: 30px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
   cursor: pointer;
-  list-style: none;
   color: var(--muted);
   font-size: 0.8125rem;
 }
@@ -592,33 +613,16 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.settings-dialog .settings-check {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 20px;
-  min-height: 36px;
-  margin: 0;
-  cursor: pointer;
-}
-.settings-dialog .settings-check input {
-  width: 16px;
-  height: 16px;
-  min-height: 0;
-  margin: 0;
-  padding: 0;
-  background: transparent;
-}
 .command-palette {
   display: flex;
   flex-direction: column;
   width: min(600px, calc(100vw - 32px));
-  max-height: calc(100dvh - 48px);
   padding: 0;
   overflow: hidden;
 }
 .command-search {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 12px;
   padding: 12px 20px;
@@ -641,6 +645,7 @@
   overflow: auto;
   padding: 6px;
   overscroll-behavior: contain;
+  overflow-anchor: none;
 }
 .command-option {
   display: flex;
@@ -652,7 +657,7 @@
   border-radius: 6px;
   cursor: pointer;
 }
-.command-option[aria-selected='true'] {
+.command-option[data-highlighted] {
   background: var(--surface);
 }
 .command-option[aria-disabled='true'] {
@@ -675,6 +680,7 @@
 }
 .command-footer {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   gap: 16px;
   padding: 10px 18px;
@@ -688,7 +694,7 @@
 @media (max-width: 600px) {
   .settings-dialog {
     width: calc(100vw - 16px);
-    height: calc(100dvh - 24px);
+    height: var(--dialog-max-height);
   }
   .settings-heading {
     min-height: 48px;
@@ -740,7 +746,7 @@
     gap: 8px;
     padding-block: 12px;
   }
-  .settings-dialog :is(input, select, textarea) {
+  .settings-dialog :is(input:not([type='checkbox']), textarea, .select-trigger) {
     font-size: 1rem;
   }
   .font-search {
@@ -751,8 +757,7 @@
   }
 }
 @media (pointer: coarse), (max-width: 1050px) {
-  .settings-dialog .icon-button,
-  .settings-dialog .settings-check {
+  .settings-dialog .icon-button {
     min-width: 44px;
     min-height: 44px;
   }
@@ -763,15 +768,12 @@
   .font-value,
   .font-trigger,
   .font-option,
-  .settings-advanced > summary,
+  .settings-advanced-trigger,
   .settings-add-row,
   .provider-trigger,
   .settings-item-trigger,
-  .settings-dialog :is(input, select, .settings-check) {
+  .settings-dialog :is(input:not([type='checkbox']), .select-trigger) {
     min-height: 44px;
-  }
-  .settings-dialog .settings-check input {
-    min-height: 0;
   }
   .font-trigger {
     min-width: 44px;

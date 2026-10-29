@@ -1,12 +1,57 @@
-import { readingFor } from './pane-state';
-
 const margin = 16;
+const placedTops = new WeakMap<Element, number>();
+const tailPauses = new WeakMap<HTMLElement, () => void>();
+
+/** A programmatic scroll is not the reader resuming tail following. */
+export function assignScroll(host: HTMLElement, top: number) {
+  const next = Math.max(0, Math.min(top, Math.max(0, host.scrollHeight - host.clientHeight)));
+  if (Math.abs(host.scrollTop - next) <= 0.5) return;
+  placedTops.set(host, next);
+  host.scrollTop = next;
+}
+
+export function placedScroll(host: HTMLElement) {
+  const placed = placedTops.get(host);
+  if (placed === undefined) return false;
+  placedTops.delete(host);
+  return Math.abs(host.scrollTop - placed) <= 1;
+}
+
+/** The scrollport owns tail following. Opening content asks it to pause. */
+export function bindTailPause(host: HTMLElement, pause: () => void) {
+  tailPauses.set(host, pause);
+  return () => {
+    if (tailPauses.get(host) === pause) tailPauses.delete(host);
+  };
+}
+
+/** Atomic DOM moves keep focus, but still reset live selection ranges. */
+export function preserveSelection(root: HTMLElement, update: () => void) {
+  const selection = window.getSelection();
+  const saved =
+    selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(root)
+      ? {
+          anchor: selection.anchorNode,
+          anchorOffset: selection.anchorOffset,
+          focus: selection.focusNode,
+          focusOffset: selection.focusOffset,
+        }
+      : undefined;
+  update();
+  if (!selection || !saved?.anchor?.isConnected || !saved.focus?.isConnected) return;
+  if (
+    selection.anchorNode !== saved.anchor ||
+    selection.anchorOffset !== saved.anchorOffset ||
+    selection.focusNode !== saved.focus ||
+    selection.focusOffset !== saved.focusOffset
+  )
+    selection.setBaseAndExtent(saved.anchor, saved.anchorOffset, saved.focus, saved.focusOffset);
+}
 
 export function revealShift(
   revealed: { top: number; bottom: number; height: number },
-  viewport: { top: number; bottom: number; following: boolean },
-): number | 'bottom' {
-  if (viewport.following) return 'bottom';
+  viewport: { top: number; bottom: number },
+): number {
   const visibleTop = viewport.top + margin;
   const visibleBottom = viewport.bottom - margin;
   if (revealed.bottom <= visibleBottom && revealed.top >= visibleTop) return 0;
@@ -17,33 +62,36 @@ export function revealShift(
 }
 
 export function revealExpansion(node: HTMLElement | null | undefined) {
-  const host = node?.closest<HTMLElement>('.conversation');
-  if (!node || !host) return;
-  const scrollTop = host.scrollTop;
-  const height = host.scrollHeight;
-  const following = hostFollowing(host);
+  const conversation = node?.closest<HTMLElement>('.conversation');
+  if (!node || !conversation) return;
+  const process = node.closest<HTMLElement>('.process-window');
+  // Reveal the clipped process viewport to the page, not its potentially much taller contents.
+  const areas = (
+    process
+      ? [
+          { node, host: process },
+          { node: process, host: conversation },
+        ]
+      : [{ node, host: conversation }]
+  ).map((area) => ({ ...area, top: area.host.scrollTop }));
+  for (const { host } of areas) tailPauses.get(host)?.();
   requestAnimationFrame(() => {
-    if (
+    if (!conversation.isConnected) return;
+    const stale =
       !node.isConnected ||
-      !host.isConnected ||
+      areas.some(({ host, top }) => !host.isConnected || host.scrollTop !== top) ||
       !!window.getSelection()?.toString() ||
-      (host.scrollTop !== scrollTop && host.scrollHeight === height && !hostFollowing(host))
-    )
-      return;
-    const revealed = node.getBoundingClientRect();
-    const frame = host.getBoundingClientRect();
-    const shift = revealShift(
-      { top: revealed.top, bottom: revealed.bottom, height: revealed.height },
-      { top: frame.top, bottom: frame.bottom, following },
-    );
-    if (shift === 'bottom') host.scrollTop = host.scrollHeight;
-    else host.scrollTop += shift;
+      node.hasAttribute('data-closed');
+    if (!stale) {
+      for (const { node: target, host } of areas) {
+        const revealed = target.getBoundingClientRect();
+        const frame = host.getBoundingClientRect();
+        const shift = revealShift(
+          { top: revealed.top, bottom: revealed.bottom, height: revealed.height },
+          { top: frame.top, bottom: frame.bottom },
+        );
+        if (shift) assignScroll(host, host.scrollTop + shift);
+      }
+    }
   });
-}
-
-function hostFollowing(host: HTMLElement) {
-  const paneId = host.dataset.pane;
-  const sessionId = host.dataset.session;
-  if (!paneId || !sessionId) return false;
-  return readingFor(paneId, sessionId).following;
 }

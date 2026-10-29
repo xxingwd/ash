@@ -2,11 +2,13 @@ import { createSignal } from 'solid-js';
 
 export type DrawerName = 'projects' | 'agents';
 export const [drawer, setDrawer] = createSignal<DrawerName | null>(null);
-export const [renameSessionTarget, setRenameSessionTarget] = createSignal<{
+type SessionDialogTarget = {
   id: string;
   title: string;
   returnFocus: HTMLElement | null;
-} | null>(null);
+};
+export const [renameSessionTarget, setRenameSessionTarget] = createSignal<SessionDialogTarget | null>(null);
+export const [deleteSessionTarget, setDeleteSessionTarget] = createSignal<SessionDialogTarget | null>(null);
 export const [projectDialogOpen, setProjectDialogOpen] = createSignal(false);
 export type SettingsTab = 'appearance' | 'notifications' | 'shortcuts' | 'models' | 'extensions' | 'archived';
 export const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -22,7 +24,13 @@ export function openCommandPalette() {
   setCommandPaletteOpen(true);
 }
 export function modalOpen() {
-  return projectDialogOpen() || settingsOpen() || commandPaletteOpen() || !!renameSessionTarget();
+  return (
+    projectDialogOpen() ||
+    settingsOpen() ||
+    commandPaletteOpen() ||
+    !!renameSessionTarget() ||
+    !!deleteSessionTarget()
+  );
 }
 export const [notice, setNotice] = createSignal('');
 let restoreDrawerFocus = true;
@@ -59,13 +67,17 @@ export function restoreOverlayFocus(previous: HTMLElement | null) {
   if (modalOpen()) return;
   const candidates = [
     previous,
+    drawer() ? document.querySelector<HTMLElement>('.drawer-panel [data-close-drawer]') : null,
     primaryInput,
     document.getElementById('show-settings'),
     document.getElementById('toggle-projects'),
   ];
   const target = candidates.find(
     (element) =>
-      element?.checkVisibility() && !element.closest('[inert]') && !element.hasAttribute('disabled'),
+      element?.isConnected &&
+      element.checkVisibility() &&
+      !element.closest('[inert]') &&
+      !element.hasAttribute('disabled'),
   );
   target?.focus({ preventScroll: true });
 }

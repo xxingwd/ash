@@ -4,9 +4,14 @@ The production client uses Message/Part with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
 `web/` is a SolidJS + strict TypeScript client built with Vite. Kobalte supplies unstyled
-accessible buttons, text fields, menus, dialogs/drawers, collapsibles, tabs, toggles, alerts,
-toasts and the context meter; Lucide icons are compiled as inline SVG. Component CSS Modules and semantic
-CSS variables preserve the custom appearance and system/light/dark themes.
+accessible buttons, text and number fields, file pickers, menus, dialogs/drawers, collapsibles, tabs,
+toggles, alerts, toasts and the context meter; Lucide icons are compiled as inline SVG. Component CSS
+Modules and semantic CSS variables preserve the custom appearance and system/light/dark themes.
+App-authored controls use Kobalte and the existing shared wrappers (`IconButton`, `FormField`,
+`SelectField`, `CheckField`, `Tooltip`) rather than parallel native controls or hand-written interaction
+protocols. Style shared semantic classes/variables for global appearance changes; Kobalte itself is
+unstyled. Browser-only plumbing (such as clipboard fallback elements) and specialized virtual trees,
+node-preserving transcript placement and resize/scroll mechanics remain separate from generic controls.
 
 Navigation uses Solid Router with resource paths: `/` is the workspace home, `/projects/:id`
 represents a project's local draft, and `/sessions/:id` identifies a durable conversation.
@@ -15,6 +20,11 @@ facts and local interaction state across route changes. The Rust asset fallback 
 application shell for these page paths while keeping API and asset errors as 404 responses.
 Startup resolves the current browser location after project snapshots load. The selected project
 is derived from the current `SessionView`; it has no separate selection state.
+Sidebar preferences are browser-local: project collapse, manually expanded Agent trees and the
+loaded session count use separate per-entity keys. Each sidebar owns its interaction state and
+restores saved preferences when mounted; changes are not synchronized between tabs. Confirmed
+session deletions remove their preferences, while archived projects and sessions retain theirs.
+The selected Agent's ancestry can be revealed without changing the saved expansion preference.
 
 All runtime resources are local: scripts, CSS, selected Shiki grammars and both code
 themes, xterm.js and its fit/link/WebGL addons. Terminals prefer WebGL, with DOM rendering
@@ -64,12 +74,43 @@ rejects obsolete callbacks, and derives synchronization readiness. `controller.t
 business operations; selecting a conversation performs no network request itself. `actions.ts` connects components to those operations. There is no session REST/SSE fallback
 or periodic status query. Vite proxies both `/rpc` and resource `/api` requests, including PTYs.
 
-`session-view.ts` creates in-memory view state only for visited sessions, keyed by the actual
-SessionId (allocated before a draft is sent). Each view owns its input, pending operations, reading
-position and workspace; server facts remain solely in `state.ts`. Draft creation keeps that same
-view and workspace. Returning to a cached session displays its transcript immediately; sending
+`session-view.ts` creates in-memory state for visited project inputs and server sessions.
+Each project has one new-session input; its SessionId is null until creation succeeds.
+Inputs are stored by `project/sessionId`, with an empty session segment for the project's
+new-session input. Only the first send allocates a destination SessionId and persists the complete
+creation request; uncertain retries reuse its parameters even if the default model changes.
+Creation moves the same view, workspace and current input to the
+server session, then clears the creation request and frees the project's new-session slot.
+Each view owns its input and pending operations; reading position belongs to its pane, and
+server facts remain solely in `state.ts`. Returning to a cached session displays its transcript immediately; sending
 waits for its current subscription, while drafting remains available offline. Model catalogs load
 at connection/preferences boundaries, independently of navigation.
+Submissions keep their originating session when the user navigates away; navigation only controls
+which pane receives route and feedback updates.
+The first visit restores its local draft and pending request identities in either layout.
+`preferences.ts` owns browser storage access; creating a view does not import application state.
+Navigation prepares session views before publishing pane targets; rendering only reads prepared views.
+If transferring an input to its server session fails, the original input and creation request remain
+available; navigation reports the failure and restores the address to the current pane.
+The composer uses CSS `field-sizing: content` with responsive height limits, so existing text
+resizes with its pane without JavaScript measurements.
+
+The session and Agent board surfaces have separate layouts under the shared project navigation.
+The board lays unarchived root Agents out in one responsive grid. “显示子 Agent” includes child Agents
+and is off by default; the choice is saved with the other board filters. Filters never add implicit
+parent matches or root grouping. Selecting a card opens its conversation in the board's right sidebar.
+The board reuses the session workspace's information, file, Git and opened resource tabs, adding
+only a conversation tab; links open resources as tabs instead of an embedded conversation preview.
+Both layouts use `WorkspaceTabs`, `WorkspaceContents` and `WorkspaceHeaderMenu`, and become a
+drawer on narrow screens. `PanelSidebar` shares rail/drawer and tab-bar chrome, `PanelTab` shares
+selectable/closable tabs with the terminal dock, and `SidebarToggle` shares navigation controls.
+The conversation stays mounted while switching tabs. Agent links in the board's information panels
+continue previewing in the board. The conversation has no separate open/close toolbar; the shared
+sidebar controls hide the rail or drawer, and session navigation opens the session layout.
+Opening an Agent selects its conversation before resource links
+select their target tab; entering the session layout selects a resource tab if needed. There is no
+conversation resource type, layout registry or additional backend state. The session layout keeps
+its bottom terminal dock.
 
 `panels.ts` creates a workspace with explicit session and directory targets. `WorkspacePanel`
 receives that workspace, and `WorkspaceContext` passes its owner to links inside panel content.
@@ -78,6 +119,29 @@ and releases its subscriptions and requests; passive browser state (tabs, file s
 expansion, split ratio and preview mode) remains with its panel instance. No extra persistence or
 background components are used for visited sessions. Layout widths remain application preferences;
 PTYs retain their existing project lifecycle.
+
+Conversation history initially renders 40 messages. After expanding beyond that, `MessageList`
+keeps measured message shells in natural flow and mounts bodies near the viewport. Focused
+or selected messages stay mounted; disclosure and nested scroll state belong to the pane.
+One size observer measures message bodies; their heights stay local to the list, and width or
+font changes invalidate them. Size updates apply together in an animation frame. Process steps
+retain their DOM and use `content-visibility` with measured heights, refreshed when the line
+width changes. Browser find only sees mounted message bodies in windowed history;
+message navigation explicitly reveals its target. `npm run test:scroll` checks these reading
+behaviors with mocked RPC, alongside `test:history` and `test:render`.
+
+`Conversation` owns its viewport and return-to-bottom button together. `conversation-scroll.ts`
+combines pane/session reading intent with viewport measurements: target changes request restoration,
+size changes schedule tail placement, and reader scrolls save their position and following choice.
+One animation frame reads the latest target and applies pending message navigation before restoration
+or passive following. `Conversation` loads the required history range and discards navigation targets
+absent from a loaded path; `MessageList.mount` materializes the target without scrolling. The controller
+centers it within its own viewport through the same marked assignment used for restoration and following,
+so delayed scroll events do not change reading intent. Hidden viewports defer placement and
+do not overwrite saved reading state. Button visibility is reactive measured state, not a shared DOM
+class. Message updates reach scrolling through layout measurement rather than a separate global
+conversation subscription. `ScrollArea` owns only native scrolling, size observation and its overlay
+thumb; it has no session or tail-following policy.
 
 Application keybindings live in `src/shortcuts.ts`; matching, tooltips, command hints and
 shortcut help share that table. Components register command callbacks with a scope and an
@@ -104,10 +168,9 @@ keep the shared connection for live status and completion notifications. Ordinar
 manual refresh can reconnect again. Disconnect does not cancel accepted execution or resume a
 stopped queue.
 
-On first entry, an inline prompt offers task notifications. Its enable button requests browser
-permission directly from the click. Enabling, declining or dismissing the permission request
-remembers the choice; blocked or unsupported browsers do not show the prompt.
-Settings → Notifications can change the choice later.
+The first time the platform opens, it requests browser notification permission once.
+Granting enables completion alerts; denying or dismissing remembers that choice and does not ask again.
+Blocked or unsupported browsers are not asked. Settings → Notifications can change the choice later.
 The existing project observations detect completion and failure without opening session detail stores.
 The focused conversation, child Agents, manual cancellation and initial history do not notify.
 Overlapping scopes share canonical state, and notification tags coalesce alerts across tabs.
@@ -135,12 +198,34 @@ on the host. Queue order fields use decimal strings and BigInt.
 
 Running assistant messages show animated Working/Thinking text followed by elapsed time, input/output
 tokens, tool count and average generation speed, separated by dots. Metrics use compact k/m/b units; usage updates follow the
-provider's reporting cadence. Zero or unavailable metrics stay hidden. Successful completion shows
+provider's reporting cadence. Zero or unavailable metrics stay hidden. A live Thinking block opens in a six-line
+tail-following viewport, ticks its own duration each second, and collapses when text or a tool starts. Manual collapse
+during thinking stays closed; opening it after thinking stays open. Successful completion shows
 Worked with the final elapsed time from the execution timestamps, including tool and retry time.
 Worked keeps the running label's size and uses the statistics' quiet color without animation.
 Running tool names share the same three-second text sweep; completed tools return to their normal style.
 Reduced motion disables the animation, and forced colors keeps
 the animated text visible. Cancellation retains the execution's usage and shows Cancel.
+
+Current text/thinking, every unfinished tool call, and running compaction remain outside the process
+fold. Completed steps enter one process that defaults to open during execution and shows its latest
+content. The whole process collapses when the Message finishes; the final answer stays outside.
+Manual open/closed choices survive updates and remounts within the same execution state.
+Moving parts reuses their DOM and highlighted code; Text
+stops streaming Markdown repair as soon as its own block completes, even while later work is running. It
+uses normal body styling outside and compact process styling inside. Native `Element.moveBefore`
+preserves focus; selection boundary nodes, offsets and direction are restored around moves. Process scrolling stays capped
+at twelve lines with an overlay scrollbar. Opening a process reveals its tail without flashing the top.
+Both manual and automatic compaction show the same live summary block and elapsed timer. Success
+folds the summary; its Markdown content is indented like internal Thinking content while keeping
+summary-specific status styling. Failure and cancellation keep a visible result. Summary progress is not a percentage,
+and unsuccessful compaction never discards history. `npm run test:process` covers these transitions.
+
+Completed AI replies, including historical messages, offer copying of their last Text part.
+An empty or whitespace-only last Text never falls back to an earlier Text. Only the latest
+completed assistant reply offers regeneration. Running replies mount no action bar; completed
+action bars remain in normal layout flow and reveal buttons on hover or keyboard focus
+(always visible on touch devices). `npm run test:messages` covers these rules and layout stability.
 
 Copy physically duplicates all durable branches and messages into an independent new Session,
 remaps internal references and clears provider continuation. Fork adds a Branch cursor in the same
@@ -170,9 +255,10 @@ size bounds and cancellation. File/Git trees and independently closable bound fi
 retain their own owners. Terminal tabs live in the bottom dock; hiding a tab keeps its shell,
 while closing the tab or connection reaps it. PTY exit and transport failure are distinct.
 
-Tool headers stay on one line and truncate long commands, parameters and paths with an ellipsis.
-Hover labels to see their full text; no fading is applied.
-Grouped Read paths scroll horizontally when they exceed the available width, keeping file links distinct.
+Tool headers stay on one line and show only the core parameter, stretched across the remaining width. Text fades only when it reaches that edge; short text stays sharp.
+Agent calls keep the tool name concise and put a one-line session preview underneath; status, usage and open stay collapsed.
+Hover labels to see their full text.
+Grouped Read paths wrap when they exceed the available width; a name fades only at that edge.
 Failed calls mark the tool name in red; activate the tool name to expand the error.
 Successful Read/Write/Edit/WebFetch calls use
 their file, diff or web target directly. Tools without a dedicated target and failed calls expand
@@ -229,10 +315,14 @@ npm --prefix web run test:notifications
 npm --prefix web run test:session
 npm --prefix web run test:reconnect
 npm --prefix web run test:stability
+npm --prefix web run test:branches
 npm --prefix web run test:queue
 npm --prefix web run test:ui
+npm --prefix web run test:commands
+npm --prefix web run test:tooltip
 npm --prefix web run test:render
 npm --prefix web run test:tools
+npm --prefix web run test:tool-input
 npm --prefix web run test:panels
 npm --prefix web run test:workspace
 npm --prefix web run test:terminal
@@ -247,17 +337,39 @@ identity before transmission, a committed send with its response lost across pag
 archiving/deletion, failed-input draft refill and bound Agent reconnect. Rust tests cover
 full snapshots and transactional copying.
 `test:images` covers upload/paste/drop, image-only messages, draft recovery, editing and regeneration.
-`test:controller` covers stale model responses, per-session branch confirmations and attachment isolation after deleting a session.
+`test:composer` also checks resizing an existing draft and preserving a new, identical draft when
+a send response arrives after its confirmation push, creation recovery with the original model,
+failed input transfers followed by session navigation, board preview or browser history changes,
+and starting another project input before an already opened creation receives its reply.
+`test:controller` covers stale model responses, branch/copy recovery ownership, known copy failure cleanup,
+input immediately after switching sessions, isolated composer updates without custom resize tasks during typing,
+deferred draft persistence with page-exit saving, direct board-entry draft restoration, and attachment isolation after deleting a session.
 `test:notifications` uses full Chromium with browser notification permissions and a real Service Worker;
 it verifies delivery, quiet cases, duplicate scopes, click routing, snapshot recovery and settings.
 Chromium Headless Shell always denies notifications and cannot run this test.
 `test:reconnect` withdraws queued input through another client while offline and verifies snapshot recovery preserves the transcript, selection and draft.
+`test:tool-input` checks preparing argument summaries, raw malformed input and copying, plus
+retained tool cards, input nodes, copy-button focus, selection and expansion through running/completion
+in both themes and viewport sizes.
+It mocks RPC and can run against Vite without a backend fixture.
 Render/theme/font tests intercept the current WebSocket DTO, without REST/SSE emulation.
-Workspace/settings tests keep real resource APIs, Git and PTY IO. Run settings last or on a separate
-fixture: it deliberately changes the model catalog. Screenshots go into ignored `tmp/`.
+Workspace/settings tests keep real resource APIs, Git and PTY IO. Settings requires a fresh, separate
+fixture: it deliberately replaces model and extension configuration, and checks that the backend's
+sole project matches the printed temporary directory before any writes. When using Vite, set
+`ASH_WEB_API_URL` to that fixture's printed URL **before starting Vite**, use `--strictPort`, and
+confirm the actual listening port; `ASH_WEB_TEST_PROJECT` alone does not isolate a proxy's backend.
+Screenshots go into ignored `tmp/`.
+
+`test:commands` and `test:tooltip` mock RPC and can run against Vite without a backend fixture.
+They cover command selection identity, IME, keyboard navigation, focus, overlay dismissal,
+disabled controls and responsive layouts.
 
 `test:stability` checks retained DOM nodes, focus, selections and scroll positions during session
 status updates, input processing, tab reconnection, command search and streamed output.
+
+`test:branches` checks edit response/snapshot ordering, retained history nodes and reading position,
+draft restoration, blocked concurrent submissions, deletion before a delayed reply, newer observed
+history, and failed or uncertain requests with mocked RPC.
 
 Regenerate the browser contract after editing Rust DTOs:
 

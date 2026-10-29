@@ -77,9 +77,9 @@ CREATE TABLE message_parts (
     provider TEXT,
     covered_through TEXT REFERENCES messages(id),
     UNIQUE(message_id,position),
-    CHECK((kind='summary')=(covered_through IS NOT NULL))
+    CHECK(covered_through IS NULL OR kind='summary')
 );
-CREATE INDEX message_summaries ON message_parts(message_id,position) WHERE kind='summary';
+CREATE INDEX message_summaries ON message_parts(message_id,position) WHERE covered_through IS NOT NULL;
 CREATE INDEX message_coverage ON message_parts(covered_through);
 CREATE TABLE part_images (
     part_id TEXT NOT NULL REFERENCES message_parts(id) ON DELETE CASCADE,

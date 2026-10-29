@@ -4,14 +4,19 @@ import { agents, facts } from '../store';
 import { subscriptions } from '../subscriptions';
 import { setNotice } from '../overlays';
 
-export function AgentPlugin(props: { sessionId: string; active: boolean }) {
+export function AgentPlugin(props: {
+  sessionId: string | null;
+  active: boolean;
+  select?: (id: string) => void;
+}) {
   const exists = createMemo(() => {
     agents.version();
-    return facts.sessions.has(props.sessionId);
+    return props.sessionId !== null && facts.sessions.has(props.sessionId);
   });
   createEffect(() => {
-    if (!props.active || !exists()) return;
-    const observation = subscriptions.retain({ kind: 'session', session_id: props.sessionId });
+    const id = props.sessionId;
+    if (!props.active || !exists() || id === null) return;
+    const observation = subscriptions.retain({ kind: 'session', session_id: id });
     let disposed = false;
     void observation.ready.catch((error) => {
       if (!disposed) setNotice(String(error));
@@ -21,5 +26,5 @@ export function AgentPlugin(props: { sessionId: string; active: boolean }) {
       observation.release();
     });
   });
-  return <AgentPanel sessionId={props.sessionId} />;
+  return <AgentPanel sessionId={props.sessionId} select={props.select} />;
 }

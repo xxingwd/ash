@@ -41,7 +41,9 @@ const checkToggle = async (label, content) => {
  assert.equal(await button.getAttribute('aria-pressed'), 'true');
  await button.click();
  assert.equal(await button.getAttribute('aria-pressed'), 'false');
- assert.equal(await button.getAttribute('title'), `${actionLabel('显示')}（Ctrl+B）`);
+ await page.mouse.move(0, 0);
+ await button.hover();
+ await page.getByRole('tooltip').filter({ hasText: `${actionLabel('显示')}（Ctrl+B）` }).waitFor();
  assert.equal(await layout.locator('.resource-navigation').isVisible(), false);
  assert.equal(await layout.getByRole('separator').count(), 0);
  assert.ok(await layout.evaluate(node => {
@@ -51,7 +53,9 @@ const checkToggle = async (label, content) => {
  assert.ok(await button.evaluate(node => node === document.activeElement));
  await button.press('Space');
  assert.equal(await button.getAttribute('aria-pressed'), 'true');
- assert.equal(await button.getAttribute('title'), `${actionLabel('隐藏')}（Ctrl+B）`);
+ await page.mouse.move(0, 0);
+ await button.hover();
+ await page.getByRole('tooltip').filter({ hasText: `${actionLabel('隐藏')}（Ctrl+B）` }).waitFor();
  assert.equal(await layout.getAttribute('style'), ratio);
  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
  assert.ok(await navigation.evaluate(node => node.isConnected && getComputedStyle(node).display !== 'none'));
@@ -158,7 +162,7 @@ try {
  assert.equal(await treeButton.getAttribute('aria-pressed'), 'true', 'An open command palette does not toggle background trees');
  await page.keyboard.press('Escape');
  await page.getByRole('treeitem',{name:'long.txt',exact:true}).click();
- await page.locator('.source-view:visible [data-content]').first().waitFor();
+ await page.locator('.source-view:visible [data-content]').filter({hasText:'Retained line 1'}).first().waitFor();
  await page.locator('.source-view:visible').evaluate(node => node.scrollTop = 220);
  assert.ok(await page.locator('.source-view:visible').evaluate(node => node.scrollTop > 0));
  await checkToggle('文件树', '.source-view');
@@ -248,7 +252,8 @@ try {
  await macTab.click();
  const macToggle = macPage.getByRole('button',{name:'显示文件树',exact:true});
  await macToggle.waitFor();
- assert.equal(await macToggle.getAttribute('title'),'隐藏文件树（⌘+B）');
+ await macToggle.hover();
+ await macPage.getByRole('tooltip').filter({ hasText: '隐藏文件树（⌘+B）' }).waitFor();
  await macPage.keyboard.press('Control+b');
  assert.equal(await macToggle.getAttribute('aria-pressed'),'true', 'Mac leaves explicit Ctrl+B available to the focused control');
  await macPage.keyboard.press('Meta+b');

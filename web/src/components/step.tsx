@@ -1,9 +1,15 @@
-import { createMemo, Show, type JSX } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import { Collapsible } from '@kobalte/core/collapsible';
 import type { Part, PartBody } from '../protocol';
+import { formatDuration } from '../format';
 import { readGroups, toolOf } from '../tool-display';
-import { revealExpansion } from '../reading';
+import { visiblePart } from '../message-parts';
+import { assignScroll, placedScroll, revealExpansion } from '../reading';
+import { thoughtChoice, thoughtVisible, type ThoughtReading } from '../thought';
+import { createClock } from '../clock';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
+import { ScrollArea } from './scroll-area';
 
 type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary';
 
@@ -50,21 +56,18 @@ function stepKind(part: Part): StepKind {
 }
 export function PartStep(props: {
   part?: Part;
-  streaming: boolean;
+  live: boolean;
   directory?: string;
   expanded?: Set<string>;
+  thoughts?: Map<string, ThoughtReading>;
   reads?: ReturnType<typeof readGroups>;
 }) {
-  const expanded = new Set<string>();
+  const expanded = props.expanded ?? new Set<string>();
+  const thoughts = props.thoughts ?? new Map<string, ThoughtReading>();
+  const live = createMemo(() => props.live);
   const visible = () => {
     const part = props.part;
-    if (!part) return;
-    const absorbed =
-      part.body.kind === 'tool' &&
-      part.body.name === 'read' &&
-      part.body.progress.kind === 'finished' &&
-      !(props.reads?.get(part.id)?.length ?? 1);
-    return absorbed ? undefined : part;
+    return part && visiblePart(part, props.reads) ? part : undefined;
   };
   return (
     <Show when={visible()?.id} keyed>
@@ -72,10 +75,11 @@ export function PartStep(props: {
         <Step kind={stepKind(visible()!)}>
           <PartContent
             part={visible()!}
-            streaming={props.streaming}
+            live={live()}
             reads={props.reads}
             directory={props.directory}
-            expanded={props.expanded ?? expanded}
+            expanded={expanded}
+            thoughts={thoughts}
           />
         </Step>
       )}
@@ -84,18 +88,19 @@ export function PartStep(props: {
 }
 function PartContent(props: {
   part: Part;
-  streaming: boolean;
+  live: boolean;
   directory?: string;
   expanded: Set<string>;
+  thoughts: Map<string, ThoughtReading>;
   reads?: ReturnType<typeof readGroups>;
 }) {
   switch (props.part.body.kind) {
     case 'text': {
-      const text = () => (props.part.body.kind === 'text' ? props.part.body.text : '');
+      const text = createMemo(() => (props.part.body.kind === 'text' ? props.part.body.text : ''));
       return (
         <Show when={text()}>
           <div data-part={props.part.id}>
-            <Markdown text={text()} streaming={props.streaming} directory={props.directory} />
+            <Markdown text={text()} streaming={props.live} directory={props.directory} />
           </div>
         </Show>
       );
@@ -104,21 +109,13 @@ function PartContent(props: {
       const body = () => props.part.body as Extract<PartBody, { kind: 'reasoning' }>;
       return (
         <Show when={body().text}>
-          <details
-            class="thought-block"
-            data-part={props.part.id}
-            open={props.expanded.has(props.part.id)}
-            onToggle={(event) => {
-              if (event.currentTarget.open) props.expanded.add(props.part.id);
-              else props.expanded.delete(props.part.id);
-              revealExpansion(event.currentTarget);
-            }}
-          >
-            <summary class="disclosure-trigger">Thinking · {body().elapsed_seconds}s</summary>
-            <div class="disclosure-content">
-              <Markdown text={body().text} streaming={props.streaming} />
-            </div>
-          </details>
+          <ThoughtBlock
+            part={props.part}
+            text={body().text}
+            elapsed={body().elapsed_seconds}
+            live={props.live}
+            thoughts={props.thoughts}
+          />
         </Show>
       );
     }
@@ -126,13 +123,14 @@ function PartContent(props: {
       const body = () => props.part.body as Extract<PartBody, { kind: 'tool' }>;
       const tool = createMemo(() => toolOf(props.part)!);
       const finished = () => body().progress.kind === 'finished';
+      const running = createMemo(() => props.live && !finished());
       return (
         <div data-part={props.part.id}>
           <ToolDetail
             tool={tool()}
             calls={finished() ? (props.reads?.get(props.part.id) ?? [tool()]) : undefined}
             directory={props.directory}
-            running={!finished()}
+            running={running()}
             open={props.expanded.has(props.part.id)}
             onOpenChange={(open) => {
               if (open) props.expanded.add(props.part.id);
@@ -142,25 +140,176 @@ function PartContent(props: {
         </div>
       );
     }
-    case 'summary': {
-      const text = () => (props.part.body.kind === 'summary' ? props.part.body.text : '');
-      return (
-        <details
-          class="summary-card"
-          data-part={props.part.id}
-          open={props.expanded.has(props.part.id)}
-          onToggle={(event) => {
-            if (event.currentTarget.open) props.expanded.add(props.part.id);
-            else props.expanded.delete(props.part.id);
-            revealExpansion(event.currentTarget);
-          }}
-        >
-          <summary class="disclosure-trigger">上下文摘要</summary>
-          <Markdown text={text()} />
-        </details>
-      );
-    }
+    case 'summary':
+      return <SummaryBlock part={props.part} expanded={props.expanded} live={props.live} />;
     case 'image':
       return <InputPart part={props.part} />;
   }
+}
+function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean }) {
+  const body = () => props.part.body as Extract<PartBody, { kind: 'summary' }>;
+  const progress = () => body().progress;
+  const running = () => props.live && progress().kind === 'running';
+  const text = () => {
+    const state = progress();
+    return state.kind === 'finished' ? state.text : '';
+  };
+  const now = createClock(running);
+  const seconds = () => {
+    const state = progress();
+    if (state.kind === 'running') return Math.max(0, (now() - Date.parse(state.started_at)) / 1000);
+    return state.elapsed_seconds;
+  };
+  const label = () => {
+    const state = progress();
+    switch (state.kind) {
+      case 'running':
+        return running() ? '正在压缩' : '压缩已中断';
+      case 'failed':
+        return `压缩失败：${state.error}`;
+      case 'cancelled':
+        return '压缩已取消';
+      case 'finished':
+        return '上下文摘要';
+    }
+  };
+  const failed = () => progress().kind === 'failed';
+  const [expanded, setExpanded] = createSignal(props.expanded.has(props.part.id));
+  let block!: HTMLDivElement;
+  return (
+    <Collapsible
+      ref={block}
+      class="summary-card"
+      data-part={props.part.id}
+      open={expanded()}
+      onOpenChange={(open) => {
+        if (!text()) return;
+        if (open) {
+          revealExpansion(block);
+          props.expanded.add(props.part.id);
+        } else props.expanded.delete(props.part.id);
+        setExpanded(open);
+      }}
+      forceMount
+    >
+      <Collapsible.Trigger class="disclosure-trigger" aria-label={label()} disabled={!text()}>
+        <span
+          classList={{ 'text-shimmer': running(), 'tool-error': failed() }}
+          role={failed() ? 'alert' : 'status'}
+        >
+          {label()}
+        </span>
+        <span class="process-meta"> · {formatDuration(seconds() * 1000)}</span>
+      </Collapsible.Trigger>
+      <Collapsible.Content hidden={!expanded()}>
+        <Show when={text()}>{(content) => <Markdown text={content()} />}</Show>
+      </Collapsible.Content>
+    </Collapsible>
+  );
+}
+function ThoughtBlock(props: {
+  part: Part;
+  text: string;
+  elapsed: number;
+  live: boolean;
+  thoughts: Map<string, ThoughtReading>;
+}) {
+  const id = props.part.id;
+  const reading = props.thoughts.get(id) ?? {
+    choice: 'auto',
+    top: 0,
+    following: true,
+    startedAt: Date.now() - props.elapsed * 1000,
+  };
+  props.thoughts.set(id, reading);
+  const [choice, setChoice] = createSignal(reading.choice);
+  // Memos are safe to read from native events/observers without creating reactive owners.
+  const live = createMemo(() => props.live);
+  const now = createClock(live);
+  const shown = createMemo(() => thoughtVisible(live(), choice()));
+  const liveView = createMemo(() => live() && shown());
+  const seconds = () =>
+    live()
+      ? Math.max(props.elapsed, Math.floor(Math.max(0, now() - reading.startedAt) / 1000))
+      : props.elapsed;
+  let block!: HTMLDivElement;
+  let scroller!: HTMLDivElement;
+  let scrollTop = reading.top;
+  let restoreTop: number | undefined = reading.top;
+  const follow = () => {
+    if (!scroller.isConnected || !scroller.clientHeight) return;
+    if (restoreTop !== undefined) {
+      assignScroll(scroller, restoreTop);
+      scrollTop = scroller.scrollTop;
+      restoreTop = undefined;
+    }
+    if (!liveView() || !reading.following) return;
+    const selection = window.getSelection();
+    if (selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(scroller))
+      return;
+    assignScroll(scroller, scroller.scrollHeight);
+  };
+  createEffect(() => {
+    props.text;
+    liveView();
+    // Follow before paint so reopening a live thought does not flash its beginning.
+    follow();
+  });
+  onMount(() => {
+    const sizes = new ResizeObserver(follow);
+    sizes.observe(scroller);
+    if (scroller.firstElementChild) sizes.observe(scroller.firstElementChild);
+    onCleanup(() => sizes.disconnect());
+  });
+  return (
+    <Collapsible
+      ref={block}
+      class="thought-block"
+      classList={{ 'thought-live': liveView() }}
+      data-part={id}
+      open={shown()}
+      onOpenChange={(next) => {
+        reading.choice = thoughtChoice(live(), next);
+        if (next) {
+          reading.following = true;
+          revealExpansion(block);
+        }
+        setChoice(reading.choice);
+      }}
+      forceMount
+    >
+      <Collapsible.Trigger class="disclosure-trigger">
+        <span class="process-label">Thinking</span>
+        <span class="thought-time process-meta">· {formatDuration(seconds() * 1000)}</span>
+      </Collapsible.Trigger>
+      <Collapsible.Content hidden={!shown()}>
+        <ScrollArea
+          class="disclosure-content thought-scroll"
+          ref={scroller}
+          tabIndex={liveView() ? 0 : undefined}
+          aria-label={liveView() ? '思考内容' : undefined}
+          onScrollDragChange={(dragging) => {
+            if (dragging) reading.following = false;
+          }}
+          onScroll={() => {
+            if (!scroller.clientHeight || restoreTop !== undefined) return;
+            const top = scroller.scrollTop;
+            reading.top = top;
+            if (top !== scrollTop && !placedScroll(scroller))
+              reading.following = scroller.scrollHeight - scroller.clientHeight - top <= 24;
+            scrollTop = top;
+          }}
+          onWheel={(event) => {
+            if (!liveView()) return;
+            const upward = event.deltaY < 0;
+            const atTop = scroller.scrollTop <= 0;
+            const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+            if ((upward && !atTop) || (!upward && !atBottom)) event.stopPropagation();
+          }}
+        >
+          <Markdown text={props.text} streaming={live()} />
+        </ScrollArea>
+      </Collapsible.Content>
+    </Collapsible>
+  );
 }

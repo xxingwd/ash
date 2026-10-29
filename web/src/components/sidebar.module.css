@@ -4,9 +4,6 @@
   padding: 0 10px 12px;
   background: var(--surface);
 }
-:where(.root) :global(.project-group) {
-  margin-bottom: 8px;
-}
 :where(.root) :global(.project-heading) {
   position: relative;
   display: flex;
@@ -48,12 +45,10 @@
   flex-direction: column;
   gap: 2px;
   padding-left: 6px;
-  margin: 2px 0 0;
 }
 :where(.root) :global(.session-heading) {
   display: flex;
   align-items: center;
-  gap: 4px;
   padding-right: 4px;
   border-radius: 6px;
 }
@@ -79,6 +74,10 @@
   text-align: left;
   font-size: 0.8125rem;
 }
+/* The chevron button already insets its glyph; keep the row padding from adding a second gap. */
+:where(.root) :global(.session-heading):has(:global(.agent-expand)) :global(.session-row) {
+  padding-right: 0;
+}
 :where(.root) :global(.session-row:hover),
 :where(.root) :global([data-menu-open] .session-row) {
   color: var(--text);
@@ -90,8 +89,9 @@
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  /* The title stretches, so this only fades text that actually reaches the edge. */
+  mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent);
 }
 :where(.root) :global(.new-session) {
   position: absolute;

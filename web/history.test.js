@@ -52,9 +52,19 @@ const frames = () =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const count = (value) =>
   page.waitForFunction(
-    (n) => document.querySelectorAll('#conversation .conversation-entry').length === n,
+    (n) => Number(document.querySelector('#conversation .conversation-list')?.dataset.messageCount) === n,
     value,
   );
+const visibleReading = (host) => {
+  const node = [...host.querySelectorAll('.conversation-step')].find(
+    (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
+  );
+  return {
+    message: node.closest('[data-message]').dataset.message,
+    top: node.getBoundingClientRect().top,
+    scrollTop: host.scrollTop,
+  };
+};
 async function checkAnchor() {
   await frames();
   const anchor = await page.evaluate(() => ({
@@ -75,8 +85,8 @@ try {
   await count(40);
   await frames();
   assert.equal(
-    await page.locator('#conversation .conversation-entry').first().getAttribute('id'),
-    'message-history-session-65',
+    await page.locator('#conversation .conversation-list').getAttribute('data-first-message'),
+    'history-session-65',
   );
   assert.equal(
     await page.locator('#message-history-session-104 .prose').innerText(),
@@ -122,8 +132,8 @@ try {
   await count(80);
   await checkAnchor();
   assert.equal(
-    await page.locator('#conversation .conversation-entry').first().getAttribute('id'),
-    'message-history-session-25',
+    await page.locator('#conversation .conversation-list').getAttribute('data-first-message'),
+    'history-session-25',
   );
   for (const socket of sockets)
     socket.send(
@@ -142,14 +152,21 @@ try {
   await checkAnchor();
   assert.equal(await page.getByRole('button', { name: '更早的记录', exact: true }).count(), 0);
   assert.equal(
-    await page.locator('#conversation .conversation-entry').first().getAttribute('id'),
-    'message-history-session-0',
+    await page.locator('#conversation .conversation-list').getAttribute('data-first-message'),
+    'history-session-0',
   );
+  const readingBeforeSwitch = await page.locator('#conversation').evaluate(visibleReading);
   await page.locator('[data-session="short-session"]').click();
   await count(1);
   assert.equal(await page.getByRole('button', { name: '更早的记录', exact: true }).count(), 0);
   await page.locator('[data-session="history-session"]').click();
   await count(106);
+  await frames();
+  assert.deepEqual(
+    await page.locator('#conversation').evaluate(visibleReading),
+    readingBeforeSwitch,
+    'Switching back restores the visible message and position',
+  );
   await page.reload();
   await page.locator('.app-shell').waitFor();
   await waitForApp(page);
@@ -168,7 +185,7 @@ try {
     await page.mouse.move(pointerX, y);
     await frames();
     assert.equal(
-      await viewport.locator('.conversation-entry').count(),
+      Number(await viewport.locator('.conversation-list').getAttribute('data-message-count')),
       40,
       'Dragging near the top defers history expansion until release',
     );
@@ -190,7 +207,7 @@ try {
   assert.ok(await retained.evaluate((node) => node.isConnected), 'History expansion retains existing Steps');
   await frames();
   assert.equal(
-    await viewport.locator('.conversation-entry').count(),
+    Number(await viewport.locator('.conversation-list').getAttribute('data-message-count')),
     80,
     'Releasing the thumb expands only one page',
   );

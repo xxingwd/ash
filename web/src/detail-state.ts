@@ -2,7 +2,12 @@ import { createSignal } from 'solid-js';
 import type { PreviewTarget } from './inspector';
 
 export function createResourceView() {
-  return { reading: createSignal(true), split: createSignal(false), scroll: { top: 0 } };
+  return {
+    reading: createSignal(true),
+    split: createSignal(false),
+    scroll: { top: 0 },
+    ready: createSignal(false),
+  };
 }
 export type ResourceView = ReturnType<typeof createResourceView>;
 
@@ -12,8 +17,14 @@ export function createDetails() {
   const selected = () => entries().at(-1);
   const views = new Map<PreviewTarget, ResourceView>();
   const view = (target: PreviewTarget) => {
-    if (!views.has(target)) views.set(target, createResourceView());
-    return views.get(target)!;
+    let created = views.get(target);
+    if (!created) {
+      created = createResourceView();
+      // A page has no resource fetch, so it can replace the current detail immediately.
+      if (target.kind === 'url') created.ready[1](true);
+      views.set(target, created);
+    }
+    return created;
   };
   const select = (target: PreviewTarget) => {
     const key = (value: PreviewTarget) =>
@@ -21,7 +32,9 @@ export function createDetails() {
         ? value.url
         : value.kind === 'edit'
           ? JSON.stringify([value.kind, value.path, value.edits])
-          : JSON.stringify([value.kind, value.path, 'staged' in value ? value.staged : null]);
+          : value.kind === 'commit'
+            ? JSON.stringify([value.kind, value.hash])
+            : JSON.stringify([value.kind, value.path, 'staged' in value ? value.staged : null]);
     const existing = entries().find((entry) => key(entry) === key(target));
     const entry =
       existing?.kind === 'file' && target.kind === 'file' && existing.line !== target.line
@@ -29,6 +42,8 @@ export function createDetails() {
         : (existing ?? target);
     const next = [...entries().filter((item) => item !== existing), entry].slice(-4);
     if (existing && entry !== existing && views.has(existing)) views.set(entry, views.get(existing)!);
+    // A retained viewer keeps its DOM and scroll, but reopening a file starts in reading mode.
+    if (selected() !== entry && entry.kind === 'file') views.get(entry)?.reading[1](true);
     for (const target of views.keys()) if (!next.includes(target)) views.delete(target);
     setEntries(next);
   };
@@ -36,5 +51,13 @@ export function createDetails() {
     const target = selected();
     return target && 'path' in target ? target.path : undefined;
   };
-  return { entries, selected, select, path, view };
+  const hash = () => {
+    const target = selected();
+    return target?.kind === 'commit' ? target.hash : undefined;
+  };
+  const clear = () => {
+    views.clear();
+    setEntries([]);
+  };
+  return { entries, selected, select, path, hash, view, clear };
 }

@@ -1,47 +1,64 @@
 import { agentStatuses } from './agent-status';
+import { writePreference } from './preferences';
+import type { ThoughtReading } from './thought';
+
+export const historyPageSize = 40;
+
+export type ProcessReading = { top: number; following: boolean };
+export type MessageReading = {
+  disclosure?: { running: boolean; open: boolean };
+  process?: ProcessReading;
+  scrolls: Map<string, { top: number; left: number }>;
+};
 
 /** Reading state belongs to a pane instance and its target, not the shared session. */
 export type PaneReading = {
-  sessionId: string;
+  targetKey: string;
   following: boolean;
-  tailHoldUntil: number;
   scrollTop: number;
   historyStart?: string;
-  /** Conversation consumes this and scrolls its own host. */
+  /** Consumed by the viewport controller after mounting the target in a measurable viewport. */
   jumpTo?: string;
   /** Composer consumes this and focuses its own input. */
   focus?: 'caret' | 'end';
   expanded: Set<string>;
+  thoughts: Map<string, ThoughtReading>;
+  messages: Map<string, MessageReading>;
 };
 
 const readings = new Map<string, PaneReading>();
 
-function key(paneId: string, sessionId: string) {
-  return `${paneId}\0${sessionId}`;
+function key(paneId: string, targetKey: string) {
+  return `${paneId}\0${targetKey}`;
 }
 
-export function readingFor(paneId: string, sessionId: string): PaneReading {
-  const id = key(paneId, sessionId);
+export function readingFor(paneId: string, targetKey: string): PaneReading {
+  const id = key(paneId, targetKey);
   let reading = readings.get(id);
   if (!reading) {
     reading = {
-      sessionId,
+      targetKey,
       following: true,
-      tailHoldUntil: 0,
       scrollTop: 0,
       expanded: new Set(),
+      thoughts: new Map(),
+      messages: new Map(),
     };
     readings.set(id, reading);
   }
   return reading;
 }
 
-export function forgetReadings(sessionId: string) {
-  for (const [id, reading] of readings) if (reading.sessionId === sessionId) readings.delete(id);
+export function stopFollowing(reading: PaneReading) {
+  reading.following = false;
 }
 
-export function requestPaneFocus(paneId: string, sessionId: string, selectEnd = false) {
-  readingFor(paneId, sessionId).focus = selectEnd ? 'end' : 'caret';
+export function forgetReadings(targetKey: string) {
+  for (const [id, reading] of readings) if (reading.targetKey === targetKey) readings.delete(id);
+}
+
+export function requestPaneFocus(paneId: string, targetKey: string, selectEnd = false) {
+  readingFor(paneId, targetKey).focus = selectEnd ? 'end' : 'caret';
 }
 
 export function paneDomId(paneId: string, name: string) {
@@ -65,25 +82,30 @@ export type BoardFilters = {
   projectId: string | null;
   query: string;
   status: BoardStatus;
+  showChildren: boolean;
 };
 
+let currentFilters: BoardFilters | undefined;
+
 export function boardFilters(): BoardFilters {
+  return (currentFilters ??= loadBoardFilters());
+}
+
+function loadBoardFilters(): BoardFilters {
   try {
     const saved = JSON.parse(localStorage.getItem('ash.board.filters') || 'null');
     return {
       projectId: typeof saved?.projectId === 'string' ? saved.projectId : null,
       query: typeof saved?.query === 'string' ? saved.query : '',
       status: boardStatus(saved?.status),
+      showChildren: saved?.showChildren === true,
     };
   } catch {
-    return { projectId: null, query: '', status: 'all' };
+    return { projectId: null, query: '', status: 'all', showChildren: false };
   }
 }
 
 export function saveBoardFilters(filters: BoardFilters) {
-  try {
-    localStorage.setItem('ash.board.filters', JSON.stringify(filters));
-  } catch {
-    /* Optional local preferences. */
-  }
+  currentFilters = filters;
+  writePreference('ash.board.filters', JSON.stringify(filters));
 }

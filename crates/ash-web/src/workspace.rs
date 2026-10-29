@@ -167,12 +167,17 @@ pub(super) async fn file(
     }))
 }
 
-async fn git(
+struct GitOutput {
+    success: bool,
+    bytes: Vec<u8>,
+}
+
+async fn git_run(
     state: &WebState,
     directory: &Path,
     args: &[&str],
     path: Option<&Path>,
-) -> Result<Vec<u8>, ApiError> {
+) -> Result<GitOutput, ApiError> {
     let mut command = Command::new("git");
     command
         .current_dir(directory)
@@ -200,16 +205,29 @@ async fn git(
             return Err(read_error("Git 输出超过 2 MiB"));
         }
         let status = child.wait().await.map_err(read_error)?;
-        if !status.success() {
-            return Err(read_error("当前目录不是 Git 仓库，或 Git 查询失败"));
-        }
-        Ok(bytes)
+        Ok(GitOutput {
+            success: status.success(),
+            bytes,
+        })
     };
     tokio::select! {
         result = operation => result,
         _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
         _ = tokio::time::sleep(DEADLINE) => Err(read_error("Git 查询超时")),
     }
+}
+
+async fn git(
+    state: &WebState,
+    directory: &Path,
+    args: &[&str],
+    path: Option<&Path>,
+) -> Result<Vec<u8>, ApiError> {
+    let output = git_run(state, directory, args, path).await?;
+    if !output.success {
+        return Err(read_error("当前目录不是 Git 仓库，或 Git 查询失败"));
+    }
+    Ok(output.bytes)
 }
 #[derive(Serialize)]
 pub(super) struct GitFile {
@@ -292,6 +310,193 @@ pub(super) async fn git_status(
     Ok(Json(GitStatus {
         root,
         files: parse_status(&output),
+    }))
+}
+const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ct%x00%D%x00%s";
+// One page stays well below the 2 MiB output limit; history beyond it is truncated by the client.
+const MAX_LOG: usize = 1000;
+#[derive(Serialize)]
+pub(super) struct GitCommit {
+    hash: String,
+    parents: Vec<String>,
+    author: String,
+    committed_at: i64,
+    subject: String,
+    refs: Vec<String>,
+}
+#[derive(Serialize)]
+pub(super) struct GitLog {
+    root: PathBuf,
+    commits: Vec<GitCommit>,
+    has_more: bool,
+}
+#[derive(Serialize)]
+pub(super) struct GitCommitDetail {
+    commit: GitCommit,
+    diff: String,
+}
+fn parse_log(bytes: &[u8]) -> Vec<GitCommit> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(parse_commit)
+        .collect()
+}
+fn parse_commit(line: &str) -> Option<GitCommit> {
+    let mut fields = line.split('\0');
+    let hash = fields.next()?.to_owned();
+    let parents = fields
+        .next()?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let author = fields.next()?.to_owned();
+    let committed_at = fields.next()?.parse().ok()?;
+    let refs = fields
+        .next()?
+        .split(", ")
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Some(GitCommit {
+        hash,
+        parents,
+        author,
+        committed_at,
+        subject: fields.next().unwrap_or_default().to_owned(),
+        refs,
+    })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GitLogRequest {
+    directory: PathBuf,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+pub(super) async fn git_log(
+    State(state): State<WebState>,
+    Query(query): Query<GitLogRequest>,
+) -> Result<Json<GitLog>, ApiError> {
+    let (_, directory) = ResourceRequest {
+        directory: query.directory,
+        path: PathBuf::new(),
+    }
+    .resolve(&state)
+    .await?;
+    let root = git_root(&state, &directory).await?;
+    let limit = query.limit.unwrap_or(50).clamp(1, MAX_LOG);
+    // An empty repository has no HEAD; that is an empty history, not a failure.
+    let head = git_run(
+        &state,
+        &root,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        None,
+    )
+    .await?;
+    if !head.success {
+        return Ok(Json(GitLog {
+            root,
+            commits: Vec::new(),
+            has_more: false,
+        }));
+    }
+    let count = format!("--max-count={}", limit + 1);
+    let output = git(
+        &state,
+        &root,
+        &[
+            "log",
+            "--topo-order",
+            "--no-show-signature",
+            "--decorate=short",
+            LOG_FORMAT,
+            &count,
+        ],
+        None,
+    )
+    .await?;
+    let mut commits = parse_log(&output);
+    let has_more = commits.len() > limit;
+    commits.truncate(limit);
+    Ok(Json(GitLog {
+        root,
+        commits,
+        has_more,
+    }))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GitCommitRequest {
+    directory: PathBuf,
+    hash: String,
+}
+pub(super) async fn git_commit(
+    State(state): State<WebState>,
+    Query(query): Query<GitCommitRequest>,
+) -> Result<Json<GitCommitDetail>, ApiError> {
+    if !(4..=64).contains(&query.hash.len())
+        || !query.hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(read_error("无效的提交标识"));
+    }
+    let (_, directory) = ResourceRequest {
+        directory: query.directory,
+        path: PathBuf::new(),
+    }
+    .resolve(&state)
+    .await?;
+    let root = git_root(&state, &directory).await?;
+    let revision = format!("{}^{{commit}}", query.hash);
+    let resolved = git_run(
+        &state,
+        &root,
+        &["rev-parse", "--verify", "--quiet", &revision],
+        None,
+    )
+    .await?;
+    if !resolved.success {
+        return Err(read_error("找不到提交"));
+    }
+    let hash = String::from_utf8_lossy(&resolved.bytes).trim().to_owned();
+    let meta = git(
+        &state,
+        &root,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--decorate=short",
+            LOG_FORMAT,
+            &hash,
+        ],
+        None,
+    )
+    .await?;
+    let commit = parse_log(&meta)
+        .into_iter()
+        .next()
+        .ok_or_else(|| read_error("找不到提交"))?;
+    // A merge shows its change relative to the first parent instead of a combined diff.
+    let diff = git(
+        &state,
+        &root,
+        &[
+            "show",
+            "--no-show-signature",
+            "--first-parent",
+            "--format=",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            "--find-renames",
+            &hash,
+        ],
+        None,
+    )
+    .await?;
+    Ok(Json(GitCommitDetail {
+        commit,
+        diff: String::from_utf8_lossy(&diff).into_owned(),
     }))
 }
 #[derive(Deserialize)]
@@ -432,5 +637,20 @@ mod tests {
         assert_eq!(files[0].path, "new name");
         assert_eq!(files[0].previous.as_deref(), Some("old name"));
         assert_eq!(files[1].worktree, "M");
+    }
+    #[test]
+    fn parses_commit_rows_with_parents_and_refs() {
+        let commits = parse_log(
+            b"abc\x00def ghi\x00Fixture\x001700000000\x00HEAD -> main, tag: v1\x00merge\n\
+              def\x00\x00Fixture\x001699999999\x00\x00root\n",
+        );
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].parents, ["def", "ghi"]);
+        assert_eq!(commits[0].refs, ["HEAD -> main", "tag: v1"]);
+        assert_eq!(commits[0].subject, "merge");
+        assert_eq!(commits[0].committed_at, 1_700_000_000);
+        assert!(commits[1].parents.is_empty());
+        assert!(commits[1].refs.is_empty());
+        assert_eq!(commits[1].subject, "root");
     }
 }

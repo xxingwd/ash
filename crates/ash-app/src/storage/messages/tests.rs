@@ -3,11 +3,12 @@ use ash_core::{Content, ProviderData, ToolCallId, ToolOutput, ToolProgress};
 use serde_json::json;
 use std::time::Instant;
 
-const TIME: &str = "2026-10-19T00:00:00Z";
+const TIME: &str = "2026-10-19T00:00:00.000000000Z";
 fn fixture() -> (Connection, Branch) {
     let c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE sessions(id TEXT PRIMARY KEY,selected_branch_id TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT '2026-10-19T00:00:00.000000000Z',
             FOREIGN KEY(selected_branch_id,id) REFERENCES branches(id,session_id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
     c.execute_batch(SCHEMA).unwrap();
     let root = Branch::root(BranchId::new(), SessionId::new());
@@ -83,6 +84,284 @@ fn tool() -> Part {
             result: Ok(ToolOutput::from("received")),
         },
     })
+}
+
+#[test]
+fn enqueue_records_activity_only_for_a_new_submission() {
+    let (mut c, root) = fixture();
+    c.execute(
+        "UPDATE sessions SET updated_at='2026-10-18T00:00:00.000000000Z'",
+        [],
+    )
+    .unwrap();
+    let input = submit(&mut c, root.id, "question");
+    let updated_at = |c: &Connection| {
+        c.query_row("SELECT updated_at FROM sessions", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(updated_at(&c), input.created_at);
+    let replay = enqueue(
+        &mut c,
+        Submission {
+            id: input.id,
+            branch_id: root.id,
+            input: Input::user("question"),
+            source: None,
+            reply_to: None,
+            created_at: "2026-10-20T00:00:00.000000000Z".into(),
+        },
+    )
+    .unwrap();
+    assert!(!replay.inserted);
+    assert_eq!(updated_at(&c), input.created_at);
+}
+
+#[test]
+fn enqueue_rolls_back_the_message_when_recording_activity_fails() {
+    let (mut c, root) = fixture();
+    c.execute_batch(
+        "CREATE TRIGGER reject_activity BEFORE UPDATE OF updated_at ON sessions
+         BEGIN SELECT RAISE(ABORT,'reject activity'); END;",
+    )
+    .unwrap();
+    assert!(enqueue(
+        &mut c,
+        Submission {
+            id: MessageId::new(),
+            branch_id: root.id,
+            input: Input::user("question"),
+            source: None,
+            reply_to: None,
+            created_at: TIME.into(),
+        },
+    )
+    .is_err());
+    assert_eq!(count(&c, "messages"), 0);
+    assert_eq!(revision(&c, root.session_id), 0);
+}
+
+#[test]
+fn finish_clamps_activity_to_the_execution_start_when_the_clock_moves_back() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let started_at = "2026-10-20T00:00:00.000000000Z";
+    let (_, assistant) = claim_head(
+        &mut c,
+        root.id,
+        MessageId::new(),
+        &HashSet::new(),
+        started_at.into(),
+    )
+    .unwrap()
+    .unwrap();
+    let finished = finish(
+        &mut c,
+        assistant.id,
+        MessageResult::Yielded,
+        "2026-10-19T00:00:00.000000000Z".into(),
+        Usage::default(),
+    )
+    .unwrap();
+    let MessageExecution::Finished { finished_at, .. } = finished.execution().unwrap() else {
+        panic!("execution must be finished");
+    };
+    assert_eq!(finished_at, "2026-10-20T00:00:00.000000000Z");
+    let updated_at: String = c
+        .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(updated_at, finished_at.as_str());
+}
+
+#[test]
+fn activity_does_not_move_back_when_new_input_is_older_than_recorded_activity() {
+    let (mut c, root) = fixture();
+    let at = "2026-10-21T00:00:00.000000000Z";
+    record_activity(&c, root.session_id, at).unwrap();
+    let before = revision(&c, root.session_id);
+    submit(&mut c, root.id, "question after clock rollback");
+    let updated_at: String = c
+        .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(updated_at, at);
+    assert_eq!(revision(&c, root.session_id), before + 1);
+}
+
+#[test]
+fn completion_preserves_activity_from_a_later_queued_input_after_clock_rollback() {
+    for recovering in [false, true] {
+        let (mut c, root) = fixture();
+        submit(&mut c, root.id, "question");
+        let (_, assistant) = claim(&mut c, root.id);
+        let queued_at = "2026-10-21T00:00:00.000000000Z";
+        enqueue(
+            &mut c,
+            Submission {
+                id: MessageId::new(),
+                branch_id: root.id,
+                input: Input::user("next"),
+                source: None,
+                reply_to: None,
+                created_at: queued_at.into(),
+            },
+        )
+        .unwrap();
+        if recovering {
+            assert_eq!(recover(&mut c, TIME).unwrap(), 1);
+        } else {
+            finish(
+                &mut c,
+                assistant.id,
+                MessageResult::Yielded,
+                TIME.into(),
+                Usage::default(),
+            )
+            .unwrap();
+        }
+        let updated_at: String = c
+            .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(updated_at, queued_at, "recovering={recovering}");
+    }
+}
+
+#[test]
+fn recovery_clamps_activity_and_finish_to_the_execution_start() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let started_at = "2026-10-20T00:00:00.000000000Z";
+    let (_, assistant) = claim_head(
+        &mut c,
+        root.id,
+        MessageId::new(),
+        &HashSet::new(),
+        started_at.into(),
+    )
+    .unwrap()
+    .unwrap();
+    let before = revision(&c, root.session_id);
+    c.execute_batch(
+        "CREATE TRIGGER reject_recovery BEFORE UPDATE OF execution_kind ON messages
+         WHEN NEW.execution_kind='finished'
+         BEGIN SELECT RAISE(ABORT,'reject recovery'); END;",
+    )
+    .unwrap();
+    assert!(recover(&mut c, TIME).is_err());
+    assert!(message(&c, assistant.id).unwrap().result().is_none());
+    assert_eq!(revision(&c, root.session_id), before);
+    c.execute_batch("DROP TRIGGER reject_recovery").unwrap();
+    assert_eq!(recover(&mut c, TIME).unwrap(), 1);
+    let restored = message(&c, assistant.id).unwrap();
+    let Some(MessageExecution::Finished {
+        finished_at,
+        result,
+        ..
+    }) = restored.execution()
+    else {
+        panic!("recovered execution must be finished");
+    };
+    assert_eq!(finished_at, started_at);
+    assert_eq!(result, &MessageResult::Interrupted);
+    let updated_at: String = c
+        .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(updated_at, started_at);
+    assert_eq!(revision(&c, root.session_id), before + 1);
+    assert_eq!(
+        recover(&mut c, "2026-10-22T00:00:00.000000000Z").unwrap(),
+        0
+    );
+    assert_eq!(revision(&c, root.session_id), before + 1);
+}
+
+#[test]
+fn recovery_updates_each_running_session_once_and_leaves_idle_sessions_unchanged() {
+    let (mut c, first) = fixture();
+    let second = Branch::root(BranchId::new(), SessionId::new());
+    let idle = Branch::root(BranchId::new(), SessionId::new());
+    let tx = c.transaction().unwrap();
+    for root in [&second, &idle] {
+        tx.execute(
+            "INSERT INTO sessions(id,selected_branch_id) VALUES(?1,?2)",
+            params![root.session_id.to_string(), root.id.to_string()],
+        )
+        .unwrap();
+        create_root(&tx, root).unwrap();
+    }
+    tx.commit().unwrap();
+    for (root, started_at) in [
+        (&first, "2026-10-20T00:00:00.000000000Z"),
+        (&second, "2026-10-22T00:00:00.000000000Z"),
+    ] {
+        submit(&mut c, root.id, "question");
+        claim_head(
+            &mut c,
+            root.id,
+            MessageId::new(),
+            &HashSet::new(),
+            started_at.into(),
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let before = [
+        revision(&c, first.session_id),
+        revision(&c, second.session_id),
+    ];
+    let at = "2026-10-21T00:00:00.000000000Z";
+    assert_eq!(recover(&mut c, at).unwrap(), 2);
+    for (root, updated_at, revision) in [
+        (&first, at, before[0] + 1),
+        (&second, "2026-10-22T00:00:00.000000000Z", before[1] + 1),
+        (&idle, TIME, 0),
+    ] {
+        let actual: (String, u64) = c
+            .query_row(
+                "SELECT updated_at,revision FROM sessions WHERE id=?1",
+                [root.session_id.to_string()],
+                |r| Ok((r.get(0)?, super::super::natural(r, "revision")?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (updated_at.into(), revision));
+    }
+}
+
+#[test]
+fn finish_records_activity_atomically_with_the_execution_result() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let (_, assistant) = claim(&mut c, root.id);
+    let before = revision(&c, root.session_id);
+    c.execute_batch(
+        "CREATE TRIGGER reject_activity BEFORE UPDATE OF updated_at ON sessions
+         BEGIN SELECT RAISE(ABORT,'reject activity'); END;",
+    )
+    .unwrap();
+    let at = "2026-10-20T00:00:00.000000000Z";
+    assert!(finish(
+        &mut c,
+        assistant.id,
+        MessageResult::Yielded,
+        at.into(),
+        Usage::default(),
+    )
+    .is_err());
+    assert!(message(&c, assistant.id).unwrap().result().is_none());
+    assert_eq!(revision(&c, root.session_id), before);
+    c.execute_batch("DROP TRIGGER reject_activity").unwrap();
+    finish(
+        &mut c,
+        assistant.id,
+        MessageResult::Yielded,
+        at.into(),
+        Usage::default(),
+    )
+    .unwrap();
+    let updated_at: String = c
+        .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(updated_at, at);
 }
 
 #[test]
@@ -437,8 +716,11 @@ fn deleting_a_session_deletes_all_its_branches_and_shared_parts_once() {
         &mut c,
         active.id,
         vec![Part::new(PartBody::Summary {
-            text: "summary".into(),
-            covered_through: shared.id,
+            progress: ash_core::SummaryProgress::Finished {
+                text: "summary".into(),
+                covered_through: shared.id,
+                elapsed_seconds: 0,
+            },
         })],
         Usage::default(),
         &[],
@@ -630,8 +912,16 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
     };
     confirm(&mut c, active.id, vec![reasoning.clone()], usage, &[]).unwrap();
     let queued = submit(&mut c, root.id, "next");
-    assert_eq!(recover(&mut c, TIME).unwrap(), 1);
-    assert_eq!(recover(&mut c, TIME).unwrap(), 0);
+    let recovered_at = "2026-10-20T00:00:00.000000000Z";
+    assert_eq!(recover(&mut c, recovered_at).unwrap(), 1);
+    assert_eq!(
+        recover(&mut c, "2026-10-21T00:00:00.000000000Z").unwrap(),
+        0
+    );
+    let updated_at: String = c
+        .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(updated_at, recovered_at);
     let restored = message(&c, active.id).unwrap();
     assert_eq!(restored.parts, vec![reasoning]);
     assert_eq!(restored.usage(), usage);
@@ -681,6 +971,58 @@ fn parent_edges_and_queue_orders_cannot_be_rewritten() {
 }
 
 #[test]
+fn failed_and_cancelled_compaction_preserve_the_model_history() {
+    for progress in [
+        ash_core::SummaryProgress::Failed {
+            elapsed_seconds: 2,
+            error: "model failed".into(),
+        },
+        ash_core::SummaryProgress::Cancelled { elapsed_seconds: 2 },
+    ] {
+        let (mut c, root) = fixture();
+        submit(&mut c, root.id, "question");
+        let (_, prefix) = claim(&mut c, root.id);
+        let mut answer = Part::text("keep this answer");
+        answer.provider = Some(ProviderData {
+            route: "route".into(),
+            protocol: "responses".into(),
+            model: "model".into(),
+            data: json!({"id": "continuation"}),
+        });
+        confirm(
+            &mut c,
+            prefix.id,
+            vec![answer.clone()],
+            Usage::default(),
+            &[],
+        )
+        .unwrap();
+        finish(
+            &mut c,
+            prefix.id,
+            MessageResult::Yielded,
+            TIME.into(),
+            Usage::default(),
+        )
+        .unwrap();
+        let compact = compact(&mut c, root.id).unwrap();
+        let part = Part::new(PartBody::Summary { progress });
+        confirm(
+            &mut c,
+            compact.id,
+            vec![part.clone()],
+            Usage::default(),
+            &[],
+        )
+        .unwrap();
+        let messages = context(&c, root.id).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].parts, vec![answer]);
+        assert_eq!(messages[2].parts, vec![part]);
+    }
+}
+
+#[test]
 fn summaries_and_history_only_reference_their_own_parent_path() {
     let (mut c, root) = fixture();
     let (_, prefix) = complete(&mut c, root.id, "shared");
@@ -689,13 +1031,19 @@ fn summaries_and_history_only_reference_their_own_parent_path() {
     submit(&mut c, new.id, "new");
     let (_, active) = claim(&mut c, new.id);
     let bad = Part::new(PartBody::Summary {
-        text: "wrong branch".into(),
-        covered_through: old.id,
+        progress: ash_core::SummaryProgress::Finished {
+            text: "wrong branch".into(),
+            covered_through: old.id,
+            elapsed_seconds: 0,
+        },
     });
     assert!(confirm(&mut c, active.id, vec![bad], Usage::default(), &[]).is_err());
     let good = Part::new(PartBody::Summary {
-        text: "prefix summary".into(),
-        covered_through: prefix.id,
+        progress: ash_core::SummaryProgress::Finished {
+            text: "prefix summary".into(),
+            covered_through: prefix.id,
+            elapsed_seconds: 0,
+        },
     });
     confirm(&mut c, active.id, vec![good.clone()], Usage::default(), &[]).unwrap();
     assert_eq!(message(&c, active.id).unwrap().parts, vec![good]);
@@ -751,8 +1099,11 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
     let mut new = old.clone();
     new.id = PartId::new();
     let summary = Part::new(PartBody::Summary {
-        text: "prefix image summarized".into(),
-        covered_through: prefix.id,
+        progress: ash_core::SummaryProgress::Finished {
+            text: "prefix image summarized".into(),
+            covered_through: prefix.id,
+            elapsed_seconds: 0,
+        },
     });
     confirm(
         &mut c,
@@ -1030,8 +1381,11 @@ fn complete_messages_roundtrip_in_parent_order_and_remain_sealed() {
     summary
         .confirm(
             vec![Part::new(PartBody::Summary {
-                text: "summary".into(),
-                covered_through: assistant.id,
+                progress: ash_core::SummaryProgress::Finished {
+                    text: "summary".into(),
+                    covered_through: assistant.id,
+                    elapsed_seconds: 0,
+                },
             })],
             usage,
         )

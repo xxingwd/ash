@@ -1,19 +1,11 @@
 import { createSignal } from 'solid-js';
 import { agentStatus, agentStatuses } from './agent-status';
 import { Projection } from './state';
+import { recentActivityOrder } from './session-order';
 import { type SessionView } from './session-view';
 import type { Project, Models, Session } from './protocol';
 import { projectOf, sessionIdOf, sessionOf, targetFrom, targetReady } from './pane-target';
-
-export type CopyRequest = {
-  source_session_id: string;
-  session_id: string;
-};
-export type BranchRequest = {
-  action: 'fork' | 'edit' | 'regenerate' | 'select';
-  target: string;
-  params: { branch_id: string; [key: string]: string };
-};
+import { isCompacting } from './message-parts';
 
 /** Board preview is closed, open, or explicitly missing. These cannot be combined. */
 export type BoardPreview =
@@ -28,28 +20,6 @@ export type NavigationBusy =
   | { kind: 'archive'; sessionId: string; ticket: object }
   | { kind: 'delete'; sessionId: string; ticket: object };
 
-export function persistSubmission(key: string, value: object) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    throw new Error('无法保存本次操作身份，请检查浏览器存储后重试。');
-  }
-}
-export function readPreference(key: string) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-export function writePreference(key: string, value: string | null) {
-  try {
-    if (value === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
-  } catch {
-    /* Optional local preferences. */
-  }
-}
 function channel() {
   const [version, set] = createSignal(0);
   return { version, publish: () => set((v) => v + 1) };
@@ -71,8 +41,6 @@ export const ui = {
   surface: { kind: 'session' } as Surface,
   busy: null as NavigationBusy,
   models: null as Models | null,
-  collapsedProjects: new Set<string>(),
-  sessionLimits: new Map<string, number>(),
 };
 
 export function openedTarget() {
@@ -80,7 +48,7 @@ export function openedTarget() {
   return targetFrom(
     view,
     view ? (projectRegistry.get(view.projectId) ?? null) : null,
-    view && !view.draft ? (facts.sessions.get(view.id) ?? null) : null,
+    view && view.sessionId !== null ? (facts.sessions.get(view.sessionId) ?? null) : null,
   );
 }
 
@@ -117,21 +85,21 @@ export function sessionWatched(id: string) {
 }
 
 /** Whether this pane still shows the session captured when a request started. */
-export function paneShows(paneId: string, sessionId: string) {
+export function paneShows(paneId: string, view: SessionView) {
   if (paneId === 'preview') {
     const preview = boardPreview();
-    return preview.kind === 'session' && preview.id === sessionId;
+    return preview.kind === 'session' && preview.id === view.sessionId;
   }
-  return ui.opened?.id === sessionId;
+  return ui.opened === view;
 }
 
 /**
  * Navigation ops block the formal session and menus. Another session's pane is unaffected.
- * A session action blocks only that session view, which both panes share.
+ * A session mutation blocks only that session view, which both panes share.
  */
 export function interactionLocked(view: SessionView | null = ui.opened) {
   if (ui.busy && (view == null || view === ui.opened)) return true;
-  return !!view?.inflight.action;
+  return !!(view?.inflight.action || view?.inflight.send || view?.inflight.model);
 }
 
 export const unread = new Set<string>();
@@ -149,7 +117,9 @@ export function isRunning(view?: Session) {
 export function phaseLabel(view?: Session | null) {
   return view?.stopping
     ? '正在停止'
-    : facts.messages.get(view?.active_message_id ?? '')?.kind === 'compaction'
+    : view?.active_message_id &&
+        (facts.messages.get(view.active_message_id)?.kind === 'compaction' ||
+          isCompacting(view.current_step ?? undefined))
       ? '正在压缩'
       : agentStatuses[agentStatus(view)];
 }
@@ -180,5 +150,6 @@ export function statusLine(view?: Session | null) {
 export function sessionsFor(project: Project) {
   return [...facts.sessions.values()]
     .filter((s) => s.project_id === project.id && !s.parent_id && !s.archived)
+    .sort(recentActivityOrder)
     .map((s) => ({ id: s.id, title: s.title || '新会话' }));
 }

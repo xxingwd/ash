@@ -6,7 +6,7 @@ import { createDetails } from './detail-state';
 let workspace: Workspace;
 beforeEach(() => {
   vi.stubGlobal('innerWidth', 1440);
-  workspace = createWorkspace('session', '/project');
+  workspace = createWorkspace(() => 'session', '/project');
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -50,6 +50,26 @@ describe('panel instances', () => {
     expect(workspace.open({ ...spec, sessionId: 'other' })).not.toBe(id);
     expect(workspace.find('info')?.spec).toEqual({ kind: 'agent', sessionId: 'session', name: '信息' });
   });
+  it('keys commit diffs by hash and keeps them out of change diffs', () => {
+    const target = { kind: 'commit' as const, directory: '/project', hash: 'abc1234', subject: 'first' };
+    const other = inspect(workspace, { ...target, hash: 'def5678' });
+    expect(other).not.toBe(inspect(workspace, target));
+    const state = createDetails();
+    state.select(target);
+    const original = state.selected();
+    state.select({ ...target, subject: 'renamed' });
+    expect(state.selected()).toBe(original);
+    expect(state.hash()).toBe('abc1234');
+    expect(state.path()).toBeUndefined();
+  });
+  it('clears retained commit diffs when leaving history', () => {
+    const state = createDetails();
+    state.select({ kind: 'commit', directory: '/project', hash: 'abc1234', subject: 'first' });
+    state.select(file());
+    state.clear();
+    expect(state.entries()).toEqual([]);
+    expect(state.selected()).toBeUndefined();
+  });
   it('keeps staged diffs and working-tree diffs distinct', () => {
     const target = { kind: 'git' as const, directory: '/project', path: '/project/a.md', staged: false };
     expect(inspect(workspace, target)).not.toBe(inspect(workspace, { ...target, staged: true }));
@@ -79,7 +99,7 @@ describe('panel instances', () => {
     expect(workspace.panels()).toHaveLength(4);
   });
   it('isolates targets, active tabs and panel lifetime between sessions', async () => {
-    const other = createWorkspace('other', '/other');
+    const other = createWorkspace(() => 'other', '/other');
     const id = inspect(workspace, file())!;
     await Promise.resolve();
     expect(other.panels()).toHaveLength(3);

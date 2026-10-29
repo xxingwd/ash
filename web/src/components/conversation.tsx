@@ -4,29 +4,34 @@ import {
   createMemo,
   createSignal,
   mapArray,
-  on,
   onCleanup,
+  onMount,
   For,
   Show,
-  type JSX,
 } from 'solid-js';
+import { render } from 'solid-js/web';
 import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
+import { Tooltip, TooltipTrigger } from './tooltip';
 import { conversation, facts, header, interactionLocked } from '../store';
 import { usePane, type PaneBinding } from '../session-context';
+import { historyPageSize, type MessageReading, type ProcessReading } from '../pane-state';
 import { directoryOf, projectOf, sessionIdOf, sessionOf, targetReady, viewOf } from '../pane-target';
 import { inputText, inputOf, messageText } from '../state';
 import { actions } from '../actions';
 import { openCommandPalette, openProjectDialog } from '../overlays';
 import { readGroups } from '../tool-display';
-import { transcriptDensity } from '../transcript-density';
 import type { Message, MessageResult, Part } from '../protocol';
 import { shortNumber, formatTokensPerSecond, formatDuration } from '../format';
-import { Markdown } from './markdown';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
+import { MessageList, type MessageListControls } from './message-list';
 import { AshLogo } from './brand';
 import { InputPart, PartStep, Step } from './step';
-import { revealExpansion } from '../reading';
+import { partitionParts, partIsActive, isCompacting } from '../message-parts';
+import { assignScroll, bindTailPause, placedScroll, preserveSelection, revealExpansion } from '../reading';
+import { createClock } from '../clock';
+import { createConversationScroll } from '../conversation-scroll';
 
 function originOf(pane: PaneBinding) {
   const view = viewOf(pane.target());
@@ -40,16 +45,27 @@ export function Conversation() {
     const session = sessionIdOf(pane.target());
     return session ? facts.history(session).map((m) => m.id) : [];
   });
-  const pageSize = 40;
+  const latestAssistantId = createMemo(() =>
+    allEntries().findLast((id) => facts.messages.get(id)?.role === 'assistant'),
+  );
   let viewport!: HTMLDivElement;
-  let scrollDragging = false;
+  let messageList: MessageListControls | undefined;
+  const scroll = createConversationScroll({
+    reading: () => (viewOf(pane.target()) ? pane.reading() : null),
+    host: () => viewport,
+    mountMessage: (id) => messageList?.mount(id)?.querySelector<HTMLElement>('.conversation-step') ?? null,
+    onScrollAway: (host) => {
+      if (host.scrollTop <= 96) expandHistory(host);
+    },
+  });
+  onMount(() => onCleanup(bindTailPause(viewport, scroll.pause)));
   const [expanding, setExpanding] = createSignal(false);
   const history = createMemo((previous?: { session: string | null; ids: string[]; start: number }) => {
     const ids = allEntries();
     const session = sessionIdOf(pane.target());
     const saved = pane.reading().historyStart;
     const index = saved ? ids.indexOf(saved) : -1;
-    const boundary = index < 0 ? Math.max(0, ids.length - pageSize) : index;
+    const boundary = index < 0 ? Math.max(0, ids.length - historyPageSize) : index;
     // Keep already loaded entries visible as new history arrives.
     const loaded = new Set(previous?.session === session ? previous.ids : []);
     const first = ids.findIndex((id) => loaded.has(id));
@@ -65,18 +81,17 @@ export function Conversation() {
   });
   const expandHistory = (host: HTMLElement) => {
     const session = sessionIdOf(pane.target());
-    if (!session || !start() || expanding() || scrollDragging) return;
+    if (!session || !start() || expanding() || scroll.dragging()) return;
     const anchor = [...host.querySelectorAll<HTMLElement>('.conversation-step')].find(
       (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
     );
-    const offset = anchor?.getBoundingClientRect().top;
-    pane.reading().following = false;
+    const release = messageList?.hold(anchor);
+    scroll.pause();
     setExpanding(true);
-    pane.reading().historyStart = allEntries()[Math.max(0, start() - pageSize)];
+    pane.reading().historyStart = allEntries()[Math.max(0, start() - historyPageSize)];
     conversation.publish();
     requestAnimationFrame(() => {
-      if (sessionIdOf(pane.target()) === session && anchor?.isConnected && offset !== undefined)
-        host.scrollTop += anchor.getBoundingClientRect().top - offset;
+      release?.();
       setExpanding(false);
     });
   };
@@ -93,255 +108,237 @@ export function Conversation() {
     conversation.version();
     return !!viewOf(pane.target());
   };
-  let shown = viewOf(pane.target());
-  let restoring = false;
-  createEffect(() => {
-    conversation.version();
-    const view = viewOf(pane.target());
-    const reading = pane.reading();
-    const switched = view !== shown;
-    shown = view;
-    if (switched) restoring = true;
-    requestAnimationFrame(() => {
-      if (viewOf(pane.target()) !== view) return;
-      const host = pane.refs.host;
-      if (host && view) {
-        if (switched && !reading.following) host.scrollTop = reading.scrollTop;
-        if (
-          reading.following &&
-          performance.now() >= reading.tailHoldUntil &&
-          !window.getSelection()?.toString()
-        )
-          host.scrollTop = host.scrollHeight;
-      }
-      restoring = false;
-    });
-  });
+
   createEffect(() => {
     conversation.version();
     const reading = pane.reading();
     const id = reading.jumpTo;
-    const host = pane.refs.host;
-    if (!id || !host) return;
-    const node = host.querySelector(`#${CSS.escape(pane.messageDomId(id))} .conversation-step`);
-    if (!node) {
+    if (!id) return;
+    if (!allEntries().includes(id)) {
+      // Wait for initial history, but do not retain a target outside a loaded path.
+      if (viewOf(pane.target())?.loaded) {
+        reading.jumpTo = undefined;
+        scroll.schedule();
+      }
+      return;
+    }
+    if (!entries().includes(id)) {
       if (reading.historyStart !== id) {
         reading.historyStart = id;
         conversation.publish();
       }
       return;
     }
-    reading.jumpTo = undefined;
-    node.scrollIntoView({ block: 'center' });
+    scroll.schedule();
   });
-  const updateScroll = (host: HTMLElement) => {
-    if (restoring || !viewOf(pane.target())) return;
-    const reading = pane.reading();
-    const atBottom = host.scrollHeight - host.clientHeight - host.scrollTop <= 24;
-    reading.scrollTop = host.scrollTop;
-    if (!atBottom || scrollDragging) reading.following = false;
-    else if (performance.now() >= reading.tailHoldUntil) reading.following = true;
-    pane.refs.scrollButton?.classList.toggle('hidden', atBottom);
-    if (host.scrollTop <= 96 && !reading.following) expandHistory(host);
-  };
+
   return (
-    <ScrollArea
-      id={pane.domId('conversation')}
-      ref={(element) => {
-        viewport = element;
-        pane.refs.host = element;
-      }}
-      class="conversation"
-      tabIndex={0}
-      aria-label="会话历史"
-      data-pane={pane.paneId}
-      data-session={sessionIdOf(pane.target()) ?? ''}
-      onScroll={(event) => updateScroll(event.currentTarget)}
-      onScrollDragChange={(dragging) => {
-        scrollDragging = dragging;
-        if (dragging && viewOf(pane.target())) pane.reading().following = false;
-        else updateScroll(viewport);
-      }}
-      onWheel={(event) => {
-        if (event.deltaY < 0 && viewOf(pane.target())) {
-          pane.reading().following = false;
-          if (event.currentTarget.scrollTop <= 96) expandHistory(event.currentTarget);
-        }
-      }}
-    >
-      <Show
-        when={(() => {
-          conversation.version();
-          return viewOf(pane.target())?.pendingCopy;
-        })()}
+    <div class="transcript-frame">
+      <ScrollArea
+        id={pane.domId('conversation')}
+        ref={(element) => {
+          viewport = element;
+          pane.refs.host = element;
+        }}
+        class="conversation"
+        tabIndex={0}
+        aria-label="会话历史"
+        data-pane={pane.paneId}
+        data-session={sessionIdOf(pane.target()) ?? ''}
+        onSizeChange={scroll.schedule}
+        onScroll={scroll.onScroll}
+        onScrollDragChange={scroll.onDragChange}
+        onWheel={(event) => {
+          if (event.deltaY < 0 && viewOf(pane.target())) {
+            scroll.pause();
+            if (event.currentTarget.scrollTop <= 96) expandHistory(event.currentTarget);
+          }
+        }}
       >
-        <Button
-          class="secondary-button"
-          onClick={() => {
-            const origin = originOf(pane);
-            if (origin) actions.confirmCopy(origin);
-          }}
+        <Show
+          when={(() => {
+            const view = viewOf(pane.target());
+            return view?.pendingCopy && !interactionLocked(view);
+          })()}
         >
-          确认上次复制结果
-        </Button>
-      </Show>
-      <Show
-        when={(() => {
-          conversation.version();
-          return viewOf(pane.target())?.pendingBranch;
-        })()}
-      >
-        <Button
-          class="secondary-button"
-          onClick={() => {
-            const origin = originOf(pane);
-            if (origin) actions.confirmBranch(origin);
-          }}
-        >
-          确认上次分支结果
-        </Button>
-      </Show>
-      <Show
-        when={(() => {
-          conversation.version();
-          return sessionOf(pane.target())?.origin;
-        })()}
-      >
-        {(origin) => (
           <Button
             class="secondary-button"
             onClick={() => {
-              const project = projectOf(pane.target());
-              if (project) actions.navigate(project, origin().session_id);
+              const origin = originOf(pane);
+              if (origin) actions.confirmCopy(origin);
             }}
           >
-            打开源会话
+            确认上次复制结果
           </Button>
-        )}
-      </Show>
-      <Show
-        when={active()}
-        fallback={
-          <div class="welcome">
-            <AshLogo />
-            <h2>从一个想法开始</h2>
-            <p>打开项目，和 Ash 一起把想法变成代码。</p>
-            <div class="welcome-actions">
-              <Button class="primary-button" onClick={openProjectDialog}>
-                <Icon name="folder" />
-                打开项目
-              </Button>
-              <Button
-                class="icon-button"
-                onClick={openCommandPalette}
-                aria-label="搜索会话与命令"
-                title="搜索会话与命令"
-              >
-                <Icon name="search" />
-              </Button>
-            </div>
-            <span class="welcome-shortcut">选择左侧项目，或打开一个新目录</span>
-          </div>
-        }
-      >
-        <Show when={start() > 0}>
-          <div class="history-loader">
-            <Button
-              class="history-load-button"
-              disabled={expanding()}
-              onClick={(event) => {
-                const host = event.currentTarget.closest<HTMLElement>('.conversation');
-                if (host) expandHistory(host);
-              }}
-            >
-              <Show when={expanding()} fallback={<Icon name="up" />}>
-                <Spinner />
-              </Show>
-              更早的记录
-            </Button>
-          </div>
+        </Show>
+        <Show
+          when={(() => {
+            const view = viewOf(pane.target());
+            return view?.pendingBranch && !interactionLocked(view);
+          })()}
+        >
+          <Button
+            class="secondary-button"
+            onClick={() => {
+              const origin = originOf(pane);
+              if (origin) actions.confirmBranch(origin);
+            }}
+          >
+            确认上次分支结果
+          </Button>
         </Show>
         <Show
           when={(() => {
             conversation.version();
-            return !!sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded;
+            return sessionOf(pane.target())?.origin;
           })()}
         >
-          <p class="resource-empty" role="status">
-            <Spinner /> 正在加载会话…
-          </p>
+          {(origin) => (
+            <Button
+              class="secondary-button"
+              onClick={() => {
+                const project = projectOf(pane.target());
+                if (project) actions.navigate(project, origin().session_id);
+              }}
+            >
+              打开源会话
+            </Button>
+          )}
         </Show>
         <Show
-          when={
-            !entries().length &&
-            (() => {
-              conversation.version();
-              return pane.target().kind === 'draft' || !!viewOf(pane.target())?.loaded;
-            })()
+          when={active()}
+          fallback={
+            <div class="welcome">
+              <AshLogo />
+              <h2>从一个想法开始</h2>
+              <p>打开项目，和 Ash 一起把想法变成代码。</p>
+              <div class="welcome-actions">
+                <Button class="primary-button" onClick={openProjectDialog}>
+                  <Icon name="folder" />
+                  打开项目
+                </Button>
+                <IconButton
+                  class="icon-button"
+                  onClick={openCommandPalette}
+                  aria-label="搜索会话与命令"
+                  tooltip="搜索会话与命令"
+                >
+                  <Icon name="search" />
+                </IconButton>
+              </div>
+              <span class="welcome-shortcut">选择左侧项目，或打开一个新目录</span>
+            </div>
           }
         >
-          <div class="welcome draft-welcome">
-            <AshLogo />
-            <h2>想做点什么？</h2>
-            <p>描述任务，剩下的交给 Ash。</p>
-            <div class="suggestion-grid">
-              <For
-                each={
-                  [
-                    { icon: 'code', label: '了解项目', text: '帮我了解这个项目的结构和主要功能' },
-                    { icon: 'search', label: '排查问题', text: '检查这个项目，找出需要修复的问题' },
-                    { icon: 'pencil', label: '改进代码', text: '审查代码并提出具体的改进建议' },
-                  ] as const
-                }
+          <Show when={start() > 0}>
+            <div class="history-loader">
+              <Button
+                class="history-load-button"
+                disabled={expanding()}
+                onClick={(event) => {
+                  const host = event.currentTarget.closest<HTMLElement>('.conversation');
+                  if (host) expandHistory(host);
+                }}
               >
-                {(item) => (
-                  <Button
-                    class="suggestion"
-                    onClick={() => {
-                      const view = viewOf(pane.target());
-                      if (!view) return;
-                      view.message = item.text;
-                      actions.inputChanged(view);
-                      pane.refs.input?.focus();
-                    }}
-                  >
-                    <Icon name={item.icon} />
-                    {item.label}
-                  </Button>
-                )}
-              </For>
+                <Icon name="up" />
+                更早的记录
+              </Button>
             </div>
-          </div>
-        </Show>
-        <For each={entries()}>
-          {(id) => {
-            const initial = facts.messages.get(id)!;
-            const entry = createMemo(() => {
+          </Show>
+          <Show
+            when={(() => {
               conversation.version();
-              return facts.messages.get(id) ?? initial;
-            });
-            return (
-              <MessageRow
-                message={entry()}
-                reads={reads()}
-                latest={allEntries().findLast((id) => facts.messages.get(id)?.role === 'assistant') === id}
-              />
-            );
-          }}
-        </For>
-      </Show>
-    </ScrollArea>
+              return !!sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded;
+            })()}
+          >
+            <p class="resource-empty" role="status">
+              <Spinner /> 正在加载会话…
+            </p>
+          </Show>
+          <Show
+            when={
+              !entries().length &&
+              (() => {
+                conversation.version();
+                return pane.target().kind === 'project' || !!viewOf(pane.target())?.loaded;
+              })()
+            }
+          >
+            <div class="welcome draft-welcome">
+              <AshLogo />
+              <h2>想做点什么？</h2>
+              <p>描述任务，剩下的交给 Ash。</p>
+              <div class="suggestion-grid">
+                <For
+                  each={
+                    [
+                      { icon: 'code', label: '了解项目', text: '帮我了解这个项目的结构和主要功能' },
+                      { icon: 'search', label: '排查问题', text: '检查这个项目，找出需要修复的问题' },
+                      { icon: 'pencil', label: '改进代码', text: '审查代码并提出具体的改进建议' },
+                    ] as const
+                  }
+                >
+                  {(item) => (
+                    <Button
+                      class="suggestion"
+                      onClick={() => {
+                        const view = viewOf(pane.target());
+                        if (!view) return;
+                        view.setComposer('message', item.text);
+                        actions.draftChanged(view);
+                        pane.refs.input?.focus();
+                      }}
+                    >
+                      <Icon name={item.icon} />
+                      {item.label}
+                    </Button>
+                  )}
+                </For>
+              </div>
+            </div>
+          </Show>
+          <MessageList
+            ids={entries()}
+            ref={(controls) => (messageList = controls)}
+            render={(id) => {
+              const initial = facts.messages.get(id)!;
+              const entry = createMemo(() => {
+                conversation.version();
+                return facts.messages.get(id) ?? initial;
+              });
+              return <MessageRow message={entry()} reads={reads()} latest={latestAssistantId() === id} />;
+            }}
+          />
+        </Show>
+      </ScrollArea>
+      <IconButton
+        onClick={scroll.toBottom}
+        id={pane.domId('scroll-bottom')}
+        class="scroll-bottom"
+        classList={{ hidden: scroll.atBottom() }}
+        type="button"
+        aria-label="回到底部"
+      >
+        <Icon name="down" />
+      </IconButton>
+    </div>
   );
 }
 function CopyStep(props: { text: string }) {
   return (
     <Show when={props.text}>
-      <Button class="step-action" aria-label="复制" title="复制" onClick={() => actions.copyText(props.text)}>
+      <IconButton
+        class="step-action"
+        aria-label="复制"
+        tooltip="复制"
+        onClick={() => actions.copyText(props.text)}
+      >
         <Icon name="copy" />
-      </Button>
+      </IconButton>
     </Show>
   );
 }
+const nestedScroll = 'pre, .table-scroll';
 function resultLabel(result?: MessageResult): string {
   switch (result?.kind) {
     case 'failed':
@@ -364,6 +361,7 @@ function phaseLabel(message: Message) {
   const last = message.parts.findLast(
     ({ body }) => (body.kind !== 'reasoning' && body.kind !== 'text') || !!body.text,
   );
+  if (message.kind === 'compaction' || isCompacting(last)) return 'Compacting';
   return last?.body.kind === 'reasoning' ? 'Thinking' : 'Working';
 }
 function MessageRow(props: { message: Message; reads: ReturnType<typeof readGroups>; latest: boolean }) {
@@ -378,13 +376,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
   };
   const running = createMemo(() => props.message.execution?.kind === 'running');
   const startedAt = createMemo(() => Date.parse(props.message.execution?.started_at ?? ''));
-  const [now, setNow] = createSignal(Date.now());
-  createEffect(() => {
-    if (!running() || !Number.isFinite(startedAt())) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    onCleanup(() => clearInterval(timer));
-  });
+  const now = createClock(() => running() && Number.isFinite(startedAt()));
   const elapsed = createMemo(() => {
     const execution = props.message.execution;
     const end = execution?.kind === 'finished' ? Date.parse(execution.finished_at) : now();
@@ -394,38 +386,65 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
     const e = props.message.execution;
     return e?.kind === 'finished' ? e.result : undefined;
   };
-  const text = () => messageText(props.message);
+  const text = createMemo(() => messageText(props.message));
+  const canCopy = () => !running() && !!text().trim();
+  const canRegenerate = () =>
+    props.latest &&
+    props.message.role === 'assistant' &&
+    !running() &&
+    (!!text().trim() || props.message.parts.some((p) => p.body.kind === 'tool' || p.body.kind === 'image'));
+  const hasActions = () => canCopy() || canRegenerate();
   const label = () => (running() ? phaseLabel(props.message) : resultLabel(result()));
-  const concise = () => transcriptDensity() === 'concise';
-  const expandKey = `concise:${props.message.id}`;
-  const rememberOpen = (value: boolean) => {
-    if (value) pane.reading().expanded.add(expandKey);
-    else pane.reading().expanded.delete(expandKey);
+  const groups = createMemo(() => partitionParts(props.message.parts, running(), props.reads));
+  const canToggle = () => groups().process.length > 0;
+  const reading = pane.reading();
+  const remembered = reading.messages.get(props.message.id);
+  const messageReading: MessageReading = remembered ?? {
+    scrolls: new Map<string, { top: number; left: number }>(),
   };
-  const canToggle = createMemo(
-    () => concise() && segments(props.message.parts, running()).some((row) => row.kind === 'process'),
-  );
-  const [open, setOpen] = createSignal(pane.reading().expanded.has(expandKey) || running() || !concise());
-  createEffect(
-    on(
-      () => [transcriptDensity(), running()] as const,
-      ([mode, live], previous) => {
-        const next =
-          mode !== 'concise'
-            ? true
-            : !previous || previous[0] !== mode || previous[1] !== live
-              ? live
-              : open();
-        setOpen(next);
-        rememberOpen(next);
-      },
-    ),
-  );
+  let entryElement!: HTMLDivElement;
+  const [disclosure, setDisclosure] = createSignal(messageReading.disclosure);
+  const open = () => {
+    const choice = disclosure();
+    return choice?.running === running() ? choice.open : running();
+  };
+  onCleanup(() => {
+    messageReading.disclosure = disclosure();
+    reading.messages.set(props.message.id, messageReading);
+  });
+  const scrollKey = (element: HTMLElement) => {
+    const part = element.closest<HTMLElement>('[data-part]');
+    if (!part) return;
+    return `${part.dataset.part}:${[...part.querySelectorAll(nestedScroll)].indexOf(element)}`;
+  };
+  onMount(() => {
+    const saveScroll = (event: Event) => {
+      const node = event.target as HTMLElement;
+      if (!node.matches(nestedScroll)) return;
+      const key = scrollKey(node);
+      if (key) messageReading.scrolls.set(key, { top: node.scrollTop, left: node.scrollLeft });
+    };
+    entryElement.addEventListener('scroll', saveScroll, { capture: true, passive: true });
+    onCleanup(() => entryElement.removeEventListener('scroll', saveScroll, true));
+    // Transcript places its existing part nodes in an effect after this owner mounts.
+    const restore = requestAnimationFrame(() => {
+      for (const element of entryElement.querySelectorAll<HTMLElement>(nestedScroll)) {
+        const key = scrollKey(element);
+        const saved = key ? messageReading.scrolls.get(key) : undefined;
+        if (saved) {
+          element.scrollTop = saved.top;
+          element.scrollLeft = saved.left;
+        }
+      }
+    });
+    onCleanup(() => cancelAnimationFrame(restore));
+  });
   const ids = createMemo(() => props.message.parts.map((p) => p.id));
   const toolCount = createMemo(() => props.message.parts.filter((part) => part.body.kind === 'tool').length);
   return (
     <div
       class="conversation-entry"
+      ref={entryElement}
       data-kind={props.message.role === 'user' ? 'input' : 'output'}
       data-message={props.message.id}
       id={pane.messageDomId(props.message.id)}
@@ -434,14 +453,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
       <Show
         when={props.message.role === 'user'}
         fallback={
-          <div
-            class="conversation-message assistant-message"
-            classList={{
-              concise: concise(),
-              'has-copy-text': !running() && !!text().trim(),
-            }}
-          >
-            <Transcript message={props.message} streaming={running()} reads={props.reads} open={open()} />
+          <div class="conversation-message assistant-message">
             <Show when={props.message.execution}>
               {(execution) => (
                 <StatusContent
@@ -455,13 +467,20 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                   open={open()}
                   onToggle={(node) => {
                     const next = !open();
-                    setOpen(next);
-                    rememberOpen(next);
+                    setDisclosure({ running: running(), open: next });
                     if (next) revealExpansion(node.closest('.conversation-entry'));
                   }}
                 />
               )}
             </Show>
+            <Transcript
+              message={props.message}
+              streaming={running()}
+              reads={props.reads}
+              open={open()}
+              reading={messageReading}
+              groups={groups()}
+            />
             <Show when={result()?.kind === 'failed' && props.message.reply_to}>
               <Button
                 class="secondary-button"
@@ -474,21 +493,16 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                 重试输入
               </Button>
             </Show>
-            <Show
-              when={
-                props.latest &&
-                !running() &&
-                (text().trim() ||
-                  props.message.parts.some((p) => p.body.kind === 'tool' || p.body.kind === 'image'))
-              }
-            >
+            <Show when={hasActions()}>
               <div class="message-actions">
-                <CopyStep text={text()} />
-                <Show when={props.message.role === 'assistant'}>
-                  <Button
+                <Show when={canCopy()}>
+                  <CopyStep text={text()} />
+                </Show>
+                <Show when={canRegenerate()}>
+                  <IconButton
                     class="step-action"
                     aria-label="重新生成"
-                    title="重新生成"
+                    tooltip="重新生成"
                     disabled={busy()}
                     onClick={() => {
                       const origin = originOf(pane);
@@ -496,7 +510,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                     }}
                   >
                     <Icon name="refresh" />
-                  </Button>
+                  </IconButton>
                 </Show>
               </div>
             </Show>
@@ -509,10 +523,10 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
           actions={
             props.message.source ? undefined : (
               <>
-                <Button
+                <IconButton
                   class="step-action"
                   aria-label="撤回输入"
-                  title="撤回编辑"
+                  tooltip="撤回编辑"
                   disabled={busy()}
                   onClick={() => {
                     const origin = originOf(pane);
@@ -520,11 +534,11 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                   }}
                 >
                   <Icon name="undo" />
-                </Button>
-                <Button
+                </IconButton>
+                <IconButton
                   class="step-action"
                   aria-label="从此消息分支"
-                  title="从此消息分支"
+                  tooltip="从此消息分支"
                   disabled={busy()}
                   onClick={() => {
                     const origin = originOf(pane);
@@ -532,7 +546,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
                   }}
                 >
                   <Icon name="git" />
-                </Button>
+                </IconButton>
                 <CopyStep text={inputText(inputOf(props.message))} />
               </>
             )
@@ -549,35 +563,6 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
     </div>
   );
 }
-function visiblePart(part: Part) {
-  return part.body.kind === 'text' || part.body.kind === 'reasoning' ? !!part.body.text.trim() : true;
-}
-type Segment = { key: string; kind: 'process'; ids: string[] } | { key: string; kind: 'part' };
-/** While running, every part stays in the scroller. Only a finished reply can know its last Text. */
-function segments(parts: readonly Part[], running: boolean): Segment[] {
-  const visible = parts.filter(visiblePart);
-  if (running)
-    return visible.length
-      ? [{ key: `process:${visible[0].id}`, kind: 'process', ids: visible.map((part) => part.id) }]
-      : [];
-  const last = visible.at(-1);
-  const answer = last?.body.kind === 'text' ? last.id : undefined;
-  const rows: Segment[] = [];
-  let process: string[] | undefined;
-  const flush = () => {
-    if (!process) return;
-    rows.push({ key: `process:${process[0]}`, kind: 'process', ids: process });
-    process = undefined;
-  };
-  for (const part of visible) {
-    if (part.id === answer || part.body.kind === 'summary') {
-      flush();
-      rows.push({ key: part.id, kind: 'part' });
-    } else (process ??= []).push(part.id);
-  }
-  flush();
-  return rows;
-}
 function StatusContent(props: {
   label: string;
   running: boolean;
@@ -590,53 +575,52 @@ function StatusContent(props: {
   onToggle: (node: HTMLElement) => void;
 }) {
   return (
-    <div
-      class="message-status"
-      classList={{ 'message-status-toggle': props.toggle }}
-      role={props.toggle ? 'button' : undefined}
-      tabIndex={props.toggle ? 0 : undefined}
-      aria-expanded={props.toggle ? props.open : undefined}
-      aria-label={props.toggle ? (props.open ? '收起过程' : '展开过程') : undefined}
-      title={props.toggle ? (props.open ? '收起过程' : '展开过程') : undefined}
-      onClick={(event) => props.toggle && props.onToggle(event.currentTarget)}
-      onKeyDown={(event) => {
-        if (!props.toggle || (event.key !== 'Enter' && event.key !== ' ')) return;
-        event.preventDefault();
-        props.onToggle(event.currentTarget);
-      }}
-    >
-      <span
-        class="message-result"
-        classList={{
-          'text-shimmer': props.running,
-          'message-complete': props.label === 'Worked',
-          'message-error': props.failed,
-        }}
-        role={props.failed ? 'alert' : 'status'}
+    <Tooltip content={props.open ? '收起过程' : '展开过程'} disabled={!props.toggle}>
+      <TooltipTrigger
+        as={Button}
+        class="message-status"
+        classList={{ 'message-status-toggle': props.toggle }}
+        disabled={!props.toggle}
+        aria-expanded={props.toggle ? props.open : undefined}
+        aria-label={props.toggle ? (props.open ? '收起过程' : '展开过程') : undefined}
+        onClick={(event) => props.toggle && props.onToggle(event.currentTarget)}
       >
-        {props.label}
-      </span>
-      <span class="message-stats" aria-label="执行统计">
-        <Show when={props.elapsed}>
-          <span role="timer">{props.elapsed}</span>
-        </Show>
-        <Show when={props.execution.usage.input_tokens > 0}>
-          <span>{shortNumber(props.execution.usage.input_tokens)} in</span>
-        </Show>
-        <Show when={props.execution.usage.output_tokens > 0}>
-          <span>{shortNumber(props.execution.usage.output_tokens)} out</span>
-        </Show>
-        <Show when={props.tools > 0}>
-          <span>{shortNumber(props.tools)} tools</span>
-        </Show>
-        <Show when={props.execution.usage.output_tokens > 0 && props.execution.usage.generation_ms > 0}>
-          <span>
-            {formatTokensPerSecond(props.execution.usage.output_tokens, props.execution.usage.generation_ms)}{' '}
-            tok/s
-          </span>
-        </Show>
-      </span>
-    </div>
+        <span
+          class="message-result"
+          classList={{
+            'text-shimmer': props.running,
+            'message-complete': props.label === 'Worked',
+            'message-error': props.failed,
+          }}
+          role={props.failed ? 'alert' : 'status'}
+        >
+          {props.label}
+        </span>
+        <span class="message-stats" aria-label="执行统计">
+          <Show when={props.elapsed}>
+            <span role="timer">{props.elapsed}</span>
+          </Show>
+          <Show when={props.execution.usage.input_tokens > 0}>
+            <span>{shortNumber(props.execution.usage.input_tokens)} in</span>
+          </Show>
+          <Show when={props.execution.usage.output_tokens > 0}>
+            <span>{shortNumber(props.execution.usage.output_tokens)} out</span>
+          </Show>
+          <Show when={props.tools > 0}>
+            <span>{shortNumber(props.tools)} tools</span>
+          </Show>
+          <Show when={props.execution.usage.output_tokens > 0 && props.execution.usage.generation_ms > 0}>
+            <span>
+              {formatTokensPerSecond(
+                props.execution.usage.output_tokens,
+                props.execution.usage.generation_ms,
+              )}{' '}
+              tok/s
+            </span>
+          </Show>
+        </span>
+      </TooltipTrigger>
+    </Tooltip>
   );
 }
 function Transcript(props: {
@@ -644,19 +628,24 @@ function Transcript(props: {
   streaming: boolean;
   reads: ReturnType<typeof readGroups>;
   open: boolean;
+  reading: MessageReading;
+  groups: ReturnType<typeof partitionParts>;
 }) {
   const pane = usePane();
   // Parts own their components; changing process groups only moves their existing nodes.
+  const byId = createMemo(() => new Map(props.message.parts.map((part) => [part.id, part])));
   const parts = mapArray(
-    () => props.message.parts.map((part) => part.id),
+    () => [...byId().keys()],
     (id) => {
+      const part = () => byId().get(id);
       const content = children(() => (
         <PartStep
-          part={props.message.parts.find((part) => part.id === id)}
-          streaming={props.streaming}
+          part={part()}
+          live={partIsActive(part(), props.message.parts.at(-1)?.id, props.streaming)}
           reads={props.reads}
           directory={directoryOf(pane.target())}
           expanded={pane.reading().expanded}
+          thoughts={pane.reading().thoughts}
         />
       ));
       onCleanup(() => {
@@ -666,87 +655,202 @@ function Transcript(props: {
     },
   );
   const content = createMemo(() => new Map(parts().map((part) => [part.id, part.content])));
-  const rows = createMemo(() => segments(props.message.parts, props.streaming));
-  const concise = () => transcriptDensity() === 'concise';
-  return (
-    <div class="transcript">
-      <Show
-        when={concise()}
-        fallback={<For each={parts()}>{(part) => <PartMount content={part.content()} />}</For>}
-      >
-        <For each={rows().map((item) => item.key)}>
-          {(key) => {
-            const current = () => rows().find((item) => item.key === key)!;
-            const process = () => {
-              const item = current();
-              return item.kind === 'process' ? item.ids : undefined;
-            };
-            return (
-              <Show when={process()} fallback={<PartMount content={content().get(key)?.()} />}>
-                {(ids) => (
-                  <ProcessWindow
-                    parts={props.message.parts}
-                    hidden={!props.open}
-                    follow={props.open && props.streaming}
-                  >
-                    <For each={ids()}>{(id) => <PartMount content={content().get(id)?.()} />}</For>
-                  </ProcessWindow>
-                )}
-              </Show>
-            );
-          }}
-        </For>
-      </Show>
-    </div>
-  );
-}
-function PartMount(props: { content: JSX.Element }) {
-  return <div class="part-mount">{props.content}</div>;
-}
-function ProcessWindow(props: {
-  parts: readonly Part[];
-  children: JSX.Element;
-  hidden: boolean;
-  follow: boolean;
-}) {
+  let process: ProcessHost | undefined;
   let host!: HTMLDivElement;
-  let stick = true;
-  let scrollTop = 0;
+  onCleanup(() => {
+    process?.dispose();
+  });
+  // One owner moves the part nodes. An empty part has no element, so it is not a flex item.
+  createEffect(() =>
+    preserveSelection(host, () => {
+      const nodesFor = (ids: readonly string[]) => ids.flatMap((id) => stepElements(content().get(id)));
+      const nodes = nodesFor(props.groups.process);
+      const ordered: Node[] = [];
+      if (nodes.length) {
+        process ??= createProcessHost(
+          props.reading.process,
+          (position) => (props.reading.process = position),
+        );
+        if (!process.root.isConnected) host.append(process.root);
+        place(process.element, nodes);
+        process.sync(props.open, props.streaming);
+        ordered.push(process.root);
+      }
+      ordered.push(...nodesFor(props.groups.outside));
+      place(host, ordered);
+      if (nodes.length) process?.settle();
+      else {
+        process?.dispose();
+        process = undefined;
+      }
+    }),
+  );
+  return <div class="transcript" ref={host} />;
+}
+function stepElements(content?: ReturnType<typeof children>) {
+  if (!content) return [];
+  content();
+  return content.toArray().filter((node): node is HTMLElement => node instanceof HTMLElement);
+}
+function place(parent: HTMLElement, nodes: Node[]) {
+  let cursor = parent.firstChild;
+  for (const node of nodes) {
+    if (cursor === node) {
+      cursor = node.nextSibling;
+      continue;
+    }
+    if (node.isConnected && parent.isConnected) parent.moveBefore(node, cursor);
+    else parent.insertBefore(node, cursor);
+  }
+  while (cursor) {
+    const next = cursor.nextSibling;
+    cursor.remove();
+    cursor = next;
+  }
+}
+type ProcessHost = ReturnType<typeof createProcessHost>;
+function createProcessHost(saved: ProcessReading | undefined, remember: (position: ProcessReading) => void) {
+  const root = document.createElement('div');
+  root.className = 'process-frame';
+  let element!: HTMLDivElement;
+  let stick = saved?.following ?? true;
+  // Process parts move imperatively; dispose this scrollport with its host.
+  const disposeScroll = render(
+    () => (
+      <ScrollArea
+        class="process-window"
+        ref={(node) => (element = node)}
+        onScrollDragChange={(dragging) => {
+          if (dragging) stick = false;
+        }}
+      />
+    ),
+    root,
+  );
+  let scrollTop = saved?.top ?? 0;
   let frame = 0;
-  const following = createMemo(() => props.follow);
+  let following = false;
+  let wasOpen = false;
+  let anchor: number | 'end' | undefined = saved?.top;
+  const releasePause = bindTailPause(element, () => {
+    stick = false;
+  });
+  let measuredWidth = 0;
+  let measureFrame = 0;
+  const pendingSizes = new Map<Element, ResizeObserverEntry>();
+  const measured = new Set<Element>();
+  const measureSizes = () => {
+    measureFrame = 0;
+    const entries = [...pendingSizes.values()];
+    pendingSizes.clear();
+    const width = entries.find((entry) => entry.target === element)?.contentBoxSize[0]?.inlineSize;
+    const changedWidth = width !== undefined && width > 0 && Math.abs(width - measuredWidth) > 0.5;
+    if (changedWidth) {
+      measuredWidth = width;
+      // Cached intrinsic heights belong to the old line width. Read natural sizes once on resize.
+      for (const node of measured) node.removeAttribute('data-measured');
+    }
+    const updates = changedWidth
+      ? [...measured].map((node) => ({
+          node: node as HTMLElement,
+          height: node.getBoundingClientRect().height,
+        }))
+      : entries
+          .filter((entry) => entry.target !== element)
+          .map((entry) => ({ node: entry.target as HTMLElement, height: entry.borderBoxSize[0]?.blockSize }));
+    for (const { node, height } of updates) {
+      if (!height) continue; // A collapsed process must not overwrite remembered sizes with zero.
+      const value = `${height}px`;
+      if (node.style.getPropertyValue('--step-height') !== value)
+        node.style.setProperty('--step-height', value);
+      node.dataset.measured = '';
+    }
+  };
+  const sizes = new ResizeObserver((entries) => {
+    for (const entry of entries) pendingSizes.set(entry.target, entry);
+    if (!measureFrame) measureFrame = requestAnimationFrame(measureSizes);
+  });
+  sizes.observe(element);
   const follow = () => {
     frame = 0;
-    if (!following() || !stick || !host) return;
+    if (!following || !stick) return;
     const selection = window.getSelection();
-    if (selection?.toString() && selection.anchorNode && host.contains(selection.anchorNode)) return;
-    host.scrollTop = host.scrollHeight;
+    if (selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(element))
+      return;
+    assignScroll(element, element.scrollHeight);
   };
-  createEffect(() => {
-    props.parts;
-    if (!following()) return;
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(follow);
-  });
-  onCleanup(() => cancelAnimationFrame(frame));
-  return (
-    <div
-      class="process-window"
-      hidden={props.hidden}
-      ref={host}
-      onScroll={() => {
-        const top = host.scrollTop;
-        if (following() && top !== scrollTop) stick = host.scrollHeight - host.clientHeight - top <= 24;
-        scrollTop = top;
-      }}
-      onWheel={(event) => {
-        if (!following() || !host) return;
-        const upward = event.deltaY < 0;
-        const atTop = host.scrollTop <= 0;
-        const atBottom = host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
-        if ((upward && !atTop) || (!upward && !atBottom)) event.stopPropagation();
-      }}
-    >
-      {props.children}
-    </div>
-  );
+  const onScroll = () => {
+    const top = element.scrollTop;
+    // Opening and tail-follow place the window themselves. Only the reader changes following.
+    if (top !== scrollTop && !placedScroll(element))
+      stick = element.scrollHeight - element.clientHeight - top <= 24;
+    scrollTop = top;
+    remember({ top, following: stick });
+  };
+  // The window cannot scroll until it is inserted. Apply the pending position before paint.
+  const settle = () => {
+    if (!element.isConnected || root.hidden || anchor === undefined) return;
+    const top = anchor === 'end' ? element.scrollHeight : anchor;
+    assignScroll(element, top);
+    const placed =
+      anchor === 'end'
+        ? element.scrollHeight - element.clientHeight - element.scrollTop <= 1
+        : Math.abs(element.scrollTop - anchor) <= 1;
+    if (!placed) return;
+    anchor = undefined;
+  };
+  const onWheel = (event: WheelEvent) => {
+    const upward = event.deltaY < 0;
+    const atTop = element.scrollTop <= 0;
+    const atBottom = element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
+    if (following && ((upward && !atTop) || (!upward && !atBottom))) event.stopPropagation();
+  };
+  element.addEventListener('scroll', onScroll);
+  element.addEventListener('wheel', onWheel, { passive: true });
+  return {
+    root,
+    element,
+    sync(open: boolean, streaming: boolean) {
+      const opening = open && !wasOpen;
+      if (!open) anchor = undefined;
+      wasOpen = open;
+      for (const node of measured) {
+        if (node.parentElement === element) continue;
+        sizes.unobserve(node);
+        pendingSizes.delete(node);
+        measured.delete(node);
+      }
+      for (const node of element.children) {
+        if (measured.has(node)) continue;
+        measured.add(node);
+        sizes.observe(node);
+      }
+      root.hidden = !open;
+      following = open && streaming;
+      if (opening && anchor === undefined) {
+        stick = true;
+        anchor = 'end';
+      }
+      if (!following) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        follow();
+      });
+    },
+    settle,
+    dispose() {
+      if (wasOpen)
+        remember({ top: typeof anchor === 'number' ? anchor : element.scrollTop, following: stick });
+      sizes.disconnect();
+      cancelAnimationFrame(measureFrame);
+      pendingSizes.clear();
+      cancelAnimationFrame(frame);
+      element.removeEventListener('scroll', onScroll);
+      element.removeEventListener('wheel', onWheel);
+      releasePause();
+      disposeScroll();
+      root.remove();
+    },
+  };
 }

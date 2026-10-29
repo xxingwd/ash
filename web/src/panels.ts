@@ -4,11 +4,11 @@ import type { BrowserState } from './panel-state';
 import type { ResourceView } from './detail-state';
 
 export type PanelSpec =
-  | { kind: 'agent'; sessionId: string; name: string }
+  | { kind: 'agent'; sessionId: string | null; name: string }
   | { kind: 'explorer'; directory: string; path?: string; line?: number }
   | { kind: 'git'; directory: string; path?: string }
   | { kind: 'web'; url: string }
-  | { kind: 'diff'; target: Extract<PreviewTarget, { kind: 'git' | 'edit' }> };
+  | { kind: 'diff'; target: Extract<PreviewTarget, { kind: 'git' | 'edit' | 'commit' }> };
 export type PanelInstance = {
   id: string;
   fixed: boolean;
@@ -20,13 +20,19 @@ export type PanelInstance = {
 export type Workspace = ReturnType<typeof createWorkspace>;
 
 /** Passive, session-owned state. Components own requests and subscriptions while mounted. */
-export function createWorkspace(sessionId: string, directory: string) {
+export function createWorkspace(sessionId: () => string | null, directory: string) {
   const fixed: PanelInstance[] = [
     {
       id: 'info',
       fixed: true,
       opened: createSignal(false),
-      spec: { kind: 'agent', sessionId, name: '信息' },
+      spec: {
+        kind: 'agent',
+        get sessionId() {
+          return sessionId();
+        },
+        name: '信息',
+      },
     },
     { id: 'files', fixed: true, opened: createSignal(false), spec: { kind: 'explorer', directory } },
     { id: 'git', fixed: true, opened: createSignal(false), spec: { kind: 'git', directory } },
@@ -91,14 +97,16 @@ export function panelDescription(panel: PanelInstance): string {
   const spec = panel.spec;
   switch (spec.kind) {
     case 'agent':
-      return `${spec.name} · ${spec.sessionId}`;
+      return spec.sessionId ? `${spec.name} · ${spec.sessionId}` : spec.name;
     case 'explorer':
     case 'git':
       return spec.path || spec.directory;
     case 'web':
       return spec.url;
     case 'diff':
-      return spec.target.path;
+      return spec.target.kind === 'commit'
+        ? `${spec.target.hash.slice(0, 7)} ${spec.target.subject}`
+        : spec.target.path;
   }
 }
 export function panelTitle(panel: PanelInstance): string {
@@ -106,5 +114,6 @@ export function panelTitle(panel: PanelInstance): string {
   const spec = panel.spec;
   if (spec.kind === 'agent') return spec.name;
   if (spec.kind === 'web') return new URL(spec.url).hostname;
+  if (spec.kind === 'diff' && spec.target.kind === 'commit') return spec.target.hash.slice(0, 7);
   return panelDescription(panel).split('/').filter(Boolean).at(-1) || '/';
 }

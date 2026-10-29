@@ -8,13 +8,13 @@ use crate::{
     SessionView, Snapshot,
 };
 use ash_agent::{
-    engine::{self, Committer, EngineEvent, Events},
+    engine::{self, CommitRequest, Committer, EngineEvent, Events},
     Agent, AgentConfig, Profile, BASE_INSTRUCTIONS,
 };
 use ash_core::{
     AppError, AshError, BranchId, CancellationToken, Input, Message, MessageExecution, MessageId,
-    MessageKind, MessageRef, MessageResult, MessageState, Part, PartId, ProjectId, Role, SessionId,
-    ToolContext, ToolOutput, Usage,
+    MessageKind, MessageRef, MessageResult, MessageState, Part, PartBody, PartId, ProjectId, Role,
+    SessionId, ToolContext, ToolOutput, Usage,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -349,8 +349,56 @@ pub(crate) struct Active {
     pub cancellation: CancellationToken,
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
-    view: Option<SessionView>,
 }
+impl Active {
+    fn current_step(&self) -> Option<&Part> {
+        self.temporary_parts
+            .last()
+            .or_else(|| self.message.parts.last())
+    }
+
+    fn update_tail(&mut self, parts: Vec<Part>, usage: Usage) -> bool {
+        let changed = step_changed(
+            self.current_step(),
+            parts.last().or_else(|| self.message.parts.last()),
+        );
+        self.temporary_parts = parts;
+        self.live_usage = usage;
+        changed
+    }
+
+    fn update_tool(&mut self, part: Part) -> bool {
+        let index = self.temporary_parts.iter().position(|p| p.id == part.id);
+        let changed = index.is_none_or(|i| i + 1 == self.temporary_parts.len())
+            && step_changed(self.current_step(), Some(&part));
+        if let Some(index) = index {
+            self.temporary_parts[index] = part;
+        } else {
+            self.temporary_parts.push(part);
+        }
+        changed
+    }
+}
+
+fn step_changed(previous: Option<&Part>, current: Option<&Part>) -> bool {
+    use std::mem::discriminant;
+    match (previous, current) {
+        (Some(previous), Some(current)) if previous.id == current.id => {
+            match (&previous.body, &current.body) {
+                (PartBody::Tool { progress: a, .. }, PartBody::Tool { progress: b, .. }) => {
+                    discriminant(a) != discriminant(b)
+                }
+                (PartBody::Summary { progress: a }, PartBody::Summary { progress: b }) => {
+                    discriminant(a) != discriminant(b)
+                }
+                (a, b) => discriminant(a) != discriminant(b),
+            }
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 /// The map key identifies the reserved input; owner identifies its execution.
 pub(crate) struct Reservation {
     pub owner: MessageId,
@@ -442,7 +490,7 @@ pub(crate) struct Runtime {
     events: mpsc::Sender<EngineEvent>,
     event_receiver: mpsc::Receiver<EngineEvent>,
     dirty_messages: HashSet<MessageId>,
-    next_update: Option<Instant>,
+    next_message_update: Option<Instant>,
     branch_pending: HashMap<SessionId, BranchPending>,
     limits: engine::Limits,
     shutting_down: bool,
@@ -475,7 +523,7 @@ impl Runtime {
             events,
             event_receiver,
             dirty_messages: HashSet::new(),
-            next_update: None,
+            next_message_update: None,
             branch_pending: HashMap::new(),
             limits: engine::Limits {
                 models: Arc::new(Semaphore::new(8)),
@@ -540,7 +588,7 @@ impl Runtime {
             if self.shutting_down && self.tasks.is_empty() {
                 return Ok(());
             }
-            let deadline = self.next_update;
+            let deadline = self.next_message_update;
             tokio::select! {
                 queued = controls.recv(), if !self.shutting_down => match queued {
                     Some(queued) => self.handle(queued.command).await?,
@@ -566,7 +614,7 @@ impl Runtime {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if self.next_update.is_some_and(|at| at <= Instant::now()) {
+                    if self.next_message_update.is_some_and(|at| at <= Instant::now()) {
                         self.flush_messages();
                     }
                 }
@@ -835,11 +883,7 @@ impl Runtime {
         let active_message_id = self.active.get(&id).map(|v| v.message.id);
         let stopping = self.is_stopping(&session);
         let current_step = match self.active.get(&id) {
-            Some(active) => active
-                .temporary_parts
-                .last()
-                .or_else(|| active.message.parts.last())
-                .cloned(),
+            Some(active) => active.current_step().cloned(),
             None => self.store.head_part(id).await?,
         };
         Ok(SessionView {
@@ -898,6 +942,7 @@ impl Runtime {
         } else {
             id
         };
+        let created_at = storage::now();
         let session = Session {
             id,
             project_id,
@@ -914,7 +959,8 @@ impl Runtime {
             archived: false,
             revision: 0,
             origin: None,
-            created_at: storage::now(),
+            updated_at: created_at.clone(),
+            created_at,
         };
         self.store.create_session(session).await?;
         self.publish_session(id).await
@@ -1121,102 +1167,100 @@ impl Runtime {
                 cancellation,
                 task_id: handle.id(),
                 compact_reply,
-                view: None,
             },
         );
     }
     async fn engine_event(&mut self, event: EngineEvent) -> Result<()> {
-        match event {
-            EngineEvent::Commit(request) => {
-                self.settle_pending = true;
-                let Some(session) = self
-                    .active
-                    .values()
-                    .find(|a| a.message.id == request.message_id)
-                    .map(|a| a.session.clone())
-                else {
-                    let _ = request.reply.send(Err(AppError::Conflict.into()));
-                    return Ok(());
-                };
-                let part_ids: HashSet<_> = request.parts.iter().map(|p| p.id).collect();
-                let consumed = self
-                    .reservations
-                    .values()
-                    .filter(|r| r.owner == request.message_id && part_ids.contains(&r.part_id))
-                    .map(|r| (r.input.id, r.part_id))
-                    .collect::<Vec<_>>();
-                match self
-                    .store
-                    .confirm(
-                        request.message_id,
-                        request.parts,
-                        request.usage,
-                        consumed.clone(),
-                    )
-                    .await
-                {
-                    Ok(message) => {
-                        self.reservations.retain(|_, r| {
-                            r.owner != request.message_id || !part_ids.contains(&r.part_id)
-                        });
-                        if let Some(active) = self.active.get_mut(&session.id) {
-                            active.message = message.clone();
-                            active.temporary_parts.clear();
-                            active.live_usage = message.usage();
-                        }
-                        self.dirty_messages.remove(&request.message_id);
-                        self.publish(
-                            Change::MessageUpsert {
-                                message: message.clone(),
-                            },
-                            Some(&session),
-                        );
-                        for (id, _) in consumed {
-                            let input = self.store.message(id).await?;
-                            self.publish(Change::MessageUpsert { message: input }, Some(&session));
-                        }
-                        self.publish_session(session.id).await?;
-                        let _ = request.reply.send(Ok(message));
-                        self.scheduler.wake();
-                    }
-                    Err(error) => {
-                        let _ = request.reply.send(Err(error));
-                    }
-                }
-            }
+        let changed_session = match event {
+            EngineEvent::Commit(request) => return self.commit(request).await,
             EngineEvent::Tail {
                 message_id,
                 parts,
                 usage,
             } => {
-                if let Some(active) = self
+                let Some(active) = self
                     .active
                     .values_mut()
                     .find(|a| a.message.id == message_id)
-                {
-                    active.temporary_parts = parts;
-                    active.live_usage = usage;
-                    self.dirty_messages.insert(message_id);
-                }
-                self.schedule_update();
+                else {
+                    return Ok(());
+                };
+                let changed = active.update_tail(parts, usage);
+                self.dirty_messages.insert(message_id);
+                changed.then_some(active.session.id)
             }
             EngineEvent::Tool { message_id, part } => {
-                let part = *part;
-                if let Some(active) = self
+                let Some(active) = self
                     .active
                     .values_mut()
                     .find(|a| a.message.id == message_id)
-                {
-                    if let Some(existing) =
-                        active.temporary_parts.iter_mut().find(|p| p.id == part.id)
-                    {
-                        *existing = part;
-                    } else {
-                        active.temporary_parts.push(part);
-                    }
-                    self.dirty_messages.insert(message_id);
+                else {
+                    return Ok(());
+                };
+                let changed = active.update_tool(*part);
+                self.dirty_messages.insert(message_id);
+                changed.then_some(active.session.id)
+            }
+        };
+        self.schedule_update();
+        if let Some(id) = changed_session {
+            self.publish_session(id).await?;
+        }
+        Ok(())
+    }
+    async fn commit(&mut self, request: CommitRequest) -> Result<()> {
+        self.settle_pending = true;
+        let Some(session) = self
+            .active
+            .values()
+            .find(|a| a.message.id == request.message_id)
+            .map(|a| a.session.clone())
+        else {
+            let _ = request.reply.send(Err(AppError::Conflict.into()));
+            return Ok(());
+        };
+        let part_ids: HashSet<_> = request.parts.iter().map(|p| p.id).collect();
+        let consumed = self
+            .reservations
+            .values()
+            .filter(|r| r.owner == request.message_id && part_ids.contains(&r.part_id))
+            .map(|r| (r.input.id, r.part_id))
+            .collect::<Vec<_>>();
+        match self
+            .store
+            .confirm(
+                request.message_id,
+                request.parts,
+                request.usage,
+                consumed.clone(),
+            )
+            .await
+        {
+            Ok(message) => {
+                self.reservations
+                    .retain(|_, r| r.owner != request.message_id || !part_ids.contains(&r.part_id));
+                if let Some(active) = self.active.get_mut(&session.id) {
+                    active.message = message.clone();
+                    active.temporary_parts.clear();
+                    active.live_usage = message.usage();
                 }
-                self.schedule_update();
+                self.dirty_messages.remove(&request.message_id);
+                self.publish(
+                    Change::MessageUpsert {
+                        message: message.clone(),
+                    },
+                    Some(&session),
+                );
+                for (id, _) in consumed {
+                    let input = self.store.message(id).await?;
+                    self.publish(Change::MessageUpsert { message: input }, Some(&session));
+                }
+                self.publish_session(session.id).await?;
+                let _ = request.reply.send(Ok(message));
+                self.scheduler.wake();
+            }
+            Err(error) => {
+                let _ = request.reply.send(Err(error));
             }
         }
         Ok(())
@@ -1279,8 +1323,8 @@ impl Runtime {
         Ok(())
     }
     fn schedule_update(&mut self) {
-        if self.next_update.is_none() && !self.dirty_messages.is_empty() {
-            self.next_update = Some(Instant::now() + Duration::from_millis(50));
+        if self.next_message_update.is_none() && !self.dirty_messages.is_empty() {
+            self.next_message_update = Some(Instant::now() + Duration::from_millis(50));
         }
     }
     fn active_view(active: &Active) -> Arc<Message> {
@@ -1301,29 +1345,18 @@ impl Runtime {
         Arc::new(message)
     }
     fn flush_messages(&mut self) {
-        self.next_update = None;
+        self.next_message_update = None;
         for id in std::mem::take(&mut self.dirty_messages) {
-            if let Some((message, session, view)) = self
+            if let Some((message, session)) = self
                 .active
                 .values()
                 .find(|a| a.message.id == id)
-                .map(|active| {
-                    let message = Self::active_view(active);
-                    let view = active.view.clone().map(|mut view| {
-                        view.current_step = message.parts.last().cloned();
-                        Box::new(view)
-                    });
-                    (message, active.session.clone(), view)
-                })
+                .map(|active| (Self::active_view(active), active.session.clone()))
             {
-                if let Some(view) = view {
-                    self.publish(Change::Session { view }, Some(&session));
-                }
                 self.publish(Change::MessageUpsert { message }, Some(&session));
             }
         }
     }
-
     pub fn publish(&mut self, change: Change, session: Option<&Session>) {
         let change = Arc::new(change);
         self.watchers.retain(|_, watcher| {
@@ -1347,13 +1380,6 @@ impl Runtime {
     }
     pub async fn publish_session(&mut self, id: SessionId) -> Result<()> {
         let view = self.view(id).await?;
-        if let Some(active) = self.active.get_mut(&id) {
-            // Streaming updates reuse these facts without querying SQLite on each flush.
-            active.view = Some(SessionView {
-                current_step: None,
-                ..view.clone()
-            });
-        }
         let session = view.session.clone();
         self.publish(
             Change::Session {
@@ -1854,5 +1880,90 @@ impl Runtime {
         for wait in self.waits.drain(..) {
             let _ = wait.reply.send(Err(AshError::Cancelled));
         }
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+    use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
+
+    #[test]
+    fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
+        let mut part = Part::new(PartBody::Tool {
+            call_id: ToolCallId::new(),
+            name: "wait_agent".into(),
+            progress: ToolProgress::Preparing {
+                input_text: "{".into(),
+            },
+        });
+        for (progress, changed) in [
+            (
+                ToolProgress::Preparing {
+                    input_text: "{}".into(),
+                },
+                false,
+            ),
+            (
+                ToolProgress::Running {
+                    input: serde_json::json!({}),
+                },
+                true,
+            ),
+            (
+                ToolProgress::Finished {
+                    input: serde_json::json!({}),
+                    result: Ok(ToolOutput::default()),
+                },
+                true,
+            ),
+        ] {
+            let previous = part.clone();
+            if let PartBody::Tool {
+                progress: current, ..
+            } = &mut part.body
+            {
+                *current = progress;
+            }
+            assert_eq!(step_changed(Some(&previous), Some(&part)), changed);
+        }
+    }
+
+    #[test]
+    fn summary_completion_publishes_the_result_with_the_same_part_identity() {
+        let part = Part::new(PartBody::Summary {
+            progress: SummaryProgress::Running {
+                started_at: "now".into(),
+            },
+        });
+        let completed = Part {
+            body: PartBody::Summary {
+                progress: SummaryProgress::Finished {
+                    text: "summary".into(),
+                    covered_through: MessageId::new(),
+                    elapsed_seconds: 1,
+                },
+            },
+            ..part.clone()
+        };
+        assert!(step_changed(Some(&part), Some(&completed)));
+    }
+
+    #[test]
+    fn reasoning_duration_and_text_do_not_publish_steps_but_rollback_does() {
+        let part = Part::new(PartBody::Reasoning {
+            text: "first".into(),
+            elapsed_seconds: 0,
+        });
+        let updated = Part {
+            body: PartBody::Reasoning {
+                text: "first second".into(),
+                elapsed_seconds: 2,
+            },
+            ..part.clone()
+        };
+        assert!(!step_changed(Some(&part), Some(&updated)));
+        assert!(step_changed(Some(&updated), None));
+        assert!(!step_changed(None, None));
     }
 }

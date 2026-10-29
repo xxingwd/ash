@@ -1,5 +1,5 @@
 import { ResourceHeader } from './resource-header';
-import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
 import { ListCollapse } from 'lucide-solid';
 import { createEffect, createMemo, createSignal, untrack, onCleanup, Show } from 'solid-js';
 import { readTree } from '../workspace-api';
@@ -7,7 +7,7 @@ import { flattenTree, type TreeRow } from '../file-tree';
 import type { PreviewTarget } from '../inspector';
 import { FileTree } from './file-tree';
 import type { BrowserState } from '../panel-state';
-import { Icon, Spinner } from './icon';
+import { Icon } from './icon';
 
 export function Explorer(props: {
   directory: string;
@@ -64,26 +64,25 @@ export function Explorer(props: {
       <ResourceHeader
         actions={
           <>
-            <Button
+            <IconButton
               class="icon-button"
               aria-label="折叠所有文件夹"
-              title="折叠所有文件夹"
+              tooltip="折叠所有文件夹"
               disabled={!expanded().size}
               onClick={() => setExpanded(new Set())}
             >
               <ListCollapse />
-            </Button>
-            <Button
+            </IconButton>
+            <IconButton
               class="icon-button"
               aria-label="刷新文件列表"
-              title="刷新文件列表"
+              tooltip="刷新文件列表"
               disabled={pending().size > 0}
+              aria-busy={pending().has('')}
               onClick={refresh}
             >
-              <Show when={pending().has('')} fallback={<Icon name="refresh" />}>
-                <Spinner />
-              </Show>
-            </Button>
+              <Icon name="refresh" />
+            </IconButton>
           </>
         }
       >
@@ -96,22 +95,12 @@ export function Explorer(props: {
           {error()}
         </p>
       </Show>
-      <Show
-        when={trees().has('')}
-        fallback={
-          <p class="resource-empty">
-            <Show when={!error()}>
-              <Spinner /> 正在读取…
-            </Show>
-          </p>
-        }
-      >
+      <Show when={trees().has('')}>
         <Show when={rows().length} fallback={<p class="resource-empty">空文件夹</p>}>
           <FileTree
             rows={rows()}
             active={props.active}
             label="项目文件"
-            busy={(path) => pending().has(path)}
             onToggle={toggle}
             onOpen={(row) => {
               props.onOpen({ kind: 'file', directory: props.directory, path: row.path });

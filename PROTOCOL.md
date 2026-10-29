@@ -74,6 +74,10 @@ Running Message 的推送和快照包含当前已收到的累计用量，更新�
 
 Part 是 Text/Image/Reasoning/Tool/Summary。Tool 持有 provider call_id、名称及 Preparing、Running
 或 Finished progress；Finished 结果包含文本、图片附件和收到的结构化 Agent 输入。
+Summary 只有必需的 progress，为 Running（started_at）、Finished（text、covered_through、elapsed_seconds）、Failed
+（elapsed_seconds、error）或 Cancelled（elapsed_seconds）。手动和自动压缩共用该状态；运行中
+通过完整 message_upsert 的临时尾部发布，结束后以同一 PartId 确认。摘要正文仅在成功后出现，
+不提供百分比进度。Failed/Cancelled 不截断上下文或替换之前的成功摘要。
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
 
 ## 快照与变化
@@ -81,6 +85,10 @@ Part 是 Text/Image/Reasoning/Tool/Summary。Tool 持有 provider call_id、名�
 scope 是 projects、project(project_id) 或 session(session_id)。Snapshot 统一为
 `{scope,projects,sessions,branches,messages}`。会话快照包含所选路径、所选队列、分支游标、相关
 Agent 概览和真实通信；不加载无关分支的正文。切分支时重新给出当前路径的完整快照。
+Session 的 `updated_at` 是持久化的创建时间、消息入队时间和有效执行结束时间的最大值，
+创建时与 `created_at` 相同；系统时钟回拨不使它倒退。普通完成与启动恢复的有效结束时间均不早于执行开始时间。
+所有服务端时间都是固定 9 位纳秒精度的 UTC ISO-8601 字符串（`YYYY-MM-DDTHH:mm:ss.fffffffffZ`）；客户端按字符串排序，展示时再转本地时区。
+读取、流式内容和元数据更新不改变它，子 Agent 活动不改变父会话时间。
 客户端安装快照时清理所选分支中已不在快照内的旧 queued 输入，保留其他分支缓存与稳定 Part 身份。
 
 订阅注册与快照捕获共享 Runtime 的串行边界，先安装 subscribe response 的 Snapshot，再处理
@@ -89,8 +97,11 @@ project、preferences、session、session_deleted、branch、message_upsert。Se
 current_step 是运行中执行或所选分支头的最后一个 Part，复用已有 Part 协议，不另存活动概览。
 客户端可据此和现有执行字段派生通用的粗粒度 Agent 显示状态；状态不限于看板使用，
 也不要求准确聚合每个并发工具的瞬时状态。
-项目 scope 在快照和 session 变化里收到当前 Step，流式更新与已有消息发布共用约 50ms 的
-合并节奏；只有会话 scope 接收完整 message_upsert。前端卡片复用会话 Step 的渲染。
+项目 scope 在快照和 session 变化里收到当前 Step。current_step 仅在步骤切换、工具或压缩
+阶段变化、内容确认以及执行结束等事件发生时更新；同一步骤内的文字、工具参数追加、思考计时
+和流式用量变化不触发 Session 推送，不设置概览刷新定时器。开始、完成、停止以及队列、元数据
+等数据变化沿用 Session 事件；队列变化不属于执行状态。完整 message_upsert 继续按约 50ms
+合并且只发送给会话 scope。前端卡片复用会话 Step 的渲染。
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"subscription_id":"sub-1","event":{"kind":"message_upsert","message":{}}}}

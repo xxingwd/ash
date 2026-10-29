@@ -6,7 +6,8 @@ export type PreviewTarget =
   | { kind: 'file'; directory: string; path: string; line?: number }
   | { kind: 'url'; url: string }
   | { kind: 'edit'; directory: string; path: string; edits: Edit[] }
-  | { kind: 'git'; directory: string; path: string; staged: boolean };
+  | { kind: 'git'; directory: string; path: string; staged: boolean }
+  | { kind: 'commit'; directory: string; hash: string; subject: string };
 
 export const ResourceHost = createContext<((target: PreviewTarget) => void) | undefined>();
 
@@ -32,6 +33,7 @@ export function inspect(
       return openPanel(workspace, { kind: 'web', url: target.url });
     case 'git':
     case 'edit':
+    case 'commit':
       return openPanel(workspace, { kind: 'diff', target });
   }
 }

@@ -1,8 +1,9 @@
 import { ResourceHeader } from './resource-header';
 import { ScrollArea } from './scroll-area';
-import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
+import { Tooltip, TooltipTrigger } from './tooltip';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { Show, lazy, createSignal, type JSX } from 'solid-js';
+import { Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
 import { Globe } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readFile } from '../workspace-api';
@@ -11,19 +12,21 @@ import { type PreviewTarget } from '../inspector';
 import { copyText } from '../clipboard';
 import { displayUrl } from '../tool-display';
 import { Markdown } from './markdown';
-import { Icon, Spinner } from './icon';
+import { Icon } from './icon';
 import { ResourceTitle } from './resource-title';
-
-const Source = lazy(() => import('./file-viewer').then((module) => ({ default: module.FileViewer })));
+import { FileViewer } from './file-viewer';
 
 function FileContent(props: {
   target: Extract<PreviewTarget, { kind: 'file' }>;
   navigation?: JSX.Element;
   view?: ResourceView;
 }) {
-  const [result, { refetch }] = createAbortableResource(() => props.target, readFile);
+  const [result, { refetch, lastValue }] = createAbortableResource(() => props.target, readFile);
   const [reading, setReading] = props.view?.reading ?? createSignal(true);
-  const text = () => (result.error ? '' : (result()?.text ?? ''));
+  const text = createMemo(() => lastValue()?.text ?? '');
+  createEffect(() => {
+    if (result.error || lastValue()) props.view?.ready[1](true);
+  });
   return (
     <>
       <ResourceHeader
@@ -31,54 +34,48 @@ function FileContent(props: {
           <>
             {props.navigation}
             <Show when={/\.(md|markdown|html?)$/i.test(props.target.path)}>
-              <ToggleButton
-                class="icon-button"
-                title={reading() ? '查看源码' : '阅读预览'}
-                pressed={reading()}
-                onChange={setReading}
-                aria-label={/\.html?$/i.test(props.target.path) ? '切换 HTML 预览' : '切换 Markdown 预览'}
-              >
-                <Icon name={reading() ? 'code' : 'file'} />
-              </ToggleButton>
+              <Tooltip content={reading() ? '查看源码' : '阅读预览'}>
+                <TooltipTrigger
+                  as={ToggleButton}
+                  class="icon-button"
+                  pressed={reading()}
+                  onChange={setReading}
+                  aria-label={/\.html?$/i.test(props.target.path) ? '切换 HTML 预览' : '切换 Markdown 预览'}
+                >
+                  <Icon name={reading() ? 'code' : 'file'} />
+                </TooltipTrigger>
+              </Tooltip>
             </Show>
-            <Button
+            <IconButton
               class="icon-button"
               disabled={result.loading}
               aria-label="刷新预览"
-              title="刷新预览"
+              tooltip="刷新预览"
               onClick={() => refetch()}
             >
               <Icon name="refresh" />
-            </Button>
-            <Button
+            </IconButton>
+            <IconButton
               class="icon-button"
               disabled={!text()}
               aria-label="复制预览内容"
-              title="复制预览内容"
+              tooltip="复制预览内容"
               onClick={() => copyText(text())}
             >
               <Icon name="copy" />
-            </Button>
+            </IconButton>
           </>
         }
       >
         <ResourceTitle directory={props.target.directory} path={props.target.path} />
       </ResourceHeader>
       <Show when={!result.error} fallback={<p class="resource-error">{result.error?.message}</p>}>
-        <Show
-          when={result()}
-          fallback={
-            <p class="resource-empty">
-              <Spinner /> 正在读取…
-            </p>
-          }
-          keyed
-        >
+        <Show when={lastValue()}>
           {(file) => (
             <Show
-              when={file.text !== null}
+              when={file().text !== null}
               fallback={
-                <Show when={file.image} fallback={<p class="resource-empty">二进制文件暂不支持预览。</p>}>
+                <Show when={file().image} fallback={<p class="resource-empty">二进制文件暂不支持预览。</p>}>
                   {(image) => (
                     <ScrollArea
                       position={props.view?.scroll}
@@ -95,7 +92,7 @@ function FileContent(props: {
               <Show
                 when={reading() && /\.(md|markdown|html?)$/i.test(props.target.path)}
                 fallback={
-                  <Source
+                  <FileViewer
                     position={props.view?.scroll}
                     text={text()}
                     path={props.target.path}

@@ -125,6 +125,8 @@ fn router_with_shutdown(app: Arc<App>, shutdown: CancellationToken) -> Router {
         .route("/api/workspace/path", get(workspace::path_info))
         .route("/api/workspace/file", get(workspace::file))
         .route("/api/workspace/git", get(workspace::git_status))
+        .route("/api/workspace/git/log", get(workspace::git_log))
+        .route("/api/workspace/git/commit", get(workspace::git_commit))
         .route("/api/workspace/git/diff", get(workspace::git_diff))
         .route("/api/workspace/edit-diff", post(workspace::edit_diff))
         .route("/api/workspace/terminal", get(terminal::upgrade))

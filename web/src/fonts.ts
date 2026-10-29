@@ -1,5 +1,5 @@
 import { createSignal } from 'solid-js';
-import { readPreference, writePreference } from './store';
+import { readPreference, writePreference } from './preferences';
 
 export const fontGroups = [
   {

@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall, clickNewSession } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession, selectField } from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -141,7 +141,7 @@ try {
   const branch = fork.sessions.find((s) => s.id === id).selected_branch_id;
   assert.notEqual(branch, originalBranch);
   assert.equal(fork.messages.length, original.messages.length - 2);
-  await sibling.waitForFunction(() => !!document.querySelector('select[aria-label="会话分支"]'));
+  await sibling.locator('button[aria-label="会话分支"]').waitFor();
   assert.equal(
     await sibling.locator('#conversation .conversation-entry').count(),
     fork.messages.filter((m) => m.queue?.kind !== 'queued' && !m.source).length,
@@ -161,7 +161,7 @@ try {
   const copy = await rpcCall(base, 'session/read', { session_id: duplicate });
   assert.equal(copy.messages.length, newPath.messages.length);
   assert.ok(copy.messages.every((m) => !newPath.messages.some((o) => o.id === m.id)));
-  await page.getByLabel('会话分支', { exact: true }).selectOption(originalBranch);
+  await selectField(page, '会话分支', originalBranch);
   await page.locator(`#message-${original.messages.at(-1).id}`).waitFor();
   assert.deepEqual(
     (await rpcCall(base, 'session/read', { session_id: id })).messages,

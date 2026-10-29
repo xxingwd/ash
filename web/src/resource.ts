@@ -8,9 +8,13 @@ export function createAbortableResource<S, T>(
 ) {
   let controller: AbortController | undefined;
   onCleanup(() => controller?.abort());
-  return createResource(source, (value) => {
+  const [resource, actions] = createResource(source, (value) => {
     controller?.abort();
     controller = new AbortController();
     return fetcher(value, controller.signal);
   });
+  // Reading a resource suspends its Suspense boundary and throws after a failed
+  // refresh; views keep the last loaded value until a newer response arrives.
+  const lastValue = () => (resource.error ? undefined : resource.latest);
+  return [resource, { ...actions, lastValue }] as const;
 }

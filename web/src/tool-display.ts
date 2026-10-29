@@ -1,27 +1,53 @@
 import { diffLines } from 'diff';
-import type { Edit } from './inspector';
-import type { Message, Part, Json, ToolResult } from './protocol';
-export type ToolCall = { id: string; name: string; arguments: Record<string, Json>; result: ToolResult };
+import { editsOf, type Edit } from './inspector';
+import type { Message, Part, Json, ToolProgress, ToolResult } from './protocol';
+export type Tool = { name: string; arguments: Record<string, Json> };
+export type ToolCall = Tool & { id: string; inputText: string; result?: ToolResult };
 const calls = new WeakMap<Part, ToolCall>();
 export function toolOf(part: Part): ToolCall | undefined {
   const b = part.body;
   if (b.kind !== 'tool') return;
   const saved = calls.get(part);
   if (saved) return saved;
+  const progress = b.progress;
   const call: ToolCall = {
     id: b.call_id,
     name: b.name,
-    arguments: b.progress.kind === 'preparing' ? {} : b.progress.input,
-    result:
-      b.progress.kind === 'finished'
-        ? b.progress.result
-        : { kind: 'ok', text: '', attachments: [], messages: [] },
+    arguments: inputArguments(progress),
+    get inputText() {
+      return progress.kind === 'preparing' ? progress.input_text : JSON.stringify(progress.input, null, 2);
+    },
+    result: progress.kind === 'finished' ? progress.result : undefined,
   };
   calls.set(part, call);
   return call;
 }
 
-export type Tool = { name: string; arguments: Record<string, Json> };
+function inputArguments(progress: ToolProgress): Record<string, Json> {
+  try {
+    const value: Json = progress.kind === 'preparing' ? JSON.parse(progress.input_text) : progress.input;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Keep output and received Agent messages as plain, copyable text. */
+export function toolOutputText(result: ToolResult) {
+  if (result.kind === 'error') return result.error;
+  return [result.text, result.messages.length ? JSON.stringify(result.messages, null, 2) : '']
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/** Format snake_case tool names for display without changing their identifiers. */
+export function displayToolName(name: string) {
+  return name
+    .split('_')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
 
 /** Shorten paths inside the working directory; keep outside paths absolute. Display only. */
 export function displayPath(path: string, directory?: string) {
@@ -68,6 +94,61 @@ export function displayUrl(url: string) {
 export function stringArg(tool: Tool, key: string) {
   const value = tool.arguments[key];
   return typeof value === 'string' ? value : undefined;
+}
+
+/** Collapsed header text. Bash cwd and other secondary arguments stay in the expanded input. */
+export function headerLabel(tool: Tool, directory?: string) {
+  const raw = (key: string) => stringArg(tool, key);
+  const located = () => {
+    const path = raw('path');
+    return path === undefined ? undefined : { path, text: displayPath(path, directory) };
+  };
+  switch (tool.name) {
+    case 'bash': {
+      const text = raw('command');
+      return text === undefined ? undefined : { text, title: text };
+    }
+    case 'grep':
+    case 'glob': {
+      const pattern = raw('pattern');
+      if (pattern === undefined) return;
+      const path = located();
+      const include = tool.name === 'grep' ? raw('include') : undefined;
+      return {
+        text: [pattern, path?.text, include].filter(Boolean).join(' '),
+        title: [pattern, path?.path, include].filter(Boolean).join(' '),
+      };
+    }
+    case 'read': {
+      const path = located();
+      return path && { text: `${path.text}${readRange(tool)}`, title: path.path };
+    }
+    case 'write': {
+      const path = located();
+      return path && { text: path.text, title: path.path };
+    }
+    case 'edit': {
+      const path = located();
+      const edits = editsOf(tool.arguments.edits);
+      const changes = edits.length ? editChanges(edits) : undefined;
+      if (!path && !changes) return;
+      return { text: path?.text ?? '', title: path?.path ?? '', ...(changes ? { changes } : {}) };
+    }
+    case 'webfetch': {
+      const url = raw('url');
+      return url ? { text: displayUrl(url), title: url } : undefined;
+    }
+    case 'agent': {
+      const text = raw('message');
+      return text === undefined ? undefined : { text, title: text };
+    }
+    default: {
+      const text = Object.entries(tool.arguments)
+        .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+        .join(' · ');
+      return text ? { text, title: text } : undefined;
+    }
+  }
 }
 
 export function readLine(tool: Tool) {

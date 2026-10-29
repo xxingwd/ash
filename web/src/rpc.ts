@@ -1,4 +1,5 @@
 import type { Change, Scope, Snapshot } from './protocol';
+import { bandwidth } from './bandwidth';
 export class RpcError extends Error {
   constructor(
     message: string,
@@ -61,6 +62,7 @@ export class RpcClient {
         if (generation !== this.generation || socket !== this.socket) return;
         try {
           if (typeof event.data !== 'string') throw new Error('响应类型错误');
+          bandwidth.record('received', event.data);
           const messages: unknown = JSON.parse(event.data);
           for (const message of Array.isArray(messages) ? messages : [messages]) {
             if (message.jsonrpc !== '2.0') throw new Error('协议版本错误');
@@ -116,7 +118,9 @@ export class RpcClient {
         result: result ? (v) => result(v as T) : undefined,
       });
       try {
-        this.socket!.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+        const text = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+        this.socket!.send(text);
+        bandwidth.record('sent', text);
       } catch (error) {
         this.pending.delete(id);
         clearTimeout(timer);

@@ -1,21 +1,35 @@
 import { v4 as newId } from 'uuid';
 import { batch } from 'solid-js';
+import { readPreference, writePreference, persistSubmission } from './preferences';
 import {
   beginAction,
+  completeSession,
+  findSessionView,
+  pendingCreation,
+  projectViews,
+  saveInput,
+  visitProject,
   composerFromInput,
-  draftStorageKey,
   endAction,
   messageInput,
   sessionViews,
   visitSession,
 } from './session-view';
-import type { SessionView } from './session-view';
-import { forgetReadings, readingFor, requestPaneFocus, boardFilters, saveBoardFilters } from './pane-state';
+import type { BranchAction, SessionView } from './session-view';
+import {
+  forgetReadings,
+  readingFor,
+  requestPaneFocus,
+  boardFilters,
+  saveBoardFilters,
+  stopFollowing,
+} from './pane-state';
 import { viewReady } from './pane-target';
 import type { PaneOrigin } from './actions';
 import { rpc, RpcError } from './rpc';
 import { subscriptions } from './subscriptions';
 import { bindActions } from './actions';
+import { revealRight } from './layout';
 import {
   facts,
   ui,
@@ -27,17 +41,14 @@ import {
   messages,
   observeView,
   unread,
-  readPreference,
-  writePreference,
   openedSessionId,
-  previewSessionId,
   sessionWatched,
   boardPreview,
   interactionLocked,
   paneShows,
-  persistSubmission,
 } from './store';
 import { copyText } from './clipboard';
+import { forgetAgent } from './sidebar-state';
 import { inputOf } from './state';
 import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
@@ -64,99 +75,103 @@ export function initialize(navigation: NavigationPort): Controller {
     attempts = 0;
   let hydrated = false;
   const projectSubscriptions = new Map<string, ReturnType<typeof subscriptions.retain>>();
-  const channels = [header, projects, conversation, agents, messages] as const;
-  function publish(...selected: readonly { publish: () => void }[]) {
+  const dirtyDrafts = new Set<SessionView>();
+  let draftTimer: ReturnType<typeof setTimeout> | undefined;
+  const dirty = new Set<typeof header>();
+  function flush() {
+    if (disposed) return;
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    const pending = [...dirty];
+    dirty.clear();
     batch(() => {
-      for (const channel of selected.length ? selected : channels) channel.publish();
+      for (const channel of pending) channel.publish();
     });
   }
-  const dirty = new Set<{ publish: () => void }>();
-  function schedule(event: Change) {
+  function publish(...selected: [typeof header, ...(typeof header)[]]) {
+    if (disposed) return;
+    for (const channel of selected) dirty.add(channel);
+    if (frame === null) frame = requestAnimationFrame(flush);
+  }
+  function publishConversation(sessionId: string) {
+    if (sessionWatched(sessionId)) publish(header, conversation);
+  }
+  function publishChange(event: Change) {
     switch (event.kind) {
       case 'message_upsert':
-        if (sessionWatched(event.message.session_id)) {
-          dirty.add(conversation);
-          dirty.add(header);
-        }
-        if (event.message.source) dirty.add(messages);
-        dirty.add(agents);
+        publishConversation(event.message.session_id);
+        if (event.message.source) publish(messages);
         break;
       case 'branch':
-        if (sessionWatched(event.branch.session_id)) {
-          dirty.add(conversation);
-          dirty.add(header);
-        }
+        publishConversation(event.branch.session_id);
         break;
       case 'session_deleted':
-        dirty.add(projects);
-        if (event.session_id === openedSessionId() || event.session_id === previewSessionId()) {
-          dirty.add(header);
-          dirty.add(conversation);
-        }
-        dirty.add(agents);
-        dirty.add(messages);
+        publish(projects, agents, messages);
         break;
       case 'session':
-        dirty.add(projects);
-        dirty.add(agents);
-        dirty.add(messages);
-        if (sessionWatched(event.view.id)) {
-          dirty.add(header);
-          dirty.add(conversation);
-        }
+        publish(projects, agents, messages);
+        publishConversation(event.view.id);
         break;
       case 'project':
-        dirty.add(projects);
-        dirty.add(header);
+        publish(projects, header);
         break;
       case 'preferences':
-        dirty.add(header);
+        publish(header);
         break;
     }
-    schedulePublish();
-  }
-  function schedulePublish(...selected: { publish: () => void }[]) {
-    for (const channel of selected) dirty.add(channel);
-    if (frame !== null || !dirty.size) return;
-    frame = requestAnimationFrame(() => {
-      frame = null;
-      batch(() => {
-        for (const channel of dirty) channel.publish();
-      });
-      dirty.clear();
-    });
   }
   function install(snapshot: Snapshot) {
     if (snapshot.scope.kind === 'projects') {
       projectRegistry.clear();
       for (const project of snapshot.projects) projectRegistry.set(project.id, project);
     }
-    const known = new Set(facts.sessions.keys());
+    const known = [...facts.sessions.values()];
     for (const session of snapshot.sessions) void notifyCompletion(facts.sessions.get(session.id), session);
     facts.install(snapshot);
     if (snapshot.scope.kind === 'session') {
       const view = sessionViews.get(snapshot.scope.session_id);
       if (view) view.loaded = true;
     }
-    for (const id of known) if (!facts.sessions.has(id)) forgetSession(id);
+    for (const session of known)
+      if (!facts.sessions.has(session.id)) forgetSession(session.id, session.project_id);
     confirmInput();
-    publish();
+    publish(projects);
+    if (snapshot.scope.kind === 'projects') publish(header);
+    else {
+      publish(agents, messages);
+      for (const session of snapshot.sessions) publishConversation(session.id);
+    }
   }
-  function forgetSession(id: string) {
+  function forgetSession(id: string, projectId?: string) {
+    publishConversation(id);
+    const view = findSessionView(id);
+    const project = view?.projectId ?? projectId;
+    if (project) forgetAgent(project, id);
+    const creating = view?.sessionId === null || (project && pendingCreation(project)?.session_id === id);
+    const inputKey = view?.key ?? (project ? `${project}/${creating ? '' : id}` : null);
+    if (inputKey) {
+      writePreference(`ash.input.${inputKey}`, null);
+      forgetReadings(inputKey);
+    }
+    if (view) dirtyDrafts.delete(view);
+    if (creating && project) {
+      projectViews.delete(project);
+      writePreference(`ash.create.${project}`, null);
+      writePreference(`ash.draft.${project}`, null);
+    }
     subscriptions.forgetSession(id);
     unread.delete(id);
     sessionViews.delete(id);
-    forgetReadings(id);
     for (const key of ['draft', 'uncertain', 'copy', 'branch']) writePreference(`ash.${key}.${id}`, null);
-    if (openedSessionId() === id) {
+    if (ui.opened === view) {
       ui.opened = null;
+      publish(header, conversation);
       if (ui.surface.kind !== 'board') setPath('/', true);
       writePreference('ash.last-session', null);
     }
     const preview = boardPreview();
     if (preview.kind !== 'closed' && preview.id === id) {
       ui.surface = { kind: 'board', preview: { kind: 'missing', id } };
-      publish(header, conversation);
     }
   }
   function change(event: Change) {
@@ -169,16 +184,17 @@ export function initialize(navigation: NavigationPort): Controller {
       observeView(event.view);
       void notifyCompletion(facts.sessions.get(event.view.id), event.view);
     }
+    const deleted = event.kind === 'session_deleted' ? facts.sessions.get(event.session_id) : null;
     facts.apply(event);
-    if (event.kind === 'session_deleted') forgetSession(event.session_id);
+    if (event.kind === 'session_deleted') forgetSession(event.session_id, deleted?.project_id);
     confirmInput();
-    schedule(event);
+    publishChange(event);
   }
   const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
   function confirmInput() {
     for (const view of sessionViews.values()) {
       const pending = view.uncertain;
-      if (!pending || pending.session !== view.id) continue;
+      if (!pending || pending.session !== view.sessionId) continue;
       const message = facts.messages.get(pending.id);
       if (
         !message ||
@@ -188,13 +204,18 @@ export function initialize(navigation: NavigationPort): Controller {
         JSON.stringify(inputOf(message)) !== JSON.stringify(pending.input)
       )
         continue;
-      writePreference(`ash.uncertain.${pending.session}`, null);
-      view.uncertain = null;
-      if (view.message === pending.text) {
-        view.message = '';
-        view.attachments = [];
-        saveDraft(view);
-      }
+      confirmSubmission(view, pending.id);
+    }
+  }
+  function confirmSubmission(view: SessionView, messageId: string) {
+    const pending = view.uncertain;
+    if (disposed || !view.sessionId || sessionViews.get(view.sessionId) !== view || pending?.id !== messageId)
+      return;
+    writePreference(`ash.uncertain.${pending.session}`, null);
+    view.uncertain = null;
+    if (view.composer.message === pending.text) {
+      view.setComposer({ message: '', attachments: [] });
+      saveDraft(view);
     }
   }
   subscriptions.install = install;
@@ -215,56 +236,40 @@ export function initialize(navigation: NavigationPort): Controller {
       observation.release();
     }
   }
-  function restoreDraft(view: SessionView) {
-    const saved = readPreference(draftStorageKey(view)) || '';
-    try {
-      const draft = JSON.parse(saved);
-      view.message = draft.text || '';
-      view.attachments = draft.attachments || [];
-    } catch {
-      view.message = '';
-      view.attachments = [];
-    }
-    const sessionId = view.draft ? '' : view.id;
-    try {
-      view.uncertain = JSON.parse(readPreference(`ash.uncertain.${sessionId}`) || 'null');
-      view.pendingCopy = JSON.parse(readPreference(`ash.copy.${sessionId}`) || 'null');
-      view.pendingBranch = JSON.parse(readPreference(`ash.branch.${sessionId}`) || 'null');
-      if (view.uncertain && !view.message && !view.attachments.length) {
-        const restored = composerFromInput(view.uncertain.input);
-        view.message = restored.message;
-        view.attachments = restored.attachments;
-      }
-    } catch {
-      view.uncertain = null;
-      view.pendingCopy = null;
-      view.pendingBranch = null;
-    }
-  }
   function saveDraft(view: SessionView | null) {
     if (!view) return;
-    writePreference(
-      draftStorageKey(view),
-      view.message || view.attachments.length
-        ? JSON.stringify({ text: view.message, attachments: view.attachments })
-        : null,
-    );
+    dirtyDrafts.delete(view);
+    saveInput(view);
   }
-  function selectView(project: Project, id: string, draft = false) {
+  function saveDrafts() {
+    clearTimeout(draftTimer);
+    draftTimer = undefined;
+    for (const view of dirtyDrafts) saveDraft(view);
+  }
+  function selectView(view: SessionView) {
     saveDraft(ui.opened);
     ui.surface = { kind: 'session' };
-    const cached = sessionViews.has(id);
-    ui.opened = visitSession(id, project, draft);
-    if (!cached) restoreDraft(ui.opened);
-    unread.delete(id);
+    ui.opened = view;
+    if (view.sessionId) unread.delete(view.sessionId);
     setNotice('');
     publish(header, projects, conversation);
     closeContextMenu(false);
     closeDrawer(false);
+    // Navigation must update the controlled input before the next input event.
+    flush();
   }
 
   function setPath(path: string, replace = false) {
     if (navigation.path() !== path) navigation.navigate(path, replace);
+  }
+
+  function currentPath() {
+    const surface = ui.surface;
+    if (surface.kind === 'board')
+      return boardPath(surface.preview.kind === 'closed' ? undefined : surface.preview.id);
+    const view = ui.opened;
+    if (!view) return '/';
+    return view.sessionId === null ? projectPath(view.projectId) : sessionPath(view.sessionId);
   }
 
   function clearView() {
@@ -273,23 +278,58 @@ export function initialize(navigation: NavigationPort): Controller {
     ui.surface = { kind: 'session' };
     ui.opened = null;
     publish(header, projects, conversation);
+    flush();
   }
 
   function openSession(project: Project, id: string, replace = false) {
-    selectView(project, id);
-    setPath(sessionPath(id), replace);
-    writePreference('ash.last-session', JSON.stringify({ project: project.id, id }));
+    try {
+      selectView(visitSession(id, project));
+      setPath(sessionPath(id), replace);
+      writePreference('ash.last-session', JSON.stringify({ project: project.id, id }));
+    } catch (error) {
+      setPath(currentPath(), true);
+      report(error);
+    }
   }
 
-  function openDraft(project: Project, replace = false) {
-    const id = readPreference(`ash.draft-id.${project.id}`) || newId();
-    writePreference(`ash.draft-id.${project.id}`, id);
-    selectView(project, id, true);
+  function openProject(project: Project, replace = false) {
+    const view = visitProject(project);
+    selectView(view);
     setPath(projectPath(project.id), replace);
     writePreference('ash.last-project', project.id);
     writePreference('ash.last-session', null);
-    requestPaneFocus('primary', id);
-    header.publish();
+    requestPaneFocus('primary', view.key);
+    publish(header);
+  }
+
+  function openBoard(previewId: string | undefined) {
+    try {
+      const session = previewId ? facts.sessions.get(previewId) : undefined;
+      const project = session && projectRegistry.get(session.project_id);
+      const view = session && project ? visitSession(session.id, project) : null;
+      const previous = boardPreview();
+      if (view && (previous.kind !== 'session' || previous.id !== previewId))
+        view.workspace.select('conversation');
+      ui.surface = {
+        kind: 'board',
+        preview: !previewId
+          ? { kind: 'closed' }
+          : hydrated && !session
+            ? { kind: 'missing', id: previewId }
+            : { kind: 'session', id: previewId },
+      };
+      writePreference('ash.last-board', boardPath(previewId));
+      publish(header, projects, conversation);
+      closeContextMenu(false);
+      closeDrawer(false);
+      flush();
+      setPath(boardPath(previewId));
+      return view;
+    } catch (error) {
+      setPath(currentPath(), true);
+      report(error);
+      return null;
+    }
   }
 
   function resolveRoute(path: string, initial = false) {
@@ -304,9 +344,9 @@ export function initialize(navigation: NavigationPort): Controller {
             openSession(project, session.id, true);
             return;
           }
-          const draftProject = ui.projects.find((item) => item.id === readPreference('ash.last-project'));
-          if (draftProject) {
-            openDraft(draftProject, true);
+          const lastProject = ui.projects.find((item) => item.id === readPreference('ash.last-project'));
+          if (lastProject) {
+            openProject(lastProject, true);
             return;
           }
         }
@@ -322,8 +362,11 @@ export function initialize(navigation: NavigationPort): Controller {
           return;
         }
         ui.surface = { kind: 'session' };
-        if (!ui.opened?.draft || ui.opened.projectId !== project.id) openDraft(project, true);
-        else publish(header);
+        if (ui.opened?.sessionId !== null || ui.opened.projectId !== project.id) openProject(project, true);
+        else {
+          publish(header);
+          flush();
+        }
         return;
       }
       case 'session': {
@@ -335,10 +378,13 @@ export function initialize(navigation: NavigationPort): Controller {
           clearView();
           return;
         }
-        ui.surface = { kind: 'session' };
         if (openedSessionId() !== session.id || ui.opened?.projectId !== project.id)
-          selectView(project, session.id);
-        else publish(header, projects);
+          openSession(project, session.id, true);
+        else {
+          ui.surface = { kind: 'session' };
+          publish(header, projects);
+          flush();
+        }
         return;
       }
       case 'unknown':
@@ -347,19 +393,7 @@ export function initialize(navigation: NavigationPort): Controller {
         clearView();
         return;
       case 'board': {
-        const previewId = route.previewId;
-        ui.surface = {
-          kind: 'board',
-          preview: !previewId
-            ? { kind: 'closed' }
-            : hydrated && !facts.sessions.has(previewId)
-              ? { kind: 'missing', id: previewId }
-              : { kind: 'session', id: previewId },
-        };
-        writePreference('ash.last-board', boardPath(previewId));
-        publish(header, projects, conversation);
-        closeContextMenu(false);
-        closeDrawer(false);
+        openBoard(route.previewId);
         return;
       }
     }
@@ -378,7 +412,7 @@ export function initialize(navigation: NavigationPort): Controller {
     const models = await rpc.call<Models>('model/list', { current: null });
     if (disposed || request !== modelRequest) return;
     ui.models = models;
-    header.publish();
+    publish(header);
   }
   function beginNavigation(busy: NonNullable<typeof ui.busy>) {
     if (interactionLocked()) return false;
@@ -392,28 +426,30 @@ export function initialize(navigation: NavigationPort): Controller {
 
   function restoreComposer(view: SessionView, input: Input, paneId: string) {
     const restored = composerFromInput(input);
-    view.message = view.message.trim()
-      ? restored.message
-        ? `${restored.message}\n\n${view.message}`
-        : view.message
-      : restored.message;
-    view.attachments = [...restored.attachments, ...view.attachments];
+    const current = view.composer;
+    view.setComposer({
+      message: current.message.trim()
+        ? restored.message
+          ? `${restored.message}\n\n${current.message}`
+          : current.message
+        : restored.message,
+      attachments: [...restored.attachments, ...current.attachments],
+    });
     saveDraft(view);
-    if (!paneShows(paneId, view.id)) return;
-    requestPaneFocus(paneId, view.id, true);
-    header.publish();
+    if (!paneShows(paneId, view)) return;
+    requestPaneFocus(paneId, view.key, true);
   }
 
   async function selectModel(model: string, origin: PaneOrigin) {
     const owner = origin.view;
-    if (owner.inflight.model) return;
-    const session = owner.draft ? null : facts.sessions.get(owner.id);
+    if (interactionLocked(owner) || owner.target().kind === 'creating') return;
+    const session = owner.sessionId ? facts.sessions.get(owner.sessionId) : null;
     if (session?.active_message_id) return;
     const ticket = {};
     const sessionId = session?.id;
     const revision = session?.revision;
     owner.inflight.model = ticket;
-    header.publish();
+    publish(header);
     try {
       if (sessionId && revision)
         await rpc.call('session/setModel', {
@@ -421,14 +457,14 @@ export function initialize(navigation: NavigationPort): Controller {
           model,
           expected_revision: revision,
         });
-      else if (owner.draft) await rpc.call('model/setDefault', { model });
+      else if (owner.sessionId === null) await rpc.call('model/setDefault', { model });
       if (owner.inflight.model !== ticket) return;
       await loadModels();
     } catch (error) {
-      if (owner.inflight.model === ticket && paneShows(origin.paneId, origin.view.id)) report(error);
+      if (owner.inflight.model === ticket && paneShows(origin.paneId, owner)) report(error);
     } finally {
       if (owner.inflight.model === ticket) owner.inflight.model = null;
-      header.publish();
+      publish(header);
     }
   }
 
@@ -437,38 +473,51 @@ export function initialize(navigation: NavigationPort): Controller {
     event.preventDefault();
     const project = projectRegistry.get(owner.projectId);
     if (
-      owner.inflight.send ||
+      interactionLocked(owner) ||
       !viewReady(owner) ||
       !project ||
-      (!owner.uncertain && !owner.message.trim() && !owner.attachments.length)
+      (!owner.uncertain && !owner.composer.message.trim() && !owner.composer.attachments.length)
     )
       return;
-    const text = owner.uncertain?.text ?? owner.message;
-    const input: Input = owner.uncertain?.input ?? messageInput(owner.message, owner.attachments);
-    const sourceDraftKey = draftStorageKey(owner);
-    const savedDraft = readPreference(sourceDraftKey);
-    let sessionId = owner.draft ? null : owner.id;
+    saveDraft(owner);
+    const text = owner.uncertain?.text ?? owner.composer.message;
+    const input: Input =
+      owner.uncertain?.input ?? messageInput(owner.composer.message, owner.composer.attachments);
+    let sessionId = owner.sessionId;
     let messageId: string | null = null;
     const ticket = {};
     owner.inflight.send = ticket;
-    header.publish();
+    const reading = paneShows(origin.paneId, owner) ? readingFor(origin.paneId, owner.key) : undefined;
+    const wasFollowing = !!reading?.following;
+    const scrollTop = reading?.scrollTop ?? 0;
+    if (reading) reading.following = true;
+    publish(header);
     try {
-      if (!sessionId) {
-        sessionId = owner.id;
-        writePreference(`ash.draft-id.${project.id}`, sessionId);
-        await rpc.call('session/create', {
-          session_id: sessionId,
-          project_id: project.id,
-          model: ui.models?.current ?? null,
-        });
-        owner.draft = false;
-        writePreference(`ash.draft.${sessionId}`, JSON.stringify({ text, attachments: owner.attachments }));
-        if (!paneShows(origin.paneId, origin.view.id)) return;
-        header.publish();
+      if (sessionId === null) {
+        const target = owner.target();
+        const model = target.kind === 'creating' ? target.request.model : ui.models?.current;
+        if (!model) throw new Error('模型尚未加载，请稍后重试。');
+        const request =
+          target.kind === 'creating'
+            ? target.request
+            : {
+                session_id: newId(),
+                project_id: project.id,
+                model,
+              };
+        sessionId = request.session_id;
+        persistSubmission(`ash.create.${project.id}`, request);
+        owner.setTarget({ kind: 'creating', request });
+        await rpc.call('session/create', request);
+        if (disposed || findSessionView(sessionId) !== owner) return;
+        completeSession(owner, sessionId);
+        publish(header);
         await waitForSession(sessionId);
-        if (!paneShows(origin.paneId, origin.view.id)) return;
-        writePreference('ash.last-session', JSON.stringify({ project: project.id, id: sessionId }));
-        if (ui.surface.kind !== 'board') setPath(sessionPath(sessionId), true);
+        if (disposed || findSessionView(sessionId) !== owner) return;
+        if (paneShows(origin.paneId, owner)) {
+          writePreference('ash.last-session', JSON.stringify({ project: project.id, id: sessionId }));
+          if (ui.surface.kind !== 'board') setPath(sessionPath(sessionId), true);
+        }
       }
       const uncertain = owner.uncertain;
       messageId = uncertain?.session === sessionId && uncertain.text === text ? uncertain.id : newId();
@@ -482,21 +531,30 @@ export function initialize(navigation: NavigationPort): Controller {
         message_id: messageId,
         input,
       });
-      writePreference(`ash.uncertain.${sessionId}`, null);
-      if (readPreference(sourceDraftKey) === savedDraft) writePreference(sourceDraftKey, null);
-      writePreference(`ash.draft-id.${project.id}`, null);
-      owner.uncertain = null;
-      if (owner.message === text) {
-        owner.message = '';
-        owner.attachments = [];
-        saveDraft(owner);
-      }
+      confirmSubmission(owner, messageId);
     } catch (error) {
-      if (messageId && sessionId && error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
+      const rejected = error instanceof RpcError && error.kind !== 'OutcomeUnknown';
+      if (
+        rejected &&
+        owner.sessionId === null &&
+        sessionId !== null &&
+        findSessionView(sessionId) === owner
+      ) {
+        owner.setTarget({ kind: 'project' });
+        writePreference(`ash.create.${project.id}`, null);
+      }
+      if (messageId && rejected) {
         writePreference(`ash.uncertain.${sessionId}`, null);
         owner.uncertain = null;
       }
-      if (paneShows(origin.paneId, origin.view.id)) report(error);
+      if (
+        reading &&
+        !wasFollowing &&
+        reading.scrollTop === scrollTop &&
+        !(error instanceof RpcError && error.kind === 'OutcomeUnknown')
+      )
+        reading.following = false;
+      if (paneShows(origin.paneId, owner)) report(error);
     } finally {
       if (owner.inflight.send === ticket) owner.inflight.send = null;
       publish(header);
@@ -508,45 +566,45 @@ export function initialize(navigation: NavigationPort): Controller {
     const ticket = {};
     if (!beginNavigation({ kind: 'copy', sourceId: source, ticket })) return;
     const key = `ash.copy.${source}`;
-    header.publish();
+    const sourceView = sessionViews.get(source);
+    publish(header);
     try {
       const request = JSON.parse(readPreference(key) || 'null') ?? {
         source_session_id: source,
         session_id: newId(),
       };
       persistSubmission(key, request);
-      const sourceView = opened && !opened.draft && opened.id === source ? opened : null;
       if (sourceView) sourceView.pendingCopy = request;
       await rpc.call('session/copy', request);
       writePreference(key, null);
-      if (sourceView?.pendingCopy?.source_session_id === source) sourceView.pendingCopy = null;
+      if (sourceView) sourceView.pendingCopy = null;
       const project = ui.projects.find((item) => item.id === facts.sessions.get(source)?.project_id);
       if (project && ui.opened === opened) {
         await waitForSession(request.session_id);
         if (ui.opened === opened) navigate(project, request.session_id);
       }
     } catch (error) {
+      if (error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
+        writePreference(key, null);
+        if (sourceView) sourceView.pendingCopy = null;
+      }
       if (ui.opened === opened) report(error);
     } finally {
       endNavigation(ticket);
-      publish(header, conversation);
+      publish(header);
     }
   }
 
-  async function branch(
-    action: 'fork' | 'edit' | 'regenerate' | 'select',
-    target: string,
-    origin: PaneOrigin,
-  ) {
+  async function branch(action: BranchAction, target: string, origin: PaneOrigin) {
     const owner = origin.view;
-    const session = owner.draft ? undefined : facts.sessions.get(owner.id);
-    if (!session || owner.inflight.action) return;
+    const session = owner.sessionId ? facts.sessions.get(owner.sessionId) : undefined;
+    if (!session || interactionLocked(owner) || !viewReady(owner)) return;
     const key = `ash.branch.${session.id}`;
     const revision = session.revision;
     const sessionId = session.id;
     const ticket = beginAction(owner, action);
     if (!ticket) return;
-    header.publish();
+    publish(header);
     try {
       const saved = JSON.parse(readPreference(key) || 'null');
       if (saved && (saved.action !== action || saved.target !== target))
@@ -573,8 +631,21 @@ export function initialize(navigation: NavigationPort): Controller {
         action === 'select' ? 'branch/select' : `session/${action}`,
         request.params,
       );
-      install(result.snapshot);
-      if (paneShows(origin.paneId, origin.view.id)) readingFor(origin.paneId, sessionId).following = true;
+      const current = facts.sessions.get(sessionId);
+      if (disposed || findSessionView(sessionId) !== owner || !current) return;
+      const returned = result.snapshot.sessions.find((session) => session.id === sessionId);
+      // The observation may already have advanced beyond the command's snapshot.
+      const observed =
+        current.selected_branch_id === request.params.branch_id &&
+        facts.branches.has(request.params.branch_id);
+      if (!observed && returned && BigInt(returned.revision) >= BigInt(current.revision))
+        install(result.snapshot);
+      if (
+        action !== 'edit' &&
+        paneShows(origin.paneId, owner) &&
+        facts.sessions.get(sessionId)?.selected_branch_id === request.params.branch_id
+      )
+        readingFor(origin.paneId, owner.key).following = true;
       if (result.draft) restoreComposer(owner, result.draft, origin.paneId);
       writePreference(key, null);
       owner.pendingBranch = null;
@@ -583,10 +654,10 @@ export function initialize(navigation: NavigationPort): Controller {
         writePreference(key, null);
         owner.pendingBranch = null;
       }
-      if (paneShows(origin.paneId, origin.view.id)) report(error);
+      if (paneShows(origin.paneId, owner)) report(error);
     } finally {
       endAction(owner, ticket);
-      publish(header, conversation);
+      publish(header);
     }
   }
 
@@ -595,7 +666,7 @@ export function initialize(navigation: NavigationPort): Controller {
     const view = facts.sessions.get(id);
     const ticket = {};
     if (!view || !beginNavigation({ kind: 'archive', sessionId: id, ticket })) return;
-    schedulePublish(header, projects);
+    publish(header, projects);
     try {
       await rpc.call('session/setMark', { session_id: id, mark, value, expected_revision: view.revision });
       const project = projectRegistry.get(view.project_id);
@@ -605,35 +676,28 @@ export function initialize(navigation: NavigationPort): Controller {
       if (ui.opened === opened) report(error);
     } finally {
       endNavigation(ticket);
-      schedulePublish(header, projects);
+      publish(header, projects);
     }
   }
 
   async function deleteSession(id: string) {
-    const opened = ui.opened;
     const view = facts.sessions.get(id);
-    if (
-      !view ||
-      interactionLocked() ||
-      !window.confirm(`永久删除“${view.title || '新会话'}”？会话及其子 Agent 的记录将被删除，无法恢复。`)
-    )
-      return;
+    if (!view) throw new Error('会话已删除。');
     const ticket = {};
-    if (!beginNavigation({ kind: 'delete', sessionId: id, ticket })) return;
-    schedulePublish(header, projects);
+    if (!beginNavigation({ kind: 'delete', sessionId: id, ticket }))
+      throw new Error('正在执行其他操作，请稍后重试。');
+    publish(header, projects);
     try {
       await rpc.call('session/delete', { session_id: id, expected_revision: view.revision });
-    } catch (error) {
-      if (ui.opened === opened) report(error);
     } finally {
       endNavigation(ticket);
-      schedulePublish(header, projects);
+      publish(header, projects);
     }
   }
 
   async function sessionAction(action: 'cancel' | 'compact', origin: PaneOrigin) {
     const owner = origin.view;
-    const session = owner.draft ? undefined : facts.sessions.get(owner.id);
+    const session = owner.sessionId ? facts.sessions.get(owner.sessionId) : undefined;
     if (!session) return;
     if (owner.inflight.action && (action !== 'cancel' || owner.inflight.action.kind === 'cancel')) return;
     const sessionId = session.id;
@@ -641,7 +705,7 @@ export function initialize(navigation: NavigationPort): Controller {
     const active = session.active_message_id;
     const ticket = beginAction(owner, action, action === 'cancel');
     if (!ticket) return;
-    header.publish();
+    publish(header);
     try {
       if (action === 'cancel') {
         if (active) await rpc.call('session/cancel', { session_id: sessionId, message_id: active });
@@ -649,30 +713,13 @@ export function initialize(navigation: NavigationPort): Controller {
         await rpc.call('session/compact', { session_id: sessionId, expected_revision: revision });
       }
     } catch (error) {
-      if (paneShows(origin.paneId, origin.view.id)) report(error);
+      if (paneShows(origin.paneId, owner)) report(error);
     } finally {
       endAction(owner, ticket);
-      schedulePublish(header);
+      publish(header);
     }
   }
 
-  async function rootAction(action: 'stop' | 'resume', origin: PaneOrigin) {
-    const owner = origin.view;
-    const session = owner.draft ? undefined : facts.sessions.get(owner.id);
-    if (!session) return;
-    const rootId = session.root_id;
-    const ticket = beginAction(owner, action);
-    if (!ticket) return;
-    header.publish();
-    try {
-      await rpc.call(action === 'stop' ? 'session/stop' : 'session/resume', { root_id: rootId });
-    } catch (error) {
-      if (owner.inflight.action?.ticket === ticket && paneShows(origin.paneId, origin.view.id)) report(error);
-    } finally {
-      endAction(owner, ticket);
-      schedulePublish(header);
-    }
-  }
   let globalObservation: ReturnType<typeof subscriptions.retain> | null = null;
   async function start() {
     if (disposed || starting) return;
@@ -720,7 +767,7 @@ export function initialize(navigation: NavigationPort): Controller {
     recover();
   };
   const visibility = () => {
-    if (document.hidden) saveDraft(ui.opened);
+    if (document.hidden) saveDrafts();
     else if (!rpc.connected) {
       attempts = 0;
       void start();
@@ -734,6 +781,7 @@ export function initialize(navigation: NavigationPort): Controller {
   };
   navigator.serviceWorker?.addEventListener('message', notificationClick);
   document.addEventListener('visibilitychange', visibility);
+  window.addEventListener('pagehide', saveDrafts);
   bindActions({
     duplicateSession,
     branch,
@@ -753,20 +801,15 @@ export function initialize(navigation: NavigationPort): Controller {
     setSessionMark,
     deleteSession,
     navigate,
-    newDraft: openDraft,
+    openProject,
     selectModel,
     submit,
     sessionAction,
     copyText,
-    setProjectCollapsed: (directory, value) => {
-      if (value) ui.collapsedProjects.add(directory);
-      else ui.collapsedProjects.delete(directory);
-      projects.publish();
-    },
     addProject: async (project) => {
       projectRegistry.set(project.id, project);
       await watchProject(project.id);
-      openDraft(project);
+      openProject(project);
     },
     removeProject: (directory) => {
       const project = ui.projects.find((item) => item.directory === directory);
@@ -781,15 +824,16 @@ export function initialize(navigation: NavigationPort): Controller {
       attempts = 0;
       await start();
     },
-    inputChanged: (view) => {
-      saveDraft(view);
-      header.publish();
+    draftChanged: (view) => {
+      dirtyDrafts.add(view);
+      clearTimeout(draftTimer);
+      draftTimer = setTimeout(saveDrafts, 200);
     },
     jumpToMessage: (id, origin) => {
-      const reading = readingFor(origin.paneId, origin.view.id);
-      reading.following = false;
+      const reading = readingFor(origin.paneId, origin.view.key);
+      stopFollowing(reading);
       reading.jumpTo = id;
-      conversation.publish();
+      publish(conversation);
     },
     showBoard: () => {
       const saved = readPreference('ash.last-board');
@@ -799,38 +843,27 @@ export function initialize(navigation: NavigationPort): Controller {
       const saved = JSON.parse(readPreference('ash.last-session') || 'null');
       const session = saved?.id
         ? facts.sessions.get(saved.id)
-        : ui.opened && !ui.opened.draft
-          ? facts.sessions.get(ui.opened.id)
+        : ui.opened && ui.opened.sessionId !== null
+          ? facts.sessions.get(ui.opened.sessionId)
           : undefined;
       if (session) setPath(sessionPath(session.id));
-      else if (ui.opened?.draft) setPath(projectPath(ui.opened.projectId));
+      else if (ui.opened?.sessionId === null) setPath(projectPath(ui.opened.projectId));
       else setPath('/');
     },
     previewSession: (id) => {
-      ui.surface = { kind: 'board', preview: { kind: 'session', id } };
-      setPath(boardPath(id));
-      writePreference('ash.last-board', boardPath(id));
-    },
-    openPreviewed: () => {
-      const preview = boardPreview();
-      if (preview.kind !== 'session') return;
-      const session = facts.sessions.get(preview.id);
-      const project = session && projectRegistry.get(session.project_id);
-      if (!session || !project) return;
-      openSession(project, session.id);
-    },
-    closePreview: () => {
-      ui.surface = { kind: 'board', preview: { kind: 'closed' } };
-      setPath(boardPath());
-      writePreference('ash.last-board', boardPath());
-      publish(header, conversation);
+      const view = openBoard(id);
+      if (view) {
+        view.workspace.select('conversation');
+        revealRight();
+      }
+      return view;
     },
     filterBoard: (patch) => {
       const next = { ...boardFilters(), ...patch };
       saveBoardFilters(next);
       publish(header, projects);
+      flush();
     },
-    rootAction,
   });
   void start();
   return {
@@ -839,6 +872,7 @@ export function initialize(navigation: NavigationPort): Controller {
     },
     dispose: () => {
       disposed = true;
+      saveDrafts();
       saveDraft(ui.opened);
       if (reconnect) clearTimeout(reconnect);
       if (frame !== null) cancelAnimationFrame(frame);
@@ -847,6 +881,7 @@ export function initialize(navigation: NavigationPort): Controller {
       subscriptions.reset();
       rpc.disconnect();
       document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', saveDrafts);
       navigator.serviceWorker?.removeEventListener('message', notificationClick);
     },
   };

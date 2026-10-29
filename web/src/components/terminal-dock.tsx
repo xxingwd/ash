@@ -1,8 +1,9 @@
 import { Tabs } from '@kobalte/core/tabs';
 import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
 import { createEffect, onCleanup, onMount, For } from 'solid-js';
 import { TerminalPanel } from './terminal-panel';
-import { WorkspaceTab } from './workspace-tab';
+import { PanelTab } from './panel-tab';
 import { Icon } from './icon';
 import { shortcutLabel } from '../shortcuts';
 import {
@@ -96,7 +97,7 @@ export function TerminalDock(props: { directory: string }) {
           <Tabs.List class="workspace-tab-list" aria-label="终端标签页">
             <For each={terminalTabs()}>
               {(tab) => (
-                <WorkspaceTab
+                <PanelTab
                   value={tab.id}
                   title={tab.title}
                   selected={activeTerminal() === tab.id}
@@ -105,22 +106,22 @@ export function TerminalDock(props: { directory: string }) {
               )}
             </For>
           </Tabs.List>
-          <Button
+          <IconButton
             class="icon-button"
             aria-label="新建终端"
-            title={`新建终端（${shortcutLabel('newTerminal')}）`}
+            tooltip={`新建终端（${shortcutLabel('newTerminal')}）`}
             onClick={newTerminal}
           >
             <Icon name="plus" />
-          </Button>
-          <Button
+          </IconButton>
+          <IconButton
             class="icon-button"
             aria-label="隐藏终端面板"
-            title={`隐藏终端面板（${shortcutLabel('toggleTerminal')}）`}
+            tooltip={`隐藏终端面板（${shortcutLabel('toggleTerminal')}）`}
             onClick={hideTerminal}
           >
             <Icon name="close" />
-          </Button>
+          </IconButton>
         </div>
         <For each={terminalTabs()}>
           {(tab) => (

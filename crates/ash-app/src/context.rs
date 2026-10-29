@@ -20,11 +20,10 @@ pub(crate) async fn load(
         .enumerate()
         .filter_map(|(i, m)| (m.role() == Role::User).then_some(i))
         .collect::<Vec<_>>();
-    let keep = if current.is_some() {
-        inputs.len().saturating_sub(2)
-    } else {
-        inputs.len().saturating_sub(1)
-    };
+    // Keep only the newest exchange outside the compaction prefix. While an
+    // assistant is running, this is the current exchange; a previous completed
+    // exchange may itself be large enough that it must be summarized too.
+    let keep = inputs.len().saturating_sub(1);
     let split = if inputs.len() <= 1 && current.is_none() {
         messages.len()
     } else {
@@ -40,11 +39,15 @@ pub(crate) async fn load(
     let compaction = messages[..split]
         .iter()
         .rev()
-        .find(|m| m.execution().is_some())
+        .find(|m| {
+            m.execution()
+                .is_some_and(|execution| !execution.is_running())
+        })
         .map(|m| Compaction {
             covered_through: m.id,
             prefix: prefix(),
-        });
+        })
+        .filter(|plan| !plan.prefix.history().is_empty());
     Ok(Context {
         model: model_context,
         compaction,
@@ -83,8 +86,8 @@ fn projection(
             }
             MessageState::Assistant { .. } | MessageState::Compaction { .. } => {
                 for part in &message.parts {
-                    if let ash_core::PartBody::Summary { text, .. } = &part.body {
-                        result = result.with_summary(text.clone());
+                    if let Some((text, _)) = part.summary() {
+                        result = result.with_summary(text.into());
                     } else {
                         output.extend(
                             part.model_items(route, protocol, model)

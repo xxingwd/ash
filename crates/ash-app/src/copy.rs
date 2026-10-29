@@ -61,7 +61,10 @@ pub(crate) fn history(
                 p.provider = None;
                 match &mut p.body {
                     PartBody::Summary {
-                        covered_through, ..
+                        progress:
+                            ash_core::SummaryProgress::Finished {
+                                covered_through, ..
+                            },
                     } => *covered_through = message_ids[covered_through],
                     PartBody::Tool {
                         progress:

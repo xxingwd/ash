@@ -27,12 +27,14 @@ const CONTEXT: &str = r#"
 WITH RECURSIVE path(id,parent_id,depth,floor) AS (
     SELECT m.id,m.parent_id,m.depth,(
         SELECT covered.depth FROM message_parts s JOIN messages covered ON covered.id=s.covered_through
-        WHERE s.message_id=m.id AND s.kind='summary' ORDER BY s.position DESC LIMIT 1
+        WHERE s.message_id=m.id AND s.covered_through IS NOT NULL
+        ORDER BY s.position DESC LIMIT 1
     ) FROM messages m WHERE m.id=?1 AND m.session_id=?2 AND m.depth IS NOT NULL
     UNION ALL
     SELECT m.id,m.parent_id,m.depth,coalesce(p.floor,(
         SELECT covered.depth FROM message_parts s JOIN messages covered ON covered.id=s.covered_through
-        WHERE s.message_id=m.id AND s.kind='summary' ORDER BY s.position DESC LIMIT 1
+        WHERE s.message_id=m.id AND s.covered_through IS NOT NULL
+        ORDER BY s.position DESC LIMIT 1
     )) FROM messages m JOIN path p ON m.id=p.parent_id
     WHERE p.depth>coalesce(p.floor,-1)+1
 )
@@ -244,6 +246,14 @@ fn revise(c: &Connection, session: SessionId) -> Result<()> {
     c.execute(
         "UPDATE sessions SET revision=revision+1 WHERE id=?1",
         [session.to_string()],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+fn record_activity(c: &Connection, session: SessionId, at: &str) -> Result<()> {
+    c.execute(
+        "UPDATE sessions SET revision=revision+1,updated_at=max(updated_at,?2) WHERE id=?1",
+        params![session.to_string(), at],
     )
     .map_err(db)?;
     Ok(())
@@ -564,7 +574,7 @@ pub(super) fn context(c: &Connection, branch_id: BranchId) -> Result<Vec<Message
     let mut before_summary = false;
     for (message, valid) in messages.iter_mut().zip(validity).rev() {
         for part in message.parts.iter_mut().rev() {
-            before_summary |= matches!(part.body, PartBody::Summary { .. });
+            before_summary |= part.summary().is_some();
             if before_summary || !valid || message.branch_id != branch_id {
                 part.provider = None;
             }
@@ -644,7 +654,7 @@ pub(super) fn enqueue_in(c: &Transaction<'_>, submission: Submission) -> Result<
     input.reply_to = submission.reply_to;
     input.source = submission.source;
     insert_message(c, &input, None)?;
-    revise(c, value.session_id)?;
+    record_activity(c, value.session_id, &input.created_at)?;
     Ok(Enqueued {
         message: input,
         inserted: true,
@@ -749,9 +759,7 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
             PartBody::Reasoning { .. } => ("reasoning", None),
             PartBody::Tool { .. } => ("tool", None),
             PartBody::Image { .. } => ("image", None),
-            PartBody::Summary {
-                covered_through, ..
-            } => ("summary", Some(*covered_through)),
+            PartBody::Summary { .. } => ("summary", part.summary().map(|(_, coverage)| coverage)),
         };
         statement
             .execute(params![
@@ -868,10 +876,7 @@ pub(super) fn confirm(
     let tx = c.transaction().map_err(db)?;
     let mut value = message(&tx, id)?;
     for part in &parts {
-        if let PartBody::Summary {
-            covered_through, ..
-        } = part.body
-        {
+        if let Some((_, covered_through)) = part.summary() {
             if !is_ancestor(&tx, value.session_id, value.parent_id, covered_through)? {
                 return Err(AppError::Conflict.into());
             }
@@ -954,9 +959,15 @@ pub(super) fn finish(
 ) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
     let mut value = message(&tx, id)?;
+    let at = match value.execution() {
+        Some(MessageExecution::Running { started_at, .. }) if at < *started_at => {
+            started_at.clone()
+        }
+        _ => at,
+    };
     value.finish(result.clone(), at.clone(), usage)?;
     seal_execution(&tx, id, &at, &result, usage)?;
-    revise(&tx, value.session_id)?;
+    record_activity(&tx, value.session_id, &at)?;
     tx.commit().map_err(db)?;
     Ok(value)
 }
@@ -987,12 +998,11 @@ fn seal_execution(
 pub(super) fn recover(c: &mut Connection, at: &str) -> Result<usize> {
     let tx = c.transaction().map_err(db)?;
     tx.execute(
-        "UPDATE sessions
-         SET revision=revision+1
-         WHERE id IN(SELECT session_id
-         FROM messages
-         WHERE execution_kind='running')",
-        [],
+        "UPDATE sessions AS s
+         SET revision=s.revision+1,updated_at=max(s.updated_at,m.started_at,?1)
+         FROM messages AS m
+         WHERE m.session_id=s.id AND m.execution_kind='running'",
+        [at],
     )
     .map_err(db)?;
     let count = tx
@@ -1108,8 +1118,8 @@ pub(super) fn copy(c: &mut Connection, source: SessionId, destination: SessionId
     );
     tx.execute(
         "INSERT INTO sessions(id, project_id, root_id,
-         selected_branch_id, name, title, config, origin, created_at)
-         VALUES(?1, ?2, ?1, ?3, ?4, ?5, ?6, ?7, ?8)",
+         selected_branch_id, name, title, config, origin, created_at, updated_at)
+         VALUES(?1, ?2, ?1, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
         params![
             destination.to_string(),
             session.project_id.to_string(),

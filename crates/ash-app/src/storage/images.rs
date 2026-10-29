@@ -69,6 +69,7 @@ mod tests {
             .unwrap();
         let session = SessionId::new();
         let branch = BranchId::new();
+        let created_at = super::super::now();
         store
             .create_session(Session {
                 id: session,
@@ -82,7 +83,8 @@ mod tests {
                 archived: false,
                 revision: 0,
                 origin: None,
-                created_at: super::super::now(),
+                updated_at: created_at.clone(),
+                created_at,
             })
             .await
             .unwrap();

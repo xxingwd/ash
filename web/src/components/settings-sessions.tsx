@@ -1,16 +1,18 @@
-import { Button } from '@kobalte/core/button';
+import { IconButton } from './icon-button';
 import { createMemo, For } from 'solid-js';
 import { actions } from '../actions';
+import { recentActivityOrder } from '../session-order';
 import { facts, interactionLocked, projectName, projectRegistry, projects } from '../store';
 import { Icon } from './icon';
 import { rpc } from '../rpc';
+import { setDeleteSessionTarget } from '../overlays';
 
 export function ArchivedSessionsSettings() {
   const sessions = createMemo(() => {
     projects.version();
     return [...facts.sessions.values()]
       .filter((session) => session.archived)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .sort(recentActivityOrder)
       .map((session) => session.id);
   });
   const busy = () => {
@@ -40,24 +42,32 @@ export function ArchivedSessionsSettings() {
                 </span>
               </div>
               <div class="archived-session-actions">
-                <Button
+                <IconButton
+                  portalMount={() => document.getElementById('settings-dialog') ?? undefined}
                   class="icon-button"
                   aria-label="取消归档"
-                  title="取消归档"
+                  tooltip="取消归档"
                   disabled={busy()}
                   onClick={() => actions.setSessionMark(id, 'archived', false)}
                 >
                   <Icon name="restore" />
-                </Button>
-                <Button
+                </IconButton>
+                <IconButton
+                  portalMount={() => document.getElementById('settings-dialog') ?? undefined}
                   class="icon-button danger-text"
                   aria-label="永久删除"
-                  title="永久删除"
+                  tooltip="永久删除"
                   disabled={busy()}
-                  onClick={() => actions.deleteSession(id)}
+                  onClick={(event) =>
+                    setDeleteSessionTarget({
+                      id,
+                      title: session().title || '新会话',
+                      returnFocus: event.currentTarget,
+                    })
+                  }
                 >
                   <Icon name="trash" />
-                </Button>
+                </IconButton>
               </div>
             </li>
           );

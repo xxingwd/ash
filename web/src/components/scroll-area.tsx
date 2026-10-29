@@ -4,6 +4,7 @@ import { createSignal, onCleanup, onMount, splitProps, type JSX } from 'solid-js
 export function ScrollArea(
   props: JSX.HTMLAttributes<HTMLDivElement> & {
     onScrollDragChange?: (dragging: boolean) => void;
+    onSizeChange?: () => void;
     position?: { top: number };
   },
 ) {
@@ -12,6 +13,7 @@ export function ScrollArea(
     'class',
     'ref',
     'onScrollDragChange',
+    'onSizeChange',
     'position',
   ]);
   let viewport!: HTMLDivElement;
@@ -66,7 +68,10 @@ export function ScrollArea(
   };
   onMount(() => {
     if (local.position) viewport.scrollTop = local.position.top;
-    const resize = new ResizeObserver(schedule);
+    const resize = new ResizeObserver(() => {
+      schedule();
+      local.onSizeChange?.();
+    });
     // Observe content sizes too: fonts and async previews can change without DOM mutations.
     const observeContent = () => {
       resize.disconnect();
@@ -82,10 +87,26 @@ export function ScrollArea(
     mutations.observe(viewport, { childList: true, subtree: true, characterData: true });
     observeContent();
     viewport.addEventListener('scroll', scroll, { passive: true });
+    // The overlay is a sibling of the native scrollport, so its wheel events
+    // cannot scroll the viewport through the browser's default action.
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || !event.deltaY) return;
+      const unit =
+        event.deltaMode === 1
+          ? parseFloat(getComputedStyle(viewport).lineHeight) || 16
+          : event.deltaMode === 2
+            ? viewport.clientHeight
+            : 1;
+      const before = viewport.scrollTop;
+      viewport.scrollTop += event.deltaY * unit;
+      if (viewport.scrollTop !== before) event.preventDefault();
+    };
+    track.addEventListener('wheel', wheel, { passive: false });
     onCleanup(() => {
       resize.disconnect();
       mutations.disconnect();
       viewport.removeEventListener('scroll', scroll);
+      track.removeEventListener('wheel', wheel);
       clearTimeout(timer);
       cancelAnimationFrame(frame);
     });

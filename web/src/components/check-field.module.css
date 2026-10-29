@@ -1,0 +1,75 @@
+.root {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.root > .label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 24px;
+  min-height: 36px;
+  margin: 0;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--muted);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--canvas);
+}
+.root[data-checked] .control {
+  border-color: var(--text);
+  background: var(--text);
+}
+.indicator {
+  display: flex;
+  visibility: hidden;
+}
+.indicator[data-checked] {
+  visibility: visible;
+}
+.indicator svg {
+  width: 12px;
+  height: 12px;
+}
+.root:focus-within .control {
+  outline: 2px solid var(--muted);
+  outline-offset: 3px;
+}
+.root[data-disabled] > .label {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .root > .label {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (forced-colors: active) {
+  .control {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: Canvas;
+    color: HighlightText;
+  }
+  .root[data-checked] .control {
+    border-color: Highlight;
+    background: Highlight;
+  }
+  .root:focus-within .control {
+    outline-color: Highlight;
+  }
+}

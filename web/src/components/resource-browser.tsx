@@ -1,10 +1,12 @@
 import { ToggleButton } from '@kobalte/core/toggle-button';
+import { Tooltip, TooltipTrigger } from './tooltip';
 import { FolderTree } from 'lucide-solid';
 import { createEffect, createMemo, createSignal, onCleanup, Show, type JSX } from 'solid-js';
 import { SplitPane } from './split-pane';
 import { ResourceHeader } from './resource-header';
 import { ResourceDetails } from './resource-details';
 import type { BrowserState } from '../panel-state';
+import type { PreviewTarget } from '../inspector';
 import { registerShortcut, shortcutLabel } from '../shortcuts';
 
 /** Tree visibility belongs to the browser; hiding it retains navigation and details. */
@@ -16,6 +18,10 @@ export function ResourceBrowser(props: {
   browser: BrowserState;
   active: boolean;
   empty: string;
+  defaultRatio?: number;
+  wideNavigation?: boolean;
+  navigationLabel?: string;
+  separatorLabel?: string;
 }) {
   const active = createMemo(() => props.active);
   const [treeVisible, setTreeVisible] = props.browser.treeVisible;
@@ -24,10 +30,12 @@ export function ResourceBrowser(props: {
   createEffect(() => {
     if (treeVisible()) setTreeOpened(true);
   });
-  const labels =
-    props.name === 'git'
-      ? { show: '显示 Git 树', hide: '隐藏 Git 树' }
-      : { show: '显示文件树', hide: '隐藏文件树' };
+  const labels = () =>
+    props.navigationLabel
+      ? { show: `显示${props.navigationLabel}`, hide: `隐藏${props.navigationLabel}` }
+      : props.name === 'git'
+        ? { show: '显示 Git 树', hide: '隐藏 Git 树' }
+        : { show: '显示文件树', hide: '隐藏文件树' };
   const toggleTree = () => {
     setTreeVisible((visible) => !visible);
     const focused = document.activeElement;
@@ -46,27 +54,51 @@ export function ResourceBrowser(props: {
     }),
   );
   const toggle = () => (
-    <ToggleButton
-      class="icon-button"
-      pressed={treeVisible()}
-      onChange={toggleTree}
-      aria-label={labels.show}
-      title={`${treeVisible() ? labels.hide : labels.show}（${shortcutLabel('toggleNavigation')}）`}
+    <Tooltip
+      content={`${treeVisible() ? labels().hide : labels().show}（${shortcutLabel('toggleNavigation')}）`}
     >
-      <FolderTree />
-    </ToggleButton>
+      <TooltipTrigger
+        as={ToggleButton}
+        class="icon-button"
+        pressed={treeVisible()}
+        onChange={toggleTree}
+        aria-label={labels().show}
+      >
+        <FolderTree />
+      </TooltipTrigger>
+    </Tooltip>
   );
+  // A newly opened file stays hidden until it can render. A loading placeholder would replace the current detail.
+  const [shown, setShown] = createSignal<PreviewTarget>();
+  createEffect(() => {
+    const entries = props.browser.details.entries();
+    const current = props.browser.details.selected();
+    if (!current) {
+      setShown(undefined);
+      return;
+    }
+    if (props.browser.details.view(current).ready[0]()) setShown(current);
+    else if (shown() && !entries.includes(shown()!)) setShown(undefined);
+  });
   return (
     <SplitPane
       name={props.name}
       ratio={props.browser.ratio}
       collapsed={!treeVisible()}
+      defaultRatio={props.defaultRatio}
+      wideNavigation={props.wideNavigation}
+      separatorLabel={props.separatorLabel}
       navigation={<Show when={treeOpened()}>{props.navigation}</Show>}
     >
-      <Show when={!props.browser.details.selected()}>
+      <Show when={!shown()}>
         <ResourceHeader actions={toggle()}>{props.title}</ResourceHeader>
       </Show>
-      <ResourceDetails state={props.browser.details} empty={props.empty} navigation={toggle()} />
+      <ResourceDetails
+        shown={shown()}
+        state={props.browser.details}
+        empty={props.empty}
+        navigation={toggle()}
+      />
     </SplitPane>
   );
 }

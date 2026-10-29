@@ -1,17 +1,18 @@
 import { useWorkspace } from '../workspace-context';
 import { createMemo, createSignal, For, Show, useContext, type JSX } from 'solid-js';
 import { Button } from '@kobalte/core/button';
+import { Collapsible } from '@kobalte/core/collapsible';
+import { IconButton } from './icon-button';
 import { actions } from '../actions';
 import { editsOf, inspect, ResourceHost, type PreviewTarget } from '../inspector';
 import { revealExpansion } from '../reading';
-import { inputText } from '../state';
 import {
-  displayPath,
+  displayToolName,
   displayUrl,
-  editChanges,
+  headerLabel,
   readLine,
-  readRange,
   stringArg,
+  toolOutputText,
   type Tool,
 } from '../tool-display';
 import type { ToolCall } from '../tool-display';
@@ -75,9 +76,9 @@ function ToolControl(props: {
   target?: ToolTarget;
   class: string;
   name: string;
+  failureLabel?: string;
   expanded: boolean;
   failed: number;
-  onToggle: (control: HTMLElement) => void;
   children: JSX.Element;
 }) {
   const workspace = useWorkspace();
@@ -91,7 +92,6 @@ function ToolControl(props: {
     event.preventDefault();
     const value = props.target;
     if (value) inspect(workspace(), value, resourceHost);
-    else props.onToggle(event.currentTarget as HTMLElement);
   };
   const title = () => {
     const value = props.target;
@@ -99,130 +99,70 @@ function ToolControl(props: {
   };
   return (
     <Show
-      when={href()}
+      when={props.target}
       fallback={
-        <Button
+        <Collapsible.Trigger
           class={props.class}
-          aria-expanded={props.target ? undefined : props.expanded}
-          aria-label={props.failed ? `${props.name}，${props.failed} 次工具调用失败` : undefined}
-          title={title()}
-          onClick={activate}
+          aria-label={
+            props.failed ? `${props.failureLabel ?? props.name}，${props.failed} 次工具调用失败` : undefined
+          }
+          title={detailTitle(props.expanded, props.failed)}
         >
           {props.children}
-        </Button>
+        </Collapsible.Trigger>
       }
     >
-      {(href) => (
-        <a
-          class={props.class}
-          href={href()}
-          target={props.target?.kind === 'url' ? '_blank' : undefined}
-          rel={props.target?.kind === 'url' ? 'noopener noreferrer' : undefined}
-          title={title()}
-          onClick={activate}
-        >
-          {props.children}
-        </a>
-      )}
+      <Show
+        when={href()}
+        fallback={
+          <Button class={props.class} title={title()} onClick={activate}>
+            {props.children}
+          </Button>
+        }
+      >
+        {(href) => (
+          <a
+            class={props.class}
+            href={href()}
+            target={props.target?.kind === 'url' ? '_blank' : undefined}
+            rel={props.target?.kind === 'url' ? 'noopener noreferrer' : undefined}
+            title={title()}
+            onClick={activate}
+          >
+            {props.children}
+          </a>
+        )}
+      </Show>
     </Show>
   );
 }
 
-function pathLabel(tool: Tool, directory?: string) {
-  const path = stringArg(tool, 'path') ?? '';
-  return tool.name === 'read' || tool.name === 'edit' ? displayPath(path, directory) : path;
-}
-
-function ToolArguments(props: { tool: Tool; directory?: string }) {
-  const arg = (key: string) => stringArg(props.tool, key);
-  const label = () => pathLabel(props.tool, props.directory);
+function ToolArguments(props: { tool: Tool; directory?: string; summary?: boolean }) {
+  const preview = createMemo(() => headerLabel(props.tool, props.directory));
   return (
     <span class="tool-parameters">
-      {(() => {
-        switch (props.tool.name) {
-          case 'bash':
-            return (
-              <>
-                <span class="tool-command tool-hint" title={arg('command')}>
-                  {arg('command')}
-                </span>
-                <Show when={arg('cwd')}>
-                  {(cwd) => (
-                    <span class="tool-hint" title={cwd()}>
-                      {cwd()}
-                    </span>
-                  )}
-                </Show>
-              </>
-            );
-          case 'grep':
-          case 'glob':
-            return (
-              <>
-                <span class="tool-command tool-hint" title={arg('pattern')}>
-                  {arg('pattern')}
-                </span>
-                <Show when={arg('path')}>
-                  <span class="tool-hint" title={arg('path')}>
-                    {arg('path')}
-                  </span>
-                </Show>
-                <Show when={arg('include')}>
-                  <span class="tool-hint" title={arg('include')}>
-                    {arg('include')}
-                  </span>
-                </Show>
-              </>
-            );
-          case 'read':
-          case 'write':
-            return (
-              <Show when={arg('path')}>
-                <span class="tool-hint" title={arg('path')}>
-                  {label()}
-                  {props.tool.name === 'read' ? readRange(props.tool) : ''}
-                </span>
-              </Show>
-            );
-          case 'edit': {
-            const edits = createMemo(() => editsOf(props.tool.arguments.edits));
-            const changes = createMemo(() => editChanges(edits()));
-            return (
-              <>
-                <Show when={arg('path')}>
-                  <span class="tool-hint" title={arg('path')}>
-                    {label()}
-                  </span>
-                </Show>
-                <Show when={edits().length}>
+      <Show when={preview()}>
+        {(value) => (
+          <span classList={{ 'tool-summary-text': props.summary }} title={value().title}>
+            <Show when={value().text}>
+              <span class="tool-hint">{value().text}</span>
+            </Show>
+            <Show when={value().changes}>
+              {(changes) => (
+                <>
+                  {value().text ? ' ' : ''}
                   <span
                     class="tool-changes"
                     aria-label={`删除 ${changes().deletions} 行，新增 ${changes().additions} 行`}
                   >
                     −{changes().deletions} +{changes().additions}
                   </span>
-                </Show>
-              </>
-            );
-          }
-          case 'webfetch':
-            return (
-              <span class="tool-hint" title={arg('url')}>
-                {arg('url') ? displayUrl(arg('url')!) : ''}
-              </span>
-            );
-          default: {
-            const preview = Object.entries(props.tool.arguments)
-              .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
-              .join(' · ');
-            return (
-              <span class="tool-hint" title={preview}>
-                {preview}
-              </span>
-            );
-          }
-        }
-      })()}
+                </>
+              )}
+            </Show>
+          </span>
+        )}
+      </Show>
     </span>
   );
 }
@@ -233,22 +173,34 @@ function ReadFile(props: {
   name: string;
   expanded: boolean;
   failures: number;
-  onToggle: (control: HTMLElement) => void;
+  grouped: boolean;
+  running?: boolean;
 }) {
-  const failed = () => props.call.result.kind === 'error';
-  const target = () => (failed() ? undefined : openTarget(props.call, props.directory));
+  const failed = () => props.call.result?.kind === 'error';
+  const preview = createMemo(() => headerLabel(props.call, props.directory));
+  const target = () => (props.running || failed() ? undefined : openTarget(props.call, props.directory));
   return (
     <ToolControl
       target={target()}
-      class={failed() ? 'tool-file tool-read-file tool-error' : 'tool-file tool-read-file'}
+      class={`${props.grouped ? 'tool-file' : 'tool-block'}${failed() ? ' tool-error' : ''}`}
       name={props.name}
+      failureLabel={`${props.name}，${preview()?.title || '无路径'}`}
       expanded={props.expanded}
       failed={failed() ? props.failures : 0}
-      onToggle={props.onToggle}
     >
-      <span class="tool-file-label">
-        {pathLabel(props.call, props.directory)}
-        {readRange(props.call)}
+      <Show when={!props.grouped}>
+        <strong
+          class="tool-name"
+          classList={{ 'text-shimmer': props.running }}
+          title={props.name}
+          role={props.running ? 'status' : undefined}
+          aria-label={props.running ? `${props.name}，执行中` : undefined}
+        >
+          {props.name}
+        </strong>
+      </Show>
+      <span class="tool-file-label tool-summary-text" title={preview()?.title}>
+        {preview()?.text || (props.grouped ? '（无路径）' : '')}
       </span>
     </ToolControl>
   );
@@ -256,7 +208,7 @@ function ReadFile(props: {
 
 /** The same compact header is used while running and after completion. */
 export function ToolDetail(props: {
-  tool: Tool;
+  tool: ToolCall;
   calls?: readonly ToolCall[];
   directory?: string;
   running?: boolean;
@@ -264,29 +216,36 @@ export function ToolDetail(props: {
   onOpenChange?: (open: boolean) => void;
 }) {
   const [expanded, setExpanded] = createSignal(props.open ?? false);
-  const name = () => props.tool.name.charAt(0).toUpperCase() + props.tool.name.slice(1);
-  const failed = createMemo(() => props.calls?.filter((call) => call.result.kind === 'error').length ?? 0);
+  const name = () => displayToolName(props.tool.name);
+  const failed = createMemo(() => props.calls?.filter((call) => call.result?.kind === 'error').length ?? 0);
   const groupedReads = () => props.tool.name === 'read' && (props.calls?.length ?? 0) > 1;
   const target = () => (props.running || failed() ? undefined : openTarget(props.tool, props.directory));
-  const toggle = (control: HTMLElement) => {
-    const next = !expanded();
+  let card!: HTMLDivElement;
+  const changeExpanded = (next: boolean) => {
     setExpanded(next);
     props.onOpenChange?.(next);
-    if (next) revealExpansion(control.closest('.tool-card') ?? control);
+    if (next) revealExpansion(card);
   };
   return (
-    <div class="tool-card" classList={{ failed: failed() > 0 }} data-tool={props.tool.name}>
+    <Collapsible
+      ref={card}
+      class="tool-card"
+      classList={{ failed: failed() > 0 }}
+      data-tool={props.tool.name}
+      open={expanded()}
+      onOpenChange={changeExpanded}
+      forceMount
+    >
       <div class="tool-card-header">
         <Show
-          when={groupedReads()}
+          when={props.tool.name === 'read'}
           fallback={
             <ToolControl
               target={target()}
-              class={target() ? 'tool-block tool-open' : 'tool-block'}
+              class="tool-block"
               name={name()}
               expanded={expanded()}
               failed={failed()}
-              onToggle={toggle}
             >
               <strong
                 class="tool-name"
@@ -298,16 +257,27 @@ export function ToolDetail(props: {
                 {name()}
               </strong>
               <span class="tool-preview">
-                <ToolArguments tool={props.tool} directory={props.directory} />
+                <ToolArguments tool={props.tool} directory={props.directory} summary />
               </span>
             </ToolControl>
           }
         >
-          <strong class="tool-name" title={name()}>
-            {name()}
-          </strong>
+          <Show when={groupedReads()}>
+            <strong class="tool-name" title={name()}>
+              {name()}
+            </strong>
+          </Show>
           <span class="tool-files">
-            <For each={props.calls}>
+            <ReadFile
+              call={props.tool}
+              directory={props.directory}
+              name={name()}
+              expanded={expanded()}
+              failures={failed()}
+              grouped={groupedReads()}
+              running={props.running}
+            />
+            <For each={props.calls?.slice(1)}>
               {(call) => (
                 <ReadFile
                   call={call}
@@ -315,32 +285,22 @@ export function ToolDetail(props: {
                   name={name()}
                   expanded={expanded()}
                   failures={failed()}
-                  onToggle={toggle}
+                  grouped
                 />
               )}
             </For>
           </span>
         </Show>
       </div>
-      <Show when={!target() && expanded()}>
-        <div class="tool-card-body">
-          <Show
-            when={props.calls}
-            fallback={<ToolSection kind="input" text={JSON.stringify(props.tool.arguments, null, 2)} />}
-          >
-            <For each={props.calls}>
-              {(call) => (
-                <ToolResult
-                  call={call}
-                  directory={props.directory}
-                  grouped={(props.calls?.length ?? 0) > 1}
-                />
-              )}
-            </For>
-          </Show>
-        </div>
+      <Show when={!target()}>
+        <Collapsible.Content class="tool-card-body" hidden={!expanded()}>
+          <ToolResult call={props.tool} directory={props.directory} grouped={groupedReads()} />
+          <For each={props.calls?.slice(1)}>
+            {(call) => <ToolResult call={call} directory={props.directory} grouped />}
+          </For>
+        </Collapsible.Content>
       </Show>
-    </div>
+    </Collapsible>
   );
 }
 
@@ -351,15 +311,15 @@ function ToolSection(props: { kind: 'input' | 'output'; text: string; children?:
     <section class={`tool-section tool-${props.kind}`} aria-label={label()}>
       <div class="tool-section-heading">
         <span>{label()}</span>
-        <Button
+        <IconButton
           class="step-action"
           data-copy-output={props.kind === 'output' ? '' : undefined}
           aria-label={copyLabel()}
-          title={copyLabel()}
+          tooltip={copyLabel()}
           onClick={() => actions.copyText(props.text)}
         >
           <Icon name="copy" />
-        </Button>
+        </IconButton>
       </div>
       {props.children ?? <pre>{props.text}</pre>}
     </section>
@@ -367,64 +327,54 @@ function ToolSection(props: { kind: 'input' | 'output'; text: string; children?:
 }
 
 function ToolResult(props: { call: ToolCall; directory?: string; grouped: boolean }) {
-  const result = () => props.call.result;
-  const output = () => {
-    const value = result();
-    return value.kind === 'ok' ? value : undefined;
-  };
-  const text = () => {
-    const value = result();
-    return value.kind === 'ok' ? value.text : value.error;
-  };
   return (
     <div class="tool-result" data-call={props.call.id}>
       <Show when={props.grouped}>
         <ToolArguments tool={props.call} directory={props.directory} />
       </Show>
-      <ToolSection kind="input" text={JSON.stringify(props.call.arguments, null, 2)} />
-      <ToolSection kind="output" text={text()}>
-        <Show
-          when={result().kind === 'ok'}
-          fallback={
-            <p class="tool-error" role="alert">
-              {text()}
-            </p>
-          }
-        >
-          <div class="tool-output-content">
-            <Show when={props.call.name === 'webfetch'} fallback={<pre>{text()}</pre>}>
-              <Markdown text={text()} />
-            </Show>
-            <Show when={output()}>
-              {(value) => (
-                <>
-                  <For each={value().messages}>
-                    {(message) => (
-                      <blockquote>
-                        <span>Agent {message.session_id}</span>
-                        <Markdown text={inputText(message.input)} />
-                      </blockquote>
-                    )}
-                  </For>
-                  <For each={value().attachments}>
-                    {(part) =>
-                      part.kind === 'image' ? (
-                        <img
-                          loading="lazy"
-                          alt="工具图片"
-                          src={`data:${part.media_type};base64,${part.data}`}
-                        />
-                      ) : (
-                        <Markdown text={part.text} />
-                      )
-                    }
-                  </For>
-                </>
-              )}
-            </Show>
-          </div>
-        </Show>
-      </ToolSection>
+      <ToolSection kind="input" text={props.call.inputText} />
+      <Show when={props.call.result}>
+        {(result) => {
+          const text = () => toolOutputText(result());
+          const output = () => {
+            const value = result();
+            return value.kind === 'ok' ? value : undefined;
+          };
+          return (
+            <ToolSection kind="output" text={text()}>
+              <Show
+                when={output()}
+                fallback={
+                  <p class="tool-error" role="alert">
+                    {text()}
+                  </p>
+                }
+              >
+                {(value) => (
+                  <div class="tool-output-content">
+                    <Show when={props.call.name === 'webfetch'} fallback={<pre>{text()}</pre>}>
+                      <Markdown text={text()} />
+                    </Show>
+                    <For each={value().attachments}>
+                      {(part) =>
+                        part.kind === 'image' ? (
+                          <img
+                            loading="lazy"
+                            alt="工具图片"
+                            src={`data:${part.media_type};base64,${part.data}`}
+                          />
+                        ) : (
+                          <Markdown text={part.text} />
+                        )
+                      }
+                    </For>
+                  </div>
+                )}
+              </Show>
+            </ToolSection>
+          );
+        }}
+      </Show>
     </div>
   );
 }

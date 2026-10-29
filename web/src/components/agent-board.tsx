@@ -1,13 +1,15 @@
+import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createMemo, For, Show } from 'solid-js';
 import { actions } from '../actions';
-import { groupAgents } from '../board';
-import { createMediaQuery } from '../media';
+import { filterAgents } from '../board';
+import { agentStatus } from '../agent-status';
 import { boardFilters, boardStatus, boardStatuses } from '../pane-state';
 import {
-  boardPreview,
   facts,
   header,
+  outcomeLabel,
+  phaseLabel,
   previewSessionId,
   projectName,
   projectRegistry,
@@ -16,237 +18,82 @@ import {
   ui,
 } from '../store';
 import { rpc } from '../rpc';
-import { visitSession } from '../session-view';
-import { Icon } from './icon';
-import { SessionPane } from './session-pane';
-import { PartStep } from './step';
-import { previewWidth, resizePreview, savePreviewWidth } from '../layout';
 import { shortNumber } from '../format';
+import { inspect, ResourceHost } from '../inspector';
+import { PartStep } from './step';
+import { BoardPanel } from './board-panel';
+import { SidebarToggle } from './sidebar-toggle';
+import { ScrollArea } from './scroll-area';
+import { SelectField } from './select-field';
+import { CheckField } from './check-field';
 
-function savedGroups() {
-  try {
-    const value = JSON.parse(sessionStorage.getItem('ash.board.groups') || '[]');
-    return new Set<string>(Array.isArray(value) ? value.filter((item) => typeof item === 'string') : []);
-  } catch {
-    return new Set<string>();
-  }
-}
-const collapsedGroups = savedGroups();
-const [groupVersion, setGroupVersion] = createSignal(0);
-function toggleGroup(id: string) {
-  if (collapsedGroups.has(id)) collapsedGroups.delete(id);
-  else collapsedGroups.add(id);
-  try {
-    sessionStorage.setItem('ash.board.groups', JSON.stringify([...collapsedGroups]));
-  } catch {
-    /* Optional local preferences. */
-  }
-  setGroupVersion((value) => value + 1);
-}
-function groupExpanded(id: string) {
-  groupVersion();
-  return !collapsedGroups.has(id);
-}
 function filters() {
   header.version();
   projects.version();
   return boardFilters();
 }
 
-export function AgentBoard() {
-  const narrow = createMediaQuery('(max-width: 900px)');
-  const previewId = createMemo(() => {
-    header.version();
-    return previewSessionId();
-  });
-  const groups = createMemo(() => {
-    projects.version();
-    const current = filters();
-    const sessions = [...facts.sessions.values()].filter((session) => {
-      const project = projectRegistry.get(session.project_id);
-      return project && !project.archived && !session.archived;
-    });
-    return new Map(groupAgents(sessions, current).map((group) => [group.rootId, group.sessionIds]));
-  });
+export function BoardLayout() {
   return (
-    <div
-      class="board-layout"
-      classList={{ 'preview-open': !!previewId(), narrow: narrow() }}
-      style={{ '--preview-width': `${previewWidth()}px` }}
-    >
-      <section class="board-list" aria-label="Agent 看板">
-        <header class="board-header">
-          <h1>Agent 看板</h1>
-          <Show when={!rpc.connected}>
-            <span class="board-stale" role="status">
-              已断线，状态可能过期
-            </span>
-          </Show>
-          <BoardFilters />
-        </header>
-        <div
-          class="board-scroll"
-          onScroll={(event) => {
-            sessionStorage.setItem('ash.board.scroll', String(event.currentTarget.scrollTop));
-          }}
-          ref={(element) => {
-            const saved = Number(sessionStorage.getItem('ash.board.scroll') || 0);
-            if (saved) element.scrollTop = saved;
-          }}
-        >
-          <Show when={groups().size} fallback={<p class="empty-copy">没有符合筛选的未归档 Agent。</p>}>
-            <For each={[...groups().keys()]}>
-              {(rootId) => <AgentGroup rootId={rootId} sessionIds={groups().get(rootId) ?? []} />}
-            </For>
-          </Show>
-        </div>
-      </section>
-      <Show when={previewId()}>
-        <PreviewResize />
-        <BoardPreviewPane />
-      </Show>
-    </div>
+    <>
+      <main id="main-content" class="center-workspace" tabIndex="-1">
+        <AgentBoard />
+      </main>
+      <BoardPanel />
+    </>
   );
 }
 
-function AgentGroup(props: { rootId: string; sessionIds: string[] }) {
-  const root = createMemo(() => {
+function AgentBoard() {
+  const position = { top: 0 };
+  try {
+    position.top = Number(sessionStorage.getItem('ash.board.scroll') || 0);
+  } catch {
+    /* Reading position is optional when browser storage is unavailable. */
+  }
+  const ids = createMemo(() => {
     projects.version();
-    return facts.sessions.get(props.rootId);
+    return filterAgents(
+      [...facts.sessions.values()].filter((session) => {
+        const project = projectRegistry.get(session.project_id);
+        return project && !project.archived;
+      }),
+      filters(),
+    );
   });
-  const name = () => {
-    projects.version();
-    const project = projectRegistry.get(root()?.project_id ?? '');
-    return project ? projectName(project) : '项目';
-  };
   return (
-    <section class="agent-group" data-root={props.rootId}>
-      <header class="agent-group-title">
-        <Button
-          type="button"
-          class="group-toggle"
-          aria-label="折叠或展开 Agent 组"
-          aria-expanded={groupExpanded(props.rootId)}
-          onClick={() => toggleGroup(props.rootId)}
-        >
-          <Icon name="chevron" />
-        </Button>
-        <span>{name()}</span>
-        <span class="header-separator" aria-hidden="true">
-          /
+    <section class="board-list" aria-label="Agent 看板">
+      <header class="board-header">
+        <SidebarToggle side="left" />
+        <h1>Agent 看板</h1>
+        <span class="board-count" aria-label={`${ids().length} 个 Agent`}>
+          {ids().length}
         </span>
-        <span>{root()?.title || '新会话'}</span>
+        <Show when={!rpc.connected}>
+          <span class="board-stale" role="status">
+            已断线，状态可能过期
+          </span>
+        </Show>
+        <SidebarToggle side="right" />
       </header>
-      <Show when={groupExpanded(props.rootId)}>
-        <div class="agent-cards">
-          <For each={props.sessionIds}>{(id) => <AgentCard id={id} />}</For>
-        </div>
-      </Show>
-    </section>
-  );
-}
-
-function PreviewResize() {
-  return (
-    <div
-      class="board-resize"
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="调整预览宽度"
-      aria-valuemin={360}
-      aria-valuemax={800}
-      aria-valuenow={previewWidth()}
-      tabIndex={0}
-      onKeyDown={(event) => {
-        const step = event.shiftKey ? 40 : 10;
-        const widths: Partial<Record<string, number>> = {
-          Home: 360,
-          End: 800,
-          ArrowLeft: previewWidth() + step,
-          ArrowRight: previewWidth() - step,
-        };
-        const width = widths[event.key];
-        if (width === undefined) return;
-        event.preventDefault();
-        resizePreview(width);
-        savePreviewWidth();
-      }}
-      onPointerDown={(event) => {
-        if (event.button !== 0) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        event.currentTarget.dataset.x = String(event.clientX);
-        event.currentTarget.dataset.width = String(previewWidth());
-      }}
-      onPointerMove={(event) => {
-        if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-        const start = Number(event.currentTarget.dataset.x);
-        const width = Number(event.currentTarget.dataset.width);
-        resizePreview(width - (event.clientX - start));
-      }}
-      onPointerUp={() => savePreviewWidth()}
-      onLostPointerCapture={() => savePreviewWidth()}
-    />
-  );
-}
-
-function BoardPreviewPane() {
-  const preview = createMemo(() => {
-    header.version();
-    const state = boardPreview();
-    if (state.kind !== 'session') return { kind: 'missing' as const };
-    const session = facts.sessions.get(state.id);
-    if (!session) return { kind: 'loading' as const };
-    const project = projectRegistry.get(session.project_id);
-    if (!project || session.archived || project.archived) return { kind: 'missing' as const };
-    return { kind: 'open' as const, view: visitSession(session.id, project) };
-  });
-  const view = () => {
-    const current = preview();
-    return current.kind === 'open' ? current.view : undefined;
-  };
-  return (
-    <section class="board-preview" aria-label="会话预览">
-      <Show
-        when={view()}
-        fallback={
-          <div class="board-missing">
-            <p>{preview().kind === 'loading' ? '正在读取会话…' : '找不到该会话。'}</p>
-            <Button type="button" class="secondary-button" onClick={() => actions.closePreview()}>
-              返回看板
-            </Button>
-          </div>
-        }
+      <BoardFilters />
+      <ScrollArea
+        class="board-scroll"
+        onScroll={(event) => {
+          try {
+            sessionStorage.setItem('ash.board.scroll', String(event.currentTarget.scrollTop));
+          } catch {
+            /* Scrolling remains usable when its position cannot be persisted. */
+          }
+        }}
+        position={position}
       >
-        {(view) => (
-          <SessionPane
-            paneId="preview"
-            target={() => (header.version(), view())}
-            toolbar={
-              <>
-                <Button
-                  type="button"
-                  class="secondary-button board-back"
-                  onClick={() => actions.closePreview()}
-                >
-                  返回看板
-                </Button>
-                <Button type="button" class="secondary-button" onClick={() => actions.openPreviewed()}>
-                  打开会话
-                </Button>
-                <Button
-                  type="button"
-                  class="icon-button"
-                  aria-label="关闭预览"
-                  title="关闭预览"
-                  onClick={() => actions.closePreview()}
-                >
-                  <Icon name="close" />
-                </Button>
-              </>
-            }
-          />
-        )}
-      </Show>
+        <Show when={ids().length} fallback={<p class="empty-copy">没有符合筛选的未归档 Agent。</p>}>
+          <div class="agent-cards">
+            <For each={ids()}>{(id) => <AgentCard id={id} />}</For>
+          </div>
+        </Show>
+      </ScrollArea>
     </section>
   );
 }
@@ -255,48 +102,42 @@ function BoardFilters() {
   const state = createMemo(() => filters());
   const choices = createMemo(() => {
     projects.version();
-    return ui.projects;
+    return [
+      { value: '', label: '全部项目' },
+      ...ui.projects.map((project) => ({ value: project.id, label: projectName(project) })),
+    ];
   });
+  const statuses = Object.entries(boardStatuses).map(([value, label]) => ({ value, label }));
   return (
     <div class="board-filters">
-      <label>
-        <span class="sr-only">项目</span>
-        <select
-          aria-label="项目筛选"
-          value={state().projectId ?? ''}
-          onChange={(event) => actions.filterBoard({ projectId: event.currentTarget.value || null })}
-        >
-          <option value="">全部项目</option>
-          <For each={choices()}>
-            {(project) => <option value={project.id}>{projectName(project)}</option>}
-          </For>
-        </select>
-      </label>
-      <label>
-        <span class="sr-only">搜索</span>
-        <input
-          aria-label="搜索 Agent"
-          placeholder="搜索"
-          value={state().query}
-          onInput={(event) => actions.filterBoard({ query: event.currentTarget.value })}
-        />
-      </label>
-      <label>
-        <span class="sr-only">状态</span>
-        <select
-          aria-label="状态筛选"
-          value={state().status}
-          onChange={(event) =>
-            actions.filterBoard({
-              status: boardStatus(event.currentTarget.value),
-            })
-          }
-        >
-          <For each={Object.entries(boardStatuses)}>
-            {([value, label]) => <option value={value}>{label}</option>}
-          </For>
-        </select>
-      </label>
+      <SelectField
+        label="项目筛选"
+        options={choices()}
+        value={state().projectId ?? ''}
+        onChange={(value) => actions.filterBoard({ projectId: value || null })}
+      />
+      <TextField
+        class="board-search"
+        value={state().query}
+        onChange={(query) => actions.filterBoard({ query })}
+      >
+        <TextField.Label class="sr-only">搜索 Agent</TextField.Label>
+        <TextField.Input placeholder="搜索" />
+      </TextField>
+      <SelectField
+        label="状态筛选"
+        options={statuses}
+        value={state().status}
+        onChange={(value) => actions.filterBoard({ status: boardStatus(value) })}
+      />
+      <CheckField
+        class="board-child-toggle"
+        label="显示子 Agent"
+        checked={state().showChildren}
+        onChange={(showChildren) => actions.filterBoard({ showChildren })}
+      >
+        显示子 Agent
+      </CheckField>
     </div>
   );
 }
@@ -306,40 +147,93 @@ function AgentCard(props: { id: string }) {
     projects.version();
     return facts.sessions.get(props.id);
   });
+  const name = () => {
+    const current = session();
+    return current?.parent_id ? current.name || 'Agent' : current?.title || '新会话';
+  };
+  const context = () => {
+    projects.version();
+    const current = session();
+    const project = current && projectRegistry.get(current.project_id);
+    const root = current?.parent_id ? facts.sessions.get(current.root_id) : undefined;
+    return [project && projectName(project), root?.title].filter(Boolean).join(' / ');
+  };
   const selected = () => {
     header.version();
     return previewSessionId() === props.id;
   };
+  const open = () => actions.previewSession(props.id);
   return (
     <Show when={session()}>
       {(view) => (
         <article
           class="agent-card"
-          classList={{ selected: selected(), child: !!view().parent_id }}
+          classList={{ selected: selected() }}
           data-session={view().id}
+          onClick={(event) => {
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey
+            )
+              return;
+            if (
+              (event.target as Element).closest(
+                'button, a, input, textarea, summary, .scroll-track, [role="button"], [contenteditable="true"]',
+              )
+            )
+              return;
+            const selection = window.getSelection();
+            if (selection && !selection.isCollapsed && event.currentTarget.contains(selection.anchorNode))
+              return;
+            open();
+          }}
         >
-          <Button
-            type="button"
-            class="agent-card-title"
-            aria-current={selected() ? 'true' : undefined}
-            onClick={() => actions.previewSession(view().id)}
-          >
-            <span>{view().parent_id ? view().name || 'Agent' : view().title || '新会话'}</span>
-            <Show when={view().parent_id}>
-              <span class="agent-role">子代理</span>
-            </Show>
-          </Button>
-          <span class="agent-card-status">{statusLine(view())}</span>
-          <div class="agent-step">
-            <PartStep
-              part={view().current_step ?? undefined}
-              streaming={!!view().active_message_id}
-              directory={projectRegistry.get(view().project_id)?.directory}
-            />
+          <div class="agent-card-heading">
+            <Button
+              type="button"
+              class="agent-card-title"
+              aria-current={selected() ? 'true' : undefined}
+              onClick={open}
+            >
+              <span title={name()}>{name()}</span>
+            </Button>
+            <span class="agent-card-status" data-status={agentStatus(view())} title={statusLine(view())}>
+              {phaseLabel(view())}
+            </span>
           </div>
-          <span class="agent-meta">
+          <div class="agent-card-context" title={context()}>
+            {context()}
+          </div>
+          <ResourceHost.Provider
+            value={(target) => {
+              const preview = actions.previewSession(view().id);
+              if (preview) inspect(preview.workspace, target);
+            }}
+          >
+            <ScrollArea class="agent-step">
+              <Show when={view().current_step} fallback={<span class="agent-empty">暂无输出</span>}>
+                <PartStep
+                  part={view().current_step ?? undefined}
+                  live={!!view().active_message_id}
+                  directory={projectRegistry.get(view().project_id)?.directory}
+                />
+              </Show>
+            </ScrollArea>
+          </ResourceHost.Provider>
+          <span class="agent-card-meta">
             <Show when={view().model}>
-              <span>{view().model}</span>
+              <span class="agent-card-model" title={view().model}>
+                {view().model.split('/').at(-1)}
+              </span>
+            </Show>
+            <Show when={outcomeLabel(view())}>
+              <span classList={{ 'agent-card-error': view().last_result?.kind === 'failed' }}>
+                {outcomeLabel(view())}
+              </span>
             </Show>
             <Show when={view().queued}>
               <span>队列 {view().queued}</span>
