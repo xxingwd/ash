@@ -67,7 +67,31 @@ export type SummaryProgress =
   | { kind: 'finished'; text: string; covered_through: string; elapsed_seconds: number }
   | { kind: 'failed'; elapsed_seconds: number; error: string }
   | { kind: 'cancelled'; elapsed_seconds: number };
+export type InstructionFile = { path: string; body: string };
+export type CatalogEntry = { name: string; description: string };
+export type SkillEntry = { name: string; description: string; tools: Array<string> };
+export type ActiveSkill = { name: string; source: string | null; body: string; tools: Array<string> };
+export type McpServerListing = {
+  name: string;
+  description: string;
+  instructions: string;
+  tools: Array<CatalogEntry>;
+};
+export type AgentSummary = {
+  session_id: string;
+  parent_id: string | null;
+  name: string;
+  running: boolean;
+  queued: number;
+};
+export type ContextUpdate =
+  | { kind: 'instructions'; files: Array<InstructionFile> }
+  | { kind: 'skill_catalog'; entries: Array<SkillEntry> }
+  | { kind: 'active_skill'; skill: ActiveSkill | null }
+  | { kind: 'mcp_catalog'; servers: Array<McpServerListing> }
+  | { kind: 'agents'; agents: Array<AgentSummary> };
 export type PartBody =
+  | { kind: 'context'; update: ContextUpdate }
   | { kind: 'text'; text: string }
   | { kind: 'image'; media_type: string; data: string; alt: string | null }
   | { kind: 'reasoning'; text: string; elapsed_seconds: number }
@@ -76,6 +100,20 @@ export type PartBody =
 export type Part = { id: string; body: PartBody };
 export type Role = 'user' | 'assistant' | 'system';
 export type MessageKind = 'normal' | 'compaction';
+export type FileChangeStatus = 'added' | 'deleted' | 'modified';
+export type FileChangeStats =
+  | { kind: 'lines'; added: number; deleted: number }
+  | { kind: 'binary' }
+  | { kind: 'oversized' }
+  | { kind: 'unavailable' };
+export type FileChange = {
+  path: string;
+  previous_path?: string;
+  status: FileChangeStatus;
+  stats: FileChangeStats;
+};
+export type FileChanges = { added: number; deleted: number; total: number; files: Array<FileChange> };
+export type FileChangePatch = { patch: string | null };
 export type Message = {
   id: string;
   session_id: string;
@@ -90,6 +128,7 @@ export type Message = {
   reply_to: MessageRef | null;
   source: MessageRef | null;
   created_at: string;
+  changes?: FileChanges;
 };
 export type Snapshot = {
   scope: Scope;

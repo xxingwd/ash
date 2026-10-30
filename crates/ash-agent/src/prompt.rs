@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use ash_core::escape_xml;
 use chrono::Local;
 
 pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");
@@ -8,65 +9,33 @@ pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");
 pub struct PromptContext {
     environment: String,
     working_dir: std::path::PathBuf,
-    global_dir: Option<std::path::PathBuf>,
-    global: Option<crate::agents::AgentsFile>,
-    local: Option<crate::agents::AgentsFile>,
 }
 
 impl PromptContext {
     pub fn load(working_dir: &Path) -> Result<Self, ash_core::AshError> {
-        Self::load_from(working_dir, ash_core::user_agents_dir().as_deref())
-    }
-
-    pub(crate) fn load_from(
-        working_dir: &Path,
-        global_dir: Option<&Path>,
-    ) -> Result<Self, ash_core::AshError> {
         let working_dir = std::fs::canonicalize(working_dir).map_err(|error| {
             ash_core::AshError::Config(format!(
                 "cannot resolve working directory {}: {error}",
                 working_dir.display()
             ))
         })?;
-        let global = read_agents(global_dir)?;
-        let local = read_agents(Some(&working_dir))?.filter(|instruction| {
-            global
-                .as_ref()
-                .is_none_or(|global| global.path != instruction.path)
-        });
         Ok(Self {
             environment: environment_context(&working_dir),
             working_dir,
-            global_dir: global_dir.map(Path::to_path_buf),
-            global,
-            local,
         })
     }
 
     pub(crate) fn reload(&self) -> Result<Self, ash_core::AshError> {
-        Self::load_from(&self.working_dir, self.global_dir.as_deref())
+        Self::load(&self.working_dir)
+    }
+
+    pub fn working_directory(&self) -> &Path {
+        &self.working_dir
     }
 
     pub(crate) fn environment(&self) -> &str {
         &self.environment
     }
-
-    pub(crate) fn instructions(&self) -> impl Iterator<Item = String> + '_ {
-        self.global
-            .iter()
-            .chain(&self.local)
-            .map(crate::agents::AgentsFile::render)
-    }
-}
-
-fn read_agents(
-    directory: Option<&Path>,
-) -> Result<Option<crate::agents::AgentsFile>, ash_core::AshError> {
-    directory
-        .map(crate::agents::read)
-        .transpose()
-        .map(Option::flatten)
-        .map_err(Into::into)
 }
 
 fn environment_context(working_dir: &Path) -> String {
@@ -87,17 +56,32 @@ fn environment_context(working_dir: &Path) -> String {
     )
 }
 
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Skill;
+
+    async fn instructions(context: &PromptContext, global: Option<&Path>) -> Vec<String> {
+        use ash_core::Extension;
+        let cancellation = ash_core::CancellationToken::new();
+        let output = crate::Instructions::new(global.map(Path::to_path_buf))
+            .prepare(&ash_core::PrepareContext {
+                session_id: ash_core::SessionId::new(),
+                message_id: ash_core::MessageId::new(),
+                working_directory: context.working_directory(),
+                cancellation: &cancellation,
+                boundary: ash_core::PrepareBoundary::Start,
+            })
+            .await
+            .unwrap();
+        match output {
+            ash_core::PrepareOutput::Instructions { files } => files
+                .iter()
+                .map(|file| format!("Instructions from {}:\n{}", file.path, file.body))
+                .collect(),
+            _ => panic!("expected instructions"),
+        }
+    }
 
     fn skill(path: &Path, name: &str, instructions: &str) -> Skill {
         Skill {
@@ -109,20 +93,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn loads_bounded_working_directory_rules() {
+    #[tokio::test]
+    async fn loads_bounded_working_directory_rules() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("AGENTS.md"), "你".repeat(30_000)).unwrap();
-        let instructions = PromptContext::load_from(directory.path(), None)
-            .unwrap()
-            .instructions()
-            .collect::<Vec<_>>();
+        let context = PromptContext::load(directory.path()).unwrap();
+        let instructions = instructions(&context, None).await;
         assert_eq!(instructions.len(), 1);
         assert!(instructions[0].contains("truncated at 64 KiB"));
     }
 
-    #[test]
-    fn loads_global_then_only_the_working_directory() {
+    #[tokio::test]
+    async fn loads_global_then_only_the_working_directory() {
         let root = tempfile::tempdir().unwrap();
         let global = root.path().join("global");
         let project = root.path().join("project");
@@ -135,8 +117,8 @@ mod tests {
         std::fs::write(nested.join("AGENTS.md"), "current rules").unwrap();
         std::fs::write(nested.join("deeper/AGENTS.md"), "deeper rules").unwrap();
 
-        let context = PromptContext::load_from(&nested, Some(&global)).unwrap();
-        let instructions = context.instructions().collect::<Vec<_>>();
+        let context = PromptContext::load(&nested).unwrap();
+        let instructions = instructions(&context, Some(&global)).await;
         assert_eq!(instructions.len(), 2);
         assert!(instructions[0].starts_with(&format!(
             "Instructions from {}:",
@@ -154,19 +136,19 @@ mod tests {
         assert!(!combined.contains("deeper rules"));
     }
 
-    #[test]
-    fn skips_global_instructions_when_the_user_directory_is_absent() {
+    #[tokio::test]
+    async fn skips_global_instructions_when_the_user_directory_is_absent() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("AGENTS.md"), "cwd rules").unwrap();
-        let context = PromptContext::load_from(directory.path(), None).unwrap();
-        let instructions = context.instructions().collect::<Vec<_>>();
+        let context = PromptContext::load(directory.path()).unwrap();
+        let instructions = instructions(&context, None).await;
         assert_eq!(instructions.len(), 1);
         assert!(instructions[0].contains("cwd rules"));
         assert!(instructions[0].starts_with("Instructions from "));
     }
 
-    #[test]
-    fn builds_environment_agents_and_skills_context() {
+    #[tokio::test]
+    async fn builds_environment_agents_and_skills_context() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let nested = project.join("nested");
@@ -186,13 +168,41 @@ mod tests {
                 Some(BASE_INSTRUCTIONS.into()),
             ))
             .unwrap()
-            .with_prompt_context(
-                PromptContext::load_from(&nested, Some(&root.path().join("global"))).unwrap(),
-            );
-        let prompt = crate::install_skills(agent, vec![skill.clone()], Some(&skill))
-            .unwrap()
-            .system_prompt()
+            .with_prompt_context(PromptContext::load(&nested).unwrap())
+            .with_extensions(vec![std::sync::Arc::new(crate::Instructions::new(Some(
+                root.path().join("global"),
+            )))]);
+        let ash_core::PrepareOutput::Skills {
+            catalog,
+            active,
+            tools,
+        } = Skill::prepare(vec![skill.clone()], Some(&skill.name)).unwrap()
+        else {
+            panic!("expected skill contribution")
+        };
+        let updates = [
+            ash_core::ContextUpdate::SkillCatalog { entries: catalog },
+            ash_core::ContextUpdate::ActiveSkill { skill: active },
+        ];
+        let context = ash_core::EffectiveContext::from_iter(&updates);
+        let mut capabilities = crate::capabilities::Capabilities::new(&agent);
+        capabilities
+            .refresh(
+                &agent,
+                vec![(ash_core::ExtensionKind::Skills, tools.unwrap())],
+                &context,
+            )
             .unwrap();
+        let prompt = format!(
+            "{}\n{}\n{}",
+            agent.prompt_with_tools(capabilities.tools()).unwrap(),
+            crate::extension::test_context(&agent).await.unwrap(),
+            context
+                .iter()
+                .map(|update| update.model_input().text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
 
         assert!(prompt.contains("<environment_context>"));
         assert!(prompt.contains("The current directory is the path in <cwd>."));
@@ -203,13 +213,13 @@ mod tests {
         assert!(!prompt.contains("ignored override"));
         assert!(!prompt.contains("Use the `skill` tool to load a skill"));
         assert!(prompt.contains("`review`: review description"));
-        assert!(!prompt.contains(".agents/skills/review/SKILL.md"));
+        assert!(prompt.contains(".agents/skills/review/SKILL.md"));
         assert!(prompt.contains("## Active skill: review"));
         assert!(prompt.contains("review carefully"));
     }
 
-    #[test]
-    fn composes_role_tools_and_working_directory_rules_in_order() {
+    #[tokio::test]
+    async fn composes_role_tools_and_working_directory_rules_in_order() {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("nested");
         std::fs::create_dir(root.path().join(".git")).unwrap();
@@ -227,12 +237,17 @@ mod tests {
                 Some("explicit rules".into()),
             ))
             .unwrap()
-            .with_prompt_context(
-                PromptContext::load_from(&nested, Some(&root.path().join("global"))).unwrap(),
-            )
+            .with_prompt_context(PromptContext::load(&nested).unwrap())
+            .with_extensions(vec![std::sync::Arc::new(crate::Instructions::new(Some(
+                root.path().join("global"),
+            )))])
             .installing_tools([ash_core::with_tool_instructions(tool, "tool rules")])
             .unwrap();
-        let prompt = agent.system_prompt().unwrap();
+        let prompt = format!(
+            "{}\n{}",
+            agent.system_prompt().unwrap(),
+            crate::extension::test_context(&agent).await.unwrap()
+        );
         let positions = [
             "explicit rules",
             "role rules",
@@ -244,6 +259,10 @@ mod tests {
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!prompt.contains("root rules"));
         assert!(prompt.contains(&nested.to_string_lossy().to_string()));
-        assert_eq!(agent.clone().system_prompt(), Some(prompt));
+        assert!(!agent
+            .clone()
+            .system_prompt()
+            .unwrap()
+            .contains("nested rules"));
     }
 }

@@ -23,8 +23,6 @@ Preparing 已带完整原始 input_text，之前前端将其一律映射为 {}�
 - Running、Finished 继续使用结构化 input；DTO 如实标注为 Json，非对象值不会当作参数对象访问。
 - 工具展示适配统一提供 inputText；删除可选原文的格式化回退函数，以及未完成调用的虚构成功结果。
   详情文本按需生成，未展开的结构化参数不提前格式化。
-- 输入区统一由同一个详情组件渲染，不在完成时从独立输入分支切换到结果列表。
-  无打开目标、详情继续展开时，只追加输出，保留输入节点、复制按钮焦点和未变化参数文本的选区。
 - 同一 Part 的工具卡片、焦点和手动展开状态保持连续；完成时允许现有的保状态节点移动。
 
 这修复参数收齐后的展示，不提供模型生成参数过程中的实时流，也不改变执行边界的 JSON 校验。
@@ -63,8 +61,7 @@ ResponseAccumulator::apply(event, route) 同步处理事件，不发送消息；
 新增回归覆盖：
 
 - Preparing 的合法、畸形、空和非对象 JSON，原始详情与缓存；Running/Finished 非对象输入及无结果语义。
-- 真实前端组件 Preparing → Running → Finished 的卡片身份、焦点、展开状态与复制；
-  完成时输入区与复制按钮不重建，未变化文本的选区保持。
+- 真实前端组件 Preparing → Running → Finished 的卡片身份、焦点、展开状态与复制。
   浏览器使用模拟 RPC 驱动当前协议，覆盖 1440px / 375px、亮 / 暗主题，不写用户配置。
 - 同步内容转换、文字/思考合并、Provider route 和用量单调性。
 - 混合工具与非工具 Part 的批间屏障、并发、顺序、身份及跨批取消收尾。
@@ -74,12 +71,24 @@ ResponseAccumulator::apply(event, route) 同步处理事件，不发送消息；
 - cargo test --workspace --locked（包含 Agent 67 项与 Web 20 项，原有忽略测试保持忽略）。
 - cargo clippy -p ash-agent -p ash-web --all-targets --locked -- -D warnings。
 - cargo fmt --all -- --check。
-- npm --prefix web test。
+- npm --prefix web test：153 个测试。
 - npm --prefix web run typecheck、build、format:check。
 - npm --prefix web run test:tool-input：四组视口/主题浏览器回归。
+
 - npm --prefix web run test:tools：工具预览、文件/行号/diff/网页交互、复制、键盘、稳定分组、主题与窄屏回归。
 
 Grep 标题遵循 docs/web-tools.md 的专项约定，保留 pattern、path、include。
 修正了与该约定和现有单测冲突的浏览器断言，并继续验证展开输入中保留完整 include 参数；未修改生产标题逻辑。
 
 未运行性能基准；不据此推断吞吐、内存或真实 Provider 的时序收益。
+
+## 与 Context 架构整合
+
+上述 web 重构已整合进 extensions-context。Runner 借用模型客户端，同时继续持有显式 State；
+工具批使用同一候选 Capabilities，Context 和工具效果通过 ValidatedTransition 校验，存储确认后才
+替换当前状态。压缩先对候选上下文准备并检查后续请求，确认成功后复用已准备请求。
+
+Runtime 的 current_step 从临时尾部和已确认 Parts 派生，跳过 Context；Context 仍通过同一条
+Message upsert 展示在可折叠过程区。初始化的 Context 提交有真实修订通知，不能当作模型 token 推送。
+ToolProgress.input 的 Json 类型和原文展示保持 web 的定义，协作等待识别使用 send_message /
+create_agent 的 sync 模式及 cancel_request；旧 wait_agent 不再使用。

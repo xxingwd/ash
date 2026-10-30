@@ -128,6 +128,13 @@ export function ScrollArea(
         ref={track}
         hidden={!metrics().overflow}
         aria-hidden="true"
+        onWheel={(event) => {
+          // The overlay is a sibling of the native scrollport, so forward its wheel input.
+          const before = viewport.scrollTop;
+          const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1;
+          viewport.scrollTop += event.deltaY * unit;
+          if (viewport.scrollTop !== before) event.preventDefault();
+        }}
         onPointerDown={(event) => {
           if (event.button !== 0 || drag) return;
           event.preventDefault();

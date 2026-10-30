@@ -150,6 +150,22 @@ impl McpManager {
     /// Returns `AshError` when the server process cannot be started or the
     /// handshake fails.
     pub async fn connect(&mut self, config: McpServerConfig) -> Result<(), ash_core::AshError> {
+        self.connect_at(config, None).await
+    }
+
+    pub async fn connect_in(
+        &mut self,
+        config: McpServerConfig,
+        directory: &std::path::Path,
+    ) -> Result<(), ash_core::AshError> {
+        self.connect_at(config, Some(directory)).await
+    }
+
+    async fn connect_at(
+        &mut self,
+        config: McpServerConfig,
+        directory: Option<&std::path::Path>,
+    ) -> Result<(), ash_core::AshError> {
         validate_name(&config.name, "server")?;
         if self
             .connections
@@ -162,7 +178,10 @@ impl McpManager {
             )));
         }
         let mut cmd = tokio::process::Command::new(&config.command);
-        cmd.args(&config.args);
+        cmd.args(&config.args).kill_on_drop(true);
+        if let Some(directory) = directory {
+            cmd.current_dir(directory);
+        }
 
         if let Some(env) = &config.env {
             cmd.envs(env);
@@ -180,6 +199,39 @@ impl McpManager {
         Ok(())
     }
 
+    pub fn catalog(&self) -> Vec<ash_core::McpServerListing> {
+        self.connections
+            .iter()
+            .map(|(config, connection)| {
+                let info = connection.peer.peer_info();
+                ash_core::McpServerListing {
+                    name: config.name.clone(),
+                    description: info
+                        .as_ref()
+                        .and_then(|info| info.server_info.as_ref())
+                        .map(|info| info.name.clone())
+                        .unwrap_or_default(),
+                    instructions: info
+                        .and_then(|info| info.instructions.clone())
+                        .unwrap_or_default(),
+                    tools: connection
+                        .tools
+                        .iter()
+                        .map(|(name, tool)| ash_core::CatalogEntry {
+                            name: name.clone(),
+                            description: tool
+                                .description
+                                .as_deref()
+                                .unwrap_or_default()
+                                .chars()
+                                .take(200)
+                                .collect(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
     pub async fn discover_tools(&self) -> Vec<Arc<dyn Tool>> {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
 

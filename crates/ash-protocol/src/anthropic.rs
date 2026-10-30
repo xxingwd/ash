@@ -28,6 +28,11 @@ fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
 
 pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut messages = Vec::new();
+    for value in req.context.baseline().into_iter().flatten() {
+        messages.push(
+            json!({"role": "user", "content": anthropic_blocks(&value.baseline_input().content)}),
+        );
+    }
     if let Some(summary) = req.context.summary() {
         messages.push(json!({
             "role": "assistant",
@@ -93,6 +98,14 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
     let mut assistant = Vec::new();
     for item in items {
         match item.as_ref() {
+            Item::Context(update) => {
+                if !assistant.is_empty() {
+                    messages.push(
+                        json!({"role":"assistant", "content":std::mem::take(&mut assistant)}),
+                    );
+                }
+                messages.push(json!({"role":"user", "content":anthropic_blocks(&update.model_input().content)}));
+            }
             Item::Text(text) => assistant.push(json!({"type": "text", "text": text})),
             Item::Continuation(data)
                 if data.protocol == CONTINUATION_PROTOCOL && data.model == model =>
@@ -283,6 +296,7 @@ impl AnthropicDecoder {
                 ));
             }
             items.push(ModelEvent::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: CONTINUATION_PROTOCOL.into(),
                 model: self.model.clone(),
                 data,
@@ -384,6 +398,7 @@ mod tests {
         assert_eq!(
             events,
             vec![ModelEvent::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "claude".into(),
                 data: json!({"type": "thinking", "thinking": "checking", "signature": "signed-payload"}),
@@ -596,11 +611,13 @@ mod tests {
                 elapsed_seconds: 2,
             },
             Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: thinking.clone(),
             }),
             Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: redacted.clone(),

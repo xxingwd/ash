@@ -2169,6 +2169,85 @@ html[data-keyboard] .composer {
   margin: 0 6px;
   color: var(--line-strong);
 }
+.file-changes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--quiet);
+  font-size: 0.75rem;
+}
+.file-changes-summary,
+.file-change-row,
+.file-changes-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.file-change-row,
+.file-changes-more {
+  cursor: pointer;
+}
+.file-change-row:focus-visible,
+.file-changes-more:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: 2px;
+}
+.file-changes-title,
+.file-change-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-changes-counts,
+.file-change-lines {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 6px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.file-changes-added {
+  color: var(--diff-added);
+}
+.file-changes-removed {
+  color: var(--diff-removed);
+}
+.file-change-lines.note {
+  color: var(--quiet);
+}
+.file-change-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.file-change-diff {
+  min-width: 0;
+  overflow: hidden;
+  font: 0.75rem/1.8 var(--font-code);
+}
+.file-change-empty {
+  margin: 0;
+  color: var(--quiet);
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .file-change-row,
+  .file-changes-more {
+    min-height: 44px;
+  }
+}
 .message-result.message-error {
   color: var(--danger);
   overflow-wrap: anywhere;

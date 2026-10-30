@@ -1,17 +1,55 @@
 use crate::{
     app::request,
-    runtime::{AgentWait, Command, Queued, Reply, Reservation, Runtime},
+    runtime::{Command, Queued, Reply, RequestWait, Reservation, Runtime, WaitKind},
     storage::Result,
     Session,
 };
 use ash_core::{
-    AppError, AshError, Input, MessageId, ReceivedInput, SessionId, Tool, ToolContext, ToolError,
-    ToolOutput, ToolTimeout,
+    AppError, AshError, Input, MessageId, MessageRef, ReceivedInput, ReplyMode, SessionId, Tool,
+    ToolContext, ToolError, ToolOutput, ToolTimeout,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
+
+pub(crate) struct Collaboration {
+    sender: mpsc::WeakSender<Queued>,
+    bytes: Arc<Semaphore>,
+    tools: Vec<Arc<dyn Tool>>,
+}
+impl Collaboration {
+    pub fn new(sender: mpsc::WeakSender<Queued>, bytes: Arc<Semaphore>, session: &Session) -> Self {
+        Self {
+            tools: tools(sender.clone(), bytes.clone(), session),
+            sender,
+            bytes,
+        }
+    }
+}
+#[async_trait::async_trait]
+impl ash_core::Extension for Collaboration {
+    fn kind(&self) -> ash_core::ExtensionKind {
+        ash_core::ExtensionKind::Collaboration
+    }
+    async fn prepare(
+        &self,
+        context: &ash_core::PrepareContext<'_>,
+    ) -> Result<ash_core::PrepareOutput> {
+        let sender = self.sender.upgrade().ok_or(AppError::StorageUnavailable)?;
+        let agents = request(&sender, &self.bytes, 0, |reply| Command::AgentOverview {
+            session_id: context.session_id,
+            message_id: context.message_id,
+            reply,
+        })
+        .await?;
+        Ok(ash_core::PrepareOutput::Collaboration {
+            agents,
+            tools: matches!(context.boundary, ash_core::PrepareBoundary::Start)
+                .then(|| self.tools.clone()),
+        })
+    }
+}
 
 pub(crate) fn tools(
     sender: mpsc::WeakSender<Queued>,
@@ -19,18 +57,20 @@ pub(crate) fn tools(
     session: &Session,
 ) -> Vec<Arc<dyn Tool>> {
     [
-        "agent",
-        "message",
+        "create_agent",
+        "send_message",
+        "cancel_request",
         "agent_status",
         "remove_agent",
-        "wait_agent",
     ]
     .into_iter()
-    .filter(|name| session.parent_id.is_none() || matches!(*name, "message" | "agent_status"))
+    .filter(|name| {
+        session.parent_id.is_none()
+            || matches!(*name, "send_message" | "cancel_request" | "agent_status")
+    })
     .map(|name| {
         Arc::new(AgentTool {
             name,
-            instructions: (name == "agent_status").then(|| format!("Your session_id is {}. Parent session_id: {}. Use message with a session_id to report results explicitly; Execution completion does not send a reply. Root agents can delegate with agent using profile default, explore or review. wait_agent requires explicit child session_ids.", session.id, session.parent_id.map_or_else(|| "none (root)".into(), |id| id.to_string()))),
             sender: sender.clone(),
             bytes: bytes.clone(),
         }) as Arc<dyn Tool>
@@ -39,7 +79,6 @@ pub(crate) fn tools(
 }
 struct AgentTool {
     name: &'static str,
-    instructions: Option<String>,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
 }
@@ -48,16 +87,13 @@ impl Tool for AgentTool {
     fn name(&self) -> &str {
         self.name
     }
-    fn instructions(&self) -> Option<&str> {
-        self.instructions.as_deref()
-    }
     fn description(&self) -> &str {
         match self.name {
-            "agent" => "Create a direct child agent using the current default model in the same project and enqueue its initial message. Only the root agent can create children.",
-            "message" => "Enqueue a message for your parent or direct child using its session_id. Messages are durable and may arrive while the receiver is running.",
-            "agent_status" => "Read the current state of yourself, your parent and your direct children.",
-            "remove_agent" => "Stop a direct child, wait for its active work to end, and permanently delete its session and history. Delivered messages in other sessions remain available.",
-            _ => "Wait for selected direct children to finish, then stop their scheduling and receive their pending replies in this tool result. Does not consume a model or tool concurrency permit.",
+            "create_agent" => "Create a direct child in the same project. Optional message uses send_message semantics. Only roots can create children. Supply session_id and request_id when retrying across calls.",
+            "send_message" => "Enqueue a durable input to your parent or direct child. reply_mode defaults to none (delivery only); sync waits for this request's final result in this tool call (direct children only, independent of queued inputs); async delivers the final result as a later input. Reuse request_id on retry. Sending never interrupts other work.",
+            "cancel_request" => "Cancel only a request you sent, by its input request_id. Withdraw queued input or cancel its exact execution and wait for cleanup. Does not stop the target's other requests or queue.",
+            "agent_status" => "Read current state of yourself, your parent and direct children. IDs and relationships are supplied in agents context.",
+            _ => "Stop a direct child, wait for active work to end, and permanently delete its session and history. Delivered messages elsewhere remain available.",
         }
     }
     fn timeout(&self) -> ToolTimeout {
@@ -67,27 +103,21 @@ impl Tool for AgentTool {
         false
     }
     fn parameters_schema(&self) -> Value {
-        let properties = match self.name {
-            "agent" => {
-                json!({ "message":{ "type":"string"} ,"profile":{ "type":"string"} })
-            }
-            "message" => {
-                json!({ "session_id":{ "type":"string"} ,"message":{ "type":"string"} ,"in_reply_to":{ "type":"string"} })
-            }
-            "remove_agent" => json!({ "session_id":{ "type":"string"} }),
-            "wait_agent" => {
-                json!({ "session_ids":{ "type":"array","items":{ "type":"string"} ,"minItems":1,"maxItems":32} })
-            }
-            _ => json!({}),
+        let mode = json!({"type":"string","enum":["none","sync","async"],"default":"none"});
+        let (properties, required) = match self.name {
+            "create_agent" => (
+                json!({"session_id":{"type":"string"},"request_id":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"},"model":{"type":"string"},"reply_mode":mode}),
+                vec![],
+            ),
+            "send_message" => (
+                json!({"session_id":{"type":"string"},"request_id":{"type":"string"},"message":{"type":"string"},"in_reply_to":{"type":"string"},"reply_mode":mode}),
+                vec!["session_id", "message"],
+            ),
+            "cancel_request" => (json!({"request_id":{"type":"string"}}), vec!["request_id"]),
+            "remove_agent" => (json!({"session_id":{"type":"string"}}), vec!["session_id"]),
+            _ => (json!({}), vec![]),
         };
-        let required = match self.name {
-            "agent" => vec!["message"],
-            "message" => vec!["session_id", "message"],
-            "remove_agent" => vec!["session_id"],
-            "wait_agent" => vec!["session_ids"],
-            _ => vec![],
-        };
-        json!({ "type":"object","properties":properties,"required":required,"additionalProperties":false})
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
     }
     async fn execute(
         &self,
@@ -113,16 +143,24 @@ impl Tool for AgentTool {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spawn {
-    message: String,
+struct CreateAgent {
+    session_id: Option<SessionId>,
+    request_id: Option<MessageId>,
+    message: Option<String>,
     profile: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    reply_mode: ReplyMode,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendMessage {
     session_id: SessionId,
+    request_id: Option<MessageId>,
     message: String,
     in_reply_to: Option<MessageId>,
+    #[serde(default)]
+    reply_mode: ReplyMode,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,13 +169,56 @@ struct Target {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Wait {
-    session_ids: Vec<SessionId>,
+struct CancelRequest {
+    request_id: MessageId,
+}
+enum Submitted {
+    Request(crate::storage::AgentRequest),
+    Empty(SessionId),
 }
 fn args<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|e| AshError::Config(e.to_string()))
 }
+fn source(context: &ToolContext) -> MessageRef {
+    MessageRef {
+        session_id: context.session_id,
+        message_id: context.message_id,
+        part_id: Some(context.part_id),
+    }
+}
+fn request_id(context: &ToolContext) -> MessageId {
+    MessageId::from(uuid::Uuid::from(context.part_id))
+}
 impl Runtime {
+    pub(crate) async fn agent_overview(
+        &self,
+        source: SessionId,
+        message_id: MessageId,
+    ) -> Result<Vec<ash_core::AgentSummary>> {
+        let active = self.active.get(&source).ok_or(AppError::Conflict)?;
+        if active.message.id != message_id {
+            return Err(AppError::Conflict.into());
+        }
+        let sessions = self
+            .store
+            .sessions(None, Some(active.session.root_id))
+            .await?;
+        let mut summaries = Vec::new();
+        for session in sessions.into_iter().filter(|session| {
+            session.id == source
+                || session.parent_id == Some(source)
+                || active.session.parent_id == Some(session.id)
+        }) {
+            summaries.push(ash_core::AgentSummary {
+                session_id: session.id,
+                parent_id: session.parent_id,
+                name: session.name,
+                running: self.active.contains_key(&session.id),
+                queued: self.store.queued_count(session.id).await?,
+            });
+        }
+        Ok(summaries)
+    }
     pub(crate) fn validate_context(&self, context: &ToolContext) -> Result<()> {
         let active = self
             .active
@@ -202,37 +283,29 @@ impl Runtime {
             }
             return;
         }
-        if name == "wait_agent" {
+        if name == "cancel_request" {
             let result = async {
-                let request: Wait = args(value)?;
-                let mut targets = request.session_ids;
-                targets.sort();
-                targets.dedup();
-                if targets.is_empty() || targets.len() > 32 {
-                    return Err(AppError::PayloadTooLarge.into());
+                let input: CancelRequest = args(value)?;
+                let request = self.store.agent_request(input.request_id).await?;
+                if request.source.session_id != context.session_id {
+                    return Err(AppError::Forbidden.into());
                 }
-                for target in &targets {
-                    let session = self.store.session(*target).await?;
-                    if session.parent_id != Some(context.session_id) {
-                        return Err(AppError::Forbidden.into());
-                    }
-                    if self.active.len() >= 32
-                        && !self.active.contains_key(target)
-                        && self.store.queued_count(*target).await? > 0
-                    {
-                        return Err(AppError::Overloaded.into());
-                    }
-                }
-                Ok(targets)
+                self.cancel_request(input.request_id).await
             }
             .await;
+            self.respond_request(context, result, WaitKind::Cancel, reply)
+                .await;
+            return;
+        }
+        if matches!(name, "create_agent" | "send_message") {
+            let result = self.submit_request(&context, name, value).await;
             match result {
-                Ok(targets) => {
-                    self.waits.push(AgentWait {
-                        context: context.clone(),
-                        targets,
-                        reply,
-                    });
+                Ok(Submitted::Request(request)) => {
+                    self.respond_request(context, Ok(request), WaitKind::Reply, reply)
+                        .await
+                }
+                Ok(Submitted::Empty(id)) => {
+                    let _ = reply.send(Ok(json!({"session_id":id}).to_string().into()));
                 }
                 Err(error) => {
                     let _ = reply.send(Err(error));
@@ -240,171 +313,292 @@ impl Runtime {
             }
             return;
         }
-        let result = self.execute_tool(&context, name, value).await;
+        let result = async {
+            let _: std::collections::BTreeMap<String, serde::de::IgnoredAny> = args(value)?;
+            let source = self.store.session(context.session_id).await?;
+            let sessions = self.store.sessions(None, Some(source.root_id)).await?;
+            let mut views = Vec::new();
+            for session in sessions {
+                if session.id == source.id
+                    || session.parent_id == Some(source.id)
+                    || source.parent_id == Some(session.id)
+                {
+                    views.push(self.view(session.id).await?);
+                }
+            }
+            Ok(serde_json::to_string(&views)
+                .map_err(|e| AshError::Config(e.to_string()))?
+                .into())
+        }
+        .await;
         let _ = reply.send(result);
     }
-    async fn execute_tool(
+    async fn respond_request(
+        &mut self,
+        context: ToolContext,
+        result: Result<crate::storage::AgentRequest>,
+        kind: WaitKind,
+        reply: Reply<ToolOutput>,
+    ) {
+        match result {
+            Ok(request)
+                if (kind == WaitKind::Cancel || request.mode == ReplyMode::Sync)
+                    && request.result.is_none() =>
+            {
+                self.waits.push(RequestWait {
+                    context,
+                    request_id: request.id,
+                    kind,
+                    reply,
+                });
+            }
+            Ok(request) => {
+                let result = if kind == WaitKind::Reply && request.mode == ReplyMode::Sync {
+                    self.reserve_sync_result(&context, &request).await
+                } else {
+                    Ok(request_output(&request))
+                };
+                let _ = reply.send(result);
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+    fn check_sync_capacity(&self, context: &ToolContext, mode: ReplyMode) -> Result<()> {
+        if mode == ReplyMode::Sync {
+            let owners = self
+                .waits
+                .iter()
+                .filter(|wait| wait.kind == WaitKind::Reply)
+                .map(|wait| wait.context.session_id)
+                .collect::<std::collections::HashSet<_>>();
+            if !owners.contains(&context.session_id) && owners.len() >= 32 {
+                return Err(AppError::Overloaded.into());
+            }
+        }
+        Ok(())
+    }
+    async fn submit_request(
         &mut self,
         context: &ToolContext,
         name: &str,
         value: Value,
-    ) -> Result<ToolOutput> {
-        let source = self.store.session(context.session_id).await?;
+    ) -> Result<Submitted> {
         match name {
-            "agent" => {
-                let request: Spawn = args(value)?;
-                if source.parent_id.is_some() {
-                    return Err(AppError::Forbidden.into());
-                }
-                if request.message.trim().is_empty() {
-                    return Err(AshError::Config("message must not be empty".into()));
-                }
-                if self.store.sessions(None, Some(source.id)).await?.len() >= 200 {
-                    return Err(AppError::Overloaded.into());
-                }
-                let id = SessionId::new();
-                self.create_session(
-                    id,
-                    source.project_id,
-                    Some(source.id),
-                    request.profile,
-                    None,
-                )
-                .await?;
-                self.send_input(
-                    id,
-                    MessageId::new(),
-                    Input::from(request.message),
-                    None,
-                    Some(context.clone()),
-                    None,
-                )
-                .await?;
-                Ok(json!({ "session_id":id}).to_string().into())
-            }
-            "message" => {
-                let request: SendMessage = args(value)?;
-                self.send_input(
-                    request.session_id,
-                    MessageId::new(),
-                    request.message.into(),
-                    request.in_reply_to,
-                    Some(context.clone()),
-                    None,
-                )
-                .await?;
-                Ok(ToolOutput::default())
-            }
-            "agent_status" => {
-                let _: std::collections::BTreeMap<String, serde::de::IgnoredAny> = args(value)?;
-                let sessions = self.store.sessions(None, Some(source.root_id)).await?;
-                let mut views = Vec::new();
-                for session in sessions {
-                    if session.id == source.id
-                        || session.parent_id == Some(source.id)
-                        || source.parent_id == Some(session.id)
-                    {
-                        views.push(self.view(session.id).await?);
-                    }
-                }
-                Ok(serde_json::to_string(&views)
-                    .map_err(|e| AshError::Config(e.to_string()))?
-                    .into())
-            }
-            _ => Err(AshError::Config("unknown collaboration tool".into())),
+            "create_agent" => self.create_agent(context, value).await,
+            _ => self.send_message(context, value).await,
         }
+    }
+    async fn create_agent(&mut self, context: &ToolContext, value: Value) -> Result<Submitted> {
+        let caller = self.store.session(context.session_id).await?;
+        let request: CreateAgent = args(value)?;
+        let spec = json!({"message":request.message,"profile":request.profile,"model":request.model,"reply_mode":request.reply_mode});
+        self.check_sync_capacity(context, request.reply_mode)?;
+        if caller.parent_id.is_some() {
+            return Err(AppError::Forbidden.into());
+        }
+        if request.message.is_none()
+            && (request.request_id.is_some() || request.reply_mode != ReplyMode::None)
+        {
+            return Err(AshError::Config(
+                "request_id and reply_mode require message".into(),
+            ));
+        }
+        if self.store.sessions(None, Some(caller.root_id)).await?.len() >= 200 {
+            return Err(AppError::Overloaded.into());
+        }
+        let id = request
+            .session_id
+            .unwrap_or_else(|| SessionId::from(uuid::Uuid::from(context.part_id)));
+        let session = self
+            .new_session(
+                id,
+                caller.project_id,
+                Some(caller.id),
+                request.profile,
+                request.model,
+            )
+            .await?;
+        let initial = request
+            .message
+            .map(|message| {
+                let input = Input::from(message);
+                input.validate()?;
+                Ok::<_, AshError>((
+                    request.request_id.unwrap_or_else(|| request_id(context)),
+                    input,
+                    None,
+                    request.reply_mode,
+                ))
+            })
+            .transpose()?;
+        let (session, input, fresh) = self
+            .store
+            .create_agent(session, source(context), spec, initial)
+            .await?;
+        let Some(input) = input else {
+            self.publish_session(session.id).await?;
+            // Empty creation has no request to wait for.
+            return Ok(Submitted::Empty(session.id));
+        };
+        self.publish_submission(session, input, fresh).await
+    }
+    async fn send_message(&mut self, context: &ToolContext, value: Value) -> Result<Submitted> {
+        let request: SendMessage = args(value)?;
+        self.check_sync_capacity(context, request.reply_mode)?;
+        let session = self.store.session(request.session_id).await?;
+        self.authorize_message(context, &session).await?;
+        if request.reply_mode == ReplyMode::Sync && session.parent_id != Some(context.session_id) {
+            return Err(AppError::Forbidden.into());
+        }
+        if self.is_stopping(&session) {
+            return Err(AppError::Busy.into());
+        }
+        let input = Input::from(request.message);
+        input.validate()?;
+        let reply_to = if let Some(id) = request.in_reply_to {
+            Some(self.store.message(id).await?.reference(None))
+        } else {
+            None
+        };
+        let id = request.request_id.unwrap_or_else(|| request_id(context));
+        let branch = match self.store.agent_request(id).await {
+            Ok(existing)
+                if existing.source.session_id == context.session_id
+                    && existing.target_session == session.id =>
+            {
+                self.store.message(id).await?.branch_id
+            }
+            Ok(_) => return Err(AppError::Conflict.into()),
+            Err(AshError::App(AppError::NotFound)) => session.selected_branch_id,
+            Err(error) => return Err(error),
+        };
+        let (input, fresh) = self
+            .store
+            .send_agent_request(
+                branch,
+                id,
+                input,
+                source(context),
+                reply_to,
+                request.reply_mode,
+            )
+            .await?;
+        self.publish_submission(session, input, fresh).await
+    }
+    async fn publish_submission(
+        &mut self,
+        session: Session,
+        input: Arc<ash_core::Message>,
+        fresh: bool,
+    ) -> Result<Submitted> {
+        if fresh {
+            self.scheduler.enable(session.id);
+            self.publish(
+                crate::Change::MessageUpsert {
+                    message: input.clone(),
+                },
+                Some(&session),
+            );
+            self.publish_session(session.id).await?;
+        }
+        let request = self.store.agent_request(input.id).await?;
+        Ok(Submitted::Request(request))
+    }
+    async fn cancel_request(&mut self, input: MessageId) -> Result<crate::storage::AgentRequest> {
+        let request = self.store.cancel_agent_request(input).await?;
+        if request.result.is_none() {
+            if let Some(active) = self.active.get(&request.target_session) {
+                if active.message.parent_id == Some(input) {
+                    active.cancellation.cancel();
+                }
+            }
+        } else if let Ok(session) = self.store.session(request.target_session).await {
+            let message = self.store.message(input).await?;
+            self.publish(crate::Change::MessageUpsert { message }, Some(&session));
+            self.publish_session(session.id).await?;
+        }
+        Ok(request)
     }
     pub(crate) async fn settle_waits(&mut self) {
         let waits = std::mem::take(&mut self.waits);
         for wait in waits {
             if wait.reply.is_closed() || self.validate_context(&wait.context).is_err() {
+                if wait.kind == WaitKind::Reply {
+                    let _ = self.cancel_request(wait.request_id).await;
+                }
                 let _ = wait.reply.send(Err(AshError::Cancelled));
                 continue;
             }
-            let busy = wait
-                .targets
-                .iter()
-                .any(|id| self.active.contains_key(id) || self.scheduler.is_enabled(id));
-            if busy {
-                self.waits.push(wait);
-                continue;
+            match self.store.agent_request(wait.request_id).await {
+                Ok(request) if request.result.is_none() => self.waits.push(wait),
+                Ok(request) => {
+                    let result = if wait.kind == WaitKind::Cancel {
+                        Ok(request_output(&request))
+                    } else {
+                        self.reserve_sync_result(&wait.context, &request).await
+                    };
+                    let _ = wait.reply.send(result);
+                }
+                Err(error) => {
+                    let _ = wait.reply.send(Err(error));
+                }
             }
-            let result = self.reserve_replies(&wait).await;
-            let _ = wait.reply.send(result);
         }
     }
-    async fn reserve_replies(&mut self, wait: &AgentWait) -> Result<ToolOutput> {
-        let entries = self
-            .store
-            .wait_inputs(wait.context.session_id, wait.targets.clone())
-            .await?;
-        let mut messages = Vec::new();
-        let mut reservations = Vec::new();
-        for entry in entries {
-            if self.reservations.contains_key(&entry.id) {
+    async fn reserve_sync_result(
+        &mut self,
+        context: &ToolContext,
+        request: &crate::storage::AgentRequest,
+    ) -> Result<ToolOutput> {
+        // Sync returns resume the current tool by exact request identity, not by
+        // dequeueing ordinary input. Waiting for the queue head here could deadlock
+        // the parent behind input that cannot run until this execution finishes.
+        let message = self.store.message(request.notification_id).await?;
+        let mut output = request_output(request);
+        if !message.is_pending() {
+            return Ok(output);
+        }
+        if self.reservations.contains_key(&message.id) {
+            return Err(AppError::Conflict.into());
+        }
+        output.messages.push(ReceivedInput {
+            message_id: message.id,
+            session_id: request.target_session,
+            input: message.input_content(),
+        });
+        self.reservations.insert(
+            message.id,
+            Reservation {
+                owner: context.message_id,
+                part_id: context.part_id,
+                input: message,
+            },
+        );
+        Ok(output)
+    }
+    pub(crate) async fn publish_request_notifications(&mut self) -> Result<()> {
+        let notifications = self.store.request_notifications().await?;
+        let pending = notifications
+            .iter()
+            .map(|(_, message)| message.id)
+            .collect::<std::collections::HashSet<_>>();
+        self.notified.retain(|id| pending.contains(id));
+        for (request, message) in notifications {
+            if !self.notified.insert(message.id) {
                 continue;
             }
-            let source = entry.source.as_ref().ok_or(AppError::Conflict)?;
-            let sender = source.session_id;
-            messages.push(ReceivedInput {
-                message_id: entry.id,
-                session_id: sender,
-                input: entry.input_content(),
-            });
-            reservations.push((
-                entry.id,
-                Reservation {
-                    owner: wait.context.message_id,
-                    part_id: wait.context.part_id,
-                    input: entry,
-                },
-            ));
+            let session = self.store.session(request.source.session_id).await?;
+            self.publish(crate::Change::MessageUpsert { message }, Some(&session));
+            if self.scheduler.can_wake(&session.id) && !self.is_stopping(&session) {
+                self.scheduler.enable(session.id);
+            }
+            self.publish_session(session.id).await?;
         }
-        self.reservations.extend(reservations);
-        Ok(ToolOutput {
-            messages,
-            ..ToolOutput::default()
-        })
+        Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn agent_schema_only_exposes_message_and_profile() {
-        let (sender, _) = mpsc::channel(1);
-        let tool = AgentTool {
-            name: "agent",
-            instructions: None,
-            sender: sender.downgrade(),
-            bytes: Arc::new(Semaphore::new(1)),
-        };
-        insta::assert_json_snapshot!(tool.parameters_schema(), @r#"
-        {
-          "additionalProperties": false,
-          "properties": {
-            "message": {
-              "type": "string"
-            },
-            "profile": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "message"
-          ],
-          "type": "object"
-        }
-        "#);
-    }
-
-    #[test]
-    fn agent_rejects_model_overrides() {
-        assert!(matches!(
-            args::<Spawn>(json!({"message": "work", "model": "p/other"})),
-            Err(AshError::Config(error)) if error.contains("unknown field `model`")
-        ));
-    }
+fn request_output(request: &crate::storage::AgentRequest) -> ToolOutput {
+    json!({"session_id":request.target_session,"request_id":request.id,"execution_id":request.execution_id,"result":request.result}).to_string().into()
 }

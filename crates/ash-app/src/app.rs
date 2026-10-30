@@ -66,7 +66,7 @@ impl App {
     pub fn data_directory(&self) -> &Path {
         &self.config.data_dir
     }
-    async fn call<T>(
+    pub(crate) async fn call<T>(
         &self,
         control: bool,
         weight: usize,
@@ -172,6 +172,14 @@ impl App {
     pub async fn message(&self, id: MessageId) -> Result<Arc<Message>> {
         self.call(false, 0, |reply| Command::Message { id, reply })
             .await
+    }
+    pub async fn file_change_patch(&self, id: MessageId, position: u32) -> Result<Option<String>> {
+        self.call(false, 0, |reply| Command::FileChangePatch {
+            id,
+            position,
+            reply,
+        })
+        .await
     }
     pub async fn send(
         &self,

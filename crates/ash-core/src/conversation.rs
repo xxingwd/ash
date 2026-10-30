@@ -133,6 +133,8 @@ pub struct ToolCall {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Continuation {
+    #[serde(default)]
+    pub tools_hash: Option<String>,
     pub protocol: String,
     pub model: String,
     pub data: serde_json::Value,
@@ -142,6 +144,7 @@ pub struct Continuation {
 #[serde(deny_unknown_fields)]
 pub enum Item {
     Text(String),
+    Context(crate::ContextUpdate),
     Thought { text: String, elapsed_seconds: u64 },
     ToolCall(ToolCall),
     Continuation(Continuation),
@@ -190,6 +193,7 @@ impl Usage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelContext {
     summary: Option<String>,
+    baseline: Option<Vec<crate::ContextUpdate>>,
     history: Vec<(Arc<Input>, Vec<Arc<Item>>)>,
     current: Option<(Arc<Input>, Vec<Arc<Item>>)>,
 }
@@ -210,12 +214,18 @@ impl ModelContext {
         if history_count > self.history.len() {
             return Err(crate::AppError::Conflict.into());
         }
+        let baseline = self.effective_context().into_updates();
         self.history.drain(..history_count);
+        self.reset_baseline(baseline);
         self.summary = Some(summary);
-        self.invalidate_continuations();
         Ok(())
     }
-    fn invalidate_continuations(&mut self) {
+    pub fn retain_continuations(&mut self, tools_hash: &str) {
+        for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
+            items.retain(|item|!matches!(item.as_ref(),Item::Continuation(data) if data.tools_hash.as_deref()!=Some(tools_hash)));
+        }
+    }
+    pub fn invalidate_continuations(&mut self) {
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
             items.retain(|item| !matches!(item.as_ref(), Item::Continuation(_)));
         }
@@ -238,6 +248,39 @@ impl ModelContext {
     pub fn without_current(mut self) -> Self {
         self.current = None;
         self
+    }
+    /// Initial values followed by chronological updates in this window.
+    fn iter_context_updates(&self) -> impl Iterator<Item = &crate::ContextUpdate> {
+        self.baseline.iter().flatten().chain(
+            self.history
+                .iter()
+                .chain(self.current.iter())
+                .flat_map(|(_, items)| items.iter())
+                .filter_map(|item| match item.as_ref() {
+                    Item::Context(update) => Some(update),
+                    _ => None,
+                }),
+        )
+    }
+    pub fn context_updates(&self) -> Vec<crate::ContextUpdate> {
+        self.iter_context_updates().cloned().collect()
+    }
+    pub fn effective_context(&self) -> crate::EffectiveContext {
+        self.iter_context_updates().collect()
+    }
+    pub fn baseline(&self) -> Option<&[crate::ContextUpdate]> {
+        self.baseline.as_deref()
+    }
+    pub fn with_baseline(mut self, values: Vec<crate::ContextUpdate>) -> Self {
+        self.reset_baseline(values);
+        self
+    }
+    /// Start a new window without replaying updates or continuations from the previous one.
+    pub fn reset_baseline(&mut self, values: Vec<crate::ContextUpdate>) {
+        self.baseline = Some(values);
+        for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
+            items.retain(|item| !matches!(item.as_ref(), Item::Context(_) | Item::Continuation(_)));
+        }
     }
     pub fn summary(&self) -> Option<&str> {
         self.summary.as_deref()
@@ -285,7 +328,7 @@ fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
     items
         .iter()
         .filter_map(|item| match item.as_ref() {
-            Item::Continuation(_) => None,
+            Item::Continuation(_) | Item::Context(_) => None,
             Item::ToolCall(call) => {
                 let mut call = call.clone();
                 if let Ok(output) = &mut call.result {
@@ -304,6 +347,72 @@ fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_preserve_the_window_baseline_and_existing_items() {
+        let value = |body: &str| crate::ContextUpdate::Instructions {
+            files: vec![crate::InstructionFile {
+                path: "AGENTS.md".into(),
+                body: body.into(),
+            }],
+        };
+        let initial = value("initial");
+        let changed = value("changed");
+        let mut context = ModelContext::default()
+            .with_baseline(vec![initial.clone()])
+            .with_current(
+                Input::user("input"),
+                vec![Arc::new(Item::Text("answer".into()))],
+            );
+        let before = context.current().unwrap().1[0].clone();
+        context
+            .append_current([Arc::new(Item::Context(changed.clone()))])
+            .unwrap();
+        assert_eq!(context.baseline(), Some(std::slice::from_ref(&initial)));
+        assert!(Arc::ptr_eq(&before, &context.current().unwrap().1[0]));
+        assert_eq!(context.effective_context().into_updates(), vec![changed]);
+    }
+
+    #[test]
+    fn compaction_promotes_latest_values_from_retained_history_and_current_output() {
+        let value = |body: &str| crate::ContextUpdate::Instructions {
+            files: vec![crate::InstructionFile {
+                path: "AGENTS.md".into(),
+                body: body.into(),
+            }],
+        };
+        let mut context = ModelContext::default().with_baseline(vec![value("initial")]);
+        context.push(
+            "covered".into(),
+            vec![Arc::new(Item::Context(value("covered")))],
+        );
+        context.push(
+            "retained".into(),
+            vec![
+                Arc::new(Item::Context(value("retained"))),
+                Arc::new(Item::Text("keep".into())),
+            ],
+        );
+        context = context.with_current(
+            Input::user("current"),
+            vec![
+                Arc::new(Item::Context(value("latest"))),
+                Arc::new(Item::Text("current answer".into())),
+            ],
+        );
+        context.compact(1, "summary".into()).unwrap();
+        assert_eq!(context.baseline(), Some([value("latest")].as_slice()));
+        assert_eq!(context.summary(), Some("summary"));
+        assert_eq!(context.history().len(), 1);
+        assert_eq!(
+            context.history()[0].1.as_slice(),
+            [Arc::new(Item::Text("keep".into()))]
+        );
+        assert_eq!(
+            context.current().unwrap().1,
+            [Arc::new(Item::Text("current answer".into()))]
+        );
+    }
 
     #[test]
     fn title_drops_surrounding_whitespace_but_keeps_internal_newlines() {
@@ -338,6 +447,7 @@ mod tests {
 
     fn continuation() -> Item {
         Item::Continuation(Continuation {
+            tools_hash: None,
             protocol: "test".into(),
             model: "model".into(),
             data: serde_json::json!({"signature":"private-token"}),

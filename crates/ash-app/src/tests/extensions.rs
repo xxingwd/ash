@@ -1,0 +1,574 @@
+use super::*;
+use ash_core::{ContextUpdate, InstructionFile, Item, ModelContext, SummaryProgress};
+use std::path::PathBuf;
+
+#[tokio::test]
+async fn oversized_catalogs_fail_before_context_commit_and_can_be_reduced_for_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = (0..100)
+        .map(|index| format!("budget-{index}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        let directory = dir.path().join(".agents/skills").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: {}\n---\nSkill body",
+                "d".repeat(1024)
+            ),
+        )
+        .unwrap();
+    }
+    let fake = Fake::new(false);
+    let app = open(dir.path(), fake.clone()).await;
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "inspect".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert!(
+        matches!(app.session(id).await.unwrap().last_result, Some(MessageResult::Failed(error)) if error.contains("context catalogs exceed the 64 KiB limit"))
+    );
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    let snapshot = app.read_session(id).await.unwrap();
+    assert!(snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .all(|part| !matches!(part.body, PartBody::Context { .. })));
+
+    app.save_extension_configuration(crate::ExtensionConfiguration {
+        disabled_skills: names.into_iter().collect(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    send(&app, id, MessageId::new(), "retry".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        app.session(id).await.unwrap().last_result,
+        Some(MessageResult::Stopped(StopReason::EndTurn))
+    );
+    app.shutdown().await.unwrap();
+}
+
+struct NestedRules(AtomicUsize);
+impl ModelClient for NestedRules {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let count = self.0.fetch_add(1, Ordering::SeqCst);
+        let (_, items) = request.context.current().unwrap();
+        let calls = items
+            .iter()
+            .filter_map(|item| item.tool_call())
+            .collect::<Vec<_>>();
+        let tool = |name: &str, args: serde_json::Value| ModelEvent::ToolCall {
+            id: ash_core::ToolCallId::new(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+        let events = match count {
+            0 => vec![
+                tool(
+                    "write",
+                    serde_json::json!({"path":"nested/created.txt","content":"once"}),
+                ),
+                tool("bash", serde_json::json!({"command":"touch batch-effect"})),
+            ],
+            1 => {
+                assert_eq!(calls.len(), 2);
+                assert!(calls.iter().all(|call| call.result.is_ok()));
+                assert!(!request.context.context_updates().iter().any(|update|matches!(update,ContextUpdate::Instructions {files} if files.iter().any(|file|file.body=="Nested rule"))));
+                vec![ModelEvent::Text("done".into())]
+            }
+            _ => panic!("nested instructions must not require another model decision"),
+        };
+        Ok(Box::pin(futures::stream::iter(
+            events
+                .into_iter()
+                .chain([ModelEvent::Stop(StopReason::EndTurn)])
+                .map(Ok),
+        )))
+    }
+}
+#[tokio::test]
+async fn nested_rules_do_not_extend_the_working_directory_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("nested")).unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "Root rule").unwrap();
+    std::fs::write(dir.path().join("nested/AGENTS.md"), "Nested rule").unwrap();
+    let model = Arc::new(NestedRules(AtomicUsize::new(0)));
+    let app = open(dir.path(), model.clone()).await;
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "write nested file".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("nested/created.txt")).unwrap(),
+        "once"
+    );
+    assert!(dir.path().join("batch-effect").exists());
+    let snapshot = app.read_session(id).await.unwrap();
+    let changes = snapshot
+        .messages
+        .iter()
+        .find_map(|message| message.changes.as_ref())
+        .unwrap();
+    assert_eq!(changes.total, 1);
+    assert_eq!(changes.files[0].path, "nested/created.txt");
+    assert_eq!(changes.files[0].stats.lines(), Some((1, 0)));
+    let updates = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match &part.body {
+            PartBody::Context {
+                update: ContextUpdate::Instructions { files },
+            } => Some(files),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(updates.is_empty());
+    assert!(snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .any(|part| matches!(part.body, PartBody::ContextBaseline { .. })));
+    app.shutdown().await.unwrap();
+}
+
+struct ChangedRules {
+    calls: AtomicUsize,
+    directory: PathBuf,
+}
+impl ModelClient for ChangedRules {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let count = self.calls.fetch_add(1, Ordering::SeqCst);
+        let (_, items) = request.context.current().unwrap();
+        let calls = items
+            .iter()
+            .filter_map(|item| item.tool_call())
+            .collect::<Vec<_>>();
+        let write = || ModelEvent::ToolCall {
+            id: ash_core::ToolCallId::new(),
+            name: "write".into(),
+            arguments: serde_json::json!({"path":"created.txt","content":"once"}).to_string(),
+        };
+        let events = match count {
+            0 => {
+                std::fs::write(self.directory.join("AGENTS.md"), "Changed cwd rule").unwrap();
+                vec![
+                    write(),
+                    ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command":"touch blocked-effect"})
+                            .to_string(),
+                    },
+                ]
+            }
+            1 => {
+                assert_eq!(calls.len(), 2);
+                assert!(calls.iter().all(|call| call
+                    .result
+                    .as_ref()
+                    .is_err_and(|error| error.contains("Not executed"))));
+                assert!(!self.directory.join("created.txt").exists());
+                assert!(!self.directory.join("blocked-effect").exists());
+                assert!(request.context.context_updates().iter().any(|update| matches!(update, ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Changed cwd rule"))));
+                vec![write()]
+            }
+            2 => {
+                assert!(calls.last().unwrap().result.is_ok());
+                vec![ModelEvent::Text("done".into())]
+            }
+            _ => panic!("stable instructions must not trigger repeated decisions"),
+        };
+        Ok(Box::pin(futures::stream::iter(
+            events
+                .into_iter()
+                .chain([ModelEvent::Stop(StopReason::EndTurn)])
+                .map(Ok),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn changed_cwd_rules_require_a_new_decision_before_any_batch_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "Original cwd rule").unwrap();
+    let model = Arc::new(ChangedRules {
+        calls: AtomicUsize::new(0),
+        directory: dir.path().into(),
+    });
+    let app = open(dir.path(), model.clone()).await;
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "write a file".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("created.txt")).unwrap(),
+        "once"
+    );
+    assert!(!dir.path().join("blocked-effect").exists());
+    let snapshot = app.read_session(id).await.unwrap();
+    let updates = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| {
+            matches!(
+                part.body,
+                PartBody::Context {
+                    update: ContextUpdate::Instructions { .. }
+                }
+            )
+        })
+        .count();
+    assert_eq!(updates, 1);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    let rule = ContextUpdate::Instructions {
+        files: vec![InstructionFile {
+            path: "/past/AGENTS.md".into(),
+            body: "historical rule".into(),
+        }],
+    };
+    let revoke = ContextUpdate::Instructions { files: vec![] };
+    async fn response(store: &Store, branch: BranchId, update: ContextUpdate) -> Arc<Message> {
+        store
+            .send(branch, MessageId::new(), "input".into(), None, None)
+            .await
+            .unwrap();
+        let (_, execution) = store
+            .claim(branch, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .confirm(
+                execution.id,
+                vec![
+                    Part::new(PartBody::Context { update }),
+                    Part::text("answer"),
+                ],
+                Usage::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        store
+            .finish(
+                execution.id,
+                MessageResult::Stopped(StopReason::EndTurn),
+                Usage::default(),
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+    }
+    let first = response(&store, branch, rule.clone()).await;
+    let compact = store.compact(branch).await.unwrap();
+    store
+        .confirm(
+            compact.id,
+            vec![
+                Part::new(PartBody::Summary {
+                    progress: SummaryProgress::Finished {
+                        text: "summary".into(),
+                        covered_through: first.id,
+                        elapsed_seconds: 0,
+                    },
+                }),
+                Part::new(PartBody::ContextBaseline {
+                    values: vec![rule.clone()],
+                }),
+            ],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    store
+        .finish(
+            compact.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let restored = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    assert_eq!(restored.baseline(), Some(std::slice::from_ref(&rule)));
+    response(&store, branch, revoke.clone()).await;
+    let loaded = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    assert_eq!(loaded.baseline(), Some(std::slice::from_ref(&rule)));
+    assert_eq!(loaded.effective_context().into_updates(), vec![revoke]);
+    let copy = SessionId::new();
+    store.copy_session(id, copy).await.unwrap();
+    let copy_branch = store.session(copy).await.unwrap().selected_branch_id;
+    assert_eq!(
+        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m")
+            .await
+            .unwrap()
+            .model,
+        loaded
+    );
+    let fork = BranchId::new();
+    store
+        .fork(
+            id,
+            fork,
+            Some(first.id),
+            store.session(id).await.unwrap().revision,
+        )
+        .await
+        .unwrap();
+    let before = crate::context::load(&store, fork, None, "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    assert_eq!(before.effective_context().into_updates(), vec![rule]);
+    store.close().await.unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    assert_eq!(
+        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m")
+            .await
+            .unwrap()
+            .model,
+        loaded
+    );
+    store.close().await.unwrap();
+}
+
+#[test]
+fn live_compaction_matches_restored_projection_with_later_updates() {
+    let rule = ContextUpdate::Instructions {
+        files: vec![InstructionFile {
+            path: "past".into(),
+            body: "old".into(),
+        }],
+    };
+    let revoke = ContextUpdate::Instructions { files: vec![] };
+    let mut live = ModelContext::default();
+    live.push("old".into(), vec![Arc::new(Item::Context(rule.clone()))]);
+    live.push(
+        "retained".into(),
+        vec![Arc::new(Item::Context(revoke.clone()))],
+    );
+    live.compact(1, "summary".into()).unwrap();
+    let mut restored = ModelContext::default()
+        .with_summary("summary".into())
+        .with_baseline(vec![revoke]);
+    restored.push("retained".into(), Vec::new());
+    assert_eq!(live, restored);
+}
+
+#[tokio::test]
+async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("AGENTS.md");
+    std::fs::write(&path, "rule").unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let id = root(&app, dir.path()).await;
+    for index in 0..3 {
+        if index == 1 {
+            std::fs::remove_file(&path).unwrap();
+        }
+        send(&app, id, MessageId::new(), "inspect".into(), None)
+            .await
+            .unwrap();
+        app.drain(id).await.unwrap();
+    }
+    let snapshot = app.read_session(id).await.unwrap();
+    let assistants = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role() == ash_core::Role::Assistant)
+        .collect::<Vec<_>>();
+    let updates = assistants
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match &part.body {
+            PartBody::Context {
+                update: ContextUpdate::Instructions { files },
+            } => Some(files),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 1);
+    assert!(!updates[0]
+        .iter()
+        .any(|file| file.path == path.to_string_lossy()));
+    assert!(assistants[0].parts.iter().any(|part| matches!(&part.body,
+        PartBody::ContextBaseline { values } if values.iter().any(|value| matches!(value,
+            ContextUpdate::Instructions { files } if files.iter().any(|file| file.path == path.to_string_lossy())
+        ))
+    )));
+    assert!(assistants[2]
+        .parts
+        .iter()
+        .all(|part| !matches!(part.body, PartBody::Context { .. })));
+    app.shutdown().await.unwrap();
+}
+
+struct SkillTools;
+impl ModelClient for SkillTools {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        assert!(
+            request.tools.iter().any(|tool| tool.name == "skill"),
+            "Profiles retain the skill loader"
+        );
+        assert!(
+            request.tools.iter().any(|tool| tool.name == "write"),
+            "active skill enables its declared tools"
+        );
+        assert!(
+            !request.tools.iter().any(|tool| tool.name == "edit"),
+            "unselected capabilities stay restricted"
+        );
+        assert!(request.context.context_updates().iter().any(|update|matches!(update,ContextUpdate::ActiveSkill {skill:Some(skill)} if skill.name=="demo")));
+        let wrote = request.context.current().unwrap().1.iter().any(|item| {
+            item.tool_call().is_some_and(|call| {
+                assert!(call.result.is_ok());
+                call.name == "write"
+            })
+        });
+        let event = if wrote {
+            ModelEvent::Text("done".into())
+        } else {
+            ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: "write".into(),
+                arguments:
+                    serde_json::json!({"path": "skill-created.txt", "content": "skill output\n"})
+                        .to_string(),
+            }
+        };
+        Ok(Box::pin(futures::stream::iter([
+            Ok(event),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+#[tokio::test]
+async fn restrictive_profiles_keep_the_loader_and_only_activate_declared_skill_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let skills = dir.path().join(".agents/skills/demo");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(
+        skills.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo\ntools: [write]\n---\nSkill body",
+    )
+    .unwrap();
+    let app = App::open(
+        AppConfig {
+            data_dir: dir.path().into(),
+            profile: "explore".into(),
+            skill: Some("demo".into()),
+            ..Default::default()
+        },
+        models(Arc::new(SkillTools)),
+    )
+    .await
+    .unwrap();
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "inspect".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(
+        app.session(id).await.unwrap().last_result,
+        Some(MessageResult::Stopped(StopReason::EndTurn))
+    );
+    let snapshot = app.read_session(id).await.unwrap();
+    let changes = snapshot
+        .messages
+        .iter()
+        .find_map(|message| message.changes.as_ref())
+        .unwrap();
+    assert_eq!(changes.files[0].path, "skill-created.txt");
+    assert_eq!(changes.files[0].stats.lines(), Some((1, 0)));
+    app.shutdown().await.unwrap();
+}
+
+struct ContinuationModel(std::sync::Mutex<Vec<bool>>);
+impl ModelClient for ContinuationModel {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let reusable = request
+            .context
+            .history()
+            .iter()
+            .flat_map(|(_, items)| items)
+            .any(|item| matches!(item.as_ref(), Item::Continuation(_)));
+        self.0.lock().unwrap().push(reusable);
+        Ok(Box::pin(futures::stream::iter([
+            Ok(ModelEvent::Continuation(ash_core::Continuation {
+                tools_hash: None,
+                protocol: "openai".into(),
+                model: "m".into(),
+                data: serde_json::json!({"opaque":"private"}),
+            })),
+            Ok(ModelEvent::Text("answer".into())),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+#[tokio::test]
+async fn stable_tools_preserve_continuations_across_executions_and_restart_but_revocation_invalidates(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ContinuationModel(Default::default()));
+    let app = open(dir.path(), model.clone()).await;
+    let id = root(&app, dir.path()).await;
+    for _ in 0..2 {
+        send(&app, id, MessageId::new(), "inspect".into(), None)
+            .await
+            .unwrap();
+        app.drain(id).await.unwrap();
+    }
+    assert_eq!(*model.0.lock().unwrap(), vec![false, true]);
+    app.shutdown().await.unwrap();
+    let app = open(dir.path(), model.clone()).await;
+    send(&app, id, MessageId::new(), "after restart".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    let disabled = ash_agent::Skill::discover(dir.path())
+        .unwrap()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    app.save_extension_configuration(crate::ExtensionConfiguration {
+        disabled_skills: disabled,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    send(&app, id, MessageId::new(), "after revocation".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(*model.0.lock().unwrap(), vec![false, true, true, false]);
+    app.shutdown().await.unwrap();
+}

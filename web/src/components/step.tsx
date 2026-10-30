@@ -7,11 +7,12 @@ import { visiblePart } from '../message-parts';
 import { assignScroll, placedScroll, revealExpansion } from '../reading';
 import { thoughtChoice, thoughtVisible, type ThoughtReading } from '../thought';
 import { createClock } from '../clock';
+import { contextLabel, contextText } from '../context';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
 import { ScrollArea } from './scroll-area';
 
-type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary';
+type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary' | 'context';
 
 export function Step(props: {
   kind: StepKind;
@@ -50,6 +51,8 @@ function stepKind(part: Part): StepKind {
       return 'tool';
     case 'summary':
       return 'summary';
+    case 'context':
+      return 'context';
     default:
       return 'text';
   }
@@ -140,11 +143,46 @@ function PartContent(props: {
         </div>
       );
     }
+    case 'context':
+      return <ContextBlock part={props.part} expanded={props.expanded} />;
     case 'summary':
       return <SummaryBlock part={props.part} expanded={props.expanded} live={props.live} />;
     case 'image':
       return <InputPart part={props.part} />;
   }
+}
+function ContextBlock(props: { part: Part; expanded: Set<string> }) {
+  const update = () => (props.part.body as Extract<PartBody, { kind: 'context' }>).update;
+  const [expanded, setExpanded] = createSignal(props.expanded.has(props.part.id));
+  let block!: HTMLDivElement;
+  const changeExpanded = (open: boolean) => {
+    setExpanded(open);
+    if (open) {
+      props.expanded.add(props.part.id);
+      revealExpansion(block);
+    } else props.expanded.delete(props.part.id);
+  };
+  return (
+    <Collapsible
+      ref={block}
+      class="summary-card"
+      data-part={props.part.id}
+      open={expanded()}
+      onOpenChange={changeExpanded}
+      forceMount
+    >
+      <Collapsible.Trigger class="disclosure-trigger">
+        <span class="process-label">{contextLabel(update())}</span>
+      </Collapsible.Trigger>
+      <Collapsible.Content hidden={!expanded()}>
+        <div class="disclosure-content">
+          <div class="prose" style={{ 'white-space': 'pre-wrap' }}>
+            {contextText(update())}
+          </div>
+        </div>
+      </Collapsible.Content>
+    </Collapsible>
+  );
 }
 function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean }) {
   const body = () => props.part.body as Extract<PartBody, { kind: 'summary' }>;

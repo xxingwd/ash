@@ -84,6 +84,81 @@ impl MessageExecution {
     }
 }
 
+/// Net file change for one assistant message. Absent means no record; an empty or
+/// all-zero value is not a substitute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChanges {
+    pub added: u64,
+    pub deleted: u64,
+    pub total: u64,
+    pub files: Vec<FileChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub stats: FileChangeStats,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeStatus {
+    Added,
+    Deleted,
+    Modified,
+}
+
+/// Line counts are available only for text diffs. Other states never imply zero changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileChangeStats {
+    Lines { added: u64, deleted: u64 },
+    Binary,
+    Oversized,
+    Unavailable,
+}
+
+impl FileChangeStats {
+    pub fn lines(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Lines { added, deleted } => Some((added, deleted)),
+            Self::Binary | Self::Oversized | Self::Unavailable => None,
+        }
+    }
+}
+
+impl FileChanges {
+    /// Totals cover every file. `list_limit` only shortens the displayed list.
+    pub fn summarize(files: Vec<FileChange>, list_limit: usize) -> Option<Self> {
+        if files.is_empty() {
+            return None;
+        }
+        let total = u64::try_from(files.len()).unwrap_or(u64::MAX);
+        let (added, deleted) = files.iter().fold((0u64, 0u64), |(added, deleted), file| {
+            let (file_added, file_deleted) = file.stats.lines().unwrap_or_default();
+            (
+                added.saturating_add(file_added),
+                deleted.saturating_add(file_deleted),
+            )
+        });
+        let mut files = files;
+        files.truncate(list_limit);
+        Some(Self {
+            added,
+            deleted,
+            total,
+            files,
+        })
+    }
+
+    pub fn is_record(&self) -> bool {
+        self.total > 0 && !self.files.is_empty() && self.total >= self.files.len() as u64
+    }
+}
+
 /// Role-specific facts. Delivery and execution cannot coexist on one message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
@@ -112,6 +187,8 @@ impl MessageState {
 /// Public DTOs deliberately have no equivalent field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderData {
+    #[serde(default)]
+    pub tools_hash: Option<String>,
     pub route: String,
     pub protocol: String,
     pub model: String,
@@ -128,6 +205,12 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PartBody {
+    ContextBaseline {
+        values: Vec<crate::ContextUpdate>,
+    },
+    Context {
+        update: crate::ContextUpdate,
+    },
     Text {
         text: String,
     },
@@ -209,6 +292,10 @@ impl Part {
     /// Owned payload bytes, counting image content without JSON integer arrays.
     pub fn byte_len(&self) -> usize {
         let payload = match &self.body {
+            PartBody::ContextBaseline { values } => {
+                values.iter().map(crate::ContextUpdate::byte_len).sum()
+            }
+            PartBody::Context { update } => update.byte_len(),
             PartBody::Text { text } | PartBody::Reasoning { text, .. } => text.len(),
             PartBody::Summary { progress } => match progress {
                 SummaryProgress::Running { started_at } => started_at.len(),
@@ -250,6 +337,7 @@ impl Part {
                 .len()
                 .saturating_add(data.protocol.len())
                 .saturating_add(data.model.len())
+                .saturating_add(data.tools_hash.as_ref().map_or(0, String::len))
                 .saturating_add(json_byte_len(&data.data))
         });
         std::mem::size_of::<Self>()
@@ -323,6 +411,7 @@ impl Part {
     /// Opaque data must never cross a route, protocol or model boundary.
     pub fn model_items(&self, route: &str, protocol: &str, model: &str) -> Vec<Item> {
         let mut items = match &self.body {
+            PartBody::Context { update } => vec![Item::Context(update.clone())],
             PartBody::Text { text } => vec![Item::Text(text.clone())],
             PartBody::Reasoning {
                 text,
@@ -340,6 +429,7 @@ impl Part {
             .filter(|data| data.route == route && data.protocol == protocol && data.model == model)
         {
             items.push(Item::Continuation(crate::Continuation {
+                tools_hash: data.tools_hash.clone(),
                 protocol: data.protocol.clone(),
                 model: data.model.clone(),
                 data: data.data.clone(),
@@ -401,6 +491,7 @@ impl Branch {
             reply_to: Some(input.reference(None)),
             source: None,
             created_at: started_at,
+            changes: None,
         };
         let MessageState::User {
             delivery: delivery @ Delivery::Queued,
@@ -428,6 +519,9 @@ pub struct Message {
     pub reply_to: Option<MessageRef>,
     pub source: Option<MessageRef>,
     pub created_at: String,
+    /// Assistant-only net workspace diff. Never projected into model context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<FileChanges>,
 }
 impl Message {
     pub fn input(
@@ -464,6 +558,7 @@ impl Message {
             reply_to: None,
             source: None,
             created_at,
+            changes: None,
         }
     }
     pub fn compaction(id: MessageId, branch: &Branch, started_at: String) -> Self {
@@ -482,6 +577,7 @@ impl Message {
             reply_to: None,
             source: None,
             created_at: started_at,
+            changes: None,
         }
     }
     pub fn role(&self) -> Role {
@@ -603,6 +699,19 @@ impl Message {
         *delivery = Delivery::Withdrawn { at };
         Ok(())
     }
+    pub fn withdraw_request(&mut self, at: String) -> Result<(), AshError> {
+        let MessageState::User { delivery, .. } = &mut self.state else {
+            return Err(AppError::Conflict.into());
+        };
+        match delivery {
+            Delivery::Queued => {
+                *delivery = Delivery::Withdrawn { at };
+                Ok(())
+            }
+            Delivery::Withdrawn { .. } => Ok(()),
+            _ => Err(AppError::Busy.into()),
+        }
+    }
     pub fn consume(&mut self, by: MessageRef) -> Result<(), AshError> {
         let MessageState::User { delivery, .. } = &mut self.state else {
             return Err(AppError::Conflict.into());
@@ -633,10 +742,19 @@ impl Message {
         if !valid_content
             || self.parent_id == Some(self.id)
             || self.parts.iter().any(|part| !ids.insert(part.id))
+            || !changes_allowed(self)
         {
             return Err(AppError::Conflict.into());
         }
         Ok(())
+    }
+}
+
+fn changes_allowed(message: &Message) -> bool {
+    match (&message.state, &message.changes) {
+        (_, None) => true,
+        (MessageState::Assistant { .. }, Some(changes)) => changes.is_record(),
+        _ => false,
     }
 }
 
@@ -658,6 +776,46 @@ mod tests {
         });
         assert!(!part.is_confirmable());
         assert_eq!(part.summary(), None);
+    }
+
+    #[test]
+    fn file_statistics_have_one_unambiguous_serialized_state() {
+        let stats = [
+            FileChangeStats::Lines {
+                added: 0,
+                deleted: 0,
+            },
+            FileChangeStats::Binary,
+            FileChangeStats::Oversized,
+            FileChangeStats::Unavailable,
+        ];
+        insta::assert_json_snapshot!(stats, @r#"
+        [
+          {
+            "kind": "lines",
+            "added": 0,
+            "deleted": 0
+          },
+          {
+            "kind": "binary"
+          },
+          {
+            "kind": "oversized"
+          },
+          {
+            "kind": "unavailable"
+          }
+        ]
+        "#);
+        let restored: Vec<FileChangeStats> =
+            serde_json::from_value(serde_json::to_value(stats).unwrap()).unwrap();
+        assert_eq!(restored, stats);
+        assert!(
+            serde_json::from_value::<FileChangeStats>(serde_json::json!({
+                "kind": "lines", "added": 0
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -892,6 +1050,7 @@ mod tests {
             elapsed_seconds: 2,
         });
         part.provider = Some(ProviderData {
+            tools_hash: None,
             route: "provider/model".into(),
             protocol: "anthropic".into(),
             model: "api-model".into(),

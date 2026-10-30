@@ -358,7 +358,7 @@ export function Composer() {
               pane.refs.input = element;
             }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+              if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }

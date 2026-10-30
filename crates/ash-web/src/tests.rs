@@ -666,12 +666,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":1}),
+        object!({ "protocol_version":2}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        1
+        2
     );
     send_rpc(
         &mut socket,
@@ -730,7 +730,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":1}),
+        object!({ "protocol_version":2}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -894,12 +894,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 1}),
+        object!({"protocol_version": 2}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        1
+        2
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -949,7 +949,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":1}),
+        object!({ "protocol_version":2}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1004,6 +1004,120 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     server.abort();
     app.shutdown().await.unwrap();
 }
+struct WritingModel;
+impl ModelClient for WritingModel {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let wrote = request
+            .context
+            .current()
+            .unwrap()
+            .1
+            .iter()
+            .any(|item| item.tool_call().is_some());
+        let event = if wrote {
+            ModelEvent::Text("file written".into())
+        } else {
+            ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: "write".into(),
+                arguments: object!({"path":"result.txt","content":"recorded line\n"}).to_string(),
+            }
+        };
+        Ok(Box::pin(futures::stream::iter([
+            Ok(event),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "Local instructions").unwrap();
+    let app = embedded_model(dir.path(), Arc::new(WritingModel)).await;
+    let id = ash_core::SessionId::new();
+    app.create_session(id, app.projects().await.unwrap()[0].id, None, None)
+        .await
+        .unwrap();
+    app.send(
+        app.session(id).await.unwrap().session.selected_branch_id,
+        ash_core::MessageId::new(),
+        "write".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    app.drain(id).await.unwrap();
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":2}),
+    )
+    .await;
+    assert!(response(&mut socket, "init").await.get("error").is_none());
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"session","session_id":id}}),
+    )
+    .await;
+    let snapshot = response(&mut socket, "sub").await;
+    let output = snapshot["result"]["snapshot"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert_eq!(output["changes"]["files"][0]["path"], "result.txt");
+    assert_eq!(output["changes"]["added"], 1);
+    assert!(output["changes"]["files"][0].get("patch").is_none());
+    assert!(output["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(
+            |part| part["body"]["kind"] != "context" && part["body"]["kind"] != "context_baseline"
+        ));
+    let stored = app
+        .message(output["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap();
+    assert!(stored.parts.iter().any(|part| matches!(&part.body,
+        ash_core::PartBody::ContextBaseline { values } if values.iter().any(|value| matches!(value,
+            ash_core::ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Local instructions")
+        ))
+    )));
+    send_rpc(
+        &mut socket,
+        "patch",
+        "session/fileChange",
+        object!({"message_id":output["id"],"position":0}),
+    )
+    .await;
+    let patch = response(&mut socket, "patch").await;
+    assert!(patch["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+recorded line"));
+    send_rpc(
+        &mut socket,
+        "absent",
+        "session/fileChange",
+        object!({"message_id":output["id"],"position":1}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "absent").await["result"],
+        object!({"patch":null})
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
 struct LargeModel;
 impl ModelClient for LargeModel {
     fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -1037,12 +1151,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":1}),
+        object!({"protocol_version":2}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"],
-        object!({"protocol_version":1})
+        object!({"protocol_version":2})
     );
     send_rpc(
         &mut socket,
@@ -1062,10 +1176,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         .filter(|e| e["role"] == "assistant")
         .collect::<Vec<_>>();
     assert_eq!(outputs.len(), 4);
-    assert!(outputs
+    assert!(outputs.iter().all(|e| e["parts"]
+        .as_array()
+        .unwrap()
         .iter()
-        .all(|e| e["parts"][0]["body"]["text"] == "界".repeat(30000)
-            && e.get("content_ref").is_none()));
+        .any(|part| part["body"]["kind"] == "text" && part["body"]["text"] == "界".repeat(30000))
+        && e.get("content_ref").is_none()));
     socket.close(None).await.unwrap();
     server.abort();
     app.shutdown().await.unwrap();
@@ -1166,6 +1282,7 @@ fn public_message_parts_preserve_images_and_never_expose_provider_continuation()
         elapsed_seconds: 1,
     });
     thought.provider = Some(ProviderData {
+        tools_hash: None,
         route: "p/m".into(),
         protocol: "anthropic".into(),
         model: "m".into(),

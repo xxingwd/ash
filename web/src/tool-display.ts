@@ -138,7 +138,8 @@ export function headerLabel(tool: Tool, directory?: string) {
       const url = raw('url');
       return url ? { text: displayUrl(url), title: url } : undefined;
     }
-    case 'agent': {
+    case 'agent':
+    case 'create_agent': {
       const text = raw('message');
       return text === undefined ? undefined : { text, title: text };
     }

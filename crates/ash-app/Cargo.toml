@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 ash-core.workspace = true
+uuid.workspace = true
 ash-agent.workspace = true
 ash-protocol.workspace = true
 ash-tools.workspace = true
@@ -20,6 +21,8 @@ tracing.workspace = true
 rusqlite.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
+similar.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

@@ -5,6 +5,7 @@
   "scripts": {
     "test": "vitest run",
     "test:browser": "node browser.test.js",
+    "test:file-changes": "node file-changes.test.js",
     "test:images": "node images.test.js",
     "test:concurrency": "node concurrency.test.js",
     "test:ui": "node ui.test.js",

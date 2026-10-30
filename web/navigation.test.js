@@ -16,7 +16,7 @@ await page.addInitScript(({ project }) => localStorage.setItem('ash.last-session
 await mockRpc(page, async (call, socket) => {
   calls.push(call);
   switch (call.method) {
-    case 'initialize': return {protocol_version: 1};
+    case 'initialize': return {protocol_version: 2};
     case 'model/list':
       await new Promise(resolve => { finishModels = resolve; });
       return {current: 'fixture/coding', choices: [{id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true}]};

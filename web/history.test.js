@@ -27,7 +27,7 @@ await page.addInitScript(
 );
 const sockets = await mockRpc(page, (call) => {
   calls.push(call.method);
-  if (call.method === 'initialize') return { protocol_version: 1 };
+  if (call.method === 'initialize') return { protocol_version: 2 };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {

@@ -17,6 +17,41 @@ afterEach(() => {
   sessionViews.clear();
 });
 describe('visited session views', () => {
+  it('keeps one new-session input per project and persists it without a session id', () => {
+    const saved = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    });
+    const input = visitProject(project);
+    input.setComposer('message', 'Unsent input');
+    saveInput(input);
+    expect(input.sessionId).toBeNull();
+    expect(input.target()).toEqual({ kind: 'project' });
+    expect(input.workspace.find('info')?.spec).toMatchObject({ sessionId: null });
+    expect(visitProject(project)).toBe(input);
+    expect(visitProject({ ...project, id: 'other-project' }).composer.message).toBe('');
+    expect([...saved.keys()]).toEqual(['ash.input.p/']);
+    projectViews.clear();
+    expect(visitProject(project).composer.message).toBe('Unsent input');
+  });
+  it('restores persisted input and request recovery on first visit without overwriting cached edits', () => {
+    const input = { content: [{ kind: 'text', text: 'Unconfirmed input' }] };
+    const pending = { id: 'message', session: 'a', branch: 'a-branch', text: 'Unconfirmed input', input };
+    const copy = { source_session_id: 'a', session_id: 'copy' };
+    const saved = new Map([
+      ['ash.uncertain.a', JSON.stringify(pending)],
+      ['ash.copy.a', JSON.stringify(copy)],
+    ]);
+    vi.stubGlobal('localStorage', { getItem: (key: string) => saved.get(key) ?? null });
+    const view = visitSession('a', project);
+    expect(view.composer.message).toBe('Unconfirmed input');
+    expect(view.uncertain).toEqual(pending);
+    expect(view.pendingCopy).toEqual(copy);
+    view.setComposer('message', 'Changed locally');
+    expect(visitSession('a', project).composer.message).toBe('Changed locally');
+  });
   it('keeps images and named text files in the submitted input', () => {
     expect(
       composerFromInput(

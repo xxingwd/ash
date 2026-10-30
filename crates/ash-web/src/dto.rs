@@ -223,7 +223,7 @@ impl From<&ash_app::SessionView> for Session {
             dispatch_enabled: v.dispatch_enabled,
             stopping: v.stopping,
             usage: v.usage.into(),
-            current_step: v.current_step.as_ref().map(Into::into),
+            current_step: v.current_step.as_ref().and_then(Part::from_core),
         }
     }
 }
@@ -372,6 +372,7 @@ impl From<&core::SummaryProgress> for SummaryProgress {
                 text,
                 covered_through,
                 elapsed_seconds,
+                ..
             } => Self::Finished {
                 text: text.clone(),
                 covered_through: covered_through.to_string(),
@@ -391,8 +392,149 @@ impl From<&core::SummaryProgress> for SummaryProgress {
     }
 }
 #[derive(Clone, Serialize, TS)]
+pub struct InstructionFile {
+    pub path: String,
+    pub body: String,
+}
+
+#[derive(Clone, Serialize, TS)]
+pub struct CatalogEntry {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Serialize, TS)]
+pub struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Serialize, TS)]
+pub struct ActiveSkill {
+    pub name: String,
+    pub source: Option<String>,
+    pub body: String,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Serialize, TS)]
+pub struct McpServerListing {
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub tools: Vec<CatalogEntry>,
+}
+
+#[derive(Clone, Serialize, TS)]
+pub struct AgentSummary {
+    pub session_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub running: bool,
+    pub queued: usize,
+}
+
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextUpdate {
+    Instructions { files: Vec<InstructionFile> },
+    SkillCatalog { entries: Vec<SkillEntry> },
+    ActiveSkill { skill: Option<ActiveSkill> },
+    McpCatalog { servers: Vec<McpServerListing> },
+    Agents { agents: Vec<AgentSummary> },
+}
+
+impl From<&core::InstructionFile> for InstructionFile {
+    fn from(value: &core::InstructionFile) -> Self {
+        Self {
+            path: value.path.clone(),
+            body: value.body.clone(),
+        }
+    }
+}
+
+impl From<&core::CatalogEntry> for CatalogEntry {
+    fn from(value: &core::CatalogEntry) -> Self {
+        Self {
+            name: value.name.clone(),
+            description: value.description.clone(),
+        }
+    }
+}
+
+impl From<&core::SkillEntry> for SkillEntry {
+    fn from(value: &core::SkillEntry) -> Self {
+        Self {
+            name: value.name.clone(),
+            description: value.description.clone(),
+            tools: value.tools.clone(),
+        }
+    }
+}
+
+impl From<&core::ActiveSkill> for ActiveSkill {
+    fn from(value: &core::ActiveSkill) -> Self {
+        Self {
+            name: value.name.clone(),
+            source: value.source.clone(),
+            body: value.body.clone(),
+            tools: value.tools.clone(),
+        }
+    }
+}
+
+impl From<&core::McpServerListing> for McpServerListing {
+    fn from(value: &core::McpServerListing) -> Self {
+        Self {
+            name: value.name.clone(),
+            description: value.description.clone(),
+            instructions: value.instructions.clone(),
+            tools: value.tools.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&core::AgentSummary> for AgentSummary {
+    fn from(value: &core::AgentSummary) -> Self {
+        Self {
+            session_id: value.session_id.to_string(),
+            parent_id: value.parent_id.map(|id| id.to_string()),
+            name: value.name.clone(),
+            running: value.running,
+            queued: value.queued,
+        }
+    }
+}
+
+impl From<&core::ContextUpdate> for ContextUpdate {
+    fn from(value: &core::ContextUpdate) -> Self {
+        match value {
+            core::ContextUpdate::Instructions { files } => Self::Instructions {
+                files: files.iter().map(Into::into).collect(),
+            },
+            core::ContextUpdate::SkillCatalog { entries } => Self::SkillCatalog {
+                entries: entries.iter().map(Into::into).collect(),
+            },
+            core::ContextUpdate::ActiveSkill { skill } => Self::ActiveSkill {
+                skill: skill.as_ref().map(Into::into),
+            },
+            core::ContextUpdate::McpCatalog { servers } => Self::McpCatalog {
+                servers: servers.iter().map(Into::into).collect(),
+            },
+            core::ContextUpdate::Agents { agents } => Self::Agents {
+                agents: agents.iter().map(Into::into).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PartBody {
+    Context {
+        update: ContextUpdate,
+    },
     Text {
         text: String,
     },
@@ -420,11 +562,15 @@ pub struct Part {
     pub id: String,
     pub body: PartBody,
 }
-impl From<&core::Part> for Part {
-    fn from(p: &core::Part) -> Self {
-        Self {
+impl Part {
+    pub fn from_core(p: &core::Part) -> Option<Self> {
+        Some(Self {
             id: p.id.to_string(),
             body: match &p.body {
+                core::PartBody::ContextBaseline { .. } => return None,
+                core::PartBody::Context { update } => PartBody::Context {
+                    update: update.into(),
+                },
                 core::PartBody::Text { text } => PartBody::Text { text: text.clone() },
                 core::PartBody::Image {
                     media_type,
@@ -466,7 +612,7 @@ impl From<&core::Part> for Part {
                     },
                 },
             },
-        }
+        })
     }
 }
 #[derive(Clone, Serialize, TS)]
@@ -483,6 +629,88 @@ pub enum MessageKind {
     Compaction,
 }
 #[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeStatus {
+    Added,
+    Deleted,
+    Modified,
+}
+impl From<core::FileChangeStatus> for FileChangeStatus {
+    fn from(status: core::FileChangeStatus) -> Self {
+        match status {
+            core::FileChangeStatus::Added => Self::Added,
+            core::FileChangeStatus::Deleted => Self::Deleted,
+            core::FileChangeStatus::Modified => Self::Modified,
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct FileChange {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub previous_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub stats: FileChangeStats,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileChangeStats {
+    Lines {
+        #[ts(type = "number")]
+        added: u64,
+        #[ts(type = "number")]
+        deleted: u64,
+    },
+    Binary,
+    Oversized,
+    Unavailable,
+}
+impl From<core::FileChangeStats> for FileChangeStats {
+    fn from(stats: core::FileChangeStats) -> Self {
+        match stats {
+            core::FileChangeStats::Lines { added, deleted } => Self::Lines { added, deleted },
+            core::FileChangeStats::Binary => Self::Binary,
+            core::FileChangeStats::Oversized => Self::Oversized,
+            core::FileChangeStats::Unavailable => Self::Unavailable,
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct FileChanges {
+    #[ts(type = "number")]
+    pub added: u64,
+    #[ts(type = "number")]
+    pub deleted: u64,
+    #[ts(type = "number")]
+    pub total: u64,
+    pub files: Vec<FileChange>,
+}
+#[derive(Clone, Serialize, TS)]
+pub struct FileChangePatch {
+    pub patch: Option<String>,
+}
+impl From<&core::FileChanges> for FileChanges {
+    fn from(changes: &core::FileChanges) -> Self {
+        Self {
+            added: changes.added,
+            deleted: changes.deleted,
+            total: changes.total,
+            files: changes.files.iter().map(Into::into).collect(),
+        }
+    }
+}
+impl From<&core::FileChange> for FileChange {
+    fn from(change: &core::FileChange) -> Self {
+        Self {
+            path: change.path.clone(),
+            previous_path: change.previous_path.clone(),
+            status: change.status.into(),
+            stats: change.stats.into(),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
 pub struct Message {
     pub id: String,
     pub session_id: String,
@@ -497,6 +725,9 @@ pub struct Message {
     pub reply_to: Option<MessageRef>,
     pub source: Option<MessageRef>,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub changes: Option<FileChanges>,
 }
 impl From<&core::Message> for Message {
     fn from(m: &core::Message) -> Self {
@@ -514,7 +745,7 @@ impl From<&core::Message> for Message {
                 core::MessageKind::Normal => MessageKind::Normal,
                 core::MessageKind::Compaction => MessageKind::Compaction,
             },
-            parts: m.parts.iter().map(Into::into).collect(),
+            parts: m.parts.iter().filter_map(Part::from_core).collect(),
             queue_order: m.queue_order().map(|o| o.0.to_string()),
             queue: m.delivery().map(|q| match q {
                 core::Delivery::Queued => Delivery::Queued,
@@ -542,6 +773,10 @@ impl From<&core::Message> for Message {
             reply_to: m.reply_to.as_ref().map(Into::into),
             source: m.source.as_ref().map(Into::into),
             created_at: m.created_at.clone(),
+            changes: match m.role() {
+                core::Role::Assistant => m.changes.as_ref().map(Into::into),
+                core::Role::User | core::Role::System => None,
+            },
         }
     }
 }
@@ -641,10 +876,22 @@ pub(crate) fn typescript() -> String {
         ToolResult::decl(&config),
         ToolProgress::decl(&config),
         SummaryProgress::decl(&config),
+        InstructionFile::decl(&config),
+        CatalogEntry::decl(&config),
+        SkillEntry::decl(&config),
+        ActiveSkill::decl(&config),
+        McpServerListing::decl(&config),
+        AgentSummary::decl(&config),
+        ContextUpdate::decl(&config),
         PartBody::decl(&config),
         Part::decl(&config),
         Role::decl(&config),
         MessageKind::decl(&config),
+        FileChangeStatus::decl(&config),
+        FileChangeStats::decl(&config),
+        FileChange::decl(&config),
+        FileChanges::decl(&config),
+        FileChangePatch::decl(&config),
         Message::decl(&config),
         Snapshot::decl(&config),
         BranchChange::decl(&config),
@@ -655,4 +902,78 @@ pub(crate) fn typescript() -> String {
         result.push('\n');
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use ash_core::{
+        Branch, BranchId, FileChange, FileChangeStatus, FileChanges, Message, MessageId,
+        MessageResult, QueueOrder, SessionId, Usage,
+    };
+
+    #[test]
+    fn message_hides_context_baselines_but_keeps_context_updates() {
+        let update = ash_core::ContextUpdate::Instructions { files: Vec::new() };
+        let mut message = Message::input(
+            MessageId::new(),
+            SessionId::new(),
+            BranchId::new(),
+            "question".into(),
+            QueueOrder(1),
+            String::new(),
+        );
+        message.parts = vec![
+            ash_core::Part::new(ash_core::PartBody::ContextBaseline {
+                values: vec![update.clone()],
+            }),
+            ash_core::Part::new(ash_core::PartBody::Context { update }),
+        ];
+        let json = serde_json::to_value(super::Message::from(&message)).unwrap();
+        assert_eq!(json["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(json["parts"][0]["body"]["kind"], "context");
+        assert_eq!(json["parts"][0]["body"]["update"]["kind"], "instructions");
+    }
+
+    #[test]
+    fn assistant_snapshot_has_totals_without_patch() {
+        let session_id = SessionId::new();
+        let mut message = Message::input(
+            MessageId::new(),
+            session_id,
+            BranchId::new(),
+            "question".into(),
+            QueueOrder(1),
+            String::new(),
+        );
+        let mut branch = Branch::root(message.branch_id, session_id);
+        let mut assistant = branch
+            .claim(&mut message, MessageId::new(), String::new())
+            .unwrap();
+        assistant
+            .finish(
+                MessageResult::Yielded,
+                "2026-10-23T00:00:01Z".into(),
+                Usage::default(),
+            )
+            .unwrap();
+        assistant.changes = FileChanges::summarize(
+            vec![FileChange {
+                path: "a.txt".into(),
+                previous_path: None,
+                status: FileChangeStatus::Modified,
+                stats: ash_core::FileChangeStats::Binary,
+            }],
+            500,
+        );
+        let json = serde_json::to_value(super::Message::from(&assistant)).unwrap();
+        assert_eq!(json["changes"]["total"], 1);
+        assert_eq!(json["changes"]["files"][0]["path"], "a.txt");
+        assert!(json["changes"]["files"][0].get("patch").is_none());
+        assert_eq!(
+            json["changes"]["files"][0]["stats"],
+            serde_json::json!({"kind": "binary"})
+        );
+        let user = serde_json::to_value(super::Message::from(&message)).unwrap();
+        assert!(user.get("changes").is_none());
+    }
 }

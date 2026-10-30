@@ -5,7 +5,7 @@
 
 ## 数据边界
 
-当前 SQLite schema 为 7。仅支持新建库或同版本库；旧版本（包括 schema 6）和未知版本
+当前 SQLite schema 为 10。仅支持新建库或同版本库；旧版本（包括 schema 9）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
 
@@ -32,6 +32,26 @@ schema 7 将 Summary 统一为必需的 progress：Running 只有开始时间，
 覆盖位置和耗时，Failed/Cancelled 保存终态耗时及对应错误。只有成功摘要的覆盖范围生效；
 失败和取消记录保留原有模型历史。正常读写没有旧摘要默认值、双格式读取或自动迁移路径，前后端需同步更新，
 旧库需使用新的 data-dir。
+
+schema 8 当时增加 Context Part、Finished Summary 的内部 context 恢复值（该恢复格式已由 schema 10 取代），以及 Agent 请求和创建的
+关联/幂等元数据；输入与结果正文仍存 Message/Part。模型协作工具同步替换为 create_agent、
+send_message、cancel_request，移除旧 agent/message/wait_agent。Web initialize 改为协议 v2，
+旧客户端拒绝连接；前后端必须一起更新。schema 7 不自动迁移，旧库需使用新的 data-dir。
+历史未记录的 Context 不从当前文件补造。副本不复制请求路由或任何外部控制权。
+
+schema 9 增加 `message_file_changes`，保存单次执行的文件净变更和按需读取的 patch。
+文件变更与执行终态、协作结果入队在同一事务提交；不进入模型上下文，也不属于 Context 类别。
+Copy 复制记录与 patch，Fork 共享原消息；重启不推测或补算中断执行的文件变更。旧 schema 8
+原样拒绝，旧库需使用新的 data-dir。历史未记录的文件变更不补算。
+仓库不再提供旧 schema 的离线迁移脚本。
+Web 协议继续使用 v2，Message 增加可选 changes，新增 session/fileChange 只读接口。
+
+schema 10 使用内部 `ContextBaseline` Part 保存初始有效上下文及压缩后的完整最新有效上下文；
+后续变化仍追加可见的 `Context` Part，不重写既有前缀。成功压缩将包含保留尾部变化的最新
+有效上下文提升为 baseline，并与 Finished Summary 原子确认；旧窗口更新仅从模型投影移除，
+持久历史不删除。失败或取消保留原上下文。Summary 不再保存 context，baseline 不进入公开 DTO，
+模型中 baseline 使用 `<context kind="...">`，后续更新使用 `<context_update kind="...">`。
+无旧格式兼容或自动迁移；schema 9 原样拒绝，需显式使用新 data-dir。
 
 ## API 替换
 
@@ -71,6 +91,15 @@ Skill 名称统一为 1–64 字符的小写 ASCII 字母、数字及单连字�
 删除未使用的 Skill 模型覆盖字段和 `apply_overrides`，模型通过 CLI `--model` 或会话设置选择。
 Agent 配置统一使用 `AgentConfig` / `configure`，删除重复的配置 builder、无调用者的
 Profile 查询方法及宽松 MCP 加载包装。默认工具超时仍为两分钟，显式禁用超时的工具保持取消控制。
+`Agent::with_prompt_context` 只设置工作环境，Instructions 等来源由 `with_extensions` 显式组装。
+删除未被 App 使用的 Rust 静态 `ash_agent::install_skills`、`Skill::activate_tools` 与独立 loader
+入口；改由 `Skill::prepare(skills, active_name)` 一次返回上下文与候选加载器，交给 Runner 确认后
+应用。Skill 的目录与持续正文投影改为准备函数的内部细节。App/Web 的 Git 技能安装入口不变。
+`Agent` 不再保存来源工具和已加载技能，执行能力由 Runner 私有 Capabilities 与 State 管理。
+Rust 的 `ToolOutput.installed_tools` 替换为 `effects: Vec<ToolEffect>`；技能加载返回
+`ToolEffect::SkillLoaded { name, tools }`，不再反读工具调用参数。这些运行期字段均不序列化，
+现有数据库和 RPC 无需迁移。所有本地状态变换、目录/投影容量检查和摘要投影检查均提前到提交前；
+持久化成功后只替换已验证状态，提交失败不推进能力、上下文、来源版本或压缩计划。
 模型预算和重试统一使用 `prepare` 的结果，删除独立的 `estimate_request_tokens` trait 入口，
 压缩请求也检查准备后的完整请求预算。扩展配置读取统一校验 MCP 名称和命令，运行时不再绕过校验。
 

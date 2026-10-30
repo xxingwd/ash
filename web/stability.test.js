@@ -15,7 +15,7 @@ async function fixture() {
   await page.addInitScript(project => localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' })), project);
   const sockets = await mockRpc(page, call => {
     calls.push(call.method);
-    if (call.method === 'initialize') return { protocol_version: 1 };
+    if (call.method === 'initialize') return { protocol_version: 2 };
     if (call.method === 'model/list') return { current: 'fixture/coding', choices: [{ id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true }] };
     if (call.method === 'subscription/unsubscribe') return null;
     if (call.method === 'subscription/subscribe') {

@@ -37,6 +37,7 @@ function originOf(pane: PaneBinding) {
   const view = viewOf(pane.target());
   return view ? { paneId: pane.paneId, view } : null;
 }
+import { FileChangeCard } from './file-changes';
 
 export function Conversation() {
   const pane = usePane();

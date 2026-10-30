@@ -1,4 +1,4 @@
-# Ash Web 协议 v1
+# Ash Web 协议 v2
 
 Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端同时更新，不兼容旧 Turn/Entry
 客户端。具体字段以 ash-web/src/dto.rs 和生成的 web/src/protocol.ts 为准。架构见
@@ -22,7 +22,7 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| initialize | `{protocol_version:1}` → `{protocol_version:1}` |
+| initialize | `{protocol_version:2}` → `{protocol_version:2}` |
 | project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
 | model/list、model/setDefault | 模型目录/默认模型，不返回凭据 |
 | session/create | session_id、project_id、model? → null |
@@ -72,12 +72,22 @@ Usage 的 input_tokens / output_tokens 来自 Provider；generation_ms 是本地
 Running Message 的推送和快照包含当前已收到的累计用量，更新频率取决于 Provider 的 Usage 事件。
 流式用量随临时内容投影，确认或结束执行时持久化；取消会保留已产生的用量。
 
-Part 是 Text/Image/Reasoning/Tool/Summary。Tool 持有 provider call_id、名称及 Preparing、Running
+Part 是 Text/Image/Reasoning/Tool/Summary/Context。Tool 持有 provider call_id、名称及 Preparing、Running
 或 Finished progress；Finished 结果包含文本、图片附件和收到的结构化 Agent 输入。
 Summary 只有必需的 progress，为 Running（started_at）、Finished（text、covered_through、elapsed_seconds）、Failed
 （elapsed_seconds、error）或 Cancelled（elapsed_seconds）。手动和自动压缩共用该状态；运行中
 通过完整 message_upsert 的临时尾部发布，结束后以同一 PartId 确认。摘要正文仅在成功后出现，
 不提供百分比进度。Failed/Cancelled 不截断上下文或替换之前的成功摘要。
+Context 是 `{kind:"context",update:ContextUpdate}`，由宿主确认，默认折叠展示。update.kind 为
+instructions、skill_catalog、active_skill、mcp_catalog、agents，分别携带 files、entries、skill、
+servers、agents；每次完整替换该类别，空值撤销，历史内容保持不变。初始有效上下文和成功压缩后的
+完整最新有效上下文保存在内部 ContextBaseline Part，不暴露为公开 Part 或 Summary DTO。
+后续变化追加 Context Part，不重写已有前缀。成功压缩将包括保留尾部变化的最新有效上下文作为
+baseline 与 Finished Summary 原子确认；旧窗口更新仅从模型投影移除，持久历史保留。失败或取消
+保留原上下文。模型请求中的 baseline 使用 `<context kind="...">`，后续更新使用
+`<context_update kind="...">`；Summary 不保存 context。服务端和客户端须统一使用协议 v2，v1
+初始化会拒绝。协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
+
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
 
 ## 快照与变化
@@ -94,7 +104,7 @@ Session 的 `updated_at` 是持久化的创建时间、消息入队时间和有�
 订阅注册与快照捕获共享 Runtime 的串行边界，先安装 subscribe response 的 Snapshot，再处理
 后续 event。项目概览和会话订阅可重叠；旧通知的注册集合在发布时固定。Change 为
 project、preferences、session、session_deleted、branch、message_upsert。Session 视图的
-current_step 是运行中执行或所选分支头的最后一个 Part，复用已有 Part 协议，不另存活动概览。
+current_step 是运行中执行或所选分支头的最后一个非 Context Part，复用已有 Part 协议，不另存活动概览。
 客户端可据此和现有执行字段派生通用的粗粒度 Agent 显示状态；状态不限于看板使用，
 也不要求准确聚合每个并发工具的瞬时状态。
 项目 scope 在快照和 session 变化里收到当前 Step。current_step 仅在步骤切换、工具或压缩
@@ -130,3 +140,10 @@ Branch 完成，不修改既有正文，也不回滚外部工具效果。
 运行 `cargo run -p ash-web --example export_protocol` 生成 TypeScript，不手工维护第二套字段。
 契约测试同时校验生成结果、真实 JSON、base64 图片和私有数据隔离。验证大快照、长 RPC 控制、
 幂等提交、跨客户端分支同步、停止/继续、重启不执行、DOM/选区/展开状态和历史阅读位置。
+
+## 执行文件变更
+
+Assistant Message 可携带可选 `changes`：文件总数、文本增删行数和最多 500 条文件概要。
+每项统计为 lines / binary / oversized / unavailable；缺省表示没有记录，不能用全零冒充。
+快照不含 patch；`session/fileChange { message_id, position } → { patch: string | null }`
+按概要数组的位置读取不可变 patch。记录与执行完成原子发布，不进入模型输入。

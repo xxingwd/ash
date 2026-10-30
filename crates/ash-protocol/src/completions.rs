@@ -16,6 +16,11 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     if let Some(system) = &req.system {
         messages.push(json!({"role": "system", "content": system}));
     }
+    for value in req.context.baseline().into_iter().flatten() {
+        messages.push(
+            json!({"role": "user", "content": chat_content(&value.baseline_input().content)}),
+        );
+    }
     if let Some(summary) = req.context.summary() {
         messages.push(json!({"role": "assistant", "content": summary}));
     }
@@ -59,6 +64,12 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>]) {
     let mut reasoning = String::new();
     for item in items {
         match item.as_ref() {
+            Item::Context(update) => {
+                push_assistant(messages, &mut text, &mut reasoning, None);
+                messages.push(
+                    json!({"role":"user", "content":chat_content(&update.model_input().content)}),
+                );
+            }
             Item::Text(value) => text.push_str(value),
             Item::Thought { text: value, .. } => reasoning.push_str(value),
             Item::Continuation(_) => {}

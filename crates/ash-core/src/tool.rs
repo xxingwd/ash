@@ -13,7 +13,7 @@ pub enum ToolTimeout {
     Disabled,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
@@ -74,6 +74,26 @@ pub enum LoopControl {
     Yield,
 }
 
+/// Runtime effects applied only when the tool result is confirmed. Never replayed from storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolEffect {
+    SkillLoaded { name: String, tools: Vec<String> },
+}
+
+impl ToolEffect {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::SkillLoaded { name, tools } => tools
+                .iter()
+                .map(|tool| std::mem::size_of::<String>().saturating_add(tool.len()))
+                .fold(
+                    std::mem::size_of::<Self>().saturating_add(name.len()),
+                    usize::saturating_add,
+                ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolOutput {
@@ -82,7 +102,7 @@ pub struct ToolOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<crate::ReceivedInput>,
     #[serde(skip)]
-    pub installed_tools: Vec<String>,
+    pub effects: Vec<ToolEffect>,
     #[serde(skip)]
     pub control: LoopControl,
 }
@@ -95,11 +115,7 @@ impl ToolOutput {
             .chain(self.messages.iter().map(|message| {
                 std::mem::size_of::<crate::ReceivedInput>().saturating_add(message.input.byte_len())
             }))
-            .chain(
-                self.installed_tools
-                    .iter()
-                    .map(|name| std::mem::size_of::<String>().saturating_add(name.len())),
-            )
+            .chain(self.effects.iter().map(ToolEffect::byte_len))
             .fold(
                 std::mem::size_of::<Self>().saturating_add(self.text.len()),
                 usize::saturating_add,
@@ -151,6 +167,13 @@ impl From<&str> for ToolOutput {
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
+    /// Explicit filesystem targets for file-change recording; not an access restriction.
+    fn targets(
+        &self,
+        _arguments: &serde_json::Value,
+    ) -> Result<Vec<std::path::PathBuf>, ToolError> {
+        Ok(Vec::new())
+    }
     fn instructions(&self) -> Option<&str> {
         None
     }
@@ -201,6 +224,9 @@ impl Tool for InstructedTool {
         self.tool.description()
     }
 
+    fn targets(&self, arguments: &serde_json::Value) -> Result<Vec<std::path::PathBuf>, ToolError> {
+        self.tool.targets(arguments)
+    }
     fn instructions(&self) -> Option<&str> {
         Some(&self.instructions)
     }
@@ -237,6 +263,54 @@ struct FnTool<Args, F, Fut, Output> {
     timeout: ToolTimeout,
     execute: F,
     _phantom: std::marker::PhantomData<fn(Args) -> (Fut, Output)>,
+}
+
+/// Attach typed filesystem targets to a tool without inspecting shell text.
+pub fn with_tool_targets<Args>(
+    tool: Arc<dyn Tool>,
+    targets: fn(&Args) -> Vec<std::path::PathBuf>,
+) -> Arc<dyn Tool>
+where
+    Args: serde::de::DeserializeOwned + Send + Sync + 'static,
+{
+    Arc::new(TargetTool { tool, targets })
+}
+struct TargetTool<Args> {
+    tool: Arc<dyn Tool>,
+    targets: fn(&Args) -> Vec<std::path::PathBuf>,
+}
+#[async_trait::async_trait]
+impl<Args: serde::de::DeserializeOwned + Send + Sync + 'static> Tool for TargetTool<Args> {
+    fn name(&self) -> &str {
+        self.tool.name()
+    }
+    fn description(&self) -> &str {
+        self.tool.description()
+    }
+    fn instructions(&self) -> Option<&str> {
+        self.tool.instructions()
+    }
+    fn timeout(&self) -> ToolTimeout {
+        self.tool.timeout()
+    }
+    fn acquires_tool_permit(&self) -> bool {
+        self.tool.acquires_tool_permit()
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        self.tool.parameters_schema()
+    }
+    fn targets(&self, arguments: &serde_json::Value) -> Result<Vec<std::path::PathBuf>, ToolError> {
+        let arguments = serde_json::from_value(arguments.clone())
+            .map_err(|error| ToolError::Execution(format!("invalid tool arguments: {error}")))?;
+        Ok((self.targets)(&arguments))
+    }
+    async fn execute(
+        &self,
+        context: ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        self.tool.execute(context, args).await
+    }
 }
 
 /// Build a tool from a function. The function must be `Send + Sync + 'static`
@@ -390,17 +464,20 @@ mod tests {
     #[test]
     fn installation_effects_are_neither_serialized_nor_restored() {
         let output = ToolOutput {
-            installed_tools: vec!["edit".into()],
+            effects: vec![ToolEffect::SkillLoaded {
+                name: "review".into(),
+                tools: vec!["edit".into()],
+            }],
             control: LoopControl::Yield,
             ..ToolOutput::default()
         };
         let mut record = serde_json::to_value(&output).unwrap();
-        assert!(record.get("installed_tools").is_none());
+        assert!(record.get("effects").is_none());
         let restored: ToolOutput = serde_json::from_value(record.clone()).unwrap();
-        assert!(restored.installed_tools.is_empty());
+        assert!(restored.effects.is_empty());
         assert_eq!(restored.control, LoopControl::Continue);
         assert!(record.get("control").is_none());
-        record["installed_tools"] = serde_json::json!(["edit"]);
+        record["effects"] = serde_json::json!(["edit"]);
         assert!(serde_json::from_value::<ToolOutput>(record).is_err());
     }
 

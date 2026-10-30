@@ -133,7 +133,16 @@ async fn kill_window(mode: &str) -> Observed {
         outputs: history
             .messages
             .iter()
-            .filter(|view| view.role() == Role::Assistant && !view.parts.is_empty())
+            .filter(|view| {
+                view.role() == Role::Assistant
+                    && view.parts.iter().any(|part| {
+                        !matches!(
+                            part.body,
+                            ash_core::PartBody::Context { .. }
+                                | ash_core::PartBody::ContextBaseline { .. }
+                        )
+                    })
+            })
             .count(),
         result: view.last_result,
         pending: app.message(entry).await.unwrap().is_pending(),
@@ -180,7 +189,7 @@ fn output_count(database: &Path) -> i64 {
     };
     connection
         .query_row(
-            "SELECT count(DISTINCT p.message_id) FROM message_parts p JOIN messages m ON m.id=p.message_id WHERE m.role='assistant'",
+            "SELECT count(DISTINCT p.message_id) FROM message_parts p JOIN messages m ON m.id=p.message_id WHERE m.role='assistant' AND p.kind NOT IN ('context','context_baseline')",
             [],
             |row| row.get(0),
         )

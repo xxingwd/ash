@@ -2,8 +2,9 @@
 //! Queue activation and cancellation belong to Runtime; these queries never start work.
 use super::{db, decode, encode, id, integer, natural, optional_id, query, Result};
 use ash_core::{
-    AppError, Branch, BranchId, Delivery, Input, Message, MessageExecution, MessageId, MessageRef,
-    MessageResult, MessageState, Part, PartBody, PartId, QueueOrder, SessionId, Usage,
+    AppError, Branch, BranchId, Delivery, FileChange, FileChangeStatus, FileChanges, Input,
+    Message, MessageExecution, MessageId, MessageRef, MessageResult, MessageState, Part, PartBody,
+    PartId, QueueOrder, SessionId, Usage,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,10 @@ const IMAGES: &str = "SELECT i.*
  JOIN message_parts p ON p.message_id=ids.value
  JOIN part_images i ON i.part_id=p.id
  ORDER BY i.part_id,i.position";
+const FILE_CHANGES: &str = "SELECT c.message_id,c.position,c.path,c.previous_path,c.status,c.stats
+ FROM json_each(?1) ids
+ JOIN message_file_changes c ON c.message_id=ids.value
+ ORDER BY c.message_id,c.position";
 
 fn branch_row(row: &Row<'_>) -> rusqlite::Result<Branch> {
     Ok(Branch {
@@ -94,6 +99,7 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
             .map(decode)
             .transpose()?,
         created_at: row.get("created_at")?,
+        changes: None,
     })
 }
 fn delivery_row(row: &Row<'_>, session_id: SessionId) -> rusqlite::Result<Delivery> {
@@ -152,7 +158,7 @@ fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
 /// Load only the selected head's last Part, including its image content.
 pub(super) fn head_part(c: &Connection, session: SessionId) -> Result<Option<Part>> {
     let part = c.query_row(
-        "SELECT * FROM message_parts WHERE message_id=(SELECT head_message_id FROM branches WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1)) ORDER BY position DESC LIMIT 1",
+        "SELECT * FROM message_parts WHERE message_id=(SELECT head_message_id FROM branches WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1)) AND kind NOT IN ('context','context_baseline') ORDER BY position DESC LIMIT 1",
         [session.to_string()],
         part_row,
     ).optional().map_err(db)?;
@@ -192,7 +198,49 @@ fn load_parts(c: &Connection, mut messages: Vec<Message>) -> Result<Vec<Message>
         super::images::restore(&mut part.body, images.remove(&part.id).unwrap_or_default())?;
         messages[positions[&id]].parts.push(part);
     }
+    attach_file_changes(c, &mut messages)?;
     Ok(messages)
+}
+fn attach_file_changes(c: &Connection, messages: &mut [Message]) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ids = encode(
+        &messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
+    )?;
+    let mut grouped: HashMap<MessageId, Vec<FileChange>> = HashMap::new();
+    for (id, change) in query(c, FILE_CHANGES, [&ids], file_change_row)? {
+        grouped.entry(id).or_default().push(change);
+    }
+    for message in messages.iter_mut() {
+        let Some(files) = grouped.remove(&message.id) else {
+            continue;
+        };
+        if matches!(message.state, MessageState::Assistant { .. }) {
+            message.changes = FileChanges::summarize(files, crate::file_changes::FILE_LIST_LIMIT);
+        }
+    }
+    Ok(())
+}
+fn file_change_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, FileChange)> {
+    let status = match row.get::<_, String>("status")?.as_str() {
+        "added" => FileChangeStatus::Added,
+        "deleted" => FileChangeStatus::Deleted,
+        "modified" => FileChangeStatus::Modified,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok((
+        id(row, "message_id")?,
+        FileChange {
+            path: row.get("path")?,
+            previous_path: row.get("previous_path")?,
+            status,
+            stats: decode(row.get("stats")?)?,
+        },
+    ))
 }
 pub(super) fn branch(c: &Connection, id: BranchId) -> Result<Branch> {
     c.query_row(
@@ -242,7 +290,7 @@ fn ensure_idle(c: &Connection, session: SessionId) -> Result<()> {
     }
     Ok(())
 }
-fn revise(c: &Connection, session: SessionId) -> Result<()> {
+pub(super) fn revise(c: &Connection, session: SessionId) -> Result<()> {
     c.execute(
         "UPDATE sessions SET revision=revision+1 WHERE id=?1",
         [session.to_string()],
@@ -663,6 +711,10 @@ pub(super) fn enqueue_in(c: &Transaction<'_>, submission: Submission) -> Result<
 /// Persist a complete message without changing its domain state. Content must be
 /// inserted while writable, then delivery or execution is restored in this transaction.
 fn insert_message(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Result<()> {
+    insert_writable(c, m, depth)?;
+    seal_copied(c, m)
+}
+fn insert_writable(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Result<()> {
     m.validate()?;
     let (role, kind, order, execution) = match &m.state {
         MessageState::User { order, .. } => ("user", "normal", Some(integer(order.0)?), None),
@@ -727,6 +779,12 @@ fn insert_message(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Resul
                 .map_err(db)?;
             }
         },
+        MessageState::Assistant { .. } | MessageState::Compaction { .. } => {}
+    }
+    Ok(())
+}
+fn seal_copied(c: &Connection, m: &Message) -> Result<()> {
+    match &m.state {
         MessageState::Assistant { execution } | MessageState::Compaction { execution } => {
             if let MessageExecution::Finished {
                 finished_at,
@@ -738,6 +796,23 @@ fn insert_message(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Resul
                 seal_execution(c, m.id, finished_at, result, *usage)?;
             }
         }
+        MessageState::User { .. } => {}
+    }
+    Ok(())
+}
+fn copy_file_change_rows(c: &Connection, ids: &[(MessageId, MessageId)]) -> Result<()> {
+    let mut statement = c
+        .prepare_cached(
+            "INSERT INTO message_file_changes(message_id, position, path, previous_path,
+             status, stats, patch)
+             SELECT ?1, position, path, previous_path, status, stats, patch
+             FROM message_file_changes WHERE message_id=?2",
+        )
+        .map_err(db)?;
+    for (source, destination) in ids {
+        statement
+            .execute(params![destination.to_string(), source.to_string()])
+            .map_err(db)?;
     }
     Ok(())
 }
@@ -755,6 +830,8 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
     for (i, part) in parts.iter().enumerate() {
         let (body, images) = super::images::split(&part.body);
         let (kind, coverage) = match &body {
+            PartBody::Context { .. } => ("context", None),
+            PartBody::ContextBaseline { .. } => ("context_baseline", None),
             PartBody::Text { .. } => ("text", None),
             PartBody::Reasoning { .. } => ("reasoning", None),
             PartBody::Tool { .. } => ("tool", None),
@@ -956,6 +1033,7 @@ pub(super) fn finish(
     result: MessageResult,
     at: String,
     usage: Usage,
+    changes: &[crate::file_changes::StoredFileChange],
 ) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
     let mut value = message(&tx, id)?;
@@ -966,10 +1044,63 @@ pub(super) fn finish(
         _ => at,
     };
     value.finish(result.clone(), at.clone(), usage)?;
+    insert_file_changes(&tx, id, changes)?;
     seal_execution(&tx, id, &at, &result, usage)?;
+    value.changes = crate::file_changes::summarize(changes);
     record_activity(&tx, value.session_id, &at)?;
+    super::requests::finish_in(&tx, &value)?;
     tx.commit().map_err(db)?;
     Ok(value)
+}
+fn insert_file_changes(
+    c: &Connection,
+    id: MessageId,
+    changes: &[crate::file_changes::StoredFileChange],
+) -> Result<()> {
+    let mut statement = c
+        .prepare_cached(
+            "INSERT INTO message_file_changes(message_id, position, path, previous_path,
+             status, stats, patch)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(db)?;
+    for (position, change) in changes.iter().enumerate() {
+        let crate::file_changes::StoredFileChange { summary, patch } = change;
+        statement
+            .execute(params![
+                id.to_string(),
+                integer(position as u64)?,
+                summary.path,
+                summary.previous_path,
+                status_name(summary.status),
+                encode(&summary.stats)?,
+                patch
+            ])
+            .map_err(db)?;
+    }
+    Ok(())
+}
+fn status_name(status: FileChangeStatus) -> &'static str {
+    match status {
+        FileChangeStatus::Added => "added",
+        FileChangeStatus::Deleted => "deleted",
+        FileChangeStatus::Modified => "modified",
+    }
+}
+pub(super) fn file_change_patch(
+    c: &Connection,
+    id: MessageId,
+    position: u32,
+) -> Result<Option<String>> {
+    message_header(c, id)?;
+    c.query_row(
+        "SELECT patch FROM message_file_changes WHERE message_id=?1 AND position=?2",
+        params![id.to_string(), position],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(db)
+    .map(Option::flatten)
 }
 fn seal_execution(
     c: &Connection,
@@ -1014,6 +1145,7 @@ pub(super) fn recover(c: &mut Connection, at: &str) -> Result<usize> {
             params![at, encode(&MessageResult::Interrupted)?],
         )
         .map_err(db)?;
+    super::requests::recover_in(&tx)?;
     tx.commit().map_err(db)?;
     Ok(count)
 }
@@ -1110,12 +1242,18 @@ pub(super) fn copy(c: &mut Connection, source: SessionId, destination: SessionId
         [source.to_string()],
         |r| r.get::<_, Option<i64>>(0),
     )?;
-    let (branches, messages, ids) = crate::copy::history(
+    let copied = crate::copy::history(
         source,
         destination,
         branches(&tx, source)?,
         load_parts(&tx, headers)?,
     );
+    let crate::copy::CopiedHistory {
+        branches,
+        messages,
+        branch_ids: ids,
+        message_ids,
+    } = copied;
     tx.execute(
         "INSERT INTO sessions(id, project_id, root_id,
          selected_branch_id, name, title, config, origin, created_at, updated_at)
@@ -1136,8 +1274,17 @@ pub(super) fn copy(c: &mut Connection, source: SessionId, destination: SessionId
         create_root(&tx, &Branch::root(b.id, destination))?;
     }
     // Parent depths order immediate references; delivery references are deferred to commit.
+    // Seal each execution before the next insert: a session can have only one running message.
+    let source_by_copy = message_ids
+        .iter()
+        .map(|(source, destination)| (*destination, *source))
+        .collect::<std::collections::HashMap<_, _>>();
     for (message, depth) in messages.iter().zip(depths) {
-        insert_message(&tx, message, depth)?;
+        insert_writable(&tx, message, depth)?;
+        if let Some(source_id) = source_by_copy.get(&message.id) {
+            copy_file_change_rows(&tx, &[(*source_id, message.id)])?;
+        }
+        seal_copied(&tx, message)?;
     }
     for b in &branches {
         tx.execute(

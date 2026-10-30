@@ -269,6 +269,10 @@ describe('tool previews', () => {
       text: '任务：检查标题。不要修改。\n第二行',
       title: '任务：检查标题。不要修改。\n第二行',
     });
+    expect(labeled('create_agent', { message: '任务：检查标题。不要修改。', profile: 'review' })).toEqual({
+      text: '任务：检查标题。不要修改。',
+      title: '任务：检查标题。不要修改。',
+    });
     expect(labeled('mcp__fixture__query', { query: 'notes', limit: 3 })).toEqual({
       text: 'query: notes · limit: 3',
       title: 'query: notes · limit: 3',

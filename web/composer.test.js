@@ -48,7 +48,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 1 };
+      return { protocol_version: 2 };
     case 'model/list':
       await firstModels.promise;
       return {

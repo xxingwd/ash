@@ -1,8 +1,8 @@
 use crate::{
     context,
     domain::{BranchAction, BranchPreparation},
+    file_changes::{Recording, StoredFileChange},
     observation::{Observed, Watcher},
-    project::{self, Environment},
     storage::{self, Result, Store},
     AppConfig, BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session,
     SessionView, Snapshot,
@@ -17,18 +17,22 @@ use ash_core::{
     SessionId, ToolContext, ToolOutput, Usage,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex, OnceCell, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::Instant,
 };
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T>>;
+struct CompletedExecution {
+    outcome: engine::Outcome,
+    changes: Vec<StoredFileChange>,
+}
 pub(crate) struct Queued {
     pub command: Command,
     pub _bytes: Option<OwnedSemaphorePermit>,
@@ -67,6 +71,11 @@ pub(crate) enum Command {
     Message {
         id: MessageId,
         reply: Reply<Arc<Message>>,
+    },
+    FileChangePatch {
+        id: MessageId,
+        position: u32,
+        reply: Reply<Option<String>>,
     },
     Send {
         branch_id: BranchId,
@@ -141,6 +150,16 @@ pub(crate) enum Command {
         config: crate::ModelConfiguration,
         reply: Reply<()>,
     },
+    RefreshExtensions {
+        skills: bool,
+        mcp: bool,
+        reply: Reply<()>,
+    },
+    AgentOverview {
+        session_id: SessionId,
+        message_id: MessageId,
+        reply: Reply<Vec<ash_core::AgentSummary>>,
+    },
     RefreshSkills {
         reply: Reply<()>,
     },
@@ -192,6 +211,9 @@ impl Command {
             }};
         }
         match self {
+            Self::AgentOverview { reply, .. } => {
+                reject!(reply)
+            }
             Self::Projects { reply } => {
                 reject!(reply)
             }
@@ -205,6 +227,9 @@ impl Command {
                 reject!(reply)
             }
             Self::Message { reply, .. } => {
+                reject!(reply)
+            }
+            Self::FileChangePatch { reply, .. } => {
                 reject!(reply)
             }
             Self::Branch { reply, .. } => {
@@ -236,6 +261,7 @@ impl Command {
             | Self::SetMark { reply, .. }
             | Self::DefaultModel { reply, .. }
             | Self::SaveModels { reply, .. }
+            | Self::RefreshExtensions { reply, .. }
             | Self::RefreshSkills { reply }
             | Self::Subscribe { reply, .. }
             | Self::Unsubscribe { reply, .. }
@@ -248,12 +274,19 @@ impl Command {
     }
 }
 
-type EnvironmentCells = BTreeMap<(ProjectId, String), Arc<OnceCell<Arc<Environment>>>>;
+struct PreparedExecution {
+    agent: Agent,
+    context: engine::Context,
+    directory: PathBuf,
+}
+
 pub(crate) struct Resources {
     pub config: Arc<AppConfig>,
     pub sender: mpsc::WeakSender<Queued>,
     pub bytes: Arc<Semaphore>,
-    environments: Mutex<EnvironmentCells>,
+    pub(crate) mcp: Arc<crate::extensions::Mcp>,
+    pub(crate) skills: Arc<crate::extensions::Skills>,
+    instructions: Arc<ash_agent::Instructions>,
 }
 impl Resources {
     pub fn new(
@@ -262,56 +295,44 @@ impl Resources {
         bytes: Arc<Semaphore>,
     ) -> Self {
         Self {
+            mcp: Arc::new(crate::extensions::Mcp::new(config.clone())),
+            skills: Arc::new(crate::extensions::Skills::new(config.clone())),
+            instructions: Arc::new(ash_agent::Instructions::new(ash_core::user_agents_dir())),
             config,
             sender,
             bytes,
-            environments: Mutex::new(BTreeMap::new()),
         }
     }
     async fn agent(&self, session: Session, project: Project, models: &Models) -> Result<Agent> {
-        let data = self.config.data_dir.clone();
-        let extensions = tokio::task::spawn_blocking(move || {
-            crate::settings::read_extensions(&data.join("extensions.json"))
-        })
-        .await
-        .map_err(|e| AshError::Config(e.to_string()))??;
-        let key = (project.id, storage::encode(&extensions)?);
-        let cell = {
-            let mut cache = self.environments.lock().await;
-            if cache.len() >= 16 {
-                if let Some(key) = cache
-                    .iter()
-                    .find(|(_, cell)| cell.get().is_some_and(|env| Arc::strong_count(env) == 1))
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&key);
-                }
-            }
-            if cache.len() >= 16 && !cache.contains_key(&key) {
-                Arc::new(OnceCell::new())
-            } else {
-                cache.entry(key).or_default().clone()
-            }
-        };
-        let environment = cell
-            .get_or_try_init(|| async {
-                project::environment(project.directory, self.config.clone(), extensions)
-                    .await
-                    .map(Arc::new)
-            })
-            .await?
-            .clone();
-        let tools = crate::collaboration::tools(self.sender.clone(), self.bytes.clone(), &session);
         models
             .prepare(session.config.model.as_str())
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|error| AshError::Config(error.to_string()))?;
         let limit = models
             .context_window(session.config.model.as_str())
-            .map_err(|e| AshError::Config(e.to_string()))?;
-        tokio::task::spawn_blocking(move || project::configure(&environment, &session, limit))
-            .await
-            .map_err(|e| AshError::Config(e.to_string()))?
-            .map(|agent| agent.pushing_tools(tools))
+            .map_err(|error| AshError::Config(error.to_string()))?;
+        let extensions: Vec<Arc<dyn ash_core::Extension>> = vec![
+            self.instructions.clone(),
+            self.skills.clone(),
+            self.mcp.clone(),
+            Arc::new(crate::collaboration::Collaboration::new(
+                self.sender.clone(),
+                self.bytes.clone(),
+                &session,
+            )),
+        ];
+        tokio::task::spawn_blocking(move || {
+            let agent = Agent::new(
+                session.config.model.clone(),
+                ash_tools::tools(project.directory.clone())?,
+            )
+            .configure(&session.config)?;
+            Ok(agent
+                .with_prompt_context(ash_agent::PromptContext::load(&project.directory)?)
+                .with_max_context_tokens(limit)
+                .with_extensions(extensions))
+        })
+        .await
+        .map_err(|error| AshError::Config(error.to_string()))?
     }
     async fn prepare_execution(
         &self,
@@ -319,9 +340,10 @@ impl Resources {
         session: Session,
         models: &Models,
         message: &Message,
-    ) -> Result<(Agent, engine::Context)> {
+    ) -> Result<PreparedExecution> {
         let route = session.config.model.as_str().to_owned();
         let project = store.project(session.project_id).await?;
+        let directory = project.directory.clone();
         let agent = self.agent(session, project, models).await?;
         let protocol = models
             .continuation_protocol(&route)
@@ -338,7 +360,31 @@ impl Resources {
             &model,
         )
         .await?;
-        Ok((agent, context))
+        Ok(PreparedExecution {
+            agent,
+            context,
+            directory,
+        })
+    }
+
+    async fn begin_recording(
+        &self,
+        directory: &Path,
+        message: &Message,
+        cancellation: &CancellationToken,
+        shutdown: CancellationToken,
+    ) -> Option<Arc<Recording>> {
+        if message.role() != Role::Assistant {
+            return None;
+        }
+        tokio::select! {
+            result = Recording::begin(&self.config.data_dir, directory, message.id, shutdown) => {
+                result.inspect_err(|error| {
+                    tracing::warn!(%error, "file change snapshot skipped");
+                }).ok()
+            }
+            _ = cancellation.cancelled() => None,
+        }
     }
 }
 pub(crate) struct Active {
@@ -353,14 +399,30 @@ pub(crate) struct Active {
 impl Active {
     fn current_step(&self) -> Option<&Part> {
         self.temporary_parts
-            .last()
-            .or_else(|| self.message.parts.last())
+            .iter()
+            .rev()
+            .chain(self.message.parts.iter().rev())
+            .find(|part| {
+                !matches!(
+                    part.body,
+                    PartBody::Context { .. } | PartBody::ContextBaseline { .. }
+                )
+            })
     }
 
     fn update_tail(&mut self, parts: Vec<Part>, usage: Usage) -> bool {
         let changed = step_changed(
             self.current_step(),
-            parts.last().or_else(|| self.message.parts.last()),
+            parts
+                .iter()
+                .rev()
+                .chain(self.message.parts.iter().rev())
+                .find(|part| {
+                    !matches!(
+                        part.body,
+                        PartBody::Context { .. } | PartBody::ContextBaseline { .. }
+                    )
+                }),
         );
         self.temporary_parts = parts;
         self.live_usage = usage;
@@ -409,9 +471,15 @@ struct BranchPending {
     action: BranchAction,
     reply: Reply<BranchChange>,
 }
-pub(crate) struct AgentWait {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitKind {
+    Reply,
+    Cancel,
+}
+pub(crate) struct RequestWait {
     pub context: ToolContext,
-    pub targets: Vec<SessionId>,
+    pub request_id: MessageId,
+    pub kind: WaitKind,
     pub reply: Reply<ToolOutput>,
 }
 pub(crate) enum DeleteReply {
@@ -434,15 +502,24 @@ impl DeleteReply {
 #[derive(Default)]
 pub(crate) struct Scheduler {
     enabled: BTreeSet<SessionId>,
+    activated: BTreeSet<SessionId>,
     order: VecDeque<SessionId>,
     pending: bool,
 }
 impl Scheduler {
-    fn enable(&mut self, id: SessionId) {
+    pub(crate) fn enable(&mut self, id: SessionId) {
+        self.activated.insert(id);
         if self.enabled.insert(id) {
             self.order.push_back(id);
         }
         self.wake();
+    }
+    fn pause(&mut self, id: SessionId) {
+        self.activated.remove(&id);
+        self.disable(id);
+    }
+    pub(crate) fn can_wake(&self, id: &SessionId) -> bool {
+        self.activated.contains(id)
     }
     fn disable(&mut self, id: SessionId) {
         self.enabled.remove(&id);
@@ -466,6 +543,7 @@ impl Scheduler {
         Some(id)
     }
     fn clear(&mut self) {
+        self.activated.clear();
         self.enabled.clear();
         self.order.clear();
         self.pending = false;
@@ -481,12 +559,13 @@ pub(crate) struct Runtime {
     pub(crate) scheduler: Scheduler,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
     pub reservations: HashMap<MessageId, Reservation>,
-    pub waits: Vec<AgentWait>,
+    pub waits: Vec<RequestWait>,
+    pub notified: HashSet<MessageId>,
     drains: Vec<(SessionId, Reply<()>)>,
     deletions: HashMap<SessionId, DeleteReply>,
     watchers: HashMap<u64, Watcher>,
     next_observer: u64,
-    tasks: JoinSet<engine::Outcome>,
+    tasks: JoinSet<CompletedExecution>,
     events: mpsc::Sender<EngineEvent>,
     event_receiver: mpsc::Receiver<EngineEvent>,
     dirty_messages: HashSet<MessageId>,
@@ -494,6 +573,7 @@ pub(crate) struct Runtime {
     branch_pending: HashMap<SessionId, BranchPending>,
     limits: engine::Limits,
     shutting_down: bool,
+    snapshot_shutdown: CancellationToken,
     shutdown_reply: Option<Reply<()>>,
     settle_pending: bool,
 }
@@ -515,6 +595,7 @@ impl Runtime {
             stopping: HashMap::new(),
             reservations: HashMap::new(),
             waits: Vec::new(),
+            notified: HashSet::new(),
             drains: Vec::new(),
             deletions: HashMap::new(),
             watchers: HashMap::new(),
@@ -530,6 +611,7 @@ impl Runtime {
                 tools: Arc::new(Semaphore::new(16)),
             },
             shutting_down: false,
+            snapshot_shutdown: CancellationToken::new(),
             shutdown_reply: None,
             settle_pending: false,
         }
@@ -560,7 +642,7 @@ impl Runtime {
             }
         }
         self.watchers.clear();
-        self.resources.environments.lock().await.clear();
+        self.resources.mcp.close().await;
         let closed = self.store.close().await;
         if let Some(reply) = self.shutdown_reply.take() {
             let _ = reply.send(if result.is_ok() && closed.is_ok() {
@@ -685,6 +767,13 @@ impl Runtime {
             }
             Command::Message { id, reply } => {
                 let _ = reply.send(self.store.message(id).await);
+            }
+            Command::FileChangePatch {
+                id,
+                position,
+                reply,
+            } => {
+                let _ = reply.send(self.store.file_change_patch(id, position).await);
             }
             Command::ReadSession { id, reply } => {
                 let _ = reply.send(self.snapshot(Scope::Session { session_id: id }).await);
@@ -814,8 +903,25 @@ impl Runtime {
                 let result = self.save_models(config).await;
                 let _ = reply.send(result);
             }
+            Command::AgentOverview {
+                session_id,
+                message_id,
+                reply,
+            } => {
+                let result = self.agent_overview(session_id, message_id).await;
+                let _ = reply.send(result);
+            }
+            Command::RefreshExtensions { skills, mcp, reply } => {
+                if skills {
+                    self.resources.skills.refresh();
+                }
+                if mcp {
+                    self.resources.mcp.refresh();
+                }
+                let _ = reply.send(Ok(()));
+            }
             Command::RefreshSkills { reply } => {
-                self.resources.environments.lock().await.clear();
+                self.resources.skills.refresh();
                 let _ = reply.send(Ok(()));
             }
             Command::Models { current, reply } => {
@@ -923,6 +1029,20 @@ impl Runtime {
         profile: Option<String>,
         model: Option<String>,
     ) -> Result<()> {
+        let session = self
+            .new_session(id, project_id, parent, profile, model)
+            .await?;
+        self.store.create_session(session).await?;
+        self.publish_session(id).await
+    }
+    pub(crate) async fn new_session(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        parent: Option<SessionId>,
+        profile: Option<String>,
+        model: Option<String>,
+    ) -> Result<Session> {
         let config = AgentConfig::new(
             ash_core::ModelId::new(model.unwrap_or_else(|| self.selected.clone())),
             Some(Profile::builtin(
@@ -943,7 +1063,7 @@ impl Runtime {
             id
         };
         let created_at = storage::now();
-        let session = Session {
+        Ok(Session {
             id,
             project_id,
             parent_id: parent,
@@ -961,9 +1081,7 @@ impl Runtime {
             origin: None,
             updated_at: created_at.clone(),
             created_at,
-        };
-        self.store.create_session(session).await?;
-        self.publish_session(id).await
+        })
     }
     pub async fn send_input(
         &mut self,
@@ -1062,10 +1180,20 @@ impl Runtime {
         }
         Ok(session)
     }
+    fn at_capacity(&self) -> bool {
+        let waiting = self
+            .waits
+            .iter()
+            .filter(|wait| wait.kind == WaitKind::Reply)
+            .map(|wait| wait.context.session_id)
+            .collect::<HashSet<_>>()
+            .len();
+        self.active.len() >= 64 || self.active.len().saturating_sub(waiting) >= 32
+    }
     async fn dispatch(&mut self) -> Result<()> {
         let count = self.scheduler.len();
         for _ in 0..count {
-            if self.active.len() >= 32 {
+            if self.at_capacity() {
                 break;
             }
             let Some(id) = self.scheduler.next() else {
@@ -1076,7 +1204,7 @@ impl Runtime {
             }
             let session = self.store.session(id).await?;
             if self.is_stopping(&session) {
-                self.scheduler.disable(id);
+                self.scheduler.pause(id);
                 continue;
             }
             let session = self.resolve_model(session).await?;
@@ -1122,6 +1250,7 @@ impl Runtime {
         let limits = self.limits.clone();
         let cancellation = CancellationToken::new();
         let cancel = cancellation.clone();
+        let snapshot_shutdown = self.snapshot_shutdown.clone();
         let saved = session.clone();
         let running = message.clone();
         let handle = self.tasks.spawn(async move {
@@ -1132,9 +1261,21 @@ impl Runtime {
                 result = setup => result,
                 _ = cancel.cancelled() => Err(AshError::Cancelled),
             };
-            match setup {
-                Ok((agent, context)) if !cancel.is_cancelled() => {
-                    engine::run(
+            let outcome = match setup {
+                Ok(PreparedExecution {
+                    agent,
+                    context,
+                    directory,
+                }) if !cancel.is_cancelled() => {
+                    let recording = resources
+                        .begin_recording(&directory, &running, &cancel, snapshot_shutdown)
+                        .await;
+                    let agent = if let Some(recording) = recording.as_ref() {
+                        recording.wrap_write_and_edit(agent)
+                    } else {
+                        agent
+                    };
+                    let outcome = engine::run(
                         models,
                         agent,
                         context,
@@ -1147,7 +1288,15 @@ impl Runtime {
                             limits,
                         },
                     )
-                    .await
+                    .await;
+                    let changes = match recording {
+                        Some(recording) => recording.collect_changes().await,
+                        None => None,
+                    };
+                    return CompletedExecution {
+                        outcome,
+                        changes: changes.unwrap_or_default(),
+                    };
                 }
                 Ok(_) | Err(AshError::Cancelled) => {
                     committer.finish(MessageResult::Cancelled, Usage::default())
@@ -1155,6 +1304,10 @@ impl Runtime {
                 Err(error) => {
                     committer.finish(MessageResult::Failed(error.to_string()), Usage::default())
                 }
+            };
+            CompletedExecution {
+                outcome,
+                changes: Vec::new(),
             }
         });
         self.active.insert(
@@ -1267,11 +1420,11 @@ impl Runtime {
     }
     async fn completed(
         &mut self,
-        result: std::result::Result<(tokio::task::Id, engine::Outcome), tokio::task::JoinError>,
+        result: std::result::Result<(tokio::task::Id, CompletedExecution), tokio::task::JoinError>,
     ) -> Result<()> {
         self.settle_pending = true;
-        let (task_id, outcome) = match result {
-            Ok(value) => value,
+        let (task_id, completed) = match result {
+            Ok(completed) => completed,
             Err(error) => {
                 let active = self
                     .active
@@ -1280,14 +1433,20 @@ impl Runtime {
                     .ok_or(AppError::Conflict)?;
                 (
                     error.id(),
-                    engine::Outcome {
-                        message_id: active.message.id,
-                        result: MessageResult::Failed(format!("execution task failed: {error}")),
-                        usage: active.live_usage,
+                    CompletedExecution {
+                        outcome: engine::Outcome {
+                            message_id: active.message.id,
+                            result: MessageResult::Failed(format!(
+                                "execution task failed: {error}"
+                            )),
+                            usage: active.live_usage,
+                        },
+                        changes: Vec::new(),
                     },
                 )
             }
         };
+        let CompletedExecution { outcome, changes } = completed;
         let id = self
             .active
             .iter()
@@ -1297,10 +1456,10 @@ impl Runtime {
         let active = self.active.remove(&id).ok_or(AppError::Conflict)?;
         let message = self
             .store
-            .finish(outcome.message_id, outcome.result, outcome.usage)
+            .finish(outcome.message_id, outcome.result, outcome.usage, changes)
             .await?;
         if message.result().is_some_and(MessageResult::pauses_queue) {
-            self.scheduler.disable(id);
+            self.scheduler.pause(id);
         }
         self.reservations.retain(|_, r| r.owner != message.id);
         self.dirty_messages.remove(&message.id);
@@ -1525,7 +1684,7 @@ impl Runtime {
                 let _ = reply.send(result);
             }
             Ok(BranchPreparation::Apply) => {
-                self.scheduler.disable(session_id);
+                self.scheduler.pause(session_id);
                 self.branch_pending
                     .insert(session_id, BranchPending { action, reply });
                 if let Some(active) = self.active.get(&session_id) {
@@ -1627,7 +1786,7 @@ impl Runtime {
             .map(|v| v.session.id)
             .collect::<Vec<_>>();
         for target in affected {
-            self.scheduler.disable(target);
+            self.scheduler.pause(target);
             if let Some(active) = self.active.get(&target) {
                 active.cancellation.cancel();
             }
@@ -1661,7 +1820,7 @@ impl Runtime {
             if session.revision != revision {
                 return Err(AppError::Conflict.into());
             }
-            if self.active.len() >= 32
+            if self.at_capacity()
                 || self.active.contains_key(&session_id)
                 || self.branch_pending.contains_key(&session_id)
                 || self.is_stopping(&session)
@@ -1813,7 +1972,7 @@ impl Runtime {
             let mut ids = affected.into_iter().map(|s| s.id).collect::<Vec<_>>();
             ids.push(scope);
             for id in &ids {
-                self.scheduler.disable(*id);
+                self.scheduler.pause(*id);
             }
             if !ids.iter().any(|id| self.active.contains_key(id)) {
                 if let Some(replies) = self.stopping.remove(&scope) {
@@ -1845,6 +2004,7 @@ impl Runtime {
             }
         }
         self.settle_waits().await;
+        self.publish_request_notifications().await?;
         let drains = std::mem::take(&mut self.drains);
         for (root, reply) in drains {
             if reply.is_closed() {
@@ -1866,6 +2026,7 @@ impl Runtime {
         Ok(())
     }
     fn begin_shutdown(&mut self, reply: Option<Reply<()>>) {
+        self.snapshot_shutdown.cancel();
         self.shutting_down = true;
         if reply.is_some() {
             self.shutdown_reply = reply;

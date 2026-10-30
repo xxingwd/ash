@@ -99,7 +99,12 @@ describe('board agents', () => {
       active_message_id: 'run',
       current_step: {
         id: 'wait',
-        body: { kind: 'tool', name: 'wait_agent', call_id: 'call', progress: { kind: 'running', input: {} } },
+        body: {
+          kind: 'tool',
+          name: 'send_message',
+          call_id: 'call',
+          progress: { kind: 'running', input: { reply_mode: 'sync' } },
+        },
       },
     });
     expect(agentStatus(waiting)).toBe('attention');
@@ -107,14 +112,14 @@ describe('board agents', () => {
       filterAgents([waiting], { projectId: null, query: '', status: 'attention', showChildren: false }),
     ).toEqual(['waiting']);
   });
-  it('clears attention when wait_agent completes or the execution ends', () => {
+  it('clears attention when the sync request completes or the execution ends', () => {
     const waiting = session('waiting', {
       active_message_id: 'run',
       current_step: {
         id: 'wait',
         body: {
           kind: 'tool',
-          name: 'wait_agent',
+          name: 'send_message',
           call_id: 'call',
           progress: {
             kind: 'finished',

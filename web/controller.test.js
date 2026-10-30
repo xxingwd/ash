@@ -34,7 +34,7 @@ await page.addInitScript(({ project, sessions }) => {
 }, { project, sessions });
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
-    case 'initialize': return { protocol_version: 1 };
+    case 'initialize': return { protocol_version: 2 };
     case 'subscription/subscribe': {
       const scope = call.params.scope, subscription_id = String(++registration);
       subscriptions.set(subscription_id, { socket, scope });

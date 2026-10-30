@@ -4,6 +4,8 @@ mod config;
 mod context;
 mod copy;
 mod domain;
+mod extensions;
+mod file_changes;
 mod models;
 mod observation;
 mod persistence;
@@ -12,6 +14,9 @@ mod runtime;
 mod settings;
 mod skills;
 mod storage;
+
+#[cfg(test)]
+mod file_change_tests;
 
 pub use app::App;
 pub use config::AppConfig;

@@ -1,8 +1,27 @@
 # 会话按需读取：历史分页、工具结果与实时增量
 
-状态：待实施。本文替代 [todo2-abandoned.md](todo2-abandoned.md) 和
+状态：待实施，基于当前协议 v2、SQLite schema 10 的工作区。本文替代 [todo2-abandoned.md](todo2-abandoned.md) 和
 [todo11-abandoned.md](todo11-abandoned.md)，是这些计划涉及范围的统一实施入口。
 旧文件只作历史记录。本文描述目标契约，不表示源码已实现或性能已验证；所有任务完成验证后再勾选。
+
+### 当前代码基线
+
+以下是本次同步后已经存在、实施本计划时必须保留的事实，不是新增待办：
+
+- `Message` / `Part` 仍是唯一持久事实。当前 `PartBody` 已包含 `Context` 和内部 `ContextBaseline`；
+  Baseline 不进入 Web DTO，普通 Context 更新以可折叠 Part 公开。`SessionView.current_step` 在 Runtime 仍是完整 `Part`，
+  DTO 仅过滤 Baseline，尚未是本文目标的 `StepPreview`。
+- `Context`、Extensions、候选执行状态、类型化 `ToolEffect`、压缩后的 Baseline 和模型 continuation 过滤已经按
+  [todo.md](todo.md)、[DESIGN.md](DESIGN.md) 落地。历史上下文保留语义，不在本计划中重做执行准备状态机。
+- 协作工具已经是 `create_agent`、`send_message`、`cancel_request`，使用 `none` / `sync` / `async`；请求/创建幂等元数据在
+  `agent_requests` / `agent_creations`，正文仍是普通 Message/Part。本文不再使用 `agent`、`message`、`wait_agent` 作为当前接口名称。
+- Assistant Message 已有可选文件变更摘要 `changes`；文件 patch 通过 `session/fileChange {message_id, position}` 按消息和位置读取，当前实现还未带 SessionId 参数，权限校验/跨会话归属边界应在本计划实施时补齐；摘要与执行终态、协作结果在同一事务提交。
+  它与工具结果按需读取是同一物理边界原则，但不是 ToolResultResponse，也不应被历史页隐式展开。
+- 当前快照和 Message DTO 仍加载所选历史、pending、相关通信及工具完成结果；当前协议没有 `session/history` 或 `session/toolResult`，
+  也没有历史分页、观察流页面项或 MessageUpdate 增量。`PROTOCOL.md` 明确记录了完整公开快照和完整 Message upsert；这些是本计划要改变的现状。
+
+本计划因此分两类工作：保留并接入上述已完成事实；只为读路径、传输形状、结果边界和前端更新引入新契约。
+不得因为分页或 DTO 拆分而删除 Context、文件摘要、请求幂等、同步结果路由、Copy/Fork 或内部完整读取语义。
 
 ## 1. 目标与取舍
 
@@ -17,6 +36,8 @@
 | 工具结果按身份读取 | 未查看结果占用查询、传输和客户端内存 | 折叠工具预取结果 |
 | 流式增量与局部渲染 | 累计正文重复传输、无关内容重复计算 | 全历史比较、整条消息反复替换 |
 | 唯一活动组装入口、本批确认 | Engine/Runtime 双份累计内容及全消息提交回执 | 第二套可变消息镜像 |
+| Extension / Context | 已有执行准备、分类整值替换、Context Part 和压缩 Baseline | 重做执行状态机或引入第二套上下文消息 |
+| 文件变更 | Message `changes` 摘要 + `session/fileChange` patch 按需读取 | 把 patch 放入普通 Message 或工具结果快照 |
 
 分页减少消息数量，结果按需读取减少单条消息体积，增量减少重复传输；三者不能互相替代。
 首屏条数是调优参数，不是架构：初始候选为最近 20 条 Message，每页同时受字节预算约束，按生产 fixture 确定。
@@ -25,6 +46,8 @@
 本轮不做 Part 内部分页、正文分块补读、Markdown block 增量、事件日志重放、通用 JSON Patch、
 通用分页/仓储框架或新的 Agent 状态体系。WebSocket 压缩等优化只在测量剩余瓶颈后单独评估。
 不预先承诺节省比例；参数与正文仍有必要成本，全部展开结果也不意味着总读取成本消失。
+Context/Extension、协作请求幂等、文件变更记录和模型执行候选状态已经由当前代码及 [todo.md](todo.md) 负责，
+本计划只定义它们如何进入公开读路径；不复制一套执行准备或协作生命周期。
 
 ## 2. 数据流与职责
 
@@ -85,7 +108,9 @@ SQLite 保存已确认事实，Runtime 独占组装当前活动 Parts；Engine �
 | 内容 | 默认读取 |
 | --- | --- |
 | Text / Reasoning / Summary | 完整公开正文及必要元数据 |
+| Context | 已有分类整值更新；公开后续 Context Part，内部 ContextBaseline 不进入 MessageView |
 | Tool | PartId、工具名、完整参数、阶段、成功/失败概要及必要导航目标 |
+| 文件变更摘要 | Assistant Message 的可选 `changes`：总量、统计和有界文件列表；patch 不在此处内联 |
 | Image / 附件 | 稳定身份、媒体信息、受归属校验的资源引用；不内联二进制 |
 | Context 等实施基线已有变体 | 穷尽保留已有语义，不按旧 TODO 清单遗漏 |
 
@@ -95,15 +120,15 @@ Tool 的 Preparing 携原始 input_text，Running 携结构化 input，Finished 
 概要包含成功/失败标记和必要子会话目标，不包含完整错误、结构化 Agent 消息或输出正文。
 导航目标由服务端统一生成，客户端不能为了导航下载并解析结果。
 
-Part 的持久确认与工具进度正交：`PartDurability::{Temporary, Confirmed}`。
-消息快照携逐 Part 确认属性，增量显式确认；Finished 或整条 Message 结束都不能代替确认。
-同一 PartId 的 Finished 结果内容固定，确认仅改变持久性；撤销后的 PartId 不复用。
+Part 的持久确认与工具进度正交：**这是目标契约，当前代码尚未暴露 `PartDurability`，也仍以完整 Message upsert 传输结果。**
+实施时保留同一 PartId 和临时/确认边界；Finished 或整条 Message 结束不能代替确认。撤销后的 PartId 不复用。
 已确认 Part 的公开内容不可变，但消息状态、投递等元数据仍按真实变化更新，不能把整条 Message 当成不可变缓存。
 私有 Provider 数据的失效规则不改变这个公开内容契约。
 
 ### 3.3 ToolResultResponse：单个工具结果
 
 唯一 RPC 为 `session/toolResult`，输入 SessionId / MessageId / PartId，不重复返回参数。
+**这是本计划目标接口；当前代码尚未提供，Tool Finished 结果仍随完整 Message DTO 传输。**
 Runtime 校验归属与访问规则，统一选择活动结果或 Store；客户端不指定来源。
 
 - 返回 `NotReady` 或 `Available`；不存在、非工具、错误归属、存储失败使用 typed error。
@@ -115,6 +140,8 @@ Runtime 校验归属与访问规则，统一选择活动结果或 Store；客户
 输出、完整错误和结构化 Agent 消息属于结果；大正文可返回绑定历史身份的只读资源引用，附件走同一归属规则。
 资源不能接受任意文件路径，不能以当前文件冒充历史内容，不能静默截断。并发、正文、资源读取均有限额且可取消。
 不保留 part/read、session/part 等同义入口；既有 `session/message` 的未知提交结果确认用途必须保留。
+文件 patch 继续使用 `session/fileChange` 的独立身份入口；它只返回对应历史 Message 的不可变 patch，不合并进 `session/toolResult`。
+实施时不得把现有完整结果响应与新按需结果响应并存为两个长期语义；允许短期适配，但最终删除普通 Message 的重结果字段。
 
 ## 4. 历史分页与恢复
 
@@ -194,13 +221,11 @@ HistoryPage 携分支/路径身份、观察内范围身份、明确覆盖范围�
 - 已加载集合范围内的新增项先给相应完整基线，再发状态更新；通信基线是预览，不因状态变化自动补齐正文。
 - 范围外新增只更新计数/边界等必要小事实；移出、删除和消费更新不能因正文未加载而遗漏。
   页边界前进不能自动移走面板正在阅读的条目，缺失项通过下一页明确获取，不隐式无限预取。
-- 队列激活按 MessageId 从队列归入历史，或被 wait_agent 消费后按真实消费关联移出；不得都当作历史追加。
+- 队列激活按 MessageId 从队列归入历史，或被 `send_message` / `create_agent` 的真实请求结果路由消费后按请求关联移出；不得都当作历史追加。
   已加载范围的集合变更与消息状态在同批更新中一致；新进入实时历史的消息先有完整 MessageView，不重复、不丢失。
 - 原始 Agent 投递正文读取复用既有 `session/message` 的归属与权限校验，不新建通信正文接口。
-  阅读请求绑定当前观察并携 request_id，单消息基线也经观察流保序安装，RPC 仅受理。
-  未绑定观察的 `session/message` 仍可直接返回单条公开消息供未知提交结果核验；这个响应仅供核验，
-  不直接覆盖 Projection 中的实时事实。核验不要求持续订阅，也不借机返回工具结果或内联附件。
-- 工具返回的 ReceivedInput 属于工具结果，仍通过 `session/toolResult` 获取；不能以结果查询替代原始投递 Message 的读取。
+  当前 `session/message` 返回完整 Message，未来分页实现仍应保留它用于未知提交结果核验；不能用结果查询替代原始投递 Message。
+- 工具返回的 ReceivedInput 属于工具结果，目标是通过 `session/toolResult` 获取；不能以结果查询替代原始投递 Message 的读取。
   来源会话删除不抹去仍存在于目标会话的已投递正文，来源链接不是访问权限。
 
 所有集合页与正文读取受条数/字节预算约束；没有加载的仍可操作条目必须有计数与继续入口，不能静默消失。
@@ -401,7 +426,8 @@ usage、耗时、确认或结果查询不能重新解析无关正文。参数派
 
 ### A. 固定契约与基线
 
-- [ ] 固定 worktree 与用户未提交基线，核对所有 Part、协作、schema、RPC 与读模型消费者。
+- [x] 固定 worktree 与用户未提交基线，核对所有 Part、协作、schema、RPC 与读模型消费者。
+  当前基线已确认：协议 v2、schema 10、Context/Extension、协作请求表、文件变更摘要和 `session/fileChange` 已存在；历史分页/轻量 DTO/工具结果懒加载尚不存在。
 - [ ] 保存生产 fixture 的冷启动、历史、流式、结果与概览基线；分别统计输入/输出/正文/附件字节。
 - [ ] 按第 4 节落实页面/单消息基线经观察流交付、RPC 仅受理、集合读取与范围释放，固定具体 DTO 并审查分支/重连竞态。
 - [ ] 确定服务实例握手、页条数、单消息/页面/结果/队列预算与超限错误；生产超大单消息必须列入支持范围评估。
@@ -409,9 +435,10 @@ usage、耗时、确认或结果查询不能重新解析无关正文。参数派
 
 ### B. 存储与执行事实
 
-- [ ] 完成公开载荷/结果/附件物理分离和概要单一生成规则，不保留完整/轻量 JSON 双写。
+- [ ] 完成公开载荷/结果/附件/文件 patch 的物理分离和概要单一生成规则，不保留完整/轻量 JSON 双写；当前 `Message` DTO 仍内联 Tool Finished 结果和图片，`session/fileChange` 仅按 `message_id + position` 读取。
 - [ ] 完成 Store 有界父链、锚点范围与批量查询，证明未读取范围外正文、参数、重结果和图片。
 - [ ] 完成 Engine 领域变化、Runtime 唯一组装、本批不可变交付、提交前校验与按身份确认。
+  当前已实现候选执行状态与提交前校验；仍需改造累计临时尾部、完整 Parts 提交及全 Message 回执，不能把 `todo.md` 的执行状态重构视为本项全部完成。
 - [ ] 验证事务失败、并行工具顺序、重试、取消与回执丢失；不安装未确认上下文，不重执行工具。
 
 ### C. 公开读取与增量
@@ -448,7 +475,7 @@ usage、耗时、确认或结果查询不能重新解析无关正文。参数派
 | 重连与重访 | 保留阅读锚点，验证当前范围；断线新增历史以明确缺口补齐，不全历史重载 |
 | 多面板与迟到响应 | 页面/结果/观察共享，阅读独立；旧目标、分支、代次或已删除内容不复活 |
 | 概览与协作 | 无完整输入输出、无每卡片历史订阅；队列/通信有界，原始投递与工具 ReceivedInput 不混读 |
-| 队列与通信变化 | 队列激活仅出现一次，wait_agent 消费不伪造历史追加；范围外变化不丢计数/失效，不下载全部通信正文 |
+| 队列与通信变化 | 队列激活仅出现一次，`send_message` / `create_agent` 请求消费不伪造历史追加；范围外变化不丢计数/失效，不下载全部通信正文 |
 | 工具全折叠 | 已加载参数与概要正确，结果正文传输零、结果请求零，不进行隐藏结果渲染 |
 | 工具展开 | 参数立即可见，结果按需读取；未完成、空成功、失败与超大资源正确区分 |
 | Temporary → Confirmed / 撤销 | 确认不重下载、不降级；撤销后迟到结果失效，重启不复用临时内容 |
@@ -465,7 +492,7 @@ usage、耗时、确认或结果查询不能重新解析无关正文。参数派
 使用同一隔离真实后端 fixture，Rust release + Web production。分别测冷启动、连续上翻、锚点跳转、重访、重连、
 流式、首次展开、全展开及大量 Agent 概览。覆盖“很多小消息”和“少数消息含很多 Part/大参数”两类负载。
 
-记录查询范围/次数、输入/结果/正文/附件字节、页面与增量字节、服务端分配/序列化、客户端解析/内存、
+记录查询范围/次数、输入/结果/正文/附件/文件 patch 字节、页面与增量字节、服务端分配/序列化、客户端解析/内存、
 Markdown/参数派生调用、长任务、帧时间及端到端延迟。不能把旧调查中 Tool Part 占比当作结果正文节省率，
 也不能把开发资源瀑布或推迟读取当成生产总成本下降。
 

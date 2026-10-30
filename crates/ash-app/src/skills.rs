@@ -170,6 +170,26 @@ mod tests {
     }
 
     #[test]
+    fn installs_a_repository_root_skill_under_its_manifest_name() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repository");
+        let target = root.path().join(".agents/skills");
+        std::fs::create_dir_all(&target).unwrap();
+        skill(&repository, "review");
+        std::fs::write(repository.join("reference.md"), "reference").unwrap();
+        let installed = install_repository(&repository, &target).unwrap();
+        assert_eq!(installed.names, ["review"]);
+        assert!(Skill::discover(root.path())
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "review"));
+        assert_eq!(
+            std::fs::read_to_string(target.join("review/reference.md")).unwrap(),
+            "reference"
+        );
+    }
+
+    #[test]
     fn installs_collections_with_their_references_and_scripts() {
         let root = tempfile::tempdir().unwrap();
         let repository = root.path().join("repository");

@@ -3,6 +3,7 @@ import type { BoardFilters } from './pane-state';
 import { agentStatus } from './agent-status';
 import { creationOrder } from './session-order';
 import { displayToolName } from './tool-display';
+import { contextText } from './context';
 
 function searchableText(session: Session) {
   const body = session.current_step?.body;
@@ -15,7 +16,9 @@ function searchableText(session: Session) {
           ? body.progress.kind === 'finished'
             ? body.progress.text
             : ''
-          : body?.text;
+          : body?.kind === 'context'
+            ? contextText(body.update)
+            : body?.text;
   return [session.title, session.name, step].filter(Boolean).join('\n').toLowerCase();
 }
 

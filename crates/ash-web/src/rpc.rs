@@ -304,6 +304,7 @@ parameters! {
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
     ReadMessage {message_id:MessageId}
+    FileChange {message_id:MessageId,position:u32}
     Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>}
     MessageTarget {session_id:SessionId,message_id:MessageId}
 
@@ -324,11 +325,11 @@ parameters! {
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 1 {
+        if p.protocol_version != 2 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":1}));
+        return Ok(json!({"protocol_version":2}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
@@ -418,6 +419,15 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             value(dto::Message::from(
                 app.message(p.message_id).await.map_err(business)?.as_ref(),
             ))
+        }
+        "session/fileChange" => {
+            let p: FileChange = parse(params)?;
+            value(dto::FileChangePatch {
+                patch: app
+                    .file_change_patch(p.message_id, p.position)
+                    .await
+                    .map_err(business)?,
+            })
         }
         "session/send" => {
             let p: Send = parse(params)?;

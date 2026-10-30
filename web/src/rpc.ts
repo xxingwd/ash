@@ -98,7 +98,7 @@ export class RpcClient {
       };
     });
     if (generation !== this.generation) throw new RpcError('连接已替换');
-    await this.call('initialize', { protocol_version: 1 });
+    await this.call('initialize', { protocol_version: 2 });
   }
   call<T>(method: string, params: object = {}, result?: (value: T) => void): Promise<T> {
     if (!this.connected) return Promise.reject(new RpcError('连接尚未就绪'));

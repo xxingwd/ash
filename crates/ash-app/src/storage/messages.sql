@@ -56,7 +56,7 @@ CREATE TABLE messages (
         OR (delivery_kind IS 'queued' AND depth IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NULL)
         OR (delivery_kind IS 'claimed' AND depth IS NOT NULL AND delivery_by IS NOT NULL AND delivery_part IS NULL AND delivery_at IS NULL)
         OR (delivery_kind IS 'consumed' AND depth IS NULL AND source IS NOT NULL AND delivery_by IS NOT NULL AND delivery_part IS NOT NULL AND delivery_at IS NULL)
-        OR (delivery_kind IS 'withdrawn' AND depth IS NULL AND source IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NOT NULL)),
+        OR (delivery_kind IS 'withdrawn' AND depth IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NOT NULL)),
     CHECK((execution_kind IS NULL AND started_at IS NULL AND finished_at IS NULL AND result IS NULL
             AND input_tokens=0 AND output_tokens=0 AND generation_ms=0)
         OR (execution_kind IS 'running' AND started_at IS NOT NULL AND finished_at IS NULL AND result IS NULL)
@@ -72,7 +72,7 @@ CREATE TABLE message_parts (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
-    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary')),
+    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary','context','context_baseline')),
     payload TEXT NOT NULL,
     provider TEXT,
     covered_through TEXT REFERENCES messages(id),
@@ -128,4 +128,45 @@ CREATE TRIGGER message_part_insert BEFORE INSERT ON message_parts BEGIN
 END;
 CREATE TRIGGER message_part_update BEFORE UPDATE ON message_parts BEGIN
     SELECT RAISE(ABORT,'confirmed parts are immutable');
+END;
+
+-- Routing and completion metadata only. Inputs and results remain ordinary Messages.
+CREATE TABLE agent_requests (
+    input_id TEXT PRIMARY KEY,
+    source_session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    target_session TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('none','sync','async')),
+    source TEXT NOT NULL,
+    notification_id TEXT NOT NULL UNIQUE,
+    result TEXT,
+    execution_id TEXT
+);
+CREATE INDEX agent_requests_target ON agent_requests(target_session) WHERE result IS NULL;
+CREATE INDEX agent_requests_source ON agent_requests(source_session,input_id);
+CREATE TABLE agent_creations (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    source_session TEXT NOT NULL,
+    source_part TEXT NOT NULL,
+    input_id TEXT,
+    request TEXT NOT NULL,
+    UNIQUE(source_session,source_part)
+);
+CREATE TABLE message_file_changes (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK(position>=0),
+    path TEXT NOT NULL,
+    previous_path TEXT,
+    status TEXT NOT NULL CHECK(status IN ('added','deleted','modified')),
+    stats TEXT NOT NULL CHECK(json_valid(stats)),
+    patch TEXT,
+    PRIMARY KEY(message_id, position)
+);
+CREATE TRIGGER message_file_change_insert BEFORE INSERT ON message_file_changes BEGIN
+    SELECT CASE WHEN NOT EXISTS(
+        SELECT 1 FROM messages m WHERE m.id=NEW.message_id
+            AND m.role='assistant' AND m.execution_kind='running'
+    ) THEN RAISE(ABORT,'message does not accept file changes') END;
+END;
+CREATE TRIGGER message_file_change_update BEFORE UPDATE ON message_file_changes BEGIN
+    SELECT RAISE(ABORT,'file changes are immutable');
 END;

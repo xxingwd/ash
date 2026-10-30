@@ -13,7 +13,13 @@ export function agentStatus(session?: Session | null): AgentStatus {
   if (
     session?.active_message_id &&
     body?.kind === 'tool' &&
-    body.name === 'wait_agent' &&
+    ((['create_agent', 'send_message'].includes(body.name) &&
+      body.progress.kind === 'running' &&
+      body.progress.input !== null &&
+      typeof body.progress.input === 'object' &&
+      !Array.isArray(body.progress.input) &&
+      body.progress.input.reply_mode === 'sync') ||
+      body.name === 'cancel_request') &&
     body.progress.kind === 'running'
   )
     return 'attention';

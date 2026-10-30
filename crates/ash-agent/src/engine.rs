@@ -1,4 +1,5 @@
 use crate::{
+    capabilities::Capabilities,
     context::{context_bytes, estimate_request_tokens, needs_compaction},
     Agent,
 };
@@ -42,6 +43,7 @@ pub enum EngineEvent {
 pub struct Events {
     message_id: MessageId,
     route: String,
+    tools_hash: Option<String>,
     sender: mpsc::Sender<EngineEvent>,
 }
 impl Events {
@@ -49,6 +51,7 @@ impl Events {
         Self {
             message_id,
             route,
+            tools_hash: None,
             sender,
         }
     }
@@ -152,10 +155,16 @@ pub async fn run(
         cancellation,
         limits,
     } = execution;
+    let state = State {
+        capabilities: Capabilities::new(&agent),
+        context: context.model,
+        compaction: context.compaction.map(Arc::new),
+        revisions: Default::default(),
+    };
     let mut runner = Runner {
         model: model.as_ref(),
         agent,
-        context,
+        state,
         session_id,
         committer,
         events,
@@ -169,7 +178,11 @@ pub async fn run(
             .await
             .map(|_| MessageResult::Stopped(StopReason::EndTurn))
     } else {
-        runner.run_loop().await
+        async {
+            runner.prepare(ash_core::PrepareBoundary::Start).await?;
+            runner.run_loop().await
+        }
+        .await
     };
     let result = match result {
         Ok(result) => result,
@@ -181,7 +194,7 @@ pub async fn run(
 struct Runner<'a> {
     model: &'a dyn ModelClient,
     agent: Agent,
-    context: Context,
+    state: State,
     session_id: SessionId,
     committer: Committer,
     events: Events,
@@ -189,14 +202,133 @@ struct Runner<'a> {
     limits: Limits,
     usage: Usage,
 }
+
+#[derive(Clone)]
+struct State {
+    capabilities: Capabilities,
+    context: ModelContext,
+    compaction: Option<Arc<Compaction>>,
+    revisions: std::collections::BTreeMap<ash_core::ExtensionKind, u64>,
+}
+
+/// Parts and the exact candidate state derived from them travel together to confirmation.
+struct ValidatedTransition {
+    parts: Vec<Part>,
+    next: State,
+}
+
+impl State {
+    fn transition(
+        mut self,
+        agent: &Agent,
+        route: &str,
+        parts: Vec<Part>,
+    ) -> Result<ValidatedTransition, AshError> {
+        if parts
+            .iter()
+            .map(Part::byte_len)
+            .fold(0usize, usize::saturating_add)
+            > MAX_OUTPUT_BYTES
+        {
+            return Err(AppError::PayloadTooLarge.into());
+        }
+        for part in &parts {
+            if let PartBody::ContextBaseline { values } = &part.body {
+                self.context.reset_baseline(values.clone());
+            }
+        }
+        let items = parts
+            .iter()
+            .flat_map(|part| {
+                let (protocol, model) = part
+                    .provider
+                    .as_ref()
+                    .map(|data| (data.protocol.as_str(), data.model.as_str()))
+                    .unwrap_or(("", ""));
+                part.model_items(route, protocol, model)
+            })
+            .collect::<Vec<_>>();
+        self.capabilities.apply_items(agent, &items)?;
+        if !items.is_empty() {
+            self.context
+                .append_current(items.into_iter().map(Arc::new))?;
+        }
+        let hash = tools_hash(&self.capabilities.definitions())?;
+        self.context.retain_continuations(&hash);
+        self.validate()?;
+        Ok(ValidatedTransition { parts, next: self })
+    }
+
+    fn validate(&self) -> Result<(), AshError> {
+        crate::extension::validate_catalogs(&self.context.effective_context())?;
+        if context_bytes(&self.context) > MAX_OUTPUT_BYTES {
+            return Err(AppError::PayloadTooLarge.into());
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Runner<'a> {
+    async fn preparation(
+        &self,
+        boundary: ash_core::PrepareBoundary,
+    ) -> Result<(State, Vec<ash_core::ContextUpdate>), AshError> {
+        let confirmed = self.state.context.effective_context();
+        let working_directory = self.agent.working_directory();
+        let context = ash_core::PrepareContext {
+            session_id: self.session_id,
+            message_id: self.committer.message_id,
+            working_directory: &working_directory,
+            cancellation: &self.cancellation,
+            boundary,
+        };
+        let prepared =
+            crate::extension::observe(&self.agent.extensions, &self.state.revisions, &context)
+                .await?;
+        let effective = confirmed.updated(&prepared.updates);
+        crate::extension::validate_catalogs(&effective)?;
+        let mut next = self.state.clone();
+        next.capabilities
+            .refresh(&self.agent, prepared.tools, &effective)?;
+        next.revisions.extend(prepared.revisions);
+        Ok((next, confirmed.pending(&prepared.updates)))
+    }
+    async fn prepare(&mut self, boundary: ash_core::PrepareBoundary) -> Result<(), AshError> {
+        if self.agent.extensions.is_empty() && !matches!(boundary, ash_core::PrepareBoundary::Start)
+        {
+            return Ok(());
+        }
+        let (next, updates) = self.preparation(boundary).await?;
+        if self.cancellation.is_cancelled() {
+            return Err(AshError::Cancelled);
+        }
+        let parts = if self.state.context.baseline().is_none() {
+            vec![Part::new(PartBody::ContextBaseline {
+                values: self
+                    .state
+                    .context
+                    .effective_context()
+                    .updated(&updates)
+                    .into_updates(),
+            })]
+        } else {
+            updates
+                .into_iter()
+                .map(|update| Part::new(PartBody::Context { update }))
+                .collect()
+        };
+        let transition = next.transition(&self.agent, &self.events.route, parts)?;
+        self.confirm(transition).await
+    }
     fn request(&self, context: ModelContext) -> ModelRequest {
         ModelRequest {
             model: self.agent.model().clone(),
             session_id: Some(self.session_id),
-            system: self.agent.system_prompt(),
+            system: self
+                .agent
+                .prompt_with_tools(self.state.capabilities.tools()),
             context,
-            tools: self.agent.tool_definitions(),
+            tools: self.state.capabilities.definitions(),
             max_tokens: None,
         }
     }
@@ -205,10 +337,12 @@ impl<'a> Runner<'a> {
             if self.cancellation.is_cancelled() {
                 return Err(AshError::Cancelled);
             }
+            self.prepare(ash_core::PrepareBoundary::ModelRequest)
+                .await?;
             let (prepared, tokens) =
-                prepare_request(self.model, self.request(self.context.model.clone()))?;
+                prepare_request(self.model, self.request(self.state.context.clone()))?;
             let prepared = if needs_compaction(tokens, self.agent.max_context_tokens())
-                && self.context.compaction.is_some()
+                && self.state.compaction.is_some()
             {
                 drop(prepared);
                 self.compact().await?
@@ -251,6 +385,10 @@ impl<'a> Runner<'a> {
         prepared: PreparedModelRequest<'_>,
         stream_tail: bool,
     ) -> Result<ModelResponse, AshError> {
+        let events = Events {
+            tools_hash: Some(tools_hash(&self.state.capabilities.definitions())?),
+            ..self.events.clone()
+        };
         let mut attempt = 0;
         loop {
             if stream_tail {
@@ -264,7 +402,7 @@ impl<'a> Runner<'a> {
                 Ok(mut stream) => {
                     collect_response(
                         &mut stream,
-                        stream_tail.then_some(&self.events),
+                        stream_tail.then_some(&events),
                         self.usage,
                         &self.cancellation,
                     )
@@ -292,56 +430,64 @@ impl<'a> Runner<'a> {
     }
     async fn output(&mut self, mut parts: Vec<Part>, execute: bool) -> Result<bool, AshError> {
         reject_duplicate_tool_calls(&parts)?;
+        let mut next = self.state.clone();
         if execute {
-            self.execute_tool_batches(&mut parts).await;
+            if !self.agent.extensions.is_empty() {
+                let (prepared, updates) = self
+                    .preparation(ash_core::PrepareBoundary::ToolBatch)
+                    .await?;
+                next = prepared;
+                if !updates.is_empty() {
+                    for part in &mut parts {
+                        if let PartBody::Tool { progress, .. } = &mut part.body {
+                            let input = match progress {
+                                ToolProgress::Preparing { input_text } => {
+                                    serde_json::from_str(input_text).unwrap_or_default()
+                                }
+                                ToolProgress::Running { input }
+                                | ToolProgress::Finished { input, .. } => input.clone(),
+                            };
+                            *progress = ToolProgress::Finished { input, result: Err("Not executed: instructions changed. Read the following context update and decide again for the entire tool batch.".into()) };
+                            part.provider = None;
+                        }
+                    }
+                    parts.extend(
+                        updates
+                            .into_iter()
+                            .map(|update| Part::new(PartBody::Context { update })),
+                    );
+                    next.context.invalidate_continuations();
+                    let transition = next.transition(&self.agent, &self.events.route, parts)?;
+                    self.confirm(transition).await?;
+                    return Ok(false);
+                }
+            }
+            self.execute_tool_batches(&next.capabilities, &mut parts)
+                .await;
         } else {
             parts.retain(Part::is_confirmable);
         }
         let yielded = tool_calls_yielded(&parts);
-        self.confirm_parts(parts).await?;
+        let transition = next.transition(&self.agent, &self.events.route, parts)?;
+        self.confirm(transition).await?;
         Ok(yielded)
     }
-    async fn execute_tool_batches(&self, parts: &mut [Part]) {
+    async fn execute_tool_batches(&self, capabilities: &Capabilities, parts: &mut [Part]) {
         for batch in parts.chunks_mut(8) {
             stream::iter(batch)
-                .for_each_concurrent(None, |part| self.tool(part))
+                .for_each_concurrent(None, |part| self.tool(capabilities, part))
                 .await;
         }
     }
-    async fn confirm_parts(&mut self, parts: Vec<Part>) -> Result<(), AshError> {
-        if parts.is_empty() {
-            return Ok(());
+    async fn confirm(&mut self, transition: ValidatedTransition) -> Result<(), AshError> {
+        let ValidatedTransition { parts, next } = transition;
+        if !parts.is_empty() {
+            self.committer.commit(parts, self.usage).await?;
         }
-        if parts
-            .iter()
-            .map(Part::byte_len)
-            .fold(0usize, usize::saturating_add)
-            > MAX_OUTPUT_BYTES
-        {
-            return Err(AppError::PayloadTooLarge.into());
-        }
-        let items = parts
-            .iter()
-            .flat_map(|part| {
-                let (protocol, model) = part
-                    .provider
-                    .as_ref()
-                    .map(|data| (data.protocol.as_str(), data.model.as_str()))
-                    .unwrap_or(("", ""));
-                part.model_items(&self.events.route, protocol, model)
-            })
-            .collect::<Vec<_>>();
-        self.committer.commit(parts, self.usage).await?;
-        self.agent.apply_items(&items)?;
-        self.context
-            .model
-            .append_current(items.into_iter().map(Arc::new))?;
-        if context_bytes(&self.context.model) > MAX_OUTPUT_BYTES {
-            return Err(AppError::PayloadTooLarge.into());
-        }
+        self.state = next;
         Ok(())
     }
-    async fn tool(&self, part: &mut Part) {
+    async fn tool(&self, capabilities: &Capabilities, part: &mut Part) {
         let PartBody::Tool { name, progress, .. } = &mut part.body else {
             return;
         };
@@ -360,7 +506,10 @@ impl<'a> Runner<'a> {
         };
         self.events.tool(part.clone()).await;
         let result = match parsed {
-            Ok(arguments) => self.execute_tool(part.id, &name, arguments).await,
+            Ok(arguments) => {
+                self.execute_tool(capabilities, part.id, &name, arguments)
+                    .await
+            }
             Err(error) => Err(error),
         };
         let result = limit_tool_result(result).map_err(|e| e.to_string());
@@ -372,12 +521,12 @@ impl<'a> Runner<'a> {
     }
     async fn execute_tool(
         &self,
+        capabilities: &Capabilities,
         part_id: PartId,
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        let tool = self
-            .agent
+        let tool = capabilities
             .tools()
             .find(|tool| tool.name() == name)
             .ok_or_else(|| ToolError::Execution(format!("unknown tool: {name}")))?;
@@ -406,16 +555,16 @@ impl<'a> Runner<'a> {
                     None
                 };
                 let output = tool.execute(context.clone(), arguments).await?;
-                self.agent.validate_output(&output)?;
+                capabilities.validate_output(&self.agent, &output)?;
                 Ok(output)
             })
             .await?
     }
     async fn compact(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
         let plan = self
-            .context
+            .state
             .compaction
-            .take()
+            .clone()
             .ok_or_else(|| AshError::Config("no complete history prefix to compact".into()))?;
         let started = Instant::now();
         let mut part = Part::new(PartBody::Summary {
@@ -425,8 +574,8 @@ impl<'a> Runner<'a> {
         });
         self.events.tail(vec![part.clone()], self.usage).await;
         let result = self.compact_text(&plan.prefix).await.and_then(|summary| {
-            self.compacted_context(&plan, &summary)
-                .map(|(context, prepared)| (summary, context, prepared))
+            self.compacted_state(&plan, &summary)
+                .map(|(next, prepared)| (summary, next, prepared))
         });
         let elapsed_seconds = started.elapsed().as_secs();
         let progress = match &result {
@@ -442,27 +591,39 @@ impl<'a> Runner<'a> {
             },
         };
         part.body = PartBody::Summary { progress };
-        self.committer.commit(vec![part], self.usage).await?;
-        let (_, context, prepared) = result?;
-        self.context.model = context;
-        Ok(prepared)
+        let mut parts = vec![part];
+        let (next, prepared) = match result {
+            Ok((_, next, prepared)) => {
+                parts.push(Part::new(PartBody::ContextBaseline {
+                    values: next.context.effective_context().into_updates(),
+                }));
+                (next, Ok(prepared))
+            }
+            Err(error) => (self.state.clone(), Err(error)),
+        };
+        let transition = next.transition(&self.agent, &self.events.route, parts)?;
+        self.confirm(transition).await?;
+        prepared
     }
 
-    fn compacted_context(
+    fn compacted_state(
         &self,
         plan: &Compaction,
         summary: &str,
-    ) -> Result<(ModelContext, PreparedModelRequest<'a>), AshError> {
-        let mut context = self.context.model.clone();
-        context.compact(plan.prefix.history().len(), summary.to_owned())?;
-        let (prepared, tokens) = prepare_request(self.model, self.request(context.clone()))?;
+    ) -> Result<(State, PreparedModelRequest<'a>), AshError> {
+        let mut next = self.state.clone();
+        next.context
+            .compact(plan.prefix.history().len(), summary.to_owned())?;
+        next.compaction = None;
+        next.validate()?;
+        let (prepared, tokens) = prepare_request(self.model, self.request(next.context.clone()))?;
         if tokens > self.agent.max_context_tokens() {
             return Err(AshError::Config(format!(
                 "context {tokens} exceeds model limit {} after compaction",
                 self.agent.max_context_tokens()
             )));
         }
-        Ok((context, prepared))
+        Ok((next, prepared))
     }
     async fn compact_text(&mut self, prefix: &ModelContext) -> Result<String, AshError> {
         let prompt = prefix
@@ -485,6 +646,11 @@ impl<'a> Runner<'a> {
         }
         summary_text(self.call(prepared, false).await?)
     }
+}
+fn tools_hash(tools: &[ash_core::ToolDefinition]) -> Result<String, AshError> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(tools).map_err(|error| AshError::Config(error.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 fn prepare_request(
     model: &dyn ModelClient,
@@ -633,6 +799,7 @@ impl ResponseAccumulator {
                     elapsed_seconds: 0,
                 });
                 part.provider = Some(ProviderData {
+                    tools_hash: data.tools_hash,
                     route: route.into(),
                     protocol: data.protocol,
                     model: data.model,
@@ -690,9 +857,12 @@ impl ResponseAccumulator {
             ModelEvent::Stop(_) => {}
         }
     }
-    async fn update(&mut self, events: Option<&Events>, event: ModelEvent, base_usage: Usage) {
+    async fn update(&mut self, events: Option<&Events>, mut event: ModelEvent, base_usage: Usage) {
         let usage_changed = matches!(event, ModelEvent::Usage { .. });
         let part_count = self.content.len();
+        if let ModelEvent::Continuation(data) = &mut event {
+            data.tools_hash = events.and_then(|events| events.tools_hash.clone());
+        }
         self.apply(event, events.map_or("", |events| events.route.as_str()));
         if let Some(events) = events {
             if self.content.len() != part_count
@@ -910,6 +1080,7 @@ mod tests {
         let mut response = ResponseAccumulator::new();
         response.apply(
             ModelEvent::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "test".into(),
                 model: "model".into(),
                 data: serde_json::json!({"private": "opaque"}),
@@ -941,6 +1112,7 @@ mod tests {
                 protocol: "test".into(),
                 model: "model".into(),
                 data: serde_json::json!({"private": "opaque"}),
+                tools_hash: None,
             }),
             ModelEvent::Usage {
                 input_tokens: 12,
@@ -969,6 +1141,7 @@ mod tests {
                 protocol: "test".into(),
                 model: "model".into(),
                 data: serde_json::json!({"private": "opaque"}),
+                tools_hash: None,
             })
         );
         assert_eq!(response.stats().input_tokens, 12);
@@ -977,6 +1150,7 @@ mod tests {
         assert!(response.thought_started_at.is_none());
     }
 
+    #[derive(Default)]
     struct Scripted {
         responses: Mutex<VecDeque<Vec<ModelEvent>>>,
         requests: Mutex<Vec<ModelRequest>>,
@@ -1014,6 +1188,498 @@ mod tests {
             Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
         }
     }
+    fn confirmation_runner(
+        model: &dyn ModelClient,
+        agent: Agent,
+        context: ModelContext,
+    ) -> (Runner<'_>, mpsc::Receiver<EngineEvent>) {
+        let (sender, receiver) = mpsc::channel(8);
+        let id = MessageId::new();
+        let state = State {
+            capabilities: Capabilities::new(&agent),
+            context,
+            compaction: None,
+            revisions: Default::default(),
+        };
+        (
+            Runner {
+                model,
+                agent,
+                state,
+                session_id: SessionId::new(),
+                committer: Committer::new(id, sender.clone()),
+                events: Events::new(id, "test".into(), sender),
+                cancellation: CancellationToken::new(),
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(1)),
+                },
+                usage: Usage::default(),
+            },
+            receiver,
+        )
+    }
+
+    fn skill_result(tools: Vec<String>) -> Part {
+        Part::new(PartBody::Tool {
+            call_id: ash_core::ToolCallId::new(),
+            // Effects have meaning independently of a tool's name or argument shape.
+            name: "custom_loader".into(),
+            progress: ToolProgress::Finished {
+                input: serde_json::json!({"unrelated": true}),
+                result: Ok(ToolOutput {
+                    effects: vec![ash_core::ToolEffect::SkillLoaded {
+                        name: "review".into(),
+                        tools,
+                    }],
+                    ..ToolOutput::from("loaded")
+                }),
+            },
+        })
+    }
+
+    fn restricted_agent() -> Agent {
+        Agent::new(
+            ash_core::ModelId::new("test"),
+            vec![
+                ash_core::define_tool("edit", "edit", |_, (): ()| async { Ok("edited") }).unwrap(),
+            ],
+        )
+        .configure(&crate::AgentConfig::new(
+            ash_core::ModelId::new("test"),
+            Some(
+                crate::Profile::parse("empty", "---\ndescription: empty\ntools: ''\n---\nnone")
+                    .unwrap(),
+            ),
+            None,
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejected_commit_preserves_context_capabilities_and_source_revisions() {
+        let agent = restricted_agent();
+        let model = Scripted::default();
+        let (mut runner, mut receiver) = confirmation_runner(
+            &model,
+            agent,
+            ModelContext::default().with_current(Input::user("input"), vec![]),
+        );
+        let original = runner.state.context.clone();
+        let mut next = runner.state.clone();
+        next.revisions.insert(ash_core::ExtensionKind::Skills, 7);
+        let reject = async {
+            let EngineEvent::Commit(request) = receiver.recv().await.unwrap() else {
+                panic!("expected commit")
+            };
+            request
+                .reply
+                .send(Err(AppError::StorageUnavailable.into()))
+                .unwrap();
+        };
+        let transition = next
+            .transition(
+                &runner.agent,
+                &runner.events.route,
+                vec![skill_result(vec!["edit".into()])],
+            )
+            .unwrap();
+        let (result, ()) = tokio::join!(runner.confirm(transition), reject);
+        assert!(result.is_err());
+        assert_eq!(runner.state.context, original);
+        assert!(runner.state.capabilities.tools().next().is_none());
+        assert!(runner.state.revisions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_candidates_never_reach_the_committer() {
+        let cases = [
+            (
+                ModelContext::default(),
+                Part::new(PartBody::Text {
+                    text: "missing current input".into(),
+                }),
+            ),
+            (
+                ModelContext::default()
+                    .with_current(Input::user("x".repeat(MAX_OUTPUT_BYTES / 2)), vec![]),
+                Part::new(PartBody::Text {
+                    text: "y".repeat(MAX_OUTPUT_BYTES / 2 + 1),
+                }),
+            ),
+            (
+                ModelContext::default().with_current(Input::user("input"), vec![]),
+                skill_result(vec!["missing".into()]),
+            ),
+        ];
+        for (context, part) in cases {
+            let model = Scripted::default();
+            let (runner, mut receiver) =
+                confirmation_runner(&model, restricted_agent(), context.clone());
+            let next = runner.state.clone();
+            let result = next.transition(&runner.agent, &runner.events.route, vec![part]);
+            assert!(result.is_err());
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(runner.state.context, context);
+            assert!(runner.state.capabilities.tools().next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_typed_effects_enable_tools_without_inspecting_tool_names_or_arguments() {
+        let agent = restricted_agent();
+        let model = Scripted::default();
+        let (mut runner, mut receiver) = confirmation_runner(
+            &model,
+            agent.clone(),
+            ModelContext::default().with_current(Input::user("input"), vec![]),
+        );
+        let next = runner.state.clone();
+        let accept = async {
+            let EngineEvent::Commit(request) = receiver.recv().await.unwrap() else {
+                panic!("expected commit")
+            };
+            let message = Message::input(
+                MessageId::new(),
+                SessionId::new(),
+                ash_core::BranchId::new(),
+                "ack".into(),
+                ash_core::QueueOrder(1),
+                String::new(),
+            );
+            request.reply.send(Ok(Arc::new(message))).unwrap();
+        };
+        let transition = next
+            .transition(
+                &runner.agent,
+                &runner.events.route,
+                vec![skill_result(vec!["edit".into()])],
+            )
+            .unwrap();
+        let (result, ()) = tokio::join!(runner.confirm(transition), accept);
+        result.unwrap();
+        assert_eq!(
+            runner.state.capabilities.tools().next().unwrap().name(),
+            "edit"
+        );
+        let catalog = [ash_core::ContextUpdate::SkillCatalog {
+            entries: vec![ash_core::SkillEntry {
+                name: "review".into(),
+                description: "review".into(),
+                tools: vec!["edit".into()],
+            }],
+        }];
+        let catalog = ash_core::EffectiveContext::from_iter(&catalog);
+        runner
+            .state
+            .capabilities
+            .refresh(&agent, vec![], &catalog)
+            .unwrap();
+        assert_eq!(
+            runner.state.capabilities.tools().next().unwrap().name(),
+            "edit"
+        );
+        let mut another_execution = Capabilities::new(&agent);
+        another_execution.refresh(&agent, vec![], &catalog).unwrap();
+        assert!(another_execution.tools().next().is_none());
+        assert!(agent.tools().next().is_none());
+    }
+
+    #[test]
+    fn catalog_budget_validates_effective_values_instead_of_accumulating_history() {
+        let agent = Agent::new(ash_core::ModelId::new("test"), vec![]);
+        let catalogs = ["old", "new"].map(|name| {
+            Arc::new(ash_core::Item::Context(
+                ash_core::ContextUpdate::SkillCatalog {
+                    entries: vec![ash_core::SkillEntry {
+                        name: name.into(),
+                        description: "x".repeat(40 * 1024),
+                        tools: vec![],
+                    }],
+                },
+            ))
+        });
+        let state = State {
+            capabilities: Capabilities::new(&agent),
+            context: ModelContext::default().with_current(Input::user("input"), catalogs.to_vec()),
+            compaction: None,
+            revisions: Default::default(),
+        };
+        state.validate().unwrap();
+        assert_eq!(state.context.current().unwrap().1.len(), 2);
+    }
+
+    fn compaction_runner(model: &dyn ModelClient) -> (Runner<'_>, mpsc::Receiver<EngineEvent>) {
+        let agent = Agent::new(ash_core::ModelId::new("test"), vec![]);
+        let mut prefix = ModelContext::default().with_baseline(vec![]);
+        prefix.push(Input::user("history"), vec![]);
+        let (mut runner, receiver) = confirmation_runner(
+            model,
+            agent,
+            prefix.clone().with_current(Input::user("current"), vec![]),
+        );
+        runner.state.compaction = Some(Arc::new(Compaction {
+            covered_through: MessageId::new(),
+            prefix,
+        }));
+        (runner, receiver)
+    }
+
+    fn instruction_update(body: &str) -> ash_core::ContextUpdate {
+        ash_core::ContextUpdate::Instructions {
+            files: vec![ash_core::InstructionFile {
+                path: "AGENTS.md".into(),
+                body: body.into(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn chronological_update_preserves_confirmed_baseline() {
+        let model = Scripted::default();
+        let initial = instruction_update("initial");
+        let update = instruction_update("later");
+        let context = ModelContext::default()
+            .with_baseline(vec![initial.clone()])
+            .with_current(Input::user("input"), vec![]);
+        let (mut runner, mut receiver) = confirmation_runner(
+            &model,
+            Agent::new(ash_core::ModelId::new("test"), vec![]),
+            context,
+        );
+        let transition = runner
+            .state
+            .clone()
+            .transition(
+                &runner.agent,
+                &runner.events.route,
+                vec![Part::new(PartBody::Context {
+                    update: update.clone(),
+                })],
+            )
+            .unwrap();
+        let accept = async {
+            let EngineEvent::Commit(request) = receiver.recv().await.unwrap() else {
+                panic!("expected commit")
+            };
+            assert!(
+                matches!(request.parts.as_slice(), [Part { body: PartBody::Context { update: value }, .. }] if value == &update)
+            );
+            let message = Message::input(
+                MessageId::new(),
+                SessionId::new(),
+                ash_core::BranchId::new(),
+                "ack".into(),
+                ash_core::QueueOrder(1),
+                String::new(),
+            );
+            request.reply.send(Ok(Arc::new(message))).unwrap();
+        };
+        let (result, ()) = tokio::join!(runner.confirm(transition), accept);
+        result.unwrap();
+        assert_eq!(
+            runner.state.context.baseline(),
+            Some(std::slice::from_ref(&initial))
+        );
+        assert_eq!(
+            runner.state.context.context_updates(),
+            vec![initial, update]
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_atomically_promotes_latest_context_or_preserves_original() {
+        #[derive(Clone, Copy)]
+        enum Completion {
+            Success,
+            Failure,
+            Cancel,
+        }
+        struct CompactionModel(Completion);
+        impl ModelClient for CompactionModel {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                match self.0 {
+                    Completion::Success => Ok(Box::pin(futures::stream::iter([
+                        Ok(ModelEvent::Text("summary".into())),
+                        Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                    ]))),
+                    Completion::Failure => Err(ProtocolError::InvalidResponse("failed".into())),
+                    Completion::Cancel => Ok(Box::pin(futures::stream::pending())),
+                }
+            }
+        }
+        for completion in [Completion::Success, Completion::Failure, Completion::Cancel] {
+            let initial = instruction_update("initial");
+            let covered = instruction_update("covered");
+            let latest = instruction_update("retained tail");
+            let mut prefix = ModelContext::default().with_baseline(vec![initial.clone()]);
+            prefix.push(
+                Input::user("old"),
+                vec![Arc::new(ash_core::Item::Context(covered.clone()))],
+            );
+            let mut context = prefix.clone();
+            context.push(
+                Input::user("retained"),
+                vec![
+                    Arc::new(ash_core::Item::Context(latest.clone())),
+                    Arc::new(ash_core::Item::Text("keep".into())),
+                ],
+            );
+            context = context.with_current(Input::user("current"), vec![]);
+            let model = CompactionModel(completion);
+            let (mut runner, mut receiver) = confirmation_runner(
+                &model,
+                Agent::new(ash_core::ModelId::new("test"), vec![]),
+                context.clone(),
+            );
+            runner.state.compaction = Some(Arc::new(Compaction {
+                covered_through: MessageId::new(),
+                prefix,
+            }));
+            if matches!(completion, Completion::Cancel) {
+                runner.cancellation.cancel();
+            }
+            let accept = async {
+                loop {
+                    if let EngineEvent::Commit(request) = receiver.recv().await.unwrap() {
+                        match completion {
+                            Completion::Success => assert!(matches!(request.parts.as_slice(),
+                                [Part { body: PartBody::Summary { progress: SummaryProgress::Finished { .. } }, .. },
+                                 Part { body: PartBody::ContextBaseline { values }, .. }] if values == &vec![latest.clone()])),
+                            Completion::Failure => assert!(matches!(
+                                request.parts.as_slice(),
+                                [Part {
+                                    body: PartBody::Summary {
+                                        progress: SummaryProgress::Failed { .. }
+                                    },
+                                    ..
+                                }]
+                            )),
+                            Completion::Cancel => assert!(matches!(
+                                request.parts.as_slice(),
+                                [Part {
+                                    body: PartBody::Summary {
+                                        progress: SummaryProgress::Cancelled { .. }
+                                    },
+                                    ..
+                                }]
+                            )),
+                        }
+                        let message = Message::input(
+                            MessageId::new(),
+                            SessionId::new(),
+                            ash_core::BranchId::new(),
+                            "ack".into(),
+                            ash_core::QueueOrder(1),
+                            String::new(),
+                        );
+                        request.reply.send(Ok(Arc::new(message))).unwrap();
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(runner.compact(), accept);
+            if matches!(completion, Completion::Success) {
+                assert!(result.is_ok());
+                assert_eq!(
+                    runner.state.context.baseline(),
+                    Some(std::slice::from_ref(&latest))
+                );
+                assert_eq!(runner.state.context.context_updates(), vec![latest]);
+                assert!(runner.state.context.history()[0].1.iter().any(
+                    |item| matches!(item.as_ref(), ash_core::Item::Text(text) if text == "keep")
+                ));
+            } else {
+                assert!(result.is_err());
+                assert_eq!(runner.state.context, context);
+                assert_eq!(
+                    runner.state.context.context_updates(),
+                    vec![initial, covered, latest]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_summary_commit_preserves_projection_and_compaction_plan() {
+        let model = Scripted {
+            responses: Mutex::new([vec![ModelEvent::Text("summary".into())]].into()),
+            ..Default::default()
+        };
+        let (mut runner, mut receiver) = compaction_runner(&model);
+        let original = runner.state.context.clone();
+        let plan = runner.state.compaction.clone().unwrap();
+        let reject = async {
+            loop {
+                if let EngineEvent::Commit(request) = receiver.recv().await.unwrap() {
+                    assert!(matches!(
+                        request.parts[0].body,
+                        PartBody::Summary {
+                            progress: SummaryProgress::Finished { .. }
+                        }
+                    ));
+                    request
+                        .reply
+                        .send(Err(AppError::StorageUnavailable.into()))
+                        .unwrap();
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(runner.compact(), reject);
+        assert!(result.is_err());
+        assert_eq!(runner.state.context, original);
+        assert!(Arc::ptr_eq(
+            runner.state.compaction.as_ref().unwrap(),
+            &plan
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_compaction_projection_confirms_failure_instead_of_a_finished_summary() {
+        let model = Scripted {
+            responses: Mutex::new([vec![ModelEvent::Text("summary".into())]].into()),
+            ..Default::default()
+        };
+        let (mut runner, mut receiver) = compaction_runner(&model);
+        let original = runner.state.context.clone();
+        let mut invalid_prefix = runner.state.compaction.as_ref().unwrap().prefix.clone();
+        invalid_prefix.push(Input::user("not in this execution"), vec![]);
+        runner.state.compaction = Some(Arc::new(Compaction {
+            covered_through: MessageId::new(),
+            prefix: invalid_prefix,
+        }));
+        let accept = async {
+            loop {
+                if let EngineEvent::Commit(request) = receiver.recv().await.unwrap() {
+                    assert!(matches!(
+                        request.parts[0].body,
+                        PartBody::Summary {
+                            progress: SummaryProgress::Failed { .. }
+                        }
+                    ));
+                    let message = Message::input(
+                        MessageId::new(),
+                        SessionId::new(),
+                        ash_core::BranchId::new(),
+                        "ack".into(),
+                        ash_core::QueueOrder(1),
+                        String::new(),
+                    );
+                    request.reply.send(Ok(Arc::new(message))).unwrap();
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(runner.compact(), accept);
+        assert!(result.is_err());
+        assert_eq!(runner.state.context, original);
+        assert!(runner.state.compaction.is_some());
+    }
+
     async fn recorded_execution(
         model: Arc<dyn ModelClient>,
         context: Context,
@@ -1185,7 +1851,9 @@ mod tests {
         let (outcome, parts) = recorded_execution(
             model.clone(),
             Context {
-                model: ModelContext::default().with_current(Input::user("input"), Vec::new()),
+                model: ModelContext::default()
+                    .with_baseline(vec![])
+                    .with_current(Input::user("input"), Vec::new()),
                 compaction: None,
             },
             "unused".into(),
@@ -1305,7 +1973,7 @@ mod tests {
                 let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
                 let mut message = Message::compaction(MessageId::new(), &branch, String::new());
                 let cancellation = CancellationToken::new();
-                let mut prefix = ModelContext::default();
+                let mut prefix = ModelContext::default().with_baseline(vec![]);
                 prefix.push(Input::user("old input"), Vec::new());
                 let task = tokio::spawn(run(
                     Arc::new(SummaryModel(completion)),
@@ -1407,7 +2075,7 @@ mod tests {
             compaction_tokens: Some(20),
             retry: false,
         });
-        let mut prefix = ModelContext::default();
+        let mut prefix = ModelContext::default().with_baseline(vec![]);
         prefix.push(Input::user("old"), Vec::new());
         let (outcome, parts) = recorded_execution(
             model.clone(),
@@ -1447,7 +2115,7 @@ mod tests {
         });
         let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
         let id = MessageId::new();
-        let mut prefix = ModelContext::default();
+        let mut prefix = ModelContext::default().with_baseline(vec![]);
         prefix.push(Input::user("old"), Vec::new());
         let (sender, mut receiver) = mpsc::channel(8);
         let task = tokio::spawn(run(
@@ -1506,7 +2174,7 @@ mod tests {
             compaction_tokens: Some(101),
             retry: false,
         });
-        let mut prefix = ModelContext::default();
+        let mut prefix = ModelContext::default().with_baseline(vec![]);
         prefix.push(Input::user("old"), Vec::new());
         let (outcome, _) = recorded_execution(
             model.clone(),
@@ -1541,7 +2209,7 @@ mod tests {
             compaction_tokens: Some(20),
             retry: false,
         });
-        let mut prefix = ModelContext::default();
+        let mut prefix = ModelContext::default().with_baseline(vec![]);
         prefix.push(Input::user("old"), Vec::new());
         let (outcome, parts) = recorded_execution(
             model,
@@ -1582,7 +2250,7 @@ mod tests {
     }
     #[tokio::test]
     async fn automatic_compaction_keeps_tool_results_confirmed_after_loading_context() {
-        let mut prefix = ModelContext::default();
+        let mut prefix = ModelContext::default().with_baseline(vec![]);
         prefix.push(
             Input::user("old"),
             vec![Arc::new(ash_core::Item::Text("answer".into()))],
@@ -1600,6 +2268,7 @@ mod tests {
                     ModelEvent::Text("working".into()),
                     tool_event(),
                     ModelEvent::Continuation(ash_core::Continuation {
+                        tools_hash: None,
                         protocol: "test".into(),
                         model: "test".into(),
                         data: serde_json::json!({"private":"old prefix"}),
@@ -1693,7 +2362,9 @@ mod tests {
             let (outcome, parts) = recorded_execution(
                 model.clone(),
                 Context {
-                    model: ModelContext::default().with_current(Input::user("input"), Vec::new()),
+                    model: ModelContext::default()
+                        .with_baseline(vec![])
+                        .with_current(Input::user("input"), Vec::new()),
                     compaction: None,
                 },
                 output.clone(),
@@ -1764,7 +2435,9 @@ mod tests {
         .unwrap();
         let agent = Agent::new(ash_core::ModelId::new("test"), vec![tool]);
         let context = Context {
-            model: ModelContext::default().with_current(Input::user("input"), Vec::new()),
+            model: ModelContext::default()
+                .with_baseline(vec![])
+                .with_current(Input::user("input"), Vec::new()),
             compaction: None,
         };
         let (sender, receiver) = mpsc::channel(64);
@@ -1800,14 +2473,18 @@ mod tests {
     ) -> (Runner<'_>, mpsc::Receiver<EngineEvent>) {
         let (sender, receiver) = mpsc::channel(64);
         let id = MessageId::new();
+        let agent = Agent::new(ash_core::ModelId::new("test"), vec![tool]);
+        let state = State {
+            capabilities: Capabilities::new(&agent),
+            context: ModelContext::default(),
+            compaction: None,
+            revisions: Default::default(),
+        };
         (
             Runner {
                 model,
-                agent: Agent::new(ash_core::ModelId::new("test"), vec![tool]),
-                context: Context {
-                    model: ModelContext::default(),
-                    compaction: None,
-                },
+                agent,
+                state,
                 session_id: SessionId::new(),
                 committer: Committer::new(id, sender.clone()),
                 events: Events::new(id, "test".into(), sender),
@@ -1851,7 +2528,7 @@ mod tests {
         }
         let original = parts.clone();
         for part in &mut parts {
-            runner.tool(part).await;
+            runner.tool(&runner.state.capabilities, part).await;
         }
         assert_eq!(parts, original);
         assert!(matches!(
@@ -1917,7 +2594,7 @@ mod tests {
         let original = parts.clone();
         tokio::time::timeout(
             Duration::from_secs(2),
-            runner.execute_tool_batches(&mut parts),
+            runner.execute_tool_batches(&runner.state.capabilities, &mut parts),
         )
         .await
         .expect("tools in the first chunk run concurrently");
@@ -1965,7 +2642,7 @@ mod tests {
             .collect::<Vec<_>>();
         tokio::time::timeout(
             Duration::from_secs(2),
-            runner.execute_tool_batches(&mut parts),
+            runner.execute_tool_batches(&runner.state.capabilities, &mut parts),
         )
         .await
         .expect("cancellation finishes all batches");
@@ -2006,5 +2683,216 @@ mod tests {
         let outcome = task.await.unwrap();
         assert!(matches!(outcome.result, MessageResult::Failed(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    struct RefreshedTools {
+        revision: Arc<AtomicUsize>,
+        effect: Arc<AtomicUsize>,
+        change_definition: bool,
+    }
+    #[async_trait::async_trait]
+    impl ash_core::Extension for RefreshedTools {
+        fn kind(&self) -> ash_core::ExtensionKind {
+            ash_core::ExtensionKind::Mcp
+        }
+        fn revision(&self) -> u64 {
+            self.revision.load(Ordering::SeqCst) as u64
+        }
+        async fn prepare(
+            &self,
+            _: &ash_core::PrepareContext<'_>,
+        ) -> Result<ash_core::PrepareOutput, AshError> {
+            let version = self.revision.load(Ordering::SeqCst);
+            let effect = self.effect.clone();
+            let description = if self.change_definition && version > 0 {
+                "changed schema contract"
+            } else {
+                "stable remote tool"
+            };
+            let tool = ash_core::define_tool("remote", description, move |_, (): ()| {
+                effect.store(version + 1, Ordering::SeqCst);
+                async { Ok::<_, ToolError>("remote result") }
+            })?;
+            Ok(ash_core::PrepareOutput::Mcp {
+                servers: vec![ash_core::McpServerListing {
+                    name: "server".into(),
+                    description: "catalog".into(),
+                    instructions: String::new(),
+                    tools: vec![],
+                }],
+                tools: Some(vec![tool]),
+            })
+        }
+    }
+    async fn prepared_execution(
+        model: Arc<Scripted>,
+        agent: Agent,
+        reject: bool,
+    ) -> (Outcome, Vec<Part>) {
+        let session = SessionId::new();
+        let branch = ash_core::BranchId::new();
+        let id = MessageId::new();
+        let mut input = Message::input(
+            MessageId::new(),
+            session,
+            branch,
+            "input".into(),
+            ash_core::QueueOrder(1),
+            String::new(),
+        );
+        let mut message = ash_core::Branch::root(branch, session)
+            .claim(&mut input, id, String::new())
+            .unwrap();
+        let (sender, mut receiver) = mpsc::channel(64);
+        let task = tokio::spawn(run(
+            model,
+            agent,
+            Context {
+                model: ModelContext::default().with_current(Input::user("input"), vec![]),
+                compaction: None,
+            },
+            Execution {
+                session_id: session,
+                kind: MessageKind::Normal,
+                committer: Committer::new(id, sender.clone()),
+                events: Events::new(id, "test".into(), sender),
+                cancellation: CancellationToken::new(),
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(1)),
+                },
+            },
+        ));
+        while let Some(event) = receiver.recv().await {
+            if let EngineEvent::Commit(request) = event {
+                if reject {
+                    let _ = request.reply.send(Err(AppError::StorageUnavailable.into()));
+                } else {
+                    message.confirm(request.parts, request.usage).unwrap();
+                    request.reply.send(Ok(Arc::new(message.clone()))).unwrap();
+                }
+            }
+        }
+        (task.await.unwrap(), message.parts)
+    }
+    #[tokio::test]
+    async fn refresh_applies_new_executor_without_context_diff_and_invalidates_only_changed_definitions(
+    ) {
+        for change_definition in [false, true] {
+            let revision = Arc::new(AtomicUsize::new(0));
+            let effect = Arc::new(AtomicUsize::new(0));
+            let revision_for_tool = revision.clone();
+            let swap = ash_core::define_tool("swap", "refresh resources", move |_, (): ()| {
+                revision_for_tool.store(1, Ordering::SeqCst);
+                async { Ok::<_, ToolError>("refreshed") }
+            })
+            .unwrap();
+            let agent =
+                Agent::new(ash_core::ModelId::new("test"), vec![swap]).with_extensions(vec![
+                    Arc::new(RefreshedTools {
+                        revision,
+                        effect: effect.clone(),
+                        change_definition,
+                    }),
+                ]);
+            let call = |name: &str| ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: name.into(),
+                arguments: "null".into(),
+            };
+            let model = Arc::new(Scripted {
+                responses: Mutex::new(VecDeque::from([
+                    vec![
+                        ModelEvent::Continuation(ash_core::Continuation {
+                            tools_hash: None,
+                            protocol: "test".into(),
+                            model: "test".into(),
+                            data: serde_json::json!({"opaque":true}),
+                        }),
+                        call("swap"),
+                    ],
+                    vec![call("remote")],
+                    vec![ModelEvent::Text("done".into())],
+                ])),
+                requests: Mutex::new(Vec::new()),
+                compact_after_output: false,
+            });
+            let (outcome, parts) = prepared_execution(model.clone(), agent, false).await;
+            assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+            assert_eq!(
+                effect.load(Ordering::SeqCst),
+                2,
+                "must invoke the new handle even with no context diff"
+            );
+            assert_eq!(
+                parts
+                    .iter()
+                    .filter(|part| matches!(part.body, PartBody::ContextBaseline { .. }))
+                    .count(),
+                1
+            );
+            assert!(!parts
+                .iter()
+                .any(|part| matches!(part.body, PartBody::Context { .. })));
+            let requests = model.requests.lock().unwrap();
+            let has_continuation = requests[1]
+                .context
+                .current()
+                .unwrap()
+                .1
+                .iter()
+                .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(_)));
+            assert_eq!(has_continuation, !change_definition);
+        }
+    }
+    #[tokio::test]
+    async fn preparation_rejects_unknown_profile_tools_without_extensions_before_calling_the_model()
+    {
+        let agent = Agent::new(ash_core::ModelId::new("test"), vec![])
+            .configure(&crate::AgentConfig::new(
+                ash_core::ModelId::new("test"),
+                Some(
+                    crate::Profile::parse(
+                        "custom",
+                        "---\ndescription: custom\ntools: missing\n---\nbody",
+                    )
+                    .unwrap(),
+                ),
+                None,
+            ))
+            .unwrap();
+        let model = Arc::new(Scripted {
+            responses: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+            compact_after_output: false,
+        });
+        let (outcome, parts) = prepared_execution(model.clone(), agent, false).await;
+        assert!(
+            matches!(outcome.result, MessageResult::Failed(error) if error.contains("missing"))
+        );
+        assert!(parts.is_empty());
+        assert!(model.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_context_commit_prevents_any_model_request_or_candidate_effect() {
+        let effect = Arc::new(AtomicUsize::new(0));
+        let agent =
+            Agent::new(ash_core::ModelId::new("test"), vec![]).with_extensions(vec![Arc::new(
+                RefreshedTools {
+                    revision: Arc::new(AtomicUsize::new(0)),
+                    effect: effect.clone(),
+                    change_definition: false,
+                },
+            )]);
+        let model = Arc::new(Scripted {
+            responses: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+            compact_after_output: false,
+        });
+        let (outcome, parts) = prepared_execution(model.clone(), agent, true).await;
+        assert!(matches!(outcome.result, MessageResult::Failed(_)));
+        assert!(parts.is_empty());
+        assert!(model.requests.lock().unwrap().is_empty());
+        assert_eq!(effect.load(Ordering::SeqCst), 0);
     }
 }

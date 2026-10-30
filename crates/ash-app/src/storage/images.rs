@@ -122,7 +122,7 @@ mod tests {
             .unwrap();
         let part = Part::new(PartBody::Tool {
             call_id: ToolCallId::new(),
-            name: "wait_agent".into(),
+            name: "send_message".into(),
             progress: ToolProgress::Finished {
                 input: serde_json::json!({}),
                 result: Ok(ToolOutput {
@@ -155,7 +155,12 @@ mod tests {
             .await
             .unwrap();
         store
-            .finish(assistant.id, MessageResult::Yielded, Usage::default())
+            .finish(
+                assistant.id,
+                MessageResult::Yielded,
+                Usage::default(),
+                Vec::new(),
+            )
             .await
             .unwrap();
         let part_id = part.id;

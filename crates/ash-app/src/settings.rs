@@ -86,12 +86,20 @@ impl App {
 
     pub async fn save_extension_configuration(&self, config: ExtensionConfiguration) -> Result<()> {
         let path = self.data_directory().join("extensions.json");
-        tokio::task::spawn_blocking(move || {
+        let (skills, mcp) = tokio::task::spawn_blocking(move || {
             config.validate()?;
-            replace_file(&path, &serde_json::to_vec_pretty(&config)?)
+            let previous = read_extensions(&path)?;
+            let skills = previous.disabled_skills != config.disabled_skills;
+            let mcp = serde_json::to_value(&previous.mcp_servers)?
+                != serde_json::to_value(&config.mcp_servers)?;
+            replace_file(&path, &serde_json::to_vec_pretty(&config)?)?;
+            Ok::<_, anyhow::Error>((skills, mcp))
         })
         .await??;
-        self.reload_skills().await?;
+        self.call(false, 0, |reply| {
+            crate::runtime::Command::RefreshExtensions { skills, mcp, reply }
+        })
+        .await?;
         Ok(())
     }
 }

@@ -311,6 +311,120 @@ mod tests {
     use ash_core::Content;
 
     #[test]
+    fn every_protocol_projects_context_in_order_and_keeps_full_tool_schema() {
+        use ash_core::{ContextUpdate, InstructionFile, ToolDefinition};
+        let rule = |body: &str| ContextUpdate::Instructions {
+            files: vec![InstructionFile {
+                path: "AGENTS.md".into(),
+                body: body.into(),
+            }],
+        };
+        let mut request = test_support::request(Vec::new());
+        request.context = request
+            .context
+            .with_summary("SUMMARY".into())
+            .with_baseline(vec![ContextUpdate::McpCatalog {
+                servers: vec![ash_core::McpServerListing {
+                    name: "BASELINE_CATALOG".into(),
+                    description: "service".into(),
+                    instructions: String::new(),
+                    tools: vec![],
+                }],
+            }]);
+        request
+            .context
+            .append_current(
+                [
+                    Item::Text("BEFORE_UPDATE".into()),
+                    Item::Context(rule("NEW_RULE")),
+                    Item::Text("AFTER_UPDATE".into()),
+                ]
+                .into_iter()
+                .map(Arc::new),
+            )
+            .unwrap();
+        let schema = json!({"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["path"],"properties":{"path":{"type":"string","enum":["a","b"]}}}}}});
+        request.tools = vec![ToolDefinition {
+            name: "mcp__server__tool".into(),
+            description: "full schema".into(),
+            parameters_schema: schema.clone(),
+        }];
+        for (body, tool_schema) in [
+            {
+                let body = completions::build_request(request.view());
+                let schema = body["tools"][0]["function"]["parameters"].clone();
+                (body, schema)
+            },
+            {
+                let body = anthropic::build_request(request.view());
+                let schema = body["tools"][0]["input_schema"].clone();
+                (body, schema)
+            },
+            {
+                let body = responses::build_request(request.view());
+                let schema = body["tools"][0]["parameters"].clone();
+                (body, schema)
+            },
+        ] {
+            assert_eq!(tool_schema, schema);
+            let serialized = body.to_string();
+            let positions = [
+                "BASELINE_CATALOG",
+                "SUMMARY",
+                "question",
+                "BEFORE_UPDATE",
+                "NEW_RULE",
+                "AFTER_UPDATE",
+            ]
+            .map(|marker| serialized.find(marker).unwrap());
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_protocol_appends_updates_without_changing_the_existing_message_prefix() {
+        use ash_core::{ContextUpdate, InstructionFile};
+        let rule = |body: &str| ContextUpdate::Instructions {
+            files: vec![InstructionFile {
+                path: "AGENTS.md".into(),
+                body: body.into(),
+            }],
+        };
+        let mut request = test_support::request(Vec::new());
+        request.context = request.context.with_baseline(vec![rule("initial")]);
+        request
+            .context
+            .append_current([Arc::new(Item::Text("answer".into()))])
+            .unwrap();
+        let project = |request: &ModelRequest| {
+            [
+                completions::build_request(request.view())["messages"].clone(),
+                anthropic::build_request(request.view())["messages"].clone(),
+                responses::build_request(request.view())["input"].clone(),
+            ]
+        };
+        let before = project(&request);
+        request
+            .context
+            .append_current([Arc::new(Item::Context(rule("changed")))])
+            .unwrap();
+        for (before, after) in before.into_iter().zip(project(&request)) {
+            let before = before.as_array().unwrap();
+            let after = after.as_array().unwrap();
+            assert_eq!(before, &after[..before.len()]);
+            assert!(after[0].to_string().contains("<context kind="));
+            assert!(after
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("<context_update kind="));
+        }
+    }
+
+    #[test]
     fn continuation_identity_is_the_tag_adapters_store() {
         assert_eq!(
             Protocol::Responses.continuation_protocol(),
@@ -699,6 +813,7 @@ mod http_tests {
         ] {
             let adapter = adapter(protocol);
             let continuation = ash_core::Continuation {
+                tools_hash: None,
                 protocol: name.into(),
                 model: "test".into(),
                 data: json!({"type": "reasoning", "thinking": "x".repeat(8192)}),
@@ -727,10 +842,12 @@ mod http_tests {
             let text_only = test_support::request(vec![Item::Text("answer".into())]);
             for incompatible in [
                 ash_core::Continuation {
+                    tools_hash: None,
                     model: "other".into(),
                     ..continuation.clone()
                 },
                 ash_core::Continuation {
+                    tools_hash: None,
                     protocol: "other".into(),
                     ..continuation.clone()
                 },
@@ -770,6 +887,7 @@ mod http_tests {
         with_payload.insert(
             0,
             Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: json!({"thinking": "x".repeat(8192)}),

@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fmt::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -127,9 +126,17 @@ impl Skill {
         let path = std::fs::canonicalize(path).map_err(|error| {
             ash_core::AshError::Config(format!("cannot resolve {}: {error}", path.display()))
         })?;
-        Self::from_markdown(&path, &content)
+        let skill = Self::from_markdown(&path, &content)?;
+        if path.parent().and_then(Path::file_name) != Some(OsStr::new(&skill.name)) {
+            return Err(ash_core::AshError::Config(format!(
+                "skill name must match its directory: {}",
+                path.display()
+            )));
+        }
+        Ok(skill)
     }
 
+    /// Parse and validate a manifest before installation; discovery also checks its directory name.
     pub fn from_markdown(path: &Path, content: &str) -> Result<Self, ash_core::AshError> {
         Self::parse(SkillSource::File(path.to_path_buf()), content)
     }
@@ -152,14 +159,6 @@ impl Skill {
                     .into(),
             ));
         }
-        if let SkillSource::File(path) = &source {
-            if path.parent().and_then(Path::file_name) != Some(OsStr::new(&metadata.name)) {
-                return Err(ash_core::AshError::Config(format!(
-                    "skill name must match its directory: {}",
-                    path.display()
-                )));
-            }
-        }
         if metadata.description.trim().is_empty() {
             return Err(ash_core::AshError::Config(
                 "skill description must not be empty".into(),
@@ -179,12 +178,50 @@ impl Skill {
         })
     }
 
-    pub fn activate_tools(&self, mut agent: crate::Agent) -> Result<crate::Agent, ToolError> {
-        agent.apply_output(&ToolOutput {
-            installed_tools: self.tools.clone().unwrap_or_default(),
-            ..Default::default()
-        })?;
-        Ok(agent)
+    fn catalog_entry(&self) -> ash_core::SkillEntry {
+        ash_core::SkillEntry {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            tools: self.tools.clone().unwrap_or_default(),
+        }
+    }
+    fn active_context(&self) -> ash_core::ActiveSkill {
+        ash_core::ActiveSkill {
+            name: self.name.clone(),
+            source: match &self.source {
+                SkillSource::Embedded => None,
+                SkillSource::File(path) => Some(path.display().to_string()),
+            },
+            body: self.instructions.clone(),
+            tools: self.tools.clone().unwrap_or_default(),
+        }
+    }
+    /// Build the catalog, selected skill and loader from one discovered skill set.
+    /// Tools become available only after Runner validates and confirms this output.
+    pub fn prepare(
+        skills: Vec<Self>,
+        active: Option<&str>,
+    ) -> Result<ash_core::PrepareOutput, ToolError> {
+        let selected = active
+            .map(|name| {
+                skills
+                    .iter()
+                    .find(|skill| skill.name == name)
+                    .ok_or_else(|| ToolError::Execution(format!("skill not found: {name}")))
+            })
+            .transpose()?;
+        let catalog = skills.iter().map(Self::catalog_entry).collect();
+        let active_context = selected.map(Self::active_context);
+        let tools = if skills.is_empty() {
+            Vec::new()
+        } else {
+            vec![tool_with_active(skills, active)?]
+        };
+        Ok(ash_core::PrepareOutput::Skills {
+            catalog,
+            active: active_context,
+            tools: Some(tools),
+        })
     }
 
     #[must_use]
@@ -193,40 +230,16 @@ impl Skill {
     }
 }
 
-pub fn install(
-    mut agent: crate::Agent,
-    mut skills: Vec<Skill>,
-    active_skill: Option<&Skill>,
-) -> Result<crate::Agent, ToolError> {
-    if skills.is_empty() && active_skill.is_none() {
-        return Ok(agent);
-    }
-    if let Some(active) = active_skill {
-        if !skills.iter().any(|skill| skill.name == active.name) {
-            skills.push(active.clone());
-        }
-    }
-    skills.sort_by(|left, right| left.name.cmp(&right.name));
-    if let Some(active) = active_skill {
-        agent = active.activate_tools(agent)?;
-    }
-    agent.installing_tools([tool_with_active(skills, active_skill)?])
-}
-
 fn tool_with_active(
     skills: Vec<Skill>,
-    active_skill: Option<&Skill>,
+    active_skill: Option<&str>,
 ) -> Result<Arc<dyn Tool>, ToolError> {
-    let instructions = format!(
-        "{}\n\n{}",
-        SKILL_INSTRUCTIONS.trim(),
-        skills_context(&skills, active_skill).unwrap_or_default()
-    );
-    let active_name = active_skill.map(|skill| skill.name.clone());
+    let instructions = SKILL_INSTRUCTIONS.trim().to_string();
+    let active_name = active_skill.map(str::to_owned);
     let skills = Arc::new(skills);
     let tool = define_tool(
         SKILL_TOOL_NAME,
-        "Load a specialized skill when its description matches the task. The name must match one of the skills listed in the system prompt.",
+        "Load a specialized skill when its description matches the task. The name must match the current skill catalog.",
         move |_ctx, args: SkillArgs| {
             let skills = Arc::clone(&skills);
             let already_active = active_name.as_deref() == Some(args.name.as_str());
@@ -235,14 +248,14 @@ fn tool_with_active(
                 // run them off the async worker threads.
                 tokio::task::spawn_blocking(move || {
                     let text = load_skill(&skills, &args.name, already_active)?;
-                    let installed_tools = skills
+                    let tools = skills
                         .iter()
                         .find(|skill| skill.name == args.name)
                         .and_then(|skill| skill.tools.clone())
                         .unwrap_or_default();
                     Ok::<_, ToolError>(ToolOutput {
                         text,
-                        installed_tools,
+                        effects: vec![ash_core::ToolEffect::SkillLoaded { name: args.name, tools }],
                         ..ToolOutput::default()
                     })
                 })
@@ -254,30 +267,6 @@ fn tool_with_active(
         },
     )?;
     Ok(with_tool_instructions(tool, instructions))
-}
-
-pub(crate) fn skills_context(skills: &[Skill], active_skill: Option<&Skill>) -> Option<String> {
-    if skills.is_empty() && active_skill.is_none() {
-        return None;
-    }
-    let mut output = String::from("<skills>\n## Available skills\n");
-    if skills.is_empty() {
-        output.push_str("- None discovered.\n");
-    } else {
-        for skill in skills {
-            let _ = writeln!(output, "- `{}`: {}", skill.name, skill.description);
-        }
-    }
-    if let Some(skill) = active_skill {
-        let _ = writeln!(
-            output,
-            "\n## Active skill: {}\n\n{}",
-            skill.name,
-            skill.instructions()
-        );
-    }
-    output.push_str("</skills>");
-    Some(output)
 }
 
 fn load_skill(skills: &[Skill], name: &str, already_active: bool) -> Result<String, ToolError> {
@@ -298,11 +287,14 @@ fn load_skill(skills: &[Skill], name: &str, already_active: bool) -> Result<Stri
             ToolError::Execution(format!("skill not found: {name}.{suffix}"))
         })?;
     let mut output = vec![
-        format!("<skill_content name=\"{}\">", skill.name),
-        format!("# Skill: {}", skill.name),
+        format!(
+            "<skill_content name=\"{}\">",
+            ash_core::escape_xml(&skill.name)
+        ),
+        format!("# Skill: {}", ash_core::escape_xml(&skill.name)),
         String::new(),
         if already_active {
-            "This skill's instructions are already present in the system context.".into()
+            "This skill's instructions are already present in the active skill context.".into()
         } else {
             skill.instructions().trim().to_string()
         },
@@ -312,17 +304,21 @@ fn load_skill(skills: &[Skill], name: &str, already_active: bool) -> Result<Stri
         let files = skill_files(path)?;
         output.extend([
             String::new(),
-            format!("Base directory for this skill: {}", directory.display()),
+            format!(
+                "Base directory for this skill: {}",
+                ash_core::escape_xml(&directory.to_string_lossy())
+            ),
             "Relative paths in this skill are relative to this base directory.".into(),
             "Note: file list is sampled.".into(),
             String::new(),
             "<skill_files>".into(),
         ]);
-        output.extend(
-            files
-                .iter()
-                .map(|file| format!("<file>{}</file>", file.display())),
-        );
+        output.extend(files.iter().map(|file| {
+            format!(
+                "<file>{}</file>",
+                ash_core::escape_xml(&file.to_string_lossy())
+            )
+        }));
         output.push("</skill_files>".into());
     }
     output.push("</skill_content>".into());
@@ -388,7 +384,26 @@ fn parse_frontmatter(content: &str) -> Result<(String, String), ash_core::AshErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::ModelId;
+    use ash_core::{EffectiveContext, ModelId};
+
+    fn prepared_skills(
+        skills: Vec<Skill>,
+        active: Option<&str>,
+    ) -> (EffectiveContext, Vec<Arc<dyn Tool>>) {
+        let ash_core::PrepareOutput::Skills {
+            catalog,
+            active,
+            tools,
+        } = Skill::prepare(skills, active).unwrap()
+        else {
+            panic!("expected skill contribution")
+        };
+        let updates = [
+            ash_core::ContextUpdate::SkillCatalog { entries: catalog },
+            ash_core::ContextUpdate::ActiveSkill { skill: active },
+        ];
+        (EffectiveContext::from_iter(&updates), tools.unwrap())
+    }
 
     #[tokio::test]
     async fn embedded_creator_is_disclosed_and_loads_without_a_source_directory() {
@@ -397,17 +412,16 @@ mod tests {
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "skill-creator");
         assert!(matches!(skills[0].source, SkillSource::Embedded));
-        let agent = install(
-            crate::Agent::new(ModelId::new("model"), Vec::new()),
-            skills,
-            None,
-        )
-        .unwrap();
-        let prompt = agent.system_prompt().unwrap();
+        let (context, tools) = prepared_skills(skills, None);
+        let prompt = context
+            .iter()
+            .map(|update| update.model_input().text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(prompt.contains("`skill-creator`: Create or update an Ash skill"));
         assert!(!prompt.contains("# Create an Ash skill"));
-        let output = agent
-            .tools()
+        let output = tools
+            .iter()
             .find(|tool| tool.name() == SKILL_TOOL_NAME)
             .unwrap()
             .execute(
@@ -423,7 +437,9 @@ mod tests {
             .await
             .unwrap();
         assert!(output.text.contains("# Create an Ash skill"));
-        assert!(output.installed_tools.is_empty());
+        assert!(
+            matches!(output.effects.as_slice(), [ash_core::ToolEffect::SkillLoaded { tools, .. }] if tools.is_empty())
+        );
         assert!(!output.text.contains("Base directory for this skill:"));
         assert!(!output.text.contains("<skill_files>"));
         assert!(root.path().read_dir().unwrap().next().is_none());
@@ -463,8 +479,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn skill_preparation_rejects_active_names_outside_the_discovered_catalog() {
+        let skills = Skill::builtins().unwrap();
+        assert!(
+            matches!(Skill::prepare(skills, Some("missing")), Err(ToolError::Execution(error)) if error == "skill not found: missing")
+        );
+    }
+
     #[tokio::test]
-    async fn installed_skill_owns_context_without_repeating_active_body() {
+    async fn prepared_skill_owns_context_without_repeating_active_body() {
         let skill = Skill {
             name: "example".into(),
             description: "example description".into(),
@@ -473,16 +497,41 @@ mod tests {
             source: SkillSource::File(PathBuf::from("example.md")),
         };
         let base = crate::Agent::new(ModelId::new("model"), Vec::new());
-        let idle = install(base.clone(), vec![skill.clone()], None).unwrap();
-        assert!(idle
-            .system_prompt()
+        let (context, tools) = prepared_skills(vec![skill.clone()], None);
+        assert!(context
+            .iter()
+            .any(|update| update.model_input().text().contains("example description")));
+        let mut idle = crate::capabilities::Capabilities::new(&base);
+        idle.refresh(
+            &base,
+            vec![(ash_core::ExtensionKind::Skills, tools)],
+            &context,
+        )
+        .unwrap();
+        assert!(!base
+            .prompt_with_tools(idle.tools())
             .unwrap()
-            .contains("example description"));
-        assert!(!idle.system_prompt().unwrap().contains("specialized rules"));
-        let agent = install(base.clone(), vec![skill.clone()], Some(&skill)).unwrap();
-        let prompt = agent.system_prompt().unwrap();
+            .contains("specialized rules"));
+        let (context, tools) = prepared_skills(vec![skill.clone()], Some(&skill.name));
+        let prompt = context
+            .iter()
+            .map(|update| update.model_input().text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut capabilities = crate::capabilities::Capabilities::new(&base);
+        capabilities
+            .refresh(
+                &base,
+                vec![(ash_core::ExtensionKind::Skills, tools)],
+                &context,
+            )
+            .unwrap();
         assert_eq!(prompt.matches("specialized rules").count(), 1);
-        let output = agent
+        assert!(!base
+            .prompt_with_tools(capabilities.tools())
+            .unwrap()
+            .contains("specialized rules"));
+        let output = capabilities
             .tools()
             .next()
             .unwrap()
@@ -501,16 +550,18 @@ mod tests {
         assert!(!output.text.contains("specialized rules"));
         assert!(output.text.contains("already present"));
         assert!(output.text.contains("Base directory"));
-        assert!(agent
-            .restrict_tools(&[SKILL_TOOL_NAME])
-            .system_prompt()
-            .is_none());
+        capabilities
+            .refresh(
+                &base,
+                vec![(ash_core::ExtensionKind::Skills, Vec::new())],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        assert!(base.prompt_with_tools(capabilities.tools()).is_none());
         assert!(base.system_prompt().is_none());
-        assert!(install(base, Vec::new(), None)
-            .unwrap()
-            .tools()
-            .next()
-            .is_none());
+        let (context, tools) = prepared_skills(Vec::new(), None);
+        assert!(tools.is_empty());
+        assert!(context.iter().all(ash_core::ContextUpdate::is_empty));
     }
 
     #[test]
@@ -564,6 +615,17 @@ mod tests {
             "parent instructions",
         );
         write_skill(&nested.join(".agents/skills"), "review", "project review");
+        write_skill(&home_skills, "global-only", "global-only instructions");
+        write_skill(
+            &nested.join(".agents/skills"),
+            "cwd-only",
+            "cwd-only instructions",
+        );
+        write_skill(
+            &nested.join("deeper/.agents/skills"),
+            "deeper",
+            "ignored deeper instructions",
+        );
 
         let skills = Skill::discover_from(&nested, Some(&home_skills)).unwrap();
 
@@ -572,9 +634,11 @@ mod tests {
                 .iter()
                 .map(|skill| skill.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["review", "skill-creator"]
+            vec!["cwd-only", "global-only", "review", "skill-creator"]
         );
-        assert_eq!(skills[0].instructions(), "project review");
+        let loaded = load_skill(&skills, "review", false).unwrap();
+        assert!(loaded.contains("project review"));
+        assert!(!loaded.contains("user review"));
     }
 
     #[test]
@@ -695,6 +759,22 @@ mod tests {
                 .to_string()
         ));
         assert!(!output.contains("SKILL.md</file>"));
+    }
+
+    #[test]
+    fn skill_resource_paths_are_escaped_without_changing_markdown_instructions() {
+        let root = tempfile::tempdir().unwrap();
+        let skills_dir = root.path().join("skills & <metadata>");
+        let directory = skills_dir.join("review");
+        let body = "# Review\nPreserve <code> & Markdown.";
+        write_skill(&skills_dir, "review", body);
+        std::fs::write(directory.join("notes & <metadata>.md"), "notes").unwrap();
+        let skills = Skill::load_from_dir(&skills_dir).unwrap();
+        let output = load_skill(&skills, "review", false).unwrap();
+        assert!(output.contains(body));
+        assert!(output.contains(&ash_core::escape_xml(&directory.to_string_lossy())));
+        assert!(output.contains("notes &amp; &lt;metadata&gt;.md</file>"));
+        assert!(!output.contains("skills & <metadata>"));
     }
 
     #[test]

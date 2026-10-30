@@ -42,22 +42,68 @@ head and creates its assistant child in one transaction. A session has at most o
 Assistant and manual compaction messages have Running/Finished execution with usage and a terminal
 result. These are facts; transient preparation and model calls do not add message phases.
 
-Parts contain Text, Image, Reasoning, Tool or Summary. Tool progress distinguishes incomplete JSON,
+Parts contain Text, Image, Reasoning, Tool, Summary, host-generated Context, or an internal
+ContextBaseline. The initial baseline records effective context and is hidden from public DTOs;
+later Context updates append chronologically without rewriting the existing prefix. Baselines render
+as `<context kind="...">` and updates as `<context_update kind="...">` in model input. Tool progress distinguishes incomplete JSON,
 parsed running input and a finished result. Tool call IDs belong to provider exchanges; PartId is
 the durable application identity. Tool results preserve images and structured received inputs.
 Summary progress is Running, Finished, Failed or Cancelled. Manual and automatic triggers use the
 same engine operation and stable PartId from live preview to durable result. Running summaries are
 temporary; terminal summaries are confirmed. Only Finished summaries replace model context and
-invalidate covered provider continuations; only that variant carries text and covered_through.
-Their coverage references an ancestor Message, not insertion
+invalidate covered provider continuations; only that variant carries text, covered_through and elapsed time.
+Summary never stores context. Successful compaction atomically confirms the Summary and a baseline
+of the full latest effective context, including retained tail updates. Previous-window updates are
+removed from model projection, not persisted history. Summary coverage references an ancestor Message, not insertion
 time or a numeric public sequence. Failed and cancelled summaries preserve the original context.
 
-SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images.
+SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images. Agent request/creation tables hold only routing and idempotency metadata; content remains in Messages.
 All typed images, including tool attachments and received Agent inputs, use BLOBs. Headers and
 indexed parent traversal are loaded before a batch of selected Parts and a batch of their images;
 other branches' payloads are not read. Summary coverage stops model-context traversal before covered
 images. Foreign keys, immutable-content triggers, CHECKs and uniqueness constraints protect the
 model. WAL, FULL synchronization and a canonical-directory OS lock protect local durability.
+
+## Execution preparation
+
+App owns the Instructions, Skills and Mcp resources; collaboration reads Runtime facts. A small
+Extension contract returns typed Context observations and optional replacement tool candidates.
+Runner observes at Start, before model requests for invalidated sources/current Agent summaries,
+and before tool batches for the fixed global/cwd instruction sources. It validates ownership, duplicate names,
+Profile and skill capabilities, folds/diffs against confirmed Context, commits through the existing
+Committer, then replaces the validated execution state. No polling, plugin loader or general lifecycle registry
+is needed. A handle refresh without a content diff still replaces executors; model-visible tool
+changes invalidate private continuations.
+
+Source names distinguish Instructions (AGENTS.md) from Collaboration (Agent tools and summaries).
+Instructions owns its file reads and preparation, reusing the shared InstructionFile value.
+App explicitly assembles the complete source list; setting PromptContext only sets the environment.
+Skill::prepare builds catalogs, selected body and loader together without installing capabilities.
+Candidate tool selection replaces source catalogs, validates names and Profile, then enables Skill
+capabilities. Agent holds only its fixed configuration, base catalog, environment and source list.
+Runner owns Capabilities (source tools, enabled executors and loaded skills) and ModelContext, source
+revisions and the compaction plan in one execution State. A candidate State remains separate until
+confirmation succeeds; no fallible local state transition happens after the durable commit.
+Skill loaders return ToolEffect::SkillLoaded with explicit skill and tool names. Runner applies these
+typed effects to the candidate before confirmation, without interpreting tool names or raw arguments.
+Effects are runtime-only: serialization omits them and historical tool results never reactivate them.
+Runner caps the combined effective Skill/MCP/Agent catalog text at 64 KiB after rendering, including
+retained categories. Oversized catalogs fail before context commit or tool application; entries and
+tool schemas are never silently discarded. This is separate from history/request token budgeting.
+
+Context is a Part on the current execution, never a separate queued Message. Its five categories
+replace complete values; omission preserves state and an explicit empty value revokes it. Providers
+share one model-text projection and preserve Item order. Dynamic rules/catalogs move out of system
+prompts. Instructions use only the global configuration and current working directory; tool targets
+never change that scope or trigger another rule read.
+Prompt metadata shares XML escaping across Context, environment and Skill results; Markdown bodies
+remain verbatim. These tags are presentation, while Rust enums and host Parts carry identity.
+
+Finished summaries preserve effective Context independently of generated prose. Replay restores
+covered categories unless retained Items update them, including explicit revocation. Fork follows
+only its prefix; Copy remaps structured internal identities without cloning resources or control.
+Skills and MCP invalidate independently; MCP connections are shared by working directory/config.
+See [context-updates.md](docs/context-updates.md) and [COLLABORATION.md](COLLABORATION.md).
 
 ## Execution and queue
 
@@ -76,7 +122,11 @@ new genuine input enables work. No read, subscription, reconnect or unarchive ac
 Startup marks running Messages Interrupted and starts all queues disabled; it never replays tools.
 
 The engine owns a non-Clone Committer. Confirmed Parts, consumed Agent inputs and cumulative usage
-commit in one transaction before the next model request. A runtime temporary tail overlays durable
+commit in one transaction before the next model request. Projection append, capability validation,
+effective catalog budgets, output/context size checks and continuation filtering run on a candidate
+before this commit. A rejected commit leaves the previous execution State intact. Compaction follows
+the same order, validating the replacement projection before atomically confirming the Finished Summary
+and its baseline. A runtime temporary tail overlays durable
 Parts for display. Streaming, retries and terminal completion emit complete Message upserts. An
 upsert replaces the whole Parts array, so removed temporary text disappears; it is not append-only.
 Confirmed tool effects remain after cancellation, while unfinished attempts are discarded. CLI
@@ -86,10 +136,19 @@ timers never scan business state.
 ModelContext is an execution-local projection of user inputs and ordered Items, with no persisted
 execution boundaries. Providers emit each tool call and result before the next Item; tool execution
 can still run in parallel. Private provider continuation data lives on its owning Part with route,
-protocol and model identity. It never enters public DTOs. Summary prefix changes invalidate old
+protocol, model identity and a hash of the effective tool definitions. Preparation retains only compatible
+continuations, including across execution recreation and restart. It never enters public DTOs. Summary prefix changes invalidate old
 continuations; switching models invalidates existing branch prefixes even after switching back.
 A fork drops inherited private continuations in projection without mutating shared history. New
 responses on that branch may retain valid continuations. Copy strips private continuations.
+An assistant execution may carry a net file-change summary outside its model context. Its patches
+live in message_file_changes and are fetched separately. The execution task records a private Git
+baseline, or copies explicit write/edit targets when Git is unavailable. Tool wrappers preserve the
+catalog, including Profile-restricted capabilities enabled later by a Skill; Extension refreshes do
+not bypass recording. Runtime performs no filesystem scans. Finalization, changes and Agent result
+delivery commit in one SQLite transaction. Copy remaps the records to its new Message identities;
+Fork shares the original facts. Recovery never invents missing diffs.
+
 
 ## Fork, regenerate, edit and copy
 
@@ -142,7 +201,7 @@ Projects/project/session scopes return complete public snapshots followed by cha
 snapshot contains the selected path, selected pending queue, all branch cursors, related Agent
 summaries and actual communications. Other branches' payloads are loaded when selected. No content
 fetch, cursor history API, polling or separate collaboration log is required to render it. Session
-views include the current Part from the live execution or the selected head. It is not stored
+views include the current Part from the live execution or the selected head, excluding Context preparation Parts. It is not stored
 separately or summarized. Cards reuse the conversation Step renderer. Project subscribers receive
 this Part with session changes. Overviews publish at step identity changes, tool or summary phase
 changes, content commits and execution lifecycle or other session data changes. Text, tool argument,

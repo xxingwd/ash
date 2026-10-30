@@ -1,22 +1,50 @@
-//! Bounded reading of one `AGENTS.md`.
+//! Global and cwd instructions, with bounded ordinary-file reads.
+use ash_core::{
+    AshError, Extension, ExtensionKind, InstructionFile, PrepareBoundary, PrepareContext,
+    PrepareOutput,
+};
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AgentsFile {
-    pub path: PathBuf,
-    pub content: String,
+pub struct Instructions {
+    global_directory: Option<PathBuf>,
+}
+impl Instructions {
+    pub fn new(global_directory: Option<PathBuf>) -> Self {
+        Self { global_directory }
+    }
 }
 
-impl AgentsFile {
-    pub(crate) fn render(&self) -> String {
-        format!(
-            "Instructions from {}:\n{}",
-            self.path.display(),
-            self.content
-        )
+#[async_trait::async_trait]
+impl Extension for Instructions {
+    fn kind(&self) -> ExtensionKind {
+        ExtensionKind::Instructions
+    }
+    async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+        if matches!(context.boundary, PrepareBoundary::ModelRequest) {
+            return Ok(PrepareOutput::default());
+        }
+        let cwd = context.working_directory.to_path_buf();
+        let global = self.global_directory.clone();
+        let files = tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            if let Some(global) = global {
+                if let Some(file) = read(&global)? {
+                    files.push(file);
+                }
+            }
+            if let Some(file) = read(&cwd)? {
+                if !files.iter().any(|previous| previous.path == file.path) {
+                    files.push(file);
+                }
+            }
+            Ok::<_, AshError>(files)
+        })
+        .await
+        .map_err(|error| AshError::Config(error.to_string()))??;
+        Ok(PrepareOutput::Instructions { files })
     }
 }
 
@@ -30,7 +58,7 @@ struct InstructionReadError {
 
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
 
-pub(crate) fn read(directory: &Path) -> std::io::Result<Option<AgentsFile>> {
+fn read(directory: &Path) -> std::io::Result<Option<InstructionFile>> {
     let path = directory.join("AGENTS.md");
     let with_path = |source: std::io::Error| {
         std::io::Error::new(
@@ -77,9 +105,9 @@ pub(crate) fn read(directory: &Path) -> std::io::Result<Option<AgentsFile>> {
     }
     let content = String::from_utf8(bytes)
         .map_err(|error| with_path(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
-    Ok(Some(AgentsFile {
-        path,
-        content: format!(
+    Ok(Some(InstructionFile {
+        path: path.display().to_string(),
+        body: format!(
             "{}{}",
             content.trim(),
             if truncated {

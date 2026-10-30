@@ -167,7 +167,7 @@ async fn registering_a_project_requires_an_existing_directory_and_creates_nothin
 
 #[tokio::test]
 async fn obsolete_and_unknown_schemas_are_rejected_without_modifying_the_database() {
-    for version in [6, 99] {
+    for version in [6, 7, 8, 99] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ash.sqlite3");
         let database = rusqlite::Connection::open(&path).unwrap();
@@ -363,6 +363,8 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
             break;
         }
     }
+    // Context is confirmed before the model starts; its revision is a setup event.
+    while observer.receiver.try_recv().is_ok() {}
     tokio::time::pause();
     for (delta, expected) in [("first", "first"), (" second", "first second")] {
         sender.send(ModelEvent::Text(delta.into())).unwrap();
@@ -729,7 +731,12 @@ async fn session_activity_survives_reopen_without_changing_on_reads_or_metadata_
         submitted.updated_at
     );
     let finished = store
-        .finish(assistant.id, MessageResult::Yielded, Usage::default())
+        .finish(
+            assistant.id,
+            MessageResult::Yielded,
+            Usage::default(),
+            Vec::new(),
+        )
         .await
         .unwrap();
     let ash_core::MessageExecution::Finished { finished_at, .. } = finished.execution().unwrap()
@@ -969,6 +976,132 @@ async fn old_schema_is_rejected_without_rewriting_history() {
         input.to_string()
     );
 }
+
+#[tokio::test]
+async fn schema_five_is_rejected_without_rewriting_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = store_root(&store, dir.path()).await;
+    let branch = store.session(id).await.unwrap().selected_branch_id;
+    let input = MessageId::new();
+    store
+        .send(branch, input, "preserved".into(), None, None)
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
+    database.execute_batch("PRAGMA user_version=5;").unwrap();
+    let error = match Store::open(dir.path()).await {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("schema 5 was accepted"),
+    };
+    assert!(error.contains("expected 10"), "{error}");
+    assert_eq!(
+        database
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        database
+            .query_row("SELECT id FROM messages", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        input.to_string()
+    );
+}
+
+#[tokio::test]
+async fn copy_remaps_file_changes_without_rewriting_patches_and_fork_shares_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let source = store_root(&store, dir.path()).await;
+    let branch = store.session(source).await.unwrap().selected_branch_id;
+    store
+        .send(branch, MessageId::new(), "input".into(), None, None)
+        .await
+        .unwrap();
+    let (_, assistant) = store
+        .claim(branch, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let patch = format!("diff for {} path/should-stay", assistant.id);
+    store
+        .finish(
+            assistant.id,
+            MessageResult::Yielded,
+            Usage::default(),
+            vec![crate::file_changes::StoredFileChange {
+                summary: ash_core::FileChange {
+                    path: "kept.txt".into(),
+                    previous_path: None,
+                    status: ash_core::FileChangeStatus::Added,
+                    stats: ash_core::FileChangeStats::Lines {
+                        added: 1,
+                        deleted: 0,
+                    },
+                },
+                patch: Some(patch.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let destination = SessionId::new();
+    store.copy_session(source, destination).await.unwrap();
+    let copied_id: String = {
+        let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
+        database
+            .query_row(
+                "SELECT id FROM messages WHERE session_id=?1 AND role='assistant'",
+                [destination.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let copied = store.message(copied_id.parse().unwrap()).await.unwrap();
+    assert_eq!(copied.changes.as_ref().unwrap().files[0].path, "kept.txt");
+    assert_ne!(copied.id, assistant.id);
+    let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
+    let copied_patch: String = database
+        .query_row(
+            "SELECT patch FROM message_file_changes WHERE message_id=?1",
+            [copied.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copied_patch, patch);
+    let before: i64 = database
+        .query_row("SELECT count(*) FROM message_file_changes", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let revision = store.session(source).await.unwrap().revision;
+    store
+        .fork(
+            source,
+            ash_core::BranchId::new(),
+            Some(assistant.id),
+            revision,
+        )
+        .await
+        .unwrap();
+    let after: i64 = database
+        .query_row("SELECT count(*) FROM message_file_changes", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(before, after);
+    store.delete_session(destination).await.unwrap();
+    let remaining: i64 = database
+        .query_row(
+            "SELECT count(*) FROM message_file_changes WHERE message_id=?1",
+            [copied.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    store.close().await.unwrap();
+}
 #[cfg(unix)]
 #[tokio::test]
 async fn close_releases_directory_lock_even_while_a_child_is_before_exec() {
@@ -1063,6 +1196,7 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
             compact.id,
             MessageResult::Stopped(StopReason::EndTurn),
             usage,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -1088,52 +1222,31 @@ impl ModelClient for Collaborative {
             arguments: args.to_string(),
         };
         let mut events = Vec::new();
-        let event = if text.contains("child reply") {
-            ModelEvent::Text("received".into())
-        } else if text.contains("child-work") {
-            assert!(request.tools.iter().any(|tool| tool.name == "message"));
-            assert!(!request.tools.iter().any(|tool| tool.name == "agent"));
+        let event = if text.contains("child-work") {
+            assert!(request.tools.iter().any(|tool| tool.name == "send_message"));
+            assert!(!request.tools.iter().any(|tool| tool.name == "create_agent"));
             assert!(!request.tools.iter().any(|tool| tool.name == "edit"));
-            assert!(request
-                .system
-                .as_deref()
-                .unwrap()
-                .contains(&self.parent.lock().unwrap().unwrap().to_string()));
-            if calls.is_empty() {
-                tool(
-                    "message",
-                    serde_json::json!({ "session_id":*self.parent.lock().unwrap(),"message":"child reply"}),
-                )
-            } else {
-                ModelEvent::Text("child done".into())
-            }
+            assert!(request.context.context_updates().iter().any(|update| matches!(update,
+                ash_core::ContextUpdate::Agents { agents } if agents.iter().any(|agent| Some(agent.session_id) == *self.parent.lock().unwrap()))));
+            ModelEvent::Text("child done".into())
         } else if calls.is_empty() {
             *self.parent.lock().unwrap() = request.session_id;
-            events.push(tool(
-                "agent",
-                serde_json::json!({"message":"child-work", "profile":"explore"}),
-            ));
-            tool(
-                "agent",
-                serde_json::json!({ "message":"child-work","profile":"review"}),
-            )
-        } else if calls.iter().all(|call| call.name == "agent") {
-            let children = calls
-                .iter()
-                .map(|call| {
-                    let output = call.result.as_ref().unwrap();
-                    let spawned: serde_json::Value = serde_json::from_str(&output.text).unwrap();
-                    spawned["session_id"].clone()
-                })
-                .collect::<Vec<_>>();
-            if text == "remove child" {
-                tool(
-                    "remove_agent",
-                    serde_json::json!({"session_id":children[0]}),
-                )
-            } else {
-                tool("wait_agent", serde_json::json!({"session_ids":children}))
+            for profile in ["explore", "review"] {
+                let args = if text == "remove child" {
+                    serde_json::json!({"profile":profile})
+                } else {
+                    serde_json::json!({"message":"child-work", "profile":profile, "reply_mode":"sync"})
+                };
+                events.push(tool("create_agent", args));
             }
+            events.pop().unwrap()
+        } else if text == "remove child" && calls.iter().all(|call| call.name == "create_agent") {
+            let output = calls[0].result.as_ref().unwrap();
+            let created: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+            tool(
+                "remove_agent",
+                serde_json::json!({"session_id":created["session_id"]}),
+            )
         } else if text == "remove child" {
             assert!(calls
                 .iter()
@@ -1143,18 +1256,14 @@ impl ModelClient for Collaborative {
                 .is_ok());
             ModelEvent::Text("child removed".into())
         } else {
-            let output = calls
-                .iter()
-                .find(|call| call.name == "wait_agent")
-                .unwrap()
-                .result
-                .as_ref()
-                .unwrap();
-            assert_eq!(output.messages.len(), 2);
-            assert!(output
-                .messages
-                .iter()
-                .all(|message| message.input.text() == "child reply"));
+            assert_eq!(calls.len(), 2);
+            for call in &calls {
+                let output = call.result.as_ref().unwrap();
+                assert_eq!(output.messages.len(), 1);
+                assert!(output.messages[0].input.text().contains("child done"));
+                let result: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+                assert!(!result["result"].is_null());
+            }
             ModelEvent::Text("parent done".into())
         };
         events.push(event);
@@ -1248,7 +1357,7 @@ async fn child_agents_use_the_current_default_model_instead_of_the_parent_model(
 }
 
 #[tokio::test]
-async fn child_wait_consumes_durable_replies_in_the_confirmed_tool_output() {
+async fn parallel_sync_requests_consume_their_durable_results_in_the_confirmed_tool_output() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Collaborative {
         parent: std::sync::Mutex::new(None),
@@ -1278,7 +1387,7 @@ async fn child_wait_consumes_durable_replies_in_the_confirmed_tool_output() {
         .iter()
         .any(|m| matches!(m.delivery(), Some(Delivery::Consumed { .. }))));
     assert_eq!(app.session(id).await.unwrap().queued, 0);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 7);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     let sessions = app.sessions(None, Some(id)).await.unwrap();
     assert_eq!(sessions.len(), 3);
     assert!(sessions.iter().all(|s| s.active_message_id.is_none()));
@@ -1314,7 +1423,7 @@ async fn child_wait_consumes_durable_replies_in_the_confirmed_tool_output() {
     let copied = app.session(copied_child).await.unwrap();
     assert_eq!(copied.session.parent_id, None);
     assert_eq!(copied.session.root_id, copied_child);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 7);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -1584,7 +1693,7 @@ async fn rejected_output_rolls_back_usage_and_history() {
         .unwrap();
     let part = Part::new(PartBody::Tool {
         call_id: ash_core::ToolCallId::new(),
-        name: "wait_agent".into(),
+        name: "send_message".into(),
         progress: ToolProgress::Finished {
             input: serde_json::json!({}),
             result: Ok(ash_core::ToolOutput {
@@ -1797,7 +1906,7 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         .unwrap();
     let mut part = Part::new(PartBody::Tool {
         call_id: ToolCallId::new(),
-        name: "wait_agent".into(),
+        name: "send_message".into(),
         progress: ToolProgress::Running {
             input: serde_json::json!({}),
         },
@@ -1845,7 +1954,12 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         .await
         .unwrap();
     store
-        .finish(assistant.id, MessageResult::Yielded, Usage::default())
+        .finish(
+            assistant.id,
+            MessageResult::Yielded,
+            Usage::default(),
+            Vec::new(),
+        )
         .await
         .unwrap();
     store.close().await.unwrap();
@@ -1970,10 +2084,16 @@ async fn reloading_skills_and_toggling_extensions_refreshes_the_next_turn() {
     struct Capture(std::sync::Mutex<Vec<String>>);
     impl ModelClient for Capture {
         fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(request.system.unwrap_or_default());
+            self.0.lock().unwrap().push(
+                request
+                    .context
+                    .effective_context()
+                    .into_updates()
+                    .iter()
+                    .map(|update| update.model_input().text())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             Ok(Box::pin(futures::stream::iter([Ok(ModelEvent::Stop(
                 StopReason::EndTurn,
             ))])))
@@ -2062,6 +2182,7 @@ async fn stored_response(
             assistant.id,
             MessageResult::Stopped(StopReason::EndTurn),
             usage,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2089,6 +2210,7 @@ async fn summary(store: &Store, branch: BranchId, covered_through: MessageId, te
             message.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2289,7 +2411,17 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     })
     .await
     .unwrap();
-    assert_eq!(preview.parts.len(), 2);
+    assert_eq!(
+        preview
+            .parts
+            .iter()
+            .filter(|part| !matches!(
+                part.body,
+                PartBody::Context { .. } | PartBody::ContextBaseline { .. }
+            ))
+            .count(),
+        2
+    );
     assert_eq!(preview.usage().input_tokens, 18);
     let snapshot = app.read_session(id).await.unwrap();
     assert_eq!(
@@ -2304,8 +2436,24 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     let confirmed = app.message(preview.id).await.unwrap();
     assert_eq!(confirmed.usage().input_tokens, 7);
     assert_eq!(confirmed.usage().output_tokens, 3);
-    assert_eq!(confirmed.parts.len(), 1);
-    assert!(confirmed.parts[0].tool_call().unwrap().result.is_ok());
+    assert_eq!(
+        confirmed
+            .parts
+            .iter()
+            .filter(|part| !matches!(
+                part.body,
+                PartBody::Context { .. } | PartBody::ContextBaseline { .. }
+            ))
+            .count(),
+        1
+    );
+    assert!(confirmed
+        .parts
+        .iter()
+        .find_map(Part::tool_call)
+        .unwrap()
+        .result
+        .is_ok());
     app.cancel(id, preview.id).await.unwrap();
     app.drain(id).await.unwrap();
     let finished = app.message(preview.id).await.unwrap();
@@ -2370,7 +2518,10 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     })
     .await
     .unwrap();
-    assert!(preview.parts.is_empty());
+    assert!(preview
+        .parts
+        .iter()
+        .all(|part| matches!(part.body, PartBody::ContextBaseline { .. })));
     assert!(preview.is_running());
     assert_eq!(
         app.read_session(id)
@@ -2411,6 +2562,7 @@ async fn model_switch_back_keeps_existing_continuations_invalid_without_mutating
         elapsed_seconds: 0,
     });
     part.provider = Some(ash_core::ProviderData {
+        tools_hash: None,
         route: "p/m".into(),
         protocol: "openai".into(),
         model: "m".into(),
@@ -2425,6 +2577,7 @@ async fn model_switch_back_keeps_existing_continuations_invalid_without_mutating
             assistant.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2614,3 +2767,7 @@ async fn stop_keeps_pending_regeneration_paused_after_cancellation_finishes() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     app.shutdown().await.unwrap();
 }
+
+mod requests;
+
+mod extensions;

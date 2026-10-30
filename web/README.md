@@ -385,3 +385,13 @@ For a small concurrency/idle smoke measurement, start the fixture with `--releas
 clients with independent Sessions, waits for terminal events and checks that idle scopes stay silent.
 On Linux, `ASH_WEB_FIXTURE_PID` additionally reports host RSS and idle CPU ticks. These local
 measurements include the fixture model's deliberate delay and are not a production latency SLA.
+
+每次执行完成后，在回复下方展示文件净变更；默认预览 5 个文件，展开文件时调用
+`session/fileChange` 加载 patch。快照更新保留行节点、展开状态、缓存、焦点和选区。
+验证：`npm run test:file-changes`，使用当前 v2 协议和隔离后端页面。
+
+`test:composer` and `test:scroll` also exercise internal recovery and reading-state transitions through
+Vite source-module imports. Run those two against a Vite development URL, with `ASH_WEB_API_URL`
+pointing at the isolated fixture; an embedded production server does not serve `/src/*.ts`.
+The other browser suites can use the embedded fixture URL directly. Run `test:settings` after suites
+that depend on the fixture model catalog, because it intentionally edits that isolated catalog.

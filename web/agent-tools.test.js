@@ -9,7 +9,7 @@ const messages = [{
 }];
 const agentMessage = '**Raw agent instruction**\n' + 'unbroken-agent-message-'.repeat(30) + ' end';
 const tools = [
-  { name: 'agent', arguments: { message: agentMessage, profile: 'review' }, result: ok('{"session_id":"child"}') },
+  { name: 'create_agent', arguments: { message: agentMessage, profile: 'review' }, result: ok('{"session_id":"child"}') },
   { name: 'message', arguments: { session_id: 'child', message: '**Raw message**' }, result: ok() },
   { name: 'agent_status', arguments: {}, result: ok('[{"session_id":"child"}]') },
   { name: 'wait_agent', arguments: { session_ids: ['child'] }, result: ok('', messages) },
@@ -34,6 +34,7 @@ try {
         const view = makeSession('child', 'render-project', {
           parent_id: 'render-session', root_id: 'render-session', name,
           title: name === 'reviewer' ? '检查工具展示' : '更新后的工具主题', profile: 'review',
+          revision: name === 'reviewer' ? '1' : '2',
         });
         for (const socket of fixture.sockets) socket.send(JSON.stringify({
           jsonrpc: '2.0', method: 'event',
@@ -41,10 +42,14 @@ try {
         }));
       };
       publishChild('reviewer');
-      const preview = page.locator('.tool-card[data-tool="agent"] .tool-hint');
+      const childToggle = page.locator('.session-node').filter({ has: page.locator('.session-row[data-session="render-session"]') }).first().locator('.agent-expand').first();
+      await childToggle.waitFor({ state: 'attached' });
+      await childToggle.evaluate(node => node.click());
+      const childRow = page.locator('.session-row[data-session="child"]');
+      await childRow.getByText('reviewer', { exact: true }).waitFor({ state: 'attached' });
+      const preview = page.locator('.tool-card[data-tool="create_agent"] .tool-hint');
       await preview.waitFor();
       assert.equal(await preview.textContent(), agentMessage, 'Agent summary retains the complete raw sent message');
-      assert.equal(await page.locator('.tool-card[data-tool="agent"] .agent-tool-session').count(), 0, 'Agent summary has no separate session status');
       assert.equal(await preview.locator('summary, button, a, strong').count(), 0, 'Agent summary is raw text without Markdown or separate controls');
       assert.ok(await preview.evaluate(node => {
         const name = node.closest('.tool-block').querySelector('.tool-name').getBoundingClientRect();
@@ -77,15 +82,17 @@ try {
         assert.equal(await page.evaluate(() => window.copiedAgentTool), expected);
         await body.getByRole('button', { name: '复制参数', exact: true }).click();
         assert.equal(await page.evaluate(() => window.copiedAgentTool), JSON.stringify(tool.arguments, null, 2));
-        if (tool.name === 'agent') {
+        if (tool.name === 'create_agent') {
           const originalBody = await body.elementHandle();
           publishChild('renamed-reviewer');
+          await childRow.getByText('renamed-reviewer', { exact: true }).waitFor({ state: 'attached' });
           assert.equal(await preview.textContent(), agentMessage, 'Agent summary stays on the sent message when the child title changes');
           assert.ok(await originalBody.evaluate(node => node.isConnected), 'Session updates retain raw expanded details');
         }
         await control.focus();
         await page.keyboard.press('Enter');
-        await body.waitFor({ state: 'detached' });
+        await body.waitFor({ state: 'hidden' });
+        assert.ok(await body.evaluate((node) => node.isConnected && node.hidden), 'Collapsing retains hidden tool details');
         assert.ok(await control.evaluate(node => node === document.activeElement), 'Toggling keeps keyboard focus');
       }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

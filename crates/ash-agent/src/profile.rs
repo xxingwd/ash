@@ -94,11 +94,19 @@ impl Profile {
                 self.name
             )));
         }
-        Ok(available
+        Ok(self.available_tools(available))
+    }
+
+    pub(crate) fn available_tools(&self, available: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
+        available
             .iter()
-            .filter(|tool| names.iter().any(|name| name == tool.name()))
+            .filter(|tool| {
+                self.tools
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|name| name == tool.name()))
+            })
             .cloned()
-            .collect())
+            .collect()
     }
 }
 
@@ -127,7 +135,7 @@ fn parse_tools(value: &str) -> Result<Vec<String>, AshError> {
 mod tests {
     use super::*;
     use crate::{Agent, AgentConfig};
-    use ash_core::{define_tool, ModelId};
+    use ash_core::{define_tool, EffectiveContext, ModelId};
 
     #[test]
     fn loads_embedded_profiles_without_a_source_directory() {
@@ -178,16 +186,21 @@ mod tests {
     }
 
     #[test]
-    fn validates_tools_before_applying_the_profile() {
+    fn validates_tools_when_the_complete_catalog_is_available() {
         let profile =
             Profile::parse("test", "---\ndescription: test\ntools: missing\n---\nbody").unwrap();
         let agent = Agent::new(
             ModelId::new("test"),
             vec![define_tool("read", "read", |_, ()| async { Ok("ok") }).unwrap()],
         );
-        assert!(agent
+        let agent = agent
             .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
-            .is_err());
+            .unwrap();
+        let mut capabilities = crate::capabilities::Capabilities::new(&agent);
+        let error = capabilities
+            .refresh(&agent, vec![], &EffectiveContext::default())
+            .unwrap_err();
+        assert!(matches!(error, AshError::Config(message) if message.contains("missing")));
     }
 
     #[test]

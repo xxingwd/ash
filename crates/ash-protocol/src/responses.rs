@@ -15,6 +15,11 @@ pub(crate) const CONTINUATION_PROTOCOL: &str = "responses";
 
 pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut input = Vec::new();
+    for value in req.context.baseline().into_iter().flatten() {
+        input.push(
+            json!({"role": "user", "content": responses_content(&value.baseline_input().content)}),
+        );
+    }
     if let Some(summary) = req.context.summary() {
         input.push(json!({"role": "assistant", "content": summary}));
     }
@@ -69,6 +74,9 @@ fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
             input.push(json!({"role": "assistant", "content": std::mem::take(&mut text)}));
         }
         match item.as_ref() {
+            Item::Context(update) => {
+                input.push(json!({"role":"user", "content":responses_content(&update.model_input().content)}));
+            }
             Item::Continuation(data)
                 if data.protocol == CONTINUATION_PROTOCOL && data.model == model =>
             {
@@ -381,6 +389,7 @@ impl ResponsesDecoder {
         let item = &event["item"];
         if item["type"].as_str() == Some("reasoning") {
             items.push(ModelEvent::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: CONTINUATION_PROTOCOL.into(),
                 model: self.model.clone(),
                 data: item.clone(),
@@ -555,6 +564,7 @@ mod tests {
         assert_eq!(
             events,
             vec![ModelEvent::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "responses".into(),
                 model: "o3".into(),
                 data: item
@@ -806,6 +816,7 @@ mod tests {
                 elapsed_seconds: 2,
             },
             Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
                 protocol: "responses".into(),
                 model: "test".into(),
                 data: data.clone(),

@@ -33,7 +33,7 @@ async function connect() {
     pending.set(id, {resolve, reject});
     socket.send(JSON.stringify({jsonrpc: '2.0', id, method, params}));
   });
-  await call('initialize', {protocol_version: 1});
+  await call('initialize', {protocol_version: 2});
   return {
     call,
     end: id => completed.has(id) ? Promise.resolve(completed.get(id)) : new Promise(resolve => waiters.set(id, resolve)),

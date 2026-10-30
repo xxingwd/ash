@@ -1,15 +1,18 @@
 mod agent;
-mod agents;
+mod capabilities;
 mod context;
 pub mod engine;
+mod extension;
 mod frontmatter;
+mod instructions;
 mod mcp;
 mod profile;
 mod prompt;
 mod skill;
 
 pub use agent::{Agent, AgentConfig, DEFAULT_MAX_CONTEXT_TOKENS};
+pub use instructions::Instructions;
 pub use mcp::{McpManager, McpServerConfig};
 pub use profile::Profile;
 pub use prompt::{PromptContext, BASE_INSTRUCTIONS};
-pub use skill::{install as install_skills, Skill};
+pub use skill::Skill;

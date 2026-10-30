@@ -1,10 +1,12 @@
 mod images;
 mod messages;
+mod requests;
 use crate::{Project, Session};
 use ash_core::{
     AppError, AshError, Branch, BranchId, Input, Message, MessageId, MessageRef, MessageResult,
     Part, PartId, ProjectId, SessionId, Usage,
 };
+pub(crate) use requests::AgentRequest;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::HashSet, fs::OpenOptions, path::Path, sync::Arc, thread};
@@ -138,9 +140,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=7; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 7 {
-                        return Err(db(format!("unsupported schema version {version}; expected 7 (start with a new --data-dir)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=10; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 10 {
+                        return Err(db(format!("unsupported schema version {version}; expected 10 (start with a new --data-dir)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -230,22 +232,23 @@ impl Store {
     pub async fn create_session(&self, value: Session) -> Result<()> {
         self.call(move |c| {
             match get_session(c, value.id) {
-                Ok(existing) => return if existing.project_id == value.project_id && existing.parent_id == value.parent_id && existing.root_id == value.root_id && existing.origin == value.origin && existing.config == value.config { Ok(()) } else { Err(AppError::Conflict.into()) },
+                Ok(existing) => {
+                    return if existing.project_id == value.project_id
+                        && existing.parent_id == value.parent_id
+                        && existing.root_id == value.root_id
+                        && existing.origin == value.origin
+                        && existing.config == value.config
+                    {
+                        Ok(())
+                    } else {
+                        Err(AppError::Conflict.into())
+                    }
+                }
                 Err(AshError::App(AppError::NotFound)) => {}
                 Err(error) => return Err(error),
             }
             let tx = c.transaction().map_err(db)?;
-            get_project(&tx, value.project_id)?;
-            if let Some(parent) = value.parent_id {
-                let parent = get_session(&tx, parent)?;
-                if parent.parent_id.is_some() || parent.root_id != value.root_id || parent.project_id != value.project_id {
-                    return Err(AppError::Forbidden.into());
-                }
-            } else if value.root_id != value.id {
-                return Err(AppError::Conflict.into());
-            }
-            tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
-            messages::create_root(&tx, &Branch::root(value.selected_branch_id, value.id))?;
+            create_session_in(&tx, &value)?;
             tx.commit().map_err(db)?;
             Ok(())
         })
@@ -294,6 +297,7 @@ impl Store {
                 [id.to_string()],
                 session,
             )?;
+            requests::delete_targets_in(&tx, &deleted)?;
             tx.execute(
                 "DELETE FROM sessions WHERE id=?1 OR root_id=?1",
                 [id.to_string()],
@@ -481,8 +485,13 @@ impl Store {
         id: MessageId,
         result: MessageResult,
         usage: Usage,
+        changes: Vec<crate::file_changes::StoredFileChange>,
     ) -> Result<Arc<Message>> {
-        self.call(move |c| messages::finish(c, id, result, now(), usage).map(Arc::new))
+        self.call(move |c| messages::finish(c, id, result, now(), usage, &changes).map(Arc::new))
+            .await
+    }
+    pub async fn file_change_patch(&self, id: MessageId, position: u32) -> Result<Option<String>> {
+        self.call(move |c| messages::file_change_patch(c, id, position))
             .await
     }
     pub async fn withdraw(&self, session: SessionId, id: MessageId) -> Result<Arc<Message>> {
@@ -547,23 +556,6 @@ impl Store {
     pub async fn head_part(&self, session: SessionId) -> Result<Option<Part>> {
         self.call(move |c| messages::head_part(c, session)).await
     }
-    pub async fn wait_inputs(
-        &self,
-        session: SessionId,
-        targets: Vec<SessionId>,
-    ) -> Result<Vec<Arc<Message>>> {
-        let selected = self.session(session).await?.selected_branch_id;
-        Ok(self
-            .pending(selected)
-            .await?
-            .into_iter()
-            .filter(|m| {
-                m.source
-                    .as_ref()
-                    .is_some_and(|s| targets.contains(&s.session_id))
-            })
-            .collect())
-    }
     pub async fn copy_session(&self, source: SessionId, destination: SessionId) -> Result<()> {
         self.call(move |c| messages::copy(c, source, destination))
             .await
@@ -579,4 +571,22 @@ impl Store {
         self.call(move |c| messages::prepare_branch(c, session, &action, revision))
             .await
     }
+}
+
+fn create_session_in(tx: &rusqlite::Transaction<'_>, value: &Session) -> Result<()> {
+    get_project(tx, value.project_id)?;
+    if let Some(parent) = value.parent_id {
+        let parent = get_session(tx, parent)?;
+        if parent.parent_id.is_some()
+            || parent.root_id != value.root_id
+            || parent.project_id != value.project_id
+        {
+            return Err(AppError::Forbidden.into());
+        }
+    } else if value.root_id != value.id {
+        return Err(AppError::Conflict.into());
+    }
+    tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
+    messages::create_root(tx, &Branch::root(value.selected_branch_id, value.id))?;
+    Ok(())
 }

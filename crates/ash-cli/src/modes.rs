@@ -70,6 +70,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     let completion = app.drain(id);
     tokio::pin!(completion);
     let mut printed = HashSet::new();
+    let mut summaries = HashSet::new();
     let mut output = std::io::stdout();
     let mut observing = true;
     loop {
@@ -87,7 +88,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
                     if let Change::MessageUpsert { message } = change.as_ref() {
                         // Print durable parts only; temporary retries may be replaced.
                         let confirmed = app.message(message.id).await?;
-                        write_message(&confirmed, &mut output, &mut printed)?;
+                        write_message(&confirmed, &mut output, &mut printed, &mut summaries)?;
                     }
                 },
                 Some(Observed::Snapshot { .. }) => {},
@@ -96,7 +97,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
         }
     }
     for message in app.read_session(id).await?.messages {
-        write_message(&message, &mut output, &mut printed)?;
+        write_message(&message, &mut output, &mut printed, &mut summaries)?;
     }
     writeln!(output)?;
     let view = app.session(id).await?;
@@ -117,6 +118,7 @@ fn write_message(
     message: &Message,
     output: &mut impl Write,
     printed: &mut HashSet<PartId>,
+    summaries: &mut HashSet<MessageId>,
 ) -> std::io::Result<()> {
     if message.role() == Role::Assistant {
         for part in &message.parts {
@@ -124,6 +126,26 @@ fn write_message(
                 if printed.insert(part.id) {
                     output.write_all(text.as_bytes())?;
                 }
+            }
+        }
+        if let Some(changes) = &message.changes {
+            if summaries.insert(message.id) {
+                let text = message
+                    .parts
+                    .iter()
+                    .rev()
+                    .find_map(|part| match &part.body {
+                        PartBody::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    });
+                if !text.is_some_and(|text| text.ends_with('\n')) {
+                    writeln!(output)?;
+                }
+                writeln!(
+                    output,
+                    "{} files +{} -{}",
+                    changes.total, changes.added, changes.deleted
+                )?;
             }
         }
         output.flush()?;
@@ -150,15 +172,31 @@ mod tests {
             .unwrap();
         let mut output = Vec::new();
         let mut printed = HashSet::new();
+        let mut summaries = HashSet::new();
         message
             .confirm(vec![ash_core::Part::text("confirmed")], Default::default())
             .unwrap();
-        write_message(&message, &mut output, &mut printed).unwrap();
+        write_message(&message, &mut output, &mut printed, &mut summaries).unwrap();
         message
             .confirm(vec![ash_core::Part::text(" next")], Default::default())
             .unwrap();
-        write_message(&message, &mut output, &mut printed).unwrap();
-        write_message(&message, &mut output, &mut printed).unwrap();
+        write_message(&message, &mut output, &mut printed, &mut summaries).unwrap();
+        write_message(&message, &mut output, &mut printed, &mut summaries).unwrap();
         assert_eq!(output, b"confirmed next");
+        message.changes = ash_core::FileChanges::summarize(
+            vec![ash_core::FileChange {
+                path: "a.txt".into(),
+                previous_path: None,
+                status: ash_core::FileChangeStatus::Modified,
+                stats: ash_core::FileChangeStats::Lines {
+                    added: 2,
+                    deleted: 1,
+                },
+            }],
+            500,
+        );
+        write_message(&message, &mut output, &mut printed, &mut summaries).unwrap();
+        write_message(&message, &mut output, &mut printed, &mut summaries).unwrap();
+        assert_eq!(output, b"confirmed next\n1 files +2 -1\n");
     }
 }
