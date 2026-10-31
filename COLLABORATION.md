@@ -6,7 +6,7 @@ Agent 只在执行 Message 时存在，冷会话也能接收输入。输入与�
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| create_agent | session_id?、profile?、model?、message?、request_id?、reply_mode? | 根创建直属子；可选首条输入与创建同事务提交 |
+| create_agent | profile?、message?、reply_mode? | 根创建直属子并使用当前全局默认模型；session_id 和 request_id 由宿主生成并返回；可选首条输入与创建同事务提交 |
 | send_message | session_id、message、request_id?、reply_mode?、in_reply_to? | 向父或直属子投递输入，不打断当前执行 |
 | cancel_request | request_id | 撤回自己发送的排队请求，或取消对应执行并等待收尾 |
 | agent_status | 空对象 | 查询自己、父和直属子当前状态 |
@@ -16,12 +16,14 @@ Agent 只在执行 Message 时存在，冷会话也能接收输入。输入与�
 结果返回目标。每次操作重新验证关系，历史概览和 Copy 来源不授予权限。根可以创建直属子，子
 不能继续创建子树；共享工作目录不提供文件系统隔离。
 
-创建时未指定 model，使用当前全局默认模型；指定 model 则使用指定模型，不隐式继承父会话模型。
+创建始终使用当前全局默认模型，不继承父会话模型。session_id 由宿主自动生成；带首条输入时 request_id 也由宿主自动生成，并在工具结果中返回。
 
-创建返回 session_id；发送还返回 request_id（输入 MessageId）、execution_id 和 result。
-尚未完成时后两者为 null。未显式提供的创建/请求身份由当前工具 PartId 的 UUID 确定；同一
-调用重试不重复写入。跨工具调用重试须显式复用返回的 session_id/request_id 和原参数。
-相同身份改变参数会冲突。in_reply_to 只表达关联，不是消费或权限事实。
+创建返回 session_id；带首条输入时还返回 request_id（输入 MessageId）、execution_id 和 result。
+尚未完成时后两者为 null。创建的 session_id 和首条输入的 request_id 由宿主从当前工具 PartId
+的 UUID 稳定导出；同一调用重试返回已有会话和请求，不重复写入。不同创建调用产生独立子会话，
+后续通信使用返回的 session_id。发送时省略的 request_id 同样由当前工具 PartId 导出；跨调用
+重试发送需复用返回的 request_id 和原参数。相同身份改变参数会冲突。in_reply_to 只表达关联，
+不是消费或权限事实。
 
 ## 回复模式
 

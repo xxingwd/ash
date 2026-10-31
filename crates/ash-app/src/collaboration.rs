@@ -8,7 +8,7 @@ use ash_core::{
     AppError, AshError, Input, MessageId, MessageRef, ReceivedInput, ReplyMode, SessionId, Tool,
     ToolContext, ToolError, ToolOutput, ToolTimeout,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
@@ -89,7 +89,7 @@ impl Tool for AgentTool {
     }
     fn description(&self) -> &str {
         match self.name {
-            "create_agent" => "Create a direct child in the same project. Optional message uses send_message semantics. Only roots can create children. Supply session_id and request_id when retrying across calls.",
+            "create_agent" => "Create a direct child in the same project using the current default model. The host generates and returns its session_id. Optional message uses send_message semantics. Only roots can create children.",
             "send_message" => "Enqueue a durable input to your parent or direct child. reply_mode defaults to none (delivery only); sync waits for this request's final result in this tool call (direct children only, independent of queued inputs); async delivers the final result as a later input. Reuse request_id on retry. Sending never interrupts other work.",
             "cancel_request" => "Cancel only a request you sent, by its input request_id. Withdraw queued input or cancel its exact execution and wait for cleanup. Does not stop the target's other requests or queue.",
             "agent_status" => "Read current state of yourself, your parent and direct children. IDs and relationships are supplied in agents context.",
@@ -106,7 +106,7 @@ impl Tool for AgentTool {
         let mode = json!({"type":"string","enum":["none","sync","async"],"default":"none"});
         let (properties, required) = match self.name {
             "create_agent" => (
-                json!({"session_id":{"type":"string"},"request_id":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"},"model":{"type":"string"},"reply_mode":mode}),
+                json!({"message":{"type":"string"},"profile":{"type":"string"},"reply_mode":mode}),
                 vec![],
             ),
             "send_message" => (
@@ -141,14 +141,11 @@ impl Tool for AgentTool {
         .map_err(|e| ToolError::Execution(e.to_string()))
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CreateAgent {
-    session_id: Option<SessionId>,
-    request_id: Option<MessageId>,
     message: Option<String>,
     profile: Option<String>,
-    model: Option<String>,
     #[serde(default)]
     reply_mode: ReplyMode,
 }
@@ -393,31 +390,26 @@ impl Runtime {
     async fn create_agent(&mut self, context: &ToolContext, value: Value) -> Result<Submitted> {
         let caller = self.store.session(context.session_id).await?;
         let request: CreateAgent = args(value)?;
-        let spec = json!({"message":request.message,"profile":request.profile,"model":request.model,"reply_mode":request.reply_mode});
+        let spec = serde_json::to_value(&request).map_err(|e| AshError::Config(e.to_string()))?;
         self.check_sync_capacity(context, request.reply_mode)?;
         if caller.parent_id.is_some() {
             return Err(AppError::Forbidden.into());
         }
-        if request.message.is_none()
-            && (request.request_id.is_some() || request.reply_mode != ReplyMode::None)
-        {
-            return Err(AshError::Config(
-                "request_id and reply_mode require message".into(),
-            ));
+        if request.message.is_none() && request.reply_mode != ReplyMode::None {
+            return Err(AshError::Config("reply_mode requires message".into()));
         }
         if self.store.sessions(None, Some(caller.root_id)).await?.len() >= 200 {
             return Err(AppError::Overloaded.into());
         }
-        let id = request
-            .session_id
-            .unwrap_or_else(|| SessionId::from(uuid::Uuid::from(context.part_id)));
+        // Host-generated identity stays stable when this exact tool call is retried.
+        let id = SessionId::from(uuid::Uuid::from(context.part_id));
         let session = self
             .new_session(
                 id,
                 caller.project_id,
                 Some(caller.id),
                 request.profile,
-                request.model,
+                None,
             )
             .await?;
         let initial = request
@@ -425,12 +417,7 @@ impl Runtime {
             .map(|message| {
                 let input = Input::from(message);
                 input.validate()?;
-                Ok::<_, AshError>((
-                    request.request_id.unwrap_or_else(|| request_id(context)),
-                    input,
-                    None,
-                    request.reply_mode,
-                ))
+                Ok::<_, AshError>((request_id(context), input, None, request.reply_mode))
             })
             .transpose()?;
         let (session, input, fresh) = self
@@ -601,4 +588,26 @@ impl Runtime {
 }
 fn request_output(request: &crate::storage::AgentRequest) -> ToolOutput {
     json!({"session_id":request.target_session,"request_id":request.id,"execution_id":request.execution_id,"result":request.result}).to_string().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_agent_uses_default_model_and_generated_ids() {
+        let (sender, _) = mpsc::channel(1);
+        let tool = AgentTool {
+            name: "create_agent",
+            sender: sender.downgrade(),
+            bytes: Arc::new(Semaphore::new(1)),
+        };
+        let schema = tool.parameters_schema();
+        assert!(schema["properties"].get("model").is_none());
+        assert!(schema["properties"].get("session_id").is_none());
+        assert!(schema["properties"].get("request_id").is_none());
+        assert!(args::<CreateAgent>(json!({"message":"work"})).is_ok());
+        assert!(args::<CreateAgent>(json!({"message":"work","model":"other"})).is_err());
+        assert!(args::<CreateAgent>(json!({"message":"work","session_id":"todo"})).is_err());
+    }
 }

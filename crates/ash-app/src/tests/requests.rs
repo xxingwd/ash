@@ -488,17 +488,23 @@ impl ModelClient for AuthorityModel {
                 ]
             } else {
                 assert_eq!(calls.len(), 2);
-                assert!(calls.iter().all(|call| call.result.is_err()));
+                for call in &calls {
+                    assert!(call.result.as_ref().unwrap_err().contains("forbidden"));
+                }
                 vec![ModelEvent::Text("authority checked".into())]
             }
         } else if calls.is_empty() {
             *self.parent.lock().unwrap() = request.session_id;
+            vec![call("create_agent", serde_json::json!({}))]
+        } else if calls.len() == 1 {
+            let created: serde_json::Value =
+                serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
             vec![call(
-                "create_agent",
-                serde_json::json!({"message":"authority-child","request_id":self.request,"reply_mode":"sync"}),
+                "send_message",
+                serde_json::json!({"session_id":created["session_id"],"request_id":self.request,"message":"authority-child","reply_mode":"sync"}),
             )]
         } else {
-            assert!(calls[0].result.as_ref().unwrap().messages[0]
+            assert!(calls[1].result.as_ref().unwrap().messages[0]
                 .input
                 .text()
                 .contains("authority checked"));
@@ -612,10 +618,68 @@ async fn cancelling_the_sync_caller_cancels_its_child_request_and_releases_the_r
     app.shutdown().await.unwrap();
 }
 
-struct RetryCreation {
+struct GeneratedCreation {
     child_calls: AtomicUsize,
 }
-impl ModelClient for RetryCreation {
+
+#[tokio::test]
+async fn creation_retries_reuse_host_generated_ids_and_reject_changed_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Fake::new(true);
+    let app = open(dir.path(), model.clone()).await;
+    let parent = root(&app, dir.path()).await;
+    send(&app, parent, MessageId::new(), "start".into(), None)
+        .await
+        .unwrap();
+    model.started.notified().await;
+    let execution = app
+        .session(parent)
+        .await
+        .unwrap()
+        .active_message_id
+        .unwrap();
+
+    for value in [serde_json::json!({}), serde_json::json!({"message":"work"})] {
+        let context = ash_core::ToolContext {
+            session_id: parent,
+            message_id: execution,
+            part_id: PartId::new(),
+            cancellation: Default::default(),
+            deadline: None,
+        };
+        let create = |args| {
+            let context = context.clone();
+            app.call(false, 0, |reply| crate::runtime::Command::Tool {
+                context,
+                name: "create_agent",
+                args,
+                reply,
+            })
+        };
+        let first = create(value.clone()).await.unwrap();
+        let repeated = create(value.clone()).await.unwrap();
+        assert_eq!(first, repeated);
+        let child: SessionId = serde_json::from_str::<serde_json::Value>(&first.text).unwrap()
+            ["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            app.session(child).await.unwrap().session.parent_id,
+            Some(parent)
+        );
+        let mut changed = value;
+        changed["profile"] = "review".into();
+        assert!(matches!(
+            create(changed).await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+    }
+    assert_eq!(app.sessions(None, Some(parent)).await.unwrap().len(), 3);
+    app.shutdown().await.unwrap();
+}
+impl ModelClient for GeneratedCreation {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let (input, items) = request.context.current().unwrap();
         let calls = items
@@ -625,27 +689,26 @@ impl ModelClient for RetryCreation {
         let event = if input.text().contains("idempotent child") {
             self.child_calls.fetch_add(1, Ordering::SeqCst);
             ModelEvent::Text("child result".into())
-        } else if calls.len() < 2 {
-            let arguments = if calls.is_empty() {
-                serde_json::json!({"message":"idempotent child"})
-            } else {
-                let original: serde_json::Value =
-                    serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
-                serde_json::json!({"session_id":original["session_id"],"request_id":original["request_id"],"message":"idempotent child","reply_mode":"none"})
-            };
+        } else if calls.is_empty() {
             ModelEvent::ToolCall {
                 id: ash_core::ToolCallId::new(),
                 name: "create_agent".into(),
-                arguments: arguments.to_string(),
+                arguments: serde_json::json!({"message":"idempotent child"}).to_string(),
             }
         } else {
-            let original: serde_json::Value =
+            let output: serde_json::Value =
                 serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
-            let retried: serde_json::Value =
-                serde_json::from_str(&calls[1].result.as_ref().unwrap().text).unwrap();
-            assert_eq!(original["session_id"], retried["session_id"]);
-            assert_eq!(original["request_id"], retried["request_id"]);
-            ModelEvent::Text("retry confirmed".into())
+            output["session_id"]
+                .as_str()
+                .unwrap()
+                .parse::<SessionId>()
+                .unwrap();
+            output["request_id"]
+                .as_str()
+                .unwrap()
+                .parse::<MessageId>()
+                .unwrap();
+            ModelEvent::Text("generated ids confirmed".into())
         };
         Ok(Box::pin(futures::stream::iter([
             Ok(event),
@@ -654,9 +717,9 @@ impl ModelClient for RetryCreation {
     }
 }
 #[tokio::test]
-async fn retrying_creation_with_returned_default_identities_does_not_create_or_send_again() {
+async fn creation_returns_generated_identities_without_input_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let model = Arc::new(RetryCreation {
+    let model = Arc::new(GeneratedCreation {
         child_calls: AtomicUsize::new(0),
     });
     let app = open(dir.path(), model.clone()).await;
@@ -675,8 +738,7 @@ async fn retrying_creation_with_returned_default_identities_does_not_create_or_s
 }
 
 struct SyncReturnWithQueuedInputs {
-    child: SessionId,
-    request: MessageId,
+    request: std::sync::Mutex<Option<MessageId>>,
     child_started: Arc<Notify>,
     release_child: Arc<Notify>,
     returned: Arc<Notify>,
@@ -717,7 +779,6 @@ impl ModelClient for SyncReturnWithQueuedInputs {
                 id: ash_core::ToolCallId::new(),
                 name: "create_agent".into(),
                 arguments: serde_json::json!({
-                    "session_id":self.child,"request_id":self.request,
                     "message":"child work","reply_mode":"sync"
                 })
                 .to_string(),
@@ -729,11 +790,19 @@ impl ModelClient for SyncReturnWithQueuedInputs {
                     .input
                     .text()
                     .contains("exact child result"));
+                let created = output.messages[0].session_id;
+                let request_id: MessageId = serde_json::from_str::<serde_json::Value>(&output.text)
+                    .unwrap()["request_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                *self.request.lock().unwrap() = Some(request_id);
                 ModelEvent::ToolCall {
                     id: ash_core::ToolCallId::new(),
                     name: "send_message".into(),
                     arguments: serde_json::json!({
-                        "session_id":self.child,"request_id":self.request,
+                        "session_id":created,"request_id":request_id,
                         "message":"child work","reply_mode":"sync"
                     })
                     .to_string(),
@@ -771,8 +840,7 @@ impl ModelClient for SyncReturnWithQueuedInputs {
 async fn sync_returns_past_older_ordinary_inputs_without_consuming_or_reordering_them() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(SyncReturnWithQueuedInputs {
-        child: SessionId::new(),
-        request: MessageId::new(),
+        request: std::sync::Mutex::new(None),
         child_started: Arc::new(Notify::new()),
         release_child: Arc::new(Notify::new()),
         returned: Arc::new(Notify::new()),
@@ -822,7 +890,7 @@ async fn sync_returns_past_older_ordinary_inputs_without_consuming_or_reordering
             message
                 .reply_to
                 .as_ref()
-                .is_some_and(|r| r.message_id == model.request)
+                .is_some_and(|r| Some(r.message_id) == *model.request.lock().unwrap())
         })
         .collect::<Vec<_>>();
     assert_eq!(results.len(), 1);
