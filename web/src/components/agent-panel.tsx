@@ -224,11 +224,7 @@ function CollaborationMessage(props: { id: string; observed: string; open: (id: 
       </Collapsible.Trigger>
       <Collapsible.Content>
         <Show when={expanded()}>
-          <InputDetail
-            observed={props.observed}
-            sessionId={entry().session_id}
-            messageId={entry().id}
-          />
+          <InputDetail observed={props.observed} sessionId={entry().session_id} messageId={entry().id} />
         </Show>
       </Collapsible.Content>
     </Collapsible>

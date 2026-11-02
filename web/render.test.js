@@ -359,7 +359,9 @@ try {
   };
   fixture.emit(message);
   await page.getByText('Confirmed once', { exact: true }).waitFor();
-  await page.locator('#message-live-entry [data-step="text"] .markdown p').evaluate((node) => { window.finalNode = node; });
+  await page.locator('#message-live-entry [data-step="text"] .markdown p').evaluate((node) => {
+    window.finalNode = node;
+  });
   assert.equal(await page.locator('#message-live-entry').count(), 1);
   assert.equal(await page.locator('#message-live-entry').getAttribute('aria-busy'), 'false');
   await page.locator('#message-live-entry .message-result').getByText('Worked', { exact: true }).waitFor();
@@ -401,8 +403,7 @@ try {
   );
   assert.ok(
     await page.evaluate(
-      () =>
-        window.finalNode === document.querySelector('#message-live-entry [data-step="text"] .markdown p'),
+      () => window.finalNode === document.querySelector('#message-live-entry [data-step="text"] .markdown p'),
     ),
     'Hiding empty metrics preserves message content',
   );
@@ -442,13 +443,21 @@ try {
     0,
     'A finished reply keeps its process folded',
   );
-  assert.equal(await keptAnswer.evaluate((node) => node.isConnected), false, 'Text before a trailing tool is unmounted when the process folds');
+  assert.equal(
+    await keptAnswer.evaluate((node) => node.isConnected),
+    false,
+    'Text before a trailing tool is unmounted when the process folds',
+  );
   assert.ok(
     await keptSummary.evaluate((node) => node.isConnected && node.closest('.process-window') !== null),
     'A finished compaction keeps its summary inside its process',
   );
   await page.locator('#message-summary-entry').getByRole('button', { name: '收起过程' }).click();
-  assert.equal(await page.locator('#message-summary-entry .summary-card').count(), 0, 'A folded compaction releases its summary');
+  assert.equal(
+    await page.locator('#message-summary-entry .summary-card').count(),
+    0,
+    'A folded compaction releases its summary',
+  );
   const compacted = makeMessage(
     'compacted-entry',
     'render-session',
@@ -488,7 +497,10 @@ try {
   );
   await compactedEntry.getByRole('button', { name: '展开过程' }).click();
   await compactedEntry.locator('.summary-card').waitFor();
-  assert.ok(await compactedEntry.locator('.summary-card').evaluate((node) => !!node.closest('.process-window')), 'A context summary belongs to the reply process');
+  assert.ok(
+    await compactedEntry.locator('.summary-card').evaluate((node) => !!node.closest('.process-window')),
+    'A context summary belongs to the reply process',
+  );
   assert.equal(
     await compactedEntry.locator('.summary-card').isVisible(),
     true,
@@ -634,7 +646,16 @@ try {
     const host = document.querySelector('#conversation');
     return host.scrollHeight - host.clientHeight - host.scrollTop <= 24;
   });
-  assert.ok(await middle.evaluate((node) => node.isConnected), 'Reopening keeps the process node');
+  assert.equal(
+    await middle.evaluate((node) => node.isConnected),
+    false,
+    'Collapsing releases the process body',
+  );
+  assert.equal(
+    await running.locator('[data-part="dense-middle"]').count(),
+    1,
+    'Reopening restores the process once',
+  );
   assert.ok(await answer.evaluate((node) => node.isConnected), 'Reopening keeps the final text node');
   await finished.getByRole('button', { name: '展开过程' }).click();
   await checkSteps();
@@ -970,15 +991,17 @@ try {
   assert.equal(await liveThought.evaluate((node) => node.hasAttribute('data-expanded')), false);
   think.parts[0].body.text += '\n\nStill thinking';
   fixture.emit(think);
-  await page.waitForFunction(() =>
-    document.querySelector('#message-think-entry .thought-block')?.textContent?.includes('Still thinking'),
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
   );
+  assert.equal(await liveThought.locator('.thought-scroll').count(), 0, 'Collapsed thinking has no body');
   assert.equal(
     await liveThought.evaluate((node) => node.hasAttribute('data-expanded')),
     false,
     'A manual collapse stays closed while thinking continues',
   );
   await liveThought.locator('.disclosure-trigger').click();
+  await liveThought.getByText('Still thinking', { exact: true }).waitFor();
   assert.equal(await liveThought.evaluate((node) => node.hasAttribute('data-expanded')), true);
   const thinkAnswer = textPart('think-answer', 'Visible after thinking');
   think.parts[0].body.finished = true;

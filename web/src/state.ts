@@ -28,7 +28,7 @@ export class Projection {
         const previous = this.readers.get(key)?.process;
         this.readers.set(key, { sessionId, ids: new Set(ids) });
         this.releaseProcesses();
-        if (previous) this.pruneParts(previous);
+        if (previous && !this.processHeld(previous)) this.pruneParts(previous);
       },
       process: (sessionId: string, messageId: string) => {
         this.readers.set(key, { sessionId, ids: new Set([messageId]), process: messageId });
@@ -38,7 +38,7 @@ export class Projection {
         const previous = this.readers.get(key)?.process;
         this.readers.delete(key);
         this.releaseProcesses();
-        if (previous) this.pruneParts(previous);
+        if (previous && !this.processHeld(previous)) this.pruneParts(previous);
         this.trim();
       },
     };
@@ -323,11 +323,17 @@ export class Projection {
       const previous = this.messages.get(message.id);
       if (previous) {
         const current = new Set(message.parts.map((part) => part.id));
-        this.messages.set(message.id, { ...previous, parts: previous.parts.filter((part) =>
-          part.durability === 'confirmed' || current.has(part.id) || [...this.processRanges.values()].some(
-            (entry) => entry.watched && entry.range.message_id === message.id && entry.ids.has(part.id),
+        this.messages.set(message.id, {
+          ...previous,
+          parts: previous.parts.filter(
+            (part) =>
+              part.durability === 'confirmed' ||
+              current.has(part.id) ||
+              [...this.processRanges.values()].some(
+                (entry) => entry.watched && entry.range.message_id === message.id && entry.ids.has(part.id),
+              ),
           ),
-        ) });
+        });
       }
       this.put(message);
     }

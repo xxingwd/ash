@@ -19,8 +19,16 @@
 - 混合千 Part 存储夹具包含大 Context、思考、工具、摘要、Received、图片、失败和空白末条 Text，
   概览仅 7 行查询结果且无 full-scan；逐页还原身份顺序完整。
 - 已通过浏览器 process-pagination、process、thinking、disclosures、read-regressions、unified-input、
-  agent-tools 和真实后端 reconnect。render、scroll、stability、branches 与工作区回归仍在收尾，
-  完整检查完成前不视为交付。真实用户库与运行服务保持未迁移、未部署。
+  agent-tools、render、stability、branches、真实后端 reconnect 和工作区 Git/编辑/终端回归。
+  scroll 的过程恢复与字体高度回归已通过。工具分页浏览器用例仍在 `tools.test.js:262` 等待超时，
+  原因尚待确认；最后一轮前端改动仍须重跑相关矩阵。
+- 新增 Runtime 顺序回归：请求排队期间的 append/工具完成进入基线；基线尚未被读者处理时，
+  后续 append、Confirm、Remove 和终态仍按序到达，Confirm 不重复发送已加载正文。
+- 重连回归验证：撤销的可见临时尾部和过程临时 Part 不复活，已确认缓存对象身份保留。
+- 当前已通过 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  Rust 格式、前端类型/单元测试与构建；离线迁移和修复脚本共 28 项测试通过。
+  第 4 节、P1、P2 已按实现与上述证据复核；其余验收尚未完成，不能视为交付。
+  真实用户库与运行服务保持未迁移、未部署。
 
 ## 1. 本次确定的目标
 
@@ -52,7 +60,7 @@
 不以 feature flag、空 changes、总是返回 None、禁用按钮或永不调用的旧模块代替删除。
 不得全局删除名为 changes/snapshot/targets 的符号：观察快照、BranchChange、工具预览和工作区 Git 各有独立职责。
 
-## 2. 当前证据与约束
+## 2. 改造前证据与约束
 
 - `storage/messages.rs::public_messages` 读取消息全部公开 Part.payload；工具参数/结果已拆开，但思考、Context、摘要仍带完整正文。
 - `conversation.tsx::Transcript` 为全部 Part 建立组件，再移动到过程容器；仅隐藏容器没有省去初始化成本。
@@ -113,44 +121,44 @@
 
 ### 4.1 Core / Agent / Tools
 
-- [ ] 删除 `ash-core/src/message.rs` 的执行级 FileChanges、FileChange、FileChangeStatus、FileChangeStats、Message.changes、校验和导出。
-- [ ] 删除这些类型对应的序列化快照与专属测试；消息合法性测试保留其余有效断言。
-- [ ] 核对 `Tool::targets` 及 write/edit 的实现和测试：若唯一职责是快照前复制，连 trait hook 一起删除，不保留空实现。
-- [ ] 核对 `Agent::map_tools`：目前生产调用方为 Recording；若移除后没有独立职责，删除该方法与相关无效包装能力。
-- [ ] 保留 LineChanges 和工具自身的 Edit 统计；不得以相同字段名为由删掉真实文件写入、预览或取消控制。
+- [x] 删除 `ash-core/src/message.rs` 的执行级 FileChanges、FileChange、FileChangeStatus、FileChangeStats、Message.changes、校验和导出。
+- [x] 删除这些类型对应的序列化快照与专属测试；消息合法性测试保留其余有效断言。
+- [x] 核对 `Tool::targets` 及 write/edit 的实现和测试：若唯一职责是快照前复制，连 trait hook 一起删除，不保留空实现。
+- [x] 核对 `Agent::map_tools`：目前生产调用方为 Recording；若移除后没有独立职责，删除该方法与相关无效包装能力。
+- [x] 保留 LineChanges 和工具自身的 Edit 统计；不得以相同字段名为由删掉真实文件写入、预览或取消控制。
 
 ### 4.2 App / Runtime
 
-- [ ] 整体删除 `crates/ash-app/src/file_changes/`：mod.rs、git.rs、copy.rs、path.rs。
-- [ ] 删除 `file_change_tests.rs` 与 lib.rs 模块注册，迁移仍有意义的通用取消/终态断言到所属测试。
-- [ ] 删除 Recording、RecordingTool、StoredFileChange、begin_recording、collect_changes、wrap_write_and_edit。
-- [ ] 删除执行开始/完成的 Git 探测、baseline、文件复制、diff 计算、临时目录及该功能专属的 shutdown token、超时、日志和任务。
-- [ ] 删除 CompletedExecution 中 changes 包装；若无其他职责，直接使用 engine::ExecutionOutcome，不保留单字段中间层。
-- [ ] Store 终态提交签名去掉 changes；所有正常、取消、错误、恢复和手动压缩调用点一起收敛。
-- [ ] 删除 App/Command 的 FileChangePatch 读取链路和 MessageView/MessageUpdate 的执行级 changes。
-- [ ] 保留执行终态与子 Agent 完成通知的同事务保证；移除记录收集后不延后终态，不漏通知。
+- [x] 整体删除 `crates/ash-app/src/file_changes/`：mod.rs、git.rs、copy.rs、path.rs。
+- [x] 删除 `file_change_tests.rs` 与 lib.rs 模块注册，迁移仍有意义的通用取消/终态断言到所属测试。
+- [x] 删除 Recording、RecordingTool、StoredFileChange、begin_recording、collect_changes、wrap_write_and_edit。
+- [x] 删除执行开始/完成的 Git 探测、baseline、文件复制、diff 计算、临时目录及该功能专属的 shutdown token、超时、日志和任务。
+- [x] 删除 CompletedExecution 中 changes 包装；若无其他职责，直接使用 engine::ExecutionOutcome，不保留单字段中间层。
+- [x] Store 终态提交签名去掉 changes；所有正常、取消、错误、恢复和手动压缩调用点一起收敛。
+- [x] 删除 App/Command 的 FileChangePatch 读取链路和 MessageView/MessageUpdate 的执行级 changes。
+- [x] 保留执行终态与子 Agent 完成通知的同事务保证；移除记录收集后不延后终态，不漏通知。
 
 ### 4.3 存储与旧数据
 
-- [ ] 当前建库 SQL 删除 message_file_changes 表及专属触发器；删除写入、还原、概要统计、patch 读取及 Copy 查询。
-- [ ] 删除 public_bytes 对执行文件列表/patch 概要的计量；概览、过程页、详情各按实际响应预算计算，不能继续拿完整消息字节数拒绝轻量页。
-- [ ] 核对 persistence.rs、copy.rs、恢复、导出和测试 fixture，不保留无用 changes 参数、空表或查询。
-- [ ] 本批 schema 14 → 15 的离线迁移删除已退役表及触发器，重算需要变化的派生计量；普通消息、Part、来源、图片、工具详情、摘要覆盖点和队列原样保留。
-- [ ] 明确旧执行净 diff/patch 从当前库退役，保存在迁移前完整备份；不为展示旧卡片保留运行时类型或兼容 API。
-- [ ] 旧 10→11→12→13→14 迁移脚本仍可处理历史表；当前版本旧库需继续迁移至 15，不让旧脚本依赖新版建库 SQL而悄悄损坏历史升级链。
-- [ ] 特别检查 migrate-schema14.py 当前读取 messages.sql 的耦合；固定历史目标 schema 或采取同等简洁的版本隔离，补连续迁移测试。
-- [ ] 不自动删除真实 data-dir 的备份、既有 file-changes 目录或用户文件；程序不再创建该目录，磁盘遗留清理单独列明。
-- [ ] 先以隔离库验证迁移与回滚；本 TODO 不代表现在执行真实 schema 15 迁移或重新部署。
+- [x] 当前建库 SQL 删除 message_file_changes 表及专属触发器；删除写入、还原、概要统计、patch 读取及 Copy 查询。
+- [x] 删除 public_bytes 对执行文件列表/patch 概要的计量；概览、过程页、详情各按实际响应预算计算，不能继续拿完整消息字节数拒绝轻量页。
+- [x] 核对 persistence.rs、copy.rs、恢复、导出和测试 fixture，不保留无用 changes 参数、空表或查询。
+- [x] 本批 schema 14 → 15 的离线迁移删除已退役表及触发器，重算需要变化的派生计量；普通消息、Part、来源、图片、工具详情、摘要覆盖点和队列原样保留。
+- [x] 明确旧执行净 diff/patch 从当前库退役，保存在迁移前完整备份；不为展示旧卡片保留运行时类型或兼容 API。
+- [x] 旧 10→11→12→13→14 迁移脚本仍可处理历史表；当前版本旧库需继续迁移至 15，不让旧脚本依赖新版建库 SQL而悄悄损坏历史升级链。
+- [x] 特别检查 migrate-schema14.py 当前读取 messages.sql 的耦合；固定历史目标 schema 或采取同等简洁的版本隔离，补连续迁移测试。
+- [x] 不自动删除真实 data-dir 的备份、既有 file-changes 目录或用户文件；程序不再创建该目录，磁盘遗留清理单独列明。
+- [x] 先以隔离库验证迁移与回滚；本 TODO 不代表现在执行真实 schema 15 迁移或重新部署。
 
 ### 4.4 RPC / CLI / Web
 
-- [ ] 删除 `session/fileChange` 的参数类型、路由、响应、DTO 及生成 TypeScript。
-- [ ] 删除 CLI Printer 的 summaries、文件统计、专属换行状态和相关测试；保留按确认 Part 打印正文、最终补读及身份去重。
-- [ ] 删除 `web/src/components/file-changes.tsx`、conversation 引用、pane-state 的 FileChangeReading 及仅服务此功能的 store imports。
-- [ ] 删除 `.file-change*` / `.file-changes*` 专属样式、aria 标识、无用翻译和引用；不删除通用 DiffViewer 与工作区 Git 样式。
-- [ ] 删除 web/file-changes.test.js、npm 的 test:file-changes、相关文档入口。
-- [ ] 清理 JS/TS fixture 中的执行级 changes 和专属断言；helper 明确拒绝旧执行字段，不静默转换。工具结果的 LineChanges 仍合法。
-- [ ] 核对依赖的实际引用，只移除已无消费者的依赖；例如 diff、tempfile、Git 调用设施仍可能被其他功能使用。
+- [x] 删除 `session/fileChange` 的参数类型、路由、响应、DTO 及生成 TypeScript。
+- [x] 删除 CLI Printer 的 summaries、文件统计、专属换行状态和相关测试；保留按确认 Part 打印正文、最终补读及身份去重。
+- [x] 删除 `web/src/components/file-changes.tsx`、conversation 引用、pane-state 的 FileChangeReading 及仅服务此功能的 store imports。
+- [x] 删除 `.file-change*` / `.file-changes*` 专属样式、aria 标识、无用翻译和引用；不删除通用 DiffViewer 与工作区 Git 样式。
+- [x] 删除 web/file-changes.test.js、npm 的 test:file-changes、相关文档入口。
+- [x] 清理 JS/TS fixture 中的执行级 changes 和专属断言；helper 明确拒绝旧执行字段，不静默转换。工具结果的 LineChanges 仍合法。
+- [x] 核对依赖的实际引用，只移除已无消费者的依赖；例如 diff、tempfile、Git 调用设施仍可能被其他功能使用。
 
 ## 5. 实施顺序与交付边界
 
@@ -164,18 +172,18 @@
 
 ### P1：退役执行快照与收紧协作接收
 
-- [ ] 完成第 4 节所有删除；先让每条消息的正常执行与终态路径恢复直接、简洁。
-- [ ] 完成 schema 15 迁移脚本和隔离测试；现有真实库先保持不动。
-- [ ] 完成第 8 节的 Engine/Runtime 接收调整：最终回复结束后只关闭接收，不领取待处理输入来续写；保留主动任务在下一轮启动的能力。
-- [ ] 删除自动 Agent 概览查询、Context 注入和协作扩展逐轮强制刷新的专属逻辑；复用现有 `list_agents`、工具注册及前端状态推送，保留其他插件的 Context 更新机制。
-- [ ] 更新当前架构文档，旧 todo/历史版本说明标注退役，不伪造过去已经不存在此功能。
+- [x] 完成第 4 节所有删除；先让每条消息的正常执行与终态路径恢复直接、简洁。
+- [x] 完成 schema 15 迁移脚本和隔离测试；现有真实库先保持不动。
+- [x] 完成第 8 节的 Engine/Runtime 接收调整：最终回复结束后只关闭接收，不领取待处理输入来续写；保留主动任务在下一轮启动的能力。
+- [x] 删除自动 Agent 概览查询、Context 注入和协作扩展逐轮强制刷新的专属逻辑；复用现有 `list_agents`、工具注册及前端状态推送，保留其他插件的 Context 更新机制。
+- [x] 更新当前架构文档，旧 todo/历史版本说明标注退役，不伪造过去已经不存在此功能。
 
 ### P2：服务端概览与过程范围
 
-- [ ] 完成数据库限定列/限定范围的查询、App 类型和 Runtime 范围需求。
-- [ ] 查询先选边界与预算，再加载公开 payload；不能先 load_parts/public_messages 全量读取后切片。
-- [ ] 验证已有索引和 EXPLAIN QUERY PLAN；不要为纯显示状态增加持久表或完整概要副本。
-- [ ] 完成基线/增量衔接、范围释放与只向需求范围发布正文。
+- [x] 完成数据库限定列/限定范围的查询、App 类型和 Runtime 范围需求。
+- [x] 查询先选边界与预算，再加载公开 payload；不能先 load_parts/public_messages 全量读取后切片。
+- [x] 验证已有索引和 EXPLAIN QUERY PLAN；不要为纯显示状态增加持久表或完整概要副本。
+- [x] 完成基线/增量衔接、范围释放与只向需求范围发布正文。
 
 ### P3：前端按需过程
 

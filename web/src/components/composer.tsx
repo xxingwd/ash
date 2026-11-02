@@ -125,7 +125,11 @@ function PendingInputs() {
               };
               const disabled = () => {
                 header.version();
-                return cancelling() || !targetReady(pane.target()) || facts.messages.get(id)?.origin?.kind !== 'user';
+                return (
+                  cancelling() ||
+                  !targetReady(pane.target()) ||
+                  facts.messages.get(id)?.origin?.kind !== 'user'
+                );
               };
               const cancel = async () => {
                 if (disabled()) return;
@@ -150,7 +154,11 @@ function PendingInputs() {
                     type="button"
                     class="icon-button"
                     aria-label="取消待执行消息"
-                    tooltip={facts.messages.get(id)?.origin?.kind !== 'user' ? 'Agent 投递不能在这里取消' : '取消待执行消息'}
+                    tooltip={
+                      facts.messages.get(id)?.origin?.kind !== 'user'
+                        ? 'Agent 投递不能在这里取消'
+                        : '取消待执行消息'
+                    }
                     disabled={disabled()}
                     onClick={cancel}
                   >

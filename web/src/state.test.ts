@@ -286,6 +286,32 @@ describe('bounded process facts and readers', () => {
     expect(state.processPages('out')).toEqual([]);
     expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['answer']);
   });
+  it('keeps a known process body for another pane while its baseline is still pending', () => {
+    const state = new Projection();
+    state.put(message(true));
+    const one = state.reader(),
+      two = state.reader();
+    one.process('s', 'out');
+    two.process('s', 'out');
+    state.apply({
+      kind: 'message_update',
+      update: {
+        session_id: 's',
+        message_id: 'out',
+        state: null,
+        overview: { ...message(true).overview, outside: ['next'] },
+        parts: [part('next', 101, 'temporary')],
+        operations: [],
+      },
+    });
+    one.use('s', []);
+    expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['answer', 'next']);
+    one.process('s', 'out');
+    one.release();
+    expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['answer', 'next']);
+    two.release();
+    expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['next']);
+  });
   it('keeps immutable cached pages after collapse without retaining a live lease', () => {
     const state = new Projection();
     const releases: string[] = [];
@@ -343,6 +369,30 @@ describe('bounded process facts and readers', () => {
     expect(state.processPages('out')).toHaveLength(1);
     expect(state.processPages('out')[0].watched).toBe(false);
     expect(state.messages.get('out')!.parts[0]).toBe(saved);
+    reader.release();
+  });
+  it('reconciles a reconnect baseline without reviving a revoked visible tail', () => {
+    const state = new Projection();
+    const reader = state.reader();
+    state.put(message(true));
+    reader.process('s', 'out');
+    const confirmed = part('confirmed', 0);
+    state.page('s', page('live', [confirmed, part('revoked-process', 1, 'temporary')]));
+    state.releaseObservation('s');
+    const replacement = part('replacement', 2, 'temporary');
+    state.install(
+      snapshot([
+        {
+          ...message(true),
+          overview: { ...message(true).overview, outside: [replacement.id] },
+          parts: [replacement],
+        },
+      ]),
+    );
+    const loaded = state.messages.get('out')!.parts;
+    expect(loaded.map((part) => part.id)).toEqual(['confirmed', 'replacement']);
+    expect(loaded[0]).toBe(confirmed);
+    expect(state.processPages('out')[0].ids).toEqual(new Set(['confirmed']));
     reader.release();
   });
   it('evicts unused process pages while a reader protects the overview', () => {

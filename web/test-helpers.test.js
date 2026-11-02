@@ -17,6 +17,7 @@ test('tool fixtures reject the removed messages field instead of translating it'
 test('message fixtures reject execution changes while tool line changes remain valid', () => {
   assert.throws(() => makeMessage('m', 's', [], { changes: null }), /legacy execution changes/);
   assert.deepEqual(toolPreview('edit', null, { additions: 2, deletions: 1 }).changes, {
-    additions: 2, deletions: 1,
+    additions: 2,
+    deletions: 1,
   });
 });

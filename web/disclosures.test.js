@@ -163,7 +163,11 @@ try {
       await trigger.click();
       await frames(page);
       const content = await details.locator('.markdown').elementHandle();
-      assert.equal(await content.evaluate((node) => getComputedStyle(node).marginInlineStart), '16px', 'Summary Markdown is indented inside its own content area');
+      assert.equal(
+        await content.evaluate((node) => getComputedStyle(node).marginInlineStart),
+        '16px',
+        'Summary Markdown is indented inside its own content area',
+      );
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
       assert.ok(
         await trigger.evaluate((node) => {
@@ -191,7 +195,11 @@ try {
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await details.locator('.markdown').isHidden(), true);
-      assert.equal(await content.evaluate((node) => node.isConnected), false, 'Collapsed summary releases Markdown');
+      assert.equal(
+        await content.evaluate((node) => node.isConnected),
+        false,
+        'Collapsed summary releases Markdown',
+      );
       await trigger.press('Enter');
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true', 'Keyboard opening still works');

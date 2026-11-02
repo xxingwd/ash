@@ -3058,6 +3058,251 @@ mod step_tests {
     use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
 
     #[tokio::test]
+    async fn process_baseline_and_later_operations_share_the_runtime_order() {
+        use ash_agent::engine::PartChange;
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let (watcher, mut receiver, _) = Watcher::new();
+        runtime.watchers.insert(1, watcher);
+        runtime
+            .subscribe(
+                1,
+                1,
+                Scope::Session {
+                    session_id: context.session_id,
+                },
+                crate::HistoryLimit::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Observed::Snapshot { .. })
+        ));
+        let message_id = context.message_id;
+        let mut text = Part::text("first");
+        let call_id = ToolCallId::new();
+        let mut tool = Part::new(PartBody::Tool {
+            preview: Default::default(),
+            call_id: call_id.clone(),
+            name: "bash".into(),
+            progress: ToolProgress::Running {
+                input: serde_json::json!({"command":"true"}),
+            },
+        });
+        let answer = Part::text("answer");
+        runtime
+            .engine_event(EngineEvent::Change {
+                message_id,
+                changes: vec![
+                    PartChange::Put(Box::new(text.clone())),
+                    PartChange::Put(Box::new(tool.clone())),
+                    PartChange::Put(Box::new(answer.clone())),
+                ],
+                usage: Usage::default(),
+            })
+            .await
+            .unwrap();
+        runtime.flush_messages();
+        while receiver.try_recv().is_ok() {}
+        runtime
+            .queue_read(PendingRead {
+                observer: 1,
+                registration: 1,
+                request_id: "process".into(),
+                request: crate::ReadRequest::Process {
+                    session_id: context.session_id,
+                    message_id,
+                    position: crate::ProcessPosition::Latest,
+                },
+            })
+            .unwrap();
+        // Events accepted while the request is queued belong in its baseline.
+        runtime
+            .engine_event(EngineEvent::Change {
+                message_id,
+                changes: vec![PartChange::Append {
+                    part_id: text.id,
+                    text: " before baseline".into(),
+                }],
+                usage: Usage::default(),
+            })
+            .await
+            .unwrap();
+        tool.body = PartBody::Tool {
+            preview: Default::default(),
+            call_id,
+            name: "bash".into(),
+            progress: ToolProgress::Finished {
+                input: serde_json::json!({"command":"true"}),
+                result: Ok(ToolOutput::from("done")),
+            },
+        };
+        runtime
+            .engine_event(EngineEvent::Tool {
+                message_id,
+                part: Box::new(tool.clone()),
+            })
+            .await
+            .unwrap();
+        let read = runtime.reads.pop_front().unwrap();
+        runtime
+            .read(
+                read.observer,
+                read.registration,
+                read.request_id,
+                read.request,
+            )
+            .await
+            .unwrap();
+        // Do not consume the baseline yet: subsequent events must remain behind it.
+        runtime
+            .engine_event(EngineEvent::Change {
+                message_id,
+                changes: vec![PartChange::Append {
+                    part_id: text.id,
+                    text: " after baseline".into(),
+                }],
+                usage: Usage::default(),
+            })
+            .await
+            .unwrap();
+        runtime.flush_messages();
+        if let PartBody::Text { text } = &mut text.body {
+            *text = "first before baseline after baseline".into();
+        }
+        let parts: Arc<[Part]> = vec![text.clone(), tool.clone(), answer.clone()].into();
+        runtime
+            .engine_event(EngineEvent::Stage {
+                message_id,
+                parts: parts.clone(),
+            })
+            .await
+            .unwrap();
+        let (reply, committed) = oneshot::channel();
+        runtime
+            .commit(CommitRequest {
+                message_id,
+                part_ids: parts.iter().map(|part| part.id).collect(),
+                usage: Usage::default(),
+                reply,
+            })
+            .await
+            .unwrap();
+        committed.await.unwrap().unwrap();
+        let revoked = Part::text("must not survive cancellation");
+        runtime
+            .engine_event(EngineEvent::Change {
+                message_id,
+                changes: vec![PartChange::Put(Box::new(revoked.clone()))],
+                usage: Usage::default(),
+            })
+            .await
+            .unwrap();
+        runtime.flush_messages();
+        let task_id = runtime.active[&context.session_id].task_id;
+        runtime
+            .completed(Ok((
+                task_id,
+                engine::ExecutionOutcome {
+                    message_id,
+                    result: MessageResult::Cancelled,
+                    usage: Usage::default(),
+                },
+            )))
+            .await
+            .unwrap();
+        #[derive(Debug, PartialEq, Eq)]
+        enum ProcessEvent {
+            Baseline,
+            Append,
+            Confirmed,
+            Removed,
+            Finished,
+        }
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                Observed::Page {
+                    page: crate::ReadPage::Process { page },
+                    ..
+                } => {
+                    assert!(
+                        matches!(&page.parts.iter().find(|part|part.id == text.id).unwrap().body, crate::PartContent::Text { text } if text == "first before baseline")
+                    );
+                    assert!(matches!(
+                        &page
+                            .parts
+                            .iter()
+                            .find(|part| part.id == tool.id)
+                            .unwrap()
+                            .body,
+                        crate::PartContent::Tool {
+                            progress: crate::ToolProgressView::Finished { .. },
+                            ..
+                        }
+                    ));
+                    events.push(ProcessEvent::Baseline);
+                }
+                Observed::Change { change, .. } => {
+                    if let Change::MessageUpdate { update } = change.as_ref() {
+                        for operation in &update.operations {
+                            match operation {
+                                crate::PartOperation::Append {
+                                    part_id,
+                                    text: delta,
+                                    ..
+                                } if *part_id == text.id => {
+                                    assert_eq!(delta, " after baseline");
+                                    events.push(ProcessEvent::Append);
+                                }
+                                crate::PartOperation::Confirm { part_ids } => {
+                                    assert_eq!(
+                                        part_ids,
+                                        &parts.iter().map(|part| part.id).collect::<Vec<_>>()
+                                    );
+                                    assert!(
+                                        update.parts.is_empty(),
+                                        "Confirm does not resend loaded bodies"
+                                    );
+                                    events.push(ProcessEvent::Confirmed);
+                                }
+                                crate::PartOperation::Remove { part_ids }
+                                    if part_ids.contains(&revoked.id) =>
+                                {
+                                    events.push(ProcessEvent::Removed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if matches!(
+                            &update.state,
+                            Some(MessageState::Assistant {
+                                execution: MessageExecution::Finished { .. }
+                            })
+                        ) {
+                            assert_eq!(update.overview.as_ref().unwrap().outside, vec![answer.id]);
+                            events.push(ProcessEvent::Finished);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                ProcessEvent::Baseline,
+                ProcessEvent::Append,
+                ProcessEvent::Confirmed,
+                ProcessEvent::Removed,
+                ProcessEvent::Finished
+            ]
+        );
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn resume_authorizes_one_passive_execution_and_preserves_future_active_tasks() {
         let (_dir, mut runtime, context, _) = inbox_fixture().await;
         let active = runtime.active.remove(&context.session_id).unwrap();

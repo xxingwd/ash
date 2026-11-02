@@ -106,6 +106,7 @@ export function Conversation() {
     reading: () => (viewOf(pane.target()) ? pane.reading() : null),
     host: () => viewport,
     mountMessage: (id) => messageList?.mount(id)?.querySelector<HTMLElement>('.conversation-step') ?? null,
+    restoreAnchor: (id, offset) => messageList?.restore(id, offset) ?? false,
     onScrollAway: (host) => {
       if (host.scrollTop <= Math.min(480, host.clientHeight / 2)) scheduleHistory();
     },
@@ -302,6 +303,10 @@ export function Conversation() {
         }}
         onScroll={scroll.onScroll}
         onScrollDragChange={scroll.onDragChange}
+        onTouchMove={scroll.pause}
+        onKeyDown={(event) => {
+          if (event.target === viewport && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) scroll.pause();
+        }}
         onWheel={(event) => {
           if (event.deltaY < 0 && viewOf(pane.target())) {
             scroll.pause();
@@ -986,10 +991,14 @@ function Transcript(props: {
           when={failure()}
           fallback={
             <Show
-              when={loading().state[0]().kind === 'loading'}
+              when={loading().state[0]().kind === 'loading' && pages().length === 0}
               fallback={
                 <Show when={before()}>
-                  <Button class="text-button" onClick={earlier}>
+                  <Button
+                    class="text-button"
+                    disabled={loading().state[0]().kind === 'loading'}
+                    onClick={earlier}
+                  >
                     更早的步骤
                   </Button>
                 </Show>
@@ -1034,6 +1043,7 @@ function Transcript(props: {
   );
   const content = createMemo(() => new Map(parts().map((part) => [part.id, part.content])));
   let process: ProcessHost | undefined;
+  let previousPages: ReturnType<typeof pages> = [];
   let host!: HTMLDivElement;
   onCleanup(() => {
     process?.dispose();
@@ -1052,6 +1062,11 @@ function Transcript(props: {
       ]
         .sort((a, b) => a.position - b.position)
         .flatMap((entry) => entry.nodes);
+      const currentPages = pages();
+      const pageChanged =
+        currentPages.length !== previousPages.length ||
+        currentPages.some((page, index) => page !== previousPages[index]);
+      previousPages = currentPages;
       const ordered: Node[] = [];
       if (props.open && props.message.overview.process_count > 0) {
         process ??= createProcessHost(
@@ -1090,13 +1105,26 @@ function Transcript(props: {
         if (!process.root.isConnected) host.append(process.root);
         const element = process.element;
         const rect = element.getBoundingClientRect();
+        const saved = pageChanged ? props.reading.process : undefined;
         const anchor = [...element.querySelectorAll<HTMLElement>('.conversation-step')].find(
           (node) => node.getBoundingClientRect().bottom > rect.top,
         );
         const top = anchor?.getBoundingClientRect().top;
         place(element, [...stepElements(paging), ...nodes]);
-        if (anchor?.isConnected && top !== undefined && !process.following())
-          assignScroll(element, element.scrollTop + anchor.getBoundingClientRect().top - top);
+        if (!process.following()) {
+          const retained =
+            saved?.anchor &&
+            [...element.querySelectorAll<HTMLElement>('[data-part]')].find(
+              (node) => node.dataset.part === saved.anchor!.part_id,
+            );
+          if (retained && saved.offset !== undefined)
+            assignScroll(
+              element,
+              element.scrollTop + retained.getBoundingClientRect().top - rect.top - saved.offset,
+            );
+          else if (anchor?.isConnected && top !== undefined)
+            assignScroll(element, element.scrollTop + anchor.getBoundingClientRect().top - top);
+        }
         process.sync(props.open, props.streaming);
         ordered.push(process.root);
       }
@@ -1104,8 +1132,7 @@ function Transcript(props: {
       place(host, ordered);
       if (props.open && props.message.overview.process_count > 0) {
         if (pages().length) process?.settle();
-      }
-      else {
+      } else {
         process?.dispose();
         process = undefined;
       }
@@ -1171,6 +1198,10 @@ function createProcessHost(
   const pendingSizes = new Map<Element, ResizeObserverEntry>();
   const measured = new Set<Element>();
   const changedContent = new Set<Element>();
+  const invalidateSizes = () => {
+    for (const node of measured) changedContent.add(node);
+    if (!measureFrame) measureFrame = requestAnimationFrame(measureSizes);
+  };
   const measureSizes = () => {
     measureFrame = 0;
     const entries = [...pendingSizes.values()];
@@ -1224,6 +1255,7 @@ function createProcessHost(
     attributeFilter: ['hidden'],
   });
   sizes.observe(element);
+  window.addEventListener('ash-font-change', invalidateSizes);
   const follow = () => {
     frame = 0;
     if (!following || !stick) return;
@@ -1281,7 +1313,9 @@ function createProcessHost(
     root,
     element,
     following: () => stick,
-    pause: () => { stick = false; },
+    pause: () => {
+      stick = false;
+    },
     sync(open: boolean, streaming: boolean) {
       const opening = open && !wasOpen;
       if (!open) anchor = undefined;
@@ -1316,6 +1350,7 @@ function createProcessHost(
         remember({ top: typeof anchor === 'number' ? anchor : element.scrollTop, following: stick });
       sizes.disconnect();
       contents.disconnect();
+      window.removeEventListener('ash-font-change', invalidateSizes);
       changedContent.clear();
       cancelAnimationFrame(measureFrame);
       pendingSizes.clear();

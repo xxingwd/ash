@@ -2,13 +2,14 @@ import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } 
 import type { PaneReading } from './pane-state';
 import { assignScroll, placedScroll } from './reading';
 
-type ScrollReading = Pick<PaneReading, 'scrollTop' | 'following' | 'jumpTo'>;
+type ScrollReading = Pick<PaneReading, 'scrollTop' | 'following' | 'jumpTo' | 'anchor'>;
 
 /** Reading intent belongs to the pane; viewport measurement and placement belong here. */
 export function createConversationScroll(options: {
   reading: Accessor<ScrollReading | null>;
   host: () => HTMLElement;
   mountMessage: (id: string) => HTMLElement | null;
+  restoreAnchor: (id: string, offset: number) => boolean;
   onScrollAway: (host: HTMLElement) => void;
 }) {
   const reading = createMemo(options.reading);
@@ -16,9 +17,18 @@ export function createConversationScroll(options: {
   let restoring = true;
   let dragging = false;
   let frame = 0;
+  let measuredEnd = 0;
   const end = (host: HTMLElement) => Math.max(0, host.scrollHeight - host.clientHeight);
   const recordPosition = (host: HTMLElement, current: ScrollReading) => {
     current.scrollTop = host.scrollTop;
+    measuredEnd = end(host);
+    const top = host.getBoundingClientRect().top;
+    const node = [...host.querySelectorAll<HTMLElement>('.conversation-slot')].find(
+      (node) => node.getBoundingClientRect().bottom > top,
+    );
+    current.anchor = node
+      ? { messageId: node.dataset.messageKey!, offset: node.getBoundingClientRect().top - top }
+      : undefined;
     setAtBottom(end(host) - host.scrollTop <= 24);
   };
   const pause = () => {
@@ -41,8 +51,10 @@ export function createConversationScroll(options: {
         const bounds = target.getBoundingClientRect();
         const offset = bounds.top - host.getBoundingClientRect().top - host.clientTop;
         assignScroll(host, host.scrollTop + offset - (host.clientHeight - bounds.height) / 2);
-      } else if (restoring && !current.following) assignScroll(host, current.scrollTop);
-      else if (current.following && !dragging && !window.getSelection()?.toString())
+      } else if (restoring && !current.following) {
+        if (!current.anchor || !options.restoreAnchor(current.anchor.messageId, current.anchor.offset))
+          assignScroll(host, current.scrollTop);
+      } else if (current.following && !dragging && !window.getSelection()?.toString())
         assignScroll(host, end(host));
       recordPosition(host, current);
       restoring = false;
@@ -61,9 +73,12 @@ export function createConversationScroll(options: {
     const placed = placedScroll(host);
     const current = reading();
     if (restoring || !current || !host.clientHeight) return;
+    const moved = host.scrollTop !== current.scrollTop;
+    const resized = end(host) !== measuredEnd;
     recordPosition(host, current);
-    // Anchor restoration and automatic following must not change the reader's intent.
-    if (placed) return;
+    // Layout can clamp a previous placement before the next size notification.
+    // Only a scroll through stable geometry changes following; gestures can pause it directly.
+    if (placed || !moved || resized) return;
     current.following = atBottom() && !dragging;
     if (!current.following) options.onScrollAway(host);
   };

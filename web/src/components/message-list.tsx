@@ -5,6 +5,7 @@ import { assignScroll } from '../reading';
 
 export type MessageListControls = {
   mount: (id: string) => HTMLElement | undefined;
+  restore: (id: string, offset: number) => boolean;
   hold: (anchor?: HTMLElement) => () => void;
 };
 
@@ -81,6 +82,17 @@ export function MessageList(props: {
       const slot = slots.get(id);
       slot?.near(true);
       return slot?.element;
+    },
+    restore: (id, offset) => {
+      const slot = slots.get(id);
+      if (!slot) return false;
+      slot.near(true);
+      const host = pane.refs.host!;
+      const top = host.getBoundingClientRect().top + offset;
+      assignScroll(host, host.scrollTop + slot.element.getBoundingClientRect().top - top);
+      // Keep this same node while its natural height settles, even if it is briefly above the viewport.
+      anchor = { node: slot.element, top, scrollTop: host.scrollTop };
+      return true;
     },
     hold: (node) => {
       const saved = node

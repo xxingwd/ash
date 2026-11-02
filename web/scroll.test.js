@@ -117,6 +117,7 @@ messages[64] = makeMessage(
   { parent_id: 'row-63' },
 );
 let serial = 0;
+let sessionRegistration;
 await page.addInitScript(
   ({ project, session }) =>
     localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
@@ -128,8 +129,10 @@ const sockets = await mockRpc(page, (call) => {
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope;
+    const subscription_id = String(++serial);
+    if (scope.kind === 'session' && scope.session_id === session.id) sessionRegistration = subscription_id;
     return {
-      subscription_id: String(++serial),
+      subscription_id,
       snapshot: {
         scope,
         projects: scope.kind === 'projects' ? [project] : [],
@@ -149,6 +152,9 @@ const sockets = await mockRpc(page, (call) => {
   }
   throw new Error(`Unexpected scroll RPC: ${call.method}`);
 });
+const emit = (message) => {
+  for (const socket of sockets) sockets.emitMessage(socket, message, sessionRegistration);
+};
 const frames = () =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const pauseFrames = () =>
@@ -186,13 +192,6 @@ async function reveal(id) {
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
-  await page.evaluate(async () => {
-    const { facts, conversation } = await import('/src/store.ts');
-    window.deliverScrollMessage = (message) => {
-      facts.put(message);
-      conversation.publish();
-    };
-  });
   const returnButton = page.locator('#scroll-bottom');
   await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('#message-short-message').waitFor({ state: 'attached' });
@@ -638,7 +637,7 @@ try {
     .evaluate((node) => Number(node.textContent.match(/(\d+)s/)[1]));
   assert.ok(remountedSeconds >= initialThoughtSeconds + 6, 'Remount does not restart the thought clock');
   messages[61].parts[0].body.text += '\n\n更多思考';
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[61]));
+  emit(messages[61]);
   await frames();
   assert.equal(
     await thoughtScroll.evaluate((node) => node.scrollTop),
@@ -706,6 +705,7 @@ try {
   await reveal(64);
   const fontRow = page.locator('#message-row-64');
   await fontRow.getByRole('button', { name: '展开过程', exact: true }).click();
+  await fontRow.locator('[data-part="font-part-29"]').waitFor();
   await frames();
   await page.evaluate(() => {
     document.documentElement.style.setProperty('--font-family', 'monospace');
@@ -753,7 +753,7 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 16 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -762,7 +762,7 @@ try {
   );
   const growth = textPart('stream-growth', 'Growth after opening. '.repeat(40));
   messages[63] = { ...messages[63], parts: [...messages[63].parts, growth] };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -793,7 +793,21 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 17 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  await page.evaluate(async (execution) => {
+    const { facts, conversation } = await import('/src/store.ts');
+    facts.apply({
+      kind: 'message_update',
+      update: {
+        session_id: 'scroll-session',
+        message_id: 'row-63',
+        state: { role: 'assistant', execution },
+        overview: null,
+        parts: [],
+        operations: [],
+      },
+    });
+    conversation.publish();
+  }, messages[63].execution);
   await page
     .locator('#message-row-63 .message-stats')
     .getByText('17 out', { exact: true })
@@ -864,7 +878,7 @@ try {
       },
     ],
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.ok(
     await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
@@ -887,7 +901,7 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 18 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -917,7 +931,7 @@ try {
       messages[63].parts.at(-1),
     ],
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -944,7 +958,7 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 18 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.ok(
     await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
@@ -982,7 +996,7 @@ try {
     ],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 19 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await frames();
   assert.equal(
     await page
@@ -1010,7 +1024,7 @@ try {
       result: { kind: 'stopped', reason: 'end_turn' },
     },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
+  emit(messages[63]);
   await reveal(63);
   assert.equal(
     await page.locator('#message-row-63 .message-status').getAttribute('aria-expanded'),

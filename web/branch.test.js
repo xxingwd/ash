@@ -172,9 +172,15 @@ async function checkEdit(delivery) {
       return;
     }
     await page.locator('#conversation').evaluate((host) => {
+      host.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1 }));
       host.scrollTop = 200;
     });
     await frames(page);
+    assert.equal(
+      await page.locator('#scroll-bottom').isVisible(),
+      true,
+      'The edit starts with tail following paused',
+    );
     await page.evaluate(() => {
       const prefix = document.getElementById('message-prefix');
       const host = document.getElementById('conversation');

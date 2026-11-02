@@ -96,7 +96,11 @@ try {
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await scroll.isHidden(), true);
-      assert.equal(await content.evaluate((node) => node.isConnected), false, 'Collapsing releases thought Markdown');
+      assert.equal(
+        await content.evaluate((node) => node.isConnected),
+        false,
+        'Collapsing releases thought Markdown',
+      );
       assert.ok(
         await trigger.evaluate((node) => node === document.activeElement),
         'Collapsing retains trigger focus',
@@ -186,7 +190,11 @@ try {
       await page.clock.setFixedTime(new Date(start.getTime() + 10000));
       await page.clock.runFor(1000);
       assert.equal(await details.locator('.thought-time').innerText(), '· 3s', 'Completed duration is fixed');
-      assert.equal(await original.evaluate((node) => node.isConnected), false, 'Folded process releases its disclosure component');
+      assert.equal(
+        await original.evaluate((node) => node.isConnected),
+        false,
+        'Folded process releases its disclosure component',
+      );
 
       const onlyThought = {
         id: 'only-thought',
@@ -247,7 +255,10 @@ try {
       };
       fixture.emit(lastMessage);
       await frames(page);
-      await page.locator('#message-thinking-only').getByRole('button', { name: '展开过程', exact: true }).click();
+      await page
+        .locator('#message-thinking-only')
+        .getByRole('button', { name: '展开过程', exact: true })
+        .click();
       await finalDetails.waitFor();
       assert.equal(
         await finalDetails.evaluate((node) => node.hasAttribute('data-expanded')),

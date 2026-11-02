@@ -3,6 +3,91 @@ use ash_core::{ContextUpdate, InstructionFile, Item, ModelContext, SummaryProgre
 use std::path::PathBuf;
 
 #[tokio::test]
+async fn historical_agent_context_is_replayed_without_rebuilding_it_from_live_state() {
+    struct HistoricalModel(ContextUpdate);
+    impl ModelClient for HistoricalModel {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let agents = request
+                .context
+                .effective_context()
+                .into_updates()
+                .into_iter()
+                .find(|update| matches!(update, ContextUpdate::Agents { .. }));
+            assert_eq!(agents.as_ref(), Some(&self.0));
+            assert!(request.tools.iter().any(|tool| tool.name == "list_agents"));
+            Fake::new(false).stream(request)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let session = store_root(&store, dir.path()).await;
+    let branch = store.session(session).await.unwrap().selected_branch_id;
+    let historical = ContextUpdate::Agents {
+        agents: vec![ash_core::AgentSummary {
+            session_id: session,
+            parent_id: None,
+            name: "historical name".into(),
+            running: true,
+            queued: 7,
+        }],
+    };
+    store
+        .send(branch, MessageId::new(), "old task".into(), None, None)
+        .await
+        .unwrap();
+    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    let part = Part::new(PartBody::Context {
+        update: historical.clone(),
+    });
+    store
+        .confirm(
+            execution.id,
+            vec![part.clone(), Part::text("old answer")],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    store
+        .finish(
+            execution.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+
+    let app = open(dir.path(), Arc::new(HistoricalModel(historical.clone()))).await;
+    assert_eq!(app.message(execution.id).await.unwrap().parts[0], part);
+    send(&app, session, MessageId::new(), "next task".into(), None)
+        .await
+        .unwrap();
+    app.drain(session).await.unwrap();
+    assert_eq!(
+        app.session(session).await.unwrap().last_result,
+        Some(MessageResult::Stopped(StopReason::EndTurn))
+    );
+    let history = app.export_history(session).await.unwrap();
+    let recorded = history
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match &part.body {
+            PartBody::Context {
+                update: update @ ContextUpdate::Agents { .. },
+            } => Some(update),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        recorded,
+        [&historical],
+        "New executions do not append live Agent overviews"
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn oversized_catalogs_fail_before_context_commit_and_can_be_reduced_for_retry() {
     let dir = tempfile::tempdir().unwrap();
     let names = (0..100)

@@ -215,15 +215,22 @@ export async function mockRpc(page, handler) {
           const body = part.body,
             previous = old.body;
           if ((body.kind === 'text' || body.kind === 'reasoning') && body.text !== previous.text) {
-            if (!body.text.startsWith(previous.text)) operations.push({ kind: 'replace', part: {
-              ...part, durability: 'temporary', body: body.kind === 'reasoning' ? { ...body, finished: previous.finished } : body,
-            } });
-            else operations.push({
-              kind: 'append',
-              part_id: part.id,
-              offset: previous.text.length,
-              text: body.text.slice(previous.text.length),
-            });
+            if (!body.text.startsWith(previous.text))
+              operations.push({
+                kind: 'replace',
+                part: {
+                  ...part,
+                  durability: 'temporary',
+                  body: body.kind === 'reasoning' ? { ...body, finished: previous.finished } : body,
+                },
+              });
+            else
+              operations.push({
+                kind: 'append',
+                part_id: part.id,
+                offset: previous.text.length,
+                text: body.text.slice(previous.text.length),
+              });
           }
           if (body.kind === 'reasoning' && body.finished && !previous.finished)
             operations.push({
@@ -342,7 +349,8 @@ export async function mockRpc(page, handler) {
         if (item.params?.snapshot) snapshotView(item.params.snapshot);
         if (item.result?.snapshot) snapshotView(item.result.snapshot);
         const page = item.params?.page;
-        if (page?.kind === 'history' || page?.kind === 'queue') page.messages = page.messages.map(messageView);
+        if (page?.kind === 'history' || page?.kind === 'queue')
+          page.messages = page.messages.map(messageView);
         if (page?.kind === 'message') page.message = messageView(page.message);
         const event = item.params?.event;
         if (event?.kind === 'message_baseline') event.message = messageView(event.message);

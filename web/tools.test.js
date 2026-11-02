@@ -236,6 +236,8 @@ try {
   await page.goto(base);
   await waitForApp(page);
   await expandProcesses(page);
+  await page.getByRole('button', { name: '更早的步骤', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('.tool-card-header .tool-hint').length === 80);
   const group = page.locator('.tool-card[data-tool="read"]');
   const first = await group.locator('a.tool-file').first().elementHandle();
   await first.focus();

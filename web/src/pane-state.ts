@@ -18,6 +18,7 @@ export type PaneReading = {
   targetKey: string;
   following: boolean;
   scrollTop: number;
+  anchor?: { messageId: string; offset: number };
   historyStart?: string;
   /** Consumed by the viewport controller after mounting the target in a measurable viewport. */
   jumpTo?: string;
