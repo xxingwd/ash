@@ -102,6 +102,66 @@ try {
       assert.equal(requests().length, 2, 'Immutable cached pages reopen without downloading');
       assert.ok(await answer.evaluate((node) => node.isConnected));
       assert.equal(await page.evaluate(() => getSelection().toString()), 'Stable final answer');
+      const saved = await scroller.evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        const part = [...node.querySelectorAll('[data-part]')].find(
+          (part) => part.getBoundingClientRect().bottom > rect.top,
+        );
+        return { id: part.dataset.part, offset: part.getBoundingClientRect().top - rect.top };
+      });
+      await entry.getByRole('button', { name: '收起过程', exact: true }).evaluate((button) => button.click());
+      await page.waitForFunction(() => !document.querySelector('#message-large-process .process-frame'));
+      // Exercise real cache pressure at the projection boundary, without a second body cache.
+      await page.evaluate(
+        async (steps) => {
+          const { facts, conversation } = await import('/src/store.ts');
+          const cursor = (part) => ({
+            session_id: 'render-session',
+            message_id: 'large-process',
+            part_id: part.id,
+            confirmed_through: 'answer',
+          });
+          for (const [index, part] of steps.entries())
+            facts.page('render-session', {
+              kind: 'process',
+              range: {
+                range_id: `cache-pressure-${index}`,
+                session_id: 'render-session',
+                message_id: 'large-process',
+                start: index,
+                end: index + 1,
+                before: index ? cursor(part) : null,
+                after: cursor(part),
+              },
+              parts: [{ ...part, position: index, durability: 'confirmed' }],
+            });
+          facts.trim();
+          conversation.publish();
+        },
+        steps.slice(0, 98),
+      );
+      assert.equal(
+        await page.evaluate(async (id) => {
+          const { facts } = await import('/src/store.ts');
+          return facts.messages.get('large-process').parts.some((part) => part.id === id);
+        }, saved.id),
+        false,
+        'Unused process pages and their bodies are evicted',
+      );
+      await entry.getByRole('button', { name: '展开过程', exact: true }).evaluate((button) => button.click());
+      await entry.locator(`[data-part="${saved.id}"]`).waitFor();
+      assert.equal(requests().length, 3);
+      assert.equal(requests()[2].params.position.kind, 'anchor');
+      assert.equal(requests()[2].params.position.cursor.part_id, saved.id);
+      await page.waitForFunction(({ id, offset }) => {
+        const host = document.querySelector('#message-large-process .process-window');
+        const part = host?.querySelector(`[data-part="${id}"]`);
+        return (
+          part && Math.abs(part.getBoundingClientRect().top - host.getBoundingClientRect().top - offset) < 2
+        );
+      }, saved);
+      assert.ok(await answer.evaluate((node) => node.isConnected));
+      assert.equal(await page.evaluate(() => getSelection().toString()), 'Stable final answer');
       assert.deepEqual(errors, []);
       console.log(
         JSON.stringify({
