@@ -8,7 +8,7 @@ Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不�
 
 来源按职责命名为 Instructions、Skills、Mcp、Collaboration。AGENTS 的读取与准备集中在
 `ash-agent/src/instructions.rs`，直接使用共享 InstructionFile；`ContextUpdate::Agents` 仍表示
-协作 Agent 概览，不表示 AGENTS.md，也不因此改变持久化或 RPC 字段。
+历史协作 Agent 概览，不表示 AGENTS.md；历史记录继续读取、重放与复制，当前状态通过 list_agents / wait_agent 查询。
 
 App 在单一装配点显式提供完整来源列表。`with_prompt_context` 只设置 cwd 与环境文本，
 不安装或替换来源；全局规则目录只由 Instructions 持有。`Skill::prepare` 从同一份已发现目录
@@ -44,11 +44,11 @@ Parts 的字节限制、append_current、有效目录 64 KiB、完整投影 8 Mi
 ## 观察与替换
 
 PrepareBoundary 只有 Start、ModelRequest、ToolBatch。执行开始观察全部来源；后续模型请求前
-观察 Agent 概览和 revision 已失效的领域；工具批次前重新观察全局和当前 cwd 规则。没有
+只观察 revision 已失效的领域；工具批次前重新观察全局和当前 cwd 规则。没有
 轮询、文件 watcher、通用事件总线或每会话常驻 Agent。
 
 PrepareOutput 是按来源封闭的枚举：Instructions 只能返回规则文件，Skills 返回目录、持续正文与
-加载器，Mcp 返回服务目录与工具，Collaboration 返回 Agent 概览与工具。Unchanged 不替换任何类别；
+加载器，Mcp 返回服务目录与工具，Collaboration 只在 Start 返回工具。Unchanged 不替换任何类别；
 其余变体完整观察所拥有的类别，显式空值撤销旧值，初次为空无需记录。历史由内部 baseline 与
 按时间追加的 ContextUpdate 构成；执行期 EffectiveContext 只保留每类最新值，集中负责 diff、类别访问和压缩回放，不是另一份
 持久事实。重复来源、来源与输出变体不符及工具重名都会拒绝。列表排序后比较语义值，无变化不

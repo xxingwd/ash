@@ -26,7 +26,6 @@ const publication = (operations: PartOperation[]): MessageUpdate => ({
   session_id: 's',
   message_id: 'm',
   state: null,
-  changes: null,
   operations,
 });
 describe('atomic message updates', () => {

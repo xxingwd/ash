@@ -127,7 +127,6 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
             execution.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            vec![],
         )
         .await
         .unwrap();
@@ -223,7 +222,6 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_passive_completio
             execution.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            Vec::new(),
         )
         .await
         .unwrap();
@@ -277,12 +275,7 @@ async fn finalization_and_result_enqueue_roll_back_together() {
     let notification = notification_id(execution.id);
     store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_result BEFORE INSERT ON messages WHEN NEW.id='{notification}' BEGIN SELECT RAISE(ABORT,'result failure'); END;")).map_err(|e| AshError::Storage(e.to_string()))).await.unwrap();
     assert!(store
-        .finish(
-            execution.id,
-            MessageResult::Cancelled,
-            Usage::default(),
-            Vec::new()
-        )
+        .finish(execution.id, MessageResult::Cancelled, Usage::default())
         .await
         .is_err());
     assert!(store.message(execution.id).await.unwrap().is_running());
@@ -294,12 +287,7 @@ async fn finalization_and_result_enqueue_roll_back_together() {
         .await
         .unwrap();
     store
-        .finish(
-            execution.id,
-            MessageResult::Cancelled,
-            Usage::default(),
-            Vec::new(),
-        )
+        .finish(execution.id, MessageResult::Cancelled, Usage::default())
         .await
         .unwrap();
     assert_eq!(
@@ -517,7 +505,6 @@ async fn completion_uses_the_parent_branch_selected_at_commit_and_never_moves_la
             execution.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            vec![],
         )
         .await
         .unwrap();

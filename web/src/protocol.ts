@@ -167,20 +167,6 @@ export type PartBody =
 export type Part = { id: string; durability: PartDurability; body: PartBody };
 export type Role = 'user' | 'assistant' | 'system';
 export type MessageKind = 'normal' | 'compaction';
-export type FileChangeStatus = 'added' | 'deleted' | 'modified';
-export type FileChangeStats =
-  | { kind: 'lines'; added: number; deleted: number }
-  | { kind: 'binary' }
-  | { kind: 'oversized' }
-  | { kind: 'unavailable' };
-export type FileChange = {
-  path: string;
-  previous_path?: string;
-  status: FileChangeStatus;
-  stats: FileChangeStats;
-};
-export type FileChanges = { added: number; deleted: number; total: number; files: Array<FileChange> };
-export type FileChangePatch = { patch: string | null };
 export type Message = {
   id: string;
   session_id: string;
@@ -196,7 +182,6 @@ export type Message = {
   mode: InputMode | null;
   origin: InputOrigin | null;
   created_at: string;
-  changes?: FileChanges;
 };
 export type Snapshot = {
   scope: Scope;
@@ -234,7 +219,6 @@ export type MessageUpdate = {
   session_id: string;
   message_id: string;
   state: MessageState | null;
-  changes: FileChanges | null;
   operations: Array<PartOperation>;
 };
 export type PartOperation =

@@ -1,7 +1,7 @@
 //! Public read facts. Heavy results, image bytes and provider state have separate reads.
 use ash_core::{
-    BranchId, ContextUpdate, FileChanges, Message, MessageId, MessageRef, MessageState, Part,
-    PartBody, PartId, SessionId, SummaryProgress, ToolCallId, ToolOutput, ToolProgress,
+    BranchId, ContextUpdate, Message, MessageId, MessageRef, MessageState, Part, PartBody, PartId,
+    SessionId, SummaryProgress, ToolCallId, ToolOutput, ToolProgress,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -175,7 +175,6 @@ pub struct MessageView {
     pub state: MessageState,
     pub reply_to: Option<MessageRef>,
     pub created_at: String,
-    pub changes: Option<FileChanges>,
 }
 impl MessageView {
     pub fn source(&self) -> Option<&MessageRef> {
@@ -245,7 +244,6 @@ impl MessageView {
             state: message.state.clone(),
             reply_to: message.reply_to.clone(),
             created_at: message.created_at.clone(),
-            changes: message.changes.clone(),
         }
     }
 }
@@ -392,7 +390,6 @@ pub struct MessageUpdate {
     pub session_id: SessionId,
     pub message_id: MessageId,
     pub state: Option<MessageState>,
-    pub changes: Option<FileChanges>,
     pub operations: Vec<PartOperation>,
 }
 impl HistoryPage {

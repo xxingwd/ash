@@ -110,6 +110,5 @@ export function updateMessage(message: Message, update: MessageUpdate): Message 
     ...message,
     ...(state ?? {}),
     parts: [...parts.values()],
-    changes: update.changes ?? message.changes,
   };
 }

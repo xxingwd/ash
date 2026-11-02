@@ -1170,7 +1170,7 @@ impl ModelClient for WritingModel {
 }
 
 #[tokio::test]
-async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baseline() {
+async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baseline() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("AGENTS.md"), "Local instructions").unwrap();
     let app = embedded_model(dir.path(), Arc::new(WritingModel)).await;
@@ -1211,9 +1211,6 @@ async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baselin
         .iter()
         .find(|message| message["role"] == "assistant")
         .unwrap();
-    assert_eq!(output["changes"]["files"][0]["path"], "result.txt");
-    assert_eq!(output["changes"]["added"], 1);
-    assert!(output["changes"]["files"][0].get("patch").is_none());
     assert!(output["parts"]
         .as_array()
         .unwrap()
@@ -1276,43 +1273,9 @@ async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baselin
         object!({"session_id":id,"message_id":output["id"],"position":0}),
     )
     .await;
-    let patch = response(&mut socket, "patch").await;
-    assert!(patch["result"]["patch"]
-        .as_str()
-        .unwrap()
-        .contains("+recorded line"));
-    send_rpc(
-        &mut socket,
-        "absent",
-        "session/fileChange",
-        object!({"session_id":id,"message_id":output["id"],"position":1}),
-    )
-    .await;
     assert_eq!(
-        response(&mut socket, "absent").await["result"],
-        object!({"patch":null})
-    );
-    send_rpc(
-        &mut socket,
-        "foreign",
-        "session/fileChange",
-        object!({"session_id":ash_core::SessionId::new(),"message_id":output["id"],"position":0}),
-    )
-    .await;
-    assert_eq!(
-        response(&mut socket, "foreign").await["error"]["data"]["kind"],
-        "Forbidden"
-    );
-    send_rpc(
-        &mut socket,
-        "missing-session",
-        "session/fileChange",
-        object!({"message_id":output["id"],"position":0}),
-    )
-    .await;
-    assert_eq!(
-        response(&mut socket, "missing-session").await["error"]["code"],
-        -32602
+        response(&mut socket, "patch").await["error"]["code"],
+        -32601
     );
     socket.close(None).await.unwrap();
     server.abort();

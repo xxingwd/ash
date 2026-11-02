@@ -36,7 +36,7 @@ def migrate(directory, write=False, *, source_version, target_version, apply_mig
             raise ValueError(f"requires schema {source_version}; found {version}")
         count = connection.execute("SELECT count(*) FROM message_parts").fetchone()[0]
         print(
-            f"Schema {source_version} → {target_version}: {count} Parts; identities, image bytes, provider data and patches are preserved."
+            f"Schema {source_version} → {target_version}: {count} Parts. Preview the version-specific migration before applying it."
         )
         if not write:
             return None

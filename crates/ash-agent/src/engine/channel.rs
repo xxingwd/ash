@@ -86,7 +86,9 @@ fn event_bytes(event: &EngineEvent) -> Result<usize, AshError> {
             }
         }
         EngineEvent::Commit(request) => size.0 = size.0.saturating_add(request.part_ids.len() * 32),
-        EngineEvent::Inspect { .. } | EngineEvent::Inbox { .. } => {}
+        EngineEvent::Inspect { .. }
+        | EngineEvent::Inbox { .. }
+        | EngineEvent::CloseInbox { .. } => {}
     }
     Ok(size.0)
 }

@@ -5,9 +5,17 @@
 
 ## 数据边界
 
-当前 SQLite schema 为 14。正常启动仅支持新建库或同版本库；旧版本（包括 schema 13）和未知版本
+当前 SQLite schema 为 15。正常启动仅支持新建库或同版本库；旧版本（包括 schema 14）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
+
+schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes` 及其触发器，重算公开消息预算。
+工具自身的准确增删行统计、实际文件修改和工作区手动 Git 功能保留。
+停止使用目标目录的全部 Ash 进程后，先用 `python3 scripts/migrate-schema15.py --data-dir /path/to/data-dir`
+预览，再加 `--apply` 显式执行。脚本取得目录锁并创建完整 SQLite 备份，再在事务中迁移；
+退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
+`scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
+目前仅在隔离临时数据库验证本次迁移，没有修改真实用户数据库；过程分页与 Web 协议 v8 仍在实施中。
 
 schema 6 为会话增加 `updated_at`：创建时初始化，新消息入队和执行结束时与消息同事务更新，
 保留创建、入队和有效结束时间的最大值，不因时钟回拨而倒退；结束时间不早于执行开始时间。

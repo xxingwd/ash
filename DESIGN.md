@@ -71,14 +71,15 @@ model. WAL, FULL synchronization and a canonical-directory OS lock protect local
 
 App owns the Instructions, Skills and Mcp resources; collaboration reads Runtime facts. A small
 Extension contract returns typed Context observations and optional replacement tool candidates.
-Runner observes at Start, before model requests for invalidated sources/current Agent summaries,
+Runner observes at Start, before model requests for invalidated sources,
 and before tool batches for the fixed global/cwd instruction sources. It validates ownership, duplicate names,
 Profile and skill capabilities, folds/diffs against confirmed Context, commits through the existing
 Committer, then replaces the validated execution state. No polling, plugin loader or general lifecycle registry
 is needed. A handle refresh without a content diff still replaces executors; model-visible tool
 changes invalidate private continuations.
 
-Source names distinguish Instructions (AGENTS.md) from Collaboration (Agent tools and summaries).
+Source names distinguish Instructions (AGENTS.md) from Collaboration (Agent tools).
+Current Agent state is queried through list_agents or wait_agent; historical Agents context remains replayable.
 Instructions owns its file reads and preparation, reusing the shared InstructionFile value.
 App explicitly assembles the complete source list; setting PromptContext only sets the environment.
 Skill::prepare builds catalogs, selected body and loader together without installing capabilities.
@@ -148,13 +149,9 @@ continuations, including across execution recreation and restart. It never enter
 continuations; switching models invalidates existing branch prefixes even after switching back.
 A fork drops inherited private continuations in projection without mutating shared history. New
 responses on that branch may retain valid continuations. Copy strips private continuations.
-An assistant execution may carry a net file-change summary outside its model context. Its patches
-live in message_file_changes and are fetched separately. The execution task records a private Git
-baseline, or copies explicit write/edit targets when Git is unavailable. Tool wrappers preserve the
-catalog, including Profile-restricted capabilities enabled later by a Skill; Extension refreshes do
-not bypass recording. Runtime performs no filesystem scans. Finalization, changes and Agent result
-delivery commit in one SQLite transaction. Copy remaps the records to its new Message identities;
-Fork shares the original facts. Recovery never invents missing diffs.
+Execution finalization and Agent result delivery commit in one SQLite transaction. Executions do
+not create filesystem snapshots or compute net diffs. Individual Edit tools retain their exact line
+counts; workspace Git panels read changes only when explicitly requested by the user.
 
 
 ## Fork, regenerate, edit and copy
@@ -254,13 +251,12 @@ The latest Part supplies a useful hint; parallel tools do not require an exact a
 Store 在 SQL 中选择有界字段，不读取 Provider 列或恢复图片；结果正文与公开 payload 已物理分列，
 预览 JSON 提取不再解析工具结果。
 Web DTO 机械转换预览；卡片使用纯文本，完整 Markdown、工具参数与输出在会话面板展示。
-文件 patch 读取以 SessionId/MessageId/position 定位，Store 校验消息归属，不依赖当前分支选择。
 
 ### 工具预览与详情边界
 
 Tool::preview 提供有界的 ToolPreview；Tool::finish_preview 只在成功后补充执行事实。
-内置工具在各自模块定义资源和摘要，MCP 使用通用有界摘要；Recording、targets、instructions
-等包装器转发两个钩子。Edit 的实际增删行数在文件工作线程生成，不在 Runtime 或浏览器重算。
+内置工具在各自模块定义资源和摘要，MCP 使用通用有界摘要；instructions 包装器转发两个钩子。
+Edit 的实际增删行数在文件工作线程生成，不在 Runtime 或浏览器重算。
 前端只按 file/edit/url/session 能力渲染与跳转，不维护内置工具名分支。
 
 message_parts.payload 只含预览，input_payload 和 result_payload 分别保存完整输入和输出；

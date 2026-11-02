@@ -879,88 +879,6 @@ pub enum MessageKind {
 }
 #[derive(Clone, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
-pub enum FileChangeStatus {
-    Added,
-    Deleted,
-    Modified,
-}
-impl From<core::FileChangeStatus> for FileChangeStatus {
-    fn from(status: core::FileChangeStatus) -> Self {
-        match status {
-            core::FileChangeStatus::Added => Self::Added,
-            core::FileChangeStatus::Deleted => Self::Deleted,
-            core::FileChangeStatus::Modified => Self::Modified,
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct FileChange {
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub previous_path: Option<String>,
-    pub status: FileChangeStatus,
-    pub stats: FileChangeStats,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum FileChangeStats {
-    Lines {
-        #[ts(type = "number")]
-        added: u64,
-        #[ts(type = "number")]
-        deleted: u64,
-    },
-    Binary,
-    Oversized,
-    Unavailable,
-}
-impl From<core::FileChangeStats> for FileChangeStats {
-    fn from(stats: core::FileChangeStats) -> Self {
-        match stats {
-            core::FileChangeStats::Lines { added, deleted } => Self::Lines { added, deleted },
-            core::FileChangeStats::Binary => Self::Binary,
-            core::FileChangeStats::Oversized => Self::Oversized,
-            core::FileChangeStats::Unavailable => Self::Unavailable,
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct FileChanges {
-    #[ts(type = "number")]
-    pub added: u64,
-    #[ts(type = "number")]
-    pub deleted: u64,
-    #[ts(type = "number")]
-    pub total: u64,
-    pub files: Vec<FileChange>,
-}
-#[derive(Clone, Serialize, TS)]
-pub struct FileChangePatch {
-    pub patch: Option<String>,
-}
-impl From<&core::FileChanges> for FileChanges {
-    fn from(changes: &core::FileChanges) -> Self {
-        Self {
-            added: changes.added,
-            deleted: changes.deleted,
-            total: changes.total,
-            files: changes.files.iter().map(Into::into).collect(),
-        }
-    }
-}
-impl From<&core::FileChange> for FileChange {
-    fn from(change: &core::FileChange) -> Self {
-        Self {
-            path: change.path.clone(),
-            previous_path: change.previous_path.clone(),
-            status: change.status.into(),
-            stats: change.stats.into(),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
 pub enum InputMode {
     Active,
     Passive,
@@ -1021,9 +939,6 @@ pub struct Message {
     pub mode: Option<InputMode>,
     pub origin: Option<InputOrigin>,
     pub created_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub changes: Option<FileChanges>,
 }
 impl From<&ash_app::MessageView> for Message {
     fn from(m: &ash_app::MessageView) -> Self {
@@ -1059,10 +974,6 @@ impl From<&ash_app::MessageView> for Message {
                 _ => None,
             },
             created_at: m.created_at.clone(),
-            changes: match m.role() {
-                core::Role::Assistant => m.changes.as_ref().map(Into::into),
-                core::Role::User | core::Role::System => None,
-            },
         }
     }
 }
@@ -1311,7 +1222,6 @@ pub struct MessageUpdate {
     pub session_id: String,
     pub message_id: String,
     pub state: Option<MessageState>,
-    pub changes: Option<FileChanges>,
     pub operations: Vec<PartOperation>,
 }
 impl From<&ash_app::MessageUpdate> for MessageUpdate {
@@ -1321,7 +1231,6 @@ impl From<&ash_app::MessageUpdate> for MessageUpdate {
             session_id: value.session_id.to_string(),
             message_id: value.message_id.to_string(),
             state: value.state.as_ref().map(Into::into),
-            changes: value.changes.as_ref().map(Into::into),
             operations: value
                 .operations
                 .iter()
@@ -1498,11 +1407,6 @@ pub(crate) fn typescript() -> String {
         Part::decl(&config),
         Role::decl(&config),
         MessageKind::decl(&config),
-        FileChangeStatus::decl(&config),
-        FileChangeStats::decl(&config),
-        FileChange::decl(&config),
-        FileChanges::decl(&config),
-        FileChangePatch::decl(&config),
         Message::decl(&config),
         Snapshot::decl(&config),
         BranchChange::decl(&config),
@@ -1583,8 +1487,7 @@ impl From<&core::ToolPreview> for ToolPreview {
 #[cfg(test)]
 mod tests {
     use ash_core::{
-        Branch, BranchId, FileChange, FileChangeStatus, FileChanges, Message, MessageId,
-        MessageResult, QueueOrder, SessionId, Usage,
+        Branch, BranchId, Message, MessageId, MessageResult, QueueOrder, SessionId, Usage,
     };
 
     #[test]
@@ -1612,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn assistant_snapshot_has_totals_without_patch() {
+    fn message_snapshots_have_no_execution_file_changes() {
         let session_id = SessionId::new();
         let mut message = Message::input(
             MessageId::new(),
@@ -1633,25 +1536,10 @@ mod tests {
                 Usage::default(),
             )
             .unwrap();
-        assistant.changes = FileChanges::summarize(
-            vec![FileChange {
-                path: "a.txt".into(),
-                previous_path: None,
-                status: FileChangeStatus::Modified,
-                stats: ash_core::FileChangeStats::Binary,
-            }],
-            500,
-        );
         let json =
             serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&assistant)))
                 .unwrap();
-        assert_eq!(json["changes"]["total"], 1);
-        assert_eq!(json["changes"]["files"][0]["path"], "a.txt");
-        assert!(json["changes"]["files"][0].get("patch").is_none());
-        assert_eq!(
-            json["changes"]["files"][0]["stats"],
-            serde_json::json!({"kind": "binary"})
-        );
+        assert!(json.get("changes").is_none());
         let user = serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&message)))
             .unwrap();
         assert!(user.get("changes").is_none());

@@ -1,4 +1,3 @@
-import type { SetStoreFunction, Store } from 'solid-js/store';
 import { agentStatuses } from './agent-status';
 import { writePreference } from './preferences';
 import type { ThoughtReading } from './thought';
@@ -7,20 +6,9 @@ export const historyPageSize = 40;
 export const historyBatchSize = 5;
 
 export type ProcessReading = { top: number; following: boolean };
-export type FileChangeReading = {
-  showAll: boolean;
-  files: Record<
-    number,
-    {
-      open: boolean;
-      patch: { kind: 'idle' } | { kind: 'loading' } | { kind: 'loaded'; text: string | null };
-    }
-  >;
-};
 export type MessageReading = {
   disclosure?: { running: boolean; open: boolean };
   process?: ProcessReading;
-  fileChanges?: [Store<FileChangeReading>, SetStoreFunction<FileChangeReading>];
   scrolls: Map<string, { top: number; left: number }>;
 };
 

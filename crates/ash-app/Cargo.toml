@@ -22,8 +22,6 @@ tracing.workspace = true
 rusqlite.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
-similar.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

@@ -113,13 +113,6 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
     );
     assert!(dir.path().join("batch-effect").exists());
     let snapshot = app.export_history(id).await.unwrap();
-    let changes = snapshot
-        .iter()
-        .find_map(|message| message.changes.as_ref())
-        .unwrap();
-    assert_eq!(changes.total, 1);
-    assert_eq!(changes.files[0].path, "nested/created.txt");
-    assert_eq!(changes.files[0].stats.lines(), Some((1, 0)));
     let updates = snapshot
         .iter()
         .flat_map(|message| &message.parts)
@@ -267,7 +260,6 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
                 execution.id,
                 MessageResult::Stopped(StopReason::EndTurn),
                 Usage::default(),
-                Vec::new(),
             )
             .await
             .unwrap()
@@ -300,7 +292,6 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
             compact.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            Vec::new(),
         )
         .await
         .unwrap();
@@ -492,13 +483,6 @@ async fn restrictive_profiles_keep_the_loader_and_only_activate_declared_skill_t
         app.session(id).await.unwrap().last_result,
         Some(MessageResult::Stopped(StopReason::EndTurn))
     );
-    let snapshot = app.export_history(id).await.unwrap();
-    let changes = snapshot
-        .iter()
-        .find_map(|message| message.changes.as_ref())
-        .unwrap();
-    assert_eq!(changes.files[0].path, "skill-created.txt");
-    assert_eq!(changes.files[0].stats.lines(), Some((1, 0)));
     app.shutdown().await.unwrap();
 }
 

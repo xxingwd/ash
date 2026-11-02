@@ -432,6 +432,7 @@ export function toolPreview(description = '', resource = null, changes = null) {
 }
 
 export function makeMessage(id, sessionId, parts, values = {}) {
+  assert.ok(!Object.hasOwn(values, 'changes'), 'Message fixture cannot contain legacy execution changes');
   return {
     id,
     session_id: sessionId,

@@ -84,81 +84,6 @@ impl MessageExecution {
     }
 }
 
-/// Net file change for one assistant message. Absent means no record; an empty or
-/// all-zero value is not a substitute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileChanges {
-    pub added: u64,
-    pub deleted: u64,
-    pub total: u64,
-    pub files: Vec<FileChange>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileChange {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_path: Option<String>,
-    pub status: FileChangeStatus,
-    pub stats: FileChangeStats,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileChangeStatus {
-    Added,
-    Deleted,
-    Modified,
-}
-
-/// Line counts are available only for text diffs. Other states never imply zero changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum FileChangeStats {
-    Lines { added: u64, deleted: u64 },
-    Binary,
-    Oversized,
-    Unavailable,
-}
-
-impl FileChangeStats {
-    pub fn lines(self) -> Option<(u64, u64)> {
-        match self {
-            Self::Lines { added, deleted } => Some((added, deleted)),
-            Self::Binary | Self::Oversized | Self::Unavailable => None,
-        }
-    }
-}
-
-impl FileChanges {
-    /// Totals cover every file. `list_limit` only shortens the displayed list.
-    pub fn summarize(files: Vec<FileChange>, list_limit: usize) -> Option<Self> {
-        if files.is_empty() {
-            return None;
-        }
-        let total = u64::try_from(files.len()).unwrap_or(u64::MAX);
-        let (added, deleted) = files.iter().fold((0u64, 0u64), |(added, deleted), file| {
-            let (file_added, file_deleted) = file.stats.lines().unwrap_or_default();
-            (
-                added.saturating_add(file_added),
-                deleted.saturating_add(file_deleted),
-            )
-        });
-        let mut files = files;
-        files.truncate(list_limit);
-        Some(Self {
-            added,
-            deleted,
-            total,
-            files,
-        })
-    }
-
-    pub fn is_record(&self) -> bool {
-        self.total > 0 && !self.files.is_empty() && self.total >= self.files.len() as u64
-    }
-}
-
 /// Role-specific facts. Delivery and execution cannot coexist on one message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
@@ -505,7 +430,6 @@ impl Branch {
             },
             reply_to: Some(input.reference(None)),
             created_at: started_at,
-            changes: None,
         };
         let MessageState::Input {
             delivery: delivery @ Delivery::Queued,
@@ -532,9 +456,6 @@ pub struct Message {
     pub state: MessageState,
     pub reply_to: Option<MessageRef>,
     pub created_at: String,
-    /// Assistant-only net workspace diff. Never projected into model context.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changes: Option<FileChanges>,
 }
 impl Message {
     pub fn input_mode(&self) -> Option<crate::InputMode> {
@@ -596,7 +517,6 @@ impl Message {
             },
             reply_to: None,
             created_at,
-            changes: None,
         }
     }
     pub fn compaction(id: MessageId, branch: &Branch, started_at: String) -> Self {
@@ -614,7 +534,6 @@ impl Message {
             },
             reply_to: None,
             created_at: started_at,
-            changes: None,
         }
     }
     pub fn role(&self) -> Role {
@@ -778,19 +697,10 @@ impl Message {
         if !valid_content
             || self.parent_id == Some(self.id)
             || self.parts.iter().any(|part| !ids.insert(part.id))
-            || !changes_allowed(self)
         {
             return Err(AppError::Conflict.into());
         }
         Ok(())
-    }
-}
-
-fn changes_allowed(message: &Message) -> bool {
-    match (&message.state, &message.changes) {
-        (_, None) => true,
-        (MessageState::Assistant { .. }, Some(changes)) => changes.is_record(),
-        _ => false,
     }
 }
 
@@ -832,46 +742,6 @@ mod tests {
             input_ids: vec![id]
         })
         .is_confirmable());
-    }
-
-    #[test]
-    fn file_statistics_have_one_unambiguous_serialized_state() {
-        let stats = [
-            FileChangeStats::Lines {
-                added: 0,
-                deleted: 0,
-            },
-            FileChangeStats::Binary,
-            FileChangeStats::Oversized,
-            FileChangeStats::Unavailable,
-        ];
-        insta::assert_json_snapshot!(stats, @r#"
-        [
-          {
-            "kind": "lines",
-            "added": 0,
-            "deleted": 0
-          },
-          {
-            "kind": "binary"
-          },
-          {
-            "kind": "oversized"
-          },
-          {
-            "kind": "unavailable"
-          }
-        ]
-        "#);
-        let restored: Vec<FileChangeStats> =
-            serde_json::from_value(serde_json::to_value(stats).unwrap()).unwrap();
-        assert_eq!(restored, stats);
-        assert!(
-            serde_json::from_value::<FileChangeStats>(serde_json::json!({
-                "kind": "lines", "added": 0
-            }))
-            .is_err()
-        );
     }
 
     #[test]

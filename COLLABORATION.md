@@ -26,8 +26,8 @@ spawn 的会话和首输入身份、send/followup 的输入身份由当前工具
 
 | 投递方式 | 空闲时 | 执行中 |
 | --- | --- | --- |
-| Active | 授予调度资格 | 下个安全边界接收 |
-| Passive | 持久保留，等待主动输入或显式 Resume | 下个安全边界接收 |
+| Active | 授予调度资格 | 下一次正常模型请求前接收；本轮已结束则启动下一轮 |
+| Passive | 持久保留，等待主动输入或显式 Resume | 下一次正常模型请求前接收；本轮已结束则继续排队 |
 
 用户输入、spawn 首任务和 followup_task 为 Active；send_message 与执行完成通知为 Passive。
 来源 InputOrigin 和投递 InputMode 分开建模，普通 Agent 消息也可以是 Active。
@@ -37,8 +37,8 @@ spawn 的会话和首输入身份、send/followup 的输入身份由当前工具
 Consumed 关联在同一事务确认。确认失败释放预留，正文仍 Queued；确认成功后不重复接收。
 首输入沿历史主链认领，后续输入在执行内接收，不各自启动一个新执行。
 
-正常 EndTurn 还要经 Runtime 串行收口：有输入则继续；无输入则从 Open 变为 Closing，关闭本次
-接收并撤销本轮调度资格。其后到达的 Active 输入授予下一次资格，Passive 输入不重开执行。
+正常无工具最终回复经 Runtime 串行收口，从 Open 变为 Closing，不再读取待接收输入或请求模型。
+最终回复生成期间到达的输入保留在队列中；Active 输入授权下一轮，Passive 输入不重开执行。
 取消、失败、截断或显式 Yield 不因新输入隐式重试。Stop 和重启暂停不会被通知回调解除。
 Resume 明确授权处理已有输入，包括只有 Passive 的情况。CLI drain 不等待空闲被动队列。
 
@@ -47,6 +47,8 @@ LoopControl::Yield 保留为公开工具扩展能力；内置协作工具当前�
 
 ContextUpdate 继续按已有 prepare 生命周期维护可覆盖状态，不进入邮箱，不因读取而清除。
 wait 不替换插件机制；准备观察、revision、能力更新及确认路径继续使用现有 Extension。
+Collaboration 只在执行开始安装协作工具，不再每轮注入 Agent 概览；当前状态由 list_agents 或 wait_agent 查询。
+历史 ContextUpdate::Agents 仍可读取、重放和复制，不从当前会话状态重建。
 
 ## 等待
 

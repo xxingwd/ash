@@ -142,12 +142,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .finish(
-                assistant.id,
-                MessageResult::Yielded,
-                Usage::default(),
-                Vec::new(),
-            )
+            .finish(assistant.id, MessageResult::Yielded, Usage::default())
             .await
             .unwrap();
         let part_id = part.id;

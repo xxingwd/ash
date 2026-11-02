@@ -365,8 +365,7 @@ pub enum PrepareOutput {
         tools: Option<Vec<Arc<dyn Tool>>>,
     },
     Collaboration {
-        agents: Vec<AgentSummary>,
-        tools: Option<Vec<Arc<dyn Tool>>>,
+        tools: Vec<Arc<dyn Tool>>,
     },
 }
 

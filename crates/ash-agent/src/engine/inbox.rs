@@ -3,12 +3,6 @@ use ash_core::{AshError, Input, Item, MessageId, Part, PartBody, PartId};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputBoundary {
-    ModelRequest,
-    Finish,
-}
-
 pub struct InboxInput {
     pub id: MessageId,
     pub content: Arc<Input>,
@@ -45,15 +39,23 @@ impl Inbox {
     pub(super) fn new(message_id: MessageId, sender: Sender) -> Self {
         Self { message_id, sender }
     }
-    pub(super) async fn receive(
-        &self,
-        boundary: InputBoundary,
-    ) -> Result<Option<InputBatch>, AshError> {
+    pub(super) async fn receive(&self) -> Result<Option<InputBatch>, AshError> {
         let (reply, result) = oneshot::channel();
         self.sender
             .send(EngineEvent::Inbox {
                 message_id: self.message_id,
-                boundary,
+                reply,
+            })
+            .await?;
+        result
+            .await
+            .map_err(|_| ash_core::AppError::StorageUnavailable)?
+    }
+    pub(super) async fn close(&self) -> Result<(), AshError> {
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .send(EngineEvent::CloseInbox {
+                message_id: self.message_id,
                 reply,
             })
             .await?;

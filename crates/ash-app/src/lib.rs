@@ -6,7 +6,6 @@ mod context;
 mod copy;
 mod domain;
 mod extensions;
-mod file_changes;
 mod models;
 mod observation;
 mod persistence;
@@ -21,7 +20,7 @@ mod tool_result;
 mod waiting;
 
 #[cfg(test)]
-mod file_change_tests;
+mod file_mutation_tests;
 
 pub use app::App;
 pub use config::AppConfig;

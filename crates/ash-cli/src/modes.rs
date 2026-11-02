@@ -2,11 +2,7 @@ use crate::{Cli, Command};
 use anyhow::Result;
 use ash_app::{App, Change, MessageUpdate, Observed, PartOperation, Scope};
 use ash_core::{Message, MessageId, MessageResult, PartBody, PartId, Role, SessionId};
-use std::{
-    collections::{HashMap, HashSet},
-    io::Write,
-    sync::Arc,
-};
+use std::{collections::HashSet, io::Write, sync::Arc};
 use tokio::io::AsyncBufReadExt;
 
 pub async fn run(mut cli: Cli) -> Result<()> {
@@ -91,10 +87,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
                         let parts = confirmed_parts(update, &printer.printed);
                         if !parts.is_empty() {
                             let text = app.confirmed_text(update.message_id, parts).await?;
-                            printer.text(update.message_id, text.iter().map(|(id, text)| (*id, text.as_str())))?;
-                        }
-                        if let Some(changes) = &update.changes {
-                            printer.changes(update.message_id, changes)?;
+                            printer.text(text.iter().map(|(id, text)| (*id, text.as_str())))?;
                         }
                     }
                 },
@@ -138,68 +131,33 @@ fn confirmed_parts(update: &MessageUpdate, printed: &HashSet<PartId>) -> Vec<Par
 struct Printer<W> {
     output: W,
     printed: HashSet<PartId>,
-    summaries: HashSet<MessageId>,
-    ends_with_newline: HashMap<MessageId, bool>,
 }
 impl<W: Write> Printer<W> {
     fn new(output: W) -> Self {
         Self {
             output,
             printed: HashSet::new(),
-            summaries: HashSet::new(),
-            ends_with_newline: HashMap::new(),
         }
     }
     fn text<'a>(
         &mut self,
-        message: MessageId,
         parts: impl IntoIterator<Item = (PartId, &'a str)>,
     ) -> std::io::Result<()> {
         for (id, text) in parts {
             if self.printed.insert(id) {
                 self.output.write_all(text.as_bytes())?;
-                self.ends_with_newline.insert(message, text.ends_with('\n'));
             }
         }
         self.output.flush()
-    }
-    fn changes(
-        &mut self,
-        message: MessageId,
-        changes: &ash_core::FileChanges,
-    ) -> std::io::Result<()> {
-        if self.summaries.insert(message) {
-            if !self
-                .ends_with_newline
-                .get(&message)
-                .copied()
-                .unwrap_or(false)
-            {
-                writeln!(self.output)?;
-            }
-            writeln!(
-                self.output,
-                "{} files +{} -{}",
-                changes.total, changes.added, changes.deleted
-            )?;
-            self.output.flush()?;
-        }
-        Ok(())
     }
     fn message(&mut self, message: &Message) -> std::io::Result<()> {
         if message.role() != Role::Assistant {
             return Ok(());
         }
-        self.text(
-            message.id,
-            message.parts.iter().filter_map(|part| match &part.body {
-                PartBody::Text { text } => Some((part.id, text.as_str())),
-                _ => None,
-            }),
-        )?;
-        if let Some(changes) = &message.changes {
-            self.changes(message.id, changes)?;
-        }
+        self.text(message.parts.iter().filter_map(|part| match &part.body {
+            PartBody::Text { text } => Some((part.id, text.as_str())),
+            _ => None,
+        }))?;
         Ok(())
     }
 }
@@ -214,7 +172,7 @@ mod tests {
             session_id: SessionId::new(),
             message_id: MessageId::new(),
             state: None,
-            changes: None,
+
             operations: vec![
                 PartOperation::Append {
                     part_id: part.id,
@@ -239,24 +197,13 @@ mod tests {
         assert!(confirmed_parts(&update, &HashSet::from([part.id])).is_empty());
     }
     #[test]
-    fn incremental_confirmation_and_final_fallback_print_text_and_changes_once() {
-        let message = MessageId::new();
+    fn incremental_confirmation_prints_each_part_once() {
         let first = PartId::new();
         let next = PartId::new();
         let mut printer = Printer::new(Vec::new());
-        printer.text(message, [(first, "answer")]).unwrap();
-        printer
-            .text(message, [(first, "answer"), (next, "\n")])
-            .unwrap();
-        let changes = ash_core::FileChanges {
-            total: 0,
-            added: 0,
-            deleted: 0,
-            files: vec![],
-        };
-        printer.changes(message, &changes).unwrap();
-        printer.changes(message, &changes).unwrap();
-        assert_eq!(printer.output, b"answer\n0 files +0 -0\n");
+        printer.text([(first, "answer")]).unwrap();
+        printer.text([(first, "answer"), (next, "\n")]).unwrap();
+        assert_eq!(printer.output, b"answer\n");
     }
     #[test]
     fn prints_confirmed_parts_once_as_a_message_grows() {
@@ -284,20 +231,5 @@ mod tests {
         printer.message(&message).unwrap();
         printer.message(&message).unwrap();
         assert_eq!(printer.output, b"confirmed next");
-        message.changes = ash_core::FileChanges::summarize(
-            vec![ash_core::FileChange {
-                path: "a.txt".into(),
-                previous_path: None,
-                status: ash_core::FileChangeStatus::Modified,
-                stats: ash_core::FileChangeStats::Lines {
-                    added: 2,
-                    deleted: 1,
-                },
-            }],
-            500,
-        );
-        printer.message(&message).unwrap();
-        printer.message(&message).unwrap();
-        assert_eq!(printer.output, b"confirmed next\n1 files +2 -1\n");
     }
 }

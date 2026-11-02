@@ -9,7 +9,7 @@ from pathlib import Path
 
 from migration import encode, migrate as migrate_database, run_cli, update_public_bytes
 
-SCHEMA = (Path(__file__).parents[1] / "crates/ash-app/src/storage/messages.sql").read_text()
+SCHEMA = (Path(__file__).parent / "fixtures/messages-schema14.sql").read_text()
 TABLES = ("branches", "messages", "message_parts", "part_images", "agent_creations", "message_file_changes")
 RESULT = re.compile(r'<agent_result request_id="([0-9a-f-]{36})" status=\'(.*)\'>\Z', re.DOTALL)
 

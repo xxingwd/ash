@@ -14,16 +14,12 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 
 pub(crate) struct Collaboration {
-    sender: mpsc::WeakSender<Queued>,
-    bytes: Arc<Semaphore>,
     tools: Vec<Arc<dyn Tool>>,
 }
 impl Collaboration {
     pub fn new(sender: mpsc::WeakSender<Queued>, bytes: Arc<Semaphore>, session: &Session) -> Self {
         Self {
             tools: tools(sender.clone(), bytes.clone(), session),
-            sender,
-            bytes,
         }
     }
 }
@@ -36,17 +32,11 @@ impl ash_core::Extension for Collaboration {
         &self,
         context: &ash_core::PrepareContext<'_>,
     ) -> Result<ash_core::PrepareOutput> {
-        let sender = self.sender.upgrade().ok_or(AppError::StorageUnavailable)?;
-        let agents = request(&sender, &self.bytes, 0, |reply| Command::AgentOverview {
-            session_id: context.session_id,
-            message_id: context.message_id,
-            reply,
-        })
-        .await?;
-        Ok(ash_core::PrepareOutput::Collaboration {
-            agents,
-            tools: matches!(context.boundary, ash_core::PrepareBoundary::Start)
-                .then(|| self.tools.clone()),
+        Ok(match context.boundary {
+            ash_core::PrepareBoundary::Start => ash_core::PrepareOutput::Collaboration {
+                tools: self.tools.clone(),
+            },
+            _ => ash_core::PrepareOutput::Unchanged,
         })
     }
 }
@@ -173,7 +163,7 @@ impl Tool for AgentTool {
     fn description(&self) -> &str {
         match self.kind {
         ToolKind::Spawn => "Create a persistent direct child with its first task. Returns immediately. The host forwards the child's final output automatically; use send_message for progress and questions. Only roots can spawn.",
-        ToolKind::Send => "Deliver a durable passive message to your parent or direct child. An idle recipient stays idle; a running recipient receives it at its next safe boundary. Does not wait or interrupt.",
+        ToolKind::Send => "Deliver a durable passive message to your parent or direct child. An idle recipient stays idle; a running recipient receives it before its next model request. Messages arriving during a final response wait for the next turn. Does not wait or interrupt.",
         ToolKind::Followup => "Send an active task to a direct child. Starts an idle child or supplies input at its next safe boundary. Does not interrupt current work.",
         ToolKind::Wait => "Wait for child state or incoming input, without cancelling children. Returns metadata; incoming reports follow through the inbox. Omit agent_ids to wait for current working children. After a partial result, wait only for remaining targets. timeout is seconds, default 30, maximum 300.",
         ToolKind::List => "Read current state of yourself, your parent and direct children. Does not start or consume work.",
@@ -182,7 +172,7 @@ impl Tool for AgentTool {
     }
     fn instructions(&self) -> Option<&str> {
         matches!(self.kind, ToolKind::Wait).then_some(
-            "Collaboration inputs arrive at safe model boundaries, separately from tool results. \
+            "Collaboration inputs arrive before model requests, separately from tool results. Final responses close the turn; unread reports remain in the inbox. Query list_agents for current state. \
              When spawn_agent is available, spawn independent tasks, continue useful work, then \
              wait_agent for results. After a partial result, wait only for the remaining working \
              children. Do not repeatedly follow up merely to collect a result. The host forwards \
@@ -263,35 +253,6 @@ impl Tool for AgentTool {
     }
 }
 impl Runtime {
-    pub(crate) async fn agent_overview(
-        &self,
-        source: SessionId,
-        message_id: MessageId,
-    ) -> Result<Vec<ash_core::AgentSummary>> {
-        let active = self.active.get(&source).ok_or(AppError::Conflict)?;
-        if active.message.id != message_id {
-            return Err(AppError::Conflict.into());
-        }
-        let sessions = self
-            .store
-            .sessions(None, Some(active.session.root_id))
-            .await?;
-        let mut summaries = Vec::new();
-        for session in sessions.into_iter().filter(|session| {
-            session.id == source
-                || session.parent_id == Some(source)
-                || active.session.parent_id == Some(session.id)
-        }) {
-            summaries.push(ash_core::AgentSummary {
-                session_id: session.id,
-                parent_id: session.parent_id,
-                name: session.name,
-                running: self.active.contains_key(&session.id),
-                queued: self.store.queued_count(session.id).await?,
-            });
-        }
-        Ok(summaries)
-    }
     pub(crate) fn validate_context(&self, context: &ToolContext) -> Result<()> {
         let active = self
             .active

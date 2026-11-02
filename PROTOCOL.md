@@ -178,14 +178,11 @@ waiting_for_agent 或摘要 phase。没有参数、输出、图片字节或完�
 契约测试同时校验生成结果、真实 JSON、附件资源和私有数据隔离。验证大快照、长 RPC 控制、
 幂等提交、跨客户端分支同步、停止/继续、重启不执行、DOM/选区/展开状态和历史阅读位置。
 
-## 执行文件变更
+## 实施中：执行文件变更退役
 
-Assistant Message 可携带可选 `changes`：文件总数、文本增删行数和最多 500 条文件概要。
-每项统计为 lines / binary / oversized / unavailable；缺省表示没有记录，不能用全零冒充。
-快照不含 patch；`session/fileChange { session_id, message_id, position } → { patch: string | null }`
-按概要数组的位置读取不可变 patch。消息必须归属于指定会话，归属不符返回 Forbidden，消息不存在返回 NotFound；
-缺失位置或不可提供的 patch 返回 null。读取不要求消息位于当前选中分支，Fork 共享历史仍可读取。
-记录与执行完成原子发布，不进入模型输入。
+当前工作区已删除 Message.changes、MessageUpdate.changes 和 session/fileChange。
+工具自身的 ToolPreview.changes 与工作区 Git 接口保留。过程分页仍在实施中，整体完成后统一升级为 v8；
+当前代码检查点不能作为完整 v8 部署。
 
 ## v7 统一输入
 

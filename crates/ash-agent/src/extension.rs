@@ -53,9 +53,7 @@ pub(crate) async fn observe(
         }
         let observe = match context.boundary {
             PrepareBoundary::Start => true,
-            PrepareBoundary::ModelRequest => {
-                kind == ExtensionKind::Collaboration || revisions.get(&kind) != Some(&revision)
-            }
+            PrepareBoundary::ModelRequest => revisions.get(&kind) != Some(&revision),
             PrepareBoundary::ToolBatch => kind == ExtensionKind::Instructions,
         };
         if !observe {
@@ -91,11 +89,9 @@ pub(crate) async fn observe(
                 vec![ContextUpdate::McpCatalog { servers }],
                 tools,
             ),
-            PrepareOutput::Collaboration { agents, tools } => (
-                ExtensionKind::Collaboration,
-                vec![ContextUpdate::Agents { agents }],
-                tools,
-            ),
+            PrepareOutput::Collaboration { tools } => {
+                (ExtensionKind::Collaboration, Vec::new(), Some(tools))
+            }
         };
         if output_kind != kind {
             return Err(AshError::Config("conflicting context contribution".into()));

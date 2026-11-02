@@ -191,10 +191,7 @@ fn projection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{
-        Branch, BranchId, FileChange, FileChangeStatus, FileChanges, MessageId, MessageResult,
-        QueueOrder, SessionId, Usage,
-    };
+    use ash_core::{Branch, BranchId, MessageId, MessageResult, QueueOrder, SessionId, Usage};
 
     #[test]
     fn summary_cursors_preserve_tails_even_when_the_covered_part_has_no_model_items() {
@@ -335,42 +332,5 @@ mod tests {
             vec![Arc::new(Item::Text("answer".into()))],
         );
         assert_eq!(loaded, expected);
-    }
-
-    #[test]
-    fn file_changes_do_not_enter_model_context() {
-        let session_id = SessionId::new();
-        let branch_id = BranchId::new();
-        let mut input = Message::input(
-            MessageId::new(),
-            session_id,
-            branch_id,
-            Input::user("question"),
-            QueueOrder(1),
-            String::new(),
-        );
-        let mut branch = Branch::root(branch_id, session_id);
-        let mut assistant = branch
-            .claim(&mut input, MessageId::new(), String::new())
-            .unwrap();
-        assistant
-            .finish(MessageResult::Yielded, "later".into(), Usage::default())
-            .unwrap();
-        assistant.changes = FileChanges::summarize(
-            vec![FileChange {
-                path: "secret-change.txt".into(),
-                previous_path: None,
-                status: FileChangeStatus::Added,
-                stats: ash_core::FileChangeStats::Lines {
-                    added: 17,
-                    deleted: 3,
-                },
-            }],
-            500,
-        );
-        let context = projection(&[input, assistant], None, "p/m", "openai", "m");
-        let rendered = format!("{context:?}");
-        assert!(!rendered.contains("secret-change.txt"));
-        assert!(!rendered.contains("+17"));
     }
 }

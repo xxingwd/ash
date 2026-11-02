@@ -8,7 +8,6 @@ pub(crate) struct CopiedHistory {
     pub branches: Vec<Branch>,
     pub messages: Vec<Message>,
     pub branch_ids: HashMap<BranchId, BranchId>,
-    pub message_ids: HashMap<MessageId, MessageId>,
 }
 pub(crate) fn history(
     source: SessionId,
@@ -110,7 +109,6 @@ pub(crate) fn history(
         branches,
         messages,
         branch_ids,
-        message_ids,
     }
 }
 

@@ -882,12 +882,7 @@ async fn session_activity_survives_reopen_without_changing_on_reads_or_metadata_
         submitted.updated_at
     );
     let finished = store
-        .finish(
-            assistant.id,
-            MessageResult::Yielded,
-            Usage::default(),
-            Vec::new(),
-        )
+        .finish(assistant.id, MessageResult::Yielded, Usage::default())
         .await
         .unwrap();
     let ash_core::MessageExecution::Finished { finished_at, .. } = finished.execution().unwrap()
@@ -1147,7 +1142,7 @@ async fn schema_five_is_rejected_without_rewriting_history() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("schema 5 was accepted"),
     };
-    assert!(error.contains("expected 14"), "{error}");
+    assert!(error.contains("expected 15"), "{error}");
     assert_eq!(
         database
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -1162,95 +1157,6 @@ async fn schema_five_is_rejected_without_rewriting_history() {
     );
 }
 
-#[tokio::test]
-async fn copy_remaps_file_changes_without_rewriting_patches_and_fork_shares_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let source = store_root(&store, dir.path()).await;
-    let branch = store.session(source).await.unwrap().selected_branch_id;
-    store
-        .send(branch, MessageId::new(), "input".into(), None, None)
-        .await
-        .unwrap();
-    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
-    let patch = format!("diff for {} path/should-stay", assistant.id);
-    store
-        .finish(
-            assistant.id,
-            MessageResult::Yielded,
-            Usage::default(),
-            vec![crate::file_changes::StoredFileChange {
-                summary: ash_core::FileChange {
-                    path: "kept.txt".into(),
-                    previous_path: None,
-                    status: ash_core::FileChangeStatus::Added,
-                    stats: ash_core::FileChangeStats::Lines {
-                        added: 1,
-                        deleted: 0,
-                    },
-                },
-                patch: Some(patch.clone()),
-            }],
-        )
-        .await
-        .unwrap();
-    let destination = SessionId::new();
-    store.copy_session(source, destination).await.unwrap();
-    let copied_id: String = {
-        let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
-        database
-            .query_row(
-                "SELECT id FROM messages WHERE session_id=?1 AND role='assistant'",
-                [destination.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
-    let copied = store.message(copied_id.parse().unwrap()).await.unwrap();
-    assert_eq!(copied.changes.as_ref().unwrap().files[0].path, "kept.txt");
-    assert_ne!(copied.id, assistant.id);
-    let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
-    let copied_patch: String = database
-        .query_row(
-            "SELECT patch FROM message_file_changes WHERE message_id=?1",
-            [copied.id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(copied_patch, patch);
-    let before: i64 = database
-        .query_row("SELECT count(*) FROM message_file_changes", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    let revision = store.session(source).await.unwrap().revision;
-    store
-        .fork(
-            source,
-            ash_core::BranchId::new(),
-            Some(assistant.id),
-            revision,
-        )
-        .await
-        .unwrap();
-    let after: i64 = database
-        .query_row("SELECT count(*) FROM message_file_changes", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(before, after);
-    store.delete_session(destination).await.unwrap();
-    let remaining: i64 = database
-        .query_row(
-            "SELECT count(*) FROM message_file_changes WHERE message_id=?1",
-            [copied.id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(remaining, 0);
-    store.close().await.unwrap();
-}
-#[cfg(unix)]
 #[tokio::test]
 async fn close_releases_directory_lock_even_while_a_child_is_before_exec() {
     use std::{
@@ -1341,7 +1247,6 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
             compact.id,
             MessageResult::Stopped(StopReason::EndTurn),
             usage,
-            Vec::new(),
         )
         .await
         .unwrap();
@@ -2046,12 +1951,7 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         .await
         .unwrap();
     store
-        .finish(
-            assistant.id,
-            MessageResult::Yielded,
-            Usage::default(),
-            Vec::new(),
-        )
+        .finish(assistant.id, MessageResult::Yielded, Usage::default())
         .await
         .unwrap();
     store.close().await.unwrap();
@@ -2278,7 +2178,6 @@ async fn stored_response(
             assistant.id,
             MessageResult::Stopped(StopReason::EndTurn),
             usage,
-            Vec::new(),
         )
         .await
         .unwrap();
@@ -2307,7 +2206,6 @@ async fn summary(store: &Store, branch: BranchId, covered_through: MessageId, te
             message.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            Vec::new(),
         )
         .await
         .unwrap();
@@ -2679,7 +2577,6 @@ async fn model_switch_back_keeps_existing_continuations_invalid_without_mutating
             assistant.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            Vec::new(),
         )
         .await
         .unwrap();
@@ -3016,7 +2913,6 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
             execution.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            vec![],
         )
         .await
         .unwrap();
@@ -3067,7 +2963,6 @@ async fn editing_a_received_user_input_forks_before_the_execution_without_requeu
             execution.id,
             MessageResult::Stopped(StopReason::EndTurn),
             Usage::default(),
-            vec![],
         )
         .await
         .unwrap();
@@ -3095,6 +2990,7 @@ struct LateChild {
     release: Arc<Notify>,
     parent_calls: AtomicUsize,
     reports_seen: AtomicUsize,
+    final_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 impl ModelClient for LateChild {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -3128,6 +3024,23 @@ impl ModelClient for LateChild {
         } else {
             ModelEvent::Text("parent done".into())
         };
+        if matches!(event, ModelEvent::Text(_)) {
+            if let Some((started, release)) = &self.final_gate {
+                let started = started.clone();
+                let release = release.clone();
+                use futures::StreamExt;
+                return Ok(Box::pin(
+                    futures::stream::once(async move {
+                        started.notify_one();
+                        Ok(event)
+                    })
+                    .chain(futures::stream::once(async move {
+                        release.notified().await;
+                        Ok(ModelEvent::Stop(StopReason::EndTurn))
+                    })),
+                ));
+            }
+        }
         Ok(Box::pin(futures::stream::iter([
             Ok(event),
             Ok(ModelEvent::Stop(StopReason::EndTurn)),
@@ -3142,6 +3055,7 @@ async fn a_child_report_arriving_after_parent_completion_waits_for_the_next_acti
         release: Arc::new(Notify::new()),
         parent_calls: AtomicUsize::new(0),
         reports_seen: AtomicUsize::new(0),
+        final_gate: None,
     });
     let app = open(dir.path(), model.clone()).await;
     let parent = root(&app, dir.path()).await;
@@ -3178,4 +3092,87 @@ async fn a_child_report_arriving_after_parent_completion_waits_for_the_next_acti
     assert_eq!(model.reports_seen.load(Ordering::SeqCst), 1);
     assert_eq!(app.session(parent).await.unwrap().queued, 0);
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reports_arriving_during_a_final_response_wait_while_active_tasks_start_a_new_execution() {
+    for submit_task in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let model = Arc::new(LateChild {
+            release: Arc::new(Notify::new()),
+            parent_calls: AtomicUsize::new(0),
+            reports_seen: AtomicUsize::new(0),
+            final_gate: Some((started.clone(), finish.clone())),
+        });
+        let app = open(dir.path(), model.clone()).await;
+        let parent = root(&app, dir.path()).await;
+        send(&app, parent, MessageId::new(), "start child".into(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let first = app
+            .session(parent)
+            .await
+            .unwrap()
+            .active_message_id
+            .unwrap();
+        model.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.session(parent).await.unwrap().queued != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if submit_task {
+            send(&app, parent, MessageId::new(), "next task".into(), None)
+                .await
+                .unwrap();
+        }
+        finish.notify_one();
+        if submit_task {
+            tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                .await
+                .unwrap();
+            assert_ne!(
+                app.session(parent).await.unwrap().active_message_id,
+                Some(first)
+            );
+            finish.notify_one();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.drain(parent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            model.parent_calls.load(Ordering::SeqCst),
+            if submit_task { 3 } else { 2 }
+        );
+        assert_eq!(
+            model.reports_seen.load(Ordering::SeqCst),
+            usize::from(submit_task)
+        );
+        let first = app.message(first).await.unwrap();
+        assert_eq!(
+            first
+                .parts
+                .iter()
+                .filter(|part| matches!(part.body, PartBody::Text { .. }))
+                .count(),
+            1
+        );
+        assert!(!first
+            .parts
+            .iter()
+            .any(|part| matches!(part.body, PartBody::Received { .. })));
+        assert_eq!(
+            app.session(parent).await.unwrap().queued,
+            usize::from(!submit_task)
+        );
+        app.shutdown().await.unwrap();
+    }
 }

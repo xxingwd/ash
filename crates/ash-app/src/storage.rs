@@ -152,9 +152,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=14; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 14 {
-                        return Err(db(format!("unsupported schema version {version}; expected 14 (use scripts/migrate-schema14.py for schema 13)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=15; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 15 {
+                        return Err(db(format!("unsupported schema version {version}; expected 15 (use scripts/migrate-schema15.py for schema 14)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -606,9 +606,8 @@ impl Store {
         id: MessageId,
         result: MessageResult,
         usage: Usage,
-        changes: Vec<crate::file_changes::StoredFileChange>,
     ) -> Result<Arc<Message>> {
-        self.finish_execution(id, result, usage, changes)
+        self.finish_execution(id, result, usage)
             .await
             .map(|(message, _)| message)
     }
@@ -617,22 +616,12 @@ impl Store {
         id: MessageId,
         result: MessageResult,
         usage: Usage,
-        changes: Vec<crate::file_changes::StoredFileChange>,
     ) -> Result<(Arc<Message>, Option<Arc<Message>>)> {
         self.call(move |c| {
-            messages::finish_header(c, id, result, now(), usage, &changes)
+            messages::finish_header(c, id, result, now(), usage)
                 .map(|(message, notice)| (Arc::new(message), notice.map(Arc::new)))
         })
         .await
-    }
-    pub async fn file_change_patch(
-        &self,
-        session_id: SessionId,
-        id: MessageId,
-        position: u32,
-    ) -> Result<Option<String>> {
-        self.call(move |c| messages::file_change_patch(c, session_id, id, position))
-            .await
     }
     pub async fn withdraw(&self, session: SessionId, id: MessageId) -> Result<Arc<Message>> {
         self.call(move |c| {

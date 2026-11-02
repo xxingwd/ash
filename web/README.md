@@ -402,10 +402,6 @@ clients with independent Sessions, waits for terminal events and checks that idl
 On Linux, `ASH_WEB_FIXTURE_PID` additionally reports host RSS and idle CPU ticks. These local
 measurements include the fixture model's deliberate delay and are not a production latency SLA.
 
-每次执行完成后，在回复下方展示文件净变更；默认预览 5 个文件，展开文件时调用
-`session/fileChange` 加载 patch。快照更新保留行节点、展开状态、缓存、焦点和选区。
-验证：`npm run test:file-changes`，使用当前 v4 协议和隔离后端页面。
-
 `test:history`, `test:composer` and `test:scroll` also exercise internal recovery and reading-state transitions through
 Vite source-module imports. Run these against a Vite development URL, with `ASH_WEB_API_URL`
 pointing at the isolated fixture; an embedded production server does not serve `/src/*.ts`.

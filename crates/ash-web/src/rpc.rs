@@ -376,7 +376,6 @@ parameters! {
     SessionParam {session_id:SessionId}
     ReadMessage {session_id:SessionId,message_id:MessageId}
     ReadToolResult {session_id:SessionId,message_id:MessageId,part_id:ash_core::PartId}
-    FileChange {session_id:SessionId,message_id:MessageId,position:u32}
     Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>}
     MessageTarget {session_id:SessionId,message_id:MessageId}
 
@@ -530,15 +529,6 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 return Err(business(AppError::PayloadTooLarge.into()));
             }
             value(response)
-        }
-        "session/fileChange" => {
-            let p: FileChange = parse(params)?;
-            value(dto::FileChangePatch {
-                patch: app
-                    .file_change_patch(p.session_id, p.message_id, p.position)
-                    .await
-                    .map_err(business)?,
-            })
         }
         "session/send" => {
             let p: Send = parse(params)?;

@@ -1,7 +1,5 @@
 use super::*;
-use ash_core::{
-    AshError, Content, FileChangeStatus, ProviderData, ToolCallId, ToolOutput, ToolProgress,
-};
+use ash_core::{AshError, Content, ProviderData, ToolCallId, ToolOutput, ToolProgress};
 use serde_json::json;
 use std::time::Instant;
 
@@ -74,7 +72,6 @@ fn complete(c: &mut Connection, branch: BranchId, text: &str) -> (Message, Messa
         MessageResult::Yielded,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     (input, assistant)
@@ -532,7 +529,6 @@ fn finish_clamps_activity_to_the_execution_start_when_the_clock_moves_back() {
         MessageResult::Yielded,
         "2026-10-19T00:00:00.000000000Z".into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     let MessageExecution::Finished { finished_at, .. } = finished.execution().unwrap() else {
@@ -588,7 +584,6 @@ fn completion_preserves_activity_from_a_later_queued_input_after_clock_rollback(
                 MessageResult::Yielded,
                 TIME.into(),
                 Usage::default(),
-                &[],
             )
             .unwrap();
         }
@@ -705,8 +700,7 @@ fn finish_records_activity_atomically_with_the_execution_result() {
         assistant.id,
         MessageResult::Yielded,
         at.into(),
-        Usage::default(),
-        &[]
+        Usage::default()
     )
     .is_err());
     assert!(message(&c, assistant.id).unwrap().result().is_none());
@@ -718,7 +712,6 @@ fn finish_records_activity_atomically_with_the_execution_result() {
         MessageResult::Yielded,
         at.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     let updated_at: String = c
@@ -787,7 +780,6 @@ fn regeneration_and_editing_fork_before_the_triggering_user_message() {
         MessageResult::Cancelled,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     let rev = revision(&c, root.session_id);
@@ -829,7 +821,6 @@ fn regeneration_reads_do_not_grow_with_the_original_assistant_body() {
             MessageResult::Yielded,
             TIME.into(),
             Usage::default(),
-            &[],
         )
         .unwrap();
         let rev = revision(&c, root.session_id);
@@ -939,7 +930,6 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
         MessageResult::Yielded,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     let rev = revision(&c, root.session_id);
@@ -1013,7 +1003,6 @@ fn stale_revision_sibling_target_and_active_execution_cannot_switch_a_branch() {
         MessageResult::Cancelled,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     assert!(fork(&mut c,root.session_id,BranchId::new(),None,rev).is_err(),"join changed the revision; callers must use the revision checked before cancellation at the Runtime boundary");
@@ -1098,7 +1087,6 @@ fn deleting_a_session_deletes_all_its_branches_and_shared_parts_once() {
         MessageResult::Cancelled,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     c.execute(
@@ -1241,7 +1229,6 @@ fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_
         MessageResult::Cancelled,
         TIME.into(),
         usage,
-        &[],
     )
     .unwrap();
     assert!(confirm(&mut c, active.id, vec![Part::text("late")], usage, &[]).is_err());
@@ -1393,7 +1380,6 @@ fn failed_and_cancelled_compaction_preserve_the_model_history() {
             MessageResult::Yielded,
             TIME.into(),
             Usage::default(),
-            &[],
         )
         .unwrap();
         let compact = compact(&mut c, root.id).unwrap();
@@ -1476,7 +1462,6 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
         MessageResult::Yielded,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     submit(&mut c, root.id, "after prefix");
@@ -1516,11 +1501,10 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
         MessageResult::Yielded,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     let (projected, _, stats) = measure(&mut c, |c| context(c, root.id).unwrap());
-    assert_eq!(stats.statements, 5);
+    assert_eq!(stats.statements, 4);
     assert_eq!(projected.len(), 2);
     assert!(projected
         .iter()
@@ -1697,7 +1681,6 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
         MessageResult::Yielded,
         TIME.into(),
         Usage::default(),
-        &[],
     )
     .unwrap();
     for _ in 0..1000 {
@@ -1884,133 +1867,6 @@ fn failed_complete_insertion_rolls_back_header_parts_and_images() {
     tx.commit().unwrap();
     assert_eq!(message(&c, withdrawn.id).unwrap(), withdrawn);
     assert_eq!(withdrawn.parts, before.parts);
-}
-
-#[test]
-fn file_change_statistics_preserve_unavailable_separately_from_zero_lines() {
-    let (mut c, root) = fixture();
-    submit(&mut c, root.id, "question");
-    let (_, assistant) = claim(&mut c, root.id);
-    let stats = [
-        ash_core::FileChangeStats::Lines {
-            added: 0,
-            deleted: 0,
-        },
-        ash_core::FileChangeStats::Binary,
-        ash_core::FileChangeStats::Oversized,
-        ash_core::FileChangeStats::Unavailable,
-    ];
-    let changes = stats
-        .iter()
-        .enumerate()
-        .map(|(index, &stats)| {
-            crate::file_changes::StoredFileChange::record(
-                format!("{index}.txt"),
-                None,
-                FileChangeStatus::Modified,
-                stats,
-                None,
-            )
-        })
-        .collect::<Vec<_>>();
-    finish(
-        &mut c,
-        assistant.id,
-        MessageResult::Yielded,
-        TIME.into(),
-        Usage::default(),
-        &changes,
-    )
-    .unwrap();
-    let loaded = message(&c, assistant.id).unwrap().changes.unwrap();
-    assert_eq!(
-        loaded
-            .files
-            .iter()
-            .map(|file| file.stats)
-            .collect::<Vec<_>>(),
-        stats
-    );
-    assert_eq!((loaded.added, loaded.deleted, loaded.total), (0, 0, 4));
-}
-
-#[test]
-fn file_change_loads_are_one_batch_and_survive_only_while_the_message_is_writable() {
-    let (mut c, root) = fixture();
-    submit(&mut c, root.id, "question");
-    let (_, first) = claim(&mut c, root.id);
-    let change = crate::file_changes::StoredFileChange {
-        summary: FileChange {
-            path: "a.txt".into(),
-            previous_path: Some("old.txt".into()),
-            status: FileChangeStatus::Modified,
-            stats: ash_core::FileChangeStats::Lines {
-                added: 2,
-                deleted: 1,
-            },
-        },
-        patch: Some(format!("patch {}", first.id)),
-    };
-    finish(
-        &mut c,
-        first.id,
-        MessageResult::Yielded,
-        TIME.into(),
-        Usage::default(),
-        std::slice::from_ref(&change),
-    )
-    .unwrap();
-    let loaded = message(&c, first.id).unwrap();
-    assert_eq!(loaded.changes.as_ref().unwrap().files[0].path, "a.txt");
-    assert!(loaded.changes.as_ref().unwrap().files[0]
-        .previous_path
-        .is_some());
-    assert!(matches!(
-        file_change_patch(&c, SessionId::new(), first.id, 0),
-        Err(AshError::App(AppError::Forbidden))
-    ));
-    assert!(matches!(
-        file_change_patch(&c, root.session_id, MessageId::new(), 0),
-        Err(AshError::App(AppError::NotFound))
-    ));
-    let patch = file_change_patch(&c, root.session_id, first.id, 0).unwrap();
-    assert_eq!(patch.as_deref(), Some(change.patch.as_deref().unwrap()));
-    assert!(file_change_patch(&c, root.session_id, first.id, 9)
-        .unwrap()
-        .is_none());
-    let (one, _, stats_one) = measure(&mut c, |c| history(c, root.id).unwrap());
-    assert!(one[1].changes.is_some());
-    for index in 0..4 {
-        submit(&mut c, root.id, "next");
-        let (_, assistant) = claim(&mut c, root.id);
-        finish(
-            &mut c,
-            assistant.id,
-            MessageResult::Yielded,
-            TIME.into(),
-            Usage::default(),
-            &[crate::file_changes::StoredFileChange {
-                summary: FileChange {
-                    path: format!("f{index}.txt"),
-                    ..change.summary.clone()
-                },
-                ..change.clone()
-            }],
-        )
-        .unwrap();
-    }
-    let head = branch(&c, root.id).unwrap().head_message_id.unwrap();
-    let (many, _, stats_many) = measure(&mut c, |c| history(c, root.id).unwrap());
-    assert!(many.iter().any(|message| message.changes.is_some()));
-    assert_eq!(stats_one.statements, stats_many.statements);
-    let _ = head;
-    assert!(c
-        .execute(
-            "INSERT INTO message_file_changes(message_id, position, path, status, stats)
-             VALUES(?1, 1, 'late', 'added', '{\"kind\":\"lines\",\"added\":0,\"deleted\":0}')",
-            [first.id.to_string()],
-        )
-        .is_err());
 }
 
 #[test]

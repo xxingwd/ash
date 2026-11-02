@@ -39,7 +39,6 @@ function originOf(pane: PaneBinding) {
   const view = viewOf(pane.target());
   return view ? { paneId: pane.paneId, view } : null;
 }
-import { FileChangeCard } from './file-changes';
 import { subscriptions } from '../subscriptions';
 import { errorDetails } from '../api';
 
@@ -696,16 +695,6 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
               reading={messageReading}
               groups={groups()}
             />
-            <Show when={props.message.changes}>
-              {(changes) => (
-                <FileChangeCard
-                  sessionId={props.message.session_id}
-                  messageId={props.message.id}
-                  changes={changes()}
-                  reading={messageReading}
-                />
-              )}
-            </Show>
             <Show when={result()?.kind === 'failed' && userInput()}>
               <Button
                 class="secondary-button"

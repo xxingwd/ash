@@ -56,7 +56,6 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
             }
         },
     )
-    .map(|tool| ash_core::with_tool_targets::<EditArgs>(tool, |args| vec![std::path::PathBuf::from(&args.path)]))
 }
 
 async fn edit_file(

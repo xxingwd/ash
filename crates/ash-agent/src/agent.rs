@@ -153,13 +153,6 @@ impl Agent {
         self
     }
 
-    /// Transform base executors without changing the selected tools.
-    /// The catalog includes tools that a Profile or Skill may enable later.
-    pub fn map_tools(mut self, mut map: impl FnMut(Arc<dyn Tool>) -> Arc<dyn Tool>) -> Self {
-        self.catalog = self.catalog.into_iter().map(&mut map).collect();
-        self
-    }
-
     pub fn restrict_tools(mut self, names: &[&str]) -> Self {
         self.tools.retain(|name| !names.contains(&name.as_str()));
         self.catalog.retain(|tool| !names.contains(&tool.name()));

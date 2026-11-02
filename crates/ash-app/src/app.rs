@@ -293,20 +293,6 @@ impl App {
         })
         .await
     }
-    pub async fn file_change_patch(
-        &self,
-        session_id: SessionId,
-        id: MessageId,
-        position: u32,
-    ) -> Result<Option<String>> {
-        self.call(false, 0, |reply| Command::FileChangePatch {
-            session_id,
-            id,
-            position,
-            reply,
-        })
-        .await
-    }
     pub async fn send(
         &self,
         branch_id: BranchId,

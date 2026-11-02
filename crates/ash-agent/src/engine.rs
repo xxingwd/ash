@@ -19,7 +19,7 @@ use tokio::sync::{oneshot, Semaphore};
 mod channel;
 mod inbox;
 pub use channel::{channel, Receiver, Sender};
-pub use inbox::{InboxInput, InputBatch, InputBoundary};
+pub use inbox::{InboxInput, InputBatch};
 #[cfg(test)]
 use tokio::sync::mpsc;
 
@@ -36,8 +36,11 @@ const COMPACTION_SYSTEM_PROMPT: &str = "Summarize only the supplied conversation
 pub enum EngineEvent {
     Inbox {
         message_id: MessageId,
-        boundary: InputBoundary,
         reply: oneshot::Sender<Result<Option<InputBatch>, AshError>>,
+    },
+    CloseInbox {
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<(), AshError>>,
     },
     Commit(CommitRequest),
     Stage {
@@ -357,11 +360,11 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn receive(&mut self, boundary: InputBoundary) -> Result<bool, AshError> {
+    async fn receive(&mut self) -> Result<bool, AshError> {
         let Some(inbox) = &self.events.inbox else {
             return Ok(false);
         };
-        let Some(batch) = inbox.receive(boundary).await? else {
+        let Some(batch) = inbox.receive().await? else {
             return Ok(false);
         };
         loop {
@@ -478,7 +481,7 @@ impl<'a> Runner<'a> {
             if self.cancellation.is_cancelled() {
                 return Err(AshError::Cancelled);
             }
-            if !self.receive(InputBoundary::ModelRequest).await? {
+            if !self.receive().await? {
                 self.prepare(ash_core::PrepareBoundary::ModelRequest)
                     .await?;
             }
@@ -524,10 +527,8 @@ impl<'a> Runner<'a> {
                         return Ok(MessageResult::Yielded);
                     }
                     if !tools {
-                        if reason == StopReason::EndTurn
-                            && self.receive(InputBoundary::Finish).await?
-                        {
-                            continue;
+                        if let Some(inbox) = &self.events.inbox {
+                            inbox.close().await?;
                         }
                         return Ok(MessageResult::Stopped(reason));
                     }
@@ -1320,7 +1321,9 @@ mod tests {
     impl TestReceiver {
         fn handle(&mut self, event: EngineEvent) -> Option<TestEvent> {
             match event {
-                EngineEvent::Inbox { .. } => panic!("standalone runner has no inbox"),
+                EngineEvent::Inbox { .. } | EngineEvent::CloseInbox { .. } => {
+                    panic!("standalone runner has no inbox")
+                }
                 EngineEvent::Stage { parts, .. } => {
                     self.staged = Some(parts);
                     None
@@ -1647,6 +1650,49 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    #[tokio::test]
+    async fn final_response_closes_the_inbox_without_requesting_unread_reports() {
+        let model = Scripted {
+            responses: Mutex::new(VecDeque::from([vec![ModelEvent::Text(
+                "final reply".into(),
+            )]])),
+            ..Default::default()
+        };
+        let context = ModelContext::default().with_current(Input::from("task"), vec![]);
+        let (mut runner, mut receiver) = confirmation_runner(
+            &model,
+            Agent::new(ash_core::ModelId::new("test"), vec![]),
+            context,
+        );
+        runner.events = runner.events.with_inbox();
+        let serve = async {
+            let mut reads = 0;
+            loop {
+                let event = receiver.receiver.recv().await.unwrap();
+                match event {
+                    EngineEvent::Inbox { reply, .. } => {
+                        reads += 1;
+                        assert_eq!(reads, 1, "a final response must not poll for late reports");
+                        assert!(reply.send(Ok(None)).is_ok());
+                    }
+                    EngineEvent::CloseInbox { reply, .. } => {
+                        assert_eq!(reads, 1);
+                        reply.send(Ok(())).unwrap();
+                        break;
+                    }
+                    event => {
+                        if let Some(TestEvent::Commit(request)) = receiver.handle(event) {
+                            request.reply.send(Ok(request.parts.into())).unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(runner.run_loop(), serve);
+        assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
     }
 
     fn skill_result(tools: Vec<String>) -> Part {
@@ -2811,7 +2857,7 @@ mod tests {
             }
             batches
         };
-        let (received, batches) = tokio::join!(runner.receive(InputBoundary::ModelRequest), serve);
+        let (received, batches) = tokio::join!(runner.receive(), serve);
         assert!(received.unwrap());
         assert!(
             matches!(&batches[0][0].body, PartBody::Summary { progress: SummaryProgress::Finished { covered_part: Some(id), .. } } if *id == tail.id)

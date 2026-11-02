@@ -168,13 +168,6 @@ pub trait Tool: Send + Sync {
 
     fn name(&self) -> &str;
     fn description(&self) -> &str;
-    /// Explicit filesystem targets for file-change recording; not an access restriction.
-    fn targets(
-        &self,
-        _arguments: &serde_json::Value,
-    ) -> Result<Vec<std::path::PathBuf>, ToolError> {
-        Ok(Vec::new())
-    }
     fn instructions(&self) -> Option<&str> {
         None
     }
@@ -231,9 +224,6 @@ impl Tool for InstructedTool {
         self.tool.description()
     }
 
-    fn targets(&self, arguments: &serde_json::Value) -> Result<Vec<std::path::PathBuf>, ToolError> {
-        self.tool.targets(arguments)
-    }
     fn instructions(&self) -> Option<&str> {
         Some(&self.instructions)
     }
@@ -271,60 +261,6 @@ struct FnTool<Args, F, Fut, Output> {
     preview: fn(&serde_json::Value) -> crate::ToolPreview,
     execute: F,
     _phantom: std::marker::PhantomData<fn(Args) -> (Fut, Output)>,
-}
-
-/// Attach typed filesystem targets to a tool without inspecting shell text.
-pub fn with_tool_targets<Args>(
-    tool: Arc<dyn Tool>,
-    targets: fn(&Args) -> Vec<std::path::PathBuf>,
-) -> Arc<dyn Tool>
-where
-    Args: serde::de::DeserializeOwned + Send + Sync + 'static,
-{
-    Arc::new(TargetTool { tool, targets })
-}
-struct TargetTool<Args> {
-    tool: Arc<dyn Tool>,
-    targets: fn(&Args) -> Vec<std::path::PathBuf>,
-}
-#[async_trait::async_trait]
-impl<Args: serde::de::DeserializeOwned + Send + Sync + 'static> Tool for TargetTool<Args> {
-    fn preview(&self, arguments: &serde_json::Value) -> crate::ToolPreview {
-        self.tool.preview(arguments)
-    }
-    fn finish_preview(&self, preview: &mut crate::ToolPreview, output: &ToolOutput) {
-        self.tool.finish_preview(preview, output);
-    }
-    fn name(&self) -> &str {
-        self.tool.name()
-    }
-    fn description(&self) -> &str {
-        self.tool.description()
-    }
-    fn instructions(&self) -> Option<&str> {
-        self.tool.instructions()
-    }
-    fn timeout(&self) -> ToolTimeout {
-        self.tool.timeout()
-    }
-    fn acquires_tool_permit(&self) -> bool {
-        self.tool.acquires_tool_permit()
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        self.tool.parameters_schema()
-    }
-    fn targets(&self, arguments: &serde_json::Value) -> Result<Vec<std::path::PathBuf>, ToolError> {
-        let arguments = serde_json::from_value(arguments.clone())
-            .map_err(|error| ToolError::Execution(format!("invalid tool arguments: {error}")))?;
-        Ok((self.targets)(&arguments))
-    }
-    async fn execute(
-        &self,
-        context: ToolContext,
-        args: serde_json::Value,
-    ) -> Result<ToolOutput, ToolError> {
-        self.tool.execute(context, args).await
-    }
 }
 
 /// Build a tool from a function. The function must be `Send + Sync + 'static`

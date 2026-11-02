@@ -145,22 +145,3 @@ CREATE TABLE agent_creations (
     request TEXT NOT NULL,
     UNIQUE(source_session,source_part)
 );
-CREATE TABLE message_file_changes (
-    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK(position>=0),
-    path TEXT NOT NULL,
-    previous_path TEXT,
-    status TEXT NOT NULL CHECK(status IN ('added','deleted','modified')),
-    stats TEXT NOT NULL CHECK(json_valid(stats)),
-    patch TEXT,
-    PRIMARY KEY(message_id, position)
-);
-CREATE TRIGGER message_file_change_insert BEFORE INSERT ON message_file_changes BEGIN
-    SELECT CASE WHEN NOT EXISTS(
-        SELECT 1 FROM messages m WHERE m.id=NEW.message_id
-            AND m.role='assistant' AND m.execution_kind='running'
-    ) THEN RAISE(ABORT,'message does not accept file changes') END;
-END;
-CREATE TRIGGER message_file_change_update BEFORE UPDATE ON message_file_changes BEGIN
-    SELECT RAISE(ABORT,'file changes are immutable');
-END;

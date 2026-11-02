@@ -1,7 +1,6 @@
 use crate::{
     context,
     domain::{BranchAction, BranchPreparation},
-    file_changes::{Recording, StoredFileChange},
     observation::{Observed, Watcher},
     storage::{self, Result, Store},
     AppConfig, BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session,
@@ -18,7 +17,7 @@ use ash_core::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -29,10 +28,6 @@ use tokio::{
 };
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T>>;
-struct CompletedExecution {
-    outcome: engine::ExecutionOutcome,
-    changes: Vec<StoredFileChange>,
-}
 pub(crate) struct Queued {
     pub command: Command,
     pub _bytes: Option<OwnedSemaphorePermit>,
@@ -100,12 +95,6 @@ pub(crate) enum Command {
         part_id: PartId,
         position: u32,
         reply: Reply<crate::Attachment>,
-    },
-    FileChangePatch {
-        session_id: SessionId,
-        id: MessageId,
-        position: u32,
-        reply: Reply<Option<String>>,
     },
     Send {
         branch_id: BranchId,
@@ -189,11 +178,6 @@ pub(crate) enum Command {
         mcp: bool,
         reply: Reply<()>,
     },
-    AgentOverview {
-        session_id: SessionId,
-        message_id: MessageId,
-        reply: Reply<Vec<ash_core::AgentSummary>>,
-    },
     RefreshSkills {
         reply: Reply<()>,
     },
@@ -270,9 +254,6 @@ impl Command {
             }};
         }
         match self {
-            Self::AgentOverview { reply, .. } => {
-                reject!(reply)
-            }
             Self::Projects { reply } => {
                 reject!(reply)
             }
@@ -301,9 +282,6 @@ impl Command {
                 reject!(reply)
             }
             Self::Attachment { reply, .. } => {
-                reject!(reply)
-            }
-            Self::FileChangePatch { reply, .. } => {
                 reject!(reply)
             }
             Self::Branch { reply, .. } => {
@@ -358,7 +336,6 @@ impl Command {
 struct PreparedExecution {
     agent: Agent,
     context: engine::ExecutionContext,
-    directory: PathBuf,
 }
 
 pub(crate) struct Resources {
@@ -424,7 +401,6 @@ impl Resources {
     ) -> Result<PreparedExecution> {
         let route = session.config.model.as_str().to_owned();
         let project = store.project(session.project_id).await?;
-        let directory = project.directory.clone();
         let agent = self.agent(session, project, models).await?;
         let protocol = models
             .continuation_protocol(&route)
@@ -441,31 +417,7 @@ impl Resources {
             &model,
         )
         .await?;
-        Ok(PreparedExecution {
-            agent,
-            context,
-            directory,
-        })
-    }
-
-    async fn begin_recording(
-        &self,
-        directory: &Path,
-        message: &Message,
-        cancellation: &CancellationToken,
-        shutdown: CancellationToken,
-    ) -> Option<Arc<Recording>> {
-        if message.role() != Role::Assistant {
-            return None;
-        }
-        tokio::select! {
-            result = Recording::begin(&self.config.data_dir, directory, message.id, shutdown) => {
-                result.inspect_err(|error| {
-                    tracing::warn!(%error, "file change snapshot skipped");
-                }).ok()
-            }
-            _ = cancellation.cancelled() => None,
-        }
+        Ok(PreparedExecution { agent, context })
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -646,7 +598,7 @@ pub(crate) struct Runtime {
     watchers: HashMap<u64, Watcher>,
     reads: VecDeque<PendingRead>,
     next_observer: u64,
-    tasks: JoinSet<CompletedExecution>,
+    tasks: JoinSet<engine::ExecutionOutcome>,
     events: engine::Sender,
     event_receiver: engine::Receiver,
     dirty_messages: HashSet<MessageId>,
@@ -654,7 +606,6 @@ pub(crate) struct Runtime {
     branch_pending: HashMap<SessionId, BranchPending>,
     limits: engine::Limits,
     shutting_down: bool,
-    snapshot_shutdown: CancellationToken,
     shutdown_reply: Option<Reply<()>>,
     settle_pending: bool,
 }
@@ -691,7 +642,6 @@ impl Runtime {
                 tools: Arc::new(Semaphore::new(16)),
             },
             shutting_down: false,
-            snapshot_shutdown: CancellationToken::new(),
             shutdown_reply: None,
             settle_pending: false,
         }
@@ -992,14 +942,6 @@ impl Runtime {
                 };
                 let _ = reply.send(result);
             }
-            Command::FileChangePatch {
-                session_id,
-                id,
-                position,
-                reply,
-            } => {
-                let _ = reply.send(self.store.file_change_patch(session_id, id, position).await);
-            }
             Command::ReadSession { id, reply } => {
                 let _ = reply.send(self.snapshot(Scope::Session { session_id: id }).await);
             }
@@ -1126,14 +1068,7 @@ impl Runtime {
                 let result = self.save_models(config).await;
                 let _ = reply.send(result);
             }
-            Command::AgentOverview {
-                session_id,
-                message_id,
-                reply,
-            } => {
-                let result = self.agent_overview(session_id, message_id).await;
-                let _ = reply.send(result);
-            }
+
             Command::RefreshExtensions { skills, mcp, reply } => {
                 if skills {
                     self.resources.skills.refresh();
@@ -1584,7 +1519,6 @@ impl Runtime {
         let limits = self.limits.clone();
         let cancellation = CancellationToken::new();
         let cancel = cancellation.clone();
-        let snapshot_shutdown = self.snapshot_shutdown.clone();
         let saved = session.clone();
         let running = message.clone();
         let handle = self.tasks.spawn(async move {
@@ -1595,21 +1529,9 @@ impl Runtime {
                 result = setup => result,
                 _ = cancel.cancelled() => Err(AshError::Cancelled),
             };
-            let outcome = match setup {
-                Ok(PreparedExecution {
-                    agent,
-                    context,
-                    directory,
-                }) if !cancel.is_cancelled() => {
-                    let recording = resources
-                        .begin_recording(&directory, &running, &cancel, snapshot_shutdown)
-                        .await;
-                    let agent = if let Some(recording) = recording.as_ref() {
-                        recording.wrap_write_and_edit(agent)
-                    } else {
-                        agent
-                    };
-                    let outcome = engine::run(
+            match setup {
+                Ok(PreparedExecution { agent, context }) if !cancel.is_cancelled() => {
+                    engine::run(
                         models,
                         agent,
                         context,
@@ -1622,15 +1544,7 @@ impl Runtime {
                             limits,
                         },
                     )
-                    .await;
-                    let changes = match recording {
-                        Some(recording) => recording.collect_changes().await,
-                        None => None,
-                    };
-                    return CompletedExecution {
-                        outcome,
-                        changes: changes.unwrap_or_default(),
-                    };
+                    .await
                 }
                 Ok(_) | Err(AshError::Cancelled) => {
                     committer.finish(MessageResult::Cancelled, Usage::default())
@@ -1638,10 +1552,6 @@ impl Runtime {
                 Err(error) => {
                     committer.finish(MessageResult::Failed(error.to_string()), Usage::default())
                 }
-            };
-            CompletedExecution {
-                outcome,
-                changes: Vec::new(),
             }
         });
         self.active.insert(
@@ -1661,10 +1571,18 @@ impl Runtime {
             },
         );
     }
+    fn close_inbox(&mut self, message_id: MessageId) -> Result<()> {
+        let active = self
+            .active
+            .values_mut()
+            .find(|active| active.message.id == message_id)
+            .ok_or(AppError::Conflict)?;
+        active.receiving = Receiving::Closing;
+        Ok(())
+    }
     async fn receive_inputs(
         &mut self,
         message_id: MessageId,
-        boundary: engine::InputBoundary,
     ) -> Result<Option<engine::InputBatch>> {
         let active = self
             .active
@@ -1682,10 +1600,6 @@ impl Runtime {
         let messages = self.store.inbox(active.message.branch_id).await?;
         let active = self.active.get_mut(&session_id).ok_or(AppError::Conflict)?;
         if messages.is_empty() {
-            if boundary == engine::InputBoundary::Finish {
-                self.scheduler.disable(session_id);
-                active.receiving = Receiving::Closing;
-            }
             return Ok(None);
         }
         let part_id = PartId::new();
@@ -1717,6 +1631,7 @@ impl Runtime {
         let message_id = match &event {
             EngineEvent::Commit(request) => request.message_id,
             EngineEvent::Inbox { message_id, .. }
+            | EngineEvent::CloseInbox { message_id, .. }
             | EngineEvent::Stage { message_id, .. }
             | EngineEvent::Inspect { message_id, .. }
             | EngineEvent::Change { message_id, .. }
@@ -1724,13 +1639,13 @@ impl Runtime {
         };
         let observed = observed(message_id);
         let changed_session = match event {
-            EngineEvent::Inbox {
-                message_id,
-                boundary,
-                reply,
-            } => {
-                let result = self.receive_inputs(message_id, boundary).await;
+            EngineEvent::Inbox { message_id, reply } => {
+                let result = self.receive_inputs(message_id).await;
                 let _ = reply.send(result);
+                return Ok(());
+            }
+            EngineEvent::CloseInbox { message_id, reply } => {
+                let _ = reply.send(self.close_inbox(message_id));
                 return Ok(());
             }
             EngineEvent::Commit(request) => return self.commit(request).await,
@@ -1939,7 +1854,7 @@ impl Runtime {
                                 .active
                                 .get(&session.id)
                                 .map(|active| active.message.state.clone()),
-                            changes: None,
+
                             operations: vec![crate::PartOperation::Confirm { part_ids: visible }],
                         },
                     },
@@ -1960,10 +1875,13 @@ impl Runtime {
     }
     async fn completed(
         &mut self,
-        result: std::result::Result<(tokio::task::Id, CompletedExecution), tokio::task::JoinError>,
+        result: std::result::Result<
+            (tokio::task::Id, engine::ExecutionOutcome),
+            tokio::task::JoinError,
+        >,
     ) -> Result<()> {
         self.settle_pending = true;
-        let (task_id, completed) = match result {
+        let (task_id, outcome) = match result {
             Ok(completed) => completed,
             Err(error) => {
                 let active = self
@@ -1973,20 +1891,14 @@ impl Runtime {
                     .ok_or(AppError::Conflict)?;
                 (
                     error.id(),
-                    CompletedExecution {
-                        outcome: engine::ExecutionOutcome {
-                            message_id: active.message.id,
-                            result: MessageResult::Failed(format!(
-                                "execution task failed: {error}"
-                            )),
-                            usage: active.live_usage,
-                        },
-                        changes: Vec::new(),
+                    engine::ExecutionOutcome {
+                        message_id: active.message.id,
+                        result: MessageResult::Failed(format!("execution task failed: {error}")),
+                        usage: active.live_usage,
                     },
                 )
             }
         };
-        let CompletedExecution { outcome, changes } = completed;
         let queued = self.event_receiver.len();
         for _ in 0..queued {
             if let Ok(event) = self.event_receiver.try_recv() {
@@ -2003,7 +1915,7 @@ impl Runtime {
         let mut active = self.active.remove(&id).ok_or(AppError::Conflict)?;
         let (message, notification) = self
             .store
-            .finish_execution(outcome.message_id, outcome.result, outcome.usage, changes)
+            .finish_execution(outcome.message_id, outcome.result, outcome.usage)
             .await?;
         if message.result().is_some_and(MessageResult::pauses_queue) {
             self.scheduler.pause(id);
@@ -2016,7 +1928,7 @@ impl Runtime {
                     session_id: id,
                     message_id: message.id,
                     state: Some(message.state.clone()),
-                    changes: message.changes.clone(),
+
                     operations: active.temporary_parts.drain(),
                 },
             },
@@ -2096,7 +2008,7 @@ impl Runtime {
                             session_id: active.session.id,
                             message_id: id,
                             state: Some(state),
-                            changes: None,
+
                             operations: active.temporary_parts.drain(),
                         },
                         active.session.clone(),
@@ -2204,7 +2116,7 @@ impl Runtime {
                     session_id: message.session_id,
                     message_id: message.id,
                     state: Some(message.state.clone()),
-                    changes: message.changes.clone(),
+
                     operations: Vec::new(),
                 },
             },
@@ -2981,7 +2893,6 @@ impl Runtime {
         Ok(())
     }
     fn begin_shutdown(&mut self, reply: Option<Reply<()>>) {
-        self.snapshot_shutdown.cancel();
         self.shutting_down = true;
         if reply.is_some() {
             self.shutdown_reply = reply;
@@ -3221,45 +3132,43 @@ mod step_tests {
         runtime.store.close().await.unwrap();
     }
     #[tokio::test]
-    async fn finish_closes_receiving_before_later_inputs_can_join_the_execution() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        assert!(runtime
-            .receive_inputs(context.message_id, engine::InputBoundary::Finish)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!runtime.scheduler.is_enabled(&context.session_id));
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let (passive, _) = runtime
-            .store
-            .send_mode(
-                branch,
-                MessageId::new(),
-                "late notice".into(),
-                None,
-                None,
-                ash_core::InputMode::Passive,
-            )
-            .await
-            .unwrap();
-        assert!(!runtime.scheduler.is_enabled(&context.session_id));
-        runtime
-            .send_user_input(branch, MessageId::new(), "new user input".into(), None)
-            .await
-            .unwrap();
-        assert!(runtime.scheduler.is_enabled(&context.session_id));
-        assert!(runtime
-            .receive_inputs(context.message_id, engine::InputBoundary::ModelRequest)
-            .await
-            .is_err());
-        assert!(runtime
-            .store
-            .message(passive.id)
-            .await
-            .unwrap()
-            .is_pending());
-        assert_eq!(runtime.active[&context.session_id].message.parts.len(), 0);
-        runtime.store.close().await.unwrap();
+    async fn closing_receiving_preserves_reports_and_active_tasks_on_both_sides_of_the_boundary() {
+        for task_before_close in [true, false] {
+            let (_dir, mut runtime, context, _) = inbox_fixture().await;
+            let branch = runtime.active[&context.session_id].message.branch_id;
+            let (report, _) = runtime
+                .store
+                .send_mode(
+                    branch,
+                    MessageId::new(),
+                    "report during final response".into(),
+                    None,
+                    None,
+                    ash_core::InputMode::Passive,
+                )
+                .await
+                .unwrap();
+            let task_id = MessageId::new();
+            if task_before_close {
+                runtime
+                    .send_user_input(branch, task_id, "next task".into(), None)
+                    .await
+                    .unwrap();
+            }
+            runtime.close_inbox(context.message_id).unwrap();
+            if !task_before_close {
+                runtime
+                    .send_user_input(branch, task_id, "next task".into(), None)
+                    .await
+                    .unwrap();
+            }
+            assert!(runtime.scheduler.is_enabled(&context.session_id));
+            assert!(runtime.receive_inputs(context.message_id).await.is_err());
+            assert!(runtime.active[&context.session_id].reservations.is_empty());
+            assert!(runtime.store.message(report.id).await.unwrap().is_pending());
+            assert!(runtime.store.message(task_id).await.unwrap().is_pending());
+            runtime.store.close().await.unwrap();
+        }
     }
     #[tokio::test]
     async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_it() {
@@ -3278,7 +3187,7 @@ mod step_tests {
             .await
             .unwrap();
         let batch = runtime
-            .receive_inputs(context.message_id, engine::InputBoundary::ModelRequest)
+            .receive_inputs(context.message_id)
             .await
             .unwrap()
             .unwrap();
