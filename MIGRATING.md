@@ -87,7 +87,7 @@ python3 scripts/migrate-schema13.py --data-dir ~/.ash --apply
 Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_payload 中保存的真实 changes；
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
-旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 14 / v7，前后端同步更新。
+旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 15 / v8，前后端同步更新。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 

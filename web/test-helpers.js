@@ -342,18 +342,34 @@ export async function mockRpc(page, handler) {
   };
   await page.routeWebSocket('**/rpc', (socket) => {
     const send = socket.send.bind(socket);
+    const remember = (message) => {
+      let known = knownMessage(socket, message.id);
+      if (!known) delivered.get(socket).set(message.id, (known = new Map()));
+      for (const part of message.parts) known.set(part.id, structuredClone(part));
+    };
     socket.send = (data) => {
       if (typeof data !== 'string') return send(data);
       const packet = JSON.parse(data);
       for (const item of Array.isArray(packet) ? packet : [packet]) {
-        if (item.params?.snapshot) snapshotView(item.params.snapshot);
-        if (item.result?.snapshot) snapshotView(item.result.snapshot);
+        const snapshot = item.params?.snapshot ?? item.result?.snapshot;
+        if (snapshot) {
+          snapshotView(snapshot);
+          snapshot.messages.forEach(remember);
+        }
         const page = item.params?.page;
-        if (page?.kind === 'history' || page?.kind === 'queue')
+        if (page?.kind === 'history' || page?.kind === 'queue') {
           page.messages = page.messages.map(messageView);
-        if (page?.kind === 'message') page.message = messageView(page.message);
+          page.messages.forEach(remember);
+        }
+        if (page?.kind === 'message') {
+          page.message = messageView(page.message);
+          remember(page.message);
+        }
         const event = item.params?.event;
-        if (event?.kind === 'message_baseline') event.message = messageView(event.message);
+        if (event?.kind === 'message_baseline') {
+          event.message = messageView(event.message);
+          remember(event.message);
+        }
       }
       return send(JSON.stringify(packet));
     };

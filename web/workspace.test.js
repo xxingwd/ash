@@ -862,6 +862,7 @@ try {
     assert.equal(await page.getByRole('button', { name: '关闭状态侧栏', exact: true }).isVisible(), true);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.waitForFunction(() => !!document.activeElement?.closest('.drawer-agents'));
+    await page.mouse.move(0, 0);
     const tooltip = page.getByRole('tooltip');
     if (await tooltip.isVisible()) {
       await page.keyboard.press('Escape');

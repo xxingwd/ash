@@ -408,7 +408,7 @@ pointing at the isolated fixture; an embedded production server does not serve `
 The other browser suites can use the embedded fixture URL directly. Run `test:settings` after suites
 that depend on the fixture model catalog, because it intentionally edits that isolated catalog.
 
-The Web handshake is protocol v6 with a service instance UUID. Subscribe returns only its ID;
+The Web handshake is protocol v8 with a service instance UUID. Subscribe returns only its ID;
 initial snapshots, read pages and updates share the observation stream. Session history and queue
 pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
 with additional five-message pages, and prefetches near the top while preserving the reading anchor.
@@ -436,7 +436,7 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an
 installed Chromium. `test:history`, `test:composer` and `test:scroll` use a Vite development URL for their
 internal action/reading-state checks; pagination, progressive-history and large-message suites use production assets.
 
-工具详情使用协议 v6：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
+工具详情使用协议 v8：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
 
 ### Unified input (protocol v8)

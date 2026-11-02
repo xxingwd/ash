@@ -3156,9 +3156,14 @@ async fn reports_arriving_during_a_final_response_wait_while_active_tasks_start_
         send(&app, parent, MessageId::new(), "start child".into(), None)
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-            .await
-            .unwrap();
+        let begun =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await;
+        assert!(
+            begun.is_ok(),
+            "First final response did not start; current step: {:?}, model calls: {}",
+            app.session(parent).await.unwrap().current_step,
+            model.parent_calls.load(Ordering::SeqCst)
+        );
         let first = app
             .session(parent)
             .await
@@ -3180,9 +3185,14 @@ async fn reports_arriving_during_a_final_response_wait_while_active_tasks_start_
         }
         finish.notify_one();
         if submit_task {
-            tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-                .await
-                .unwrap();
+            let begun =
+                tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await;
+            assert!(
+                begun.is_ok(),
+                "Next execution did not reach its final response; current step: {:?}, model calls: {}",
+                app.session(parent).await.unwrap().current_step,
+                model.parent_calls.load(Ordering::SeqCst)
+            );
             assert_ne!(
                 app.session(parent).await.unwrap().active_message_id,
                 Some(first)
