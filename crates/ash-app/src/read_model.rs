@@ -31,6 +31,8 @@ impl<'de> Deserialize<'de> for HistoryLimit {
 }
 pub const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const PAGE_BYTES: usize = 12 * 1024 * 1024;
+pub const PROCESS_LIMIT: usize = 50;
+pub const PROCESS_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,13 +102,15 @@ pub enum PartContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartView {
     pub id: PartId,
+    pub position: u64,
     pub durability: PartDurability,
     pub body: PartContent,
 }
 impl PartView {
-    pub fn new(part: &Part, durability: PartDurability) -> Option<Self> {
+    pub fn new(part: &Part, durability: PartDurability, position: u64) -> Option<Self> {
         Some(Self {
             id: part.id,
+            position,
             durability,
             body: PartContent::new(&part.body, durability)?,
         })
@@ -166,12 +170,112 @@ impl PartContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MessageOverview {
+    pub outside: Vec<PartId>,
+    pub process_count: u64,
+    pub tool_count: u64,
+    pub copy: Option<ProcessCursor>,
+    pub has_output: bool,
+    pub phase: MessagePhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Working,
+    Thinking,
+    Compacting,
+}
+
+impl MessageOverview {
+    pub(crate) fn from_parts<'a>(
+        message: &Message,
+        parts: impl DoubleEndedIterator<Item = (&'a Part, bool)>,
+        confirmed_through: Option<PartId>,
+    ) -> Self {
+        let parts = parts
+            .filter(|(part, _)| !matches!(part.body, PartBody::ContextBaseline { .. }))
+            .collect::<Vec<_>>();
+        let input = matches!(message.state, MessageState::Input { .. });
+        let last = parts.last().map(|(part, _)| part.id);
+        let outside: Vec<_> = parts
+            .iter()
+            .filter(|(part, active)| {
+                input
+                    || *active
+                    || (Some(part.id) == last && matches!(part.body, PartBody::Text { .. }))
+                    || matches!(
+                        part.body,
+                        PartBody::Summary {
+                            progress: SummaryProgress::Failed { .. }
+                                | SummaryProgress::Cancelled { .. }
+                        }
+                    )
+            })
+            .map(|(part, _)| part.id)
+            .collect();
+        let copy = parts
+            .iter()
+            .rev()
+            .find_map(|(part, _)| match &part.body {
+                PartBody::Text { text } => Some((part.id, !text.trim().is_empty())),
+                _ => None,
+            })
+            .filter(|(_, nonempty)| *nonempty)
+            .map(|(part_id, _)| ProcessCursor {
+                session_id: message.session_id,
+                message_id: message.id,
+                part_id,
+                confirmed_through,
+            });
+        let tool_count = parts
+            .iter()
+            .filter(|(part, _)| matches!(part.body, PartBody::Tool { .. }))
+            .count() as u64;
+        let phase = if message.kind() == ash_core::MessageKind::Compaction {
+            MessagePhase::Compacting
+        } else {
+            parts
+                .iter()
+                .rev()
+                .find_map(|(part, _)| match &part.body {
+                    PartBody::Context { .. } | PartBody::Received { .. } => None,
+                    PartBody::Text { text } | PartBody::Reasoning { text, .. }
+                        if text.is_empty() =>
+                    {
+                        None
+                    }
+                    PartBody::Reasoning { .. } => Some(MessagePhase::Thinking),
+                    PartBody::Summary {
+                        progress: SummaryProgress::Running { .. },
+                    } => Some(MessagePhase::Compacting),
+                    _ => Some(MessagePhase::Working),
+                })
+                .unwrap_or(MessagePhase::Working)
+        };
+        Self {
+            process_count: (parts.len() - outside.len()) as u64,
+            outside,
+            tool_count,
+            has_output: copy.is_some()
+                || tool_count > 0
+                || parts
+                    .iter()
+                    .any(|(part, _)| matches!(part.body, PartBody::Image { .. })),
+            copy,
+            phase,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageView {
     pub id: MessageId,
     pub session_id: SessionId,
     pub branch_id: BranchId,
     pub parent_id: Option<MessageId>,
     pub parts: Vec<PartView>,
+    pub overview: MessageOverview,
     pub state: MessageState,
     pub reply_to: Option<MessageRef>,
     pub created_at: String,
@@ -225,22 +329,42 @@ impl MessageView {
         }
     }
     pub fn new(message: &Message) -> Self {
+        let overview = MessageOverview::from_parts(
+            message,
+            message.parts.iter().map(|part| (part, false)),
+            message
+                .parts
+                .iter()
+                .rev()
+                .find(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                .map(|part| part.id),
+        );
         Self::with_parts(
             message,
             message
                 .parts
                 .iter()
-                .filter_map(|part| PartView::new(part, PartDurability::Confirmed))
+                .enumerate()
+                .filter(|(_, part)| overview.outside.contains(&part.id))
+                .filter_map(|(position, part)| {
+                    PartView::new(part, PartDurability::Confirmed, position as u64)
+                })
                 .collect(),
+            overview,
         )
     }
-    pub(crate) fn with_parts(message: &Message, parts: Vec<PartView>) -> Self {
+    pub(crate) fn with_parts(
+        message: &Message,
+        parts: Vec<PartView>,
+        overview: MessageOverview,
+    ) -> Self {
         Self {
             id: message.id,
             session_id: message.session_id,
             branch_id: message.branch_id,
             parent_id: message.parent_id,
             parts,
+            overview,
             state: message.state.clone(),
             reply_to: message.reply_to.clone(),
             created_at: message.created_at.clone(),
@@ -277,6 +401,50 @@ pub struct HistoryRange {
     pub after: Option<MessageId>,
 }
 
+/// A process cursor belongs to one message and the confirmed prefix at the time of the read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessCursor {
+    pub session_id: SessionId,
+    pub message_id: MessageId,
+    pub part_id: PartId,
+    pub confirmed_through: Option<PartId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProcessPosition {
+    Latest,
+    Before { cursor: ProcessCursor },
+    Anchor { cursor: ProcessCursor },
+    After { cursor: ProcessCursor },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessRange {
+    pub range_id: String,
+    pub session_id: SessionId,
+    pub message_id: MessageId,
+    /// A half-open range of positions, including private gaps between public parts.
+    pub start: u64,
+    pub end: u64,
+    pub before: Option<ProcessCursor>,
+    pub after: Option<ProcessCursor>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessPage {
+    pub range: ProcessRange,
+    pub parts: Vec<PartView>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PartMetadata {
+    pub id: PartId,
+    pub position: u64,
+    pub bytes: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct QueuePage {
     pub branch_id: BranchId,
@@ -302,6 +470,11 @@ pub struct CommunicationPage {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadRequest {
+    Process {
+        session_id: SessionId,
+        message_id: MessageId,
+        position: ProcessPosition,
+    },
     History {
         branch_id: BranchId,
         position: HistoryPosition,
@@ -323,6 +496,9 @@ pub enum ReadRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReadPage {
+    Process {
+        page: ProcessPage,
+    },
     History {
         range: HistoryRange,
         messages: Vec<Arc<MessageView>>,
@@ -390,7 +566,22 @@ pub struct MessageUpdate {
     pub session_id: SessionId,
     pub message_id: MessageId,
     pub state: Option<MessageState>,
+    pub overview: Option<MessageOverview>,
+    /// Baselines for newly requested parts; operations apply only to previously loaded parts.
+    pub parts: Vec<PartView>,
     pub operations: Vec<PartOperation>,
+}
+impl PartOperation {
+    pub(crate) fn single_part(&self) -> Option<(PartId, Option<u64>)> {
+        match self {
+            Self::Insert { part } | Self::Replace { part } => Some((part.id, Some(part.position))),
+            Self::Append { part_id, .. }
+            | Self::StartTool { part_id, .. }
+            | Self::FinishTool { part_id, .. }
+            | Self::FinishReasoning { part_id, .. } => Some((*part_id, None)),
+            Self::Confirm { .. } | Self::Remove { .. } => None,
+        }
+    }
 }
 impl HistoryPage {
     pub(crate) fn range(&self) -> HistoryRange {

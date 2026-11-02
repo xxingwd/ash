@@ -1,7 +1,10 @@
 use crate::{Change, Scope, Snapshot};
 use ash_core::ByteCount;
 use ash_core::{AppError, AshError, ProjectId, SessionId};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 pub enum Observed {
@@ -57,10 +60,25 @@ impl Observer {
 pub(crate) struct Watcher {
     pub sender: mpsc::Sender<Observed>,
     pub scopes: BTreeMap<u64, (Scope, Option<SessionId>, crate::HistoryLimit)>,
-    pub ranges: BTreeMap<u64, BTreeMap<String, std::collections::HashSet<ash_core::MessageId>>>,
+    pub ranges: BTreeMap<u64, BTreeMap<String, ReadRange>>,
     pub active: std::collections::HashSet<ash_core::MessageId>,
+    parts: HashMap<ash_core::MessageId, HashMap<ash_core::PartId, u64>>,
+    outside: HashMap<ash_core::MessageId, HashSet<ash_core::PartId>>,
     bytes: Arc<Semaphore>,
     closed: watch::Sender<Option<AppError>>,
+}
+
+pub(crate) enum ReadRange {
+    Messages(std::collections::HashSet<ash_core::MessageId>),
+    Process(crate::ProcessRange),
+}
+impl ReadRange {
+    pub fn contains(&self, id: &ash_core::MessageId) -> bool {
+        match self {
+            Self::Messages(ids) => ids.contains(id),
+            Self::Process(range) => range.message_id == *id,
+        }
+    }
 }
 impl Watcher {
     pub fn new() -> (
@@ -76,6 +94,8 @@ impl Watcher {
                 scopes: BTreeMap::new(),
                 ranges: BTreeMap::new(),
                 active: std::collections::HashSet::new(),
+                parts: HashMap::new(),
+                outside: HashMap::new(),
                 bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
                 closed,
             },
@@ -85,6 +105,116 @@ impl Watcher {
     }
     pub fn close(&self, reason: AppError) {
         self.closed.send_replace(Some(reason));
+    }
+    pub fn remember_message(&mut self, message: &crate::MessageView) {
+        self.outside.insert(
+            message.id,
+            message.overview.outside.iter().copied().collect(),
+        );
+        self.remember_parts(message.id, &message.parts);
+    }
+    pub fn remember_parts(&mut self, message: ash_core::MessageId, parts: &[crate::PartView]) {
+        self.parts
+            .entry(message)
+            .or_default()
+            .extend(parts.iter().map(|part| (part.id, part.position)));
+    }
+    fn wants_process(&self, message: ash_core::MessageId, position: u64) -> bool {
+        self.ranges
+            .values()
+            .flat_map(|ranges| ranges.values())
+            .any(|range| {
+                matches!(range, ReadRange::Process(range) if range.message_id == message
+                && position >= range.start && (range.after.is_none() || position < range.end))
+            })
+    }
+    pub fn project_update(
+        &mut self,
+        update: &crate::MessageUpdate,
+        mut read_part: impl FnMut(ash_core::PartId) -> Option<crate::PartView>,
+    ) -> crate::MessageUpdate {
+        use crate::PartOperation;
+        let message = update.message_id;
+        let previous = self.outside.get(&message).cloned().unwrap_or_default();
+        let outside = update
+            .overview
+            .as_ref()
+            .map(|overview| overview.outside.iter().copied().collect())
+            .unwrap_or_else(|| previous.clone());
+        let mut baselines: Vec<_> = outside
+            .difference(&previous)
+            .filter_map(|id| {
+                update
+                    .parts
+                    .iter()
+                    .find(|part| part.id == *id)
+                    .cloned()
+                    .or_else(|| read_part(*id))
+            })
+            .collect();
+        baselines.sort_unstable_by_key(|part| part.position);
+        let baseline_ids: HashSet<_> = baselines.iter().map(|part| part.id).collect();
+        let mut operations = Vec::new();
+        for operation in &update.operations {
+            match operation {
+                PartOperation::Confirm { part_ids } | PartOperation::Remove { part_ids } => {
+                    let ids: Vec<_> = part_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            !baseline_ids.contains(id)
+                                && self
+                                    .parts
+                                    .get(&message)
+                                    .is_some_and(|parts| parts.contains_key(id))
+                        })
+                        .collect();
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    if matches!(operation, PartOperation::Remove { .. }) {
+                        if let Some(parts) = self.parts.get_mut(&message) {
+                            parts.retain(|id, _| !ids.contains(id));
+                        }
+                        operations.push(PartOperation::Remove { part_ids: ids });
+                    } else {
+                        operations.push(PartOperation::Confirm { part_ids: ids });
+                    }
+                }
+                _ => {
+                    let Some((id, position)) = operation.single_part() else {
+                        continue;
+                    };
+                    let position = position.or_else(|| {
+                        self.parts
+                            .get(&message)
+                            .and_then(|parts| parts.get(&id))
+                            .copied()
+                    });
+                    if baseline_ids.contains(&id) {
+                        continue;
+                    }
+                    if outside.contains(&id)
+                        || position.is_some_and(|position| self.wants_process(message, position))
+                    {
+                        if let Some(position) = position {
+                            self.parts.entry(message).or_default().insert(id, position);
+                        }
+                        operations.push(operation.clone());
+                    }
+                }
+            }
+        }
+        self.remember_parts(message, &baselines);
+        self.outside.insert(message, outside);
+        crate::MessageUpdate {
+            session_id: update.session_id,
+            message_id: message,
+            state: update.state.clone(),
+            overview: update.overview.clone(),
+            parts: baselines,
+            operations,
+        }
     }
     pub fn send(&self, mut item: Observed) -> Result<(), AshError> {
         let mut counter = ByteCount(0);

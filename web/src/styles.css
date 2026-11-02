@@ -2322,3 +2322,12 @@ html[data-keyboard] .composer {
     min-height: 44px;
   }
 }
+.process-paging {
+  display: flex;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.process-paging:empty {
+  display: none;
+}

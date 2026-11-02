@@ -1,6 +1,6 @@
 import { createSignal } from 'solid-js';
 import { rpc, type RpcClient } from './rpc';
-import type { Change, Scope, Snapshot, ReadPage, HistoryPosition } from './protocol';
+import type { Change, Scope, Snapshot, ReadPage, HistoryPosition, ProcessPosition } from './protocol';
 import { RpcError } from './rpc';
 import { historyBatchSize } from './pane-state';
 
@@ -110,6 +110,13 @@ export class Subscriptions {
   }
   detail(sessionId: string, targetSession: string, messageId: string) {
     return this.read(sessionId, 'session/detail', { session_id: targetSession, message_id: messageId });
+  }
+  process(sessionId: string, targetSession: string, messageId: string, position: ProcessPosition) {
+    return this.read(sessionId, 'session/process', {
+      session_id: targetSession,
+      message_id: messageId,
+      position,
+    });
   }
   async releaseRange(sessionId: string, rangeId: string) {
     const observation = this.desired.get(JSON.stringify({ kind: 'session', session_id: sessionId }));

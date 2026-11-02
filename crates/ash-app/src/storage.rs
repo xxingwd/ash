@@ -394,6 +394,16 @@ impl Store {
         self.call(move |c| messages::history_page(c, session, branch, position, limit))
             .await
     }
+    pub async fn process_page(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        position: crate::ProcessPosition,
+        temporary: Vec<crate::PartMetadata>,
+    ) -> Result<crate::ProcessPage> {
+        self.call(move |c| messages::process_page(c, session, message, position, &temporary))
+            .await
+    }
     pub async fn tool_input(
         &self,
         session: SessionId,

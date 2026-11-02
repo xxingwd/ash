@@ -34,20 +34,15 @@ export function partIsActive(part: Part | undefined, lastId: string | undefined,
 /** Inactive steps fold together; live work and the final answer stay outside. */
 export function partitionParts(
   parts: readonly Part[],
-  running: boolean,
+  outsideIds: readonly string[],
   reads?: ReturnType<typeof readGroups>,
 ) {
   const process: string[] = [];
   const outside: string[] = [];
-  const last = parts.at(-1);
+  const visible = new Set(outsideIds);
   for (const part of parts) {
     if (!visiblePart(part, reads)) continue;
-    const visible =
-      partIsActive(part, last?.id, running) ||
-      (!running && part === last && part.body.kind === 'text') ||
-      (part.body.kind === 'summary' &&
-        (part.body.progress.kind === 'failed' || part.body.progress.kind === 'cancelled'));
-    (visible ? outside : process).push(part.id);
+    (visible.has(part.id) ? outside : process).push(part.id);
   }
   return { process, outside };
 }

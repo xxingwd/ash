@@ -147,8 +147,18 @@ fn public_history_excludes_arguments_results_images_and_provider_data() {
     let json = serde_json::to_string(&page).unwrap();
     assert!(!json.contains("received"));
     assert!(!json.contains("broken"));
+    assert!(page.messages.last().unwrap().parts.is_empty());
+    assert_eq!(page.messages.last().unwrap().overview.tool_count, 1);
+    let process = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        crate::ProcessPosition::Latest,
+        &[],
+    )
+    .unwrap();
     assert!(matches!(
-        page.messages.last().unwrap().parts[0].body,
+        process.parts[0].body,
         crate::PartContent::Tool {
             progress: crate::ToolProgressView::Finished {
                 result: crate::ToolSummary { success: true, .. },
@@ -290,34 +300,25 @@ fn queue_pages_read_only_the_requested_fifo_range() {
 fn history_byte_budget_keeps_adjacent_messages_and_reports_an_oversized_anchor() {
     let (mut c, root) = fixture();
     for _ in 0..3 {
-        complete(&mut c, root.id, "answer");
+        complete(&mut c, root.id, &"x".repeat(7 * 1024 * 1024));
     }
     let all = history(&c, root.id).unwrap();
-    c.execute_batch("DROP TRIGGER message_identity_update;")
-        .unwrap();
-    c.execute(
-        "UPDATE messages SET public_bytes=?1",
-        [crate::MESSAGE_BYTES as i64 - 1],
-    )
-    .unwrap();
     let latest =
         history_page(&c, root.session_id, root.id, crate::HistoryPosition::Latest).unwrap();
     assert_eq!(
         latest.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
-        vec![all.last().unwrap().id]
+        all[all.len() - 2..]
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>()
     );
     assert!(latest.before.is_some());
     let anchor = all[2].id;
-    c.execute(
-        "UPDATE messages SET public_bytes=?1 WHERE id=?2",
-        params![crate::MESSAGE_BYTES as i64 + 1, anchor.to_string()],
-    )
-    .unwrap();
     c.execute_batch("DROP TRIGGER message_part_update;")
         .unwrap();
     c.execute(
-        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
-        [anchor.to_string()],
+        "UPDATE message_parts SET payload=json_object('kind','text','text',?1) WHERE message_id=?2",
+        params!["x".repeat(crate::MESSAGE_BYTES), anchor.to_string()],
     )
     .unwrap();
     let error = history_page(
@@ -1159,6 +1160,222 @@ fn confirmed_text_reads_only_requested_parts_in_execution_order() {
     .unwrap()
     .is_empty());
     assert!(confirmed_text(&c, execution.id, &[]).unwrap().is_empty());
+}
+
+#[test]
+fn process_pages_bound_payload_reads_and_keep_every_part_in_execution_order() {
+    use crate::ProcessPosition;
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "large execution");
+    let (_, assistant) = claim(&mut c, root.id);
+    let mut parts = vec![Part::new(PartBody::ContextBaseline { values: vec![] })];
+    parts.extend((0..999).map(|index| {
+        Part::new(PartBody::Reasoning {
+            text: format!("step {index}: {}", "hidden body ".repeat(300)),
+            elapsed_seconds: 1,
+        })
+    }));
+    parts.push(Part::new(PartBody::Tool {
+        call_id: ToolCallId::new(),
+        name: "custom".into(),
+        preview: Default::default(),
+        progress: ToolProgress::Finished {
+            input: json!({ "secret": "private input".repeat(100_000) }),
+            result: Ok(ToolOutput::from("private output".repeat(100_000))),
+        },
+    }));
+    parts.last_mut().unwrap().provider = Some(ProviderData {
+        route: "p/m".into(),
+        protocol: "anthropic".into(),
+        model: "m".into(),
+        data: json!({ "secret": "private provider" }),
+        tools_hash: Some("tools".into()),
+    });
+    let expected: Vec<_> = parts.iter().skip(1).map(|part| part.id).collect();
+    confirm(&mut c, assistant.id, parts, Usage::default(), &[]).unwrap();
+    let (mut page, _, stats) = measure(&mut c, |c| {
+        process_page(
+            c,
+            root.session_id,
+            assistant.id,
+            ProcessPosition::Latest,
+            &[],
+        )
+        .unwrap()
+    });
+    assert_eq!(page.parts.len(), crate::PROCESS_LIMIT);
+    assert_eq!(page.parts[0].position, 951);
+    assert!(page.range.after.is_none());
+    assert!(stats.rows <= 105, "{stats:?}");
+    assert_eq!(stats.fullscan_steps, 0, "{stats:?}");
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(json.len() <= crate::PROCESS_BYTES);
+    assert!(!json.contains("private"));
+    let (overview, _, overview_stats) = measure(&mut c, |c| {
+        public_message(c, root.session_id, assistant.id).unwrap()
+    });
+    assert!(overview.parts.is_empty());
+    assert_eq!(overview.overview.process_count, 1000);
+    assert_eq!(overview.overview.tool_count, 1);
+    assert!(serde_json::to_vec(&overview).unwrap().len() < 2048);
+    assert!(overview_stats.rows <= 4, "{overview_stats:?}");
+    assert_eq!(
+        overview.overview,
+        crate::MessageView::new(&message(&c, assistant.id).unwrap()).overview
+    );
+    let mut seen: Vec<_> = page.parts.iter().map(|part| part.id).collect();
+    while let Some(cursor) = page.range.before.clone() {
+        page = process_page(
+            &c,
+            root.session_id,
+            assistant.id,
+            ProcessPosition::Before { cursor },
+            &[],
+        )
+        .unwrap();
+        assert!(!page.parts.is_empty());
+        assert!(page.parts.len() <= crate::PROCESS_LIMIT);
+        let mut previous: Vec<_> = page.parts.iter().map(|part| part.id).collect();
+        previous.extend(seen);
+        seen = previous;
+    }
+    assert_eq!(seen, expected);
+    let cursor = page.range.after.unwrap();
+    let next = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        ProcessPosition::After { cursor },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(next.parts[0].id, expected[50]);
+}
+
+#[test]
+fn process_pages_isolate_a_large_part_and_reject_an_oversized_part_without_an_empty_page() {
+    use crate::ProcessPosition;
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "large parts");
+    let (_, assistant) = claim(&mut c, root.id);
+    let parts = vec![
+        Part::text("x".repeat(crate::MESSAGE_BYTES)),
+        Part::text("y".repeat(crate::PROCESS_BYTES + 1)),
+        Part::text("final"),
+    ];
+    let large = parts[1].id;
+    confirm(&mut c, assistant.id, parts, Usage::default(), &[]).unwrap();
+    let overview = public_message(&c, root.session_id, assistant.id).unwrap();
+    assert_eq!(
+        overview.parts.len(),
+        1,
+        "hidden bytes cannot reject a lightweight overview"
+    );
+    let page = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        ProcessPosition::Latest,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(page.parts.len(), 1);
+    let page = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        ProcessPosition::Before {
+            cursor: page.range.before.unwrap(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(page.parts.len(), 1);
+    assert_eq!(page.parts[0].id, large);
+    assert!(matches!(process_page(&c, root.session_id, assistant.id,
+        ProcessPosition::Before { cursor: page.range.before.unwrap() }, &[]),
+        Err(AshError::App(AppError::MessageTooLarge { message_id })) if message_id == assistant.id));
+}
+
+#[test]
+fn process_cursors_survive_confirmation_but_reject_revoked_temporary_parts_and_other_messages() {
+    use crate::{PartMetadata, ProcessPosition};
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "input");
+    let (_, assistant) = claim(&mut c, root.id);
+    let part = Part::text("temporary");
+    let temporary = [PartMetadata {
+        id: part.id,
+        position: 0,
+        bytes: 256,
+    }];
+    let page = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        ProcessPosition::Latest,
+        &temporary,
+    )
+    .unwrap();
+    assert!(
+        page.parts.is_empty(),
+        "the store selects temporary identities without loading their bodies"
+    );
+    assert_eq!((page.range.start, page.range.end), (0, 1));
+    let cursor = crate::ProcessCursor {
+        session_id: root.session_id,
+        message_id: assistant.id,
+        part_id: part.id,
+        confirmed_through: None,
+    };
+    assert!(matches!(
+        process_page(
+            &c,
+            root.session_id,
+            assistant.id,
+            ProcessPosition::Anchor {
+                cursor: cursor.clone()
+            },
+            &[]
+        ),
+        Err(AshError::App(AppError::Conflict))
+    ));
+    confirm(&mut c, assistant.id, vec![part], Usage::default(), &[]).unwrap();
+    let page = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        ProcessPosition::Anchor {
+            cursor: cursor.clone(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(page.parts[0].durability, crate::PartDurability::Confirmed);
+    let wrong = crate::ProcessCursor {
+        message_id: MessageId::new(),
+        ..cursor
+    };
+    assert!(matches!(
+        process_page(
+            &c,
+            root.session_id,
+            assistant.id,
+            ProcessPosition::Anchor { cursor: wrong },
+            &[]
+        ),
+        Err(AshError::App(AppError::Conflict))
+    ));
+    assert!(matches!(
+        process_page(
+            &c,
+            SessionId::new(),
+            assistant.id,
+            ProcessPosition::Latest,
+            &[]
+        ),
+        Err(AshError::App(AppError::Forbidden))
+    ));
 }
 
 #[test]

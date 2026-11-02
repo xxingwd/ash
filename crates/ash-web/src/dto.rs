@@ -797,6 +797,8 @@ pub enum PartBody {
 #[derive(Clone, Serialize, TS)]
 pub struct Part {
     pub id: String,
+    #[ts(type = "number")]
+    pub position: u64,
     pub durability: PartDurability,
     pub body: PartBody,
 }
@@ -808,6 +810,7 @@ impl Part {
     ) -> Self {
         Self {
             id: p.id.to_string(),
+            position: p.position,
             durability: p.durability.into(),
             body: match &p.body {
                 ash_app::PartContent::Received { input_ids } => PartBody::Received {
@@ -924,6 +927,40 @@ impl From<&core::InputOrigin> for InputOrigin {
     }
 }
 #[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Working,
+    Thinking,
+    Compacting,
+}
+#[derive(Clone, Serialize, TS)]
+pub struct MessageOverview {
+    pub outside: Vec<String>,
+    #[ts(type = "number")]
+    pub process_count: u64,
+    #[ts(type = "number")]
+    pub tool_count: u64,
+    pub copy: Option<ProcessCursor>,
+    pub has_output: bool,
+    pub phase: MessagePhase,
+}
+impl From<&ash_app::MessageOverview> for MessageOverview {
+    fn from(value: &ash_app::MessageOverview) -> Self {
+        Self {
+            outside: value.outside.iter().map(ToString::to_string).collect(),
+            process_count: value.process_count,
+            tool_count: value.tool_count,
+            copy: value.copy.as_ref().map(Into::into),
+            has_output: value.has_output,
+            phase: match value.phase {
+                ash_app::MessagePhase::Working => MessagePhase::Working,
+                ash_app::MessagePhase::Thinking => MessagePhase::Thinking,
+                ash_app::MessagePhase::Compacting => MessagePhase::Compacting,
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
 pub struct Message {
     pub id: String,
     pub session_id: String,
@@ -932,6 +969,7 @@ pub struct Message {
     pub role: Role,
     pub kind: MessageKind,
     pub parts: Vec<Part>,
+    pub overview: MessageOverview,
     pub queue_order: Option<String>,
     pub queue: Option<Delivery>,
     pub execution: Option<Execution>,
@@ -961,6 +999,7 @@ impl From<&ash_app::MessageView> for Message {
                 .iter()
                 .map(|part| Part::from_view(part, m.session_id, m.id))
                 .collect(),
+            overview: (&m.overview).into(),
             queue_order: m.queue_order().map(|o| o.0.to_string()),
             queue: m.delivery().map(Into::into),
             execution: m.execution().map(Into::into),
@@ -1067,9 +1106,94 @@ impl From<HistoryPosition> for ash_app::HistoryPosition {
         }
     }
 }
+#[derive(Clone, Serialize, serde::Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessCursor {
+    #[ts(type = "string")]
+    pub session_id: core::SessionId,
+    #[ts(type = "string")]
+    pub message_id: core::MessageId,
+    #[ts(type = "string")]
+    pub part_id: core::PartId,
+    #[ts(type = "string | null")]
+    pub confirmed_through: Option<core::PartId>,
+}
+impl From<&ash_app::ProcessCursor> for ProcessCursor {
+    fn from(value: &ash_app::ProcessCursor) -> Self {
+        Self {
+            session_id: value.session_id,
+            message_id: value.message_id,
+            part_id: value.part_id,
+            confirmed_through: value.confirmed_through,
+        }
+    }
+}
+impl From<ProcessCursor> for ash_app::ProcessCursor {
+    fn from(value: ProcessCursor) -> Self {
+        Self {
+            session_id: value.session_id,
+            message_id: value.message_id,
+            part_id: value.part_id,
+            confirmed_through: value.confirmed_through,
+        }
+    }
+}
+#[derive(Clone, Serialize, serde::Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProcessPosition {
+    Latest,
+    Before { cursor: ProcessCursor },
+    Anchor { cursor: ProcessCursor },
+    After { cursor: ProcessCursor },
+}
+impl From<ProcessPosition> for ash_app::ProcessPosition {
+    fn from(value: ProcessPosition) -> Self {
+        match value {
+            ProcessPosition::Latest => Self::Latest,
+            ProcessPosition::Before { cursor } => Self::Before {
+                cursor: cursor.into(),
+            },
+            ProcessPosition::Anchor { cursor } => Self::Anchor {
+                cursor: cursor.into(),
+            },
+            ProcessPosition::After { cursor } => Self::After {
+                cursor: cursor.into(),
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct ProcessRange {
+    pub range_id: String,
+    pub session_id: String,
+    pub message_id: String,
+    #[ts(type = "number")]
+    pub start: u64,
+    #[ts(type = "number")]
+    pub end: u64,
+    pub before: Option<ProcessCursor>,
+    pub after: Option<ProcessCursor>,
+}
+impl From<&ash_app::ProcessRange> for ProcessRange {
+    fn from(value: &ash_app::ProcessRange) -> Self {
+        Self {
+            range_id: value.range_id.clone(),
+            session_id: value.session_id.to_string(),
+            message_id: value.message_id.to_string(),
+            start: value.start,
+            end: value.end,
+            before: value.before.as_ref().map(Into::into),
+            after: value.after.as_ref().map(Into::into),
+        }
+    }
+}
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReadPage {
+    Process {
+        range: ProcessRange,
+        parts: Vec<Part>,
+    },
     History {
         range: HistoryRange,
         messages: Vec<Message>,
@@ -1101,6 +1225,14 @@ pub struct ReadError {
 impl From<&ash_app::ReadPage> for ReadPage {
     fn from(value: &ash_app::ReadPage) -> Self {
         match value {
+            ash_app::ReadPage::Process { page } => Self::Process {
+                range: (&page.range).into(),
+                parts: page
+                    .parts
+                    .iter()
+                    .map(|part| Part::from_view(part, page.range.session_id, page.range.message_id))
+                    .collect(),
+            },
             ash_app::ReadPage::History { range, messages } => Self::History {
                 range: range.into(),
                 messages: messages
@@ -1222,6 +1354,8 @@ pub struct MessageUpdate {
     pub session_id: String,
     pub message_id: String,
     pub state: Option<MessageState>,
+    pub overview: Option<MessageOverview>,
+    pub parts: Vec<Part>,
     pub operations: Vec<PartOperation>,
 }
 impl From<&ash_app::MessageUpdate> for MessageUpdate {
@@ -1231,6 +1365,12 @@ impl From<&ash_app::MessageUpdate> for MessageUpdate {
             session_id: value.session_id.to_string(),
             message_id: value.message_id.to_string(),
             state: value.state.as_ref().map(Into::into),
+            overview: value.overview.as_ref().map(Into::into),
+            parts: value
+                .parts
+                .iter()
+                .map(|part| Part::from_view(part, value.session_id, value.message_id))
+                .collect(),
             operations: value
                 .operations
                 .iter()
@@ -1393,6 +1533,9 @@ pub(crate) fn typescript() -> String {
         CommunicationPreview::decl(&config),
         CommunicationPage::decl(&config),
         HistoryPosition::decl(&config),
+        ProcessCursor::decl(&config),
+        ProcessPosition::decl(&config),
+        ProcessRange::decl(&config),
         ReadPage::decl(&config),
         ReadError::decl(&config),
         SummaryProgress::decl(&config),
@@ -1408,6 +1551,8 @@ pub(crate) fn typescript() -> String {
         Role::decl(&config),
         MessageKind::decl(&config),
         Message::decl(&config),
+        MessageOverview::decl(&config),
+        MessagePhase::decl(&config),
         Snapshot::decl(&config),
         BranchChange::decl(&config),
         Change::decl(&config),

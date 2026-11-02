@@ -24,6 +24,7 @@ const read = (id: string, path = `${id}.rs`): ToolCall => ({
 });
 const item = (call: ToolCall): Part => ({
   id: call.id,
+  position: 0,
   durability: 'confirmed',
   body: {
     kind: 'tool',
@@ -39,6 +40,14 @@ const message = (id: string, parts: Part[]): Message => ({
   parent_id: null,
   role: 'assistant',
   kind: 'normal',
+  overview: {
+    outside: [],
+    process_count: parts.length,
+    tool_count: parts.length,
+    copy: null,
+    has_output: true,
+    phase: 'working',
+  },
   parts,
   queue: null,
   queue_order: null,
@@ -53,6 +62,7 @@ describe('public tool preview', () => {
     const preview = { description: 'cargo test', resource: null, changes: null };
     const part: Part = {
       id: 'p',
+      position: 0,
       durability: 'temporary',
       body: { kind: 'tool', call_id: 'c', name: 'bash', progress: { kind: 'running', preview } },
     };
@@ -71,8 +81,6 @@ describe('plain tool output', () => {
     );
     expect(toolOutputText({ kind: 'error', error: 'Failed\nDetails' })).toBe('Failed\nDetails');
   });
-
-
 });
 
 describe('tool display names', () => {
@@ -103,9 +111,10 @@ describe('read aggregation', () => {
     const a = read('a'),
       b = read('b');
     const boundaries: Part[] = [
-      { id: 'text', durability: 'confirmed', body: { kind: 'text', text: 'Next step' } },
+      { id: 'text', position: 0, durability: 'confirmed', body: { kind: 'text', text: 'Next step' } },
       {
         id: 'thought',
+        position: 0,
         durability: 'confirmed',
         body: { kind: 'reasoning', text: 'Thinking', elapsed_seconds: 1, finished: true },
       },
@@ -116,10 +125,17 @@ describe('read aggregation', () => {
       }),
       {
         id: 'summary',
+        position: 0,
         durability: 'confirmed',
         body: {
           kind: 'summary',
-          progress: { kind: 'finished', text: 'Context', covered_through: 'earlier', covered_part: null, elapsed_seconds: 0 },
+          progress: {
+            kind: 'finished',
+            text: 'Context',
+            covered_through: 'earlier',
+            covered_part: null,
+            elapsed_seconds: 0,
+          },
         },
       },
     ];

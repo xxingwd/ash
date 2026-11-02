@@ -9,6 +9,14 @@ const message = (): Message => ({
   parent_id: null,
   role: 'assistant',
   kind: 'normal',
+  overview: {
+    outside: ['p'],
+    process_count: 0,
+    tool_count: 0,
+    copy: null,
+    has_output: true,
+    phase: 'working',
+  },
   queue_order: null,
   queue: null,
   reply_to: null,
@@ -20,12 +28,14 @@ const message = (): Message => ({
     started_at: '',
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
   },
-  parts: [{ id: 'p', durability: 'temporary', body: { kind: 'text', text: '中🙂' } }],
+  parts: [{ id: 'p', position: 0, durability: 'temporary', body: { kind: 'text', text: '中🙂' } }],
 });
 const publication = (operations: PartOperation[]): MessageUpdate => ({
   session_id: 's',
   message_id: 'm',
   state: null,
+  overview: null,
+  parts: [],
   operations,
 });
 describe('atomic message updates', () => {
@@ -34,6 +44,7 @@ describe('atomic message updates', () => {
     original.parts = [
       {
         id: 'p',
+        position: 0,
         durability: 'temporary',
         body: { kind: 'reasoning', text: '思考🙂', elapsed_seconds: 0, finished: false },
       },
@@ -61,6 +72,7 @@ describe('atomic message updates', () => {
     );
     expect(result.parts[0]).toEqual({
       id: 'p',
+      position: 0,
       durability: 'confirmed',
       body: { kind: 'text', text: '中🙂再见👋' },
     });
@@ -92,6 +104,7 @@ describe('atomic message updates', () => {
     original.parts = [
       {
         id: 'tool',
+        position: 0,
         durability: 'temporary',
         body: { kind: 'tool', name: 'bash', call_id: 'call', progress: { kind: 'running', preview } },
       },

@@ -199,7 +199,6 @@ function ContextBlock(props: { part: Part; expanded: Set<string> }) {
       data-part={props.part.id}
       open={expanded()}
       onOpenChange={changeExpanded}
-      forceMount
     >
       <Collapsible.Trigger class="disclosure-trigger">
         <span class="process-label">{contextLabel(update())}</span>
@@ -258,7 +257,6 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
         } else props.expanded.delete(props.part.id);
         setExpanded(open);
       }}
-      forceMount
     >
       <Collapsible.Trigger class="disclosure-trigger" aria-label={label()} disabled={!text()}>
         <span
@@ -301,34 +299,6 @@ function ThoughtBlock(props: {
       ? Math.max(props.elapsed, Math.floor(Math.max(0, now() - reading.startedAt) / 1000))
       : props.elapsed;
   let block!: HTMLDivElement;
-  let scroller!: HTMLDivElement;
-  let scrollTop = reading.top;
-  let restoreTop: number | undefined = reading.top;
-  const follow = () => {
-    if (!scroller.isConnected || !scroller.clientHeight) return;
-    if (restoreTop !== undefined) {
-      assignScroll(scroller, restoreTop);
-      scrollTop = scroller.scrollTop;
-      restoreTop = undefined;
-    }
-    if (!liveView() || !reading.following) return;
-    const selection = window.getSelection();
-    if (selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(scroller))
-      return;
-    assignScroll(scroller, scroller.scrollHeight);
-  };
-  createEffect(() => {
-    props.text;
-    liveView();
-    // Follow before paint so reopening a live thought does not flash its beginning.
-    follow();
-  });
-  onMount(() => {
-    const sizes = new ResizeObserver(follow);
-    sizes.observe(scroller);
-    if (scroller.firstElementChild) sizes.observe(scroller.firstElementChild);
-    onCleanup(() => sizes.disconnect());
-  });
   return (
     <Collapsible
       ref={block}
@@ -344,40 +314,75 @@ function ThoughtBlock(props: {
         }
         setChoice(reading.choice);
       }}
-      forceMount
     >
       <Collapsible.Trigger class="disclosure-trigger">
         <span class="process-label">Thinking</span>
         <span class="thought-time process-meta">· {formatDuration(seconds() * 1000)}</span>
       </Collapsible.Trigger>
       <Collapsible.Content hidden={!shown()}>
-        <ScrollArea
-          class="disclosure-content thought-scroll"
-          ref={scroller}
-          tabIndex={liveView() ? 0 : undefined}
-          aria-label={liveView() ? '思考内容' : undefined}
-          onScrollDragChange={(dragging) => {
-            if (dragging) reading.following = false;
-          }}
-          onScroll={() => {
-            if (!scroller.clientHeight || restoreTop !== undefined) return;
-            const top = scroller.scrollTop;
-            reading.top = top;
-            if (top !== scrollTop && !placedScroll(scroller))
-              reading.following = scroller.scrollHeight - scroller.clientHeight - top <= 24;
-            scrollTop = top;
-          }}
-          onWheel={(event) => {
-            if (!liveView()) return;
-            const upward = event.deltaY < 0;
-            const atTop = scroller.scrollTop <= 0;
-            const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
-            if ((upward && !atTop) || (!upward && !atBottom)) event.stopPropagation();
-          }}
-        >
-          <Markdown text={props.text} streaming={live()} />
-        </ScrollArea>
+        <Show when={shown()}>
+          <ThoughtContent text={props.text} live={live()} reading={reading} />
+        </Show>
       </Collapsible.Content>
     </Collapsible>
+  );
+}
+
+function ThoughtContent(props: { text: string; live: boolean; reading: ThoughtReading }) {
+  let scroller!: HTMLDivElement;
+  let scrollTop = props.reading.top;
+  let restoreTop: number | undefined = props.reading.top;
+  const follow = () => {
+    if (!scroller.isConnected || !scroller.clientHeight) return;
+    if (restoreTop !== undefined) {
+      assignScroll(scroller, restoreTop);
+      scrollTop = scroller.scrollTop;
+      restoreTop = undefined;
+    }
+    if (!props.live || !props.reading.following) return;
+    const selection = window.getSelection();
+    if (selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(scroller))
+      return;
+    assignScroll(scroller, scroller.scrollHeight);
+  };
+  createEffect(() => {
+    props.text;
+    props.live;
+    // Follow before paint so reopening a live thought does not flash its beginning.
+    follow();
+  });
+  onMount(() => {
+    const sizes = new ResizeObserver(follow);
+    sizes.observe(scroller);
+    if (scroller.firstElementChild) sizes.observe(scroller.firstElementChild);
+    onCleanup(() => sizes.disconnect());
+  });
+  return (
+    <ScrollArea
+      class="disclosure-content thought-scroll"
+      ref={scroller}
+      tabIndex={props.live ? 0 : undefined}
+      aria-label={props.live ? '思考内容' : undefined}
+      onScrollDragChange={(dragging) => {
+        if (dragging) props.reading.following = false;
+      }}
+      onScroll={() => {
+        if (!scroller.clientHeight || restoreTop !== undefined) return;
+        const top = scroller.scrollTop;
+        props.reading.top = top;
+        if (top !== scrollTop && !placedScroll(scroller))
+          props.reading.following = scroller.scrollHeight - scroller.clientHeight - top <= 24;
+        scrollTop = top;
+      }}
+      onWheel={(event) => {
+        if (!props.live) return;
+        const upward = event.deltaY < 0;
+        const atTop = scroller.scrollTop <= 0;
+        const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+        if ((upward && !atTop) || (!upward && !atBottom)) event.stopPropagation();
+      }}
+    >
+      <Markdown text={props.text} streaming={props.live} />
+    </ScrollArea>
   );
 }

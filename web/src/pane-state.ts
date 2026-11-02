@@ -1,11 +1,12 @@
 import { agentStatuses } from './agent-status';
 import { writePreference } from './preferences';
 import type { ThoughtReading } from './thought';
+import type { ProcessCursor } from './protocol';
 
 export const historyPageSize = 40;
 export const historyBatchSize = 5;
 
-export type ProcessReading = { top: number; following: boolean };
+export type ProcessReading = { top: number; following: boolean; anchor?: ProcessCursor; offset?: number };
 export type MessageReading = {
   disclosure?: { running: boolean; open: boolean };
   process?: ProcessReading;

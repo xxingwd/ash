@@ -22,7 +22,7 @@ import { inputText, inputOf, messageText } from '../state';
 import { actions } from '../actions';
 import { openCommandPalette, openProjectDialog } from '../overlays';
 import { readGroups } from '../tool-display';
-import type { Message, MessageResult, Part } from '../protocol';
+import type { Message, MessageResult, ProcessPosition } from '../protocol';
 import { shortNumber, formatTokensPerSecond, formatDuration } from '../format';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
@@ -30,7 +30,7 @@ import { MessageList, type MessageListControls } from './message-list';
 import { AshLogo } from './brand';
 import { InputPart, PartStep, Step } from './step';
 import { originLabel } from './input-detail';
-import { partitionParts, partIsActive, isCompacting } from '../message-parts';
+import { partitionParts, partIsActive } from '../message-parts';
 import { assignScroll, bindTailPause, placedScroll, preserveSelection, revealExpansion } from '../reading';
 import { createClock } from '../clock';
 import { createConversationScroll } from '../conversation-scroll';
@@ -41,6 +41,7 @@ function originOf(pane: PaneBinding) {
 }
 import { subscriptions } from '../subscriptions';
 import { errorDetails } from '../api';
+import { toast } from './feedback';
 
 export function Conversation() {
   const pane = usePane();
@@ -497,14 +498,20 @@ export function Conversation() {
     </div>
   );
 }
-function CopyStep(props: { text: string }) {
+function CopyStep(props: { text: string | (() => Promise<string>) }) {
   return (
     <Show when={props.text}>
       <IconButton
         class="step-action"
         aria-label="复制"
         tooltip="复制"
-        onClick={() => actions.copyText(props.text)}
+        onClick={async () => {
+          try {
+            await actions.copyText(typeof props.text === 'string' ? props.text : await props.text());
+          } catch (error) {
+            toast(errorDetails(error).message);
+          }
+        }}
       >
         <Icon name="copy" />
       </IconButton>
@@ -531,11 +538,7 @@ function resultLabel(result?: MessageResult): string {
   }
 }
 function phaseLabel(message: Message) {
-  const last = message.parts.findLast(
-    ({ body }) => (body.kind !== 'reasoning' && body.kind !== 'text') || !!body.text,
-  );
-  if (message.kind === 'compaction' || isCompacting(last)) return 'Compacting';
-  return last?.body.kind === 'reasoning' ? 'Thinking' : 'Working';
+  return { compacting: 'Compacting', thinking: 'Thinking', working: 'Working' }[message.overview.phase];
 }
 function MessageRow(props: { message: Message; reads: ReturnType<typeof readGroups>; latest: boolean }) {
   const pane = usePane();
@@ -563,7 +566,21 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
     return e?.kind === 'finished' ? e.result : undefined;
   };
   const text = createMemo(() => messageText(props.message));
-  const canCopy = () => !running() && !!text().trim();
+  const canCopy = () => !running() && props.message.overview.copy !== null;
+  const copyText = async () => {
+    const message = props.message;
+    if (text()) return text();
+    const cursor = message.overview.copy;
+    const session = sessionIdOf(pane.target());
+    if (!cursor || !session) throw new Error('复制目标不可用');
+    const page = await subscriptions.process(session, message.session_id, message.id, {
+      kind: 'anchor',
+      cursor,
+    });
+    const part = page.kind === 'process' && page.parts.find((part) => part.id === cursor.part_id);
+    if (!part || part.body.kind !== 'text') throw new Error('复制目标不可用');
+    return part.body.text;
+  };
   const userInput = () => {
     conversation.version();
     const anchor = props.message.reply_to?.message_id;
@@ -574,11 +591,13 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
     props.message.role === 'assistant' &&
     userInput() &&
     !running() &&
-    (!!text().trim() || props.message.parts.some((p) => p.body.kind === 'tool' || p.body.kind === 'image'));
+    props.message.overview.has_output;
   const hasActions = () => canCopy() || canRegenerate();
   const label = () => (running() ? phaseLabel(props.message) : resultLabel(result()));
-  const groups = createMemo(() => partitionParts(props.message.parts, running(), props.reads));
-  const canToggle = () => groups().process.length > 0;
+  const groups = createMemo(() =>
+    partitionParts(props.message.parts, props.message.overview.outside, props.reads),
+  );
+  const canToggle = () => props.message.overview.process_count > 0;
   const reading = pane.reading();
   const remembered = reading.messages.get(props.message.id);
   const messageReading: MessageReading = remembered ?? {
@@ -654,7 +673,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
     });
   });
   const ids = createMemo(() => props.message.parts.map((p) => p.id));
-  const toolCount = createMemo(() => props.message.parts.filter((part) => part.body.kind === 'tool').length);
+  const toolCount = () => props.message.overview.tool_count;
   return (
     <div
       class="conversation-entry"
@@ -710,7 +729,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
             <Show when={hasActions()}>
               <div class="message-actions">
                 <Show when={canCopy()}>
-                  <CopyStep text={text()} />
+                  <CopyStep text={copyText} />
                 </Show>
                 <Show when={canRegenerate()}>
                   <IconButton
@@ -849,10 +868,104 @@ function Transcript(props: {
   groups: ReturnType<typeof partitionParts>;
 }) {
   const pane = usePane();
+  const demand = facts.reader();
+  onCleanup(demand.release);
+  createEffect(() => {
+    const session = sessionIdOf(pane.target());
+    if (!session) return;
+    if (props.open) demand.process(session, props.message.id);
+    else demand.use(session, []);
+  });
+  const pages = createMemo(() => {
+    conversation.version();
+    return facts.processPages(props.message.id);
+  });
+  const target = createMemo(
+    () => ({
+      session: sessionIdOf(pane.target()),
+      message: props.message.id,
+      owner: props.message.session_id,
+      observation: subscriptions.identity(sessionIdOf(pane.target()) ?? ''),
+      open: props.open,
+      streaming: props.streaming,
+    }),
+    undefined,
+    {
+      equals: (a, b) =>
+        a.session === b.session &&
+        a.message === b.message &&
+        a.owner === b.owner &&
+        a.observation === b.observation &&
+        a.open === b.open &&
+        a.streaming === b.streaming,
+    },
+  );
+  const loading = createMemo(() => ({ ...target(), pending: createSignal(false), error: createSignal('') }));
+  const load = async (position: ProcessPosition) => {
+    const state = loading();
+    if (!state.session || !state.observation || state.pending[0]()) return;
+    state.pending[1](true);
+    state.error[1]('');
+    try {
+      await subscriptions.process(state.session, state.owner, state.message, position);
+      if (loading() === state) conversation.publish();
+    } catch (error) {
+      state.error[1](errorDetails(error).message);
+    } finally {
+      state.pending[1](false);
+    }
+  };
+  const restorePosition = (): ProcessPosition => {
+    const reading = props.reading.process;
+    return reading?.anchor && !reading.following
+      ? { kind: 'anchor', cursor: reading.anchor }
+      : { kind: 'latest' };
+  };
+  createEffect(() => {
+    const state = loading();
+    if (!state.open || !state.observation) return;
+    const cached = untrack(pages);
+    if (!state.streaming && cached.length) return;
+    void untrack(() => load(restorePosition()));
+  });
+  const before = () => pages()[0]?.range.before;
+  const earlier = () => {
+    const cursor = before();
+    if (cursor) void load({ kind: 'before', cursor });
+  };
+  const paging = children(() => (
+    <Show when={props.open}>
+      <div class="process-paging">
+        <Show
+          when={loading().error[0]()}
+          fallback={
+            <Show
+              when={loading().pending[0]()}
+              fallback={
+                <Show when={before()}>
+                  <Button class="text-button" onClick={earlier}>
+                    更早的步骤
+                  </Button>
+                </Show>
+              }
+            >
+              <span role="status">正在加载过程…</span>
+            </Show>
+          }
+        >
+          {(error) => (
+            <Button class="text-button" onClick={() => (before() ? earlier() : void load(restorePosition()))}>
+              {error()} · 重试
+            </Button>
+          )}
+        </Show>
+      </div>
+    </Show>
+  ));
   // Parts own their components; changing process groups only moves their existing nodes.
   const byId = createMemo(() => new Map(props.message.parts.map((part) => [part.id, part])));
   const parts = mapArray(
-    () => [...byId().keys()],
+    () => [...props.groups.outside, ...(props.open ? props.groups.process : [])],
     (id) => {
       const part = () => byId().get(id);
       const content = children(() => (
@@ -885,19 +998,55 @@ function Transcript(props: {
       const nodesFor = (ids: readonly string[]) => ids.flatMap((id) => stepElements(content().get(id)));
       const nodes = nodesFor(props.groups.process);
       const ordered: Node[] = [];
-      if (nodes.length) {
+      if (props.open && props.message.overview.process_count > 0) {
         process ??= createProcessHost(
           props.reading.process,
-          (position) => (props.reading.process = position),
+          (position) => {
+            const host = process?.element;
+            const rect = host?.getBoundingClientRect();
+            const node =
+              rect &&
+              [...host!.querySelectorAll<HTMLElement>('[data-part]')].findLast(
+                (node) =>
+                  node.getBoundingClientRect().top < rect.bottom &&
+                  node.getBoundingClientRect().bottom > rect.top,
+              );
+            const part = node?.dataset.part;
+            props.reading.process = {
+              ...position,
+              ...(part && rect
+                ? {
+                    anchor: {
+                      session_id: props.message.session_id,
+                      message_id: props.message.id,
+                      part_id: part,
+                      confirmed_through: props.message.overview.copy?.confirmed_through ?? null,
+                    },
+                    offset: node!.getBoundingClientRect().top - rect.top,
+                  }
+                : {}),
+            };
+          },
+          () => {
+            if (before() && !loading().pending[0]() && !loading().error[0]()) earlier();
+          },
         );
         if (!process.root.isConnected) host.append(process.root);
-        place(process.element, nodes);
+        const element = process.element;
+        const rect = element.getBoundingClientRect();
+        const anchor = [...element.querySelectorAll<HTMLElement>('.conversation-step')].find(
+          (node) => node.getBoundingClientRect().bottom > rect.top,
+        );
+        const top = anchor?.getBoundingClientRect().top;
+        place(element, [...stepElements(paging), ...nodes]);
+        if (anchor?.isConnected && top !== undefined && !process.following())
+          assignScroll(element, element.scrollTop + anchor.getBoundingClientRect().top - top);
         process.sync(props.open, props.streaming);
         ordered.push(process.root);
       }
       ordered.push(...nodesFor(props.groups.outside));
       place(host, ordered);
-      if (nodes.length) process?.settle();
+      if (props.open && props.message.overview.process_count > 0) process?.settle();
       else {
         process?.dispose();
         process = undefined;
@@ -928,7 +1077,11 @@ function place(parent: HTMLElement, nodes: Node[]) {
   }
 }
 type ProcessHost = ReturnType<typeof createProcessHost>;
-function createProcessHost(saved: ProcessReading | undefined, remember: (position: ProcessReading) => void) {
+function createProcessHost(
+  saved: ProcessReading | undefined,
+  remember: (position: ProcessReading) => void,
+  loadEarlier: () => void,
+) {
   const root = document.createElement('div');
   root.className = 'process-frame';
   let element!: HTMLDivElement;
@@ -1027,6 +1180,7 @@ function createProcessHost(saved: ProcessReading | undefined, remember: (positio
       stick = element.scrollHeight - element.clientHeight - top <= 24;
     scrollTop = top;
     remember({ top, following: stick });
+    if (!stick && top <= Math.min(180, element.clientHeight / 2)) loadEarlier();
   };
   // The window cannot scroll until it is inserted. Apply the pending position before paint.
   const settle = () => {
@@ -1051,6 +1205,7 @@ function createProcessHost(saved: ProcessReading | undefined, remember: (positio
   return {
     root,
     element,
+    following: () => stick,
     sync(open: boolean, streaming: boolean) {
       const opening = open && !wasOpen;
       if (!open) anchor = undefined;

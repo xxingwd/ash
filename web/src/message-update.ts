@@ -11,6 +11,7 @@ export function updateMessage(message: Message, update: MessageUpdate): Message 
     return part;
   };
   for (const operation of update.operations) {
+    if ('part_id' in operation && !parts.has(operation.part_id)) continue;
     switch (operation.kind) {
       case 'insert':
         if (parts.has(operation.part.id) || operation.part.durability !== 'temporary')
@@ -83,6 +84,7 @@ export function updateMessage(message: Message, update: MessageUpdate): Message 
       }
       case 'confirm':
         for (const id of operation.part_ids) {
+          if (!parts.has(id)) continue;
           const part = mutable(id);
           if (part.body.kind === 'tool' && part.body.progress.kind !== 'finished')
             throw new Error('工具尚未完成');
@@ -91,11 +93,16 @@ export function updateMessage(message: Message, update: MessageUpdate): Message 
         break;
       case 'remove':
         for (const id of operation.part_ids) {
+          if (!parts.has(id)) continue;
           mutable(id);
           parts.delete(id);
         }
         break;
     }
+  }
+  for (const part of update.parts) {
+    const old = parts.get(part.id);
+    parts.set(part.id, old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part);
   }
   const state = update.state;
   if (state && state.role !== message.role) throw new Error('消息类型不符');
@@ -109,6 +116,7 @@ export function updateMessage(message: Message, update: MessageUpdate): Message 
   return {
     ...message,
     ...(state ?? {}),
-    parts: [...parts.values()],
+    overview: update.overview ?? message.overview,
+    parts: [...parts.values()].sort((a, b) => a.position - b.position),
   };
 }

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(crate) struct ActiveParts {
     pub parts: Vec<Part>,
+    pub start_position: u64,
     states: HashMap<PartId, PartState>,
     pending: Vec<PartOperation>,
     pub bytes: usize,
@@ -19,8 +20,28 @@ struct PartState {
     bytes: usize,
 }
 impl ActiveParts {
+    pub fn is_active(&self, part: &Part) -> bool {
+        match &part.body {
+            PartBody::Reasoning { .. } => {
+                !self.states.get(&part.id).is_some_and(|state| state.ended)
+            }
+            PartBody::Tool { progress, .. } => !matches!(progress, ToolProgress::Finished { .. }),
+            PartBody::Summary { progress } => {
+                matches!(progress, ash_core::SummaryProgress::Running { .. })
+            }
+            _ => false,
+        }
+    }
     pub fn view(&self, part: &Part) -> Option<PartView> {
-        let mut view = PartView::new(part, PartDurability::Temporary)?;
+        let position = self
+            .parts
+            .iter()
+            .position(|candidate| candidate.id == part.id)?;
+        let mut view = PartView::new(
+            part,
+            PartDurability::Temporary,
+            self.start_position + position as u64,
+        )?;
         if let crate::PartContent::Reasoning { finished, .. } = &mut view.body {
             *finished = self.states.get(&part.id).is_some_and(|state| state.ended);
         }
@@ -109,7 +130,8 @@ impl ActiveParts {
     pub fn put(&mut self, part: Part, observed: bool) -> Result<(), AshError> {
         self.validate(&part)?;
         let index = self.parts.iter().position(|old| old.id == part.id);
-        let public = PartView::new(&part, PartDurability::Temporary);
+        let position = self.start_position + index.unwrap_or(self.parts.len()) as u64;
+        let public = PartView::new(&part, PartDurability::Temporary, position);
         let size = public
             .as_ref()
             .map(|public| {
@@ -297,7 +319,23 @@ impl ActiveParts {
         std::mem::take(&mut self.pending)
     }
     pub fn discard_confirmed(&mut self) {
+        self.start_position += self.parts.len() as u64;
         self.reset();
+    }
+    pub fn metadata(&self) -> impl Iterator<Item = crate::PartMetadata> + '_ {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter_map(|(position, part)| {
+                self.states
+                    .get(&part.id)
+                    .filter(|state| state.bytes > 0)
+                    .map(|state| crate::PartMetadata {
+                        id: part.id,
+                        position: self.start_position + position as u64,
+                        bytes: state.bytes,
+                    })
+            })
     }
     fn reset(&mut self) {
         self.parts.clear();

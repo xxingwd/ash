@@ -391,6 +391,7 @@ parameters! {
     QueuePage {subscription_id:String,request_id:String,branch_id:BranchId,after:Option<String>}
     CommunicationPage {subscription_id:String,request_id:String,before:Option<MessageId>}
     MessagePage {subscription_id:String,request_id:String,session_id:SessionId,message_id:MessageId}
+    ProcessPage {subscription_id:String,request_id:String,session_id:SessionId,message_id:MessageId,position:dto::ProcessPosition}
     ReleaseRange {subscription_id:String,range_id:String}
     CancelRead {subscription_id:String,request_id:String}
     CopySession {source_session_id:SessionId,session_id:SessionId}
@@ -730,6 +731,22 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 revision(&p.subscription_id)?,
                 p.request_id,
                 ash_app::ReadRequest::Communications { before: p.before },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/process" => {
+            let p: ProcessPage = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::Process {
+                    session_id: p.session_id,
+                    message_id: p.message_id,
+                    position: p.position.into(),
+                },
             )
             .await
             .map_err(business)?;

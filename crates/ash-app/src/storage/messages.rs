@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub(super) const SCHEMA: &str = include_str!("messages.sql");
+mod overview;
+mod process;
+pub(super) use process::process_page;
 
 // Only headers are walked. Payloads (especially images) are loaded in a second batch.
 const PATH: &str = r#"
@@ -312,51 +315,49 @@ pub(super) fn confirmed_text(
 fn public_messages(
     c: &Connection,
     headers: Vec<Message>,
+    mut prepared: HashMap<MessageId, overview::PreparedOverview>,
 ) -> Result<Vec<std::sync::Arc<crate::MessageView>>> {
-    let ids = encode(&headers.iter().map(|message| message.id).collect::<Vec<_>>())?;
+    overview::finish(c, &headers, &mut prepared)?;
+    let ids = encode(
+        &headers
+            .iter()
+            .flat_map(|message| prepared[&message.id].overview.outside.iter())
+            .collect::<Vec<_>>(),
+    )?;
     let mut parts: HashMap<MessageId, Vec<crate::PartView>> = HashMap::new();
     for (message_id, part) in query(c,
-        "SELECT p.id,p.message_id,p.payload FROM json_each(?1) ids JOIN message_parts p ON p.message_id=ids.value WHERE p.kind!='context_baseline' ORDER BY p.message_id,p.position",
+        "SELECT p.id,p.message_id,p.position,p.payload FROM json_each(?1) ids JOIN message_parts p ON p.id=ids.value ORDER BY p.message_id,p.position",
         [&ids], |row| Ok((id::<MessageId>(row,"message_id")?, crate::PartView {
-            id: id(row,"id")?, durability: crate::PartDurability::Confirmed,
+            id: id(row,"id")?, position: natural(row,"position")?, durability: crate::PartDurability::Confirmed,
             body: decode(row.get("payload")?)?,
         })))? {
         parts.entry(message_id).or_default().push(part);
     }
-    Ok(headers
+    headers
         .iter()
         .map(|message| {
-            std::sync::Arc::new(crate::MessageView::with_parts(
+            Ok(std::sync::Arc::new(crate::MessageView::with_parts(
                 message,
                 parts.remove(&message.id).unwrap_or_default(),
-            ))
+                prepared
+                    .remove(&message.id)
+                    .ok_or(AppError::NotFound)?
+                    .overview,
+            )))
         })
-        .collect())
+        .collect()
 }
 
-fn public_size(c: &Connection, message: MessageId) -> Result<usize> {
-    c.query_row(
-        "SELECT public_bytes FROM messages WHERE id=?1",
-        [message.to_string()],
-        |row| natural(row, "public_bytes").map(|size| size as usize),
-    )
-    .map_err(db)
-}
-
-fn page_count(c: &Connection, headers: &[Message], limit: usize) -> Result<usize> {
-    let ids = encode(&headers.iter().map(|message| message.id).collect::<Vec<_>>())?;
-    let sizes: HashMap<MessageId, usize> = query(
-        c,
-        "SELECT id,public_bytes FROM messages WHERE id IN (SELECT value FROM json_each(?1))",
-        [&ids],
-        |row| Ok((id(row, "id")?, natural(row, "public_bytes")? as usize)),
-    )?
-    .into_iter()
-    .collect();
+fn page_count(
+    c: &Connection,
+    headers: &[Message],
+    limit: usize,
+) -> Result<(usize, HashMap<MessageId, overview::PreparedOverview>)> {
+    let prepared = overview::prepare(c, &headers[..headers.len().min(limit)])?;
     let mut bytes = 0usize;
     let mut count = 0;
     for message in headers.iter().take(limit) {
-        let size = sizes[&message.id];
+        let size = prepared[&message.id].bytes;
         if count == 0 && size > crate::MESSAGE_BYTES {
             return Err(AppError::MessageTooLarge {
                 message_id: message.id,
@@ -369,7 +370,7 @@ fn page_count(c: &Connection, headers: &[Message], limit: usize) -> Result<usize
         bytes += size;
         count += 1;
     }
-    Ok(count)
+    Ok((count, prepared))
 }
 
 pub(super) fn public_message(
@@ -381,10 +382,11 @@ pub(super) fn public_message(
     if message.session_id != session {
         return Err(AppError::Forbidden.into());
     }
-    if public_size(c, message_id)? > crate::MESSAGE_BYTES {
+    let prepared = overview::prepare(c, std::slice::from_ref(&message))?;
+    if prepared[&message_id].bytes > crate::MESSAGE_BYTES {
         return Err(AppError::MessageTooLarge { message_id }.into());
     }
-    public_messages(c, vec![message])?
+    public_messages(c, vec![message], prepared)?
         .pop()
         .ok_or_else(|| AppError::NotFound.into())
 }
@@ -441,7 +443,7 @@ pub(super) fn history_page(
     } else {
         Vec::new()
     };
-    let count = page_count(c, &headers, limit.get())?;
+    let (count, prepared) = page_count(c, &headers, limit.get())?;
     let more = headers.len() > count;
     headers.truncate(count);
     if !forward {
@@ -473,7 +475,7 @@ pub(super) fn history_page(
         path_head: head,
         before,
         after,
-        messages: public_messages(c, headers)?,
+        messages: public_messages(c, headers, prepared)?,
     })
 }
 
@@ -567,7 +569,7 @@ pub(super) fn queue_page(
     }
     let mut headers = query(c,"SELECT * FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND queue_order>?2 ORDER BY queue_order LIMIT ?3",
         params![branch_id.to_string(),integer(after.map_or(0,|order|order.0))?,crate::HISTORY_LIMIT as u32 + 1],message_row)?;
-    let count = page_count(c, &headers, crate::HISTORY_LIMIT)?;
+    let (count, prepared) = page_count(c, &headers, crate::HISTORY_LIMIT)?;
     let more = headers.len() > count;
     headers.truncate(count);
     let next = if more {
@@ -578,7 +580,7 @@ pub(super) fn queue_page(
     Ok(crate::QueuePage {
         branch_id,
         after,
-        messages: public_messages(c, headers)?,
+        messages: public_messages(c, headers, prepared)?,
         next,
     })
 }

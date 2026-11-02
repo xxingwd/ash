@@ -172,7 +172,8 @@ mod tests {
             session_id: SessionId::new(),
             message_id: MessageId::new(),
             state: None,
-
+            overview: None,
+            parts: vec![],
             operations: vec![
                 PartOperation::Append {
                     part_id: part.id,

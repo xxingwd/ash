@@ -1,7 +1,7 @@
 use crate::{
     context,
     domain::{BranchAction, BranchPreparation},
-    observation::{Observed, Watcher},
+    observation::{Observed, ReadRange, Watcher},
     storage::{self, Result, Store},
     AppConfig, BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session,
     SessionView, Snapshot,
@@ -437,7 +437,6 @@ pub(crate) struct ActiveExecution {
     pub reservations: HashMap<MessageId, Reservation>,
     receiving: Receiving,
     staged: Option<Arc<[Part]>>,
-    public_bytes: usize,
 }
 impl ActiveExecution {
     fn part(&self, id: PartId) -> Option<(&Part, crate::PartDurability)> {
@@ -1567,7 +1566,6 @@ impl Runtime {
                 reservations: HashMap::new(),
                 receiving: Receiving::Open,
                 staged: None,
-                public_bytes: 1024,
             },
         );
     }
@@ -1717,26 +1715,6 @@ impl Runtime {
                 changed.then_some(active.session.id)
             }
         };
-        if let Some(active) = self
-            .active
-            .values()
-            .find(|active| active.message.id == message_id)
-        {
-            if active
-                .public_bytes
-                .saturating_add(active.temporary_parts.bytes)
-                > crate::MESSAGE_BYTES
-            {
-                self.watchers.retain(|_, watcher| {
-                    if watcher.active.contains(&message_id) {
-                        watcher.close(AppError::MessageTooLarge { message_id });
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-        }
         if self
             .active
             .values()
@@ -1834,9 +1812,6 @@ impl Runtime {
                         .reservations
                         .retain(|_, reservation| !part_ids.contains(&reservation.part_id));
                     active.message = candidate;
-                    active.public_bytes = active
-                        .public_bytes
-                        .saturating_add(active.temporary_parts.bytes);
                     active.temporary_parts.discard_confirmed();
                     active.live_usage = request.usage;
                 }
@@ -1854,7 +1829,8 @@ impl Runtime {
                                 .active
                                 .get(&session.id)
                                 .map(|active| active.message.state.clone()),
-
+                            overview: self.active.get(&session.id).map(Self::active_overview),
+                            parts: Vec::new(),
                             operations: vec![crate::PartOperation::Confirm { part_ids: visible }],
                         },
                     },
@@ -1922,13 +1898,15 @@ impl Runtime {
         }
         self.dirty_messages.remove(&message.id);
         active.temporary_parts.clear(true);
+        let visible = crate::MessageView::new(&message);
         self.publish(
             Change::MessageUpdate {
                 update: crate::MessageUpdate {
                     session_id: id,
                     message_id: message.id,
                     state: Some(message.state.clone()),
-
+                    overview: Some(visible.overview),
+                    parts: visible.parts,
                     operations: active.temporary_parts.drain(),
                 },
             },
@@ -1956,17 +1934,26 @@ impl Runtime {
         }
     }
     fn active_view(active: &ActiveExecution) -> Result<Arc<crate::MessageView>> {
-        if active
-            .public_bytes
-            .saturating_add(active.temporary_parts.bytes)
-            > crate::MESSAGE_BYTES
-        {
-            return Err(AppError::MessageTooLarge {
-                message_id: active.message.id,
-            }
-            .into());
-        }
-        let mut message = crate::MessageView::new(&active.message);
+        let overview = Self::active_overview(active);
+        let parts = active
+            .message
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| overview.outside.contains(&part.id))
+            .filter_map(|(position, part)| {
+                crate::PartView::new(part, crate::PartDurability::Confirmed, position as u64)
+            })
+            .chain(
+                active
+                    .temporary_parts
+                    .parts
+                    .iter()
+                    .filter(|part| overview.outside.contains(&part.id))
+                    .filter_map(|part| active.temporary_parts.view(part)),
+            )
+            .collect();
+        let mut message = crate::MessageView::with_parts(&active.message, parts, overview);
         match &mut message.state {
             MessageState::Assistant {
                 execution: MessageExecution::Running { usage, .. },
@@ -1976,14 +1963,35 @@ impl Runtime {
             } => *usage = active.live_usage,
             _ => {}
         }
-        message.parts.extend(
+        let mut bytes = ash_core::ByteCount(0);
+        serde_json::to_writer(&mut bytes, &message)
+            .map_err(|error| AshError::Storage(error.to_string()))?;
+        if bytes.0 > crate::MESSAGE_BYTES {
+            return Err(AppError::MessageTooLarge {
+                message_id: active.message.id,
+            }
+            .into());
+        }
+        Ok(Arc::new(message))
+    }
+    fn active_overview(active: &ActiveExecution) -> crate::MessageOverview {
+        crate::MessageOverview::from_parts(
+            &active.message,
+            active.message.parts.iter().map(|part| (part, false)).chain(
+                active
+                    .temporary_parts
+                    .parts
+                    .iter()
+                    .map(|part| (part, active.temporary_parts.is_active(part))),
+            ),
             active
-                .temporary_parts
+                .message
                 .parts
                 .iter()
-                .filter_map(|part| active.temporary_parts.view(part)),
-        );
-        Ok(Arc::new(message))
+                .rev()
+                .find(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                .map(|part| part.id),
+        )
     }
     fn flush_messages(&mut self) {
         self.next_message_update = None;
@@ -2008,7 +2016,8 @@ impl Runtime {
                             session_id: active.session.id,
                             message_id: id,
                             state: Some(state),
-
+                            overview: Some(Self::active_overview(active)),
+                            parts: Vec::new(),
                             operations: active.temporary_parts.drain(),
                         },
                         active.session.clone(),
@@ -2054,6 +2063,13 @@ impl Runtime {
             }
         }
         let change = Arc::new(change);
+        let source = match change.as_ref() {
+            Change::MessageUpdate { update } => self
+                .active
+                .values()
+                .find(|active| active.message.id == update.message_id),
+            _ => None,
+        };
         self.watchers.retain(|_, watcher| {
             if watcher.sender.is_closed() {
                 return false;
@@ -2078,11 +2094,13 @@ impl Runtime {
                     watcher.active.insert(message.id);
                 }
                 for registration in &registrations {
-                    watcher
-                        .ranges
-                        .entry(*registration)
-                        .or_default()
-                        .insert(range_id.clone(), HashSet::from([message.id]));
+                    watcher.ranges.entry(*registration).or_default().insert(
+                        range_id.clone(),
+                        ReadRange::Messages(HashSet::from([message.id])),
+                    );
+                }
+                if !registrations.is_empty() {
+                    watcher.remember_message(message);
                 }
             }
             if let Change::MessageUpdate { update } = change.as_ref() {
@@ -2099,11 +2117,44 @@ impl Runtime {
                     watcher.active.remove(&update.message_id);
                 }
             }
+            let publication = if registrations.is_empty() {
+                change.clone()
+            } else if let Change::MessageUpdate { update } = change.as_ref() {
+                Arc::new(Change::MessageUpdate {
+                    update: watcher.project_update(update, |id| {
+                        source.and_then(|active| {
+                            active
+                                .temporary_parts
+                                .parts
+                                .iter()
+                                .find(|part| part.id == id)
+                                .and_then(|part| active.temporary_parts.view(part))
+                                .or_else(|| {
+                                    active
+                                        .message
+                                        .parts
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, part)| part.id == id)
+                                        .and_then(|(position, part)| {
+                                            crate::PartView::new(
+                                                part,
+                                                crate::PartDurability::Confirmed,
+                                                position as u64,
+                                            )
+                                        })
+                                })
+                        })
+                    }),
+                })
+            } else {
+                change.clone()
+            };
             registrations.is_empty()
                 || watcher
                     .send(Observed::Change {
                         registrations,
-                        change: change.clone(),
+                        change: publication,
                         budget: None,
                     })
                     .is_ok()
@@ -2116,7 +2167,8 @@ impl Runtime {
                     session_id: message.session_id,
                     message_id: message.id,
                     state: Some(message.state.clone()),
-
+                    overview: None,
+                    parts: Vec::new(),
                     operations: Vec::new(),
                 },
             },
@@ -2185,7 +2237,7 @@ impl Runtime {
         if let Some(range) = &snapshot.history {
             ranges.insert(
                 range.range_id.clone(),
-                range.message_ids.iter().copied().collect(),
+                ReadRange::Messages(range.message_ids.iter().copied().collect()),
             );
         }
         let extra = snapshot
@@ -2200,9 +2252,12 @@ impl Runtime {
             .map(|message| message.id)
             .collect();
         if let Some(range_id) = &snapshot.queue_range_id {
-            ranges.insert(range_id.clone(), extra);
+            ranges.insert(range_id.clone(), ReadRange::Messages(extra));
         }
         watcher.ranges.insert(registration, ranges);
+        for message in &snapshot.messages {
+            watcher.remember_message(message);
+        }
         watcher.active.extend(
             snapshot
                 .messages
@@ -2279,6 +2334,45 @@ impl Runtime {
         }
         self.flush_messages();
         let result = match request {
+            crate::ReadRequest::Process {
+                session_id,
+                message_id,
+                position,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => {
+                    let active = self
+                        .active
+                        .get(&session_id)
+                        .filter(|active| active.message.id == message_id);
+                    let temporary = active
+                        .map(|active| active.temporary_parts.metadata().collect())
+                        .unwrap_or_default();
+                    self.store
+                        .process_page(session_id, message_id, position, temporary)
+                        .await
+                        .map(|mut page| {
+                            if let Some(active) = active {
+                                page.parts.extend(
+                                    active
+                                        .temporary_parts
+                                        .parts
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(index, _)| {
+                                            let position = active.temporary_parts.start_position
+                                                + *index as u64;
+                                            position >= page.range.start
+                                                && position < page.range.end
+                                        })
+                                        .filter_map(|(_, part)| active.temporary_parts.view(part)),
+                                );
+                            }
+                            crate::ReadPage::Process { page }
+                        })
+                }
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
             crate::ReadRequest::History {
                 branch_id,
                 position,
@@ -2347,26 +2441,49 @@ impl Runtime {
                 message: error.to_string(),
             },
         });
-        let (range_id, ids) = match &page {
+        let (range_id, range) = match &page {
+            crate::ReadPage::Process { page } => (
+                Some(page.range.range_id.clone()),
+                ReadRange::Process(page.range.clone()),
+            ),
             crate::ReadPage::History { range, messages } => (
                 Some(range.range_id.clone()),
-                messages.iter().map(|message| message.id).collect(),
+                ReadRange::Messages(messages.iter().map(|message| message.id).collect()),
             ),
             crate::ReadPage::Queue { range_id, page } => (
                 Some(range_id.clone()),
-                page.messages.iter().map(|message| message.id).collect(),
+                ReadRange::Messages(page.messages.iter().map(|message| message.id).collect()),
             ),
-            crate::ReadPage::Message { range_id, message } => {
-                (Some(range_id.clone()), HashSet::from([message.id]))
-            }
-            _ => (None, HashSet::new()),
+            crate::ReadPage::Message { range_id, message } => (
+                Some(range_id.clone()),
+                ReadRange::Messages(HashSet::from([message.id])),
+            ),
+            _ => (None, ReadRange::Messages(HashSet::new())),
         };
-        let active_ids = ids
-            .iter()
-            .filter(|id| self.active.values().any(|active| active.message.id == **id))
-            .copied()
+        let active_ids = self
+            .active
+            .values()
+            .map(|active| active.message.id)
+            .filter(|id| range.contains(id))
             .collect::<Vec<_>>();
         let watcher = self.watchers.get_mut(&observer).ok_or(AppError::NotFound)?;
+        match &page {
+            crate::ReadPage::Process { page } => {
+                watcher.remember_parts(page.range.message_id, &page.parts)
+            }
+            crate::ReadPage::History { messages, .. } => {
+                for message in messages {
+                    watcher.remember_message(message);
+                }
+            }
+            crate::ReadPage::Queue { page, .. } => {
+                for message in &page.messages {
+                    watcher.remember_message(message);
+                }
+            }
+            crate::ReadPage::Message { message, .. } => watcher.remember_message(message),
+            crate::ReadPage::Communications { .. } | crate::ReadPage::Error { .. } => {}
+        }
         watcher.send(Observed::Page {
             registration,
             request_id,
@@ -2379,7 +2496,7 @@ impl Runtime {
                 .ranges
                 .entry(registration)
                 .or_default()
-                .insert(range_id, ids);
+                .insert(range_id, range);
         }
         Ok(())
     }
@@ -2983,7 +3100,6 @@ mod step_tests {
                 reservations: Default::default(),
                 receiving: Receiving::Open,
                 staged: None,
-                public_bytes: 1024,
             },
         );
         runtime.scheduler.enable(root);

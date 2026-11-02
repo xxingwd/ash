@@ -101,9 +101,10 @@ export async function mockRpc(page, handler) {
   const inputs = new Map();
   sockets.calls = [];
   const baselines = [];
-  const messageView = (message) => ({
-    ...message,
-    parts: message.parts.map((part) => {
+  const processes = new Map();
+  const messageView = (message) => {
+    if (message.overview) return message;
+    const parts = message.parts.map((part, position) => {
       const durability =
         part.durability ?? (message.execution?.kind === 'running' ? 'temporary' : 'confirmed');
       const { body } = part;
@@ -123,9 +124,52 @@ export async function mockRpc(page, handler) {
         if (details?.result)
           results.set(key, { kind: 'available', part_id: part.id, durability, content: details.result });
       }
-      return { ...part, durability };
-    }),
-  });
+      return { ...part, position, durability };
+    });
+    const last = parts.at(-1);
+    const outside = parts.filter(
+      (part) =>
+        message.role === 'user' ||
+        (part.id === last?.id && part.body.kind === 'text') ||
+        (part.body.kind === 'summary' &&
+          ['running', 'failed', 'cancelled'].includes(part.body.progress.kind)) ||
+        (message.execution?.kind === 'running' &&
+          ((part.body.kind === 'reasoning' && !part.body.finished) ||
+            (part.body.kind === 'tool' && part.body.progress.kind !== 'finished'))),
+    );
+    const confirmed = parts.findLast((part) => part.durability === 'confirmed')?.id ?? null;
+    const lastText = parts.findLast((part) => part.body.kind === 'text');
+    const copy = lastText?.body.text.trim()
+      ? {
+          session_id: message.session_id,
+          message_id: message.id,
+          part_id: lastText.id,
+          confirmed_through: confirmed,
+        }
+      : null;
+    const tools = parts.filter((part) => part.body.kind === 'tool').length;
+    const phase = parts.findLast(
+      (part) =>
+        !['context', 'received'].includes(part.body.kind) &&
+        (!['text', 'reasoning'].includes(part.body.kind) || part.body.text),
+    );
+    const overview = {
+      outside: outside.map((part) => part.id),
+      process_count: parts.length - outside.length,
+      tool_count: tools,
+      copy,
+      has_output: copy !== null || tools > 0 || parts.some((part) => part.body.kind === 'image'),
+      phase:
+        message.kind === 'compaction' ||
+        (phase?.body.kind === 'summary' && phase.body.progress.kind === 'running')
+          ? 'compacting'
+          : phase?.body.kind === 'reasoning'
+            ? 'thinking'
+            : 'working',
+    };
+    processes.set(`${message.session_id}/${message.id}`, { parts, confirmed });
+    return { ...message, parts: outside, overview };
+  };
   sockets.messageView = messageView;
 
   let snapshotSerial = 0;
@@ -211,6 +255,71 @@ export async function mockRpc(page, handler) {
               : call.method === 'session/toolInput'
                 ? inputs
                 : undefined;
+          if (call.method === 'session/process') {
+            const { session_id, message_id, position, subscription_id, request_id } = call.params;
+            const execution = processes.get(`${session_id}/${message_id}`);
+            if (!execution) throw new Error('process fixture not found');
+            const { parts, confirmed } = execution;
+            const anchor =
+              position.kind === 'latest'
+                ? parts.length
+                : parts.findIndex((part) => part.id === position.cursor.part_id);
+            if (
+              anchor < 0 ||
+              (position.cursor &&
+                (position.cursor.session_id !== session_id || position.cursor.message_id !== message_id))
+            )
+              throw new Error('invalid process cursor');
+            const forward = position.kind === 'after';
+            const candidates = forward
+              ? parts.slice(anchor + 1)
+              : parts
+                  .slice(
+                    0,
+                    position.kind === 'latest' ? parts.length : anchor + (position.kind === 'anchor' ? 1 : 0),
+                  )
+                  .reverse();
+            const selected = [];
+            let bytes = 0;
+            for (const part of candidates) {
+              const size = Buffer.byteLength(JSON.stringify(part));
+              if (selected.length && (selected.length >= 50 || bytes + size > 256 * 1024)) break;
+              if (size > 8 * 1024 * 1024)
+                throw Object.assign(new Error('process part too large'), { kind: 'MessageTooLarge' });
+              selected.push(part);
+              bytes += size;
+            }
+            if (!forward) selected.reverse();
+            const cursor = (part) => ({
+              session_id,
+              message_id,
+              part_id: part.id,
+              confirmed_through: confirmed,
+            });
+            const first = selected[0],
+              last = selected.at(-1);
+            const range = {
+              range_id: `fixture-process-${++snapshotSerial}`,
+              session_id,
+              message_id,
+              start: first?.position ?? parts.length,
+              end: last ? last.position + 1 : parts.length,
+              before: first && first.position > 0 ? cursor(first) : null,
+              after: last && last.position < parts.length - 1 ? cursor(last) : null,
+            };
+            socket.send(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'page',
+                params: {
+                  subscription_id,
+                  request_id,
+                  page: { kind: 'process', range, parts: selected },
+                },
+              }),
+            );
+            return { jsonrpc: '2.0', id: call.id, result: null };
+          }
           let result = source?.get(
             `${call.params.session_id}/${call.params.message_id}/${call.params.part_id}`,
           );

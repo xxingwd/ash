@@ -541,7 +541,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
                         steps.push(view.current_step.clone());
                     }
                     Change::MessageUpdate { update }
-                        if update.operations.iter().any(|op| match op { crate::PartOperation::Insert { part } => matches!(&part.body,crate::PartContent::Text { text } if text==expected),crate::PartOperation::Append { text,.. }=>text==delta,_=>false }) => {
+                        if update.parts.iter().any(|part| matches!(&part.body,crate::PartContent::Text { text } if text==expected)) || update.operations.iter().any(|op| match op { crate::PartOperation::Insert { part } => matches!(&part.body,crate::PartContent::Text { text } if text==expected),crate::PartOperation::Append { text,.. }=>text==delta,_=>false }) => {
                             assert_eq!(registrations, vec![2]);
                             break;
                         }
@@ -1572,11 +1572,12 @@ async fn manual_compaction_of_one_exchange_covers_the_answer_and_survives_reopen
     let history = app.read_session(id).await.unwrap();
     let summary = history.messages.last().unwrap();
     assert_eq!(summary.kind(), ash_core::MessageKind::Compaction);
-    assert!(
-        matches!(summary.parts[0].body, crate::PartContent::Summary {
+    assert!(summary.parts.is_empty());
+    assert_eq!(summary.overview.process_count, 1);
+    let stored = app.message(summary.id).await.unwrap();
+    assert!(matches!(stored.parts[0].body, PartBody::Summary {
         progress: ash_core::SummaryProgress::Finished { covered_through, .. },
-    } if covered_through == covered)
-    );
+    } if covered_through == covered));
     app.shutdown().await.unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     assert_eq!(
@@ -2418,7 +2419,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
             .iter()
             .filter(|part| !matches!(part.body, crate::PartContent::Context { .. }))
             .count(),
-        2
+        1
     );
     assert_eq!(preview.usage().input_tokens, 18);
     let snapshot = app.read_session(id).await.unwrap();

@@ -9,7 +9,15 @@ const input = (id: string, order = '1'): Message => ({
   parent_id: null,
   role: 'user',
   kind: 'normal',
-  parts: [{ id: `part-${id}`, durability: 'confirmed', body: { kind: 'text', text: 'same' } }],
+  overview: {
+    outside: [`part-${id}`],
+    process_count: 0,
+    tool_count: 0,
+    copy: null,
+    has_output: true,
+    phase: 'working',
+  },
+  parts: [{ id: `part-${id}`, position: 0, durability: 'confirmed', body: { kind: 'text', text: 'same' } }],
   queue_order: order,
   queue: { kind: 'queued' },
   execution: null,
@@ -99,7 +107,7 @@ describe('canonical message projection', () => {
       ...message,
       parts: [
         ...message.parts,
-        { id: 'temporary', durability: 'confirmed', body: { kind: 'text', text: 'retry me' } },
+        { id: 'temporary', position: 0, durability: 'confirmed', body: { kind: 'text', text: 'retry me' } },
       ],
     });
     state.put(message);
@@ -205,7 +213,10 @@ describe('canonical message projection', () => {
         range_id: 'test-range',
         message: {
           ...output(),
-          parts: [{ id: 'stream', durability: 'temporary', body: { kind: 'text', text: String(i) } }],
+          overview: { ...output().overview, outside: ['stream'] },
+          parts: [
+            { id: 'stream', position: 0, durability: 'temporary', body: { kind: 'text', text: String(i) } },
+          ],
         },
       });
     expect(state.messages.get('out')?.parts[0].body).toEqual({ kind: 'text', text: '49' });

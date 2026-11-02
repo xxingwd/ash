@@ -9,6 +9,8 @@ import type {
   HistoryRange,
   ReadPage,
   CommunicationPreview,
+  ProcessRange,
+  Part,
 } from './protocol';
 import { toolDetails } from './tool-details';
 import { updateMessage } from './message-update';
@@ -16,7 +18,7 @@ import { updateMessage } from './message-update';
 /** Shared facts. A page declares a loaded range; absence from a page is not deletion. */
 export class Projection {
   private sizes = new WeakMap<object, number>();
-  private readers = new Map<symbol, { sessionId: string; ids: Set<string> }>();
+  private readers = new Map<symbol, { sessionId: string; ids: Set<string>; process?: string }>();
   releaseRange: (sessionId: string, rangeId: string) => void = () => {};
   trimmed: (sessionIds: ReadonlySet<string>) => void = () => {};
   reader() {
@@ -24,9 +26,15 @@ export class Projection {
     return {
       use: (sessionId: string, ids: readonly string[]) => {
         this.readers.set(key, { sessionId, ids: new Set(ids) });
+        this.releaseProcesses();
+      },
+      process: (sessionId: string, messageId: string) => {
+        this.readers.set(key, { sessionId, ids: new Set([messageId]), process: messageId });
+        this.releaseProcesses();
       },
       release: () => {
         this.readers.delete(key);
+        this.releaseProcesses();
         this.trim();
       },
     };
@@ -52,11 +60,27 @@ export class Projection {
       }, 512) ?? 0;
     let bytes = [...this.messages.keys()].reduce((sum, id) => sum + messageBytes(id), 0);
     let count = this.messages.size;
+    for (const [id, entry] of this.processRanges) {
+      if (this.processHeld(entry.range.message_id)) continue;
+      if (
+        bytes <= 48 * 1024 * 1024 &&
+        this.ranges.size + this.queueRanges.size + this.processRanges.size <= 96
+      )
+        break;
+      const before = messageBytes(entry.range.message_id);
+      this.processRanges.delete(id);
+      if (entry.watched) this.releaseRange(entry.sessionId, id);
+      this.pruneParts(entry.range.message_id);
+      bytes -= before - messageBytes(entry.range.message_id);
+      changed.add(entry.sessionId);
+    }
     const references = new Map<string, number>();
     for (const entry of this.ranges.values())
       for (const id of entry.range.message_ids) references.set(id, (references.get(id) ?? 0) + 1);
     for (const entry of this.queueRanges.values())
       for (const id of entry.ids) references.set(id, (references.get(id) ?? 0) + 1);
+    for (const entry of this.processRanges.values())
+      references.set(entry.range.message_id, (references.get(entry.range.message_id) ?? 0) + 1);
     const release = (ids: readonly string[]) => {
       for (const id of ids) {
         const remaining = (references.get(id) ?? 1) - 1;
@@ -94,6 +118,7 @@ export class Projection {
     }
     const held = new Set([...this.ranges.values()].flatMap((entry) => entry.range.message_ids));
     for (const entry of this.queueRanges.values()) for (const id of entry.ids) held.add(id);
+    for (const entry of this.processRanges.values()) held.add(entry.range.message_id);
     for (const [id, message] of this.messages)
       if (!held.has(id) && !protectedIds.has(id) && message.execution?.kind !== 'running') {
         for (const part of message.parts) toolDetails.forget(part.id);
@@ -108,6 +133,10 @@ export class Projection {
   readonly communications = new Map<string, CommunicationPreview>();
   readonly ranges = new Map<string, { sessionId: string; range: HistoryRange }>();
   readonly queueRanges = new Map<string, { sessionId: string; ids: string[] }>();
+  readonly processRanges = new Map<
+    string,
+    { sessionId: string; range: ProcessRange; ids: Set<string>; watched: boolean }
+  >();
   readonly queueNext = new Map<string, string | null>();
   readonly communicationBefore = new Map<string, string | null>();
   resetInstance() {
@@ -117,6 +146,7 @@ export class Projection {
     this.communications.clear();
     this.ranges.clear();
     this.queueRanges.clear();
+    this.processRanges.clear();
     this.queueNext.clear();
     this.communicationBefore.clear();
     this.sizes = new WeakMap();
@@ -129,7 +159,9 @@ export class Projection {
       const parts = new Map(previous.parts.map((p) => [p.id, p]));
       message = {
         ...message,
-        parts: message.parts.map((part) => {
+        parts: [
+          ...new Map([...previous.parts, ...message.parts].map((part) => [part.id, part])).values(),
+        ].map((part) => {
           const old = parts.get(part.id);
           if (part.durability === 'confirmed') toolDetails.confirm(part.id);
           return old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part;
@@ -144,6 +176,55 @@ export class Projection {
       if (part.durability === 'confirmed') toolDetails.confirm(part.id);
     }
     this.messages.set(message.id, message);
+    this.pruneParts(message.id);
+  }
+  private pruneParts(messageId: string) {
+    const message = this.messages.get(messageId);
+    if (!message) return;
+    const kept = new Set(message.overview.outside);
+    for (const entry of this.processRanges.values())
+      if (entry.range.message_id === messageId) for (const id of entry.ids) kept.add(id);
+    const parts = message.parts.filter((part) => kept.has(part.id)).sort((a, b) => a.position - b.position);
+    for (const part of message.parts)
+      if (!kept.has(part.id) && part.durability === 'temporary') toolDetails.invalidate(part.id);
+    if (parts.length !== message.parts.length) this.messages.set(messageId, { ...message, parts });
+  }
+  private processHeld(messageId: string) {
+    return [...this.readers.values()].some((reader) => reader.process === messageId);
+  }
+  private releaseProcesses() {
+    const changed = new Set<string>();
+    for (const [id, entry] of this.processRanges) {
+      if (!entry.watched || this.processHeld(entry.range.message_id)) continue;
+      entry.watched = false;
+      this.releaseRange(entry.sessionId, id);
+      const message = this.messages.get(entry.range.message_id);
+      if (message?.parts.some((part) => entry.ids.has(part.id) && part.durability === 'temporary')) {
+        this.processRanges.delete(id);
+        changed.add(entry.range.message_id);
+      }
+    }
+    for (const id of changed) this.pruneParts(id);
+  }
+  processPages(messageId: string) {
+    return [...this.processRanges.values()]
+      .filter((entry) => entry.range.message_id === messageId)
+      .sort((a, b) => a.range.start - b.range.start);
+  }
+  private mergeProcessParts(messageId: string, parts: Part[]) {
+    const message = this.messages.get(messageId);
+    if (!message) return;
+    const existing = new Map(message.parts.map((part) => [part.id, part]));
+    for (const part of parts) {
+      const old = existing.get(part.id);
+      existing.set(part.id, old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part);
+      toolDetails.validate(part.id);
+      if (part.durability === 'confirmed') toolDetails.confirm(part.id);
+    }
+    this.messages.set(messageId, {
+      ...message,
+      parts: [...existing.values()].sort((a, b) => a.position - b.position),
+    });
   }
   deleteSession(id: string) {
     this.sessions.delete(id);
@@ -154,6 +235,8 @@ export class Projection {
       }
     for (const [key, entry] of this.ranges) if (entry.sessionId === id) this.ranges.delete(key);
     for (const [key, entry] of this.queueRanges) if (entry.sessionId === id) this.queueRanges.delete(key);
+    for (const [key, entry] of this.processRanges)
+      if (entry.range.session_id === id || entry.sessionId === id) this.processRanges.delete(key);
     for (const [key, entry] of this.communications)
       if (entry.session_id === id) this.communications.delete(key);
     for (const [key, branch] of this.branches) if (branch.session_id === id) this.branches.delete(key);
@@ -200,6 +283,20 @@ export class Projection {
   }
   page(sessionId: string, page: ReadPage) {
     switch (page.kind) {
+      case 'process':
+        if (!this.messages.has(page.range.message_id)) {
+          this.releaseRange(sessionId, page.range.range_id);
+          break;
+        }
+        this.processRanges.set(page.range.range_id, {
+          sessionId,
+          range: page.range,
+          ids: new Set(page.parts.map((part) => part.id)),
+          watched: true,
+        });
+        this.mergeProcessParts(page.range.message_id, page.parts);
+        this.releaseProcesses();
+        break;
       case 'history':
         if (this.sessions.get(sessionId)?.selected_branch_id !== page.range.branch_id) return;
         for (const message of page.messages) this.put(message);
@@ -264,7 +361,28 @@ export class Projection {
         if (!previous) break;
         try {
           const next = updateMessage(previous, change.update);
-          this.put(next);
+          const present = new Set(next.parts.map((part) => part.id));
+          for (const entry of this.processRanges.values())
+            if (entry.range.message_id === next.id) {
+              for (const id of entry.ids) if (!present.has(id)) entry.ids.delete(id);
+              if (entry.watched)
+                for (const part of next.parts)
+                  if (
+                    part.position >= entry.range.start &&
+                    (entry.range.after === null || part.position < entry.range.end)
+                  ) {
+                    entry.ids.add(part.id);
+                    if (entry.range.after === null)
+                      entry.range.end = Math.max(entry.range.end, part.position + 1);
+                  }
+            }
+          for (const part of previous.parts) if (!present.has(part.id)) toolDetails.invalidate(part.id);
+          for (const part of next.parts) {
+            toolDetails.validate(part.id);
+            if (part.durability === 'confirmed') toolDetails.confirm(part.id);
+          }
+          this.messages.set(next.id, next);
+          this.pruneParts(next.id);
         } catch {
           this.invalid(previous.session_id, previous.id);
         }
@@ -354,9 +472,6 @@ export async function matchesInput(message: Message, expected: Input) {
   return true;
 }
 export function messageText(message: Message) {
-  for (let index = message.parts.length - 1; index >= 0; index--) {
-    const body = message.parts[index].body;
-    if (body.kind === 'text') return body.text;
-  }
-  return '';
+  const part = message.parts.find((part) => part.id === message.overview.copy?.part_id);
+  return part?.body.kind === 'text' ? part.body.text : '';
 }

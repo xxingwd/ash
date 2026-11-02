@@ -108,7 +108,28 @@ export type HistoryPosition =
   | { kind: 'before'; message_id: string }
   | { kind: 'anchor'; message_id: string }
   | { kind: 'after'; message_id: string };
+export type ProcessCursor = {
+  session_id: string;
+  message_id: string;
+  part_id: string;
+  confirmed_through: string | null;
+};
+export type ProcessPosition =
+  | { kind: 'latest' }
+  | { kind: 'before'; cursor: ProcessCursor }
+  | { kind: 'anchor'; cursor: ProcessCursor }
+  | { kind: 'after'; cursor: ProcessCursor };
+export type ProcessRange = {
+  range_id: string;
+  session_id: string;
+  message_id: string;
+  start: number;
+  end: number;
+  before: ProcessCursor | null;
+  after: ProcessCursor | null;
+};
 export type ReadPage =
+  | { kind: 'process'; range: ProcessRange; parts: Array<Part> }
   | { kind: 'history'; range: HistoryRange; messages: Array<Message> }
   | {
       kind: 'queue';
@@ -164,7 +185,7 @@ export type PartBody =
   | { kind: 'reasoning'; text: string; elapsed_seconds: number; finished: boolean }
   | { kind: 'tool'; call_id: string; name: string; progress: ToolProgress }
   | { kind: 'summary'; progress: SummaryProgress };
-export type Part = { id: string; durability: PartDurability; body: PartBody };
+export type Part = { id: string; position: number; durability: PartDurability; body: PartBody };
 export type Role = 'user' | 'assistant' | 'system';
 export type MessageKind = 'normal' | 'compaction';
 export type Message = {
@@ -175,6 +196,7 @@ export type Message = {
   role: Role;
   kind: MessageKind;
   parts: Array<Part>;
+  overview: MessageOverview;
   queue_order: string | null;
   queue: Delivery | null;
   execution: Execution | null;
@@ -183,6 +205,15 @@ export type Message = {
   origin: InputOrigin | null;
   created_at: string;
 };
+export type MessageOverview = {
+  outside: Array<string>;
+  process_count: number;
+  tool_count: number;
+  copy: ProcessCursor | null;
+  has_output: boolean;
+  phase: MessagePhase;
+};
+export type MessagePhase = 'working' | 'thinking' | 'compacting';
 export type Snapshot = {
   scope: Scope;
   projects: Array<Project>;
@@ -219,6 +250,8 @@ export type MessageUpdate = {
   session_id: string;
   message_id: string;
   state: MessageState | null;
+  overview: MessageOverview | null;
+  parts: Array<Part>;
   operations: Array<PartOperation>;
 };
 export type PartOperation =
