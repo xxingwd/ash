@@ -1,7 +1,5 @@
 use ash_agent::AgentConfig;
-use ash_core::{
-    Branch, BranchId, Message, MessageId, MessageResult, Part, ProjectId, SessionId, Usage,
-};
+use ash_core::{Branch, BranchId, MessageId, MessageResult, ProjectId, SessionId, Usage};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
@@ -40,7 +38,7 @@ pub struct SessionView {
     pub dispatch_enabled: bool,
     pub stopping: bool,
     pub usage: Usage,
-    pub current_step: Option<Part>,
+    pub current_step: Option<crate::StepPreview>,
 }
 /// Provenance only: a copy owns all its records independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,17 +58,43 @@ pub struct Snapshot {
     pub projects: Vec<Project>,
     pub sessions: Vec<SessionView>,
     pub branches: Vec<Branch>,
-    pub messages: Vec<Arc<Message>>,
+    pub messages: Vec<Arc<crate::MessageView>>,
+    pub history: Option<crate::HistoryRange>,
+    pub queue_next: Option<ash_core::QueueOrder>,
+    pub queue_range_id: Option<String>,
+    pub communications: crate::CommunicationPage,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project { project: Project },
-    Preferences { model: String },
-    Session { view: Box<SessionView> },
-    SessionDeleted { session_id: SessionId },
-    Branch { branch: Branch },
-    MessageUpsert { message: Arc<Message> },
+    Project {
+        project: Project,
+    },
+    Preferences {
+        model: String,
+    },
+    Session {
+        view: Box<SessionView>,
+    },
+    SessionDeleted {
+        session_id: SessionId,
+    },
+    Branch {
+        branch: Branch,
+    },
+    MessageBaseline {
+        range_id: String,
+        message: Arc<crate::MessageView>,
+    },
+    Communication {
+        preview: crate::CommunicationPreview,
+    },
+    QueueChanged {
+        session_id: SessionId,
+    },
+    MessageUpdate {
+        update: crate::MessageUpdate,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

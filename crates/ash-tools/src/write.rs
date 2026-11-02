@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
-use ash_core::{define_tool, CancellationToken, Tool, ToolError, ToolOutput};
+use ash_core::{define_tool_with_options, CancellationToken, Tool, ToolError, ToolOutput};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -15,9 +15,10 @@ struct WriteArgs {
 }
 
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
-    define_tool(
+    define_tool_with_options(
         "write",
         "Write complete content to a file. Creates missing parent directories and overwrites an existing file; use edit for local changes.",
+        ash_core::ToolOptions { preview, ..Default::default() },
         move |ctx, args: WriteArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -55,6 +56,20 @@ async fn write_file(
         Ok(reported_path)
     })
     .await
+}
+
+fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
+    let path = input["path"].as_str().unwrap_or_default();
+    let mut preview = ash_core::ToolPreview::text(path);
+    if !path.is_empty() {
+        preview.resource = Some(ash_core::ToolResource::File {
+            path: path.into(),
+            line: input["offset"].as_u64(),
+            limit: input["limit"].as_u64(),
+            read: false,
+        });
+    }
+    preview
 }
 
 #[cfg(test)]

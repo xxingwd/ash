@@ -163,8 +163,10 @@ impl FileChanges {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MessageState {
-    User {
+    Input {
         order: QueueOrder,
+        mode: crate::InputMode,
+        origin: crate::InputOrigin,
         delivery: Delivery,
     },
     Assistant {
@@ -177,7 +179,7 @@ pub enum MessageState {
 impl MessageState {
     fn execution_mut(&mut self) -> Option<&mut MessageExecution> {
         match self {
-            Self::User { .. } => None,
+            Self::Input { .. } => None,
             Self::Assistant { execution } | Self::Compaction { execution } => Some(execution),
         }
     }
@@ -205,6 +207,9 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PartBody {
+    Received {
+        input_ids: Vec<MessageId>,
+    },
     ContextBaseline {
         values: Vec<crate::ContextUpdate>,
     },
@@ -226,6 +231,7 @@ pub enum PartBody {
     Tool {
         call_id: ToolCallId,
         name: String,
+        preview: Box<crate::ToolPreview>,
         progress: ToolProgress,
     },
     Summary {
@@ -242,6 +248,7 @@ pub enum SummaryProgress {
     Finished {
         text: String,
         covered_through: MessageId,
+        covered_part: Option<PartId>,
         elapsed_seconds: u64,
     },
     Failed {
@@ -268,22 +275,18 @@ pub enum ToolProgress {
     },
 }
 
-struct JsonByteCount(usize);
-
-impl std::io::Write for JsonByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+impl ToolProgress {
+    pub fn input_byte_len(&self) -> usize {
+        match self {
+            Self::Preparing { input_text } => input_text.len(),
+            Self::Running { input } | Self::Finished { input, .. } => json_byte_len(input),
+        }
     }
 }
 
 /// Compact JSON length. `Value`'s `Display` uses the same writer, without allocating it.
 fn json_byte_len(value: &serde_json::Value) -> usize {
-    let mut counter = JsonByteCount(0);
+    let mut counter = crate::ByteCount(0);
     let _ = serde_json::to_writer(&mut counter, value);
     counter.0
 }
@@ -296,6 +299,7 @@ impl Part {
                 values.iter().map(crate::ContextUpdate::byte_len).sum()
             }
             PartBody::Context { update } => update.byte_len(),
+            PartBody::Received { input_ids } => input_ids.len() * std::mem::size_of::<MessageId>(),
             PartBody::Text { text } | PartBody::Reasoning { text, .. } => text.len(),
             PartBody::Summary { progress } => match progress {
                 SummaryProgress::Running { started_at } => started_at.len(),
@@ -314,6 +318,7 @@ impl Part {
             PartBody::Tool {
                 call_id,
                 name,
+                preview,
                 progress,
             } => {
                 let payload = match progress {
@@ -329,6 +334,7 @@ impl Part {
                     .as_str()
                     .len()
                     .saturating_add(name.len())
+                    .saturating_add(preview.byte_len())
                     .saturating_add(payload)
             }
         };
@@ -356,6 +362,14 @@ impl Part {
         Self::new(PartBody::Text { text: text.into() })
     }
     pub fn is_confirmable(&self) -> bool {
+        if let PartBody::Received { input_ids } = &self.body {
+            return !input_ids.is_empty()
+                && input_ids
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == input_ids.len();
+        }
         !matches!(
             self.body,
             PartBody::Tool {
@@ -398,6 +412,7 @@ impl Part {
                 call_id,
                 name,
                 progress: ToolProgress::Finished { input, result },
+                ..
             } => Some(ToolCall {
                 id: call_id.clone(),
                 name: name.clone(),
@@ -489,11 +504,10 @@ impl Branch {
                 },
             },
             reply_to: Some(input.reference(None)),
-            source: None,
             created_at: started_at,
             changes: None,
         };
-        let MessageState::User {
+        let MessageState::Input {
             delivery: delivery @ Delivery::Queued,
             ..
         } = &mut input.state
@@ -517,13 +531,36 @@ pub struct Message {
     pub parts: Vec<Part>,
     pub state: MessageState,
     pub reply_to: Option<MessageRef>,
-    pub source: Option<MessageRef>,
     pub created_at: String,
     /// Assistant-only net workspace diff. Never projected into model context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<FileChanges>,
 }
 impl Message {
+    pub fn input_mode(&self) -> Option<crate::InputMode> {
+        match self.state {
+            MessageState::Input { mode, .. } => Some(mode),
+            _ => None,
+        }
+    }
+    pub fn origin(&self) -> Option<&crate::InputOrigin> {
+        match &self.state {
+            MessageState::Input { origin, .. } => Some(origin),
+            _ => None,
+        }
+    }
+    pub fn source(&self) -> Option<&MessageRef> {
+        self.origin().and_then(crate::InputOrigin::source)
+    }
+    pub fn model_input(&self) -> Input {
+        let input = self.input_content();
+        match self.origin() {
+            Some(origin) => Input {
+                content: origin.model_content(input.content),
+            },
+            None => input,
+        }
+    }
     pub fn input(
         id: MessageId,
         session_id: SessionId,
@@ -551,12 +588,13 @@ impl Message {
                     })
                 })
                 .collect(),
-            state: MessageState::User {
+            state: MessageState::Input {
                 order,
+                mode: crate::InputMode::Active,
+                origin: crate::InputOrigin::User,
                 delivery: Delivery::Queued,
             },
             reply_to: None,
-            source: None,
             created_at,
             changes: None,
         }
@@ -575,33 +613,32 @@ impl Message {
                 },
             },
             reply_to: None,
-            source: None,
             created_at: started_at,
             changes: None,
         }
     }
     pub fn role(&self) -> Role {
         match self.state {
-            MessageState::User { .. } => Role::User,
+            MessageState::Input { .. } => Role::User,
             MessageState::Assistant { .. } => Role::Assistant,
             MessageState::Compaction { .. } => Role::System,
         }
     }
     pub fn kind(&self) -> MessageKind {
         match self.state {
-            MessageState::User { .. } | MessageState::Assistant { .. } => MessageKind::Normal,
+            MessageState::Input { .. } | MessageState::Assistant { .. } => MessageKind::Normal,
             MessageState::Compaction { .. } => MessageKind::Compaction,
         }
     }
     pub fn queue_order(&self) -> Option<QueueOrder> {
         match self.state {
-            MessageState::User { order, .. } => Some(order),
+            MessageState::Input { order, .. } => Some(order),
             _ => None,
         }
     }
     pub fn delivery(&self) -> Option<&Delivery> {
         match &self.state {
-            MessageState::User { delivery, .. } => Some(delivery),
+            MessageState::Input { delivery, .. } => Some(delivery),
             _ => None,
         }
     }
@@ -610,7 +647,7 @@ impl Message {
             MessageState::Assistant { execution } | MessageState::Compaction { execution } => {
                 Some(execution)
             }
-            MessageState::User { .. } => None,
+            MessageState::Input { .. } => None,
         }
     }
     pub fn is_pending(&self) -> bool {
@@ -690,34 +727,23 @@ impl Message {
         Ok(())
     }
     pub fn withdraw(&mut self, at: String) -> Result<(), AshError> {
-        let MessageState::User { delivery, .. } = &mut self.state else {
+        let MessageState::Input {
+            delivery, origin, ..
+        } = &mut self.state
+        else {
             return Err(AppError::Busy.into());
         };
-        if !matches!(delivery, Delivery::Queued) || self.source.is_some() {
+        if !matches!(delivery, Delivery::Queued) || !matches!(origin, crate::InputOrigin::User) {
             return Err(AppError::Busy.into());
         }
         *delivery = Delivery::Withdrawn { at };
         Ok(())
     }
-    pub fn withdraw_request(&mut self, at: String) -> Result<(), AshError> {
-        let MessageState::User { delivery, .. } = &mut self.state else {
-            return Err(AppError::Conflict.into());
-        };
-        match delivery {
-            Delivery::Queued => {
-                *delivery = Delivery::Withdrawn { at };
-                Ok(())
-            }
-            Delivery::Withdrawn { .. } => Ok(()),
-            _ => Err(AppError::Busy.into()),
-        }
-    }
     pub fn consume(&mut self, by: MessageRef) -> Result<(), AshError> {
-        let MessageState::User { delivery, .. } = &mut self.state else {
+        let MessageState::Input { delivery, .. } = &mut self.state else {
             return Err(AppError::Conflict.into());
         };
         if !matches!(delivery, Delivery::Queued)
-            || self.source.is_none()
             || by.session_id != self.session_id
             || by.part_id.is_none()
         {
@@ -728,8 +754,18 @@ impl Message {
     }
     pub fn validate(&self) -> Result<(), AshError> {
         let valid_content = match &self.state {
-            MessageState::User { order, delivery } => {
+            MessageState::Input {
+                order,
+                delivery,
+                mode,
+                origin,
+            } => {
                 order.0 > 0
+                    && (!matches!(
+                        origin,
+                        crate::InputOrigin::AgentFinished { .. }
+                            | crate::InputOrigin::RequestCancelled { .. }
+                    ) || *mode == crate::InputMode::Passive)
                     && (matches!(delivery, Delivery::Claimed { .. }) || self.parent_id.is_none())
                     && self.parts.iter().all(|part| {
                         matches!(part.body, PartBody::Text { .. } | PartBody::Image { .. })
@@ -776,6 +812,26 @@ mod tests {
         });
         assert!(!part.is_confirmable());
         assert_eq!(part.summary(), None);
+    }
+
+    #[test]
+    fn received_parts_have_only_local_identities_and_require_a_nonempty_unique_batch() {
+        let id = MessageId::from(uuid::Uuid::from_u128(1));
+        insta::assert_json_snapshot!(PartBody::Received { input_ids: vec![id] }, @r#"
+        {
+          "kind": "received",
+          "input_ids": [
+            "00000000-0000-0000-0000-000000000001"
+          ]
+        }
+        "#);
+        for ids in [vec![], vec![id, id]] {
+            assert!(!Part::new(PartBody::Received { input_ids: ids }).is_confirmable());
+        }
+        assert!(Part::new(PartBody::Received {
+            input_ids: vec![id]
+        })
+        .is_confirmable());
     }
 
     #[test]
@@ -878,6 +934,7 @@ mod tests {
     }
     fn tool() -> Part {
         Part::new(PartBody::Tool {
+            preview: Default::default(),
             call_id: ToolCallId::from_provider("call-a"),
             name: "read".into(),
             progress: ToolProgress::Finished {
@@ -967,7 +1024,11 @@ mod tests {
         assert_eq!(input.queue_order(), Some(QueueOrder(7)));
         assert!(!input.is_pending());
         let mut agent = queued();
-        agent.source = Some(running().reference(Some(PartId::new())));
+        if let MessageState::Input { origin, .. } = &mut agent.state {
+            *origin = crate::InputOrigin::Agent {
+                source: running().reference(Some(PartId::new())),
+            };
+        }
         let consumer = MessageRef {
             session_id: agent.session_id,
             message_id: MessageId::new(),
@@ -1009,6 +1070,7 @@ mod tests {
             .is_err());
         assert_eq!(message, previous);
         let unfinished = Part::new(PartBody::Tool {
+            preview: Default::default(),
             call_id: ToolCallId::new(),
             name: "read".into(),
             progress: ToolProgress::Running { input: json!({}) },

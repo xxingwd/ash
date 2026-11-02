@@ -71,6 +71,8 @@ impl ToolContext {
 pub enum LoopControl {
     #[default]
     Continue,
+    /// Finish this execution after confirming the tool batch. Available to
+    /// extension tools even when no built-in tool currently requests it.
     Yield,
 }
 
@@ -97,10 +99,10 @@ impl ToolEffect {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<crate::LineChanges>,
     pub text: String,
     pub attachments: Vec<Content>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub messages: Vec<crate::ReceivedInput>,
     #[serde(skip)]
     pub effects: Vec<ToolEffect>,
     #[serde(skip)]
@@ -112,9 +114,6 @@ impl ToolOutput {
         self.attachments
             .iter()
             .map(Content::byte_len)
-            .chain(self.messages.iter().map(|message| {
-                std::mem::size_of::<crate::ReceivedInput>().saturating_add(message.input.byte_len())
-            }))
             .chain(self.effects.iter().map(ToolEffect::byte_len))
             .fold(
                 std::mem::size_of::<Self>().saturating_add(self.text.len()),
@@ -122,15 +121,10 @@ impl ToolOutput {
             )
     }
 
-    /// Model projection shared by all providers. Received messages keep content boundaries.
+    /// Model projection shared by all providers.
     pub fn model_input(&self) -> crate::Input {
         let mut content = vec![Content::Text(self.text.clone())];
         content.extend(self.attachments.iter().cloned());
-        for message in &self.messages {
-            content.push(Content::Text("\n<received_message>".into()));
-            content.extend(message.model_input().content);
-            content.push(Content::Text("</received_message>".into()));
-        }
         crate::Input { content }
     }
 
@@ -165,6 +159,13 @@ impl From<&str> for ToolOutput {
 
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
+    fn preview(&self, arguments: &serde_json::Value) -> crate::ToolPreview {
+        crate::ToolPreview::generic(arguments)
+    }
+    fn finish_preview(&self, preview: &mut crate::ToolPreview, output: &ToolOutput) {
+        preview.changes = output.changes;
+    }
+
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     /// Explicit filesystem targets for file-change recording; not an access restriction.
@@ -216,6 +217,12 @@ struct InstructedTool {
 
 #[async_trait::async_trait]
 impl Tool for InstructedTool {
+    fn preview(&self, arguments: &serde_json::Value) -> crate::ToolPreview {
+        self.tool.preview(arguments)
+    }
+    fn finish_preview(&self, preview: &mut crate::ToolPreview, output: &ToolOutput) {
+        self.tool.finish_preview(preview, output);
+    }
     fn name(&self) -> &str {
         self.tool.name()
     }
@@ -261,6 +268,7 @@ struct FnTool<Args, F, Fut, Output> {
     description: String,
     schema: serde_json::Value,
     timeout: ToolTimeout,
+    preview: fn(&serde_json::Value) -> crate::ToolPreview,
     execute: F,
     _phantom: std::marker::PhantomData<fn(Args) -> (Fut, Output)>,
 }
@@ -281,6 +289,12 @@ struct TargetTool<Args> {
 }
 #[async_trait::async_trait]
 impl<Args: serde::de::DeserializeOwned + Send + Sync + 'static> Tool for TargetTool<Args> {
+    fn preview(&self, arguments: &serde_json::Value) -> crate::ToolPreview {
+        self.tool.preview(arguments)
+    }
+    fn finish_preview(&self, preview: &mut crate::ToolPreview, output: &ToolOutput) {
+        self.tool.finish_preview(preview, output);
+    }
     fn name(&self) -> &str {
         self.tool.name()
     }
@@ -331,18 +345,32 @@ where
     Fut: std::future::Future<Output = std::result::Result<Output, ToolError>> + Send + 'static,
     Output: Into<ToolOutput> + Send + Sync + 'static,
 {
-    define_tool_with_timeout(name, description, ToolTimeout::Default, f)
+    define_tool_with_options(name, description, ToolOptions::default(), f)
 }
 
-/// Build a tool with an explicit execution timeout policy.
+/// Execution and presentation policies for a function tool.
+pub struct ToolOptions {
+    pub timeout: ToolTimeout,
+    pub preview: fn(&serde_json::Value) -> crate::ToolPreview,
+}
+impl Default for ToolOptions {
+    fn default() -> Self {
+        Self {
+            timeout: ToolTimeout::Default,
+            preview: crate::ToolPreview::generic,
+        }
+    }
+}
+
+/// Build a tool with explicit execution and presentation policies.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError`] under the same conditions as [`define_tool`].
-pub fn define_tool_with_timeout<Args, F, Fut, Output>(
+pub fn define_tool_with_options<Args, F, Fut, Output>(
     name: &str,
     description: &str,
-    timeout: ToolTimeout,
+    options: ToolOptions,
     f: F,
 ) -> Result<Arc<dyn Tool>, ToolError>
 where
@@ -368,7 +396,8 @@ where
         name: name.to_string(),
         description: description.to_string(),
         schema: schema_value,
-        timeout,
+        timeout: options.timeout,
+        preview: options.preview,
         execute: f,
         _phantom: std::marker::PhantomData,
     }))
@@ -430,6 +459,9 @@ where
     Fut: std::future::Future<Output = std::result::Result<Output, ToolError>> + Send + 'static,
     Output: Into<ToolOutput> + Send + Sync + 'static,
 {
+    fn preview(&self, arguments: &serde_json::Value) -> crate::ToolPreview {
+        (self.preview)(arguments)
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -705,10 +737,13 @@ mod tests {
 
     #[tokio::test]
     async fn instructions_wrapper_preserves_tool_contract_and_execution() {
-        let tool = define_tool_with_timeout(
+        let tool = define_tool_with_options(
             "sample",
             "sample tool",
-            ToolTimeout::Disabled,
+            ToolOptions {
+                timeout: ToolTimeout::Disabled,
+                ..Default::default()
+            },
             |_, fail: bool| async move {
                 if fail {
                     Err(ToolError::Execution("failure".into()))

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use ash_core::{define_tool, CancellationToken, Tool, ToolError};
+use ash_core::{define_tool_with_options, CancellationToken, Tool, ToolError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use htmd::{HtmlToMarkdown, Node};
 use markup5ever_rcdom::NodeData;
@@ -31,9 +31,10 @@ struct WebFetchArgs {
 }
 
 pub fn tool() -> Result<Arc<dyn Tool>, ToolError> {
-    define_tool(
+    define_tool_with_options(
         "webfetch",
         "Fetch an HTTP or HTTPS URL. Private and loopback targets are refused; configured proxies are trusted. HTML is converted to Markdown; recognized search pages omit navigation while preserving results, snippets, and reference links. Markdown and other textual responses are returned as text. Responses are limited to 5MB.",
+        ash_core::ToolOptions { preview, ..Default::default() },
         move |ctx, args: WebFetchArgs| {
             let deadline = ctx.require_deadline();
             let cancellation = ctx.cancellation;
@@ -322,6 +323,15 @@ async fn fetch_public(
     cancellation: &CancellationToken,
 ) -> Result<String, ToolError> {
     fetch_with(client, url, cancellation, true).await
+}
+
+fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
+    let url = input["url"].as_str().unwrap_or_default();
+    let mut preview = ash_core::ToolPreview::text(url);
+    if url.starts_with("https://") || url.starts_with("http://") {
+        preview.resource = Some(ash_core::ToolResource::Url { url: url.into() });
+    }
+    preview
 }
 
 #[cfg(test)]

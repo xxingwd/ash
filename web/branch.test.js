@@ -32,11 +32,12 @@ async function checkEdit(delivery) {
   });
   let messages = [prefix, input, reply],
     branches = [makeBranch(session.id, reply.id)],
-    editSnapshot;
+    editSnapshot,
+    deleted = false;
   const snapshot = (scope) => ({
     scope,
     projects: scope.kind === 'projects' ? [project] : [],
-    sessions: scope.kind === 'projects' ? [] : [session],
+    sessions: scope.kind === 'projects' || deleted ? [] : [session],
     messages: scope.kind === 'session' ? messages : [],
     branches: scope.kind === 'session' ? branches : [],
   });
@@ -54,7 +55,7 @@ async function checkEdit(delivery) {
     calls.push(call.method);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 1 };
+        return { protocol_version: 7, instance_id: 'fixture-instance' };
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/unsubscribe':
@@ -115,7 +116,9 @@ async function checkEdit(delivery) {
     await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
     await waitForApp(page);
     await page.locator('#message-input').fill('Existing draft');
-    const button = page.locator('#message-edited-input').getByRole('button', { name: '撤回输入', exact: true });
+    const button = page
+      .locator('#message-edited-input')
+      .getByRole('button', { name: '撤回输入', exact: true });
     await page.locator('#message-edited-input').hover();
     await button.click();
     await started.promise;
@@ -138,6 +141,8 @@ async function checkEdit(delivery) {
       await page.locator('.composer-file').waitFor();
     }
     if (delivery === 'deleted') {
+      editSnapshot = snapshot({ kind: 'session', session_id: session.id });
+      deleted = true;
       socket.send(
         JSON.stringify({
           jsonrpc: '2.0',
@@ -148,7 +153,7 @@ async function checkEdit(delivery) {
           },
         }),
       );
-      await page.locator(`.session-row[data-session="${session.id}"]`).waitFor({ state: 'detached' });
+      await page.locator(`.session-row[data-session="${session.id}"]`).first().waitFor({ state: 'detached' });
       response.resolve();
       // The marker follows the reply on the same socket, so its render acknowledges reply handling.
       await page.getByText('Edit reply delivered', { exact: true }).first().waitFor();
@@ -224,7 +229,7 @@ async function checkEdit(delivery) {
       } else {
         // A claim publishes the message and cursor before the new session revision arrives.
         for (const event of [
-          { kind: 'message_upsert', message: newer },
+          { kind: 'message_baseline', range_id: 'fixture-live', message: newer },
           { kind: 'branch', branch: { ...branches.at(-1), head_message_id: newer.id } },
         ])
           socket.send(

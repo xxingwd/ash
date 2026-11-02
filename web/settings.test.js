@@ -299,7 +299,10 @@ try {
   await server.locator('.settings-item-trigger').click();
   assert.ok(await serverDraft.evaluate((node) => node.isConnected && node.value === '["-y","example-mcp"]'));
   await server.locator('.settings-item-trigger').click();
-  assert.equal(await serverDraft.evaluate((node) => node === document.querySelector('[aria-label="MCP 参数"]')), true);
+  assert.equal(
+    await serverDraft.evaluate((node) => node === document.querySelector('[aria-label="MCP 参数"]')),
+    true,
+  );
   await server.locator('.settings-item-trigger').click();
   assert.equal(
     await server.getByRole('textbox', { name: 'MCP 启动命令', exact: true }).isVisible(),

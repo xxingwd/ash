@@ -114,10 +114,10 @@ AGENTS 和 Skill 的来源边界现在一致：全局配置加当前 cwd。Skill
 
 **协作与文件记录的影响**
 
-协作工具改为 create_agent / send_message / cancel_request，保留 agent_status / remove_agent。
-ReplyMode 为 none（默认）、sync、async；request_id 是原输入 MessageId，回复关联准确执行，避免等待任意输出。
-同步等待通过已有输入预留和原子确认消费完成，取消只影响自己的请求，结果仍遵循 Stop/重启的暂停语义。
-已替换旧 agent / message / wait_agent 工具，对依赖旧名称的提示词或测试是行为变化。
+协作采用 spawn_agent / send_message / followup_task / wait_agent / list_agents / interrupt_agent。
+输入分 Active 与 Passive，工具结果只返回元数据；正文通过执行边界的 Received 引用统一接收。
+等待不消费正文，超时或取消不取消子执行。子终态与 Passive 完成通知同事务提交，Stop/重启
+暂停不会被通知解除。完整契约见 [COLLABORATION.md](../COLLABORATION.md)。
 
 文件记录是执行任务的独立职责：启动时建立私有 Git 基线；无 Git 时记录明确 write/edit 目标的修改前内容。
 工具包装覆盖整个已安装目录，包括 Profile 暂未启用、随后被 Skill 激活的工具，普通 Extension 刷新不会绕开记录。

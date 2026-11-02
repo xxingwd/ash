@@ -1,318 +1,158 @@
-//! Reliable Agent request routing, sharing the Message queue and transaction.
-use super::{db, decode, encode, id, messages, optional_id, query, Result, Store};
+//! Child creation idempotency and execution completion routing.
+use super::{db, decode, encode, id, messages, optional_id, Result, Store};
 use ash_core::{
-    AppError, Content, Delivery, Input, Message, MessageId, MessageRef, MessageResult, PartBody,
-    ReplyMode, SessionId,
+    AppError, Content, Input, InputMode, Message, MessageId, MessageRef, PartId, SessionId,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
-pub(crate) struct AgentRequest {
-    pub id: MessageId,
-    pub target_session: SessionId,
-    pub source: MessageRef,
-    pub mode: ReplyMode,
-    pub notification_id: MessageId,
-    pub result: Option<MessageResult>,
-    pub execution_id: Option<MessageId>,
-}
-
-fn row(row: &Row<'_>) -> rusqlite::Result<AgentRequest> {
-    Ok(AgentRequest {
-        id: id(row, "input_id")?,
-        target_session: id(row, "target_session")?,
-        source: decode(row.get("source")?)?,
-        mode: match row.get::<_, String>("mode")?.as_str() {
-            "none" => ReplyMode::None,
-            "sync" => ReplyMode::Sync,
-            "async" => ReplyMode::Async,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
-        notification_id: id(row, "notification_id")?,
-        result: row
-            .get::<_, Option<String>>("result")?
-            .map(decode)
-            .transpose()?,
-        execution_id: optional_id(row, "execution_id")?,
-    })
-}
-fn request(c: &Connection, input: MessageId) -> Result<AgentRequest> {
-    c.query_row(
-        "SELECT * FROM agent_requests WHERE input_id=?1",
-        [input.to_string()],
-        row,
-    )
-    .optional()
-    .map_err(db)?
-    .ok_or_else(|| AppError::NotFound.into())
-}
-
-pub(super) fn enqueue_in(
-    tx: &Transaction<'_>,
-    submission: messages::Submission,
-    mode: ReplyMode,
-) -> Result<(Message, bool)> {
-    let source = submission.source.clone().ok_or(AppError::Forbidden)?;
-    if let Some(existing) = tx
+pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<Option<Message>> {
+    if execution.kind() != ash_core::MessageKind::Normal {
+        return Ok(None);
+    }
+    let parent_id = tx
         .query_row(
-            "SELECT * FROM agent_requests WHERE input_id=?1",
-            [submission.id.to_string()],
-            row,
+            "SELECT parent_id FROM sessions WHERE id=?1",
+            [execution.session_id.to_string()],
+            |row| optional_id::<SessionId>(row, "parent_id"),
         )
-        .optional()
-        .map_err(db)?
-    {
-        let input = messages::message(tx, existing.id)?;
-        if existing.source.session_id != source.session_id
-            || existing.mode != mode
-            || input.branch_id != submission.branch_id
-            || input.input_content() != submission.input
-            || input.reply_to != submission.reply_to
-        {
-            return Err(AppError::Conflict.into());
-        }
-        return Ok((input, false));
-    }
-    let value = messages::enqueue_in(tx, submission)?;
-    if !value.inserted {
-        return Err(AppError::Conflict.into());
-    }
-    tx.execute("INSERT INTO agent_requests(input_id,source_session,target_session,mode,source,notification_id) VALUES(?1,?2,?3,?4,?5,?6)",params![
-        value.message.id.to_string(),source.session_id.to_string(),value.message.session_id.to_string(),
-        match mode { ReplyMode::None => "none", ReplyMode::Sync => "sync", ReplyMode::Async => "async" },
-        encode(&source)?,MessageId::new().to_string(),
-    ]).map_err(db)?;
-    Ok((value.message, true))
-}
-
-fn complete_in(
-    tx: &Transaction<'_>,
-    request: &AgentRequest,
-    result: &MessageResult,
-    execution: Option<&Message>,
-) -> Result<()> {
-    if request.result.is_some() {
-        return Ok(());
-    }
-    tx.execute(
-        "UPDATE agent_requests SET result=?2,execution_id=?3 WHERE input_id=?1 AND result IS NULL",
-        params![
-            request.id.to_string(),
-            encode(result)?,
-            execution.map(|message| message.id.to_string())
-        ],
-    )
-    .map_err(db)?;
-    if request.mode == ReplyMode::None {
-        return Ok(());
-    }
-    let target = match super::get_session(tx, request.source.session_id) {
-        Ok(target) => target,
-        Err(ash_core::AshError::App(AppError::NotFound)) => return Ok(()),
+        .map_err(db)?;
+    let Some(parent_id) = parent_id else {
+        return Ok(None);
+    };
+    let parent = match super::get_session(tx, parent_id) {
+        Ok(parent) => parent,
+        Err(ash_core::AshError::App(AppError::NotFound)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut content = vec![Content::Text(format!(
-        "<agent_result request_id=\"{}\" status='{}'>",
-        request.id,
-        encode(result)?
-    ))];
-    if let Some(execution) = execution {
-        // The final text is the response. Intermediate text and tool output stay
-        // in the child's history rather than being duplicated into every reply.
-        if let Some(text) = execution
-            .parts
-            .iter()
-            .rev()
-            .find_map(|part| match &part.body {
-                PartBody::Text { text } => Some(text),
-                _ => None,
-            })
-        {
-            if !text.is_empty() {
-                content.push(Content::Text(text.clone()));
-            }
-        }
-        content.extend(execution.parts.iter().flat_map(|part| match &part.body {
-            PartBody::Image {
-                media_type, data, ..
-            } => vec![Content::Image {
-                media_type: media_type.clone(),
-                data: data.clone(),
-            }],
-            PartBody::Tool {
-                progress:
-                    ash_core::ToolProgress::Finished {
-                        result: Ok(output), ..
-                    },
-                ..
-            } => output.attachments.clone(),
-            _ => Vec::new(),
-        }));
-    }
-    content.push(Content::Text("</agent_result>".into()));
-    messages::enqueue_in(
+    let Some(result) = execution.result() else {
+        return Err(AppError::Conflict.into());
+    };
+    let content = completion_content(tx, execution.id)?;
+    let id = MessageId::from(uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        format!("ash.agent_finished/{}", execution.id).as_bytes(),
+    ));
+    let notice = messages::enqueue_in(
         tx,
         messages::Submission {
-            id: request.notification_id,
-            branch_id: target.selected_branch_id,
+            mode: InputMode::Passive,
+            id,
+            branch_id: parent.selected_branch_id,
             input: Input { content },
-            source: Some(MessageRef {
-                session_id: request.target_session,
-                message_id: execution.map_or(request.id, |message| message.id),
-                part_id: None,
-            }),
-            reply_to: Some(MessageRef {
-                session_id: request.target_session,
-                message_id: request.id,
-                part_id: None,
-            }),
+            origin: ash_core::InputOrigin::AgentFinished {
+                execution: execution.reference(None),
+                result: result.clone(),
+            },
+            reply_to: None,
             created_at: super::now(),
         },
     )?;
-
-    Ok(())
+    Ok(Some(notice.message))
 }
 
-pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<()> {
-    let Some(input) = execution.parent_id else {
-        return Ok(());
-    };
-    let request = tx
+// These reads share the terminal transaction, but never restore tool parameters,
+// output text, Provider data or images outside the notification's remaining budget.
+fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<Content>> {
+    const TEXT_CHARS: usize = 64 * 1024;
+    let text: Vec<u8> = tx
         .query_row(
-            "SELECT * FROM agent_requests WHERE input_id=?1",
-            [input.to_string()],
-            row,
+            "SELECT substr(CAST(json_extract(payload,'$.text') AS BLOB),1,?2)
+         FROM message_parts WHERE message_id=?1 AND kind='text' ORDER BY position DESC LIMIT 1",
+            params![execution.to_string(), (TEXT_CHARS * 4 + 4) as u32],
+            |row| row.get(0),
         )
         .optional()
+        .map_err(db)?
+        .unwrap_or_default();
+    // The byte prefix contains at least TEXT_CHARS + 1 complete Unicode scalars
+    // when shortened. A possibly cut final scalar cannot enter the retained text.
+    let text = String::from_utf8_lossy(&text);
+    let mut chars = text.chars();
+    let mut content = vec![Content::Text(chars.by_ref().take(TEXT_CHARS).collect())];
+    if chars.next().is_some() {
+        content.push(Content::Text(
+            "[Final text shortened; the full response is available in the child execution]".into(),
+        ));
+    }
+    let mut bytes = content.iter().map(Content::byte_len).sum::<usize>();
+    let mut statement = tx
+        .prepare_cached(
+            r#"
+        WITH attachments AS (
+            SELECT p.id,p.position,0 AS ordinal,0 AS image_position,'image' AS kind,
+                json_extract(p.payload,'$.media_type') AS media_type,NULL AS text_bytes
+            FROM message_parts p WHERE p.message_id=?1 AND p.kind='image'
+            UNION ALL
+            SELECT p.id,p.position,CAST(a.key AS INTEGER),
+                sum(json_type(a.value,'$.Image') IS NOT NULL) OVER (
+                    PARTITION BY p.id ORDER BY CAST(a.key AS INTEGER)) - 1,
+                CASE WHEN json_type(a.value,'$.Image') IS NOT NULL THEN 'image' ELSE 'text' END,
+                json_extract(a.value,'$.Image.media_type'),
+                length(CAST(json_extract(a.value,'$.Text') AS BLOB))
+            FROM message_parts p,json_each(p.result_payload,'$.Ok.attachments') a
+            WHERE p.message_id=?1 AND p.kind='tool'
+        )
+        SELECT a.*,CASE WHEN a.kind='image' THEN length(i.data) ELSE a.text_bytes END AS bytes
+        FROM attachments a LEFT JOIN part_images i ON a.kind='image'
+            AND i.part_id=a.id AND i.position=a.image_position
+        ORDER BY a.position,a.ordinal
+    "#,
+        )
         .map_err(db)?;
-    if let (Some(request), Some(result)) = (request, execution.result()) {
-        complete_in(tx, &request, result, Some(execution))?;
-    }
-    Ok(())
-}
-
-pub(super) fn recover_in(tx: &Transaction<'_>) -> Result<()> {
-    let requests = query(
-        tx,
-        "SELECT * FROM agent_requests WHERE result IS NULL",
-        [],
-        row,
-    )?;
-    for request in requests {
-        if let Ok(input) = messages::message(tx, request.id) {
-            if let Some(Delivery::Claimed { by }) = input.delivery() {
-                let execution = messages::message(tx, *by)?;
-                if let Some(result) = execution.result() {
-                    complete_in(tx, &request, result, Some(&execution))?;
-                }
+    let mut rows = statement.query([execution.to_string()]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let part: PartId = id(row, "id").map_err(db)?;
+        let kind: String = row.get("kind").map_err(db)?;
+        let media_type: Option<String> = row.get("media_type").map_err(db)?;
+        let size = super::natural(row, "bytes").map_err(db)? as usize
+            + media_type.as_ref().map_or(0, String::len)
+            + std::mem::size_of::<Content>();
+        if bytes.saturating_add(size) >= ash_core::MAX_INPUT_BYTES - 1024 {
+            content.push(Content::Text(
+                "[Additional attachments available in the child execution]".into(),
+            ));
+            break;
+        }
+        let attachment = if kind == "image" {
+            let position: i64 = row.get("image_position").map_err(db)?;
+            let data: Vec<u8> = tx
+                .query_row(
+                    "SELECT data FROM part_images WHERE part_id=?1 AND position=?2",
+                    params![part.to_string(), position],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            Content::Image {
+                media_type: media_type.ok_or_else(|| db("missing attachment media type"))?,
+                data: data.into(),
             }
-        }
+        } else {
+            let ordinal: i64 = row.get("ordinal").map_err(db)?;
+            Content::Text(
+                tx.query_row(
+                    "SELECT json_extract(result_payload,'$.Ok.attachments[' || ?2 || '].Text')
+                 FROM message_parts WHERE id=?1",
+                    params![part.to_string(), ordinal],
+                    |row| row.get(0),
+                )
+                .map_err(db)?,
+            )
+        };
+        bytes += size;
+        content.push(attachment);
     }
-    Ok(())
-}
-
-pub(super) fn delete_targets_in(tx: &Transaction<'_>, targets: &[crate::Session]) -> Result<()> {
-    for target in targets {
-        let requests = query(
-            tx,
-            "SELECT * FROM agent_requests WHERE target_session=?1 AND result IS NULL",
-            [target.id.to_string()],
-            row,
-        )?;
-        for request in requests {
-            complete_in(tx, &request, &MessageResult::Cancelled, None)?;
-        }
-    }
-    Ok(())
+    Ok(content)
 }
 
 impl Store {
-    pub async fn agent_request(&self, input: MessageId) -> Result<AgentRequest> {
-        self.call(move |c| request(c, input)).await
-    }
-
-    pub async fn send_agent_request(
-        &self,
-        branch_id: ash_core::BranchId,
-        id: MessageId,
-        input: Input,
-        source: MessageRef,
-        reply_to: Option<MessageRef>,
-        mode: ReplyMode,
-    ) -> Result<(Arc<Message>, bool)> {
-        self.call(move |c| {
-            let tx = c.transaction().map_err(db)?;
-            let (message, fresh) = enqueue_in(
-                &tx,
-                messages::Submission {
-                    id,
-                    branch_id,
-                    input,
-                    source: Some(source),
-                    reply_to,
-                    created_at: super::now(),
-                },
-                mode,
-            )?;
-            tx.commit().map_err(db)?;
-            Ok((Arc::new(message), fresh))
-        })
-        .await
-    }
-
-    pub async fn cancel_agent_request(&self, input: MessageId) -> Result<AgentRequest> {
-        self.call(move |c| {
-            let tx = c.transaction().map_err(db)?;
-            let value = request(&tx, input)?;
-            if value.result.is_none() {
-                let mut message = messages::message(&tx, input)?;
-                if message.is_pending() {
-                    let at = super::now();
-                    message.withdraw_request(at.clone())?;
-                    tx.execute(
-                        "UPDATE messages SET delivery_kind='withdrawn',delivery_at=?2 WHERE id=?1",
-                        params![input.to_string(), at],
-                    )
-                    .map_err(db)?;
-                    messages::revise(&tx, message.session_id)?;
-                    complete_in(&tx, &value, &MessageResult::Cancelled, None)?;
-                }
-            }
-            let value = request(&tx, input)?;
-            tx.commit().map_err(db)?;
-            Ok(value)
-        })
-        .await
-    }
-
-    pub async fn request_notifications(&self) -> Result<Vec<(AgentRequest, Arc<Message>)>> {
-        self.call(|c| {
-            let requests = query(
-                c,
-                "SELECT r.* FROM agent_requests r JOIN messages m ON m.id=r.notification_id
-                 WHERE r.result IS NOT NULL AND m.delivery_kind='queued'",
-                [],
-                row,
-            )?;
-            requests
-                .into_iter()
-                .map(|request| {
-                    let message = messages::message(c, request.notification_id)?;
-                    Ok((request, Arc::new(message)))
-                })
-                .collect()
-        })
-        .await
-    }
-
     pub async fn create_agent(
         &self,
         value: crate::Session,
         source: MessageRef,
         spec: serde_json::Value,
-        initial: Option<(MessageId, Input, Option<MessageRef>, ReplyMode)>,
-    ) -> Result<(crate::Session, Option<Arc<Message>>, bool)> {
+        initial: (MessageId, Input),
+    ) -> Result<(crate::Session, Arc<Message>, bool)> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
             let previous = tx
@@ -339,14 +179,12 @@ impl Store {
                 if id != value.id
                     || owner != source.session_id
                     || request != spec
-                    || input_id != initial.as_ref().map(|(id, _, _, _)| *id)
+                    || input_id != Some(initial.0)
                 {
                     return Err(AppError::Conflict.into());
                 }
                 let session = super::get_session(&tx, value.id)?;
-                let input = initial
-                    .map(|(id, _, _, _)| messages::message(&tx, id).map(Arc::new))
-                    .transpose()?;
+                let input = Arc::new(messages::message(&tx, initial.0)?);
                 return Ok((session, input, false));
             }
             match super::get_session(&tx, value.id) {
@@ -355,19 +193,23 @@ impl Store {
                 Err(error) => return Err(error),
             }
             super::create_session_in(&tx, &value)?;
-            let input = initial
-                .map(|(id, input, reply_to, mode)| {
-                    let submission = messages::Submission {
-                        id,
+            let input = Arc::new(
+                messages::enqueue_in(
+                    &tx,
+                    messages::Submission {
+                        mode: InputMode::Active,
+                        id: initial.0,
                         branch_id: value.selected_branch_id,
-                        input,
-                        source: Some(source.clone()),
-                        reply_to,
+                        input: initial.1,
+                        origin: ash_core::InputOrigin::Agent {
+                            source: source.clone(),
+                        },
+                        reply_to: None,
                         created_at: super::now(),
-                    };
-                    enqueue_in(&tx, submission, mode).map(|(message, _)| Arc::new(message))
-                })
-                .transpose()?;
+                    },
+                )?
+                .message,
+            );
             tx.execute(
                 "INSERT INTO agent_creations(session_id,source_session,source_part,request,input_id)
                  VALUES(?1,?2,?3,?4,?5)",
@@ -376,7 +218,7 @@ impl Store {
                     source.session_id.to_string(),
                     source.part_id.map(|id| id.to_string()),
                     encode(&spec)?,
-                    input.as_ref().map(|message|message.id.to_string())
+                    input.id.to_string()
                 ],
             )
             .map_err(db)?;

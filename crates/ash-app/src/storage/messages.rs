@@ -8,7 +8,7 @@ use ash_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) const SCHEMA: &str = include_str!("messages.sql");
 
@@ -28,13 +28,13 @@ const CONTEXT: &str = r#"
 WITH RECURSIVE path(id,parent_id,depth,floor) AS (
     SELECT m.id,m.parent_id,m.depth,(
         SELECT covered.depth FROM message_parts s JOIN messages covered ON covered.id=s.covered_through
-        WHERE s.message_id=m.id AND s.covered_through IS NOT NULL
+        WHERE s.message_id=m.id AND s.covered_through IS NOT NULL AND json_extract(s.payload,'$.progress.covered_part') IS NULL
         ORDER BY s.position DESC LIMIT 1
     ) FROM messages m WHERE m.id=?1 AND m.session_id=?2 AND m.depth IS NOT NULL
     UNION ALL
     SELECT m.id,m.parent_id,m.depth,coalesce(p.floor,(
         SELECT covered.depth FROM message_parts s JOIN messages covered ON covered.id=s.covered_through
-        WHERE s.message_id=m.id AND s.covered_through IS NOT NULL
+        WHERE s.message_id=m.id AND s.covered_through IS NOT NULL AND json_extract(s.payload,'$.progress.covered_part') IS NULL
         ORDER BY s.position DESC LIMIT 1
     )) FROM messages m JOIN path p ON m.id=p.parent_id
     WHERE p.depth>coalesce(p.floor,-1)+1
@@ -71,8 +71,14 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         row.get::<_, String>("role")?.as_str(),
         row.get::<_, String>("kind")?.as_str(),
     ) {
-        ("user", "normal") => MessageState::User {
+        ("user", "normal") => MessageState::Input {
             order: QueueOrder(natural(row, "queue_order")?),
+            mode: match row.get::<_, String>("input_mode")?.as_str() {
+                "active" => ash_core::InputMode::Active,
+                "passive" => ash_core::InputMode::Passive,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            },
+            origin: decode(row.get("input_origin")?)?,
             delivery: delivery_row(row, session_id)?,
         },
         ("assistant", "normal") => MessageState::Assistant {
@@ -92,10 +98,6 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         state,
         reply_to: row
             .get::<_, Option<String>>("reply_to")?
-            .map(decode)
-            .transpose()?,
-        source: row
-            .get::<_, Option<String>>("source")?
             .map(decode)
             .transpose()?,
         created_at: row.get("created_at")?,
@@ -142,7 +144,12 @@ fn execution_row(row: &Row<'_>) -> rusqlite::Result<MessageExecution> {
     }
 }
 fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
-    let body: PartBody = decode(row.get("payload")?)?;
+    let payload: String = row.get("payload")?;
+    let body = if row.get::<_, String>("kind")? == "context_baseline" {
+        decode(payload)?
+    } else {
+        restore_body(row, decode(payload)?)?
+    };
     Ok((
         id(row, "message_id")?,
         Part {
@@ -155,24 +162,88 @@ fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
         },
     ))
 }
-/// Load only the selected head's last Part, including its image content.
-pub(super) fn head_part(c: &Connection, session: SessionId) -> Result<Option<Part>> {
-    let part = c.query_row(
-        "SELECT * FROM message_parts WHERE message_id=(SELECT head_message_id FROM branches WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1)) AND kind NOT IN ('context','context_baseline') ORDER BY position DESC LIMIT 1",
-        [session.to_string()],
-        part_row,
-    ).optional().map_err(db)?;
-    let Some((_, mut part)) = part else {
-        return Ok(None);
-    };
-    let bytes = query(
-        c,
-        "SELECT data FROM part_images WHERE part_id=?1 ORDER BY position",
-        [part.id.to_string()],
-        |row| row.get::<_, Vec<u8>>(0).map(Into::into),
-    )?;
-    super::images::restore(&mut part.body, bytes)?;
-    Ok(Some(part))
+fn restore_body(row: &Row<'_>, content: crate::PartContent) -> rusqlite::Result<PartBody> {
+    use crate::{PartContent, ToolProgressView};
+    use ash_core::ToolProgress;
+    Ok(match content {
+        PartContent::Context { update } => PartBody::Context { update },
+        PartContent::Received { input_ids } => PartBody::Received { input_ids },
+        PartContent::Text { text } => PartBody::Text { text },
+        PartContent::Image { media_type, alt } => PartBody::Image {
+            media_type,
+            alt,
+            data: std::sync::Arc::from([]),
+        },
+        PartContent::Reasoning {
+            text,
+            elapsed_seconds,
+            ..
+        } => PartBody::Reasoning {
+            text,
+            elapsed_seconds,
+        },
+        PartContent::Summary { progress } => PartBody::Summary { progress },
+        PartContent::Tool {
+            call_id,
+            name,
+            progress,
+        } => {
+            let input: String = row.get("input_payload")?;
+            let (preview, progress) = match progress {
+                ToolProgressView::Preparing { preview } => (
+                    preview,
+                    ToolProgress::Preparing {
+                        input_text: decode(input)?,
+                    },
+                ),
+                ToolProgressView::Running { preview } => (
+                    preview,
+                    ToolProgress::Running {
+                        input: decode(input)?,
+                    },
+                ),
+                ToolProgressView::Finished { preview, .. } => (
+                    preview,
+                    ToolProgress::Finished {
+                        input: decode(input)?,
+                        result: decode(row.get("result_payload")?)?,
+                    },
+                ),
+            };
+            PartBody::Tool {
+                call_id,
+                name,
+                preview: preview.into(),
+                progress,
+            }
+        }
+    })
+}
+
+/// Project the selected head in SQLite; never restore images or return full payloads.
+pub(super) fn head_preview(
+    c: &Connection,
+    session: SessionId,
+) -> Result<Option<crate::StepPreview>> {
+    c.query_row(
+        r#"SELECT id, CASE kind
+          WHEN 'text' THEN json_object('kind',kind,'text',substr(json_extract(payload,'$.text'),1,?2))
+          WHEN 'reasoning' THEN json_object('kind',kind,'text',substr(json_extract(payload,'$.text'),1,?2))
+          WHEN 'image' THEN json_object('kind',kind,'alt',substr(json_extract(payload,'$.alt'),1,?2))
+          WHEN 'summary' THEN json_object('kind',kind,'phase',json_extract(payload,'$.progress.kind'))
+          WHEN 'tool' THEN json_object('kind',kind,'name',substr(json_extract(payload,'$.name'),1,?2),
+            'phase',CASE WHEN json_extract(payload,'$.progress.kind')='finished'
+              AND json_extract(payload,'$.progress.result.success')=0 THEN 'failed'
+              ELSE json_extract(payload,'$.progress.kind') END,
+            'waiting_for_agent',json(CASE WHEN json_extract(payload,'$.progress.kind')='running'
+              AND json_extract(payload,'$.progress.preview.waiting_for_agent')=1 THEN 'true' ELSE 'false' END))
+          END AS preview
+        FROM message_parts WHERE message_id=(SELECT head_message_id FROM branches
+          WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1))
+        AND kind NOT IN ('context','context_baseline','received') ORDER BY position DESC LIMIT 1"#,
+        params![session.to_string(), crate::preview::PREVIEW_CHARS as u32],
+        |row| Ok(crate::StepPreview { id: id(row, "id")?, body: decode(row.get("preview")?)? }),
+    ).optional().map_err(db)
 }
 
 fn load_parts(c: &Connection, mut messages: Vec<Message>) -> Result<Vec<Message>> {
@@ -266,6 +337,329 @@ pub(super) fn message(c: &Connection, id: MessageId) -> Result<Message> {
     load_parts(c, vec![message_header(c, id)?])?
         .pop()
         .ok_or_else(|| AppError::NotFound.into())
+}
+
+pub(super) fn confirmed_text(
+    c: &Connection,
+    message: MessageId,
+    parts: &[PartId],
+) -> Result<Vec<(PartId, String)>> {
+    query(
+        c,
+        "SELECT p.id,json_extract(p.payload,'$.text') AS text
+        FROM message_parts p
+        JOIN messages m ON m.id=p.message_id
+        WHERE p.message_id=?1 AND m.role='assistant' AND p.kind='text'
+            AND p.id IN (SELECT value FROM json_each(?2))
+        ORDER BY p.position",
+        params![message.to_string(), encode(&parts)?],
+        |row| Ok((id(row, "id")?, row.get("text")?)),
+    )
+}
+
+/// Load only public columns after the caller has selected and budgeted headers.
+fn public_messages(
+    c: &Connection,
+    mut headers: Vec<Message>,
+) -> Result<Vec<std::sync::Arc<crate::MessageView>>> {
+    attach_file_changes(c, &mut headers)?;
+    let ids = encode(&headers.iter().map(|message| message.id).collect::<Vec<_>>())?;
+    let mut parts: HashMap<MessageId, Vec<crate::PartView>> = HashMap::new();
+    for (message_id, part) in query(c,
+        "SELECT p.id,p.message_id,p.payload FROM json_each(?1) ids JOIN message_parts p ON p.message_id=ids.value WHERE p.kind!='context_baseline' ORDER BY p.message_id,p.position",
+        [&ids], |row| Ok((id::<MessageId>(row,"message_id")?, crate::PartView {
+            id: id(row,"id")?, durability: crate::PartDurability::Confirmed,
+            body: decode(row.get("payload")?)?,
+        })))? {
+        parts.entry(message_id).or_default().push(part);
+    }
+    Ok(headers
+        .iter()
+        .map(|message| {
+            std::sync::Arc::new(crate::MessageView::with_parts(
+                message,
+                parts.remove(&message.id).unwrap_or_default(),
+            ))
+        })
+        .collect())
+}
+
+fn public_size(c: &Connection, message: MessageId) -> Result<usize> {
+    c.query_row(
+        "SELECT public_bytes FROM messages WHERE id=?1",
+        [message.to_string()],
+        |row| natural(row, "public_bytes").map(|size| size as usize),
+    )
+    .map_err(db)
+}
+
+fn page_count(c: &Connection, headers: &[Message], limit: usize) -> Result<usize> {
+    let ids = encode(&headers.iter().map(|message| message.id).collect::<Vec<_>>())?;
+    let sizes: HashMap<MessageId, usize> = query(
+        c,
+        "SELECT id,public_bytes FROM messages WHERE id IN (SELECT value FROM json_each(?1))",
+        [&ids],
+        |row| Ok((id(row, "id")?, natural(row, "public_bytes")? as usize)),
+    )?
+    .into_iter()
+    .collect();
+    let mut bytes = 0usize;
+    let mut count = 0;
+    for message in headers.iter().take(limit) {
+        let size = sizes[&message.id];
+        if count == 0 && size > crate::MESSAGE_BYTES {
+            return Err(AppError::MessageTooLarge {
+                message_id: message.id,
+            }
+            .into());
+        }
+        if size > crate::MESSAGE_BYTES || bytes.saturating_add(size) > crate::PAGE_BYTES {
+            break;
+        }
+        bytes += size;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub(super) fn public_message(
+    c: &Connection,
+    session: SessionId,
+    message_id: MessageId,
+) -> Result<std::sync::Arc<crate::MessageView>> {
+    let message = message_header(c, message_id)?;
+    if message.session_id != session {
+        return Err(AppError::Forbidden.into());
+    }
+    if public_size(c, message_id)? > crate::MESSAGE_BYTES {
+        return Err(AppError::MessageTooLarge { message_id }.into());
+    }
+    public_messages(c, vec![message])?
+        .pop()
+        .ok_or_else(|| AppError::NotFound.into())
+}
+
+/// The recursive LIMIT stops ancestor traversal before any off-page payload is read.
+pub(super) fn history_page(
+    c: &Connection,
+    session: SessionId,
+    branch_id: BranchId,
+    position: crate::HistoryPosition,
+    limit: crate::HistoryLimit,
+) -> Result<crate::HistoryPage> {
+    use crate::HistoryPosition;
+    let (selected, _) = selected(c, session)?;
+    if selected != branch_id {
+        return Err(AppError::Conflict.into());
+    }
+    let branch = branch(c, branch_id)?;
+    let head = branch.head_message_id;
+    let requested = match position {
+        HistoryPosition::Latest => None,
+        HistoryPosition::Before { message_id }
+        | HistoryPosition::Anchor { message_id }
+        | HistoryPosition::After { message_id } => Some(message_id),
+    };
+    if let Some(message_id) = requested {
+        if !is_ancestor(c, session, head, message_id)? {
+            return Err(AppError::Conflict.into());
+        }
+    }
+    let forward = matches!(position, HistoryPosition::After { .. });
+    let start = match position {
+        HistoryPosition::Latest | HistoryPosition::After { .. } => head,
+        HistoryPosition::Before { message_id } => message_header(c, message_id)?.parent_id,
+        HistoryPosition::Anchor { message_id } => Some(message_id),
+    };
+    let mut headers = if let Some(start) = start {
+        if let HistoryPosition::After { message_id } = position {
+            // Walk headers only to establish the selected successor path. Never read siblings.
+            query(c, "WITH RECURSIVE path(id,parent_id,depth) AS (
+                SELECT id,parent_id,depth FROM messages WHERE id=?1 AND session_id=?2
+                UNION ALL SELECT m.id,m.parent_id,m.depth FROM messages m JOIN path p ON m.id=p.parent_id
+                WHERE p.depth>(SELECT depth+1 FROM messages WHERE id=?3)
+            ) SELECT m.* FROM path p JOIN messages m ON m.id=p.id WHERE p.depth>(SELECT depth FROM messages WHERE id=?3) ORDER BY p.depth LIMIT ?4",
+                params![start.to_string(),session.to_string(),message_id.to_string(),limit.get() as u32 + 1], message_row)?
+        } else {
+            query(c, "WITH RECURSIVE path(id,parent_id,depth) AS (
+                SELECT id,parent_id,depth FROM messages WHERE id=?1 AND session_id=?2
+                UNION ALL SELECT m.id,m.parent_id,m.depth FROM messages m JOIN path p ON m.id=p.parent_id
+                LIMIT ?3
+            ) SELECT m.* FROM path p JOIN messages m ON m.id=p.id ORDER BY p.depth DESC",
+                params![start.to_string(),session.to_string(),limit.get() as u32 + 1], message_row)?
+        }
+    } else {
+        Vec::new()
+    };
+    let count = page_count(c, &headers, limit.get())?;
+    let more = headers.len() > count;
+    headers.truncate(count);
+    if !forward {
+        headers.reverse();
+    }
+    let before = headers
+        .first()
+        .and_then(|message| message.parent_id.map(|_| message.id));
+    let after = if forward {
+        more.then(|| headers.last().map(|m| m.id)).flatten()
+    } else {
+        headers
+            .last()
+            .and_then(|message| (Some(message.id) != head).then_some(message.id))
+    };
+    let start_depth = match headers.first() {
+        Some(message) => c
+            .query_row(
+                "SELECT depth FROM messages WHERE id=?1",
+                [message.id.to_string()],
+                |row| natural(row, "depth"),
+            )
+            .map_err(db)?,
+        None => 0,
+    };
+    Ok(crate::HistoryPage {
+        start_depth,
+        branch_id,
+        path_head: head,
+        before,
+        after,
+        messages: public_messages(c, headers)?,
+    })
+}
+
+pub(super) fn tool_input(
+    c: &Connection,
+    session: SessionId,
+    message: MessageId,
+    part: PartId,
+) -> Result<serde_json::Value> {
+    if message_header(c, message)?.session_id != session {
+        return Err(AppError::Forbidden.into());
+    }
+    let (kind, size): (String, Option<i64>) = c.query_row("SELECT kind,length(CAST(input_payload AS BLOB)) FROM message_parts WHERE id=?1 AND message_id=?2", params![part.to_string(),message.to_string()], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?.ok_or(AppError::NotFound)?;
+    if kind != "tool" {
+        return Err(AppError::Conflict.into());
+    }
+    if size.is_some_and(|n| n > crate::MESSAGE_BYTES as i64) {
+        return Err(AppError::PayloadTooLarge.into());
+    }
+    c.query_row(
+        "SELECT input_payload FROM message_parts WHERE id=?1 AND message_id=?2",
+        params![part.to_string(), message.to_string()],
+        |r| decode(r.get(0)?),
+    )
+    .map_err(db)
+}
+
+pub(super) fn tool_result(
+    c: &Connection,
+    session: SessionId,
+    message: MessageId,
+    part: PartId,
+) -> Result<crate::ToolResultResponse> {
+    let owner = message_header(c, message)?;
+    if owner.session_id != session {
+        return Err(AppError::Forbidden.into());
+    }
+    let size:Option<i64>=c.query_row("SELECT length(CAST(result_payload AS BLOB)) FROM message_parts WHERE id=?1 AND message_id=?2",params![part.to_string(),message.to_string()],|row|row.get(0)).optional().map_err(db)?.ok_or(AppError::NotFound)?;
+    if size.is_some_and(|size| size > crate::MESSAGE_BYTES as i64) {
+        return Err(AppError::PayloadTooLarge.into());
+    }
+    let (kind, result): (String, Option<String>) = c
+        .query_row(
+            "SELECT kind,result_payload FROM message_parts WHERE id=?1 AND message_id=?2",
+            params![part.to_string(), message.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or(AppError::NotFound)?;
+    if kind != "tool" {
+        return Err(AppError::Conflict.into());
+    }
+    let Some(result) = result else {
+        return Ok(crate::ToolResultResponse::NotReady);
+    };
+    Ok(crate::ToolResultResponse::Available {
+        part_id: part,
+        durability: crate::PartDurability::Confirmed,
+        content: std::sync::Arc::new(decode(result).map_err(db)?),
+    })
+}
+
+pub(super) fn attachment(
+    c: &Connection,
+    session: SessionId,
+    message: MessageId,
+    part: PartId,
+    position: u32,
+) -> Result<crate::Attachment> {
+    if message_header(c, message)?.session_id != session {
+        return Err(AppError::Forbidden.into());
+    }
+    let size:i64=c.query_row("SELECT length(i.data) FROM part_images i JOIN message_parts p ON p.id=i.part_id WHERE p.message_id=?1 AND p.id=?2 AND i.position=?3",params![message.to_string(),part.to_string(),position],|row|row.get(0)).optional().map_err(db)?.ok_or(AppError::NotFound)?;
+    if size > 16 * 1024 * 1024 {
+        return Err(AppError::PayloadTooLarge.into());
+    }
+    c.query_row("SELECT i.media_type,i.data FROM part_images i JOIN message_parts p ON p.id=i.part_id WHERE p.message_id=?1 AND p.id=?2 AND i.position=?3 AND length(i.data)<=16777216",
+        params![message.to_string(),part.to_string(),position],|row|Ok(crate::Attachment { media_type:row.get(0)?,data:row.get::<_,Vec<u8>>(1)?.into() }))
+        .optional().map_err(db)?.ok_or_else(||AppError::NotFound.into())
+}
+
+pub(super) fn queue_page(
+    c: &Connection,
+    session: SessionId,
+    branch_id: BranchId,
+    after: Option<QueueOrder>,
+) -> Result<crate::QueuePage> {
+    if selected(c, session)?.0 != branch_id {
+        return Err(AppError::Conflict.into());
+    }
+    let mut headers = query(c,"SELECT * FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND queue_order>?2 ORDER BY queue_order LIMIT ?3",
+        params![branch_id.to_string(),integer(after.map_or(0,|order|order.0))?,crate::HISTORY_LIMIT as u32 + 1],message_row)?;
+    let count = page_count(c, &headers, crate::HISTORY_LIMIT)?;
+    let more = headers.len() > count;
+    headers.truncate(count);
+    let next = if more {
+        headers.last().and_then(Message::queue_order)
+    } else {
+        None
+    };
+    Ok(crate::QueuePage {
+        branch_id,
+        after,
+        messages: public_messages(c, headers)?,
+        next,
+    })
+}
+
+pub(super) fn communication_page(
+    c: &Connection,
+    root: SessionId,
+    before: Option<MessageId>,
+) -> Result<crate::CommunicationPage> {
+    let edge: i64 = match before {
+        Some(message) => c.query_row("SELECT m.rowid FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=?1 AND s.root_id=?2 AND m.source IS NOT NULL",
+            params![message.to_string(),root.to_string()],|row|row.get(0)).optional().map_err(db)?.ok_or(AppError::Conflict)?,
+        None => i64::MAX,
+    };
+    let mut entries = query(c,"SELECT m.*,(
+        SELECT substr(json_extract(p.payload,'$.text'),1,160) FROM message_parts p
+        WHERE p.message_id=m.id AND p.kind='text' ORDER BY p.position LIMIT 1
+    ) AS preview FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.root_id=?1 AND m.source IS NOT NULL AND m.rowid<?2 ORDER BY m.rowid DESC LIMIT ?3",
+        params![root.to_string(),edge,crate::HISTORY_LIMIT as u32 + 1],|row| {
+            let message = message_row(row)?;
+            Ok(crate::CommunicationPreview {
+                id:message.id, session_id:message.session_id, source:decode(row.get("source")?)?,
+                delivery:delivery_row(row,message.session_id)?,created_at:message.created_at,
+                text:row.get::<_,Option<String>>("preview")?.unwrap_or_default(),
+            })
+        })?;
+    let more = entries.len() > crate::HISTORY_LIMIT;
+    entries.truncate(crate::HISTORY_LIMIT);
+    let before = more.then(|| entries.last().map(|entry| entry.id)).flatten();
+    entries.reverse();
+    Ok(crate::CommunicationPage { entries, before })
 }
 fn selected(c: &Connection, session: SessionId) -> Result<(BranchId, u64)> {
     c.query_row(
@@ -470,11 +864,32 @@ fn regeneration_trigger(output: &Message) -> Result<&MessageRef> {
         .as_ref()
         .ok_or_else(|| AppError::Conflict.into())
 }
-fn ensure_editable(input: &Message) -> Result<()> {
-    if input.source.is_some() || !matches!(input.delivery(), Some(Delivery::Claimed { .. })) {
+fn edit_anchor(c: &Connection, input: &Message) -> Result<Message> {
+    if !matches!(input.origin(), Some(ash_core::InputOrigin::User)) {
         return Err(AppError::Conflict.into());
     }
-    Ok(())
+    match input.delivery() {
+        Some(Delivery::Claimed { .. }) => Ok(input.clone()),
+        Some(Delivery::Consumed { by }) => {
+            let execution = message_header(c, by.message_id)?;
+            let anchor = message_header(c, regeneration_trigger(&execution)?.message_id)?;
+            if execution.session_id != input.session_id || anchor.session_id != input.session_id {
+                return Err(AppError::Conflict.into());
+            }
+            Ok(anchor)
+        }
+        _ => Err(AppError::Conflict.into()),
+    }
+}
+fn regeneration_input(c: &Connection, output: &Message) -> Result<Message> {
+    let user = message(c, regeneration_trigger(output)?.message_id)?;
+    if user.session_id != output.session_id
+        || user.delivery() != Some(&Delivery::Claimed { by: output.id })
+        || !matches!(user.origin(), Some(ash_core::InputOrigin::User))
+    {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(user)
 }
 
 /// Fork before the original input, then enqueue a new input in the same transaction.
@@ -489,13 +904,7 @@ pub(super) fn regenerate(
 ) -> Result<(Branch, Enqueued)> {
     let tx = c.transaction().map_err(db)?;
     let output = message_header(&tx, assistant)?;
-    let trigger = regeneration_trigger(&output)?;
-    let user = message(&tx, trigger.message_id)?;
-    if user.session_id != output.session_id
-        || user.delivery() != Some(&Delivery::Claimed { by: assistant })
-    {
-        return Err(AppError::Conflict.into());
-    }
+    let user = regeneration_input(&tx, &output)?;
     let request = BranchRequest::Regenerate {
         assistant,
         input: new_input,
@@ -518,11 +927,12 @@ pub(super) fn regenerate(
     let submitted = enqueue_in(
         &tx,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: new_input,
             branch_id: new_branch,
             input: user.input_content(),
             reply_to: user.reply_to,
-            source: None,
+            origin: ash_core::InputOrigin::User,
             created_at: at,
         },
     )?;
@@ -538,12 +948,12 @@ pub(super) fn edit(
 ) -> Result<(Branch, Input)> {
     let tx = c.transaction().map_err(db)?;
     let user = message(&tx, user_id)?;
-    ensure_editable(&user)?;
+    let anchor = edit_anchor(&tx, &user)?;
     let request = BranchRequest::Edit { user: user_id };
     if replay_branch(&tx, user.session_id, new_branch, &request)?.is_none() {
         let (selected, _) = selected(&tx, user.session_id)?;
         let source = branch(&tx, selected)?;
-        if !is_ancestor(&tx, user.session_id, source.head_message_id, user_id)? {
+        if !is_ancestor(&tx, user.session_id, source.head_message_id, anchor.id)? {
             return Err(AppError::Conflict.into());
         }
     }
@@ -551,7 +961,7 @@ pub(super) fn edit(
         &tx,
         user.session_id,
         new_branch,
-        user.parent_id,
+        anchor.parent_id,
         revision,
         &request,
     )?;
@@ -630,16 +1040,18 @@ pub(super) fn context(c: &Connection, branch_id: BranchId) -> Result<Vec<Message
     }
     Ok(messages)
 }
+#[cfg(test)]
 pub(super) fn pending(c: &Connection, branch_id: BranchId) -> Result<Vec<Message>> {
     load_parts(c, query(c, QUEUE, [branch_id.to_string()], message_row)?)
 }
 
 pub(super) struct Submission {
+    pub mode: ash_core::InputMode,
     pub id: MessageId,
     pub branch_id: BranchId,
     pub input: Input,
     pub reply_to: Option<MessageRef>,
-    pub source: Option<MessageRef>,
+    pub origin: ash_core::InputOrigin,
     pub created_at: String,
 }
 pub(super) struct Enqueued {
@@ -668,10 +1080,11 @@ pub(super) fn enqueue_in(c: &Transaction<'_>, submission: Submission) -> Result<
             .pop()
             .ok_or(AppError::NotFound)?;
         return if existing.branch_id == submission.branch_id
-            && matches!(existing.state, MessageState::User { .. })
+            && matches!(existing.state, MessageState::Input { .. })
+            && existing.input_mode() == Some(submission.mode)
             && existing.input_content() == submission.input
             && existing.reply_to == submission.reply_to
-            && existing.source == submission.source
+            && existing.origin() == Some(&submission.origin)
         {
             Ok(Enqueued {
                 message: existing,
@@ -699,8 +1112,11 @@ pub(super) fn enqueue_in(c: &Transaction<'_>, submission: Submission) -> Result<
         QueueOrder(order),
         submission.created_at,
     );
+    if let MessageState::Input { mode, origin, .. } = &mut input.state {
+        *mode = submission.mode;
+        *origin = submission.origin;
+    }
     input.reply_to = submission.reply_to;
-    input.source = submission.source;
     insert_message(c, &input, None)?;
     record_activity(c, value.session_id, &input.created_at)?;
     Ok(Enqueued {
@@ -717,7 +1133,7 @@ fn insert_message(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Resul
 fn insert_writable(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Result<()> {
     m.validate()?;
     let (role, kind, order, execution) = match &m.state {
-        MessageState::User { order, .. } => ("user", "normal", Some(integer(order.0)?), None),
+        MessageState::Input { order, .. } => ("user", "normal", Some(integer(order.0)?), None),
         MessageState::Assistant { execution } => ("assistant", "normal", None, Some(execution)),
         MessageState::Compaction { execution } => ("system", "compaction", None, Some(execution)),
     };
@@ -729,9 +1145,9 @@ fn insert_writable(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Resu
     c.execute(
         "INSERT INTO messages( id, session_id, branch_id, parent_id,
          depth, role, kind, reply_to, source, queue_order, delivery_kind,
-         execution_kind, started_at, created_at, input_tokens, output_tokens, generation_ms )
+         execution_kind, started_at, created_at, input_tokens, output_tokens, generation_ms, input_mode, input_origin )
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-         ?14, ?15, ?16, ?17)",
+         ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             m.id.to_string(),
             m.session_id.to_string(),
@@ -741,7 +1157,7 @@ fn insert_writable(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Resu
             role,
             kind,
             m.reply_to.as_ref().map(encode).transpose()?,
-            m.source.as_ref().map(encode).transpose()?,
+            m.source().map(encode).transpose()?,
             order,
             order.map(|_| "queued"),
             started.map(|_| "running"),
@@ -749,13 +1165,15 @@ fn insert_writable(c: &Transaction<'_>, m: &Message, depth: Option<i64>) -> Resu
             m.created_at,
             integer(usage.input_tokens)?,
             integer(usage.output_tokens)?,
-            integer(usage.generation_ms)?
+            integer(usage.generation_ms)?,
+            match m.input_mode() { Some(ash_core::InputMode::Passive) => "passive", _ => "active" },
+            m.origin().map(encode).transpose()?
         ],
     )
     .map_err(db)?;
     insert_parts(c, m.id, 0, &m.parts)?;
     match &m.state {
-        MessageState::User { delivery, .. } => match delivery {
+        MessageState::Input { delivery, .. } => match delivery {
             Delivery::Queued => {}
             Delivery::Claimed { by } => {
                 c.execute(
@@ -796,7 +1214,7 @@ fn seal_copied(c: &Connection, m: &Message) -> Result<()> {
                 seal_execution(c, m.id, finished_at, result, *usage)?;
             }
         }
-        MessageState::User { .. } => {}
+        MessageState::Input { .. } => {}
     }
     Ok(())
 }
@@ -820,17 +1238,37 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
     let mut statement = c
         .prepare_cached(
             "INSERT INTO message_parts(id, message_id, position, kind,
-             payload, provider, covered_through)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             payload, provider, covered_through, result_payload, input_payload)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .map_err(db)?;
     let mut image_statement = c
-        .prepare_cached("INSERT INTO part_images(part_id,position,data) VALUES(?1,?2,?3)")
+        .prepare_cached(
+            "INSERT INTO part_images(part_id,position,data,media_type) VALUES(?1,?2,?3,?4)",
+        )
         .map_err(db)?;
     for (i, part) in parts.iter().enumerate() {
-        let (body, images) = super::images::split(&part.body);
-        let (kind, coverage) = match &body {
+        let body = &part.body;
+        let payload = match crate::PartContent::new(body, crate::PartDurability::Confirmed) {
+            Some(content) => encode(&content)?,
+            None => encode(body)?,
+        };
+        let (input, result) = match body {
+            PartBody::Tool { progress, .. } => match progress {
+                ash_core::ToolProgress::Preparing { input_text } => {
+                    (Some(encode(input_text)?), None)
+                }
+                ash_core::ToolProgress::Running { input } => (Some(encode(input)?), None),
+                ash_core::ToolProgress::Finished { input, result } => (
+                    Some(encode(input)?),
+                    Some(encode(&crate::tool_result::metadata(result))?),
+                ),
+            },
+            _ => (None, None),
+        };
+        let (kind, coverage) = match body {
             PartBody::Context { .. } => ("context", None),
+            PartBody::Received { .. } => ("received", None),
             PartBody::ContextBaseline { .. } => ("context_baseline", None),
             PartBody::Text { .. } => ("text", None),
             PartBody::Reasoning { .. } => ("reasoning", None),
@@ -844,30 +1282,55 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
                 message.to_string(),
                 integer((start + i) as u64)?,
                 kind,
-                encode(&body)?,
+                payload,
                 part.provider.as_ref().map(encode).transpose()?,
-                coverage.map(|v| v.to_string())
+                coverage.map(|v| v.to_string()),
+                result,
+                input
             ])
             .map_err(db)?;
-        for (position, data) in images.iter().enumerate() {
+        if kind != "context_baseline" {
+            c.execute(
+                "UPDATE messages SET public_bytes=public_bytes+?1 WHERE id=?2",
+                params![integer(payload.len() as u64 + 160)?, message.to_string()],
+            )
+            .map_err(db)?;
+        }
+        for (position, (media_type, data)) in crate::read_model::images(body).enumerate() {
             image_statement
                 .execute(params![
                     part.id.to_string(),
                     integer(position as u64)?,
-                    data.as_ref()
+                    data.as_ref(),
+                    media_type
                 ])
                 .map_err(db)?;
         }
     }
     Ok(())
 }
-/// The reservation set is owned by Runtime; a reserved head blocks all later inputs.
+/// Runtime only starts an idle session; execution-local reservations cannot overlap its queue.
+#[cfg(test)]
 pub(super) fn claim_head(
+    c: &mut Connection,
+    branch: BranchId,
+    assistant: MessageId,
+    started: String,
+) -> Result<Option<(Message, Message)>> {
+    claim_authorized(
+        c,
+        branch,
+        assistant,
+        started,
+        super::StartPermission::Resume,
+    )
+}
+pub(super) fn claim_authorized(
     c: &mut Connection,
     branch_id: BranchId,
     assistant_id: MessageId,
-    reserved: &HashSet<MessageId>,
     started: String,
+    permission: super::StartPermission,
 ) -> Result<Option<(Message, Message)>> {
     let tx = c.transaction().map_err(db)?;
     let mut value = branch(&tx, branch_id)?;
@@ -875,6 +1338,7 @@ pub(super) fn claim_head(
         return Err(AppError::Conflict.into());
     }
     ensure_idle(&tx, value.session_id)?;
+    if matches!(permission, super::StartPermission::Active) && !tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND input_mode='active')", [branch_id.to_string()], |row| row.get::<_, bool>(0)).map_err(db)? { return Ok(None); }
     let head = tx
         .query_row(
             &format!("{QUEUE} LIMIT 1"),
@@ -884,9 +1348,6 @@ pub(super) fn claim_head(
         .optional()
         .map_err(db)?;
     let Some(head) = head else { return Ok(None) };
-    if reserved.contains(&head.id) {
-        return Ok(None);
-    }
     let mut input = load_parts(&tx, vec![head])?
         .pop()
         .ok_or(AppError::NotFound)?;
@@ -943,59 +1404,89 @@ pub(super) struct Consumption {
     pub part: PartId,
 }
 /// Confirmed output, consumed Agent inputs and usage are one durability boundary.
-pub(super) fn confirm(
+pub(super) fn confirm_batch(
     c: &mut Connection,
     id: MessageId,
-    parts: Vec<Part>,
+    parts: std::sync::Arc<[Part]>,
     usage: Usage,
     consumed: &[Consumption],
-) -> Result<Message> {
+) -> Result<std::sync::Arc<[Part]>> {
     let tx = c.transaction().map_err(db)?;
-    let mut value = message(&tx, id)?;
-    for part in &parts {
-        if let Some((_, covered_through)) = part.summary() {
-            if !is_ancestor(&tx, value.session_id, value.parent_id, covered_through)? {
+    let value = message_header(&tx, id)?;
+    if !value.is_running()
+        || !usage.covers(value.usage())
+        || parts.iter().any(|part| !part.is_confirmable())
+    {
+        return Err(AppError::Conflict.into());
+    }
+    for part in parts.iter() {
+        if let PartBody::Summary {
+            progress:
+                ash_core::SummaryProgress::Finished {
+                    covered_through,
+                    covered_part,
+                    ..
+                },
+        } = &part.body
+        {
+            let valid = match covered_part {
+                Some(part) if *covered_through == id => tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM message_parts WHERE id=?1 AND message_id=?2)",
+                        params![part.to_string(), id.to_string()],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db)?,
+                Some(_) => false,
+                None => is_ancestor(&tx, value.session_id, value.parent_id, *covered_through)?,
+            };
+            if !valid {
                 return Err(AppError::Conflict.into());
             }
         }
     }
-    let start = value.parts.len();
-    value.confirm(parts, usage)?;
-    insert_parts(&tx, id, start, &value.parts[start..])?;
-    let received = parts_received(&value.parts[start..]);
-    if received.len() != consumed.len() {
+    let start = tx
+        .query_row(
+            "SELECT coalesce(max(position)+1,0) AS position FROM message_parts WHERE message_id=?1",
+            [id.to_string()],
+            |row| natural(row, "position"),
+        )
+        .map_err(db)? as usize;
+    insert_parts(&tx, id, start, &parts)?;
+    let receipts = parts
+        .iter()
+        .flat_map(|part| match &part.body {
+            PartBody::Received { input_ids } => input_ids
+                .iter()
+                .map(|id| (part.id, *id))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    if receipts.len() != consumed.len()
+        || receipts
+            .iter()
+            .zip(consumed)
+            .any(|((part, input), item)| *part != item.part || *input != item.input)
+    {
         return Err(AppError::Conflict.into());
     }
+    let mut previous = None;
     for item in consumed {
-        if !value.parts[start..]
-            .iter()
-            .any(|p| p.id == item.part && matches!(p.body, PartBody::Tool { .. }))
+        let mut input = message_header(&tx, item.input)?;
+        let order = input.queue_order().ok_or(AppError::Conflict)?;
+        if input.session_id != value.session_id
+            || input.branch_id != value.branch_id
+            || previous.is_some_and(|prior| prior >= order)
         {
             return Err(AppError::Conflict.into());
         }
-        let mut input = message(&tx, item.input)?;
-        if input.branch_id != value.branch_id {
-            return Err(AppError::Conflict.into());
-        }
-        let received = received
-            .iter()
-            .find(|(part, m)| *part == item.part && m.message_id == item.input)
-            .ok_or(AppError::Conflict)?
-            .1;
-        if input.input_content() != received.input
-            || input
-                .source
-                .as_ref()
-                .is_none_or(|source| source.session_id != received.session_id)
-        {
-            return Err(AppError::Conflict.into());
-        }
+        previous = Some(order);
         input.consume(value.reference(Some(item.part)))?;
         tx.execute(
             "UPDATE messages SET delivery_kind='consumed',delivery_by=?1,delivery_part=?2 WHERE id=?3",
             params![id.to_string(), item.part.to_string(), input.id.to_string()],
-        )
-        .map_err(db)?;
+        ).map_err(db)?;
     }
     tx.execute(
         "UPDATE messages SET input_tokens=?1,output_tokens=?2,generation_ms=?3 WHERE id=?4",
@@ -1009,34 +1500,72 @@ pub(super) fn confirm(
     .map_err(db)?;
     revise(&tx, value.session_id)?;
     tx.commit().map_err(db)?;
-    Ok(value)
+    Ok(parts)
 }
-fn parts_received(parts: &[Part]) -> Vec<(PartId, &ash_core::ReceivedInput)> {
-    parts
-        .iter()
-        .filter_map(|part| match &part.body {
-            PartBody::Tool {
-                progress:
-                    ash_core::ToolProgress::Finished {
-                        result: Ok(output), ..
-                    },
-                ..
-            } => Some((part.id, &output.messages)),
-            _ => None,
+#[cfg(test)]
+pub(super) fn confirm(
+    c: &mut Connection,
+    id: MessageId,
+    parts: Vec<Part>,
+    usage: Usage,
+    consumed: &[Consumption],
+) -> Result<Message> {
+    confirm_batch(c, id, parts.into(), usage, consumed)?;
+    message(c, id)
+}
+
+pub(super) fn inbox(c: &Connection, branch: BranchId) -> Result<Vec<Message>> {
+    let headers = query(
+        c,
+        r#"
+        SELECT m.*, (SELECT coalesce(sum(?2 + CASE p.kind
+            WHEN 'text' THEN length(CAST(json_extract(p.payload,'$.text') AS BLOB))
+            WHEN 'image' THEN length(CAST(json_extract(p.payload,'$.media_type') AS BLOB))
+                + (SELECT length(data) FROM part_images WHERE part_id=p.id AND position=0)
+            END),0) FROM message_parts p WHERE p.message_id=m.id) AS input_bytes
+        FROM messages m WHERE branch_id=?1 AND delivery_kind='queued' ORDER BY queue_order LIMIT 32
+    "#,
+        params![
+            branch.to_string(),
+            std::mem::size_of::<ash_core::Content>() as i64
+        ],
+        |row| Ok((message_row(row)?, natural(row, "input_bytes")?)),
+    )?;
+    let mut bytes = 0u64;
+    let headers = headers
+        .into_iter()
+        .take_while(|(_, size)| {
+            bytes = bytes.saturating_add(*size);
+            bytes <= ash_core::MAX_INPUT_BYTES as u64
         })
-        .flat_map(|(id, messages)| messages.iter().map(move |message| (id, message)))
-        .collect()
+        .map(|(message, _)| message)
+        .collect();
+    load_parts(c, headers)
 }
-pub(super) fn finish(
+
+pub(super) fn input_messages(c: &Connection, ids: Vec<MessageId>) -> Result<Vec<Message>> {
+    let headers = query(
+        c,
+        "SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?1))",
+        [encode(&ids)?],
+        message_row,
+    )?;
+    if headers.len() != ids.len() {
+        return Err(AppError::NotFound.into());
+    }
+    load_parts(c, headers)
+}
+
+pub(super) fn finish_header(
     c: &mut Connection,
     id: MessageId,
     result: MessageResult,
     at: String,
     usage: Usage,
     changes: &[crate::file_changes::StoredFileChange],
-) -> Result<Message> {
+) -> Result<(Message, Option<Message>)> {
     let tx = c.transaction().map_err(db)?;
-    let mut value = message(&tx, id)?;
+    let mut value = message_header(&tx, id)?;
     let at = match value.execution() {
         Some(MessageExecution::Running { started_at, .. }) if at < *started_at => {
             started_at.clone()
@@ -1045,13 +1574,34 @@ pub(super) fn finish(
     };
     value.finish(result.clone(), at.clone(), usage)?;
     insert_file_changes(&tx, id, changes)?;
-    seal_execution(&tx, id, &at, &result, usage)?;
     value.changes = crate::file_changes::summarize(changes);
+    tx.execute(
+        "UPDATE messages SET public_bytes=public_bytes+?1 WHERE id=?2",
+        params![
+            integer(encode(&value.changes)?.len() as u64)?,
+            id.to_string()
+        ],
+    )
+    .map_err(db)?;
+    seal_execution(&tx, id, &at, &result, usage)?;
     record_activity(&tx, value.session_id, &at)?;
-    super::requests::finish_in(&tx, &value)?;
+    let notification = super::requests::finish_in(&tx, &value)?;
     tx.commit().map_err(db)?;
-    Ok(value)
+    Ok((value, notification))
 }
+#[cfg(test)]
+pub(super) fn finish(
+    c: &mut Connection,
+    id: MessageId,
+    result: MessageResult,
+    at: String,
+    usage: Usage,
+    changes: &[crate::file_changes::StoredFileChange],
+) -> Result<Message> {
+    finish_header(c, id, result, at, usage, changes)?;
+    message(c, id)
+}
+
 fn insert_file_changes(
     c: &Connection,
     id: MessageId,
@@ -1089,10 +1639,13 @@ fn status_name(status: FileChangeStatus) -> &'static str {
 }
 pub(super) fn file_change_patch(
     c: &Connection,
+    session_id: SessionId,
     id: MessageId,
     position: u32,
 ) -> Result<Option<String>> {
-    message_header(c, id)?;
+    if message_header(c, id)?.session_id != session_id {
+        return Err(AppError::Forbidden.into());
+    }
     c.query_row(
         "SELECT patch FROM message_file_changes WHERE message_id=?1 AND position=?2",
         params![id.to_string(), position],
@@ -1109,18 +1662,20 @@ fn seal_execution(
     result: &MessageResult,
     usage: Usage,
 ) -> Result<()> {
+    let result = encode(result)?;
     c.execute(
         "UPDATE messages
          SET execution_kind='finished', finished_at=?1, result=?2,
-         input_tokens=?3, output_tokens=?4, generation_ms=?5
+         input_tokens=?3, output_tokens=?4, generation_ms=?5, public_bytes=public_bytes+?7
          WHERE id=?6",
         params![
             at,
-            encode(result)?,
+            result,
             integer(usage.input_tokens)?,
             integer(usage.output_tokens)?,
             integer(usage.generation_ms)?,
-            id.to_string()
+            id.to_string(),
+            integer(result.len() as u64)?
         ],
     )
     .map_err(db)?;
@@ -1128,6 +1683,12 @@ fn seal_execution(
 }
 pub(super) fn recover(c: &mut Connection, at: &str) -> Result<usize> {
     let tx = c.transaction().map_err(db)?;
+    let running = query(
+        &tx,
+        "SELECT id FROM messages WHERE execution_kind='running'",
+        [],
+        |row| id::<MessageId>(row, "id"),
+    )?;
     tx.execute(
         "UPDATE sessions AS s
          SET revision=s.revision+1,updated_at=max(s.updated_at,m.started_at,?1)
@@ -1145,7 +1706,9 @@ pub(super) fn recover(c: &mut Connection, at: &str) -> Result<usize> {
             params![at, encode(&MessageResult::Interrupted)?],
         )
         .map_err(db)?;
-    super::requests::recover_in(&tx)?;
+    for id in running {
+        super::requests::finish_in(&tx, &message(&tx, id)?)?;
+    }
     tx.commit().map_err(db)?;
     Ok(count)
 }
@@ -1161,6 +1724,7 @@ pub(super) fn branches(c: &Connection, session: SessionId) -> Result<Vec<Branch>
         branch_row,
     )
 }
+#[cfg(test)]
 pub(super) fn communications(
     c: &Connection,
     root: SessionId,
@@ -1284,6 +1848,14 @@ pub(super) fn copy(c: &mut Connection, source: SessionId, destination: SessionId
         if let Some(source_id) = source_by_copy.get(&message.id) {
             copy_file_change_rows(&tx, &[(*source_id, message.id)])?;
         }
+        tx.execute(
+            "UPDATE messages SET public_bytes=public_bytes+?1 WHERE id=?2",
+            params![
+                integer(encode(&message.changes)?.len() as u64)?,
+                message.id.to_string()
+            ],
+        )
+        .map_err(db)?;
         seal_copied(&tx, message)?;
     }
     for b in &branches {
@@ -1347,13 +1919,12 @@ pub(super) fn prepare_branch(
         BranchAction::Fork { after, .. } => *after,
         BranchAction::Regenerate { assistant, .. } => {
             let output = message_header(c, *assistant)?;
-            regeneration_trigger(&output)?;
+            regeneration_input(c, &output)?;
             Some(*assistant)
         }
         BranchAction::Edit { user, .. } => {
             let input = message_header(c, *user)?;
-            ensure_editable(&input)?;
-            Some(*user)
+            Some(edit_anchor(c, &input)?.id)
         }
         BranchAction::Select { .. } => None,
     };

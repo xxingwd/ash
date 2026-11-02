@@ -1,6 +1,6 @@
 use std::{borrow::Cow, ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
-use ash_core::{define_tool, CancellationToken, Tool, ToolError, ToolOutput};
+use ash_core::{define_tool_with_options, CancellationToken, Tool, ToolError, ToolOutput};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -32,9 +32,10 @@ struct EditMatch {
 }
 
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
-    define_tool(
+    define_tool_with_options(
         "edit",
         "Edit one existing regular UTF-8 file using exact text replacements. Read the file first. Do not run an edit concurrently with other reads or writes of the same file. If any replacement fails, no changes are written; reread before retrying.",
+        ash_core::ToolOptions { preview, ..Default::default() },
         move |ctx, args: EditArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -47,9 +48,11 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
                 let text = format!(
                     "Successfully replaced {} block(s) in {}.",
                     count,
-                    result.display()
+                    result.0.display()
                 );
-                Ok(ToolOutput::from(text))
+                let mut output = ToolOutput::from(text);
+                output.changes = result.1;
+                Ok(output)
             }
         },
     )
@@ -62,7 +65,7 @@ async fn edit_file(
     edits: Vec<Replacement>,
     cancellation: CancellationToken,
     deadline: Instant,
-) -> Result<PathBuf, ToolError> {
+) -> Result<(PathBuf, Option<ash_core::LineChanges>), ToolError> {
     let requested = requested.to_string();
     let path = workspace.path(&requested);
     crate::path::run_file_mutation(cancellation, deadline, move |cancellation, deadline| {
@@ -87,13 +90,31 @@ async fn edit_file(
                 "edits did not change the resulting file".to_string(),
             ));
         }
+        let stats_deadline = deadline.min(Instant::now() + std::time::Duration::from_millis(100));
+        let diff = similar::TextDiff::configure()
+            .deadline(stats_deadline)
+            .diff_lines(original.as_str(), content.as_str());
+        let mut changes = ash_core::LineChanges {
+            additions: 0,
+            deletions: 0,
+        };
+        for change in diff.iter_all_changes() {
+            match change.tag() {
+                similar::ChangeTag::Insert => changes.additions += 1,
+                similar::ChangeTag::Delete => changes.deletions += 1,
+                similar::ChangeTag::Equal => {}
+            }
+        }
+        // A deadline may make the diff conservative. Omit such counts instead of presenting
+        // estimates, and keep presentation work from delaying other file mutations.
+        let changes = (Instant::now() < stats_deadline).then_some(changes);
         path.atomic_write(
             content.as_bytes(),
             Some(permissions),
             &cancellation,
             deadline,
         )?;
-        Ok(reported_path)
+        Ok((reported_path, changes))
     })
     .await
 }
@@ -234,11 +255,76 @@ fn replacement_line_ending(content: &str, start: usize, end: usize) -> &'static 
         .unwrap_or("\n")
 }
 
+fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
+    let path = input["path"].as_str().unwrap_or_default();
+    let mut preview = ash_core::ToolPreview::text(path);
+    if !path.is_empty() {
+        preview.resource = Some(ash_core::ToolResource::Edit { path: path.into() });
+    }
+    preview
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn reports_actual_changed_lines_once_after_a_successful_write() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let tool = tool(workspace).unwrap();
+        for (before, edits, expected) in [
+            (
+                "context\nold\nend\n",
+                serde_json::json!([{"oldText":"old","newText":"new\nextra"}]),
+                ash_core::LineChanges {
+                    additions: 2,
+                    deletions: 1,
+                },
+            ),
+            (
+                "first second",
+                serde_json::json!([{"oldText":"first","newText":"one"},{"oldText":"second","newText":"two"}]),
+                ash_core::LineChanges {
+                    additions: 1,
+                    deletions: 1,
+                },
+            ),
+            (
+                "same\r\nold",
+                serde_json::json!([{"oldText":"old","newText":"new"}]),
+                ash_core::LineChanges {
+                    additions: 1,
+                    deletions: 1,
+                },
+            ),
+        ] {
+            std::fs::write(root.path().join("stats.txt"), before).unwrap();
+            let args = serde_json::json!({"path":"stats.txt","edits":edits});
+            let mut preview = tool.preview(&args);
+            assert!(preview.changes.is_none());
+            let output = tool
+                .execute(
+                    ash_core::ToolContext {
+                        session_id: ash_core::SessionId::new(),
+                        message_id: ash_core::MessageId::new(),
+                        part_id: ash_core::PartId::new(),
+                        cancellation: CancellationToken::new(),
+                        deadline: Some(Instant::now() + Duration::from_secs(2)),
+                    },
+                    args,
+                )
+                .await
+                .unwrap();
+            tool.finish_preview(&mut preview, &output);
+            assert_eq!(preview.changes, Some(expected));
+            assert!(matches!(
+                preview.resource,
+                Some(ash_core::ToolResource::Edit { .. })
+            ));
+        }
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn rejects_fifo_and_releases_the_write_lock() {
@@ -281,7 +367,7 @@ mod tests {
             message_id: ash_core::MessageId::new(),
             part_id: ash_core::PartId::new(),
             cancellation: CancellationToken::new(),
-            deadline: Some(Instant::now() + Duration::from_secs(1)),
+            deadline: Some(Instant::now() + Duration::from_secs(3)),
         };
         context
             .run(write.execute(
@@ -449,7 +535,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, link);
+        assert_eq!(result.0, link);
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -472,7 +558,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result, root.path().join("input.txt"));
+        assert_eq!(result.0, root.path().join("input.txt"));
         assert_eq!(
             std::fs::read_to_string(root.path().join("input.txt")).unwrap(),
             "three\r\n"
@@ -495,7 +581,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result, root.path().join("large.txt"));
+        assert_eq!(result.0, root.path().join("large.txt"));
         let edited = std::fs::read_to_string(root.path().join("large.txt")).unwrap();
         assert_eq!(edited, format!("changed\n{}", &content[7..]));
     }
@@ -592,7 +678,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result, file_path);
+        assert_eq!(result.0, file_path);
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "three\r\n");
     }
 }

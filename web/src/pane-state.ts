@@ -4,6 +4,7 @@ import { writePreference } from './preferences';
 import type { ThoughtReading } from './thought';
 
 export const historyPageSize = 40;
+export const historyBatchSize = 5;
 
 export type ProcessReading = { top: number; following: boolean };
 export type FileChangeReading = {

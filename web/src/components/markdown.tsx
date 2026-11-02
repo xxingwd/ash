@@ -2,10 +2,10 @@ import { useWorkspace } from '../workspace-context';
 import { Portal } from 'solid-js/web';
 import { IconButton } from './icon-button';
 import { actions } from '../actions';
-import { createRenderEffect, createSignal, For, onCleanup, useContext } from 'solid-js';
+import { createRenderEffect, createSignal, For, onCleanup } from 'solid-js';
 import { markdown } from '../format';
 import type { CodeHighlighter } from '../highlight';
-import { inspect, ResourceHost } from '../inspector';
+import { inspect } from '../inspector';
 import { Icon } from './icon';
 
 // Only rich-text HTML needs a DOM patcher. Solid owns the shell, messages and controls.
@@ -16,12 +16,13 @@ function patch(node: Node, desired: Node): Node {
     return desired;
   }
   if (node instanceof Text && desired instanceof Text) {
-    if (node.data === desired.data) return node;
+    const current = node.data,
+      next = desired.data;
+    if (current === next) return node;
     let prefix = 0;
-    while (prefix < node.length && prefix < desired.length && node.data[prefix] === desired.data[prefix])
-      prefix++;
-    if (prefix < node.length) node.deleteData(prefix, node.length - prefix);
-    node.appendData(desired.data.slice(prefix));
+    while (prefix < current.length && prefix < next.length && current[prefix] === next[prefix]) prefix++;
+    if (prefix < current.length) node.deleteData(prefix, current.length - prefix);
+    node.appendData(next.slice(prefix));
     return node;
   }
   if (!(node instanceof Element) || !(desired instanceof Element)) return node;
@@ -39,9 +40,29 @@ function patch(node: Node, desired: Node): Node {
   while (node.childNodes.length > children.length) node.lastChild?.remove();
   return node;
 }
+
+// Chromium lays out very long unbroken text runs quadratically. Adjacent text nodes
+// keep the exact text and wrapping while bounding each native shaping run.
+function splitTextRuns(root: Element) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  for (const node of nodes) {
+    if (node.parentElement?.closest('pre, code')) continue;
+    if (node.length <= 512) continue;
+    const source = node.data,
+      fragment = document.createDocumentFragment();
+    for (let offset = 0; offset < source.length;) {
+      const end = source.charCodeAt(offset + 511);
+      const length = end >= 0xd800 && end <= 0xdbff ? 513 : 512;
+      fragment.append(document.createTextNode(source.slice(offset, offset + length)));
+      offset += length;
+    }
+    node.replaceWith(fragment);
+  }
+}
 export function Markdown(props: { text: string; streaming?: boolean; directory?: string }) {
   const workspace = useWorkspace();
-  const resourceHost = useContext(ResourceHost);
   let host!: HTMLDivElement;
   const [toolbars, setToolbars] = createSignal<HTMLElement[]>([]);
   const view = (
@@ -56,21 +77,17 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
           /^https?:\/\//i.test(element.getAttribute('href') ?? '')
         ) {
           event.preventDefault();
-          inspect(workspace(), { kind: 'url', url: element.href }, resourceHost);
+          inspect(workspace(), { kind: 'url', url: element.href });
         } else if (props.directory && element && !element.closest('pre')) {
           const path = element.getAttribute('data-resource-path');
           if (path) {
             event.preventDefault();
-            inspect(
-              workspace(),
-              {
-                kind: 'file',
-                directory: props.directory,
-                path,
-                line: Number(element.getAttribute('data-resource-line')) || undefined,
-              },
-              resourceHost,
-            );
+            inspect(workspace(), {
+              kind: 'file',
+              directory: props.directory,
+              path,
+              line: Number(element.getAttribute('data-resource-line')) || undefined,
+            });
           }
         }
       }}
@@ -86,6 +103,7 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
     const template = document.createElement('template');
     template.innerHTML = html;
     const next = template.content.firstElementChild!;
+    splitTextRuns(next);
     const previous = [...host.querySelectorAll<HTMLElement>('code[data-language]')];
     [...next.querySelectorAll<HTMLElement>('code[data-language]')].forEach((code, index) => {
       const cached = highlighted.get(previous[index]);

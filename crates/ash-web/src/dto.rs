@@ -174,6 +174,77 @@ pub struct Origin {
     pub session_id: String,
 }
 #[derive(Clone, Serialize, TS)]
+pub struct StepPreview {
+    pub id: String,
+    pub body: StepPreviewBody,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepPreviewBody {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Image {
+        alt: Option<String>,
+    },
+    Tool {
+        name: String,
+        phase: StepPhase,
+        waiting_for_agent: bool,
+    },
+    Summary {
+        phase: StepPhase,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StepPhase {
+    Preparing,
+    Running,
+    Finished,
+    Failed,
+    Cancelled,
+}
+impl From<ash_app::StepPhase> for StepPhase {
+    fn from(v: ash_app::StepPhase) -> Self {
+        match v {
+            ash_app::StepPhase::Preparing => Self::Preparing,
+            ash_app::StepPhase::Running => Self::Running,
+            ash_app::StepPhase::Finished => Self::Finished,
+            ash_app::StepPhase::Failed => Self::Failed,
+            ash_app::StepPhase::Cancelled => Self::Cancelled,
+        }
+    }
+}
+impl From<&ash_app::StepPreview> for StepPreview {
+    fn from(v: &ash_app::StepPreview) -> Self {
+        use ash_app::StepPreviewBody as Body;
+        Self {
+            id: v.id.to_string(),
+            body: match &v.body {
+                Body::Text { text } => StepPreviewBody::Text { text: text.clone() },
+                Body::Reasoning { text } => StepPreviewBody::Reasoning { text: text.clone() },
+                Body::Image { alt } => StepPreviewBody::Image { alt: alt.clone() },
+                Body::Tool {
+                    name,
+                    phase,
+                    waiting_for_agent,
+                } => StepPreviewBody::Tool {
+                    name: name.clone(),
+                    phase: (*phase).into(),
+                    waiting_for_agent: *waiting_for_agent,
+                },
+                Body::Summary { phase } => StepPreviewBody::Summary {
+                    phase: (*phase).into(),
+                },
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
 pub struct Session {
     pub id: String,
     pub project_id: String,
@@ -195,7 +266,7 @@ pub struct Session {
     pub dispatch_enabled: bool,
     pub stopping: bool,
     pub usage: Usage,
-    pub current_step: Option<Part>,
+    pub current_step: Option<StepPreview>,
 }
 impl From<&ash_app::SessionView> for Session {
     fn from(v: &ash_app::SessionView) -> Self {
@@ -223,7 +294,7 @@ impl From<&ash_app::SessionView> for Session {
             dispatch_enabled: v.dispatch_enabled,
             stopping: v.stopping,
             usage: v.usage.into(),
-            current_step: v.current_step.as_ref().and_then(Part::from_core),
+            current_step: v.current_step.as_ref().map(Into::into),
         }
     }
 }
@@ -267,6 +338,16 @@ pub enum Delivery {
     Consumed { by: MessageRef },
     Withdrawn { at: String },
 }
+impl From<&core::Delivery> for Delivery {
+    fn from(value: &core::Delivery) -> Self {
+        match value {
+            core::Delivery::Queued => Self::Queued,
+            core::Delivery::Claimed { by } => Self::Claimed { by: by.to_string() },
+            core::Delivery::Consumed { by } => Self::Consumed { by: by.into() },
+            core::Delivery::Withdrawn { at } => Self::Withdrawn { at: at.clone() },
+        }
+    }
+}
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Execution {
@@ -281,42 +362,193 @@ pub enum Execution {
         usage: Usage,
     },
 }
+impl From<&core::MessageExecution> for Execution {
+    fn from(value: &core::MessageExecution) -> Self {
+        match value {
+            core::MessageExecution::Running { started_at, usage } => Self::Running {
+                started_at: started_at.clone(),
+                usage: (*usage).into(),
+            },
+            core::MessageExecution::Finished {
+                started_at,
+                finished_at,
+                result,
+                usage,
+            } => Self::Finished {
+                started_at: started_at.clone(),
+                finished_at: finished_at.clone(),
+                result: result.into(),
+                usage: (*usage).into(),
+            },
+        }
+    }
+}
 #[derive(Clone, Serialize, TS)]
-pub struct ReceivedInput {
-    pub message_id: String,
-    pub session_id: String,
-    pub input: Input,
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum MessageState {
+    User {
+        mode: InputMode,
+        origin: InputOrigin,
+        queue_order: String,
+        queue: Delivery,
+    },
+    Assistant {
+        execution: Execution,
+    },
+    System {
+        execution: Execution,
+    },
+}
+impl From<&core::MessageState> for MessageState {
+    fn from(value: &core::MessageState) -> Self {
+        match value {
+            core::MessageState::Input {
+                order,
+                delivery,
+                mode,
+                origin,
+            } => Self::User {
+                mode: (*mode).into(),
+                origin: origin.into(),
+                queue_order: order.0.to_string(),
+                queue: delivery.into(),
+            },
+            core::MessageState::Assistant { execution } => Self::Assistant {
+                execution: execution.into(),
+            },
+            core::MessageState::Compaction { execution } => Self::System {
+                execution: execution.into(),
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResultContent {
+    Text { text: String },
+    Image { media_type: String, url: String },
+}
+#[derive(Clone, Serialize, TS)]
+pub struct ResultInput {
+    pub content: Vec<ResultContent>,
 }
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolResult {
     Ok {
         text: String,
-        attachments: Vec<Content>,
-        messages: Vec<ReceivedInput>,
+        attachments: Vec<ResultContent>,
     },
     Error {
         error: String,
     },
 }
-impl From<&Result<core::ToolOutput, String>> for ToolResult {
-    fn from(r: &Result<core::ToolOutput, String>) -> Self {
+#[derive(Clone, Serialize, TS)]
+pub struct ToolSummary {
+    pub success: bool,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PartDurability {
+    Temporary,
+    Confirmed,
+}
+impl From<ash_app::PartDurability> for PartDurability {
+    fn from(value: ash_app::PartDurability) -> Self {
+        match value {
+            ash_app::PartDurability::Temporary => Self::Temporary,
+            ash_app::PartDurability::Confirmed => Self::Confirmed,
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolResultResponse {
+    NotReady,
+    Available {
+        part_id: String,
+        durability: PartDurability,
+        content: ToolResult,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolInputResponse {
+    NotReady,
+    Available {
+        part_id: String,
+        durability: PartDurability,
+        #[ts(type = "Json")]
+        content: serde_json::Value,
+    },
+}
+impl From<ash_app::ToolInputResponse> for ToolInputResponse {
+    fn from(response: ash_app::ToolInputResponse) -> Self {
+        match response {
+            ash_app::ToolInputResponse::NotReady => Self::NotReady,
+            ash_app::ToolInputResponse::Available {
+                part_id,
+                durability,
+                content,
+            } => Self::Available {
+                part_id: part_id.to_string(),
+                durability: durability.into(),
+                content,
+            },
+        }
+    }
+}
+impl ToolResultResponse {
+    pub fn from_app(
+        value: &ash_app::ToolResultResponse,
+        session: core::SessionId,
+        message: core::MessageId,
+    ) -> Self {
+        match value {
+            ash_app::ToolResultResponse::NotReady => Self::NotReady,
+            ash_app::ToolResultResponse::Available {
+                part_id,
+                durability,
+                content,
+            } => Self::Available {
+                part_id: part_id.to_string(),
+                durability: (*durability).into(),
+                content: ToolResult::from_core(content, session, message, *part_id),
+            },
+        }
+    }
+}
+fn attachment_url(
+    session: core::SessionId,
+    message: core::MessageId,
+    part: core::PartId,
+    position: u32,
+) -> String {
+    format!("/api/session/attachment?session_id={session}&message_id={message}&part_id={part}&position={position}")
+}
+impl ToolResult {
+    fn from_core(
+        r: &Result<core::ToolOutput, String>,
+        session: core::SessionId,
+        message: core::MessageId,
+        part: core::PartId,
+    ) -> Self {
+        let mut position = 0;
+        let mut content = |content: &core::Content| match content {
+            core::Content::Text(text) => ResultContent::Text { text: text.clone() },
+            core::Content::Image { media_type, .. } => {
+                let url = attachment_url(session, message, part, position);
+                position += 1;
+                ResultContent::Image {
+                    media_type: media_type.clone(),
+                    url,
+                }
+            }
+        };
         match r {
             Ok(o) => Self::Ok {
                 text: o.text.clone(),
-                attachments: Input::from(&core::Input {
-                    content: o.attachments.clone(),
-                })
-                .content,
-                messages: o
-                    .messages
-                    .iter()
-                    .map(|m| ReceivedInput {
-                        message_id: m.message_id.to_string(),
-                        session_id: m.session_id.to_string(),
-                        input: (&m.input).into(),
-                    })
-                    .collect(),
+                attachments: o.attachments.iter().map(&mut content).collect(),
             },
             Err(error) => Self::Error {
                 error: error.clone(),
@@ -328,16 +560,14 @@ impl From<&Result<core::ToolOutput, String>> for ToolResult {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolProgress {
     Preparing {
-        input_text: String,
+        preview: ToolPreview,
     },
     Running {
-        #[ts(type = "Json")]
-        input: serde_json::Value,
+        preview: ToolPreview,
     },
     Finished {
-        #[ts(type = "Json")]
-        input: serde_json::Value,
-        result: ToolResult,
+        preview: ToolPreview,
+        result: ToolSummary,
     },
 }
 #[derive(Clone, Serialize, TS)]
@@ -349,6 +579,7 @@ pub enum SummaryProgress {
     Finished {
         text: String,
         covered_through: String,
+        covered_part: Option<String>,
         #[ts(type = "number")]
         elapsed_seconds: u64,
     },
@@ -371,11 +602,13 @@ impl From<&core::SummaryProgress> for SummaryProgress {
             core::SummaryProgress::Finished {
                 text,
                 covered_through,
+                covered_part,
                 elapsed_seconds,
                 ..
             } => Self::Finished {
                 text: text.clone(),
                 covered_through: covered_through.to_string(),
+                covered_part: covered_part.map(|id| id.to_string()),
                 elapsed_seconds: *elapsed_seconds,
             },
             core::SummaryProgress::Failed {
@@ -532,6 +765,9 @@ impl From<&core::ContextUpdate> for ContextUpdate {
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PartBody {
+    Received {
+        input_ids: Vec<String>,
+    },
     Context {
         update: ContextUpdate,
     },
@@ -540,13 +776,14 @@ pub enum PartBody {
     },
     Image {
         media_type: String,
-        data: String,
+        url: String,
         alt: Option<String>,
     },
     Reasoning {
         text: String,
         #[ts(type = "number")]
         elapsed_seconds: u64,
+        finished: bool,
     },
     Tool {
         call_id: String,
@@ -560,38 +797,44 @@ pub enum PartBody {
 #[derive(Clone, Serialize, TS)]
 pub struct Part {
     pub id: String,
+    pub durability: PartDurability,
     pub body: PartBody,
 }
 impl Part {
-    pub fn from_core(p: &core::Part) -> Option<Self> {
-        Some(Self {
+    pub fn from_view(
+        p: &ash_app::PartView,
+        session: core::SessionId,
+        message: core::MessageId,
+    ) -> Self {
+        Self {
             id: p.id.to_string(),
+            durability: p.durability.into(),
             body: match &p.body {
-                core::PartBody::ContextBaseline { .. } => return None,
-                core::PartBody::Context { update } => PartBody::Context {
+                ash_app::PartContent::Received { input_ids } => PartBody::Received {
+                    input_ids: input_ids.iter().map(ToString::to_string).collect(),
+                },
+                ash_app::PartContent::Context { update } => PartBody::Context {
                     update: update.into(),
                 },
-                core::PartBody::Text { text } => PartBody::Text { text: text.clone() },
-                core::PartBody::Image {
-                    media_type,
-                    data,
-                    alt,
-                } => PartBody::Image {
+                ash_app::PartContent::Text { text } => PartBody::Text { text: text.clone() },
+                ash_app::PartContent::Image { media_type, alt } => PartBody::Image {
                     media_type: media_type.clone(),
-                    data: base64::engine::general_purpose::STANDARD.encode(data),
+                    url: attachment_url(session, message, p.id, 0),
                     alt: alt.clone(),
                 },
-                core::PartBody::Reasoning {
+                ash_app::PartContent::Reasoning {
                     text,
                     elapsed_seconds,
+                    finished,
                 } => PartBody::Reasoning {
                     text: text.clone(),
                     elapsed_seconds: *elapsed_seconds,
+                    finished: *finished,
                 },
-                core::PartBody::Summary { progress } => PartBody::Summary {
+                ash_app::PartContent::Summary { progress } => PartBody::Summary {
                     progress: progress.into(),
                 },
-                core::PartBody::Tool {
+                ash_app::PartContent::Tool {
                     call_id,
                     name,
                     progress,
@@ -599,20 +842,26 @@ impl Part {
                     call_id: call_id.to_string(),
                     name: name.clone(),
                     progress: match progress {
-                        core::ToolProgress::Preparing { input_text } => ToolProgress::Preparing {
-                            input_text: input_text.clone(),
+                        ash_app::ToolProgressView::Preparing { preview } => {
+                            ToolProgress::Preparing {
+                                preview: preview.into(),
+                            }
+                        }
+                        ash_app::ToolProgressView::Running { preview } => ToolProgress::Running {
+                            preview: preview.into(),
                         },
-                        core::ToolProgress::Running { input } => ToolProgress::Running {
-                            input: input.clone(),
-                        },
-                        core::ToolProgress::Finished { input, result } => ToolProgress::Finished {
-                            input: input.clone(),
-                            result: result.into(),
-                        },
+                        ash_app::ToolProgressView::Finished { preview, result } => {
+                            ToolProgress::Finished {
+                                preview: preview.into(),
+                                result: ToolSummary {
+                                    success: result.success,
+                                },
+                            }
+                        }
                     },
                 },
             },
-        })
+        }
     }
 }
 #[derive(Clone, Serialize, TS)]
@@ -711,6 +960,52 @@ impl From<&core::FileChange> for FileChange {
     }
 }
 #[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    Active,
+    Passive,
+}
+impl From<core::InputMode> for InputMode {
+    fn from(value: core::InputMode) -> Self {
+        match value {
+            core::InputMode::Active => Self::Active,
+            core::InputMode::Passive => Self::Passive,
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputOrigin {
+    User,
+    Agent {
+        source: MessageRef,
+    },
+    AgentFinished {
+        execution: MessageRef,
+        result: MessageResult,
+    },
+    RequestCancelled {
+        request: MessageRef,
+    },
+}
+impl From<&core::InputOrigin> for InputOrigin {
+    fn from(value: &core::InputOrigin) -> Self {
+        match value {
+            core::InputOrigin::User => Self::User,
+            core::InputOrigin::Agent { source } => Self::Agent {
+                source: source.into(),
+            },
+            core::InputOrigin::AgentFinished { execution, result } => Self::AgentFinished {
+                execution: execution.into(),
+                result: result.into(),
+            },
+            core::InputOrigin::RequestCancelled { request } => Self::RequestCancelled {
+                request: request.into(),
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
 pub struct Message {
     pub id: String,
     pub session_id: String,
@@ -723,14 +1018,15 @@ pub struct Message {
     pub queue: Option<Delivery>,
     pub execution: Option<Execution>,
     pub reply_to: Option<MessageRef>,
-    pub source: Option<MessageRef>,
+    pub mode: Option<InputMode>,
+    pub origin: Option<InputOrigin>,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub changes: Option<FileChanges>,
 }
-impl From<&core::Message> for Message {
-    fn from(m: &core::Message) -> Self {
+impl From<&ash_app::MessageView> for Message {
+    fn from(m: &ash_app::MessageView) -> Self {
         Self {
             id: m.id.to_string(),
             session_id: m.session_id.to_string(),
@@ -745,37 +1041,191 @@ impl From<&core::Message> for Message {
                 core::MessageKind::Normal => MessageKind::Normal,
                 core::MessageKind::Compaction => MessageKind::Compaction,
             },
-            parts: m.parts.iter().filter_map(Part::from_core).collect(),
+            parts: m
+                .parts
+                .iter()
+                .map(|part| Part::from_view(part, m.session_id, m.id))
+                .collect(),
             queue_order: m.queue_order().map(|o| o.0.to_string()),
-            queue: m.delivery().map(|q| match q {
-                core::Delivery::Queued => Delivery::Queued,
-                core::Delivery::Claimed { by } => Delivery::Claimed { by: by.to_string() },
-                core::Delivery::Consumed { by } => Delivery::Consumed { by: by.into() },
-                core::Delivery::Withdrawn { at } => Delivery::Withdrawn { at: at.clone() },
-            }),
-            execution: m.execution().map(|e| match e {
-                core::MessageExecution::Running { started_at, usage } => Execution::Running {
-                    started_at: started_at.clone(),
-                    usage: (*usage).into(),
-                },
-                core::MessageExecution::Finished {
-                    started_at,
-                    finished_at,
-                    result,
-                    usage,
-                } => Execution::Finished {
-                    started_at: started_at.clone(),
-                    finished_at: finished_at.clone(),
-                    result: result.into(),
-                    usage: (*usage).into(),
-                },
-            }),
+            queue: m.delivery().map(Into::into),
+            execution: m.execution().map(Into::into),
             reply_to: m.reply_to.as_ref().map(Into::into),
-            source: m.source.as_ref().map(Into::into),
+            mode: match &m.state {
+                core::MessageState::Input { mode, .. } => Some((*mode).into()),
+                _ => None,
+            },
+            origin: match &m.state {
+                core::MessageState::Input { origin, .. } => Some(origin.into()),
+                _ => None,
+            },
             created_at: m.created_at.clone(),
             changes: match m.role() {
                 core::Role::Assistant => m.changes.as_ref().map(Into::into),
                 core::Role::User | core::Role::System => None,
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct HistoryRange {
+    #[ts(type = "number")]
+    pub start_depth: u64,
+    pub range_id: String,
+    pub branch_id: String,
+    pub path_head: Option<String>,
+    pub message_ids: Vec<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+impl From<&ash_app::HistoryRange> for HistoryRange {
+    fn from(value: &ash_app::HistoryRange) -> Self {
+        Self {
+            start_depth: value.start_depth,
+            range_id: value.range_id.clone(),
+            branch_id: value.branch_id.to_string(),
+            path_head: value.path_head.map(|id| id.to_string()),
+            message_ids: value.message_ids.iter().map(ToString::to_string).collect(),
+            before: value.before.map(|id| id.to_string()),
+            after: value.after.map(|id| id.to_string()),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct CommunicationPreview {
+    pub id: String,
+    pub session_id: String,
+    pub source: MessageRef,
+    pub queue: Delivery,
+    pub created_at: String,
+    pub text: String,
+}
+impl From<&ash_app::CommunicationPreview> for CommunicationPreview {
+    fn from(value: &ash_app::CommunicationPreview) -> Self {
+        Self {
+            id: value.id.to_string(),
+            session_id: value.session_id.to_string(),
+            source: (&value.source).into(),
+            queue: match &value.delivery {
+                core::Delivery::Queued => Delivery::Queued,
+                core::Delivery::Claimed { by } => Delivery::Claimed { by: by.to_string() },
+                core::Delivery::Consumed { by } => Delivery::Consumed { by: by.into() },
+                core::Delivery::Withdrawn { at } => Delivery::Withdrawn { at: at.clone() },
+            },
+            created_at: value.created_at.clone(),
+            text: value.text.clone(),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct CommunicationPage {
+    pub entries: Vec<CommunicationPreview>,
+    pub before: Option<String>,
+}
+impl From<&ash_app::CommunicationPage> for CommunicationPage {
+    fn from(value: &ash_app::CommunicationPage) -> Self {
+        Self {
+            entries: value.entries.iter().map(Into::into).collect(),
+            before: value.before.map(|id| id.to_string()),
+        }
+    }
+}
+#[derive(Clone, Serialize, serde::Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryPosition {
+    Latest,
+    Before {
+        #[ts(type = "string")]
+        message_id: core::MessageId,
+    },
+    Anchor {
+        #[ts(type = "string")]
+        message_id: core::MessageId,
+    },
+    After {
+        #[ts(type = "string")]
+        message_id: core::MessageId,
+    },
+}
+impl From<HistoryPosition> for ash_app::HistoryPosition {
+    fn from(value: HistoryPosition) -> Self {
+        match value {
+            HistoryPosition::Latest => Self::Latest,
+            HistoryPosition::Before { message_id } => Self::Before { message_id },
+            HistoryPosition::Anchor { message_id } => Self::Anchor { message_id },
+            HistoryPosition::After { message_id } => Self::After { message_id },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReadPage {
+    History {
+        range: HistoryRange,
+        messages: Vec<Message>,
+    },
+    Queue {
+        range_id: String,
+        branch_id: String,
+        after: Option<String>,
+        messages: Vec<Message>,
+        next: Option<String>,
+    },
+    Communications {
+        page: CommunicationPage,
+    },
+    Message {
+        range_id: String,
+        message: Box<Message>,
+    },
+    Error {
+        error: ReadError,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+pub struct ReadError {
+    pub kind: String,
+    pub message: String,
+    pub message_id: Option<String>,
+}
+impl From<&ash_app::ReadPage> for ReadPage {
+    fn from(value: &ash_app::ReadPage) -> Self {
+        match value {
+            ash_app::ReadPage::History { range, messages } => Self::History {
+                range: range.into(),
+                messages: messages
+                    .iter()
+                    .map(|message| message.as_ref().into())
+                    .collect(),
+            },
+            ash_app::ReadPage::Queue { range_id, page } => Self::Queue {
+                range_id: range_id.clone(),
+                branch_id: page.branch_id.to_string(),
+                after: page.after.map(|order| order.0.to_string()),
+                messages: page
+                    .messages
+                    .iter()
+                    .map(|message| message.as_ref().into())
+                    .collect(),
+                next: page.next.map(|order| order.0.to_string()),
+            },
+            ash_app::ReadPage::Communications { page } => {
+                Self::Communications { page: page.into() }
+            }
+            ash_app::ReadPage::Message { range_id, message } => Self::Message {
+                range_id: range_id.clone(),
+                message: Box::new(message.as_ref().into()),
+            },
+            ash_app::ReadPage::Error { error } => Self::Error {
+                error: ReadError {
+                    kind: crate::rpc::app_error_kind(error.kind).into(),
+                    message: error.message.clone(),
+                    message_id: match error.kind {
+                        core::AppError::MessageTooLarge { message_id } => {
+                            Some(message_id.to_string())
+                        }
+                        _ => None,
+                    },
+                },
             },
         }
     }
@@ -787,6 +1237,10 @@ pub struct Snapshot {
     pub sessions: Vec<Session>,
     pub branches: Vec<Branch>,
     pub messages: Vec<Message>,
+    pub history: Option<HistoryRange>,
+    pub queue_next: Option<String>,
+    pub queue_range_id: Option<String>,
+    pub communications: CommunicationPage,
 }
 impl From<&ash_app::Snapshot> for Snapshot {
     fn from(s: &ash_app::Snapshot) -> Self {
@@ -804,6 +1258,10 @@ impl From<&ash_app::Snapshot> for Snapshot {
             sessions: s.sessions.iter().map(Into::into).collect(),
             branches: s.branches.iter().map(Into::into).collect(),
             messages: s.messages.iter().map(|m| m.as_ref().into()).collect(),
+            history: s.history.as_ref().map(Into::into),
+            queue_next: s.queue_next.map(|order| order.0.to_string()),
+            queue_range_id: s.queue_range_id.clone(),
+            communications: (&s.communications).into(),
         }
     }
 }
@@ -811,6 +1269,110 @@ impl From<&ash_app::Snapshot> for Snapshot {
 pub struct BranchChange {
     pub snapshot: Snapshot,
     pub draft: Option<Input>,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PartOperation {
+    Insert {
+        part: Part,
+    },
+    Replace {
+        part: Part,
+    },
+    Append {
+        part_id: String,
+        #[ts(type = "number")]
+        offset: u64,
+        text: String,
+    },
+    StartTool {
+        part_id: String,
+        preview: ToolPreview,
+    },
+    FinishTool {
+        preview: ToolPreview,
+        part_id: String,
+        result: ToolSummary,
+    },
+    FinishReasoning {
+        part_id: String,
+        #[ts(type = "number")]
+        elapsed_seconds: u64,
+    },
+    Confirm {
+        part_ids: Vec<String>,
+    },
+    Remove {
+        part_ids: Vec<String>,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+pub struct MessageUpdate {
+    pub session_id: String,
+    pub message_id: String,
+    pub state: Option<MessageState>,
+    pub changes: Option<FileChanges>,
+    pub operations: Vec<PartOperation>,
+}
+impl From<&ash_app::MessageUpdate> for MessageUpdate {
+    fn from(value: &ash_app::MessageUpdate) -> Self {
+        use ash_app::PartOperation as Operation;
+        Self {
+            session_id: value.session_id.to_string(),
+            message_id: value.message_id.to_string(),
+            state: value.state.as_ref().map(Into::into),
+            changes: value.changes.as_ref().map(Into::into),
+            operations: value
+                .operations
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Insert { part } => PartOperation::Insert {
+                        part: Part::from_view(part, value.session_id, value.message_id),
+                    },
+                    Operation::Replace { part } => PartOperation::Replace {
+                        part: Part::from_view(part, value.session_id, value.message_id),
+                    },
+                    Operation::Append {
+                        part_id,
+                        offset,
+                        text,
+                    } => PartOperation::Append {
+                        part_id: part_id.to_string(),
+                        offset: offset.0,
+                        text: text.clone(),
+                    },
+                    Operation::StartTool { part_id, preview } => PartOperation::StartTool {
+                        part_id: part_id.to_string(),
+                        preview: preview.into(),
+                    },
+                    Operation::FinishTool {
+                        part_id,
+                        result,
+                        preview,
+                    } => PartOperation::FinishTool {
+                        preview: preview.into(),
+                        part_id: part_id.to_string(),
+                        result: ToolSummary {
+                            success: result.success,
+                        },
+                    },
+                    Operation::FinishReasoning {
+                        part_id,
+                        elapsed_seconds,
+                    } => PartOperation::FinishReasoning {
+                        part_id: part_id.to_string(),
+                        elapsed_seconds: *elapsed_seconds,
+                    },
+                    Operation::Confirm { part_ids } => PartOperation::Confirm {
+                        part_ids: part_ids.iter().map(ToString::to_string).collect(),
+                    },
+                    Operation::Remove { part_ids } => PartOperation::Remove {
+                        part_ids: part_ids.iter().map(ToString::to_string).collect(),
+                    },
+                })
+                .collect(),
+        }
+    }
 }
 impl From<&ash_app::BranchChange> for BranchChange {
     fn from(c: &ash_app::BranchChange) -> Self {
@@ -823,16 +1385,41 @@ impl From<&ash_app::BranchChange> for BranchChange {
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project { project: Project },
-    Preferences { model: String },
-    Session { view: Box<Session> },
-    SessionDeleted { session_id: String },
-    Branch { branch: Branch },
-    MessageUpsert { message: Box<Message> },
+    Project {
+        project: Project,
+    },
+    Preferences {
+        model: String,
+    },
+    Session {
+        view: Box<Session>,
+    },
+    SessionDeleted {
+        session_id: String,
+    },
+    Branch {
+        branch: Branch,
+    },
+    MessageBaseline {
+        range_id: String,
+        message: Box<Message>,
+    },
+    Communication {
+        preview: CommunicationPreview,
+    },
+    QueueChanged {
+        session_id: String,
+    },
+    MessageUpdate {
+        update: MessageUpdate,
+    },
 }
 impl From<&ash_app::Change> for Change {
     fn from(c: &ash_app::Change) -> Self {
         match c {
+            ash_app::Change::MessageUpdate { update } => Self::MessageUpdate {
+                update: update.into(),
+            },
             ash_app::Change::Project { project } => Self::Project {
                 project: project.into(),
             },
@@ -848,14 +1435,21 @@ impl From<&ash_app::Change> for Change {
             ash_app::Change::Branch { branch } => Self::Branch {
                 branch: branch.into(),
             },
-            ash_app::Change::MessageUpsert { message } => Self::MessageUpsert {
+            ash_app::Change::MessageBaseline { range_id, message } => Self::MessageBaseline {
+                range_id: range_id.clone(),
                 message: Box::new(message.as_ref().into()),
+            },
+            ash_app::Change::Communication { preview } => Self::Communication {
+                preview: preview.into(),
+            },
+            ash_app::Change::QueueChanged { session_id } => Self::QueueChanged {
+                session_id: session_id.to_string(),
             },
         }
     }
 }
 pub(crate) fn typescript() -> String {
-    let mut result=String::from("// Generated by cargo run -p ash-web --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
+    let mut result=String::from("// Generated by cargo run -p ash-web --no-default-features --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
     let config = ts_rs::Config::default();
     for declaration in [
         Content::decl(&config),
@@ -868,13 +1462,30 @@ pub(crate) fn typescript() -> String {
         Scope::decl(&config),
         Origin::decl(&config),
         Session::decl(&config),
+        StepPreview::decl(&config),
+        StepPreviewBody::decl(&config),
+        StepPhase::decl(&config),
         Branch::decl(&config),
         MessageRef::decl(&config),
         Delivery::decl(&config),
         Execution::decl(&config),
-        ReceivedInput::decl(&config),
+        ResultContent::decl(&config),
+        ResultInput::decl(&config),
         ToolResult::decl(&config),
         ToolProgress::decl(&config),
+        ToolPreview::decl(&config),
+        ToolResource::decl(&config),
+        LineChanges::decl(&config),
+        ToolSummary::decl(&config),
+        PartDurability::decl(&config),
+        ToolResultResponse::decl(&config),
+        ToolInputResponse::decl(&config),
+        HistoryRange::decl(&config),
+        CommunicationPreview::decl(&config),
+        CommunicationPage::decl(&config),
+        HistoryPosition::decl(&config),
+        ReadPage::decl(&config),
+        ReadError::decl(&config),
         SummaryProgress::decl(&config),
         InstructionFile::decl(&config),
         CatalogEntry::decl(&config),
@@ -896,12 +1507,77 @@ pub(crate) fn typescript() -> String {
         Snapshot::decl(&config),
         BranchChange::decl(&config),
         Change::decl(&config),
+        InputMode::decl(&config),
+        InputOrigin::decl(&config),
+        MessageState::decl(&config),
+        MessageUpdate::decl(&config),
+        PartOperation::decl(&config),
     ] {
         result.push_str("export ");
         result.push_str(&declaration);
         result.push('\n');
     }
     result
+}
+
+#[derive(Clone, Serialize, TS)]
+pub struct ToolPreview {
+    pub description: String,
+    pub resource: Option<ToolResource>,
+    pub changes: Option<LineChanges>,
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolResource {
+    File {
+        path: String,
+        line: Option<f64>,
+        limit: Option<f64>,
+        read: bool,
+    },
+    Edit {
+        path: String,
+    },
+    Url {
+        url: String,
+    },
+    Session {
+        session_id: String,
+    },
+}
+#[derive(Clone, Serialize, TS)]
+pub struct LineChanges {
+    pub additions: f64,
+    pub deletions: f64,
+}
+impl From<&core::ToolPreview> for ToolPreview {
+    fn from(value: &core::ToolPreview) -> Self {
+        Self {
+            description: value.description.clone(),
+            changes: value.changes.map(|c| LineChanges {
+                additions: c.additions as f64,
+                deletions: c.deletions as f64,
+            }),
+            resource: value.resource.as_ref().map(|r| match r {
+                core::ToolResource::File {
+                    path,
+                    line,
+                    limit,
+                    read,
+                } => ToolResource::File {
+                    path: path.clone(),
+                    line: line.map(|n| n as f64),
+                    limit: limit.map(|n| n as f64),
+                    read: *read,
+                },
+                core::ToolResource::Edit { path } => ToolResource::Edit { path: path.clone() },
+                core::ToolResource::Url { url } => ToolResource::Url { url: url.clone() },
+                core::ToolResource::Session { session_id } => ToolResource::Session {
+                    session_id: session_id.to_string(),
+                },
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -928,7 +1604,8 @@ mod tests {
             }),
             ash_core::Part::new(ash_core::PartBody::Context { update }),
         ];
-        let json = serde_json::to_value(super::Message::from(&message)).unwrap();
+        let json = serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&message)))
+            .unwrap();
         assert_eq!(json["parts"].as_array().unwrap().len(), 1);
         assert_eq!(json["parts"][0]["body"]["kind"], "context");
         assert_eq!(json["parts"][0]["body"]["update"]["kind"], "instructions");
@@ -965,7 +1642,9 @@ mod tests {
             }],
             500,
         );
-        let json = serde_json::to_value(super::Message::from(&assistant)).unwrap();
+        let json =
+            serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&assistant)))
+                .unwrap();
         assert_eq!(json["changes"]["total"], 1);
         assert_eq!(json["changes"]["files"][0]["path"], "a.txt");
         assert!(json["changes"]["files"][0].get("patch").is_none());
@@ -973,7 +1652,8 @@ mod tests {
             json["changes"]["files"][0]["stats"],
             serde_json::json!({"kind": "binary"})
         );
-        let user = serde_json::to_value(super::Message::from(&message)).unwrap();
+        let user = serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&message)))
+            .unwrap();
         assert!(user.get("changes").is_none());
     }
 }

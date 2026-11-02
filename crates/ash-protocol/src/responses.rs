@@ -74,6 +74,9 @@ fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
             input.push(json!({"role": "assistant", "content": std::mem::take(&mut text)}));
         }
         match item.as_ref() {
+            Item::Input(value) => {
+                input.push(json!({"role":"user", "content": responses_content(&value.content)}));
+            }
             Item::Context(update) => {
                 input.push(json!({"role":"user", "content":responses_content(&update.model_input().content)}));
             }

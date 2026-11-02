@@ -59,7 +59,10 @@ time or a numeric public sequence. Failed and cancelled summaries preserve the o
 
 SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images. Agent request/creation tables hold only routing and idempotency metadata; content remains in Messages.
 All typed images, including tool attachments and received Agent inputs, use BLOBs. Headers and
-indexed parent traversal are loaded before a batch of selected Parts and a batch of their images;
+indexed parent traversal are loaded before a batch of selected Parts. Public reads use only payload;
+finished tool results live in nullable result_payload on the same row, provider data in provider, and image
+metadata references part_images(media_type,data). There is no duplicate full/light JSON. Internal model,
+copy and export reads restore the complete typed result and selected images in batches;
 other branches' payloads are not read. Summary coverage stops model-context traversal before covered
 images. Foreign keys, immutable-content triggers, CHECKs and uniqueness constraints protect the
 model. WAL, FULL synchronization and a canonical-directory OS lock protect local durability.
@@ -112,8 +115,10 @@ confirms the original fact, even after branch selection, archival or stopping; c
 conflicts. Only a new genuine submission enables dispatch. Browser identity and exact input are
 saved before transport; unknown results reuse that identity. Reconnection never resends work.
 
-The selected branch's FIFO head is claimed atomically. A reserved head blocks later inputs rather
-than allowing them to overtake it. Agent inputs and human inputs share the same queue. Single-message
+The selected branch's FIFO head is claimed atomically only with Active or explicit Resume authorization.
+A Passive head retains FIFO order and may be claimed when a later Active input authorizes work.
+A reserved head blocks later inputs rather than allowing them to overtake it. Agent and human inputs
+share the same queue; running executions consume later inputs through Received at safe boundaries. Single-message
 cancel releases reservations and continues eligible queued work; Failed/Interrupted pause it.
 Runtime keeps scheduling eligibility, round-robin order and wakeups together in Scheduler.
 Root stop disables scheduling, cancels and joins its scope, preserving queued inputs. Pending branch
@@ -121,17 +126,19 @@ operations settle before the stop barrier is released, so regenerated input also
 new genuine input enables work. No read, subscription, reconnect or unarchive activates execution.
 Startup marks running Messages Interrupted and starts all queues disabled; it never replays tools.
 
-The engine owns a non-Clone Committer. Confirmed Parts, consumed Agent inputs and cumulative usage
+The engine owns a non-Clone Committer. Confirmed Parts, received inputs and cumulative usage
 commit in one transaction before the next model request. Projection append, capability validation,
 effective catalog budgets, output/context size checks and continuation filtering run on a candidate
 before this commit. A rejected commit leaves the previous execution State intact. Compaction follows
 the same order, validating the replacement projection before atomically confirming the Finished Summary
-and its baseline. A runtime temporary tail overlays durable
-Parts for display. Streaming, retries and terminal completion emit complete Message upserts. An
-upsert replaces the whole Parts array, so removed temporary text disappears; it is not append-only.
-Confirmed tool effects remain after cancellation, while unfinished attempts are discarded. CLI
-reads durable Parts and prints each PartId once. Event arrival drives dispatch; preview batching
-timers never scan business state.
+and its baseline. Runtime is the only mutable owner of streamed Parts. Engine sends domain inserts,
+text fragments and phase endings, then hands off one immutable completed batch and requests confirmation
+by PartId. Store returns that same batch after its transaction; neither it nor Runtime rebuilds the entire
+message as a commit receipt. Engine installs its prevalidated context/capabilities only after acknowledgement.
+Runtime emits typed MessageUpdate operations, including UTF-16 append offsets, confirmation and removal.
+Confirmed tool effects survive cancellation; unconfirmed attempts are discarded. CLI reads durable Parts
+and prints each PartId once. Event arrival drives dispatch; one Runtime publisher batches at 50 ms.
+Execution, observation and transport channels have item and byte bounds; slow observers cannot block execution.
 
 ModelContext is an execution-local projection of user inputs and ordered Items, with no persisted
 execution boundaries. Providers emit each tool call and result before the next Item; tool execution
@@ -159,8 +166,8 @@ cancel and join current execution before switching the cursor. Revision and targ
 before cancellation. Other clients observing the session receive an authoritative path Snapshot.
 
 Regenerate forks before the assistant's triggering user Message and enqueues a fresh input in that
-new branch. Editing a sent user Message forks before it and returns its exact Input, including
-images, as a local draft. Withdrawing pending user input does not require a fork. Fork and selection
+new branch. Editing a sent human input forks before its execution's initial anchor and returns its exact Input, including
+images, as a local draft; later received inputs remain consumed on the old branch. Withdrawing pending user input does not require a fork. Fork and selection
 do not roll back file effects, commands or messages already delivered to other Agents.
 
 Copy creates an independent root Session and copies all persisted branches/messages/parts, including
@@ -197,30 +204,39 @@ A bound panel can observe another session without changing its owner. Shared sco
 reconnect and obsolete callback rejection belong to the subscription manager. New view/panel state
 has no persistence layer; existing command identities and draft storage retain their contracts.
 
-Projects/project/session scopes return complete public snapshots followed by changes. A session
-snapshot contains the selected path, selected pending queue, all branch cursors, related Agent
-summaries and actual communications. Other branches' payloads are loaded when selected. No content
-fetch, cursor history API, polling or separate collaboration log is required to render it. Session
-views include the current Part from the live execution or the selected head, excluding Context preparation Parts. It is not stored
-separately or summarized. Cards reuse the conversation Step renderer. Project subscribers receive
-this Part with session changes. Overviews publish at step identity changes, tool or summary phase
-changes, content commits and execution lifecycle or other session data changes. Text, tool argument,
-reasoning duration and usage deltas within a step do not publish overviews. There is no overview
-refresh timer or separate Step subscription. The engine publishes new Parts immediately, while
-throttling content deltas within a Part. Active executions own confirmed messages and temporary
-Parts, with no cached Session view. Step transitions are detected by borrowing the previous and next
-Parts before mutation; only a transition rebuilds and publishes the ordinary Session view from the
-same source as snapshots and lifecycle events. Complete Message upserts retain their 50 ms cadence
-and go only to session scopes. Queue changes update session data, not execution status.
+Projects/project/session scopes share one bounded observation FIFO. Session snapshots contain the latest
+history page, FIFO queue head, an active public baseline, branch cursors, related Agent summaries and bounded
+communication previews. Public MessageView preserves complete loaded text and bounded tool previews; it excludes provider
+state, tool arguments, tool result content and image bytes. Pages select at most 20 headers before one batch of public Parts;
+8 MiB per-message and 12 MiB per-page budgets shorten contiguous pages or return an identified error.
 
-Snapshot capture and registration share Runtime's mutation boundary. Matching registrations are
-fixed at publication; a connection writer preserves response/event order. Branch changes send a
-replacement Snapshot to existing session subscribers. Clients maintain one canonical Message map
-and derive visible history from the selected parent path; UI state is draft, focus, selection,
-scrolling and observation ownership. A Message upsert replaces content while unchanged Part IDs
-retain DOM nodes. Reconnect restores scopes still in use, including pinned Agent panels, from new
-snapshots. Old connection callbacks cannot mutate current state. Rendering windows limit DOM, not
-stored facts. No replay, ack window, generic JSON patch or capability negotiation is introduced.
+The browser requests five history messages initially, then fills a short viewport with serial five-message
+pages after content mounts. Near-top prefetch keeps the visible anchor stable; filling stops once the
+viewport is full. Client page sizes remain within the host's 20-message and byte limits.
+
+History/queue/communication/detail RPCs acknowledge acceptance; their baselines arrive only through the
+same observation stream as subsequent updates. Runtime flushes pending updates, captures a page and registers
+its explicit range at one serial boundary. Cancelling a queued read yields one error and no range. Range
+release is idempotent and does not release overlapping or independently active baselines. Branch changes
+send bounded replacement snapshots. Page positions follow ancestry, including inherited Fork prefixes.
+
+SessionView carries a 160-character StepPreview, never a full Part. Cards render plain text; full Markdown,
+arguments and explicit result disclosures belong to the conversation. Overview publication follows step,
+phase, confirmation and lifecycle changes, not text/usage tokens. No overview timer or per-card history scope
+exists. Tool summaries are derived by one App rule, including navigation destinations; Web only translates.
+
+Clients share message/page facts, observation ownership and a bounded tool-result cache. Panes independently
+own visibility, scroll, focus, selections and disclosure state. Confirmed Part identities and unchanged input
+objects remain stable. Offscreen pages can be evicted with range release while mounted/selected content and
+active messages remain protected. Reconnect validates service identity and fresh baselines; anchor pages
+restore reading and explicit gap reads reconnect retained segments. Unknown-submit verification remains an
+independent bounded read and never installs a potentially older response over the live projection.
+
+Tool results are requested only for expanded near-visible disclosures, shared across panes, and promoted
+on Part confirmation without rereading. Retractions invalidate late responses. Attachments and file patches
+use session/message/part-or-position ownership, never arbitrary resource paths. These read paths cannot
+activate execution, select branches, consume queues or alter model context. No replay log, ACK window,
+generic JSON patch or second mutable execution mirror is introduced.
 
 Archive affects navigation only. Permanent deletion cancels/joins the selected Agent scope and
 atomically deletes its sessions, branches and messages. Other sessions keep independent copies
@@ -230,3 +246,40 @@ drains necessary commits, closes resources and Store, then releases the director
 Agent display status is a coarse hint derived by the shared Web agent-status module from Session
 facts. Sidebar, Agent summaries and board filters use the same idle/running/waiting judgment.
 The latest Part supplies a useful hint; parallel tools do not require an exact aggregate state.
+
+### 会话概览读取
+
+`SessionView.current_step` 使用 App 层的 `StepPreview`，从活动 Part 或所选分支头派生，不新增持久事实。
+各字符串最多 160 个 Unicode 字符，工具仅公开名称、阶段及既有 Agent 请求等待提示。
+Store 在 SQL 中选择有界字段，不读取 Provider 列或恢复图片；结果正文与公开 payload 已物理分列，
+预览 JSON 提取不再解析工具结果。
+Web DTO 机械转换预览；卡片使用纯文本，完整 Markdown、工具参数与输出在会话面板展示。
+文件 patch 读取以 SessionId/MessageId/position 定位，Store 校验消息归属，不依赖当前分支选择。
+
+### 工具预览与详情边界
+
+Tool::preview 提供有界的 ToolPreview；Tool::finish_preview 只在成功后补充执行事实。
+内置工具在各自模块定义资源和摘要，MCP 使用通用有界摘要；Recording、targets、instructions
+等包装器转发两个钩子。Edit 的实际增删行数在文件工作线程生成，不在 Runtime 或浏览器重算。
+前端只按 file/edit/url/session 能力渲染与跳转，不维护内置工具名分支。
+
+message_parts.payload 只含预览，input_payload 和 result_payload 分别保存完整输入和输出；
+内部读取还原完整 Part。公开 SQLite 投影不选择这两列、Provider 或图片 BLOB，读取预算按预览计量。
+活动参数仅在 Engine/Runtime 私有状态中组装，生成参数的片段不作为公开 Append 发布。
+session/toolInput 与 session/toolResult 分别校验 SessionId/MessageId/PartId，正文可见且展开才读取。
+两类读取共享四并发和 32 MiB 缓存，按 Part 身份确认、撤回与重连；已加载内容在本次展开期间
+保持节点和高度，收起释放需求。Read 合并保持调用顺序，按各行可见性激活，避免一次展开读取整组。
+
+## Unified execution input
+
+InputMode controls scheduling; InputOrigin records trusted provenance. Neither is inferred from text.
+The Runtime grants bounded inbox batches to an Open execution and owns its unconfirmed reservations.
+The engine builds and validates a candidate State, commits an independent Received Part with local
+input identities, then installs the candidate. SQLite atomically confirms Parts, consumption and usage.
+ToolOutput carries only the tool's own output. Normal completion closes receiving through the same
+serialized Runtime; Passive input never authorizes idle dispatch. See [COLLABORATION.md](COLLABORATION.md).
+
+A Summary can cover a complete historical execution or a confirmed Part prefix of the current one.
+The latter records both MessageId and PartId; restoration replaces the covered prefix with summary
+and a continuation input, restores the effective Context baseline, and replays the uncovered tail.
+Copy remaps both cursor identities. Unconfirmed received inputs are never included in a summary.

@@ -20,23 +20,11 @@ fn images(body: &mut PartBody) -> impl Iterator<Item = &mut Arc<[u8]>> {
             output
                 .attachments
                 .iter_mut()
-                .chain(
-                    output
-                        .messages
-                        .iter_mut()
-                        .flat_map(|message| &mut message.input.content),
-                )
                 .filter_map(|content| match content {
                     Content::Image { data, .. } => Some(data),
                     Content::Text(_) => None,
                 })
         }))
-}
-
-pub(super) fn split(body: &PartBody) -> (PartBody, Vec<Arc<[u8]>>) {
-    let mut metadata = body.clone();
-    let bytes = images(&mut metadata).map(std::mem::take).collect();
-    (metadata, bytes)
 }
 
 pub(super) fn restore(body: &mut PartBody, bytes: Vec<Arc<[u8]>>) -> Result<()> {
@@ -55,8 +43,7 @@ mod tests {
     use super::*;
     use crate::{storage::Store, Session};
     use ash_core::{
-        BranchId, Input, MessageId, MessageResult, Part, ReceivedInput, SessionId, ToolCallId,
-        ToolOutput, Usage,
+        BranchId, Input, MessageId, MessageResult, Part, SessionId, ToolCallId, ToolOutput, Usage,
     };
 
     #[tokio::test]
@@ -98,11 +85,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, assistant) = store
-            .claim(branch, Default::default())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
         let image = |size, byte| Content::Image {
             media_type: "image/png".into(),
             data: vec![byte; size].into(),
@@ -121,6 +104,7 @@ mod tests {
             .await
             .unwrap();
         let part = Part::new(PartBody::Tool {
+            preview: Default::default(),
             call_id: ToolCallId::new(),
             name: "send_message".into(),
             progress: ToolProgress::Finished {
@@ -131,26 +115,29 @@ mod tests {
                         image(3 * 1024 * 1024, 255),
                         image(1024, 7),
                     ],
-                    messages: vec![ReceivedInput {
-                        message_id: received.id,
-                        session_id: session,
-                        input: received_input,
-                    }],
                     ..Default::default()
                 }),
             },
         });
+        let receipt = Part::new(PartBody::Received {
+            input_ids: vec![received.id],
+        });
         assert!(store
-            .confirm(assistant.id, vec![part.clone()], Usage::default(), vec![])
+            .confirm(
+                assistant.id,
+                vec![part.clone(), receipt.clone()],
+                Usage::default(),
+                vec![]
+            )
             .await
             .is_err());
         assert!(store.message(assistant.id).await.unwrap().parts.is_empty());
         store
             .confirm(
                 assistant.id,
-                vec![part.clone()],
+                vec![part.clone(), receipt.clone()],
                 Usage::default(),
-                vec![(received.id, part.id)],
+                vec![(received.id, receipt.id)],
             )
             .await
             .unwrap();
@@ -170,14 +157,17 @@ mod tests {
                 [part_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(super::super::db)?;
             assert!(json.len() < 2048, "nested binary data must not enter JSON");
-            assert_eq!(bytes, 3 * 1024 * 1024 + 1024 + 4096);
+            assert_eq!(bytes, 3 * 1024 * 1024 + 1024);
             assert!(connection.execute("UPDATE part_images SET data=X'00' WHERE part_id=?1", [part_id.to_string()]).is_err());
             assert!(connection.execute("INSERT INTO part_images(part_id,position,data) VALUES(?1,3,X'00')", [part_id.to_string()]).is_err());
             Ok(())
         }).await.unwrap();
         store.close().await.unwrap();
         let store = Store::open(dir.path()).await.unwrap();
-        assert_eq!(store.message(assistant.id).await.unwrap().parts, vec![part]);
+        assert_eq!(
+            store.message(assistant.id).await.unwrap().parts,
+            vec![part, receipt]
+        );
         let revision = store.session(session).await.unwrap().revision;
         let fork = store
             .fork(session, BranchId::new(), Some(assistant.id), revision)
@@ -194,7 +184,7 @@ mod tests {
                         .query_row("SELECT count(*) FROM part_images", [], |row| row
                             .get::<_, i64>(0))
                         .map_err(super::super::db)?,
-                    4,
+                    3,
                     "Fork must share image blobs"
                 );
                 Ok(())
@@ -209,12 +199,20 @@ mod tests {
         let copied_images: Vec<_> = copied
             .iter()
             .flat_map(|message| &message.parts)
-            .map(|part| split(&part.body).1)
+            .map(|part| {
+                crate::read_model::images(&part.body)
+                    .map(|(_, bytes)| bytes.clone())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         let original_images: Vec<_> = original
             .iter()
             .flat_map(|message| &message.parts)
-            .map(|part| split(&part.body).1)
+            .map(|part| {
+                crate::read_model::images(&part.body)
+                    .map(|(_, bytes)| bytes.clone())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert_eq!(copied_images, original_images);
         store.delete_session(session).await.unwrap();

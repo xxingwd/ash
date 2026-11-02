@@ -19,7 +19,9 @@ try {
   });
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
-  const copy = page.locator('.assistant-message .message-actions').getByRole('button', { name: '复制', exact: true });
+  const copy = page
+    .locator('.assistant-message .message-actions')
+    .getByRole('button', { name: '复制', exact: true });
   const node = await copy.elementHandle();
   await copy.focus();
   const tip = page.getByRole('tooltip');
@@ -29,10 +31,17 @@ try {
   assert.equal(await copy.getAttribute('aria-describedby'), await tip.getAttribute('id'));
   assert.equal(await copy.evaluate((element) => element.tagName), 'BUTTON');
   assert.equal(await copy.locator('button').count(), 0, 'No nested trigger button');
-  assert.ok(await node.evaluate((element) => element === document.activeElement), 'Tooltip leaves focus on the existing button');
+  assert.ok(
+    await node.evaluate((element) => element === document.activeElement),
+    'Tooltip leaves focus on the existing button',
+  );
   await copy.press('Enter');
   await tip.waitFor({ state: 'hidden' });
-  assert.deepEqual(await page.evaluate(() => window.copiedTexts), ['Tooltip copy fixture\n\n```text\ncode fixture\n```'], 'Original click handler fires once');
+  assert.deepEqual(
+    await page.evaluate(() => window.copiedTexts),
+    ['Tooltip copy fixture\n\n```text\ncode fixture\n```'],
+    'Original click handler fires once',
+  );
   assert.ok(await node.evaluate((element) => element.isConnected && element === document.activeElement));
   await page.locator('#message-input').focus();
   await page.locator('.assistant-message').hover();
@@ -51,7 +60,10 @@ try {
   assert.equal(await send.evaluate((element) => element.parentElement.closest('button')), null);
   await page.locator('#message-input').focus();
   await send.evaluate((element) => element.focus());
-  assert.equal(await page.locator('#message-input').evaluate((element) => element === document.activeElement), true);
+  assert.equal(
+    await page.locator('#message-input').evaluate((element) => element === document.activeElement),
+    true,
+  );
 
   // A modal dialog must not aria-hide its tooltip portal outside the dialog subtree.
   await page.locator('#message-input').focus();
@@ -94,7 +106,9 @@ try {
   await rawTip.waitFor();
   // aria-hidden is applied on the next frame. Flush it, then require the tooltip
   // to still be inside the drawer and exposed.
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   const placement = await rawTip.evaluate((node) => {
     const dialog = node.closest('[role="dialog"]');
     return {
@@ -145,12 +159,18 @@ try {
     true,
     'Closing the tooltip keeps focus inside the drawer',
   );
-  assert.equal(await page.getByRole('tooltip').count(), 0, 'Closing the tooltip does not focus the background');
+  assert.equal(
+    await page.getByRole('tooltip').count(),
+    0,
+    'Closing the tooltip does not focus the background',
+  );
   const retained = await page.evaluate(() => ({
     traps: window.drawerScope.traps.every((node) => node.isConnected),
     panel: window.drawerScope.panel.isConnected,
     backdrop: window.drawerScope.backdrop.isConnected,
-    removals: window.drawerScope.removals.filter((node) => !node.isConnected).map((node) => node.id || node.tagName),
+    removals: window.drawerScope.removals
+      .filter((node) => !node.isConnected)
+      .map((node) => node.id || node.tagName),
   }));
   assert.equal(retained.traps, true, 'Closing the tooltip does not unmount the focus scope');
   assert.equal(retained.panel, true);
@@ -159,7 +179,11 @@ try {
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'hidden' });
   await backdrop.waitFor({ state: 'detached' });
-  assert.equal(await page.locator(`[id="${drawerTooltipId}"]`).count(), 0, 'Closing the drawer removes its tooltip portal');
+  assert.equal(
+    await page.locator(`[id="${drawerTooltipId}"]`).count(),
+    0,
+    'Closing the drawer removes its tooltip portal',
+  );
   await page.waitForFunction(() => document.getElementById('toggle-agents') === document.activeElement);
   assert.equal(
     await page.locator('#toggle-agents').evaluate((element) => element === document.activeElement),

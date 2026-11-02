@@ -7,7 +7,7 @@ class Socket {
   static OPEN = 1;
   static instances: Socket[] = [];
   readyState = 1;
-  sent: { id: string; method: string }[] = [];
+  sent: { id: string; method: string; params: unknown }[] = [];
   onopen: (() => void) | null = null;
   onclose: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
@@ -32,7 +32,7 @@ async function connect(client: RpcClient) {
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 2 });
+  socket.respond({ protocol_version: 7, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -44,6 +44,23 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RPC connection boundaries', () => {
+  it('requests five messages in the initial session subscription', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const pending = client.subscribe(
+      { kind: 'session', session_id: 's' },
+      () => {},
+      () => {},
+    );
+    expect(socket.sent.at(-1)?.params).toEqual({
+      scope: { kind: 'session', session_id: 's' },
+      history_limit: 5,
+    });
+    socket.respond({ subscription_id: '1' });
+    socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot: {} } });
+    await pending;
+    client.disconnect();
+  });
   it('meters each raw frame once and ignores traffic from a replaced connection', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
@@ -73,7 +90,8 @@ describe('RPC connection boundaries', () => {
       () => {},
     );
     const rejected = expect(subscription).rejects.toThrow('Invalid snapshot');
-    socket.respond({ subscription_id: '1', snapshot: {} });
+    socket.respond({ subscription_id: '1' });
+    socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot: {} } });
     await rejected;
     expect(socket.readyState).toBe(3);
     client.disconnect();
@@ -84,6 +102,10 @@ describe('RPC connection boundaries', () => {
     const socket = await connect(client);
     const seen: string[] = [];
     const snapshot: Snapshot = {
+      history: null,
+      queue_next: null,
+      queue_range_id: null,
+      communications: { entries: [], before: null },
       scope: { kind: 'projects' },
       projects: [],
       sessions: [],
@@ -95,7 +117,8 @@ describe('RPC connection boundaries', () => {
       () => seen.push('snapshot'),
       () => seen.push('change'),
     );
-    socket.respond({ subscription_id: '1', snapshot });
+    socket.respond({ subscription_id: '1' });
+    socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot } });
     socket.receive({
       jsonrpc: '2.0',
       method: 'event',

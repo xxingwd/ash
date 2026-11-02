@@ -25,7 +25,9 @@ CREATE TABLE messages (
     kind TEXT NOT NULL CHECK(kind IN ('normal','compaction')),
     reply_to TEXT,
     source TEXT,
+    input_origin TEXT CHECK(input_origin IS NULL OR json_valid(input_origin)),
     queue_order INTEGER CHECK(queue_order>0),
+    input_mode TEXT NOT NULL DEFAULT 'active' CHECK(input_mode IN ('active','passive')),
     delivery_kind TEXT CHECK(delivery_kind IN ('queued','claimed','consumed','withdrawn')),
     delivery_by TEXT,
     delivery_part TEXT,
@@ -38,6 +40,7 @@ CREATE TABLE messages (
     output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens>=0),
     generation_ms INTEGER NOT NULL DEFAULT 0 CHECK(generation_ms>=0),
     created_at TEXT NOT NULL,
+    public_bytes INTEGER NOT NULL DEFAULT 1024 CHECK(public_bytes>=0),
     UNIQUE(id,session_id),
     UNIQUE(branch_id,queue_order),
     FOREIGN KEY(branch_id,session_id) REFERENCES branches(id,session_id),
@@ -47,7 +50,7 @@ CREATE TABLE messages (
     CHECK(parent_id IS NULL OR parent_id!=id),
     CHECK((depth IS NULL AND parent_id IS NULL) OR depth IS NOT NULL),
     CHECK((role='user' AND kind='normal' AND queue_order IS NOT NULL
-            AND delivery_kind IS NOT NULL AND execution_kind IS NULL)
+            AND delivery_kind IS NOT NULL AND execution_kind IS NULL AND input_origin IS NOT NULL)
         OR (role='assistant' AND queue_order IS NULL AND delivery_kind IS NULL
             AND execution_kind IS NOT NULL AND depth IS NOT NULL)
         OR (role='system' AND kind='compaction' AND queue_order IS NULL
@@ -55,7 +58,7 @@ CREATE TABLE messages (
     CHECK((delivery_kind IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NULL)
         OR (delivery_kind IS 'queued' AND depth IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NULL)
         OR (delivery_kind IS 'claimed' AND depth IS NOT NULL AND delivery_by IS NOT NULL AND delivery_part IS NULL AND delivery_at IS NULL)
-        OR (delivery_kind IS 'consumed' AND depth IS NULL AND source IS NOT NULL AND delivery_by IS NOT NULL AND delivery_part IS NOT NULL AND delivery_at IS NULL)
+        OR (delivery_kind IS 'consumed' AND depth IS NULL AND delivery_by IS NOT NULL AND delivery_part IS NOT NULL AND delivery_at IS NULL)
         OR (delivery_kind IS 'withdrawn' AND depth IS NULL AND delivery_by IS NULL AND delivery_part IS NULL AND delivery_at IS NOT NULL)),
     CHECK((execution_kind IS NULL AND started_at IS NULL AND finished_at IS NULL AND result IS NULL
             AND input_tokens=0 AND output_tokens=0 AND generation_ms=0)
@@ -65,6 +68,7 @@ CREATE TABLE messages (
 CREATE INDEX messages_children ON messages(session_id,parent_id,id);
 CREATE INDEX messages_delivery_by ON messages(delivery_by,session_id);
 CREATE INDEX messages_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued';
+CREATE INDEX messages_active_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued' AND input_mode='active';
 CREATE UNIQUE INDEX messages_active ON messages(session_id) WHERE execution_kind='running';
 CREATE INDEX messages_source ON messages(json_extract(source,'$.message_id'),branch_id,queue_order)
     WHERE source IS NOT NULL;
@@ -72,8 +76,10 @@ CREATE TABLE message_parts (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
-    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary','context','context_baseline')),
+    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary','context','context_baseline','received')),
     payload TEXT NOT NULL,
+    result_payload TEXT,
+    input_payload TEXT,
     provider TEXT,
     covered_through TEXT REFERENCES messages(id),
     UNIQUE(message_id,position),
@@ -85,6 +91,7 @@ CREATE TABLE part_images (
     part_id TEXT NOT NULL REFERENCES message_parts(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
     data BLOB NOT NULL,
+    media_type TEXT NOT NULL,
     PRIMARY KEY(part_id,position)
 );
 CREATE TRIGGER part_image_insert BEFORE INSERT ON part_images BEGIN
@@ -116,7 +123,7 @@ END;
 CREATE TRIGGER message_identity_update BEFORE UPDATE ON messages BEGIN
     SELECT CASE WHEN NEW.id!=OLD.id OR NEW.session_id!=OLD.session_id OR NEW.branch_id!=OLD.branch_id
         OR NEW.role!=OLD.role OR NEW.kind!=OLD.kind OR NEW.created_at!=OLD.created_at
-        OR NEW.queue_order IS NOT OLD.queue_order OR NEW.reply_to IS NOT OLD.reply_to OR NEW.source IS NOT OLD.source
+        OR NEW.input_origin IS NOT OLD.input_origin OR NEW.input_mode IS NOT OLD.input_mode OR NEW.queue_order IS NOT OLD.queue_order OR NEW.reply_to IS NOT OLD.reply_to OR NEW.source IS NOT OLD.source
         OR OLD.execution_kind IS 'finished'
         OR NEW.input_tokens<OLD.input_tokens OR NEW.output_tokens<OLD.output_tokens OR NEW.generation_ms<OLD.generation_ms
         THEN RAISE(ABORT,'immutable message or decreasing usage') END;
@@ -130,19 +137,6 @@ CREATE TRIGGER message_part_update BEFORE UPDATE ON message_parts BEGIN
     SELECT RAISE(ABORT,'confirmed parts are immutable');
 END;
 
--- Routing and completion metadata only. Inputs and results remain ordinary Messages.
-CREATE TABLE agent_requests (
-    input_id TEXT PRIMARY KEY,
-    source_session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    target_session TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK(mode IN ('none','sync','async')),
-    source TEXT NOT NULL,
-    notification_id TEXT NOT NULL UNIQUE,
-    result TEXT,
-    execution_id TEXT
-);
-CREATE INDEX agent_requests_target ON agent_requests(target_session) WHERE result IS NULL;
-CREATE INDEX agent_requests_source ON agent_requests(source_session,input_id);
 CREATE TABLE agent_creations (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     source_session TEXT NOT NULL,

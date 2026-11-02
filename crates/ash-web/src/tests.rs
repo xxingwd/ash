@@ -654,6 +654,14 @@ async fn rpc_server(app: Arc<App>) -> (Socket, tokio::task::JoinHandle<()>) {
         .unwrap();
     (socket, server)
 }
+async fn subscription_snapshot(socket: &mut Socket, subscription: &Value) -> Value {
+    loop {
+        let item = next_json(socket).await;
+        if item["method"] == "snapshot" && item["params"]["subscription_id"] == *subscription {
+            return item["params"]["snapshot"].clone();
+        }
+    }
+}
 #[tokio::test]
 async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     let dir = tempfile::tempdir().unwrap();
@@ -664,14 +672,25 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     let (mut socket, server) = rpc_server(app.clone()).await;
     send_rpc(
         &mut socket,
+        "old-init",
+        "initialize",
+        object!({"protocol_version":2}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "old-init").await["error"]["code"],
+        -32602
+    );
+    send_rpc(
+        &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":2}),
+        object!({ "protocol_version":7}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        2
+        7
     );
     send_rpc(
         &mut socket,
@@ -680,13 +699,11 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         object!({ "scope":{ "kind":"session","session_id":id} }),
     )
     .await;
-    let snapshot = next_json(&mut socket).await;
-    assert_eq!(snapshot["id"], "sub");
-    let subscription = snapshot["result"]["subscription_id"].clone();
-    assert_eq!(
-        snapshot["result"]["snapshot"]["sessions"][0]["revision"],
-        "0"
-    );
+    let reply = response(&mut socket, "sub").await;
+    let subscription = reply["result"]["subscription_id"].clone();
+    assert!(reply["result"].get("snapshot").is_none());
+    let snapshot = subscription_snapshot(&mut socket, &subscription).await;
+    assert_eq!(snapshot["sessions"][0]["revision"], "0");
     let input = ash_core::MessageId::new();
     let params = object!({ "branch_id":app.session(id).await.unwrap().session.selected_branch_id,"message_id":input,"input":{ "content":[{ "kind":"text","text":"hello"} ]} });
     send_rpc(&mut socket, "send", "session/send", params.clone()).await;
@@ -703,19 +720,141 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         object!({ "scope":{ "kind":"session","session_id":id} }),
     )
     .await;
-    let snapshot = response(&mut socket, "sub2").await;
-    assert_eq!(
-        snapshot["result"]["snapshot"]["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_ne!(snapshot["result"]["subscription_id"], subscription);
+    let reply = response(&mut socket, "sub2").await;
+    let snapshot = subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    assert_ne!(reply["result"]["subscription_id"], subscription);
     socket.close(None).await.unwrap();
     server.abort();
     app.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let session = ash_core::SessionId::new();
+    app.create_session(session, project, None, None)
+        .await
+        .unwrap();
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    for _ in 0..6 {
+        app.send(branch, ash_core::MessageId::new(), "hello".into(), None)
+            .await
+            .unwrap();
+        app.drain(session).await.unwrap();
+    }
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":7}),
+    )
+    .await;
+    response(&mut socket, "init").await;
+    for limit in [0, 21] {
+        send_rpc(
+            &mut socket,
+            "invalid",
+            "subscription/subscribe",
+            object!({
+                "scope":{"kind":"session","session_id":session}, "history_limit":limit
+            }),
+        )
+        .await;
+        assert_eq!(
+            response(&mut socket, "invalid").await["error"]["code"],
+            -32602
+        );
+    }
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({
+            "scope":{"kind":"session","session_id":session}, "history_limit":5
+        }),
+    )
+    .await;
+    let subscription = response(&mut socket, "sub").await["result"]["subscription_id"].clone();
+    let snapshot = subscription_snapshot(&mut socket, &subscription).await;
+    assert_eq!(
+        snapshot["history"]["message_ids"].as_array().unwrap().len(),
+        5
+    );
+    for limit in [0, 21] {
+        send_rpc(
+            &mut socket,
+            "invalid",
+            "session/history",
+            object!({
+                "subscription_id":subscription, "request_id":"invalid", "branch_id":branch,
+                "position":{"kind":"latest"}, "limit":limit
+            }),
+        )
+        .await;
+        assert_eq!(
+            response(&mut socket, "invalid").await["error"]["code"],
+            -32602
+        );
+    }
+    send_rpc(
+        &mut socket,
+        "read",
+        "session/history",
+        object!({
+            "subscription_id":subscription, "request_id":"older", "branch_id":branch,
+            "position":{"kind":"before","message_id":snapshot["history"]["before"]}, "limit":2
+        }),
+    )
+    .await;
+    let mut accepted = false;
+    let mut page = None;
+    while !accepted || page.is_none() {
+        let packet = next_json(&mut socket).await;
+        if packet["id"] == "read" {
+            assert_eq!(packet["result"], Value::Null);
+            assert!(packet.get("error").is_none());
+            accepted = true;
+        } else if packet["method"] == "page" {
+            page = Some(packet["params"]["page"].clone());
+        }
+    }
+    let page = page.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        snapshot["messages"][0]["parent_id"],
+        page["messages"][1]["id"]
+    );
+
+    let head = serde_json::from_value(snapshot["history"]["path_head"].clone()).unwrap();
+    let revision = app.session(session).await.unwrap().session.revision;
+    app.fork(session, ash_core::BranchId::new(), Some(head), revision)
+        .await
+        .unwrap();
+    let replacement = subscription_snapshot(&mut socket, &subscription).await;
+    assert_eq!(
+        replacement["history"]["message_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_ne!(
+        replacement["history"]["branch_id"],
+        snapshot["history"]["branch_id"]
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes() {
     let dir = tempfile::tempdir().unwrap();
@@ -730,7 +869,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":2}),
+        object!({ "protocol_version":7}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -894,12 +1033,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 2}),
+        object!({"protocol_version": 7}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        2
+        7
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -949,7 +1088,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":2}),
+        object!({ "protocol_version":7}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -967,7 +1106,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     let live_part = live.messages.last().unwrap().parts.last().unwrap();
     assert!(matches!(
         live_part.body,
-        ash_core::PartBody::Summary {
+        ash_app::PartContent::Summary {
             progress: ash_core::SummaryProgress::Running { .. },
             ..
         }
@@ -995,7 +1134,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     assert_eq!(part.id, live_part.id);
     assert!(matches!(
         part.body,
-        ash_core::PartBody::Summary {
+        ash_app::PartContent::Summary {
             progress: ash_core::SummaryProgress::Cancelled { .. },
             ..
         }
@@ -1053,7 +1192,7 @@ async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":2}),
+        object!({"protocol_version":7}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1064,8 +1203,9 @@ async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baselin
         object!({"scope":{"kind":"session","session_id":id}}),
     )
     .await;
-    let snapshot = response(&mut socket, "sub").await;
-    let output = snapshot["result"]["snapshot"]["messages"]
+    let reply = response(&mut socket, "sub").await;
+    let snapshot = subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
+    let output = snapshot["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -1090,11 +1230,50 @@ async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baselin
             ash_core::ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Local instructions")
         ))
     )));
+    let tool = output["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["body"]["kind"] == "tool")
+        .unwrap();
+    let progress = &tool["body"]["progress"];
+    assert!(progress.get("input").is_none());
+    assert!(progress.get("input_text").is_none());
+    assert_eq!(progress["preview"]["resource"]["kind"], "file");
+    assert_eq!(progress["preview"]["resource"]["path"], "result.txt");
+    for method in ["session/toolInput", "session/toolResult"] {
+        send_rpc(
+            &mut socket,
+            "detail",
+            method,
+            object!({"session_id":id,"message_id":output["id"],"part_id":tool["id"]}),
+        )
+        .await;
+        let detail = response(&mut socket, "detail").await;
+        assert_eq!(detail["result"]["kind"], "available");
+        assert_eq!(detail["result"]["durability"], "confirmed");
+        if method == "session/toolInput" {
+            assert_eq!(
+                detail["result"]["content"],
+                object!({"path":"result.txt","content":"recorded line\n"})
+            );
+        } else {
+            assert!(detail["result"]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("result.txt"));
+        }
+        send_rpc(&mut socket,"foreign-detail",method,object!({"session_id":ash_core::SessionId::new(),"message_id":output["id"],"part_id":tool["id"]})).await;
+        assert_eq!(
+            response(&mut socket, "foreign-detail").await["error"]["data"]["kind"],
+            "Forbidden"
+        );
+    }
     send_rpc(
         &mut socket,
         "patch",
         "session/fileChange",
-        object!({"message_id":output["id"],"position":0}),
+        object!({"session_id":id,"message_id":output["id"],"position":0}),
     )
     .await;
     let patch = response(&mut socket, "patch").await;
@@ -1106,12 +1285,34 @@ async fn file_changes_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "absent",
         "session/fileChange",
-        object!({"message_id":output["id"],"position":1}),
+        object!({"session_id":id,"message_id":output["id"],"position":1}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "absent").await["result"],
         object!({"patch":null})
+    );
+    send_rpc(
+        &mut socket,
+        "foreign",
+        "session/fileChange",
+        object!({"session_id":ash_core::SessionId::new(),"message_id":output["id"],"position":0}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "foreign").await["error"]["data"]["kind"],
+        "Forbidden"
+    );
+    send_rpc(
+        &mut socket,
+        "missing-session",
+        "session/fileChange",
+        object!({"message_id":output["id"],"position":0}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "missing-session").await["error"]["code"],
+        -32602
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1151,12 +1352,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":2}),
+        object!({"protocol_version":7}),
     )
     .await;
     assert_eq!(
-        response(&mut socket, "init").await["result"],
-        object!({"protocol_version":2})
+        response(&mut socket, "init").await["result"]["protocol_version"],
+        7
     );
     send_rpc(
         &mut socket,
@@ -1166,7 +1367,7 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
     )
     .await;
     let reply = response(&mut socket, "sub").await;
-    let snapshot = &reply["result"]["snapshot"];
+    let snapshot = subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
     assert!(serde_json::to_vec(&snapshot).unwrap().len() > 256 * 1024);
     assert!(snapshot.get("next_cursor").is_none());
     let outputs = snapshot["messages"]
@@ -1301,9 +1502,16 @@ fn public_message_parts_preserve_images_and_never_expose_provider_continuation()
             Default::default(),
         )
         .unwrap();
-    let public = serde_json::to_value(crate::dto::Message::from(&message)).unwrap();
+    let public = serde_json::to_value(crate::dto::Message::from(&ash_app::MessageView::new(
+        &message,
+    )))
+    .unwrap();
     assert_eq!(public["parts"][0]["body"]["text"], "visible thought");
-    assert_eq!(public["parts"][1]["body"]["data"], "AQID");
+    assert!(public["parts"][1]["body"].get("data").is_none());
+    assert!(public["parts"][1]["body"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("/api/session/attachment?"));
     assert_eq!(public["parts"][1]["body"]["alt"], "image");
     assert!(public["parts"][0].get("provider").is_none());
     assert!(!public.to_string().contains("provider-private-secret"));

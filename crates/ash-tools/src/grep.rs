@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use ash_core::{define_tool, CancellationToken, Tool, ToolError};
+use ash_core::{define_tool_with_options, CancellationToken, Tool, ToolError};
 use regex::Regex;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -49,9 +49,10 @@ enum LineRead {
 }
 
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
-    define_tool(
+    define_tool_with_options(
         "grep",
         "Search file contents with a regular expression. Optionally filters files by glob and returns at most 100 matching lines.",
+        ash_core::ToolOptions { preview: crate::search_preview, ..Default::default() },
         move |ctx, args: GrepArgs| {
             let root = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();

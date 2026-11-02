@@ -8,6 +8,7 @@ import {
   mockConversation,
   waitForApp,
   setTheme,
+  toolPreview,
 } from './test-helpers.js';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -109,8 +110,9 @@ try {
         {
           id: 'tool',
           name: 'bash',
-          arguments: { command: 'pwd' },
-          result: { kind: 'ok', text: 'done', attachments: [], messages: [] },
+          preview: toolPreview('pwd'),
+          input: { command: 'pwd' },
+          result: { kind: 'ok', text: 'done', attachments: [] },
         },
       ],
     },
@@ -214,7 +216,7 @@ try {
   ]);
   const thought = {
     id: 'live-thought',
-    body: { kind: 'reasoning', text: 'Read project first', elapsed_seconds: 1 },
+    body: { kind: 'reasoning', text: 'Read project first', elapsed_seconds: 1, finished: true },
   };
   message.parts = [thought];
   fixture.emit(message);
@@ -230,7 +232,10 @@ try {
   text.body.text = 'Stable prefix with suffix';
   message.parts = [
     text,
-    { id: 'private-continuation', body: { kind: 'reasoning', text: '', elapsed_seconds: 0 } },
+    {
+      id: 'private-continuation',
+      body: { kind: 'reasoning', text: '', elapsed_seconds: 0, finished: false },
+    },
   ];
   fixture.emit(message);
   await page.getByText('Stable prefix with suffix', { exact: true }).waitFor({ state: 'attached' });
@@ -249,15 +254,7 @@ try {
   message.parts = [
     thought,
     text,
-    {
-      id: 'live-tool',
-      body: {
-        kind: 'tool',
-        call_id: 'pwd',
-        name: 'bash',
-        progress: { kind: 'running', input: { command: 'pwd' } },
-      },
-    },
+    toolPart({ id: 'live-tool', name: 'bash', preview: toolPreview('pwd'), input: { command: 'pwd' } }),
   ];
   fixture.emit(message);
   await page.locator('#message-live-entry .tool-card-header').waitFor();
@@ -287,11 +284,13 @@ try {
   assert.equal(await toolName.evaluate((node) => getComputedStyle(node).backgroundImage), 'none');
   assert.notEqual(await toolName.evaluate((node) => getComputedStyle(node).color), 'rgba(0, 0, 0, 0)');
   await page.emulateMedia({ forcedColors: 'none' });
-  message.parts[2].body.progress = {
-    kind: 'finished',
+  message.parts[2] = toolPart({
+    id: 'live-tool',
+    name: 'bash',
+    preview: toolPreview('pwd'),
     input: { command: 'pwd' },
-    result: { kind: 'ok', text: 'done', attachments: [], messages: [] },
-  };
+    result: { kind: 'ok', text: 'done', attachments: [] },
+  });
   fixture.emit(message);
   await page.locator('#message-live-entry').getByRole('button', { name: '收起过程', exact: true }).waitFor();
   await toolName.waitFor();
@@ -333,6 +332,7 @@ try {
     ),
     'Adding neighboring Parts preserves text',
   );
+  text.body.text = 'Confirmed once';
   message.execution = {
     ...message.execution,
     kind: 'finished',
@@ -348,7 +348,6 @@ try {
       .evaluate((node) => getComputedStyle(node).padding),
     '0px',
   );
-  text.body.text = 'Confirmed once';
   message.parts = [text];
   message.execution = {
     ...message.execution,
@@ -457,10 +456,21 @@ try {
     'compacted-entry',
     'render-session',
     [
-      { id: 'compacted-thought', body: { kind: 'reasoning', text: 'Compacting', elapsed_seconds: 1 } },
+      {
+        id: 'compacted-thought',
+        body: { kind: 'reasoning', text: 'Compacting', elapsed_seconds: 1, finished: true },
+      },
       {
         id: 'compacted-summary',
-        body: { kind: 'summary', progress: { kind: 'finished', elapsed_seconds: 0, text: 'Folded history', covered_through: 'input-entry' } },
+        body: {
+          kind: 'summary',
+          progress: {
+            kind: 'finished',
+            elapsed_seconds: 0,
+            text: 'Folded history',
+            covered_through: 'input-entry',
+          },
+        },
       },
       textPart('compacted-answer', 'Answer after compaction'),
     ],
@@ -506,7 +516,7 @@ try {
   const denseText = Array.from({ length: 24 }, (_, index) => `Dense line ${index}`).join('\n\n');
   const denseThought = {
     id: 'dense-thought',
-    body: { kind: 'reasoning', text: 'Planning the dense reply', elapsed_seconds: 1 },
+    body: { kind: 'reasoning', text: 'Planning the dense reply', elapsed_seconds: 1, finished: true },
   };
   const dense = makeMessage(
     'dense-entry',
@@ -653,8 +663,9 @@ try {
       toolPart({
         id: 'reveal-tool',
         name: 'bash',
-        arguments: { command: 'pwd' },
-        result: { kind: 'ok', text: 'Tool result\nSecond line\nThird line', attachments: [], messages: [] },
+        preview: toolPreview('pwd'),
+        input: { command: 'pwd' },
+        result: { kind: 'ok', text: 'Tool result\nSecond line\nThird line', attachments: [] },
       }),
       textPart('reveal-answer', Array.from({ length: 30 }, (_, index) => `Answer ${index}`).join('\n\n')),
     ],
@@ -674,7 +685,9 @@ try {
   await revealPage.locator('#message-reveal-tool-entry .tool-card-body').waitFor();
   await revealPage.waitForFunction(() => {
     // Tool output can exceed the capped process viewport; reveal that viewport, not clipped content.
-    const process = document.querySelector('#message-reveal-tool-entry .process-window').getBoundingClientRect();
+    const process = document
+      .querySelector('#message-reveal-tool-entry .process-window')
+      .getBoundingClientRect();
     const host = document.querySelector('#conversation').getBoundingClientRect();
     return process.top >= host.top + 15 && process.bottom <= host.bottom - 15;
   });
@@ -718,12 +731,16 @@ try {
       'flash-entry',
       'render-session',
       [
-        { id: 'flash-thought', body: { kind: 'reasoning', text: flashThought, elapsed_seconds: 1 } },
+        {
+          id: 'flash-thought',
+          body: { kind: 'reasoning', text: flashThought, elapsed_seconds: 1, finished: true },
+        },
         toolPart({
           id: 'flash-tool',
           name: 'bash',
-          arguments: { command: 'pwd' },
-          result: { kind: 'ok', text: 'done', attachments: [], messages: [] },
+          preview: toolPreview('pwd'),
+          input: { command: 'pwd' },
+          result: { kind: 'ok', text: 'done', attachments: [] },
         }),
         textPart('flash-text', 'Stable answer'),
       ],
@@ -733,7 +750,9 @@ try {
   const flashEntry = page.locator('#message-flash-entry');
   await flashEntry.getByRole('button', { name: '展开过程' }).click();
   await flashEntry.locator('.thought-block').waitFor();
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   const thinking = await flashEntry.locator('.thought-block').elementHandle();
   const beforeThinking = await page.evaluate(() => {
     const host = document.querySelector('#conversation');
@@ -741,16 +760,25 @@ try {
     host.dispatchEvent(new Event('scroll'));
     return {
       top: host.scrollTop,
-      summary: document.querySelector('#message-flash-entry .thought-block .disclosure-trigger').getBoundingClientRect().top,
+      summary: document
+        .querySelector('#message-flash-entry .thought-block .disclosure-trigger')
+        .getBoundingClientRect().top,
     };
   });
   await flashEntry.locator('.thought-block .disclosure-trigger').click();
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  assert.equal(await thinking.evaluate((node) => node.isConnected && node.hasAttribute('data-expanded')), true);
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  assert.equal(
+    await thinking.evaluate((node) => node.isConnected && node.hasAttribute('data-expanded')),
+    true,
+  );
   assert.equal(
     await page.evaluate((before) => {
       const host = document.querySelector('#conversation');
-      const summary = document.querySelector('#message-flash-entry .thought-block .disclosure-trigger').getBoundingClientRect().top;
+      const summary = document
+        .querySelector('#message-flash-entry .thought-block .disclosure-trigger')
+        .getBoundingClientRect().top;
       return Math.abs(host.scrollTop - before.top) <= 1 && Math.abs(summary - before.summary) <= 1;
     }, beforeThinking),
     true,
@@ -783,12 +811,16 @@ try {
       'flash-entry',
       'render-session',
       [
-        { id: 'flash-thought', body: { kind: 'reasoning', text: flashThought, elapsed_seconds: 1 } },
+        {
+          id: 'flash-thought',
+          body: { kind: 'reasoning', text: flashThought, elapsed_seconds: 1, finished: true },
+        },
         toolPart({
           id: 'flash-tool',
           name: 'bash',
-          arguments: { command: 'pwd' },
-          result: { kind: 'ok', text: 'done', attachments: [], messages: [] },
+          preview: toolPreview('pwd'),
+          input: { command: 'pwd' },
+          result: { kind: 'ok', text: 'done', attachments: [] },
         }),
         textPart('flash-text', `${'Queued follow.'.repeat(40)}\n\nStable answer`),
       ],
@@ -797,9 +829,14 @@ try {
   );
   await flashEntry.locator('.tool-block').click();
   await page.evaluate(() => window.releaseHeldFrames());
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   assert.equal(
-    await page.evaluate((before) => Math.abs(document.querySelector('#conversation').scrollTop - before) <= 1, queued),
+    await page.evaluate(
+      (before) => Math.abs(document.querySelector('#conversation').scrollTop - before) <= 1,
+      queued,
+    ),
     true,
     'A follow frame queued before an expansion does not snap the page',
   );
@@ -807,8 +844,9 @@ try {
     toolPart({
       id: `flash-step-${index}`,
       name: 'bash',
-      arguments: { command: `echo ${index}` },
-      result: { kind: 'ok', text: 'ok', attachments: [], messages: [] },
+      preview: toolPreview(`echo ${index}`),
+      input: { command: `echo ${index}` },
+      result: { kind: 'ok', text: 'ok', attachments: [] },
     }),
   );
   fixture.emit(
@@ -816,7 +854,10 @@ try {
       'flash-process',
       'render-session',
       [
-        { id: 'flash-process-thought', body: { kind: 'reasoning', text: 'Process start', elapsed_seconds: 1 } },
+        {
+          id: 'flash-process-thought',
+          body: { kind: 'reasoning', text: 'Process start', elapsed_seconds: 1, finished: true },
+        },
         ...steps,
         textPart('flash-process-answer', 'Answer below the process'),
       ],
@@ -861,11 +902,18 @@ try {
     'Workspace shortcut toggles the active tree without creating unowned computations',
   );
   await revealPage.close();
-  const thinkLines = Array.from({ length: 18 }, (_, index) => `Thought line ${index} keeps streaming.`).join('\n\n');
+  const thinkLines = Array.from({ length: 18 }, (_, index) => `Thought line ${index} keeps streaming.`).join(
+    '\n\n',
+  );
   const think = makeMessage(
     'think-entry',
     'render-session',
-    [{ id: 'think-live', body: { kind: 'reasoning', text: thinkLines, elapsed_seconds: 0 } }],
+    [
+      {
+        id: 'think-live',
+        body: { kind: 'reasoning', text: thinkLines, elapsed_seconds: 0, finished: false },
+      },
+    ],
     {
       parent_id: 'flash-entry',
       execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
@@ -875,7 +923,11 @@ try {
   const liveThought = page.locator('#message-think-entry .thought-block');
   await liveThought.waitFor();
   const thinkingNode = await liveThought.elementHandle();
-  assert.equal(await liveThought.evaluate((node) => node.hasAttribute('data-expanded')), true, 'Live thinking opens');
+  assert.equal(
+    await liveThought.evaluate((node) => node.hasAttribute('data-expanded')),
+    true,
+    'Live thinking opens',
+  );
   await page.waitForFunction(() => {
     const node = document.querySelector('#message-think-entry .thought-scroll');
     return (
@@ -892,12 +944,16 @@ try {
       expected: 6 * line,
       overflow: style.overflowY,
       scrollbar: style.scrollbarWidth,
-      following: node.scrollHeight > node.clientHeight && node.scrollHeight - node.clientHeight - node.scrollTop <= 2,
+      following:
+        node.scrollHeight > node.clientHeight && node.scrollHeight - node.clientHeight - node.scrollTop <= 2,
     };
   });
   assert.equal(thoughtViewport.overflow, 'auto');
   assert.equal(thoughtViewport.scrollbar, 'none');
-  assert.ok(Math.abs(thoughtViewport.max - thoughtViewport.expected) <= 1, 'Thinking scrolls inside six lines');
+  assert.ok(
+    Math.abs(thoughtViewport.max - thoughtViewport.expected) <= 1,
+    'Thinking scrolls inside six lines',
+  );
   assert.equal(thoughtViewport.following, true, 'Thinking follows its latest line');
   await liveThought.locator('.thought-time').getByText('· 0s', { exact: true }).waitFor();
   const thoughtNow = await page.evaluate(() => Date.now());
@@ -931,16 +987,24 @@ try {
   await liveThought.locator('.disclosure-trigger').click();
   assert.equal(await liveThought.evaluate((node) => node.hasAttribute('data-expanded')), true);
   const thinkAnswer = textPart('think-answer', 'Visible after thinking');
+  think.parts[0].body.finished = true;
   think.parts = [think.parts[0], thinkAnswer];
   fixture.emit(think);
   await page.locator('#message-think-entry').getByText('Visible after thinking', { exact: true }).waitFor();
-  assert.equal(await liveThought.evaluate((node) => node.hasAttribute('data-expanded')), false, 'Thinking collapses when the reply starts');
+  assert.equal(
+    await liveThought.evaluate((node) => node.hasAttribute('data-expanded')),
+    false,
+    'Thinking collapses when the reply starts',
+  );
   await page.locator('#message-think-entry').getByRole('button', { name: '收起过程', exact: true }).waitFor();
   await liveThought.locator('.disclosure-trigger').click();
   thinkAnswer.body.text = 'Visible after thinking and more';
   fixture.emit(think);
   await page.getByText('Visible after thinking and more', { exact: true }).waitFor();
-  assert.equal(await liveThought.evaluate((node) => node.isConnected && node.hasAttribute('data-expanded')), true);
+  assert.equal(
+    await liveThought.evaluate((node) => node.isConnected && node.hasAttribute('data-expanded')),
+    true,
+  );
   assert.ok(
     await thinkingNode.evaluate((node) => node.isConnected),
     'Thinking updates keep the same disclosure',

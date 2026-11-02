@@ -72,10 +72,10 @@ describe('board agents', () => {
     });
     const filters = { projectId: null, query: '', status: 'all' as const, showChildren: false };
     expect(filterAgents([root, child], filters)).toEqual(['root']);
-    expect(filterAgents([root, child], { ...filters, showChildren: true })).toEqual(['root', 'child']);
+    expect(filterAgents([root, child], { ...filters, showChildren: true })).toEqual(['child', 'root']);
   });
 
-  it.each(['Wait Agent', 'wait agent', 'wait_agent'])(
+  it.each(['Send Message', 'send message', 'send_message'])(
     'finds a tool step by its display name or identifier: %s',
     (query) => {
       const waiting = session('waiting', {
@@ -83,9 +83,9 @@ describe('board agents', () => {
           id: 'wait',
           body: {
             kind: 'tool',
-            name: 'wait_agent',
-            call_id: 'call',
-            progress: { kind: 'running', input: {} },
+            name: 'send_message',
+            phase: 'running',
+            waiting_for_agent: true,
           },
         },
       });
@@ -94,7 +94,7 @@ describe('board agents', () => {
       );
     },
   );
-  it('finds attention even while the agent is executing wait_agent', () => {
+  it('finds attention during an explicit synchronous agent wait', () => {
     const waiting = session('waiting', {
       active_message_id: 'run',
       current_step: {
@@ -102,8 +102,8 @@ describe('board agents', () => {
         body: {
           kind: 'tool',
           name: 'send_message',
-          call_id: 'call',
-          progress: { kind: 'running', input: { reply_mode: 'sync' } },
+          phase: 'running',
+          waiting_for_agent: true,
         },
       },
     });
@@ -120,12 +120,8 @@ describe('board agents', () => {
         body: {
           kind: 'tool',
           name: 'send_message',
-          call_id: 'call',
-          progress: {
-            kind: 'finished',
-            input: {},
-            result: { kind: 'ok', text: '', attachments: [], messages: [] },
-          },
+          phase: 'finished',
+          waiting_for_agent: false,
         },
       },
     });
@@ -161,7 +157,7 @@ describe('board agents', () => {
       }),
     ).toEqual(['child']);
   });
-  it('keeps creation order when a child starts running and finds its current step', () => {
+  it('prioritizes a running child and finds its current step', () => {
     const rootA = session('a', { created_at: '2026-10-16T00:00:01.000000000Z', title: 'Alpha' });
     const rootB = session('b', { created_at: '2026-10-16T00:00:02.000000000Z', title: 'Beta' });
     const child = session('c', {
@@ -174,6 +170,6 @@ describe('board agents', () => {
     const filters = { projectId: null, query: '登录', status: 'all' as const, showChildren: true };
     expect(filterAgents([child, rootB, rootA], filters)).toEqual(['c']);
     child.active_message_id = 'run';
-    expect(filterAgents([rootA, child, rootB], { ...filters, query: '' })).toEqual(['a', 'b', 'c']);
+    expect(filterAgents([rootA, child, rootB], { ...filters, query: '' })).toEqual(['c', 'a', 'b']);
   });
 });

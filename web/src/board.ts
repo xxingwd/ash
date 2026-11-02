@@ -1,9 +1,8 @@
 import type { Session } from './protocol';
 import type { BoardFilters } from './pane-state';
 import { agentStatus } from './agent-status';
-import { creationOrder } from './session-order';
+import { sessionOrder } from './session-order';
 import { displayToolName } from './tool-display';
-import { contextText } from './context';
 
 function searchableText(session: Session) {
   const body = session.current_step?.body;
@@ -12,13 +11,9 @@ function searchableText(session: Session) {
       ? `${body.name}\n${displayToolName(body.name)}`
       : body?.kind === 'image'
         ? body.alt
-        : body?.kind === 'summary'
-          ? body.progress.kind === 'finished'
-            ? body.progress.text
-            : ''
-          : body?.kind === 'context'
-            ? contextText(body.update)
-            : body?.text;
+        : body?.kind === 'text' || body?.kind === 'reasoning'
+          ? body.text
+          : '';
   return [session.title, session.name, step].filter(Boolean).join('\n').toLowerCase();
 }
 
@@ -31,11 +26,15 @@ function matches(session: Session, filters: BoardFilters, query: string) {
   );
 }
 
-/** Flat, stable IDs keep cards in creation order across execution updates. */
-export function filterAgents(sessions: readonly Session[], filters: BoardFilters): string[] {
+/** Stable IDs preserve cards while priority or activity changes. */
+export function filterAgents(
+  sessions: readonly Session[],
+  filters: BoardFilters,
+  unread: ReadonlySet<string> = new Set(),
+): string[] {
   const query = filters.query.trim().toLowerCase();
   return sessions
     .filter((session) => !session.archived && matches(session, filters, query))
-    .sort(creationOrder)
+    .sort((a, b) => sessionOrder(a, b, unread))
     .map((session) => session.id);
 }

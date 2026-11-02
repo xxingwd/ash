@@ -245,6 +245,12 @@ impl Tool for RecordingTool {
     fn description(&self) -> &str {
         self.inner.description()
     }
+    fn preview(&self, arguments: &serde_json::Value) -> ash_core::ToolPreview {
+        self.inner.preview(arguments)
+    }
+    fn finish_preview(&self, preview: &mut ash_core::ToolPreview, output: &ToolOutput) {
+        self.inner.finish_preview(preview, output);
+    }
     fn instructions(&self) -> Option<&str> {
         self.inner.instructions()
     }
@@ -289,10 +295,13 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let path = project.path().join("declared.txt");
         std::fs::write(&path, "old\n").unwrap();
-        let inner = ash_core::define_tool_with_timeout(
+        let inner = ash_core::define_tool_with_options(
             "write",
             "Write a declared destination",
-            ash_core::ToolTimeout::Disabled,
+            ash_core::ToolOptions {
+                timeout: ash_core::ToolTimeout::Disabled,
+                ..Default::default()
+            },
             |ctx, args: serde_json::Value| async move {
                 ctx.run(tokio::fs::write(
                     args["destination"].as_str().unwrap(),

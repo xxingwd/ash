@@ -1,3 +1,5 @@
+import { Button } from '@kobalte/core/button';
+import { subscriptions } from '../subscriptions';
 import { IconButton } from './icon-button';
 import { TextField } from '@kobalte/core/text-field';
 import { FileField } from '@kobalte/core/file-field';
@@ -86,13 +88,32 @@ function PendingInputs() {
     const session = sessionIdOf(pane.target());
     return session ? facts.queued(session).map((m) => m.id) : [];
   });
+  const [loading, setLoading] = createSignal(false);
+  const next = () => {
+    conversation.version();
+    const session = sessionIdOf(pane.target());
+    return session ? facts.queueNext.get(session) : null;
+  };
+  const more = async () => {
+    const session = sessionIdOf(pane.target()),
+      branch = session && facts.sessions.get(session)?.selected_branch_id;
+    if (!session || !branch || !next() || loading()) return;
+    setLoading(true);
+    try {
+      await subscriptions.queue(session, branch, next() ?? null);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoading(false);
+    }
+  };
   return (
     <Show when={entries().length}>
       <section class="pending-inputs" aria-label="待执行消息">
         <div class="pending-heading" role="status">
           <Icon name="queue" />
           <span>待执行</span>
-          <span class="pending-count">{entries().length}</span>
+          <span class="pending-count">{sessionOf(pane.target())?.queued ?? entries().length}</span>
         </div>
         <ol class="pending-list">
           <For each={entries()}>
@@ -104,7 +125,7 @@ function PendingInputs() {
               };
               const disabled = () => {
                 header.version();
-                return cancelling() || !targetReady(pane.target()) || !!facts.messages.get(id)?.source;
+                return cancelling() || !targetReady(pane.target()) || facts.messages.get(id)?.origin?.kind !== 'user';
               };
               const cancel = async () => {
                 if (disabled()) return;
@@ -129,7 +150,7 @@ function PendingInputs() {
                     type="button"
                     class="icon-button"
                     aria-label="取消待执行消息"
-                    tooltip={facts.messages.get(id)?.source ? 'Agent 投递不能在这里取消' : '取消待执行消息'}
+                    tooltip={facts.messages.get(id)?.origin?.kind !== 'user' ? 'Agent 投递不能在这里取消' : '取消待执行消息'}
                     disabled={disabled()}
                     onClick={cancel}
                   >
@@ -142,6 +163,11 @@ function PendingInputs() {
             }}
           </For>
         </ol>
+        <Show when={next()}>
+          <Button class="secondary-button" disabled={loading()} onClick={more}>
+            {loading() ? '读取中…' : '更多待执行消息'}
+          </Button>
+        </Show>
       </section>
     </Show>
   );

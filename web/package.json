@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run && node --test test-helpers.test.js",
     "test:browser": "node browser.test.js",
     "test:file-changes": "node file-changes.test.js",
     "test:images": "node images.test.js",
@@ -23,8 +23,13 @@
     "test:messages": "node message-actions.test.js",
     "test:tools": "node tools.test.js",
     "test:agent-tools": "node agent-tools.test.js",
+    "test:unified-input": "node unified-input.test.js",
+    "test:read-regressions": "node read-regressions.test.js",
     "test:tool-input": "node tool-input.test.js",
     "test:history": "node history.test.js",
+    "test:pagination": "node pagination.test.js",
+    "test:progressive-history": "node progressive-history.test.js",
+    "test:large-message": "node large-message.test.js",
     "test:git-history": "node git-history.test.js",
     "test:scroll": "node scroll.test.js",
     "test:select": "node select.test.js",
@@ -35,8 +40,8 @@
     "preview": "vite preview",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "format": "prettier --write src vite.config.ts index.html",
-    "format:check": "prettier --check src vite.config.ts index.html",
+    "format": "prettier --write src *.js vite.config.ts index.html",
+    "format:check": "prettier --check src *.js vite.config.ts index.html",
     "test:workspace": "node workspace.test.js",
     "test:terminal": "node terminal.test.js",
     "test:settings": "node settings.test.js",
@@ -45,7 +50,7 @@
     "test:reconnect": "node reconnect.test.js",
     "test:stability": "node stability.test.js",
     "test:branches": "node branch.test.js",
-    "test:board": "node board.test.js"
+    "test:board": "node board.test.js && node overview.test.js"
   },
   "devDependencies": {
     "@types/node": "26.6.5",

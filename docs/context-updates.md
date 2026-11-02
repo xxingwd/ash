@@ -103,6 +103,13 @@ Skills，配置保存只失效发生变化的领域；重载不会无故重启 M
 上下文及压缩计划。Fork 只取所选前缀；Copy 重映射 baseline 和更新中的结构化 Agents 身份，不复制资源或协作权限。
 恢复旧历史不读取今天的文件重写过去。下一次新执行才观察当前外部状态。
 
-SQLite schema 10、Web 协议 v2 同步切换，无旧 schema 或旧 Summary 格式兼容。前端 Context 默认折叠，通过原 Part 身份和展开状态
+SQLite 当前 schema（见 MIGRATING.md）、Web 当前协议（见 PROTOCOL.md） 同步切换，无旧 schema 或旧 Summary 格式兼容。前端 Context 默认折叠，通过原 Part 身份和展开状态
 展示，不将目录正文当成正在运行的步骤。协议与兼容边界见 [PROTOCOL.md](../PROTOCOL.md)、
 [MIGRATING.md](../MIGRATING.md)。协作结果交付见 [COLLABORATION.md](../COLLABORATION.md)。
+
+## 统一输入接收与等待
+
+轮中输入接收复用上述候选状态、来源准备和确认过程；Received 保存消息引用，Context 仍保存
+可覆盖的状态。wait_agent 只等待 Runtime 的临时唤醒条件，不消费输入、不替代 Extension，
+也不改变 Skill/MCP 能力启用方式。版本与迁移以 [MIGRATING.md](../MIGRATING.md) 和
+[PROTOCOL.md](../PROTOCOL.md) 为准。

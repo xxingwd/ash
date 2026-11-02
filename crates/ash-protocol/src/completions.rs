@@ -64,6 +64,10 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>]) {
     let mut reasoning = String::new();
     for item in items {
         match item.as_ref() {
+            Item::Input(value) => {
+                push_assistant(messages, &mut text, &mut reasoning, None);
+                messages.push(json!({"role":"user", "content":chat_content(&value.content)}));
+            }
             Item::Context(update) => {
                 push_assistant(messages, &mut text, &mut reasoning, None);
                 messages.push(

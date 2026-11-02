@@ -25,7 +25,12 @@ function lineLabel(file: FileChange) {
 }
 
 /** Pane reading state survives virtualized rows and view switches, including pending reads. */
-export function FileChangeCard(props: { messageId: string; changes: FileChanges; reading: MessageReading }) {
+export function FileChangeCard(props: {
+  sessionId: string;
+  messageId: string;
+  changes: FileChanges;
+  reading: MessageReading;
+}) {
   const identity = createUniqueId();
   const panelId = (position: number) => `file-change-${identity}-${position}`;
   const [state, setState] = (props.reading.fileChanges ??= createStore<FileChangeReading>({
@@ -48,6 +53,7 @@ export function FileChangeCard(props: { messageId: string; changes: FileChanges;
     setState('files', position, 'patch', { kind: 'loading' });
     try {
       const result = await rpc.call<FileChangePatch>('session/fileChange', {
+        session_id: props.sessionId,
         message_id: messageId,
         position,
       });

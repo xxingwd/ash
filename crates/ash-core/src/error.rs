@@ -30,6 +30,10 @@ pub enum AppError {
     Overloaded,
     #[error("payload is too large")]
     PayloadTooLarge,
+    #[error("public message {message_id} exceeds the read budget")]
+    MessageTooLarge { message_id: crate::MessageId },
+    #[error("page read cancelled")]
+    ReadCancelled,
     #[error("application has shut down")]
     StorageUnavailable,
     #[error("commit outcome is unknown")]

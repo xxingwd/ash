@@ -1,6 +1,15 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { clickNewSession, makeBranch, makeMessage, makeSession, mockRpc, textPart, waitForApp, zeroUsage } from './test-helpers.js';
+import {
+  clickNewSession,
+  makeBranch,
+  makeMessage,
+  makeSession,
+  mockRpc,
+  textPart,
+  waitForApp,
+  zeroUsage,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -48,7 +57,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 2 };
+      return { protocol_version: 7, instance_id: 'fixture-instance' };
     case 'model/list':
       await firstModels.promise;
       return {
@@ -93,9 +102,15 @@ await mockRpc(page, async (call, socket) => {
       createStarted.resolve();
       await createReply.promise;
       if (createOutcome) throw Object.assign(new Error('Creation outcome unknown'), { kind: createOutcome });
-      if (deletingCreation) setTimeout(() => publish({
-        kind: 'project', project: { ...project, name: 'Creation reply delivered' },
-      }), 0);
+      if (deletingCreation)
+        setTimeout(
+          () =>
+            publish({
+              kind: 'project',
+              project: { ...project, name: 'Creation reply delivered' },
+            }),
+          0,
+        );
       return null;
     case 'session/send':
       if (call.params.branch_id === createdSession?.selected_branch_id) {
@@ -148,34 +163,50 @@ try {
     session = { ...session, title: `Composer update ${wave}` };
     publish();
     await page.locator('#session-title').getByText(session.title, { exact: true }).waitFor();
-    assert.equal(await branchMenu.getAttribute('aria-expanded'), 'true', 'Background header updates keep the menu open');
-    assert.ok(await optionNodes[0].evaluate(node => node.isConnected && node === document.activeElement),
-      'Unchanged options keep their nodes and keyboard focus');
-    assert.ok(await optionNodes[1].evaluate(node => node.isConnected));
+    assert.equal(
+      await branchMenu.getAttribute('aria-expanded'),
+      'true',
+      'Background header updates keep the menu open',
+    );
+    assert.ok(
+      await optionNodes[0].evaluate((node) => node.isConnected && node === document.activeElement),
+      'Unchanged options keep their nodes and keyboard focus',
+    );
+    assert.ok(await optionNodes[1].evaluate((node) => node.isConnected));
   }
   await options.first().click();
   await page.getByRole('listbox', { name: '会话分支', exact: true }).waitFor({ state: 'hidden' });
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.locator('#message-input').fill('Wrapped draft '.repeat(25));
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  const resized = await page.locator('#message-input').evaluate(input => ({
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  const resized = await page.locator('#message-input').evaluate((input) => ({
     height: input.clientHeight,
     content: input.scrollHeight,
     limit: parseFloat(getComputedStyle(input).maxHeight),
   }));
-  assert.ok(resized.height >= Math.min(resized.content, resized.limit) - 1,
-    `Resizing preserves an appropriately sized draft without another keystroke: ${JSON.stringify(resized)}`);
+  assert.ok(
+    resized.height >= Math.min(resized.content, resized.limit) - 1,
+    `Resizing preserves an appropriately sized draft without another keystroke: ${JSON.stringify(resized)}`,
+  );
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.locator('#composer').evaluate(form => { form.style.width = '320px'; });
-  const narrowed = await page.locator('#message-input').evaluate(input => ({
+  await page.locator('#composer').evaluate((form) => {
+    form.style.width = '320px';
+  });
+  const narrowed = await page.locator('#message-input').evaluate((input) => ({
     height: input.clientHeight,
     content: input.scrollHeight,
     limit: parseFloat(getComputedStyle(input).maxHeight),
   }));
-  assert.ok(narrowed.height >= Math.min(narrowed.content, narrowed.limit) - 1,
-    'Changing the pane width resizes an existing draft without a window resize or input event');
-  await page.locator('#composer').evaluate(form => { form.style.width = ''; });
+  assert.ok(
+    narrowed.height >= Math.min(narrowed.content, narrowed.limit) - 1,
+    'Changing the pane width resizes an existing draft without a window resize or input event',
+  );
+  await page.locator('#composer').evaluate((form) => {
+    form.style.width = '';
+  });
   for (const theme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme: theme });
     for (const viewport of [
@@ -258,29 +289,53 @@ try {
   assert.equal(await page.locator('#send').isDisabled(), true, 'A pending submission cannot be repeated');
   await page.locator('#message-input').press('Enter');
   assert.equal(sends, 1);
-  const messageId = await page.evaluate(() => JSON.parse(localStorage.getItem('ash.uncertain.composer-session')).id);
+  const messageId = await page.evaluate(
+    () => JSON.parse(localStorage.getItem('ash.uncertain.composer-session')).id,
+  );
   const accepted = makeMessage(messageId, session.id, [textPart('accepted-text', 'Start working')], {
-    role: 'user', execution: null,
+    role: 'user',
+    execution: null,
   });
-  publish({ kind: 'message_upsert', message: accepted });
+  publish({ kind: 'message_baseline', range_id: 'fixture-live', message: accepted });
   await page.waitForFunction(() => document.querySelector('#message-input').value === '');
   await page.locator('#message-input').fill('Start working');
-  await page.waitForFunction(() => JSON.parse(localStorage.getItem('ash.input.composer-project/composer-session'))?.text === 'Start working');
+  await page.waitForFunction(
+    () =>
+      JSON.parse(localStorage.getItem('ash.input.composer-project/composer-session'))?.text ===
+      'Start working',
+  );
   await page.setViewportSize({ width: 1440, height: 960 });
   await clickNewSession(page);
   await page.locator('#message-input').fill('Next session draft');
-  assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null,
-    'Opening a new-session input does not allocate a session id');
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem('ash.create.composer-project')),
+    null,
+    'Opening a new-session input does not allocate a session id',
+  );
   await page.locator('.session-row[data-session="composer-session"]').click();
   finishSend();
-  await page.waitForFunction(() => document.querySelector('#composer').dataset.phase === 'running' &&
-    document.querySelector('#composer').getAttribute('aria-busy') === 'false');
-  assert.equal(await page.locator('#message-input').inputValue(), 'Start working',
-    'A late send reply preserves a new draft with identical text after push confirmation');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/composer-session'))?.text),
-    'Start working', 'The late reply also preserves the new persisted draft');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/'))?.text),
-    'Next session draft', 'A late send reply preserves the project’s new-session input');
+  await page.waitForFunction(
+    () =>
+      document.querySelector('#composer').dataset.phase === 'running' &&
+      document.querySelector('#composer').getAttribute('aria-busy') === 'false',
+  );
+  assert.equal(
+    await page.locator('#message-input').inputValue(),
+    'Start working',
+    'A late send reply preserves a new draft with identical text after push confirmation',
+  );
+  assert.equal(
+    await page.evaluate(
+      () => JSON.parse(localStorage.getItem('ash.input.composer-project/composer-session'))?.text,
+    ),
+    'Start working',
+    'The late reply also preserves the new persisted draft',
+  );
+  assert.equal(
+    await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/'))?.text),
+    'Next session draft',
+    'A late send reply preserves the project’s new-session input',
+  );
   await clickNewSession(page);
   assert.equal(await page.locator('#message-input').inputValue(), 'Next session draft');
   await page.locator('.session-row[data-session="composer-session"]').click();
@@ -311,7 +366,8 @@ try {
     'Stopping preserves the next draft',
   );
   publish({
-    kind: 'message_upsert',
+    kind: 'message_baseline',
+    range_id: 'paused-input-range',
     message: makeMessage('paused-input', session.id, [textPart('paused-text', 'Pending after restart')], {
       role: 'user',
       queue_order: '1',
@@ -327,59 +383,101 @@ try {
 
   await clickNewSession(page);
   await page.locator('#message-input').fill('Original creation input');
-  await page.locator('#message-input').evaluate(input => { window.creationInput = input; });
+  await page.locator('#message-input').evaluate((input) => {
+    window.creationInput = input;
+  });
   await page.locator('#send').click();
   await createStarted.promise;
   await page.locator('#message-input').fill('Edited while creating');
-  await page.waitForFunction(() => JSON.parse(localStorage.getItem('ash.input.composer-project/'))?.text === 'Edited while creating');
+  await page.waitForFunction(
+    () => JSON.parse(localStorage.getItem('ash.input.composer-project/'))?.text === 'Edited while creating',
+  );
   const firstCreation = createdSession.id;
-  await page.evaluate(id => {
+  await page.evaluate((id) => {
     const write = Storage.prototype.setItem;
-    Storage.prototype.setItem = function(key, value) {
-      if (key === `ash.input.composer-project/${id}`) throw new DOMException('Storage full', 'QuotaExceededError');
+    Storage.prototype.setItem = function (key, value) {
+      if (key === `ash.input.composer-project/${id}`)
+        throw new DOMException('Storage full', 'QuotaExceededError');
       return write.call(this, key, value);
     };
-    window.restoreInputStorage = () => { Storage.prototype.setItem = write; };
+    window.restoreInputStorage = () => {
+      Storage.prototype.setItem = write;
+    };
   }, firstCreation);
   createReply.resolve();
   await page.getByText('无法保存本次操作身份，请检查浏览器存储后重试。', { exact: true }).waitFor();
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/')).text),
-    'Edited while creating', 'A failed storage transfer preserves the original input');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.create.composer-project')).session_id),
-    firstCreation, 'A failed storage transfer preserves the creation request for retry');
+  assert.equal(
+    await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/')).text),
+    'Edited while creating',
+    'A failed storage transfer preserves the original input',
+  );
+  assert.equal(
+    await page.evaluate(() => JSON.parse(localStorage.getItem('ash.create.composer-project')).session_id),
+    firstCreation,
+    'A failed storage transfer preserves the creation request for retry',
+  );
   await page.locator(`.session-row[data-session="${firstCreation}"]`).click();
-  assert.deepEqual(errors, [], 'Navigation after a storage failure reports the error without escaping the controller');
-  assert.ok(await page.evaluate(async id => {
-    const { actions } = await import('/src/actions.ts');
-    return actions.previewSession(id) === null;
-  }, firstCreation), 'A failed preview leaves the current pane in place');
+  assert.deepEqual(
+    errors,
+    [],
+    'Navigation after a storage failure reports the error without escaping the controller',
+  );
+  assert.ok(
+    await page.evaluate(async (id) => {
+      const { actions } = await import('/src/actions.ts');
+      return actions.previewSession(id) === null;
+    }, firstCreation),
+    'A failed preview leaves the current pane in place',
+  );
   assert.deepEqual(errors, [], 'A failed preview never enters the render pipeline');
   assert.equal(await page.locator('#message-input-preview').count(), 0);
   assert.equal(await page.locator('#message-input').inputValue(), 'Edited while creating');
   for (const path of [`/sessions/${firstCreation}`, `/board/sessions/${firstCreation}`]) {
     await page.locator('#dismiss-notice').click();
-    await page.evaluate(path => {
+    await page.evaluate((path) => {
       history.pushState(history.state, '', path);
       window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     }, path);
     await page.getByText('无法保存本次操作身份，请检查浏览器存储后重试。', { exact: true }).waitFor();
     await page.waitForURL('**/projects/composer-project', { timeout: 3000 });
-    assert.equal(await page.locator('#message-input').inputValue(), 'Edited while creating',
-      'A rejected history navigation keeps the address and current input together');
+    assert.equal(
+      await page.locator('#message-input').inputValue(),
+      'Edited while creating',
+      'A rejected history navigation keeps the address and current input together',
+    );
   }
   await page.evaluate(() => window.restoreInputStorage());
   await page.locator('#send').click();
   await page.getByText('Send rejected after creation', { exact: true }).waitFor();
-  assert.equal(createdSession.id, firstCreation, 'Retry after a storage failure keeps the same server session');
-  assert.ok(await page.locator('#message-input').evaluate(input => input === window.creationInput),
-    'Creation preserves the existing input DOM node');
+  assert.equal(
+    createdSession.id,
+    firstCreation,
+    'Retry after a storage failure keeps the same server session',
+  );
+  assert.ok(
+    await page.locator('#message-input').evaluate((input) => input === window.creationInput),
+    'Creation preserves the existing input DOM node',
+  );
   assert.equal(await page.locator('#message-input').inputValue(), 'Edited while creating');
-  assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`))?.text,
-    createdSession.id), 'Edited while creating', 'Creation preserves the same persisted draft, including edits made during the request');
-  assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')),
-    null, 'Creation clears its request identity before sending');
+  assert.equal(
+    await page.evaluate(
+      (id) => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`))?.text,
+      createdSession.id,
+    ),
+    'Edited while creating',
+    'Creation preserves the same persisted draft, including edits made during the request',
+  );
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem('ash.create.composer-project')),
+    null,
+    'Creation clears its request identity before sending',
+  );
   await clickNewSession(page);
-  assert.equal(await page.locator('#message-input').inputValue(), '', 'New session starts a separate empty draft after a send failure');
+  assert.equal(
+    await page.locator('#message-input').inputValue(),
+    '',
+    'New session starts a separate empty draft after a send failure',
+  );
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null);
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.input.composer-project/')), null);
   await page.locator(`.session-row[data-session="${createdSession.id}"]`).click();
@@ -399,15 +497,26 @@ try {
   try {
     await Promise.race([
       createdSendStarted.promise,
-      new Promise((_, reject) => { sendDeadline = setTimeout(() => reject(new Error('Switching panes aborted the submitted input')), 5000); }),
+      new Promise((_, reject) => {
+        sendDeadline = setTimeout(
+          () => reject(new Error('Switching panes aborted the submitted input')),
+          5000,
+        );
+      }),
     ]);
   } finally {
     clearTimeout(sendDeadline);
   }
   assert.equal(await page.locator('#message-input').inputValue(), 'Keep this draft');
   assert.equal(await page.locator('.session-row.selected').getAttribute('data-session'), session.id);
-  assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`))?.text,
-    backgroundSession), 'Send in background', 'Background send failure preserves its own draft');
+  assert.equal(
+    await page.evaluate(
+      (id) => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`))?.text,
+      backgroundSession,
+    ),
+    'Send in background',
+    'Background send failure preserves its own draft',
+  );
 
   createStarted = Promise.withResolvers();
   createReply = Promise.withResolvers();
@@ -421,18 +530,29 @@ try {
   await clickNewSession(page);
   await page.locator('#message-input').fill('The next project input');
   createReply.resolve();
-  await page.waitForFunction(async id => {
+  await page.waitForFunction(async (id) => {
     const { sessionViews } = await import('/src/session-view.ts');
     return sessionViews.get(id)?.inflight.send === null;
   }, earlySession);
-  assert.equal(new URL(page.url()).pathname, '/projects/composer-project',
-    'Completing an already opened creation never navigates away from the next project input');
+  assert.equal(
+    new URL(page.url()).pathname,
+    '/projects/composer-project',
+    'Completing an already opened creation never navigates away from the next project input',
+  );
   assert.equal(await page.locator('#message-input').inputValue(), 'The next project input');
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/')).text),
-    'The next project input', 'A late creation reply cannot remove the next project input from storage');
-  assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`)).text,
-    earlySession), 'Open the session before its creation reply');
+  assert.equal(
+    await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/')).text),
+    'The next project input',
+    'A late creation reply cannot remove the next project input from storage',
+  );
+  assert.equal(
+    await page.evaluate(
+      (id) => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`)).text,
+      earlySession,
+    ),
+    'Open the session before its creation reply',
+  );
   await page.locator('#message-input').fill('');
 
   createStarted = Promise.withResolvers();
@@ -441,22 +561,36 @@ try {
   await clickNewSession(page);
   await page.locator('#message-input').fill('Retry the same creation');
   await clickNewSession(page);
-  assert.equal(await page.locator('#message-input').inputValue(), 'Retry the same creation',
-    'Repeatedly opening new session returns to the same project input');
+  assert.equal(
+    await page.locator('#message-input').inputValue(),
+    'Retry the same creation',
+    'Repeatedly opening new session returns to the same project input',
+  );
   await page.locator('#send').click();
   await createStarted.promise;
   const retryId = createdSession.id;
   createReply.resolve();
   await page.getByText('Creation outcome unknown', { exact: true }).waitFor();
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.create.composer-project')).session_id), retryId);
+  assert.equal(
+    await page.evaluate(() => JSON.parse(localStorage.getItem('ash.create.composer-project')).session_id),
+    retryId,
+  );
   currentModel = 'fixture/changed';
   publish({ kind: 'preferences', model: currentModel });
-  await page.waitForFunction(async () => (await import('/src/store.ts')).ui.models?.current === 'fixture/changed');
-  assert.equal(await page.locator('.model-trigger').isDisabled(), true,
-    'An unresolved creation keeps its submitted model fixed');
+  await page.waitForFunction(
+    async () => (await import('/src/store.ts')).ui.models?.current === 'fixture/changed',
+  );
+  assert.equal(
+    await page.locator('.model-trigger').isDisabled(),
+    true,
+    'An unresolved creation keeps its submitted model fixed',
+  );
   await page.locator('.model-trigger').filter({ hasText: 'fixture/coding' }).waitFor();
-  assert.match(await page.locator('.model-trigger').innerText(), /fixture\/coding/,
-    'The model displayed during recovery matches the pending creation request');
+  assert.match(
+    await page.locator('.model-trigger').innerText(),
+    /fixture\/coding/,
+    'The model displayed during recovery matches the pending creation request',
+  );
   await page.evaluate(async () => {
     const { actions } = await import('/src/actions.ts');
     const { ui } = await import('/src/store.ts');
@@ -468,8 +602,11 @@ try {
   await page.locator('#send').click();
   await page.getByText('Send rejected after creation', { exact: true }).waitFor();
   assert.equal(creationRequests.at(-1).session_id, retryId);
-  assert.deepEqual(creationRequests.at(-1), creationRequests.at(-2),
-    'Creation retries preserve the complete request even after the default model changes');
+  assert.deepEqual(
+    creationRequests.at(-1),
+    creationRequests.at(-2),
+    'Creation retries preserve the complete request even after the default model changes',
+  );
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null);
 
   createStarted = Promise.withResolvers();
@@ -477,21 +614,30 @@ try {
   createOutcome = 'Conflict';
   await clickNewSession(page);
   await page.locator('#message-input').fill('Correct a rejected creation');
-  assert.equal(await page.locator('.model-trigger').isDisabled(), false,
-    'A new project input can select its model after creation completes');
+  assert.equal(
+    await page.locator('.model-trigger').isDisabled(),
+    false,
+    'A new project input can select its model after creation completes',
+  );
   await page.locator('#send').click();
   await createStarted.promise;
   const rejectedId = creationRequests.at(-1).session_id;
   createReply.resolve();
   await page.getByText('Creation rejected', { exact: true }).waitFor();
-  assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null,
-    'A definitive creation rejection releases its request identity');
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem('ash.create.composer-project')),
+    null,
+    'A definitive creation rejection releases its request identity',
+  );
   assert.equal(await page.locator('#message-input').inputValue(), 'Correct a rejected creation');
   createOutcome = undefined;
   await page.locator('#send').click();
   await page.getByText('Send rejected after creation', { exact: true }).waitFor();
-  assert.notEqual(creationRequests.at(-1).session_id, rejectedId,
-    'A corrected creation starts a new request after a definitive rejection');
+  assert.notEqual(
+    creationRequests.at(-1).session_id,
+    rejectedId,
+    'A corrected creation starts a new request after a definitive rejection',
+  );
 
   createStarted = Promise.withResolvers();
   createReply = Promise.withResolvers();
@@ -505,8 +651,11 @@ try {
   await page.locator(`.session-row[data-session="${createdSession.id}"]`).waitFor({ state: 'detached' });
   createReply.resolve();
   await page.locator('.project-name').filter({ hasText: 'Creation reply delivered' }).waitFor();
-  assert.equal(await page.evaluate(id => localStorage.getItem(`ash.input.composer-project/${id}`), createdSession.id),
-    null, 'A late creation reply cannot recreate storage for a deleted session');
+  assert.equal(
+    await page.evaluate((id) => localStorage.getItem(`ash.input.composer-project/${id}`), createdSession.id),
+    null,
+    'A late creation reply cannot recreate storage for a deleted session',
+  );
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null);
   await page.locator('#composer').waitFor({ state: 'hidden' });
   assert.deepEqual(errors, []);

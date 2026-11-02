@@ -1,3 +1,4 @@
+import { InputDetail } from './input-detail';
 import { useWorkspace } from '../workspace-context';
 import { ResourceHeader } from './resource-header';
 import { createEffect, createMemo, createSignal, on, onCleanup, For, Show } from 'solid-js';
@@ -15,12 +16,12 @@ import { formatLocalTime } from '../time';
 import { rpc } from '../rpc';
 import { openPanel } from '../inspector';
 
-import { inputText, inputOf } from '../state';
 import { shortNumber } from '../format';
 import { setNotice } from '../overlays';
-import type { Message } from '../protocol';
+import type { CommunicationPreview } from '../protocol';
+import { subscriptions } from '../subscriptions';
 
-function deliveryLabel(message: Message) {
+function deliveryLabel(message: CommunicationPreview) {
   switch (message.queue?.kind) {
     case 'withdrawn':
       return '已撤回';
@@ -120,7 +121,7 @@ function AgentTree(props: {
   );
 }
 
-function SentMessages(props: { ids: readonly string[]; open: (id: string) => void }) {
+function SentMessages(props: { ids: readonly string[]; observed: string; open: (id: string) => void }) {
   let list: HTMLDivElement | undefined;
   createEffect(() => {
     props.ids;
@@ -132,12 +133,19 @@ function SentMessages(props: { ids: readonly string[]; open: (id: string) => voi
   });
   return (
     <div class="agent-sent-messages" ref={list}>
-      <For each={props.ids}>{(id) => <CollaborationMessage id={id} open={props.open} />}</For>
+      <For each={props.ids}>
+        {(id) => <CollaborationMessage id={id} observed={props.observed} open={props.open} />}
+      </For>
     </div>
   );
 }
 
-function AgentSent(props: { id: string; ids: readonly string[]; open: (id: string) => void }) {
+function AgentSent(props: {
+  id: string;
+  ids: readonly string[];
+  observed: string;
+  open: (id: string) => void;
+}) {
   const view = createMemo(() => {
     agents.version();
     return facts.sessions.get(props.id);
@@ -161,27 +169,33 @@ function AgentSent(props: { id: string; ids: readonly string[]; open: (id: strin
           <span>{label()}</span>
         </Collapsible.Trigger>
         <Collapsible.Content hidden={!expanded()}>
-          <SentMessages ids={props.ids} open={props.open} />
+          <SentMessages ids={props.ids} observed={props.observed} open={props.open} />
         </Collapsible.Content>
       </Collapsible>
     </Show>
   );
 }
 
-function CollaborationMessage(props: { id: string; open: (id: string) => void }) {
-  const initial = facts.messages.get(props.id)!;
+function CollaborationMessage(props: { id: string; observed: string; open: (id: string) => void }) {
+  const [expanded, setExpanded] = createSignal(false);
+  const initial = facts.communications.get(props.id)!;
   const entry = createMemo(() => {
     messages.version();
-    return facts.messages.get(props.id) ?? initial;
+    return facts.communications.get(props.id) ?? initial;
   });
   const sender = () => entry().source?.session_id;
   const name = (id: string | undefined) => {
     agents.version();
     return id ? facts.sessions.get(id)?.name || 'Agent' : 'Agent';
   };
-  const preview = () => inputText(inputOf(entry())).replace(/\s+/g, ' ').trim();
+  const preview = () => entry().text.replace(/\s+/g, ' ').trim();
   return (
-    <div class="agent-message" data-communication={entry().id}>
+    <Collapsible
+      class="agent-message"
+      data-communication={entry().id}
+      open={expanded()}
+      onOpenChange={setExpanded}
+    >
       <div class="agent-route">
         <Button
           class="agent-route-end"
@@ -205,12 +219,19 @@ function CollaborationMessage(props: { id: string; open: (id: string) => void })
           {deliveryLabel(entry())}
         </span>
       </div>
-      <Show when={preview()}>
-        <p class="agent-preview" title={preview()}>
-          {preview()}
-        </p>
-      </Show>
-    </div>
+      <Collapsible.Trigger class="agent-preview" aria-label="查看完整消息" title={preview()}>
+        {preview() || '查看消息'}
+      </Collapsible.Trigger>
+      <Collapsible.Content>
+        <Show when={expanded()}>
+          <InputDetail
+            observed={props.observed}
+            sessionId={entry().session_id}
+            messageId={entry().id}
+          />
+        </Show>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }
 
@@ -241,7 +262,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
     messages.version();
     agents.version();
     const viewed = session()?.id;
-    return [...facts.messages.values()]
+    return [...facts.communications.values()]
       .filter((entry) => {
         const source = entry.source?.session_id;
         return (
@@ -257,7 +278,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
   const sent = createMemo(() => {
     const grouped = new Map<string, string[]>();
     for (const id of entries()) {
-      const sender = facts.messages.get(id)?.source?.session_id;
+      const sender = facts.communications.get(id)?.source?.session_id;
       if (!sender) continue;
       const list = grouped.get(sender);
       if (list) list.push(id);
@@ -297,6 +318,22 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
       if (!disposed) setNotice(String(e));
     } finally {
       setResuming(false);
+    }
+  };
+  const [loadingMessages, setLoadingMessages] = createSignal(false);
+  const earlier = () => {
+    messages.version();
+    return props.sessionId ? facts.communicationBefore.get(props.sessionId) : null;
+  };
+  const loadMessages = async () => {
+    if (!props.sessionId || !earlier() || loadingMessages()) return;
+    setLoadingMessages(true);
+    try {
+      await subscriptions.communications(props.sessionId, earlier() ?? null);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingMessages(false);
     }
   };
   return (
@@ -368,8 +405,17 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
         </Show>
         <Show when={senders().length}>
           <section class="agent-sent-list" aria-label="协作消息">
-            <For each={senders()}>{(id) => <AgentSent id={id} ids={sent().get(id) ?? []} open={open} />}</For>
+            <For each={senders()}>
+              {(id) => (
+                <AgentSent id={id} ids={sent().get(id) ?? []} observed={props.sessionId!} open={open} />
+              )}
+            </For>
           </section>
+        </Show>
+        <Show when={earlier()}>
+          <Button class="secondary-button" disabled={loadingMessages()} onClick={loadMessages}>
+            {loadingMessages() ? '读取中…' : '更早的协作消息'}
+          </Button>
         </Show>
       </ScrollArea>
     </div>

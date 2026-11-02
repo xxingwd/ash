@@ -1,13 +1,23 @@
 use super::*;
-use ash_core::{Content, FileChangeStatus, ProviderData, ToolCallId, ToolOutput, ToolProgress};
+use ash_core::{
+    AshError, Content, FileChangeStatus, ProviderData, ToolCallId, ToolOutput, ToolProgress,
+};
 use serde_json::json;
 use std::time::Instant;
 
 const TIME: &str = "2026-10-19T00:00:00.000000000Z";
+fn history_page(
+    c: &Connection,
+    session: SessionId,
+    branch: BranchId,
+    position: crate::HistoryPosition,
+) -> Result<crate::HistoryPage> {
+    super::history_page(c, session, branch, position, crate::HistoryLimit::default())
+}
 fn fixture() -> (Connection, Branch) {
     let c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;
-        CREATE TABLE sessions(id TEXT PRIMARY KEY,selected_branch_id TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,
+        CREATE TABLE sessions(id TEXT PRIMARY KEY,parent_id TEXT,selected_branch_id TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL DEFAULT '2026-10-19T00:00:00.000000000Z',
             FOREIGN KEY(selected_branch_id,id) REFERENCES branches(id,session_id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
     c.execute_batch(SCHEMA).unwrap();
@@ -29,11 +39,12 @@ fn submit(c: &mut Connection, branch: BranchId, text: &str) -> Message {
     let result = enqueue(
         c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: branch,
             input: Input::user(text),
             reply_to: None,
-            source: None,
+            origin: ash_core::InputOrigin::User,
             created_at: TIME.into(),
         },
     )
@@ -42,7 +53,7 @@ fn submit(c: &mut Connection, branch: BranchId, text: &str) -> Message {
     result.message
 }
 fn claim(c: &mut Connection, branch: BranchId) -> (Message, Message) {
-    claim_head(c, branch, MessageId::new(), &HashSet::new(), TIME.into())
+    claim_head(c, branch, MessageId::new(), TIME.into())
         .unwrap()
         .unwrap()
 }
@@ -78,6 +89,7 @@ fn fork_at(c: &mut Connection, session: SessionId, after: Option<MessageId>) -> 
 }
 fn tool() -> Part {
     Part::new(PartBody::Tool {
+        preview: Default::default(),
         call_id: ToolCallId::new(),
         name: "send_message".into(),
         progress: ToolProgress::Finished {
@@ -85,6 +97,367 @@ fn tool() -> Part {
             result: Ok(ToolOutput::from("received")),
         },
     })
+}
+
+#[test]
+fn public_history_excludes_arguments_results_images_and_provider_data() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let (_, assistant) = claim(&mut c, root.id);
+    let mut part = tool();
+    if let PartBody::Tool {
+        progress: ToolProgress::Finished { input, .. },
+        preview,
+        ..
+    } = &mut part.body
+    {
+        *input = json!({"private":"unrequested argument".repeat(100_000)});
+        **preview = ash_core::ToolPreview::text("small preview");
+    }
+    confirm(
+        &mut c,
+        assistant.id,
+        vec![part.clone()],
+        Usage::default(),
+        &[],
+    )
+    .unwrap();
+    let (payload, result): (String, String) = c
+        .query_row(
+            "SELECT payload,result_payload FROM message_parts WHERE id=?1",
+            [part.id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(!payload.contains("received"));
+    assert!(!payload.contains("unrequested argument"));
+    assert!(payload.len() < 1024);
+    assert_eq!(
+        tool_input(&c, root.session_id, assistant.id, part.id).unwrap()["private"],
+        "unrequested argument".repeat(100_000)
+    );
+    assert!(result.contains("received"));
+    assert_eq!(message(&c, assistant.id).unwrap().parts, vec![part.clone()]);
+    // A public query must not deserialize either private column.
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET result_payload='broken',input_payload='broken',provider='broken' WHERE id=?1",
+        [part.id.to_string()],
+    )
+    .unwrap();
+    let page = history_page(&c, root.session_id, root.id, crate::HistoryPosition::Latest).unwrap();
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(!json.contains("received"));
+    assert!(!json.contains("broken"));
+    assert!(matches!(
+        page.messages.last().unwrap().parts[0].body,
+        crate::PartContent::Tool {
+            progress: crate::ToolProgressView::Finished {
+                result: crate::ToolSummary { success: true, .. },
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(message(&c, assistant.id).is_err());
+}
+
+#[test]
+fn smaller_history_pages_do_not_read_the_next_message_body() {
+    assert!(serde_json::from_str::<crate::HistoryLimit>("0").is_err());
+    assert!(serde_json::from_str::<crate::HistoryLimit>("21").is_err());
+    let (mut c, root) = fixture();
+    for _ in 0..8 {
+        complete(&mut c, root.id, "answer");
+    }
+    let all = history(&c, root.id).unwrap();
+    let excluded = all[all.len() - 6].id;
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+        [excluded.to_string()],
+    )
+    .unwrap();
+    let page = super::history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::Latest,
+        crate::HistoryLimit::new(5).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        page.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        all[all.len() - 5..]
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(page.before, Some(all[all.len() - 5].id));
+    assert!(super::history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::Before {
+            message_id: page.before.unwrap()
+        },
+        crate::HistoryLimit::new(1).unwrap()
+    )
+    .is_err());
+}
+
+#[test]
+fn history_pages_cover_adjacent_ancestors_and_restore_an_anchor() {
+    let (mut c, root) = fixture();
+    for _ in 0..18 {
+        complete(&mut c, root.id, "answer");
+    }
+    let all = history(&c, root.id).unwrap();
+    let latest =
+        history_page(&c, root.session_id, root.id, crate::HistoryPosition::Latest).unwrap();
+    assert_eq!(
+        latest.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        all[16..].iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+    let earlier = history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::Before {
+            message_id: latest.before.unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        earlier.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        all[..16].iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+    assert!(earlier.before.is_none());
+    let anchor = history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::Anchor {
+            message_id: all[8].id,
+        },
+    )
+    .unwrap();
+    assert_eq!(anchor.messages.last().unwrap().id, all[8].id);
+    let gap = history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::After {
+            message_id: all[8].id,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        gap.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        all[9..29].iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+    assert_eq!(gap.after, Some(all[28].id));
+}
+
+#[test]
+fn queue_pages_read_only_the_requested_fifo_range() {
+    let (mut c, root) = fixture();
+    let inputs = (0..35)
+        .map(|_| submit(&mut c, root.id, "queued"))
+        .collect::<Vec<_>>();
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+        [inputs[20].id.to_string()],
+    )
+    .unwrap();
+    let first = queue_page(&c, root.session_id, root.id, None).unwrap();
+    assert_eq!(
+        first.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        inputs[..20].iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+    assert_eq!(first.next, inputs[19].queue_order());
+    assert!(queue_page(&c, root.session_id, root.id, first.next).is_err());
+    let tail = queue_page(&c, root.session_id, root.id, inputs[20].queue_order()).unwrap();
+    assert_eq!(
+        tail.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        inputs[21..].iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+    assert!(tail.next.is_none());
+}
+
+#[test]
+fn history_byte_budget_keeps_adjacent_messages_and_reports_an_oversized_anchor() {
+    let (mut c, root) = fixture();
+    for _ in 0..3 {
+        complete(&mut c, root.id, "answer");
+    }
+    let all = history(&c, root.id).unwrap();
+    c.execute_batch("DROP TRIGGER message_identity_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE messages SET public_bytes=?1",
+        [crate::MESSAGE_BYTES as i64 - 1],
+    )
+    .unwrap();
+    let latest =
+        history_page(&c, root.session_id, root.id, crate::HistoryPosition::Latest).unwrap();
+    assert_eq!(
+        latest.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![all.last().unwrap().id]
+    );
+    assert!(latest.before.is_some());
+    let anchor = all[2].id;
+    c.execute(
+        "UPDATE messages SET public_bytes=?1 WHERE id=?2",
+        params![crate::MESSAGE_BYTES as i64 + 1, anchor.to_string()],
+    )
+    .unwrap();
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+        [anchor.to_string()],
+    )
+    .unwrap();
+    let error = history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::Anchor { message_id: anchor },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, AshError::App(AppError::MessageTooLarge { message_id }) if message_id == anchor)
+    );
+}
+
+#[test]
+fn history_does_not_read_payloads_outside_the_page() {
+    let (mut c, root) = fixture();
+    let (_, first) = complete(&mut c, root.id, "old answer");
+    for _ in 0..12 {
+        complete(&mut c, root.id, "answer");
+    }
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+        [first.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        history_page(&c, root.session_id, root.id, crate::HistoryPosition::Latest)
+            .unwrap()
+            .messages
+            .len(),
+        20
+    );
+    assert!(history_page(
+        &c,
+        root.session_id,
+        root.id,
+        crate::HistoryPosition::Anchor {
+            message_id: first.id
+        }
+    )
+    .is_err());
+}
+
+#[test]
+fn tool_result_read_checks_all_three_identities() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let (input, assistant) = claim(&mut c, root.id);
+    let part = tool();
+    confirm(
+        &mut c,
+        assistant.id,
+        vec![part.clone()],
+        Usage::default(),
+        &[],
+    )
+    .unwrap();
+    let crate::ToolResultResponse::Available {
+        durability,
+        content,
+        ..
+    } = tool_result(&c, root.session_id, assistant.id, part.id).unwrap()
+    else {
+        panic!("available result");
+    };
+    assert_eq!(durability, crate::PartDurability::Confirmed);
+    assert_eq!(content.as_ref().as_ref().unwrap().text, "received");
+    assert!(matches!(
+        tool_result(&c, SessionId::new(), assistant.id, part.id),
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    assert!(tool_result(&c, root.session_id, input.id, part.id).is_err());
+    assert!(tool_result(&c, root.session_id, assistant.id, PartId::new()).is_err());
+    assert_eq!(
+        tool_input(&c, root.session_id, assistant.id, part.id).unwrap(),
+        json!({})
+    );
+    assert!(matches!(
+        tool_input(&c, SessionId::new(), assistant.id, part.id),
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    assert!(tool_input(&c, root.session_id, input.id, part.id).is_err());
+    assert!(tool_input(&c, root.session_id, assistant.id, PartId::new()).is_err());
+}
+
+#[test]
+fn persisted_result_budget_matches_active_metadata_without_counting_image_bytes() {
+    for (attachment, allowed) in [
+        (
+            Content::Image {
+                media_type: "image/png".into(),
+                data: vec![0; 9 * 1024 * 1024].into(),
+            },
+            true,
+        ),
+        (Content::Text("\0".repeat(2 * 1024 * 1024)), false),
+    ] {
+        let (mut c, root) = fixture();
+        submit(&mut c, root.id, "question");
+        let (_, assistant) = claim(&mut c, root.id);
+        let result = Ok(ToolOutput::with_attachments("small", vec![attachment]));
+        let active = crate::tool_result::check_size(&result);
+        let part = Part::new(PartBody::Tool {
+            preview: Default::default(),
+            call_id: ToolCallId::new(),
+            name: "fixture".into(),
+            progress: ToolProgress::Finished {
+                input: json!({}),
+                result,
+            },
+        });
+        confirm(
+            &mut c,
+            assistant.id,
+            vec![part.clone()],
+            Usage::default(),
+            &[],
+        )
+        .unwrap();
+        let persisted = tool_result(&c, root.session_id, assistant.id, part.id);
+        assert_eq!(active.is_ok(), allowed);
+        assert_eq!(persisted.is_ok(), allowed);
+        if allowed {
+            assert!(matches!(
+                persisted.unwrap(),
+                crate::ToolResultResponse::Available { .. }
+            ));
+        } else {
+            assert!(matches!(
+                persisted,
+                Err(AshError::App(AppError::PayloadTooLarge))
+            ));
+        }
+    }
 }
 
 #[test]
@@ -106,10 +479,11 @@ fn enqueue_records_activity_only_for_a_new_submission() {
     let replay = enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: input.id,
             branch_id: root.id,
             input: Input::user("question"),
-            source: None,
+            origin: ash_core::InputOrigin::User,
             reply_to: None,
             created_at: "2026-10-20T00:00:00.000000000Z".into(),
         },
@@ -130,10 +504,11 @@ fn enqueue_rolls_back_the_message_when_recording_activity_fails() {
     assert!(enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input::user("question"),
-            source: None,
+            origin: ash_core::InputOrigin::User,
             reply_to: None,
             created_at: TIME.into(),
         },
@@ -148,15 +523,9 @@ fn finish_clamps_activity_to_the_execution_start_when_the_clock_moves_back() {
     let (mut c, root) = fixture();
     submit(&mut c, root.id, "question");
     let started_at = "2026-10-20T00:00:00.000000000Z";
-    let (_, assistant) = claim_head(
-        &mut c,
-        root.id,
-        MessageId::new(),
-        &HashSet::new(),
-        started_at.into(),
-    )
-    .unwrap()
-    .unwrap();
+    let (_, assistant) = claim_head(&mut c, root.id, MessageId::new(), started_at.into())
+        .unwrap()
+        .unwrap();
     let finished = finish(
         &mut c,
         assistant.id,
@@ -200,10 +569,11 @@ fn completion_preserves_activity_from_a_later_queued_input_after_clock_rollback(
         enqueue(
             &mut c,
             Submission {
+                mode: ash_core::InputMode::Active,
                 id: MessageId::new(),
                 branch_id: root.id,
                 input: Input::user("next"),
-                source: None,
+                origin: ash_core::InputOrigin::User,
                 reply_to: None,
                 created_at: queued_at.into(),
             },
@@ -234,15 +604,9 @@ fn recovery_clamps_activity_and_finish_to_the_execution_start() {
     let (mut c, root) = fixture();
     submit(&mut c, root.id, "question");
     let started_at = "2026-10-20T00:00:00.000000000Z";
-    let (_, assistant) = claim_head(
-        &mut c,
-        root.id,
-        MessageId::new(),
-        &HashSet::new(),
-        started_at.into(),
-    )
-    .unwrap()
-    .unwrap();
+    let (_, assistant) = claim_head(&mut c, root.id, MessageId::new(), started_at.into())
+        .unwrap()
+        .unwrap();
     let before = revision(&c, root.session_id);
     c.execute_batch(
         "CREATE TRIGGER reject_recovery BEFORE UPDATE OF execution_kind ON messages
@@ -298,15 +662,9 @@ fn recovery_updates_each_running_session_once_and_leaves_idle_sessions_unchanged
         (&second, "2026-10-22T00:00:00.000000000Z"),
     ] {
         submit(&mut c, root.id, "question");
-        claim_head(
-            &mut c,
-            root.id,
-            MessageId::new(),
-            &HashSet::new(),
-            started_at.into(),
-        )
-        .unwrap()
-        .unwrap();
+        claim_head(&mut c, root.id, MessageId::new(), started_at.into())
+            .unwrap()
+            .unwrap();
     }
     let before = [
         revision(&c, first.session_id),
@@ -382,14 +740,7 @@ fn fork_shares_prefix_and_keeps_both_suffixes_and_the_original_queue() {
     assert_eq!(history(&c, root.id).unwrap().last().unwrap().id, old.id);
     assert_eq!(pending(&c, root.id).unwrap()[0].id, waiting.id);
     assert!(pending(&c, new.id).unwrap().is_empty());
-    assert!(claim_head(
-        &mut c,
-        root.id,
-        MessageId::new(),
-        &HashSet::new(),
-        TIME.into()
-    )
-    .is_err());
+    assert!(claim_head(&mut c, root.id, MessageId::new(), TIME.into()).is_err());
     let (new_input, new_output) = complete(&mut c, new.id, "new suffix");
     assert_eq!(new_input.parent_id, Some(shared.id));
     let new_path = history(&c, new.id).unwrap();
@@ -607,11 +958,12 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
     let replay = enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: input.id,
             branch_id: new.id,
             input: input.input_content(),
             reply_to: None,
-            source: None,
+            origin: ash_core::InputOrigin::User,
             created_at: TIME.into(),
         },
     )
@@ -625,11 +977,12 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
     assert!(enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: input.id,
             branch_id: new.id,
             input: Input::user("changed"),
             reply_to: None,
-            source: None,
+            origin: ash_core::InputOrigin::User,
             created_at: TIME.into()
         }
     )
@@ -672,7 +1025,7 @@ fn a_failed_claim_rolls_back_the_input_and_branch_cursor() {
     let (_, old) = complete(&mut c, root.id, "old");
     let waiting = submit(&mut c, root.id, "new");
     let before = selected(&c, root.session_id).unwrap();
-    assert!(claim_head(&mut c, root.id, old.id, &HashSet::new(), TIME.into()).is_err());
+    assert!(claim_head(&mut c, root.id, old.id, TIME.into()).is_err());
     assert_eq!(branch(&c, root.id).unwrap().head_message_id, Some(old.id));
     assert_eq!(message(&c, waiting.id).unwrap(), waiting);
     assert_eq!(selected(&c, root.session_id).unwrap(), before);
@@ -685,11 +1038,14 @@ fn consumption_cannot_take_agent_input_from_another_branch() {
     let received = enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input::user("old delivery"),
             reply_to: None,
-            source: Some(old.reference(Some(PartId::new()))),
+            origin: ash_core::InputOrigin::Agent {
+                source: old.reference(Some(PartId::new())),
+            },
             created_at: TIME.into(),
         },
     )
@@ -727,6 +1083,7 @@ fn deleting_a_session_deletes_all_its_branches_and_shared_parts_once() {
         vec![Part::new(PartBody::Summary {
             progress: ash_core::SummaryProgress::Finished {
                 text: "summary".into(),
+                covered_part: None,
                 covered_through: shared.id,
                 elapsed_seconds: 0,
             },
@@ -756,19 +1113,10 @@ fn deleting_a_session_deletes_all_its_branches_and_shared_parts_once() {
 }
 
 #[test]
-fn reserved_queue_head_blocks_later_inputs_and_withdrawal_preserves_order() {
+fn withdrawing_the_queue_head_preserves_later_input_order() {
     let (mut c, root) = fixture();
     let first = submit(&mut c, root.id, "first");
     let second = submit(&mut c, root.id, "second");
-    assert!(claim_head(
-        &mut c,
-        root.id,
-        MessageId::new(),
-        &HashSet::from([first.id]),
-        TIME.into()
-    )
-    .unwrap()
-    .is_none());
     assert_eq!(
         pending(&c, root.id)
             .unwrap()
@@ -788,6 +1136,44 @@ fn reserved_queue_head_blocks_later_inputs_and_withdrawal_preserves_order() {
 }
 
 #[test]
+fn confirmed_text_reads_only_requested_parts_in_execution_order() {
+    let (mut c, root) = fixture();
+    let input = submit(&mut c, root.id, "question");
+    let (_, execution) = claim(&mut c, root.id);
+    let first = Part::text("first\0text");
+    let second = Part::text("second");
+    let third = Part::text("unrequested");
+    let tool = tool();
+    confirm(
+        &mut c,
+        execution.id,
+        vec![first.clone(), tool.clone(), second.clone(), third],
+        Usage::default(),
+        &[],
+    )
+    .unwrap();
+    // Private fields are deliberately unreadable: printing does not restore them.
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute("UPDATE message_parts SET input_payload='broken',provider='broken',result_payload='broken' WHERE id=?1", [tool.id.to_string()]).unwrap();
+    assert_eq!(
+        confirmed_text(&c, execution.id, &[second.id, tool.id, first.id, first.id]).unwrap(),
+        vec![
+            (first.id, "first\0text".into()),
+            (second.id, "second".into())
+        ]
+    );
+    assert!(confirmed_text(
+        &c,
+        input.id,
+        &input.parts.iter().map(|p| p.id).collect::<Vec<_>>()
+    )
+    .unwrap()
+    .is_empty());
+    assert!(confirmed_text(&c, execution.id, &[]).unwrap().is_empty());
+}
+
+#[test]
 fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_writes() {
     let (mut c, root) = fixture();
     submit(&mut c, root.id, "first");
@@ -796,30 +1182,20 @@ fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_
     let received = enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input::user("agent input"),
             reply_to: None,
-            source: Some(source),
+            origin: ash_core::InputOrigin::Agent { source },
             created_at: TIME.into(),
         },
     )
     .unwrap()
     .message;
-    let mut part = tool();
-    if let PartBody::Tool {
-        progress: ash_core::ToolProgress::Finished {
-            result: Ok(output), ..
-        },
-        ..
-    } = &mut part.body
-    {
-        output.messages.push(ash_core::ReceivedInput {
-            message_id: received.id,
-            session_id: root.session_id,
-            input: received.input_content(),
-        });
-    }
+    let part = Part::new(PartBody::Received {
+        input_ids: vec![received.id],
+    });
     let usage = Usage {
         input_tokens: 7,
         output_tokens: 9,
@@ -890,6 +1266,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
     let input = enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input {
@@ -899,7 +1276,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
                 }],
             },
             reply_to: None,
-            source: None,
+            origin: ash_core::InputOrigin::User,
             created_at: TIME.into(),
         },
     )
@@ -952,7 +1329,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
         .unwrap();
     assert_eq!(blob, bytes.as_ref());
     assert!(
-        json.contains("\"data\":[]"),
+        !json.contains("\"data\":"),
         "image bytes must stay out of JSON"
     );
 }
@@ -1047,6 +1424,7 @@ fn summaries_and_history_only_reference_their_own_parent_path() {
     let bad = Part::new(PartBody::Summary {
         progress: ash_core::SummaryProgress::Finished {
             text: "wrong branch".into(),
+            covered_part: None,
             covered_through: old.id,
             elapsed_seconds: 0,
         },
@@ -1055,6 +1433,7 @@ fn summaries_and_history_only_reference_their_own_parent_path() {
     let good = Part::new(PartBody::Summary {
         progress: ash_core::SummaryProgress::Finished {
             text: "prefix summary".into(),
+            covered_part: None,
             covered_through: prefix.id,
             elapsed_seconds: 0,
         },
@@ -1078,13 +1457,14 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
     enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input {
                 content: vec![image],
             },
             reply_to: None,
-            source: None,
+            origin: ash_core::InputOrigin::User,
             created_at: TIME.into(),
         },
     )
@@ -1117,6 +1497,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
     let summary = Part::new(PartBody::Summary {
         progress: ash_core::SummaryProgress::Finished {
             text: "prefix image summarized".into(),
+            covered_part: None,
             covered_through: prefix.id,
             elapsed_seconds: 0,
         },
@@ -1294,6 +1675,7 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
     enqueue(
         &mut c,
         Submission {
+            mode: ash_core::InputMode::Active,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input {
@@ -1302,7 +1684,7 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
                     data,
                 }],
             },
-            source: None,
+            origin: ash_core::InputOrigin::User,
             reply_to: None,
             created_at: TIME.into(),
         },
@@ -1401,6 +1783,7 @@ fn complete_messages_roundtrip_in_parent_order_and_remain_sealed() {
             vec![Part::new(PartBody::Summary {
                 progress: ash_core::SummaryProgress::Finished {
                     text: "summary".into(),
+                    covered_part: None,
                     covered_through: assistant.id,
                     elapsed_seconds: 0,
                 },
@@ -1582,9 +1965,19 @@ fn file_change_loads_are_one_batch_and_survive_only_while_the_message_is_writabl
     assert!(loaded.changes.as_ref().unwrap().files[0]
         .previous_path
         .is_some());
-    let patch = file_change_patch(&c, first.id, 0).unwrap();
+    assert!(matches!(
+        file_change_patch(&c, SessionId::new(), first.id, 0),
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    assert!(matches!(
+        file_change_patch(&c, root.session_id, MessageId::new(), 0),
+        Err(AshError::App(AppError::NotFound))
+    ));
+    let patch = file_change_patch(&c, root.session_id, first.id, 0).unwrap();
     assert_eq!(patch.as_deref(), Some(change.patch.as_deref().unwrap()));
-    assert!(file_change_patch(&c, first.id, 9).unwrap().is_none());
+    assert!(file_change_patch(&c, root.session_id, first.id, 9)
+        .unwrap()
+        .is_none());
     let (one, _, stats_one) = measure(&mut c, |c| history(c, root.id).unwrap());
     assert!(one[1].changes.is_some());
     for index in 0..4 {
@@ -1618,4 +2011,97 @@ fn file_change_loads_are_one_batch_and_survive_only_while_the_message_is_writabl
             [first.id.to_string()],
         )
         .is_err());
+}
+
+#[test]
+fn overview_projects_bounded_content_without_loading_images_or_provider_data() {
+    use ash_core::SummaryProgress;
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let (_, assistant) = claim(&mut c, root.id);
+    let mut bodies = vec![
+        PartBody::Text {
+            text: "界🦀".repeat(100_000),
+        },
+        PartBody::Reasoning {
+            text: "reason".repeat(100_000),
+            elapsed_seconds: 90,
+        },
+        PartBody::Image {
+            media_type: "image/png".into(),
+            data: vec![42; 1_000_000].into(),
+            alt: Some("image".repeat(100_000)),
+        },
+        PartBody::Summary {
+            progress: SummaryProgress::Running {
+                started_at: TIME.into(),
+            },
+        },
+        PartBody::Summary {
+            progress: SummaryProgress::Finished {
+                text: "summary".repeat(100_000),
+                covered_part: None,
+                covered_through: assistant.id,
+                elapsed_seconds: 1,
+            },
+        },
+        PartBody::Summary {
+            progress: SummaryProgress::Failed {
+                error: "error".repeat(100_000),
+                elapsed_seconds: 1,
+            },
+        },
+        PartBody::Summary {
+            progress: SummaryProgress::Cancelled { elapsed_seconds: 1 },
+        },
+    ];
+    for progress in [
+        ToolProgress::Preparing {
+            input_text: "input".repeat(100_000),
+        },
+        ToolProgress::Running {
+            input: json!({"reply_mode":"sync","message":"input".repeat(100_000)}),
+        },
+        ToolProgress::Finished {
+            input: json!({}),
+            result: Ok(ToolOutput::from("output".repeat(100_000))),
+        },
+        ToolProgress::Finished {
+            input: json!({}),
+            result: Err("error".repeat(100_000)),
+        },
+    ] {
+        bodies.push(PartBody::Tool {
+            preview: Default::default(),
+            name: "send_message".into(),
+            call_id: ToolCallId::new(),
+            progress,
+        });
+    }
+    for (position, body) in bodies.into_iter().enumerate() {
+        let mut part = Part::new(body);
+        part.provider = Some(ProviderData {
+            tools_hash: None,
+            route: "private".into(),
+            protocol: "private".into(),
+            model: "private".into(),
+            data: json!({"secret":"provider".repeat(100_000)}),
+        });
+        insert_parts(&c, assistant.id, position, std::slice::from_ref(&part)).unwrap();
+        let (preview, _, stats) = measure(&mut c, |c| head_preview(c, root.session_id).unwrap());
+        assert_eq!(preview, crate::StepPreview::from_part(&part));
+        assert!(encode(&preview).unwrap().len() < 2_000);
+        assert_eq!(stats.statements, 1, "overview must not query images");
+        assert_eq!(stats.rows, 1);
+    }
+    // Internal context facts must not replace the representative public step.
+    let before = head_preview(&c, root.session_id).unwrap();
+    insert_parts(
+        &c,
+        assistant.id,
+        99,
+        &[Part::new(PartBody::ContextBaseline { values: vec![] })],
+    )
+    .unwrap();
+    assert_eq!(head_preview(&c, root.session_id).unwrap(), before);
 }

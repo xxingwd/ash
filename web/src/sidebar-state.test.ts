@@ -4,10 +4,9 @@ import {
   agentExpanded,
   forgetAgent,
   projectCollapsed,
-  sessionLimit,
+  createSessionLimit,
   setAgentExpanded,
   setProjectCollapsed,
-  setSessionLimit,
 } from './sidebar-state';
 
 describe('sidebar preferences', () => {
@@ -26,61 +25,59 @@ describe('sidebar preferences', () => {
   it('uses defaults when no preferences are saved', () => {
     expect(projectCollapsed('/workspace/app')).toBe(false);
     expect(agentExpanded('project', 'agent')).toBe(false);
-    expect(sessionLimit('/workspace/app')).toBe(DEFAULT_SESSION_LIMIT);
     expect(values.size).toBe(0);
   });
 
   it('persists independent entity preferences and restores them after reload', async () => {
     setProjectCollapsed('/workspace/app', true);
     setAgentExpanded('project', 'agent-1', true);
-    setSessionLimit('/workspace/app', 10028);
 
     vi.resetModules();
     const restored = await import('./sidebar-state');
     expect(restored.projectCollapsed('/workspace/app')).toBe(true);
     expect(restored.agentExpanded('project', 'agent-1')).toBe(true);
-    expect(restored.sessionLimit('/workspace/app')).toBe(10028);
     expect(restored.projectCollapsed('/workspace/other')).toBe(false);
     expect(restored.agentExpanded('other-project', 'agent-1')).toBe(false);
     expect(restored.agentExpanded('project', 'agent-2')).toBe(false);
-    expect(restored.sessionLimit('/workspace/other')).toBe(DEFAULT_SESSION_LIMIT);
   });
 
   it('removes saved values when preferences return to their defaults', () => {
     setProjectCollapsed('/workspace/app', true);
     setAgentExpanded('project', 'agent', true);
-    setSessionLimit('/workspace/app', 16);
-    expect(values.size).toBe(3);
+    expect(values.size).toBe(2);
 
     setProjectCollapsed('/workspace/app', false);
     setAgentExpanded('project', 'agent', false);
-    setSessionLimit('/workspace/app', DEFAULT_SESSION_LIMIT);
     expect(projectCollapsed('/workspace/app')).toBe(false);
     expect(agentExpanded('project', 'agent')).toBe(false);
-    expect(sessionLimit('/workspace/app')).toBe(DEFAULT_SESSION_LIMIT);
     expect(values.size).toBe(0);
   });
 
-  it('uses defaults for invalid stored preferences and session limits', () => {
+  it('ignores invalid collapse and expansion preferences', () => {
     values.set('ash.sidebar.project.%2Fworkspace%2Fapp', 'invalid');
     values.set('ash.sidebar.agent.project.agent', 'true');
     expect(projectCollapsed('/workspace/app')).toBe(false);
     expect(agentExpanded('project', 'agent')).toBe(false);
-    for (const value of ['invalid', '0', '7', '8.5', 'Infinity', '9007199254740992']) {
-      values.set('ash.sidebar.limit.%2Fworkspace%2Fapp', value);
-      expect(sessionLimit('/workspace/app')).toBe(DEFAULT_SESSION_LIMIT);
-    }
-    for (const limit of [0, 7, 8.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
-      setSessionLimit('/workspace/app', 16);
-      setSessionLimit('/workspace/app', limit);
-      expect(sessionLimit('/workspace/app')).toBe(DEFAULT_SESSION_LIMIT);
-      expect(values.has('ash.sidebar.limit.%2Fworkspace%2Fapp')).toBe(false);
-    }
+  });
+
+  it('resets temporary ranges independently and does not restore old stored limits', () => {
+    values.set('ash.sidebar.limit.%2Fworkspace%2Fapp', '10028');
+    const recent = createSessionLimit(),
+      project = createSessionLimit();
+    expect(project.limit()).toBe(DEFAULT_SESSION_LIMIT);
+    recent.more();
+    project.more();
+    project.more();
+    recent.reset();
+    expect(recent.limit()).toBe(DEFAULT_SESSION_LIMIT);
+    expect(project.limit()).toBe(DEFAULT_SESSION_LIMIT + 40);
+    project.reset();
+    expect(project.limit()).toBe(DEFAULT_SESSION_LIMIT);
+    expect(createSessionLimit().limit()).toBe(DEFAULT_SESSION_LIMIT);
   });
 
   it('forgets only the deleted agent and preserves archived and unrelated preferences', () => {
     setProjectCollapsed('/workspace/app', true);
-    setSessionLimit('/workspace/app', 16);
     setAgentExpanded('project', 'deleted', true);
     setAgentExpanded('project', 'archived', true);
     setAgentExpanded('other-project', 'deleted', true);
@@ -91,7 +88,6 @@ describe('sidebar preferences', () => {
     expect(agentExpanded('project', 'archived')).toBe(true);
     expect(agentExpanded('other-project', 'deleted')).toBe(true);
     expect(projectCollapsed('/workspace/app')).toBe(true);
-    expect(sessionLimit('/workspace/app')).toBe(16);
-    expect(values.size).toBe(4);
+    expect(values.size).toBe(3);
   });
 });

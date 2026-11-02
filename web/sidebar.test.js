@@ -50,7 +50,7 @@ let registration = 0,
   navigations = 0,
   projectSubscription;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 1 };
+  if (call.method === 'initialize') return { protocol_version: 7, instance_id: 'fixture-instance' };
   if (call.method === 'model/list')
     return {
       current: 'fixture/coding',
@@ -85,13 +85,15 @@ await page.addInitScript((project) => {
   if (!localStorage.getItem('ash.last-session'))
     localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' }));
 }, project);
-const row = (id) => page.locator(`.session-row[data-session="${id}"]`);
+const row = (id) => page.locator(`[data-sidebar-projects] .project-group .session-row[data-session="${id}"]`);
 const toggle = (id) => row(id).locator('..').locator('.agent-expand');
 const children = (id) => page.locator(`#session-agents-${id}`);
 const selected = (id) =>
   page.waitForFunction(
     (id) =>
-      document.querySelector(`.session-row[data-session="${id}"]`)?.getAttribute('aria-current') === 'true',
+      document
+        .querySelector(`[data-sidebar-projects] .project-group .session-row[data-session="${id}"]`)
+        ?.getAttribute('aria-current') === 'true',
     id,
   );
 async function checkPlusButtons() {
@@ -131,18 +133,18 @@ async function checkPlusButtons() {
       ],
       'Plus buttons stay hidden until their heading is hovered',
     );
-    await page.locator('.rail-heading').hover();
+    await page.locator('#project-list > .session-group').nth(1).locator('.session-group-heading').hover();
     assert.deepEqual(await visibility(), [
       { opacity: '1', events: 'auto' },
       { opacity: '0', events: 'none' },
     ]);
-    await page.locator('.project-heading').first().hover();
+    await page.locator('[data-sidebar-projects] .project-heading').first().hover();
     assert.deepEqual(await visibility(), [
       { opacity: '0', events: 'none' },
       { opacity: '1', events: 'auto' },
     ]);
     await page.mouse.move(0, 0);
-    await page.locator('.new-session').first().focus();
+    await page.locator('[data-sidebar-projects] .new-session').first().focus();
     assert.equal((await visibility())[1].opacity, '1', 'Keyboard focus keeps the new-session action visible');
     await page.evaluate(() => document.activeElement?.blur());
   } else {
@@ -177,12 +179,14 @@ async function checkLongCommandList() {
   };
   longList.forEach(emit);
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.locator('.more-sessions').click();
+  await page.locator('[data-sidebar-projects] .project-group .more-sessions').click();
   assert.equal(await row('long-20').isVisible(), true, 'Loading more reveals older sessions');
   await page.reload();
   await waitForApp(page);
   await selected('root');
-  assert.equal(await row('long-20').isVisible(), true, 'The loaded session range survives reload');
+  assert.equal(await row('long-20').count(), 0, 'Reload starts with the default session range');
+  await page.locator('[data-sidebar-projects] .project-group .more-sessions').click();
+  assert.equal(await row('long-20').isVisible(), true);
   const frames = () =>
     page.evaluate(
       () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
@@ -465,10 +469,10 @@ try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');
   await waitForApp(page);
   await selected('root');
-  const projectLabel = page.locator('[data-project-label="/fixture/agents"]');
+  const projectLabel = page.locator('[data-sidebar-projects] [data-project-label="/fixture/agents"]');
   await projectLabel.click();
   assert.equal(
-    await page.locator('.session-list').first().isVisible(),
+    await page.locator('[data-sidebar-projects] .project-group .session-list').first().first().isVisible(),
     false,
     'Collapsing a project hides its sessions',
   );
@@ -476,7 +480,7 @@ try {
   await waitForApp(page);
   await selected('root');
   assert.equal(
-    await page.locator('.session-list').first().isVisible(),
+    await page.locator('[data-sidebar-projects] .project-group .session-list').first().first().isVisible(),
     false,
     'Project collapse survives a page reload',
   );
@@ -489,10 +493,13 @@ try {
   );
   assert.equal(await toggle('other').count(), 0, 'Leaf sessions have no expansion control');
   assert.deepEqual(
-    await page.locator('.session-list').evaluate((node) => {
-      const s = getComputedStyle(node);
-      return { indent: s.paddingLeft, border: s.borderLeftWidth, margin: s.marginLeft };
-    }),
+    await page
+      .locator('[data-sidebar-projects] .project-group .session-list')
+      .first()
+      .evaluate((node) => {
+        const s = getComputedStyle(node);
+        return { indent: s.paddingLeft, border: s.borderLeftWidth, margin: s.marginLeft };
+      }),
     { indent: '6px', border: '0px', margin: '0px' },
   );
   await page.mouse.move(0, 0);
@@ -500,7 +507,9 @@ try {
   await checkPlusButtons();
   const rootOrder = () =>
     page
-      .locator('.session-list > .session-node > .row-menu-anchor .session-row')
+      .locator(
+        '[data-sidebar-projects] .project-group > .session-list > .session-node > .row-menu-anchor .session-row',
+      )
       .evaluateAll((nodes) => nodes.map((node) => node.dataset.session));
   assert.deepEqual(
     await rootOrder(),
@@ -525,12 +534,18 @@ try {
       }),
     );
   await page.waitForFunction(
-    () => document.querySelector('.session-list > .session-node .session-row')?.dataset.session === 'other',
+    () =>
+      document.querySelector(
+        '[data-sidebar-projects] .project-group > .session-list > .session-node .session-row',
+      )?.dataset.session === 'other',
   );
   assert.deepEqual(await rootOrder(), ['other', 'root'], 'Activity updates move an existing root to the top');
   assert.equal(
     await rootNode.evaluate(
-      (node) => node.isConnected && node === document.querySelector('.session-row[data-session="root"]'),
+      (node) =>
+        node.isConnected &&
+        node ===
+          document.querySelector('[data-sidebar-projects] .project-group .session-row[data-session="root"]'),
     ),
     true,
     'Reordering preserves existing row identity',
@@ -589,7 +604,7 @@ try {
       .locator(':scope > .session-node > .row-menu-anchor .session-row')
       .evaluateAll((nodes) => nodes.map((node) => node.dataset.session)),
     ['child', 'sibling'],
-    'Child Agents retain creation order',
+    'Child Agents use activity order with stable ID ties',
   );
   const child = sessions.find((session) => session.id === 'child');
   child.updated_at = '2026-10-22T00:00:00.000000000Z';
@@ -603,14 +618,16 @@ try {
       }),
     );
   await page.waitForFunction(
-    () => document.querySelector('.session-row[data-session="child"]')?.title === '活动更新',
+    () =>
+      document.querySelector('[data-sidebar-projects] .project-group .session-row[data-session="child"]')
+        ?.title === '活动更新',
   );
   assert.deepEqual(
     await children('root')
       .locator(':scope > .session-node > .row-menu-anchor .session-row')
       .evaluateAll((nodes) => nodes.map((node) => node.dataset.session)),
     ['child', 'sibling'],
-    'Activity updates keep child creation order',
+    'Activity updates use the shared child activity order',
   );
   assert.deepEqual(await rootOrder(), ['other', 'root'], 'Child activity does not promote its root');
   assert.equal(navigations, before, 'Expansion never switches the active session');
@@ -661,7 +678,11 @@ try {
   assert.equal(await toggle('child').getAttribute('aria-expanded'), 'true');
   assert.equal(
     await grandchildNode.evaluate(
-      (node) => node === document.querySelector('.session-row[data-session="grandchild"]'),
+      (node) =>
+        node ===
+        document.querySelector(
+          '[data-sidebar-projects] .project-group .session-row[data-session="grandchild"]',
+        ),
     ),
     true,
     'Reopening an ancestor preserves nested expansion and row identity',
@@ -669,7 +690,7 @@ try {
   await toggle('child').hover();
   const controls = await page.evaluate(() =>
     ['.new-session', '.agent-expand'].flatMap((selector) =>
-      [...document.querySelectorAll(selector)].map((node) => {
+      [...document.querySelectorAll(`[data-sidebar-projects] .project-group ${selector}`)].map((node) => {
         const box = node.getBoundingClientRect(),
           icon = node.querySelector('svg'),
           style = getComputedStyle(node);
@@ -724,7 +745,10 @@ try {
   await toggle('root').click();
   await row('grandchild').focus();
   await projectLabel.dispatchEvent('click');
-  assert.equal(await page.locator('.session-list').first().isVisible(), false);
+  assert.equal(
+    await page.locator('[data-sidebar-projects] .project-group .session-list').first().first().isVisible(),
+    false,
+  );
   assert.equal(
     await projectLabel.evaluate((node) => node === document.activeElement),
     true,

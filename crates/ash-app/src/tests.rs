@@ -18,6 +18,158 @@ fn generated_timestamps_are_fixed_width_utc_nanoseconds() {
     assert!(value[20..29].bytes().all(|byte| byte.is_ascii_digit()));
     assert!(value.ends_with('Z'));
 }
+
+#[tokio::test]
+async fn history_pages_and_read_errors_are_delivered_only_on_the_requested_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let session = root(&app, dir.path()).await;
+    for i in 0..12 {
+        send(
+            &app,
+            session,
+            MessageId::new(),
+            format!("input {i}").into(),
+            None,
+        )
+        .await
+        .unwrap();
+        app.drain(session).await.unwrap();
+    }
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(
+        observer.id(),
+        1,
+        Scope::Session {
+            session_id: session,
+        },
+    )
+    .await
+    .unwrap();
+    let Some(Observed::Snapshot { snapshot, .. }) = observer.recv().await else {
+        panic!("missing baseline")
+    };
+    let range = snapshot.history.unwrap();
+    assert_eq!(range.message_ids.len(), crate::HISTORY_LIMIT);
+    let boundary = range.before.unwrap();
+    let mut other = app.observer().await.unwrap();
+    app.subscribe_with_limit(
+        other.id(),
+        1,
+        Scope::Session {
+            session_id: session,
+        },
+        crate::HistoryLimit::new(5).unwrap(),
+    )
+    .await
+    .unwrap();
+    let Some(Observed::Snapshot {
+        snapshot: smaller, ..
+    }) = other.recv().await
+    else {
+        panic!("missing smaller snapshot")
+    };
+    assert_eq!(smaller.history.as_ref().unwrap().message_ids.len(), 5);
+    app.read(
+        observer.id(),
+        1,
+        "older".into(),
+        crate::ReadRequest::History {
+            limit: crate::HistoryLimit::default(),
+            branch_id: branch,
+            position: crate::HistoryPosition::Before {
+                message_id: boundary,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let Some(Observed::Page {
+        request_id,
+        page: crate::ReadPage::History { range, messages },
+        ..
+    }) = observer.recv().await
+    else {
+        panic!("missing history page")
+    };
+    assert_eq!(request_id, "older");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(range.before, None);
+    assert_eq!(range.after, messages.last().map(|message| message.id));
+    assert_eq!(
+        snapshot.messages[0].parent_id,
+        messages.last().map(|message| message.id)
+    );
+    assert!(other.receiver.try_recv().is_err());
+    app.read(
+        other.id(),
+        1,
+        "single".into(),
+        crate::ReadRequest::History {
+            branch_id: branch,
+            position: crate::HistoryPosition::Before {
+                message_id: smaller.history.unwrap().before.unwrap(),
+            },
+            limit: crate::HistoryLimit::new(1).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let Some(Observed::Page {
+        page: crate::ReadPage::History { messages: one, .. },
+        ..
+    }) = other.recv().await
+    else {
+        panic!("missing single-message page")
+    };
+    assert_eq!(one.len(), 1);
+    assert_eq!(smaller.messages[0].parent_id, Some(one[0].id));
+    app.release_range(observer.id(), 1, range.range_id.clone())
+        .await
+        .unwrap();
+    app.release_range(observer.id(), 1, range.range_id)
+        .await
+        .unwrap();
+    app.read(
+        observer.id(),
+        1,
+        "invalid".into(),
+        crate::ReadRequest::History {
+            limit: crate::HistoryLimit::default(),
+            branch_id: branch,
+            position: crate::HistoryPosition::Anchor {
+                message_id: MessageId::new(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        observer.recv().await,
+        Some(Observed::Page {
+            page: crate::ReadPage::Error { .. },
+            ..
+        })
+    ));
+    app.unsubscribe(observer.id(), 1).await.unwrap();
+    assert!(matches!(
+        app.read(
+            observer.id(),
+            1,
+            "released".into(),
+            crate::ReadRequest::Communications { before: None }
+        )
+        .await,
+        Err(AshError::App(AppError::NotFound))
+    ));
+    app.shutdown().await.unwrap();
+}
 struct Fake {
     calls: AtomicUsize,
     started: Notify,
@@ -167,7 +319,7 @@ async fn registering_a_project_requires_an_existing_directory_and_creates_nothin
 
 #[tokio::test]
 async fn obsolete_and_unknown_schemas_are_rejected_without_modifying_the_database() {
-    for version in [6, 7, 8, 99] {
+    for version in [6, 7, 8, 9, 10, 11, 12, 99] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ash.sqlite3");
         let database = rusqlite::Connection::open(&path).unwrap();
@@ -300,7 +452,7 @@ async fn project_overview_reports_a_new_step_without_loading_session_history() {
     let part = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(event) = observer.recv().await {
             if let Observed::Change { change, .. } = event {
-                assert!(!matches!(&*change, Change::MessageUpsert { .. }));
+                assert!(!matches!(&*change, Change::MessageBaseline { .. }));
                 if let Change::Session { view } = &*change {
                     if let Some(part) = &view.current_step {
                         return part.clone();
@@ -312,7 +464,7 @@ async fn project_overview_reports_a_new_step_without_loading_session_history() {
     })
     .await
     .unwrap();
-    assert!(matches!(&part.body, PartBody::Text { text } if text == "current step"));
+    assert!(matches!(&part.body, crate::StepPreviewBody::Text { text } if text == "current step"));
     assert_eq!(
         app.session(id).await.unwrap().current_step.as_ref(),
         Some(&part)
@@ -380,6 +532,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
             if let Observed::Change {
                 registrations,
                 change,
+                ..
             } = observer.recv().await.unwrap()
             {
                 match &*change {
@@ -387,8 +540,8 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
                         assert_eq!(registrations, vec![1, 2]);
                         steps.push(view.current_step.clone());
                     }
-                    Change::MessageUpsert { message }
-                        if message.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text == expected)) => {
+                    Change::MessageUpdate { update }
+                        if update.operations.iter().any(|op| match op { crate::PartOperation::Insert { part } => matches!(&part.body,crate::PartContent::Text { text } if text==expected),crate::PartOperation::Append { text,.. }=>text==delta,_=>false }) => {
                             assert_eq!(registrations, vec![2]);
                             break;
                         }
@@ -399,7 +552,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
         if delta == "first" {
             assert_eq!(steps.len(), 1, "a new step publishes one overview");
             assert!(
-                matches!(&steps[0], Some(Part { body: PartBody::Text { text }, .. }) if text == "first")
+                matches!(&steps[0], Some(crate::StepPreview { body: crate::StepPreviewBody::Text { text }, .. }) if text == "first")
             );
         } else {
             assert!(
@@ -423,7 +576,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
         if let Observed::Change { change, .. } = observer.recv().await.unwrap() {
             if let Change::Session { view } = &*change {
                 assert!(
-                    matches!(&view.current_step, Some(Part { body: PartBody::Reasoning { text, .. }, .. }) if text == "next step")
+                    matches!(&view.current_step, Some(crate::StepPreview { body: crate::StepPreviewBody::Reasoning { text }, .. }) if text == "next step")
                 );
                 break;
             }
@@ -454,7 +607,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
     }
     assert_eq!(tokio::time::Instant::now(), finishing);
     assert!(
-        matches!(app.session(id).await.unwrap().current_step, Some(Part { body: PartBody::Reasoning { text, .. }, .. }) if text == "next step")
+        matches!(app.session(id).await.unwrap().current_step, Some(crate::StepPreview { body: crate::StepPreviewBody::Reasoning { text }, .. }) if text == "next step")
     );
     while observer.receiver.try_recv().is_ok() {}
     tokio::time::advance(std::time::Duration::from_millis(300)).await;
@@ -510,11 +663,11 @@ async fn project_overviews_report_current_tool_phases_without_republishing_other
     let mut step_id = None;
     while let Ok(event) = observer.receiver.try_recv() {
         if let Observed::Change { change, .. } = event {
-            assert!(!matches!(&*change, Change::MessageUpsert { .. }));
+            assert!(!matches!(&*change, Change::MessageBaseline { .. }));
             if let Change::Session { view } = &*change {
-                if let Some(Part {
+                if let Some(crate::StepPreview {
                     id,
-                    body: PartBody::Tool { name, progress, .. },
+                    body: crate::StepPreviewBody::Tool { name, phase, .. },
                     ..
                 }) = &view.current_step
                 {
@@ -522,10 +675,11 @@ async fn project_overviews_report_current_tool_phases_without_republishing_other
                         continue;
                     }
                     assert_eq!(*step_id.get_or_insert(*id), *id);
-                    phases.push(match progress {
-                        ToolProgress::Preparing { .. } => "preparing",
-                        ToolProgress::Running { .. } => "running",
-                        ToolProgress::Finished { .. } => "finished",
+                    phases.push(match phase {
+                        crate::StepPhase::Preparing => "preparing",
+                        crate::StepPhase::Running => "running",
+                        crate::StepPhase::Failed => "finished",
+                        phase => panic!("unexpected tool phase: {phase:?}"),
                     });
                 }
             }
@@ -547,7 +701,7 @@ async fn project_overview_restores_the_selected_heads_last_part() {
         .unwrap();
     app.drain(id).await.unwrap();
     let part = app.session(id).await.unwrap().current_step.unwrap();
-    assert!(matches!(&part.body, PartBody::Text { text } if text == "answer"));
+    assert!(matches!(&part.body, crate::StepPreviewBody::Text { text } if text == "answer"));
     app.shutdown().await.unwrap();
     let app = open(dir.path(), fake).await;
     assert_eq!(app.session(id).await.unwrap().current_step, Some(part));
@@ -657,9 +811,10 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
         if let Observed::Change {
             registrations,
             change,
+            ..
         } = observer.recv().await.unwrap()
         {
-            if matches!(change.as_ref(), Change::MessageUpsert { message } if message.execution().is_some() && !message.is_running())
+            if matches!(change.as_ref(), Change::MessageUpdate { update } if update.state.as_ref().is_some_and(|state| matches!(state,ash_core::MessageState::Assistant { execution:ash_core::MessageExecution::Finished { .. } } | ash_core::MessageState::Compaction { execution:ash_core::MessageExecution::Finished { .. } })))
             {
                 assert_eq!(registrations, vec![1, 2]);
                 ended = true;
@@ -668,7 +823,7 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
     }
     app.shutdown().await.unwrap();
 }
-async fn store_root(store: &Store, path: &std::path::Path) -> SessionId {
+pub(crate) async fn store_root(store: &Store, path: &std::path::Path) -> SessionId {
     let project = store.register_project(path.into(), None).await.unwrap();
     let id = SessionId::new();
     let created_at = crate::storage::now();
@@ -712,11 +867,7 @@ async fn session_activity_survives_reopen_without_changing_on_reads_or_metadata_
         .unwrap();
     let submitted = store.session(id).await.unwrap();
     assert_eq!(submitted.updated_at, input.created_at);
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
     store
         .confirm(
             assistant.id,
@@ -884,6 +1035,7 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
         if let Observed::Change {
             change,
             registrations,
+            ..
         } = observer.recv().await.unwrap()
         {
             if let Change::SessionDeleted { session_id } = change.as_ref() {
@@ -995,7 +1147,7 @@ async fn schema_five_is_rejected_without_rewriting_history() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("schema 5 was accepted"),
     };
-    assert!(error.contains("expected 10"), "{error}");
+    assert!(error.contains("expected 14"), "{error}");
     assert_eq!(
         database
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -1020,11 +1172,7 @@ async fn copy_remaps_file_changes_without_rewriting_patches_and_fork_shares_them
         .send(branch, MessageId::new(), "input".into(), None, None)
         .await
         .unwrap();
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
     let patch = format!("diff for {} path/should-stay", assistant.id);
     store
         .finish(
@@ -1145,11 +1293,7 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
         .send(branch, MessageId::new(), "input".into(), None, None)
         .await
         .unwrap();
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
     let usage = Usage {
         input_tokens: 11,
         ..Default::default()
@@ -1179,6 +1323,7 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
     let summary = Part::new(PartBody::Summary {
         progress: ash_core::SummaryProgress::Finished {
             text: "summary".into(),
+            covered_part: None,
             covered_through: assistant.id,
             elapsed_seconds: 0,
         },
@@ -1222,57 +1367,30 @@ impl ModelClient for Collaborative {
             arguments: args.to_string(),
         };
         let mut events = Vec::new();
-        let event = if text.contains("child-work") {
+        if text.contains("child-work") {
             assert!(request.tools.iter().any(|tool| tool.name == "send_message"));
-            assert!(!request.tools.iter().any(|tool| tool.name == "create_agent"));
+            assert!(!request.tools.iter().any(|tool| tool.name == "spawn_agent"));
             assert!(!request.tools.iter().any(|tool| tool.name == "edit"));
-            assert!(request.context.context_updates().iter().any(|update| matches!(update,
-                ash_core::ContextUpdate::Agents { agents } if agents.iter().any(|agent| Some(agent.session_id) == *self.parent.lock().unwrap()))));
-            ModelEvent::Text("child done".into())
+            events.push(ModelEvent::Text("child done".into()));
         } else if calls.is_empty() {
             *self.parent.lock().unwrap() = request.session_id;
-            for profile in ["explore", "review"] {
-                let args = if text == "remove child" {
-                    serde_json::json!({"profile":profile})
-                } else {
-                    serde_json::json!({"message":"child-work", "profile":profile, "reply_mode":"sync"})
-                };
-                events.push(tool("create_agent", args));
-            }
-            events.pop().unwrap()
-        } else if text == "remove child" && calls.iter().all(|call| call.name == "create_agent") {
-            let output = calls[0].result.as_ref().unwrap();
-            let created: serde_json::Value = serde_json::from_str(&output.text).unwrap();
-            tool(
-                "remove_agent",
-                serde_json::json!({"session_id":created["session_id"]}),
-            )
+            for profile in ["explore", "review"] { events.push(tool("spawn_agent", serde_json::json!({"message":"child-work","profile":profile}))); }
+        } else if text == "remove child" && !calls.iter().any(|call| call.name == "interrupt_agent") {
+            let created: serde_json::Value = serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
+            events.push(tool("interrupt_agent", serde_json::json!({"agent_id":created["agent_id"]})));
         } else if text == "remove child" {
-            assert!(calls
-                .iter()
-                .find(|call| call.name == "remove_agent")
-                .unwrap()
-                .result
-                .is_ok());
-            ModelEvent::Text("child removed".into())
+            events.push(ModelEvent::Text("child interrupted".into()));
+        } else if items.iter().filter(|item| matches!(item.as_ref(), ash_core::Item::Input(input) if input.text().contains("child done"))).count() < 2 {
+            events.push(tool("wait_agent", serde_json::json!({})));
         } else {
-            assert_eq!(calls.len(), 2);
-            for call in &calls {
-                let output = call.result.as_ref().unwrap();
-                assert_eq!(output.messages.len(), 1);
-                assert!(output.messages[0].input.text().contains("child done"));
-                let result: serde_json::Value = serde_json::from_str(&output.text).unwrap();
-                assert!(!result["result"].is_null());
-            }
-            ModelEvent::Text("parent done".into())
-        };
-        events.push(event);
+            events.push(ModelEvent::Text("parent done".into()));
+        }
         events.push(ModelEvent::Stop(StopReason::EndTurn));
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
 }
 #[tokio::test]
-async fn removing_a_child_agent_permanently_deletes_it_before_the_tool_returns() {
+async fn interrupting_a_child_preserves_its_session_and_history() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Collaborative {
         parent: std::sync::Mutex::new(None),
@@ -1288,11 +1406,13 @@ async fn removing_a_child_agent_permanently_deletes_it_before_the_tool_returns()
         .unwrap()
         .unwrap();
     let snapshot = app.read_session(id).await.unwrap();
-    assert_eq!(snapshot.sessions.len(), 2);
-    assert!(snapshot.messages.iter().any(|message| message
-        .parts
+    assert_eq!(snapshot.sessions.len(), 3);
+    assert!(snapshot
+        .messages
         .iter()
-        .any(|p| matches!(&p.body, PartBody::Text{text} if text=="child removed"))));
+        .any(|message| message.parts.iter().any(
+            |p| matches!(&p.body, crate::PartContent::Text{text} if text=="child interrupted")
+        )));
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -1357,7 +1477,7 @@ async fn child_agents_use_the_current_default_model_instead_of_the_parent_model(
 }
 
 #[tokio::test]
-async fn parallel_sync_requests_consume_their_durable_results_in_the_confirmed_tool_output() {
+async fn parallel_children_deliver_results_through_receipts_and_wait_returns_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Collaborative {
         parent: std::sync::Mutex::new(None),
@@ -1377,17 +1497,13 @@ async fn parallel_sync_requests_consume_their_durable_results_in_the_confirmed_t
         .unwrap()
         .unwrap();
     let snapshot = app.read_session(id).await.unwrap();
-    let communication: Vec<_> = snapshot
-        .messages
-        .iter()
-        .filter(|m| m.source.is_some())
-        .collect();
+    let communication = &snapshot.communications.entries;
     assert_eq!(communication.len(), 4);
     assert!(communication
         .iter()
-        .any(|m| matches!(m.delivery(), Some(Delivery::Consumed { .. }))));
+        .any(|m| matches!(m.delivery, Delivery::Consumed { .. })));
     assert_eq!(app.session(id).await.unwrap().queued, 0);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+    assert!((4..=7).contains(&fake.calls.load(Ordering::SeqCst)));
     let sessions = app.sessions(None, Some(id)).await.unwrap();
     assert_eq!(sessions.len(), 3);
     assert!(sessions.iter().all(|s| s.active_message_id.is_none()));
@@ -1397,8 +1513,8 @@ async fn parallel_sync_requests_consume_their_durable_results_in_the_confirmed_t
     while let Some(event) = observer.recv().await {
         if let Observed::Change { change, .. } = event {
             match change.as_ref() {
-                Change::MessageUpsert { message } if message.source.is_some() => {
-                    delivered.insert(message.id);
+                Change::Communication { preview } => {
+                    delivered.insert(preview.id);
                 }
                 Change::Session { view } => {
                     members.insert(view.session.id);
@@ -1423,7 +1539,7 @@ async fn parallel_sync_requests_consume_their_durable_results_in_the_confirmed_t
     let copied = app.session(copied_child).await.unwrap();
     assert_eq!(copied.session.parent_id, None);
     assert_eq!(copied.session.root_id, copied_child);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+    assert!((4..=7).contains(&fake.calls.load(Ordering::SeqCst)));
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -1508,7 +1624,7 @@ async fn an_initializing_mcp_is_cancellable_and_pending_input_survives_stop() {
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn an_observer_retains_changes_without_blocking_execution() {
+async fn an_overloaded_observer_closes_without_blocking_execution() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     let id = root(&app, dir.path()).await;
@@ -1523,11 +1639,13 @@ async fn an_observer_retains_changes_without_blocking_execution() {
         app.drain(id).await.unwrap();
     }
     app.release_observer(observer.id()).await.unwrap();
-    let mut count = 0;
-    while observer.recv().await.is_some() {
-        count += 1;
-    }
-    assert!(count > 256);
+    assert!(matches!(
+        observer.recv().await,
+        Some(Observed::Closed {
+            reason: AppError::Overloaded
+        })
+    ));
+    assert!(observer.recv().await.is_none());
     assert_eq!(app.session(id).await.unwrap().usage.input_tokens, 280);
     app.shutdown().await.unwrap();
 }
@@ -1549,9 +1667,11 @@ async fn manual_compaction_of_one_exchange_covers_the_answer_and_survives_reopen
     let history = app.read_session(id).await.unwrap();
     let summary = history.messages.last().unwrap();
     assert_eq!(summary.kind(), ash_core::MessageKind::Compaction);
-    assert!(matches!(summary.parts[0].body, PartBody::Summary {
+    assert!(
+        matches!(summary.parts[0].body, crate::PartContent::Summary {
         progress: ash_core::SummaryProgress::Finished { covered_through, .. },
-    } if covered_through == covered));
+    } if covered_through == covered)
+    );
     app.shutdown().await.unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     assert_eq!(
@@ -1638,11 +1758,7 @@ async fn a_summary_without_uncovered_history_is_not_a_compaction_prefix() {
         .send(branch, MessageId::new(), Input::user("current"), None, None)
         .await
         .unwrap();
-    let (_, current) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, current) = store.claim(branch).await.unwrap().unwrap();
     let active = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m")
         .await
         .unwrap();
@@ -1663,11 +1779,7 @@ async fn automatic_compaction_includes_the_latest_completed_exchange_when_an_exe
         .send(branch, MessageId::new(), Input::user("current"), None, None)
         .await
         .unwrap();
-    let (_, current) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, current) = store.claim(branch).await.unwrap().unwrap();
     let context = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m")
         .await
         .unwrap();
@@ -1686,25 +1798,9 @@ async fn rejected_output_rolls_back_usage_and_history() {
         .send(branch, MessageId::new(), "input".into(), None, None)
         .await
         .unwrap();
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
-    let part = Part::new(PartBody::Tool {
-        call_id: ash_core::ToolCallId::new(),
-        name: "send_message".into(),
-        progress: ToolProgress::Finished {
-            input: serde_json::json!({}),
-            result: Ok(ash_core::ToolOutput {
-                messages: vec![ash_core::ReceivedInput {
-                    message_id: MessageId::new(),
-                    session_id: SessionId::new(),
-                    input: "forged".into(),
-                }],
-                ..Default::default()
-            }),
-        },
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
+    let part = Part::new(PartBody::Received {
+        input_ids: vec![MessageId::new()],
     });
     assert!(store
         .confirm(
@@ -1808,7 +1904,8 @@ async fn copy_preserves_all_facts_and_independent_identity_beyond_old_limits() {
             .len(),
         207
     );
-    assert_eq!(app.read_session(source).await.unwrap().messages.len(), 581);
+    assert_eq!(app.read_session(source).await.unwrap().messages.len(), 40);
+    assert_eq!(app.export_history(source).await.unwrap().len(), 521);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     app.shutdown().await.unwrap();
 }
@@ -1889,7 +1986,7 @@ async fn copy_is_idempotent_after_source_changes_and_rolls_back_mid_transaction(
 }
 #[tokio::test]
 async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs() {
-    use ash_core::{ReceivedInput, ToolCallId, ToolOutput};
+    use ash_core::{ToolCallId, ToolOutput};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let source = store_root(&store, dir.path()).await;
@@ -1899,12 +1996,9 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         .send(branch, trigger, "trigger".into(), None, None)
         .await
         .unwrap();
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
     let mut part = Part::new(PartBody::Tool {
+        preview: Default::default(),
         call_id: ToolCallId::new(),
         name: "send_message".into(),
         progress: ToolProgress::Running {
@@ -1935,21 +2029,19 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
             result: Ok(ToolOutput {
                 text: trigger.to_string(),
                 attachments: vec![image.clone()],
-                messages: vec![ReceivedInput {
-                    message_id: received,
-                    session_id: source,
-                    input: input.clone(),
-                }],
                 ..Default::default()
             }),
         };
     }
+    let receipt = Part::new(PartBody::Received {
+        input_ids: vec![received],
+    });
     store
         .confirm(
             assistant.id,
-            vec![part.clone()],
+            vec![part.clone(), receipt.clone()],
             Usage::default(),
-            vec![(received, part.id)],
+            vec![(received, receipt.id)],
         )
         .await
         .unwrap();
@@ -1966,12 +2058,19 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
     let store = Store::open(dir.path()).await.unwrap();
     let restored = store.message(assistant.id).await.unwrap();
     assert_eq!(
-        store.head_part(source).await.unwrap().as_ref(),
-        restored.parts.last()
+        store.head_preview(source).await.unwrap(),
+        restored
+            .parts
+            .iter()
+            .rev()
+            .find_map(crate::StepPreview::from_part)
     );
     let restored_output = restored.parts[0].tool_call().unwrap().result.unwrap();
     assert_eq!(restored_output.attachments, vec![image.clone()]);
-    assert_eq!(restored_output.messages[0].input, input);
+    assert_eq!(
+        store.message(received).await.unwrap().input_content(),
+        input
+    );
     let destination = SessionId::new();
     store.copy_session(source, destination).await.unwrap();
     let copied_branch = store.session(destination).await.unwrap().selected_branch_id;
@@ -1980,22 +2079,23 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
     let communication = store.communications(destination).await.unwrap();
     let received = &communication[0];
     assert_ne!(output.id, assistant.id);
-    assert_eq!(received.source.as_ref().unwrap().message_id, output.id);
+    assert_eq!(received.source().unwrap().message_id, output.id);
     assert_eq!(
         received.reply_to.as_ref().unwrap().message_id,
         history[0].id
     );
     assert!(
-        matches!(&received.delivery(),Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==Some(output.parts[0].id))
+        matches!(&received.delivery(),Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==Some(output.parts[1].id))
     );
     let call = output.parts[0].tool_call().unwrap();
     assert_eq!(call.arguments["literal"], trigger.to_string());
     let result = call.result.unwrap();
     assert_eq!(result.text, trigger.to_string());
     assert_eq!(result.attachments, vec![image]);
-    assert_eq!(result.messages[0].input, input);
-    assert_eq!(result.messages[0].message_id, received.id);
-    assert_eq!(result.messages[0].session_id, destination);
+    assert_eq!(received.input_content(), input);
+    assert!(
+        matches!(&output.parts[1].body, PartBody::Received { input_ids } if input_ids == &[received.id])
+    );
     store.close().await.unwrap();
 }
 #[tokio::test]
@@ -2158,11 +2258,7 @@ async fn stored_response(
         .send(branch, input, text.into(), None, None)
         .await
         .unwrap();
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
     let usage = Usage {
         input_tokens: 7,
         output_tokens: 3,
@@ -2195,6 +2291,7 @@ async fn summary(store: &Store, branch: BranchId, covered_through: MessageId, te
             message.id,
             vec![Part::new(PartBody::Summary {
                 progress: ash_core::SummaryProgress::Finished {
+                    covered_part: None,
                     text: text.into(),
                     covered_through,
                     elapsed_seconds: 0,
@@ -2301,6 +2398,7 @@ async fn switching_an_active_branch_joins_cancellation_and_keeps_the_original_qu
 async fn terminal_failure_pauses_later_queued_inputs_until_explicit_resume() {
     struct Failure {
         gate: Arc<Notify>,
+        started: Notify,
         calls: AtomicUsize,
     }
     impl ModelClient for Failure {
@@ -2309,6 +2407,7 @@ async fn terminal_failure_pauses_later_queued_inputs_until_explicit_resume() {
                 return Fake::new(false).stream(request);
             }
             let gate = self.gate.clone();
+            self.started.notify_one();
             Ok(Box::pin(futures::stream::once(async move {
                 gate.notified().await;
                 Err(ProtocolError::Upstream {
@@ -2321,6 +2420,7 @@ async fn terminal_failure_pauses_later_queued_inputs_until_explicit_resume() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Failure {
         gate: Arc::new(Notify::new()),
+        started: Notify::new(),
         calls: AtomicUsize::new(0),
     });
     let app = open(dir.path(), fake.clone()).await;
@@ -2328,6 +2428,7 @@ async fn terminal_failure_pauses_later_queued_inputs_until_explicit_resume() {
     send(&app, id, MessageId::new(), "fail".into(), None)
         .await
         .unwrap();
+    fake.started.notified().await;
     send(&app, id, MessageId::new(), "later".into(), None)
         .await
         .unwrap();
@@ -2399,9 +2500,11 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     let preview = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(Observed::Change { change, .. }) = observer.recv().await {
-                if let Change::MessageUpsert { message } = change.as_ref() {
+                if let Change::MessageUpdate { update } = change.as_ref() {
+                    let snapshot=app.read_session(id).await.unwrap();
+                    let message=snapshot.messages.iter().find(|message|message.id==update.message_id).unwrap();
                     if message.usage().output_tokens == 8 && message.parts.iter().any(
-                        |p| matches!(&p.body,PartBody::Text{text} if text=="unconfirmed attempt"),
+                        |p| matches!(&p.body,crate::PartContent::Text{text} if text=="unconfirmed attempt"),
                     ) {
                         break message.clone();
                     }
@@ -2415,10 +2518,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
         preview
             .parts
             .iter()
-            .filter(|part| !matches!(
-                part.body,
-                PartBody::Context { .. } | PartBody::ContextBaseline { .. }
-            ))
+            .filter(|part| !matches!(part.body, crate::PartContent::Context { .. }))
             .count(),
         2
     );
@@ -2469,7 +2569,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
             .find(|m| m.id == finished.id)
             .unwrap()
             .parts,
-        confirmed.parts
+        crate::MessageView::new(&confirmed).parts
     );
     app.shutdown().await.unwrap();
     let reopened = open(dir.path(), Fake::new(true)).await;
@@ -2508,7 +2608,13 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     let preview = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(Observed::Change { change, .. }) = observer.recv().await {
-                if let Change::MessageUpsert { message } = change.as_ref() {
+                if let Change::MessageUpdate { update } = change.as_ref() {
+                    let snapshot = app.read_session(id).await.unwrap();
+                    let message = snapshot
+                        .messages
+                        .iter()
+                        .find(|message| message.id == update.message_id)
+                        .unwrap();
                     if message.usage().input_tokens == 1200 {
                         break message.clone();
                     }
@@ -2521,7 +2627,7 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     assert!(preview
         .parts
         .iter()
-        .all(|part| matches!(part.body, PartBody::ContextBaseline { .. })));
+        .all(|part| matches!(part.body, crate::PartContent::Context { .. })));
     assert!(preview.is_running());
     assert_eq!(
         app.read_session(id)
@@ -2552,11 +2658,7 @@ async fn model_switch_back_keeps_existing_continuations_invalid_without_mutating
         .send(branch, MessageId::new(), "input".into(), None, None)
         .await
         .unwrap();
-    let (_, assistant) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, assistant) = store.claim(branch).await.unwrap().unwrap();
     let mut part = Part::new(PartBody::Reasoning {
         text: "thought".into(),
         elapsed_seconds: 0,
@@ -2771,3 +2873,309 @@ async fn stop_keeps_pending_regeneration_paused_after_cancellation_finishes() {
 mod requests;
 
 mod extensions;
+
+#[tokio::test]
+async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let session = store_root(&store, dir.path()).await;
+    let branch = store.session(session).await.unwrap().selected_branch_id;
+    store
+        .send(branch, MessageId::new(), "first task".into(), None, None)
+        .await
+        .unwrap();
+    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    let first = MessageId::new();
+    store
+        .send(branch, first, "followup task".into(), None, None)
+        .await
+        .unwrap();
+    let receipt = Part::new(PartBody::Received {
+        input_ids: vec![first],
+    });
+    let update = ash_core::ContextUpdate::Instructions {
+        files: vec![ash_core::InstructionFile {
+            path: "AGENTS.md".into(),
+            body: "latest instructions".into(),
+        }],
+    };
+    let tail = Part::text("answer before compaction");
+    store
+        .confirm(
+            execution.id,
+            vec![
+                receipt.clone(),
+                Part::new(PartBody::Context {
+                    update: update.clone(),
+                }),
+                tail.clone(),
+            ],
+            Usage::default(),
+            vec![(first, receipt.id)],
+        )
+        .await
+        .unwrap();
+    let mut expected =
+        crate::context::load(&store, branch, Some(execution.id), "p/m", "openai", "m")
+            .await
+            .unwrap()
+            .model;
+    let count = expected.current().unwrap().1.len();
+    // A confirmed suffix can precede the Summary that covers an older cursor.
+    // The suffix includes a receipt and context, not just a later Text Part.
+    let between = MessageId::new();
+    store
+        .send(branch, between, "input before summary".into(), None, None)
+        .await
+        .unwrap();
+    let between_receipt = Part::new(PartBody::Received {
+        input_ids: vec![between],
+    });
+    store
+        .confirm(
+            execution.id,
+            vec![
+                between_receipt.clone(),
+                Part::new(PartBody::Context {
+                    update: update.clone(),
+                }),
+                Part::text("uncovered before summary"),
+            ],
+            Usage::default(),
+            vec![(between, between_receipt.id)],
+        )
+        .await
+        .unwrap();
+    expected = crate::context::load(&store, branch, Some(execution.id), "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    expected
+        .compact_execution(count, "execution summary".into())
+        .unwrap();
+    store
+        .confirm(
+            execution.id,
+            vec![
+                Part::new(PartBody::Summary {
+                    progress: ash_core::SummaryProgress::Finished {
+                        text: "execution summary".into(),
+                        covered_through: execution.id,
+                        covered_part: Some(tail.id),
+                        elapsed_seconds: 0,
+                    },
+                }),
+                Part::new(PartBody::ContextBaseline {
+                    values: vec![update],
+                }),
+            ],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let next = MessageId::new();
+    let input = Input {
+        content: vec![
+            ash_core::Content::Text("new input after summary".into()),
+            ash_core::Content::Image {
+                media_type: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            },
+        ],
+    };
+    store
+        .send(branch, next, input.clone(), None, None)
+        .await
+        .unwrap();
+    let received = Part::new(PartBody::Received {
+        input_ids: vec![next],
+    });
+    store
+        .confirm(
+            execution.id,
+            vec![received.clone(), Part::text("uncovered answer")],
+            Usage::default(),
+            vec![(next, received.id)],
+        )
+        .await
+        .unwrap();
+    expected
+        .append_current([
+            Arc::new(ash_core::Item::Input(Arc::new(input))),
+            Arc::new(ash_core::Item::Text("uncovered answer".into())),
+        ])
+        .unwrap();
+    let restored = crate::context::load(&store, branch, Some(execution.id), "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    assert_eq!(restored, expected);
+    store
+        .finish(
+            execution.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let copy = SessionId::new();
+    store.copy_session(session, copy).await.unwrap();
+    store.delete_session(session).await.unwrap();
+    let branch = store.session(copy).await.unwrap().selected_branch_id;
+    let copied = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    assert_eq!(copied, expected.finish_current());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn editing_a_received_user_input_forks_before_the_execution_without_requeuing_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let session = store_root(&store, dir.path()).await;
+    let (_, before) = stored_response(&store, session, "before").await;
+    let branch = store.session(session).await.unwrap().selected_branch_id;
+    let first = MessageId::new();
+    store
+        .send(branch, first, "A".into(), None, None)
+        .await
+        .unwrap();
+    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    let later = MessageId::new();
+    store
+        .send(branch, later, "B".into(), None, None)
+        .await
+        .unwrap();
+    let receipt = Part::new(PartBody::Received {
+        input_ids: vec![later],
+    });
+    store
+        .confirm(
+            execution.id,
+            vec![receipt.clone()],
+            Usage::default(),
+            vec![(later, receipt.id)],
+        )
+        .await
+        .unwrap();
+    store
+        .finish(
+            execution.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let revision = store.session(session).await.unwrap().revision;
+    let (fork, draft) = store.edit(later, BranchId::new(), revision).await.unwrap();
+    assert_eq!(draft.text(), "B");
+    assert_eq!(fork.head_message_id, Some(before.id));
+    assert!(store.pending(fork.id).await.unwrap().is_empty());
+    assert_eq!(
+        store.message(first).await.unwrap().delivery(),
+        Some(&Delivery::Claimed { by: execution.id })
+    );
+    assert!(matches!(
+        store.message(later).await.unwrap().delivery(),
+        Some(Delivery::Consumed { .. })
+    ));
+    assert_eq!(
+        store.history(branch).await.unwrap().last().unwrap().id,
+        execution.id
+    );
+    store.close().await.unwrap();
+}
+
+struct LateChild {
+    release: Arc<Notify>,
+    parent_calls: AtomicUsize,
+    reports_seen: AtomicUsize,
+}
+impl ModelClient for LateChild {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let (input, items) = request.context.current().unwrap();
+        if input.text().contains("delayed child") {
+            let release = self.release.clone();
+            use futures::StreamExt;
+            return Ok(Box::pin(
+                futures::stream::once(async move {
+                    release.notified().await;
+                    Ok(ModelEvent::Text("late report".into()))
+                })
+                .chain(futures::stream::iter([Ok(ModelEvent::Stop(
+                    StopReason::EndTurn,
+                ))])),
+            ));
+        }
+        self.parent_calls.fetch_add(1, Ordering::SeqCst);
+        self.reports_seen.fetch_add(
+            usize::from(input.text().contains("late report")) + items.iter().filter(|item| matches!(item.as_ref(), ash_core::Item::Input(input) if input.text().contains("late report"))).count(),
+            Ordering::SeqCst,
+        );
+        let event = if input.text() == "start child"
+            && !items.iter().any(|item| item.tool_call().is_some())
+        {
+            ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({"message":"delayed child"}).to_string(),
+            }
+        } else {
+            ModelEvent::Text("parent done".into())
+        };
+        Ok(Box::pin(futures::stream::iter([
+            Ok(event),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn a_child_report_arriving_after_parent_completion_waits_for_the_next_active_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(LateChild {
+        release: Arc::new(Notify::new()),
+        parent_calls: AtomicUsize::new(0),
+        reports_seen: AtomicUsize::new(0),
+    });
+    let app = open(dir.path(), model.clone()).await;
+    let parent = root(&app, dir.path()).await;
+    send(&app, parent, MessageId::new(), "start child".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let view = app.session(parent).await.unwrap();
+            if view.active_message_id.is_none() && view.last_result.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(model.parent_calls.load(Ordering::SeqCst), 2);
+    model.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), app.drain(parent))
+        .await
+        .unwrap()
+        .unwrap();
+    let view = app.session(parent).await.unwrap();
+    assert_eq!(model.parent_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(view.queued, 1);
+    assert!(!view.dispatch_enabled);
+    assert_eq!(model.reports_seen.load(Ordering::SeqCst), 0);
+    send(&app, parent, MessageId::new(), "continue".into(), None)
+        .await
+        .unwrap();
+    app.drain(parent).await.unwrap();
+    assert_eq!(model.parent_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(model.reports_seen.load(Ordering::SeqCst), 1);
+    assert_eq!(app.session(parent).await.unwrap().queued, 0);
+    app.shutdown().await.unwrap();
+}

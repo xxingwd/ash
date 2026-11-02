@@ -20,8 +20,8 @@ facts and local interaction state across route changes. The Rust asset fallback 
 application shell for these page paths while keeping API and asset errors as 404 responses.
 Startup resolves the current browser location after project snapshots load. The selected project
 is derived from the current `SessionView`; it has no separate selection state.
-Sidebar preferences are browser-local: project collapse, manually expanded Agent trees and the
-loaded session count use separate per-entity keys. Each sidebar owns its interaction state and
+Sidebar preferences are browser-local: project collapse and manually expanded Agent trees use
+separate per-entity keys. The displayed session count is temporary and resets to eight on collapse. Each sidebar owns its interaction state and
 restores saved preferences when mounted; changes are not synchronized between tabs. Confirmed
 session deletions remove their preferences, while archived projects and sessions retain theirs.
 The selected Agent's ancestry can be revealed without changing the saved expansion preference.
@@ -96,9 +96,25 @@ The composer uses CSS `field-sizing: content` with responsive height limits, so 
 resizes with its pane without JavaScript measurements.
 
 The session and Agent board surfaces have separate layouts under the shared project navigation.
-The board lays unarchived root Agents out in one responsive grid. “显示子 Agent” includes child Agents
+The sidebar has two collapsible sections: “最近” lists sessions globally, while “项目” groups
+sessions by project. Sidebar rows have no project-name subtitles or status counts.
+The board shows recent cards above project groups.
+Recent sections initially show eight sessions with a more button, as do project lists.
+Each group resets its displayed range to eight when
+collapsed; the selected session remains included. Extra rows are not restored after remount. Sessions sort by
+unread results, then running without unread results, then other sessions; every tier uses descending
+`updated_at` with stable ID ties. Projects sort by their latest non-archived session activity.
+Collapse preferences are local and independent per surface. The board shows unarchived root Agents. “显示子 Agent” includes child Agents
 and is off by default; the choice is saved with the other board filters. Filters never add implicit
-parent matches or root grouping. Selecting a card opens its conversation in the board's right sidebar.
+parent matches. Selecting a card opens its conversation in the board's right sidebar.
+Cards have a fixed 16rem height, fill their grid columns and prefer at least 20rem of width. Current-step
+text is a clipped plain-text preview without nested scrolling or expandable controls; the footer
+stays aligned as output changes. The board itself scrolls when more cards need to be shown.
+Unread results are browser-memory state: execution starts do not mark unread, completed results do.
+Internal compaction and branch switches do not generate unread results. A foreground, focused page
+clears unread only when the conversation pane is visible, including the board preview. Hidden tabs
+and collapsed rails retain unread; refreshing resets it. Reading does not change `updated_at`.
+Descendant counts do not change a parent Agent's own execution state or stored activity time.
 The board reuses the session workspace's information, file, Git and opened resource tabs, adding
 only a conversation tab; links open resources as tabs instead of an embedded conversation preview.
 Both layouts use `WorkspaceTabs`, `WorkspaceContents` and `WorkspaceHeaderMenu`, and become a
@@ -120,8 +136,8 @@ expansion, split ratio and preview mode) remains with its panel instance. No ext
 background components are used for visited sessions. Layout widths remain application preferences;
 PTYs retain their existing project lifecycle.
 
-Conversation history initially renders 40 messages. After expanding beyond that, `MessageList`
-keeps measured message shells in natural flow and mounts bodies near the viewport. Focused
+The server initially returns at most 20 history messages, constrained by byte budgets. After loading
+more than the 40-message local rendering window, `MessageList` keeps measured message shells in natural flow and mounts bodies near the viewport. Focused
 or selected messages stay mounted; disclosure and nested scroll state belong to the pane.
 One size observer measures message bodies; their heights stay local to the list, and width or
 font changes invalidate them. Size updates apply together in an animation frame. Process steps
@@ -388,10 +404,50 @@ measurements include the fixture model's deliberate delay and are not a producti
 
 每次执行完成后，在回复下方展示文件净变更；默认预览 5 个文件，展开文件时调用
 `session/fileChange` 加载 patch。快照更新保留行节点、展开状态、缓存、焦点和选区。
-验证：`npm run test:file-changes`，使用当前 v2 协议和隔离后端页面。
+验证：`npm run test:file-changes`，使用当前 v4 协议和隔离后端页面。
 
-`test:composer` and `test:scroll` also exercise internal recovery and reading-state transitions through
-Vite source-module imports. Run those two against a Vite development URL, with `ASH_WEB_API_URL`
+`test:history`, `test:composer` and `test:scroll` also exercise internal recovery and reading-state transitions through
+Vite source-module imports. Run these against a Vite development URL, with `ASH_WEB_API_URL`
 pointing at the isolated fixture; an embedded production server does not serve `/src/*.ts`.
 The other browser suites can use the embedded fixture URL directly. Run `test:settings` after suites
 that depend on the fixture model catalog, because it intentionally edits that isolated catalog.
+
+The Web handshake is protocol v6 with a service instance UUID. Subscribe returns only its ID;
+initial snapshots, read pages and updates share the observation stream. Session history and queue
+pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
+with additional five-message pages, and prefetches near the top while preserving the reading anchor.
+Loaded text remains complete. Tool parameters and results are fetched
+only for expanded near-visible disclosures and shared across panes. Images use owned attachment URLs.
+Runtime sends typed message operations, not cumulative transcript replacements. Overview cards render
+bounded plain-text StepPreview without Markdown, images, full parameters or tool results.
+
+The shared projection retains recent pages within 48 MiB / 240 messages / 96 ranges, protecting mounted
+content, selections, pane anchors and active execution. Tool results use four concurrent reads and a
+32 MiB cache; closing disclosures allows eviction. Reconnect validates fresh baselines and restores
+anchors without fetching the complete transcript. Missing segments have an explicit fill action.
+See [PROTOCOL.md](../PROTOCOL.md) for budgets and read/cancellation/range ownership.
+
+DTO export can run without embedding the frontend, avoiding a generated-types/build cycle:
+`cargo run -p ash-web --no-default-features --example export_protocol`. Normal binaries embed production
+resources by default. The API-only feature is for tooling and does not serve UI resources.
+
+`cargo run --release -p ash-web --no-default-features --example read_profile -- 2000` builds an isolated
+SQLite/real-RPC fixture and prints wire bytes, read latency, process RSS and streamed publication metrics.
+It never opens the user data directory. The synthetic profile requests five history messages, matching the UI.
+`read_profile --copy /tmp/migrated-data` profiles a migrated SQLite copy; adding `--serve` serves only that
+copy for browser measurement until Ctrl+C. Copies must be under the temporary directory.
+Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an
+installed Chromium. `test:history`, `test:composer` and `test:scroll` use a Vite development URL for their
+internal action/reading-state checks; pagination, progressive-history and large-message suites use production assets.
+
+工具详情使用协议 v6：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
+输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
+
+### Unified input (protocol v7)
+
+Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
+`Received` process records reference canonical local messages. Expanding one uses `session/detail`
+and releases its reader on collapse; tool results contain only tool output and metadata.
+The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATION.md).
+Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
+browser tests to check lazy report loading, origin labels and answer DOM continuity.

@@ -1,6 +1,6 @@
 use std::{fmt::Write as _, io::Read, num::NonZeroUsize, path::Path, sync::Arc, time::Instant};
 
-use ash_core::{define_tool, CancellationToken, Tool, ToolError, ToolOutput};
+use ash_core::{define_tool_with_options, CancellationToken, Tool, ToolError, ToolOutput};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -129,9 +129,10 @@ impl TextReadState {
 }
 
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
-    define_tool(
+    define_tool_with_options(
         "read",
         "Read a regular text file or image; directories, devices, and FIFOs are rejected. Text is truncated to 2000 lines or 50KB; use offset and limit to continue. Images are resized to 2000px / 5MB. Supported images: jpg, png, gif, webp, and bmp.",
+        ash_core::ToolOptions { preview, ..Default::default() },
         move |ctx, args: ReadArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -192,6 +193,20 @@ fn image_media_type(path: &Path) -> Option<&'static str> {
         "bmp" => Some("image/bmp"),
         _ => None,
     }
+}
+
+fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
+    let path = input["path"].as_str().unwrap_or_default();
+    let mut preview = ash_core::ToolPreview::text(path);
+    if !path.is_empty() {
+        preview.resource = Some(ash_core::ToolResource::File {
+            path: path.into(),
+            line: input["offset"].as_u64(),
+            limit: input["limit"].as_u64(),
+            read: true,
+        });
+    }
+    preview
 }
 
 #[cfg(test)]

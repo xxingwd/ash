@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { Collapsible } from '@kobalte/core/collapsible';
 import type { Part, PartBody } from '../protocol';
 import { formatDuration } from '../format';
@@ -10,9 +10,11 @@ import { createClock } from '../clock';
 import { contextLabel, contextText } from '../context';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
+import { InputDetail, InputPart } from './input-detail';
+export { InputPart } from './input-detail';
 import { ScrollArea } from './scroll-area';
 
-type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary' | 'context';
+type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary' | 'context' | 'received';
 
 export function Step(props: {
   kind: StepKind;
@@ -29,20 +31,6 @@ export function Step(props: {
     </div>
   );
 }
-export function InputPart(props: { part: Part }) {
-  if (props.part.body.kind === 'image') {
-    const body = () => props.part.body as Extract<PartBody, { kind: 'image' }>;
-    return (
-      <img
-        alt={body().alt ?? '输入图片'}
-        loading="lazy"
-        src={`data:${body().media_type};base64,${body().data}`}
-      />
-    );
-  }
-  const text = () => (props.part.body.kind === 'text' ? props.part.body.text : '');
-  return <div class="prose">{text()}</div>;
-}
 function stepKind(part: Part): StepKind {
   switch (part.body.kind) {
     case 'reasoning':
@@ -53,11 +41,15 @@ function stepKind(part: Part): StepKind {
       return 'summary';
     case 'context':
       return 'context';
+    case 'received':
+      return 'received';
     default:
       return 'text';
   }
 }
 export function PartStep(props: {
+  sessionId: string;
+  messageId: string;
   part?: Part;
   live: boolean;
   directory?: string;
@@ -77,6 +69,8 @@ export function PartStep(props: {
       {(_id) => (
         <Step kind={stepKind(visible()!)}>
           <PartContent
+            sessionId={props.sessionId}
+            messageId={props.messageId}
             part={visible()!}
             live={live()}
             reads={props.reads}
@@ -90,6 +84,8 @@ export function PartStep(props: {
   );
 }
 function PartContent(props: {
+  sessionId: string;
+  messageId: string;
   part: Part;
   live: boolean;
   directory?: string;
@@ -116,7 +112,7 @@ function PartContent(props: {
             part={props.part}
             text={body().text}
             elapsed={body().elapsed_seconds}
-            live={props.live}
+            live={props.live && !body().finished}
             thoughts={props.thoughts}
           />
         </Show>
@@ -130,6 +126,8 @@ function PartContent(props: {
       return (
         <div data-part={props.part.id}>
           <ToolDetail
+            sessionId={props.sessionId}
+            messageId={props.messageId}
             tool={tool()}
             calls={finished() ? (props.reads?.get(props.part.id) ?? [tool()]) : undefined}
             directory={props.directory}
@@ -143,6 +141,8 @@ function PartContent(props: {
         </div>
       );
     }
+    case 'received':
+      return <ReceivedBlock sessionId={props.sessionId} part={props.part} expanded={props.expanded} />;
     case 'context':
       return <ContextBlock part={props.part} expanded={props.expanded} />;
     case 'summary':
@@ -151,6 +151,36 @@ function PartContent(props: {
       return <InputPart part={props.part} />;
   }
 }
+function ReceivedBlock(props: { sessionId: string; part: Part; expanded: Set<string> }) {
+  const body = () => props.part.body as Extract<PartBody, { kind: 'received' }>;
+  const [open, setOpen] = createSignal(props.expanded.has(props.part.id));
+  return (
+    <Collapsible
+      class="summary-card"
+      data-part={props.part.id}
+      open={open()}
+      onOpenChange={(value) => {
+        setOpen(value);
+        if (value) props.expanded.add(props.part.id);
+        else props.expanded.delete(props.part.id);
+      }}
+    >
+      <Collapsible.Trigger class="disclosure-trigger">
+        <span class="process-label">接收了 {body().input_ids.length} 条输入</span>
+      </Collapsible.Trigger>
+      <Collapsible.Content>
+        <Show when={open()}>
+          <div class="disclosure-content">
+            <For each={body().input_ids}>
+              {(id) => <InputDetail observed={props.sessionId} sessionId={props.sessionId} messageId={id} />}
+            </For>
+          </div>
+        </Show>
+      </Collapsible.Content>
+    </Collapsible>
+  );
+}
+
 function ContextBlock(props: { part: Part; expanded: Set<string> }) {
   const update = () => (props.part.body as Extract<PartBody, { kind: 'context' }>).update;
   const [expanded, setExpanded] = createSignal(props.expanded.has(props.part.id));

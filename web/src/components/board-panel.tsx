@@ -29,7 +29,7 @@ export function BoardPanel() {
     const current = preview();
     return current.kind === 'open' ? current.view : null;
   };
-  const workspace = () => view()?.workspace;
+  const workspace = createMemo(() => view()?.workspace);
   const active = () => workspace()?.active() ?? 'conversation';
   createEffect(
     on(workspace, (current) => {

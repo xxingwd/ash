@@ -1,12 +1,12 @@
 use crate::{
     app::request,
-    runtime::{Command, Queued, Reply, RequestWait, Reservation, Runtime, WaitKind},
+    runtime::{Command, Queued, Reply, Runtime},
     storage::Result,
     Session,
 };
 use ash_core::{
-    AppError, AshError, Input, MessageId, MessageRef, ReceivedInput, ReplyMode, SessionId, Tool,
-    ToolContext, ToolError, ToolOutput, ToolTimeout,
+    AppError, AshError, Input, InputMode, MessageId, MessageRef, SessionId, Tool, ToolContext,
+    ToolError, ToolOutput, ToolTimeout,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,127 +51,109 @@ impl ash_core::Extension for Collaboration {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ToolKind {
+    Spawn,
+    Send,
+    Followup,
+    Wait,
+    List,
+    Interrupt,
+}
+impl ToolKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn_agent",
+            Self::Send => "send_message",
+            Self::Followup => "followup_task",
+            Self::Wait => "wait_agent",
+            Self::List => "list_agents",
+            Self::Interrupt => "interrupt_agent",
+        }
+    }
+}
 pub(crate) fn tools(
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
     session: &Session,
 ) -> Vec<Arc<dyn Tool>> {
     [
-        "create_agent",
-        "send_message",
-        "cancel_request",
-        "agent_status",
-        "remove_agent",
+        ToolKind::Spawn,
+        ToolKind::Send,
+        ToolKind::Followup,
+        ToolKind::Wait,
+        ToolKind::List,
+        ToolKind::Interrupt,
     ]
     .into_iter()
-    .filter(|name| {
+    .filter(|kind| {
         session.parent_id.is_none()
-            || matches!(*name, "send_message" | "cancel_request" | "agent_status")
+            || matches!(kind, ToolKind::Send | ToolKind::Wait | ToolKind::List)
     })
-    .map(|name| {
+    .map(|kind| {
         Arc::new(AgentTool {
-            name,
+            kind,
             sender: sender.clone(),
             bytes: bytes.clone(),
         }) as Arc<dyn Tool>
     })
     .collect()
 }
+#[derive(Serialize, Deserialize)]
+struct DeliveryReceipt {
+    agent_id: SessionId,
+    message_id: MessageId,
+}
+impl DeliveryReceipt {
+    fn output(self) -> Result<ToolOutput> {
+        serde_json::to_string(&self)
+            .map(Into::into)
+            .map_err(|error| AshError::Config(error.to_string()))
+    }
+}
 struct AgentTool {
-    name: &'static str,
+    kind: ToolKind,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
 }
-#[async_trait::async_trait]
-impl Tool for AgentTool {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &str {
-        match self.name {
-            "create_agent" => "Create a direct child in the same project using the current default model. The host generates and returns its session_id. Optional message uses send_message semantics. Only roots can create children.",
-            "send_message" => "Enqueue a durable input to your parent or direct child. reply_mode defaults to none (delivery only); sync waits for this request's final result in this tool call (direct children only, independent of queued inputs); async delivers the final result as a later input. Reuse request_id on retry. Sending never interrupts other work.",
-            "cancel_request" => "Cancel only a request you sent, by its input request_id. Withdraw queued input or cancel its exact execution and wait for cleanup. Does not stop the target's other requests or queue.",
-            "agent_status" => "Read current state of yourself, your parent and direct children. IDs and relationships are supplied in agents context.",
-            _ => "Stop a direct child, wait for active work to end, and permanently delete its session and history. Delivered messages elsewhere remain available.",
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ProfileName {
+    Default,
+    Explore,
+    Review,
+}
+impl ProfileName {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Explore => "explore",
+            Self::Review => "review",
         }
     }
-    fn timeout(&self) -> ToolTimeout {
-        ToolTimeout::Disabled
-    }
-    fn acquires_tool_permit(&self) -> bool {
-        false
-    }
-    fn parameters_schema(&self) -> Value {
-        let mode = json!({"type":"string","enum":["none","sync","async"],"default":"none"});
-        let (properties, required) = match self.name {
-            "create_agent" => (
-                json!({"message":{"type":"string"},"profile":{"type":"string"},"reply_mode":mode}),
-                vec![],
-            ),
-            "send_message" => (
-                json!({"session_id":{"type":"string"},"request_id":{"type":"string"},"message":{"type":"string"},"in_reply_to":{"type":"string"},"reply_mode":mode}),
-                vec!["session_id", "message"],
-            ),
-            "cancel_request" => (json!({"request_id":{"type":"string"}}), vec!["request_id"]),
-            "remove_agent" => (json!({"session_id":{"type":"string"}}), vec!["session_id"]),
-            _ => (json!({}), vec![]),
-        };
-        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
-    }
-    async fn execute(
-        &self,
-        context: ToolContext,
-        args: Value,
-    ) -> std::result::Result<ToolOutput, ToolError> {
-        let sender = self
-            .sender
-            .upgrade()
-            .ok_or_else(|| ToolError::Execution("host is closed".into()))?;
-        let weight = serde_json::to_vec(&args)
-            .map_err(|e| ToolError::Execution(e.to_string()))?
-            .len();
-        request(&sender, &self.bytes, weight, |reply| Command::Tool {
-            context,
-            name: self.name,
-            args,
-            reply,
-        })
-        .await
-        .map_err(|e| ToolError::Execution(e.to_string()))
-    }
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateAgent {
-    message: Option<String>,
-    profile: Option<String>,
-    #[serde(default)]
-    reply_mode: ReplyMode,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SendMessage {
-    session_id: SessionId,
-    request_id: Option<MessageId>,
+struct SpawnArgs {
     message: String,
-    in_reply_to: Option<MessageId>,
-    #[serde(default)]
-    reply_mode: ReplyMode,
+    profile: Option<ProfileName>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendArgs {
+    agent_id: SessionId,
+    message: String,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Target {
-    session_id: SessionId,
+    agent_id: SessionId,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct CancelRequest {
-    request_id: MessageId,
-}
-enum Submitted {
-    Request(crate::storage::AgentRequest),
-    Empty(SessionId),
+struct Empty {}
+fn schema<T: schemars::JsonSchema>() -> Value {
+    schemars::schema_for!(T).to_value()
 }
 fn args<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|e| AshError::Config(e.to_string()))
@@ -183,8 +165,102 @@ fn source(context: &ToolContext) -> MessageRef {
         part_id: Some(context.part_id),
     }
 }
-fn request_id(context: &ToolContext) -> MessageId {
-    MessageId::from(uuid::Uuid::from(context.part_id))
+#[async_trait::async_trait]
+impl Tool for AgentTool {
+    fn name(&self) -> &str {
+        self.kind.name()
+    }
+    fn description(&self) -> &str {
+        match self.kind {
+        ToolKind::Spawn => "Create a persistent direct child with its first task. Returns immediately. The host forwards the child's final output automatically; use send_message for progress and questions. Only roots can spawn.",
+        ToolKind::Send => "Deliver a durable passive message to your parent or direct child. An idle recipient stays idle; a running recipient receives it at its next safe boundary. Does not wait or interrupt.",
+        ToolKind::Followup => "Send an active task to a direct child. Starts an idle child or supplies input at its next safe boundary. Does not interrupt current work.",
+        ToolKind::Wait => "Wait for child state or incoming input, without cancelling children. Returns metadata; incoming reports follow through the inbox. Omit agent_ids to wait for current working children. After a partial result, wait only for remaining targets. timeout is seconds, default 30, maximum 300.",
+        ToolKind::List => "Read current state of yourself, your parent and direct children. Does not start or consume work.",
+        ToolKind::Interrupt => "Stop a direct child and wait for its active execution to end. Preserves queued input and history; use followup_task to restart deliberately.",
+    }
+    }
+    fn instructions(&self) -> Option<&str> {
+        matches!(self.kind, ToolKind::Wait).then_some(
+            "Collaboration inputs arrive at safe model boundaries, separately from tool results. \
+             When spawn_agent is available, spawn independent tasks, continue useful work, then \
+             wait_agent for results. After a partial result, wait only for the remaining working \
+             children. Do not repeatedly follow up merely to collect a result. The host forwards \
+             each child execution's final output automatically; use send_message for progress or \
+             questions, and avoid sending the complete final report twice. If you finish before \
+             a child, its passive report waits for your next active input.",
+        )
+    }
+    fn timeout(&self) -> ToolTimeout {
+        ToolTimeout::Disabled
+    }
+    fn acquires_tool_permit(&self) -> bool {
+        false
+    }
+    fn parameters_schema(&self) -> Value {
+        match self.kind {
+            ToolKind::Spawn => schema::<SpawnArgs>(),
+            ToolKind::Send | ToolKind::Followup => schema::<SendArgs>(),
+            ToolKind::Wait => schema::<crate::waiting::WaitArgs>(),
+            ToolKind::List => schema::<Empty>(),
+            ToolKind::Interrupt => schema::<Target>(),
+        }
+    }
+    fn preview(&self, input: &Value) -> ash_core::ToolPreview {
+        let mut preview =
+            ash_core::ToolPreview::text(input["message"].as_str().unwrap_or_default());
+        preview.resource = input["agent_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .map(|session_id| ash_core::ToolResource::Session { session_id });
+        preview.waiting_for_agent = matches!(self.kind, ToolKind::Wait | ToolKind::Interrupt);
+        preview
+    }
+    fn finish_preview(&self, preview: &mut ash_core::ToolPreview, output: &ToolOutput) {
+        if matches!(self.kind, ToolKind::Spawn) {
+            if let Ok(receipt) = serde_json::from_str::<DeliveryReceipt>(&output.text) {
+                preview.resource = Some(ash_core::ToolResource::Session {
+                    session_id: receipt.agent_id,
+                });
+            }
+        }
+    }
+    async fn execute(
+        &self,
+        context: ToolContext,
+        value: Value,
+    ) -> std::result::Result<ToolOutput, ToolError> {
+        let sender = self
+            .sender
+            .upgrade()
+            .ok_or_else(|| ToolError::Execution("host is closed".into()))?;
+        let size = serde_json::to_vec(&value)
+            .map_err(|e| ToolError::Execution(e.to_string()))?
+            .len();
+        if matches!(self.kind, ToolKind::Interrupt) {
+            let target: Target = args(value).map_err(|e| ToolError::Execution(e.to_string()))?;
+            request(&sender, &self.bytes, size, |reply| {
+                Command::InterruptAgent {
+                    context,
+                    target: target.agent_id,
+                    reply,
+                }
+            })
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            return Ok(json!({"agent_id":target.agent_id,"interrupted":true})
+                .to_string()
+                .into());
+        }
+        request(&sender, &self.bytes, size, |reply| Command::Tool {
+            context,
+            kind: self.kind,
+            args: value,
+            reply,
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))
+    }
 }
 impl Runtime {
     pub(crate) async fn agent_overview(
@@ -244,10 +320,11 @@ impl Runtime {
             Err(AppError::Forbidden.into())
         }
     }
+
     pub(crate) async fn tool(
         &mut self,
         context: ToolContext,
-        name: &'static str,
+        kind: ToolKind,
         value: Value,
         reply: Reply<ToolOutput>,
     ) {
@@ -255,339 +332,143 @@ impl Runtime {
             let _ = reply.send(Err(error));
             return;
         }
-        if name == "remove_agent" {
-            let result = async {
-                let request: Target = args(value)?;
-                let target = self.store.session(request.session_id).await?;
-                if target.parent_id != Some(context.session_id) {
-                    return Err(AppError::Forbidden.into());
+        if matches!(kind, ToolKind::Wait) {
+            match args(value) {
+                Ok(args) => self.wait_agent(context, args, reply).await,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
                 }
-                Ok(target)
             }
-            .await;
-            match result {
-                Ok(target) => {
-                    self.delete_session(
-                        target.id,
-                        target.revision,
-                        crate::runtime::DeleteReply::Tool(reply),
-                    )
+            return;
+        }
+        let result = match kind {
+            ToolKind::Spawn => self.spawn_agent(&context, value).await,
+            ToolKind::Send => {
+                self.deliver_agent_input(&context, value, InputMode::Passive)
                     .await
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
             }
-            return;
-        }
-        if name == "cancel_request" {
-            let result = async {
-                let input: CancelRequest = args(value)?;
-                let request = self.store.agent_request(input.request_id).await?;
-                if request.source.session_id != context.session_id {
-                    return Err(AppError::Forbidden.into());
-                }
-                self.cancel_request(input.request_id).await
+            ToolKind::Followup => {
+                self.deliver_agent_input(&context, value, InputMode::Active)
+                    .await
             }
-            .await;
-            self.respond_request(context, result, WaitKind::Cancel, reply)
-                .await;
-            return;
-        }
-        if matches!(name, "create_agent" | "send_message") {
-            let result = self.submit_request(&context, name, value).await;
-            match result {
-                Ok(Submitted::Request(request)) => {
-                    self.respond_request(context, Ok(request), WaitKind::Reply, reply)
-                        .await
-                }
-                Ok(Submitted::Empty(id)) => {
-                    let _ = reply.send(Ok(json!({"session_id":id}).to_string().into()));
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            }
-            return;
-        }
-        let result = async {
-            let _: std::collections::BTreeMap<String, serde::de::IgnoredAny> = args(value)?;
-            let source = self.store.session(context.session_id).await?;
-            let sessions = self.store.sessions(None, Some(source.root_id)).await?;
-            let mut views = Vec::new();
-            for session in sessions {
-                if session.id == source.id
-                    || session.parent_id == Some(source.id)
-                    || source.parent_id == Some(session.id)
-                {
-                    views.push(self.view(session.id).await?);
-                }
-            }
-            Ok(serde_json::to_string(&views)
-                .map_err(|e| AshError::Config(e.to_string()))?
-                .into())
-        }
-        .await;
+            ToolKind::List => self.list_agents(&context, value).await,
+            ToolKind::Wait | ToolKind::Interrupt => Err(AppError::Conflict.into()),
+        };
         let _ = reply.send(result);
     }
-    async fn respond_request(
-        &mut self,
-        context: ToolContext,
-        result: Result<crate::storage::AgentRequest>,
-        kind: WaitKind,
-        reply: Reply<ToolOutput>,
-    ) {
-        match result {
-            Ok(request)
-                if (kind == WaitKind::Cancel || request.mode == ReplyMode::Sync)
-                    && request.result.is_none() =>
-            {
-                self.waits.push(RequestWait {
-                    context,
-                    request_id: request.id,
-                    kind,
-                    reply,
-                });
-            }
-            Ok(request) => {
-                let result = if kind == WaitKind::Reply && request.mode == ReplyMode::Sync {
-                    self.reserve_sync_result(&context, &request).await
-                } else {
-                    Ok(request_output(&request))
-                };
-                let _ = reply.send(result);
-            }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-            }
-        }
-    }
-    fn check_sync_capacity(&self, context: &ToolContext, mode: ReplyMode) -> Result<()> {
-        if mode == ReplyMode::Sync {
-            let owners = self
-                .waits
-                .iter()
-                .filter(|wait| wait.kind == WaitKind::Reply)
-                .map(|wait| wait.context.session_id)
-                .collect::<std::collections::HashSet<_>>();
-            if !owners.contains(&context.session_id) && owners.len() >= 32 {
-                return Err(AppError::Overloaded.into());
-            }
-        }
-        Ok(())
-    }
-    async fn submit_request(
-        &mut self,
-        context: &ToolContext,
-        name: &str,
-        value: Value,
-    ) -> Result<Submitted> {
-        match name {
-            "create_agent" => self.create_agent(context, value).await,
-            _ => self.send_message(context, value).await,
-        }
-    }
-    async fn create_agent(&mut self, context: &ToolContext, value: Value) -> Result<Submitted> {
+    async fn spawn_agent(&mut self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
+        let args: SpawnArgs = args(value)?;
+        let input = Input::from(args.message.clone());
+        input.validate()?;
         let caller = self.store.session(context.session_id).await?;
-        let request: CreateAgent = args(value)?;
-        let spec = serde_json::to_value(&request).map_err(|e| AshError::Config(e.to_string()))?;
-        self.check_sync_capacity(context, request.reply_mode)?;
         if caller.parent_id.is_some() {
             return Err(AppError::Forbidden.into());
         }
-        if request.message.is_none() && request.reply_mode != ReplyMode::None {
-            return Err(AshError::Config("reply_mode requires message".into()));
-        }
-        if self.store.sessions(None, Some(caller.root_id)).await?.len() >= 200 {
-            return Err(AppError::Overloaded.into());
-        }
-        // Host-generated identity stays stable when this exact tool call is retried.
         let id = SessionId::from(uuid::Uuid::from(context.part_id));
+        match self.store.session(id).await {
+            Ok(_) => {} // A retry does not consume another creation slot.
+            Err(AshError::App(AppError::NotFound)) => {
+                if self.store.sessions(None, Some(caller.root_id)).await?.len() >= 200 {
+                    return Err(AppError::Overloaded.into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
         let session = self
             .new_session(
                 id,
                 caller.project_id,
                 Some(caller.id),
-                request.profile,
+                args.profile.as_ref().map(|profile| profile.name().into()),
                 None,
             )
             .await?;
-        let initial = request
-            .message
-            .map(|message| {
-                let input = Input::from(message);
-                input.validate()?;
-                Ok::<_, AshError>((request_id(context), input, None, request.reply_mode))
-            })
-            .transpose()?;
+        let input_id = MessageId::from(uuid::Uuid::from(context.part_id));
+        let spec = serde_json::to_value(&args).map_err(|e| AshError::Config(e.to_string()))?;
         let (session, input, fresh) = self
             .store
-            .create_agent(session, source(context), spec, initial)
+            .create_agent(session, source(context), spec, (input_id, input))
             .await?;
-        let Some(input) = input else {
-            self.publish_session(session.id).await?;
-            // Empty creation has no request to wait for.
-            return Ok(Submitted::Empty(session.id));
-        };
-        self.publish_submission(session, input, fresh).await
+        self.publish_agent_input(&session, input, fresh).await?;
+        DeliveryReceipt {
+            agent_id: id,
+            message_id: input_id,
+        }
+        .output()
     }
-    async fn send_message(&mut self, context: &ToolContext, value: Value) -> Result<Submitted> {
-        let request: SendMessage = args(value)?;
-        self.check_sync_capacity(context, request.reply_mode)?;
-        let session = self.store.session(request.session_id).await?;
+    async fn deliver_agent_input(
+        &mut self,
+        context: &ToolContext,
+        value: Value,
+        mode: InputMode,
+    ) -> Result<ToolOutput> {
+        let args: SendArgs = args(value)?;
+        let input = Input::from(args.message);
+        input.validate()?;
+        let session = self.store.session(args.agent_id).await?;
         self.authorize_message(context, &session).await?;
-        if request.reply_mode == ReplyMode::Sync && session.parent_id != Some(context.session_id) {
+        if mode == InputMode::Active && session.parent_id != Some(context.session_id) {
             return Err(AppError::Forbidden.into());
         }
         if self.is_stopping(&session) {
             return Err(AppError::Busy.into());
         }
-        let input = Input::from(request.message);
-        input.validate()?;
-        let reply_to = if let Some(id) = request.in_reply_to {
-            Some(self.store.message(id).await?.reference(None))
-        } else {
-            None
-        };
-        let id = request.request_id.unwrap_or_else(|| request_id(context));
-        let branch = match self.store.agent_request(id).await {
-            Ok(existing)
-                if existing.source.session_id == context.session_id
-                    && existing.target_session == session.id =>
-            {
-                self.store.message(id).await?.branch_id
-            }
-            Ok(_) => return Err(AppError::Conflict.into()),
-            Err(AshError::App(AppError::NotFound)) => session.selected_branch_id,
-            Err(error) => return Err(error),
-        };
+        let id = MessageId::from(uuid::Uuid::from(context.part_id));
         let (input, fresh) = self
             .store
-            .send_agent_request(
-                branch,
+            .send_mode(
+                session.selected_branch_id,
                 id,
                 input,
-                source(context),
-                reply_to,
-                request.reply_mode,
+                Some(source(context)),
+                None,
+                mode,
             )
             .await?;
-        self.publish_submission(session, input, fresh).await
+        self.publish_agent_input(&session, input, fresh).await?;
+        DeliveryReceipt {
+            agent_id: session.id,
+            message_id: id,
+        }
+        .output()
     }
-    async fn publish_submission(
+    pub(crate) async fn publish_agent_input(
         &mut self,
-        session: Session,
+        session: &Session,
         input: Arc<ash_core::Message>,
         fresh: bool,
-    ) -> Result<Submitted> {
+    ) -> Result<()> {
         if fresh {
-            self.scheduler.enable(session.id);
-            self.publish(
-                crate::Change::MessageUpsert {
-                    message: input.clone(),
-                },
-                Some(&session),
-            );
-            self.publish_session(session.id).await?;
-        }
-        let request = self.store.agent_request(input.id).await?;
-        Ok(Submitted::Request(request))
-    }
-    async fn cancel_request(&mut self, input: MessageId) -> Result<crate::storage::AgentRequest> {
-        let request = self.store.cancel_agent_request(input).await?;
-        if request.result.is_none() {
-            if let Some(active) = self.active.get(&request.target_session) {
-                if active.message.parent_id == Some(input) {
-                    active.cancellation.cancel();
-                }
-            }
-        } else if let Ok(session) = self.store.session(request.target_session).await {
-            let message = self.store.message(input).await?;
-            self.publish(crate::Change::MessageUpsert { message }, Some(&session));
-            self.publish_session(session.id).await?;
-        }
-        Ok(request)
-    }
-    pub(crate) async fn settle_waits(&mut self) {
-        let waits = std::mem::take(&mut self.waits);
-        for wait in waits {
-            if wait.reply.is_closed() || self.validate_context(&wait.context).is_err() {
-                if wait.kind == WaitKind::Reply {
-                    let _ = self.cancel_request(wait.request_id).await;
-                }
-                let _ = wait.reply.send(Err(AshError::Cancelled));
-                continue;
-            }
-            match self.store.agent_request(wait.request_id).await {
-                Ok(request) if request.result.is_none() => self.waits.push(wait),
-                Ok(request) => {
-                    let result = if wait.kind == WaitKind::Cancel {
-                        Ok(request_output(&request))
-                    } else {
-                        self.reserve_sync_result(&wait.context, &request).await
-                    };
-                    let _ = wait.reply.send(result);
-                }
-                Err(error) => {
-                    let _ = wait.reply.send(Err(error));
-                }
-            }
-        }
-    }
-    async fn reserve_sync_result(
-        &mut self,
-        context: &ToolContext,
-        request: &crate::storage::AgentRequest,
-    ) -> Result<ToolOutput> {
-        // Sync returns resume the current tool by exact request identity, not by
-        // dequeueing ordinary input. Waiting for the queue head here could deadlock
-        // the parent behind input that cannot run until this execution finishes.
-        let message = self.store.message(request.notification_id).await?;
-        let mut output = request_output(request);
-        if !message.is_pending() {
-            return Ok(output);
-        }
-        if self.reservations.contains_key(&message.id) {
-            return Err(AppError::Conflict.into());
-        }
-        output.messages.push(ReceivedInput {
-            message_id: message.id,
-            session_id: request.target_session,
-            input: message.input_content(),
-        });
-        self.reservations.insert(
-            message.id,
-            Reservation {
-                owner: context.message_id,
-                part_id: context.part_id,
-                input: message,
-            },
-        );
-        Ok(output)
-    }
-    pub(crate) async fn publish_request_notifications(&mut self) -> Result<()> {
-        let notifications = self.store.request_notifications().await?;
-        let pending = notifications
-            .iter()
-            .map(|(_, message)| message.id)
-            .collect::<std::collections::HashSet<_>>();
-        self.notified.retain(|id| pending.contains(id));
-        for (request, message) in notifications {
-            if !self.notified.insert(message.id) {
-                continue;
-            }
-            let session = self.store.session(request.source.session_id).await?;
-            self.publish(crate::Change::MessageUpsert { message }, Some(&session));
-            if self.scheduler.can_wake(&session.id) && !self.is_stopping(&session) {
+            if input.input_mode() == Some(InputMode::Active) {
                 self.scheduler.enable(session.id);
             }
+            self.publish(
+                crate::Change::MessageBaseline {
+                    range_id: uuid::Uuid::new_v4().to_string(),
+                    message: Arc::new(crate::MessageView::new(&input)),
+                },
+                Some(session),
+            );
             self.publish_session(session.id).await?;
         }
         Ok(())
     }
-}
-fn request_output(request: &crate::storage::AgentRequest) -> ToolOutput {
-    json!({"session_id":request.target_session,"request_id":request.id,"execution_id":request.execution_id,"result":request.result}).to_string().into()
+    async fn list_agents(&self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
+        let _: Empty = args(value)?;
+        let caller = self.store.session(context.session_id).await?;
+        let mut views = Vec::new();
+        for session in self.store.sessions(None, Some(caller.root_id)).await? {
+            if session.id == caller.id
+                || session.parent_id == Some(caller.id)
+                || caller.parent_id == Some(session.id)
+            {
+                views.push(self.view(session.id).await?);
+            }
+        }
+        Ok(serde_json::to_string(&views)
+            .map_err(|e| AshError::Config(e.to_string()))?
+            .into())
+    }
 }
 
 #[cfg(test)]
@@ -595,19 +476,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_agent_uses_default_model_and_generated_ids() {
+    fn collaboration_arguments_reject_old_modes_empty_profiles_and_missing_tasks() {
+        assert!(args::<SpawnArgs>(json!({})).is_err());
+        assert!(args::<SpawnArgs>(json!({"message":"task","profile":""})).is_err());
+        assert!(args::<SpawnArgs>(json!({"message":"task","reply_mode":"sync"})).is_err());
+        let valid: SpawnArgs = args(json!({"message":"task"})).unwrap();
+        assert!(valid.profile.is_none());
+        for name in ["default", "explore", "review"] {
+            assert!(args::<SpawnArgs>(json!({"message":"task","profile":name})).is_ok());
+        }
+        assert!(
+            args::<SendArgs>(json!({"session_id":SessionId::new(), "message":"task"})).is_err()
+        );
+    }
+
+    #[test]
+    fn child_tools_cannot_spawn_followup_or_interrupt() {
         let (sender, _) = mpsc::channel(1);
-        let tool = AgentTool {
-            name: "create_agent",
-            sender: sender.downgrade(),
-            bytes: Arc::new(Semaphore::new(1)),
+        let mut session = crate::Session {
+            id: SessionId::new(),
+            project_id: ash_core::ProjectId::new(),
+            parent_id: None,
+            root_id: SessionId::new(),
+            selected_branch_id: ash_core::BranchId::new(),
+            name: "root".into(),
+            title: None,
+            config: ash_agent::AgentConfig::new(ash_core::ModelId::new("p/m"), None, None),
+            origin: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            revision: 0,
+            archived: false,
         };
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"].get("model").is_none());
-        assert!(schema["properties"].get("session_id").is_none());
-        assert!(schema["properties"].get("request_id").is_none());
-        assert!(args::<CreateAgent>(json!({"message":"work"})).is_ok());
-        assert!(args::<CreateAgent>(json!({"message":"work","model":"other"})).is_err());
-        assert!(args::<CreateAgent>(json!({"message":"work","session_id":"todo"})).is_err());
+        let bytes = Arc::new(Semaphore::new(1024));
+        let root_tools = tools(sender.downgrade(), bytes.clone(), &session);
+        assert_eq!(root_tools.len(), 6);
+        assert!(root_tools
+            .iter()
+            .all(|tool| !tool.acquires_tool_permit() && tool.timeout() == ToolTimeout::Disabled));
+        session.parent_id = Some(session.root_id);
+        let child_tools = tools(sender.downgrade(), bytes, &session);
+        assert_eq!(
+            child_tools
+                .iter()
+                .map(|tool| tool.name())
+                .collect::<Vec<_>>(),
+            ["send_message", "wait_agent", "list_agents"]
+        );
     }
 }

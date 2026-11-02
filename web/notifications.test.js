@@ -51,7 +51,7 @@ const handleRpc = (call, socket) => {
   calls.push(call);
   if (call.method === 'initialize') {
     observations.clear();
-    return { protocol_version: 1 };
+    return { protocol_version: 7, instance_id: 'fixture-instance' };
   }
   if (call.method === 'model/list') return { current: 'fixture/coding', choices: [] };
   if (call.method === 'subscription/unsubscribe') {
@@ -191,7 +191,7 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.locator('.session-row[data-session="b"]').click();
+  await page.locator('.session-row[data-session="b"]').first().click();
   await page.locator('#message-input').fill('Keep draft B');
   const documentToken = await page.evaluate(() => (window.notificationDocument = crypto.randomUUID()));
   const worker = context.serviceWorkers()[0];
@@ -218,7 +218,7 @@ try {
     documentToken,
     'Notification clicks reuse the router without reloading',
   );
-  await page.locator('.session-row[data-session="b"]').click();
+  await page.locator('.session-row[data-session="b"]').first().click();
   assert.equal(await page.locator('#message-input').inputValue(), 'Keep draft B');
 
   await run('a');
@@ -229,7 +229,10 @@ try {
   };
   await page.keyboard.press('Control+k');
   await page.getByRole('option').filter({ hasText: '刷新状态' }).click();
-  await page.locator('.session-row[data-session="a"] .session-state.loading').waitFor({ state: 'detached' });
+  await page
+    .locator('.session-row[data-session="a"] .session-state.loading')
+    .first()
+    .waitFor({ state: 'detached' });
   await waitForCount(1);
   assert.equal(
     (await notifications())[0].title,
@@ -245,10 +248,13 @@ try {
   await openSettings(page, '通知');
   const notificationToggle = page.getByRole('button', { name: '关闭任务通知', exact: true });
   assert.equal(await notificationToggle.getAttribute('aria-pressed'), 'true');
-  assert.equal(await notificationToggle.evaluate(node => node.hasAttribute('data-pressed')), true);
+  assert.equal(await notificationToggle.evaluate((node) => node.hasAttribute('data-pressed')), true);
   await notificationToggle.focus();
   await notificationToggle.press('Enter');
-  assert.equal(await page.getByRole('button', { name: '开启任务通知', exact: true }).getAttribute('aria-pressed'), 'false');
+  assert.equal(
+    await page.getByRole('button', { name: '开启任务通知', exact: true }).getAttribute('aria-pressed'),
+    'false',
+  );
   await page.locator('#close-settings').click();
   await run('a');
   await finish('a');
@@ -298,7 +304,10 @@ try {
   assert.equal(await revokedToggle.isEnabled(), true);
   await revokedToggle.focus();
   await revokedToggle.press('Space');
-  assert.equal(await page.getByRole('button', { name: '开启任务通知', exact: true }).getAttribute('aria-pressed'), 'false');
+  assert.equal(
+    await page.getByRole('button', { name: '开启任务通知', exact: true }).getAttribute('aria-pressed'),
+    'false',
+  );
   assert.equal(await page.getByRole('button', { name: '开启任务通知', exact: true }).isDisabled(), true);
   assert.equal(
     await page.evaluate(() => window.permissionRequests),

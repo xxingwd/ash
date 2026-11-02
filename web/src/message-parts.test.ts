@@ -2,16 +2,21 @@ import { describe, expect, it } from 'vitest';
 import type { Part } from './protocol';
 import { partIsActive, partitionParts } from './message-parts';
 
-const text = (id: string, text = id): Part => ({ id, body: { kind: 'text', text } });
+const text = (id: string, text = id): Part => ({ id, durability: 'confirmed', body: { kind: 'text', text } });
 const tool = (id: string, finished = false): Part => ({
   id,
+  durability: 'temporary',
   body: {
     kind: 'tool',
     call_id: id,
     name: 'bash',
     progress: finished
-      ? { kind: 'finished', input: {}, result: { kind: 'ok', text: '', attachments: [], messages: [] } }
-      : { kind: 'running', input: {} },
+      ? {
+          kind: 'finished',
+          preview: { description: '', resource: null, changes: null },
+          result: { success: true },
+        }
+      : { kind: 'running', preview: { description: '', resource: null, changes: null } },
   },
 });
 
@@ -41,7 +46,8 @@ describe('message process folding', () => {
   it('ends the preceding visible thought when a private continuation starts', () => {
     const parts: Part[] = ['visible', ''].map((value, i) => ({
       id: String(i),
-      body: { kind: 'reasoning', text: value, elapsed_seconds: 1 },
+      durability: 'confirmed',
+      body: { kind: 'reasoning', text: value, elapsed_seconds: 1, finished: true },
     }));
     expect(partIsActive(parts[0], parts.at(-1)?.id, true)).toBe(false);
     expect(partitionParts(parts, true)).toEqual({ process: ['0'], outside: [] });
@@ -75,7 +81,9 @@ describe('message process folding', () => {
       { kind: 'failed' as const, elapsed_seconds: 1, error: 'failure' },
       { kind: 'cancelled' as const, elapsed_seconds: 1 },
     ]) {
-      expect(partitionParts([{ id: 'summary', body: { ...body, progress } }], true)).toEqual({
+      expect(
+        partitionParts([{ id: 'summary', durability: 'confirmed', body: { ...body, progress } }], true),
+      ).toEqual({
         process: [],
         outside: ['summary'],
       });
@@ -85,9 +93,10 @@ describe('message process folding', () => {
         [
           {
             id: 'summary',
+            durability: 'confirmed',
             body: {
               ...body,
-              progress: { kind: 'finished', text: 'summary', covered_through: 'history', elapsed_seconds: 1 },
+              progress: { kind: 'finished', text: 'summary', covered_through: 'history', covered_part: null, elapsed_seconds: 1 },
             },
           },
         ],

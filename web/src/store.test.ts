@@ -1,5 +1,19 @@
 import { afterEach, describe, it, expect } from 'vitest';
-import { facts, openedProject, openedSession, phaseLabel, projectRegistry, sessionsFor, ui } from './store';
+import {
+  facts,
+  openedProject,
+  openedSession,
+  phaseLabel,
+  projectRegistry,
+  sessionsFor,
+  ui,
+  unread,
+  observeView,
+  compareSessions,
+  sessionCounts,
+  sessionFamily,
+  visibleSessionIds,
+} from './store';
 import { visitSession, sessionViews } from './session-view';
 import type { Session } from './protocol';
 describe('session activity ordering', () => {
@@ -29,14 +43,115 @@ describe('session activity ordering', () => {
     ...extra,
   });
   const order = () => sessionsFor(project).map((s) => s.id);
-  afterEach(() => facts.sessions.clear());
+  afterEach(() => {
+    facts.sessions.clear();
+    unread.clear();
+  });
+
+  it('prioritizes unread, then running, then other sessions and orders each tier by activity', () => {
+    const rows = [
+      session('idle', '9'),
+      session('running-old', '1', { active_message_id: 'r1' }),
+      session('unread-old', '2'),
+      session('running-new', '5', { active_message_id: 'r2' }),
+      session('unread-running', '4', { active_message_id: 'r3' }),
+    ];
+    unread.add('unread-old');
+    unread.add('unread-running');
+    expect(rows.sort(compareSessions).map((s) => s.id)).toEqual([
+      'unread-running',
+      'unread-old',
+      'running-new',
+      'running-old',
+      'idle',
+    ]);
+  });
+
+  it('marks only new execution results unread and keeps unread when the next execution starts', () => {
+    const idle = session('s', '1');
+    facts.sessions.set('s', idle);
+    const running = { ...idle, active_message_id: 'execution' };
+    observeView(running);
+    expect(unread.has('s')).toBe(false);
+    facts.sessions.set('s', running);
+    const finished = { ...idle, last_result: { kind: 'stopped' as const, reason: 'end_turn' as const } };
+    observeView(finished);
+    expect(unread.has('s')).toBe(true);
+    facts.sessions.set('s', finished);
+    observeView({ ...running, active_message_id: 'next' });
+    expect(unread.has('s')).toBe(true);
+    unread.clear();
+    observeView(finished);
+    expect(unread.size).toBe(0);
+  });
+
+  it('does not mark a branch switch or internal compaction as a new unread result', () => {
+    const active = session('s', '1', { active_message_id: 'r' });
+    facts.sessions.set('s', active);
+    const finished = {
+      ...active,
+      active_message_id: null,
+      last_result: { kind: 'stopped' as const, reason: 'end_turn' as const },
+    };
+    observeView({ ...finished, selected_branch_id: 'other' });
+    expect(unread.size).toBe(0);
+    facts.sessions.set('s', {
+      ...active,
+      current_step: { id: 'summary', body: { kind: 'summary', phase: 'running' } },
+    });
+    observeView(finished);
+    expect(unread.size).toBe(0);
+  });
+
+  it('counts descendants without changing a parent execution state or activity time', () => {
+    const root = session('root', '1');
+    for (const s of [
+      root,
+      session('child', '9', { parent_id: 'root', root_id: 'root', active_message_id: 'r' }),
+      session('grandchild', '8', { parent_id: 'child', root_id: 'root' }),
+      session('archived', '9', { parent_id: 'root', root_id: 'root', archived: true }),
+    ])
+      facts.sessions.set(s.id, s);
+    unread.add('grandchild');
+    expect(sessionCounts(sessionFamily('root'))).toEqual({ unread: 1, running: 1 });
+    expect(root.active_message_id).toBeNull();
+    expect(root.updated_at).toBe('1');
+  });
+
+  it('orders projects by their latest unarchived session activity with directory ties', () => {
+    const other = { id: 'q', directory: '/a/project', name: null, archived: false };
+    projectRegistry.set(project.id, project);
+    projectRegistry.set(other.id, other);
+    try {
+      const root = session('root', '1');
+      facts.sessions.set(root.id, root);
+      const q = session('qroot', '2', { project_id: 'q' });
+      facts.sessions.set(q.id, q);
+      expect(ui.projects.map((p) => p.id)).toEqual(['q', 'p']);
+      const child = session('child', '3', { parent_id: 'root', root_id: 'root' });
+      facts.sessions.set(child.id, child);
+      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'q']);
+      facts.sessions.set(child.id, { ...child, archived: true });
+      expect(ui.projects.map((p) => p.id)).toEqual(['q', 'p']);
+      expect(root.updated_at).toBe('1');
+    } finally {
+      projectRegistry.delete(project.id);
+      projectRegistry.delete(other.id);
+    }
+  });
+
+  it('retains the selected item outside the initial recent window', () => {
+    const ids = Array.from({ length: 12 }, (_, n) => String(n));
+    expect(visibleSessionIds(ids, 8, '11')).toEqual([...ids.slice(0, 8), '11']);
+    expect(visibleSessionIds(ids, 8, 'missing')).toEqual(ids.slice(0, 8));
+  });
 
   it('labels compaction only while the session has an active execution', () => {
     const view = session('compacting', '', {
       active_message_id: 'active',
       current_step: {
         id: 'summary',
-        body: { kind: 'summary', progress: { kind: 'running', started_at: '' } },
+        body: { kind: 'summary', phase: 'running' },
       },
     });
     expect(phaseLabel(view)).toBe('正在压缩');
@@ -64,6 +179,10 @@ describe('session activity ordering', () => {
     const expected = order();
     facts.sessions.clear();
     facts.install({
+      history: null,
+      queue_next: null,
+      queue_range_id: null,
+      communications: { entries: [], before: null },
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [recent, old],
@@ -123,6 +242,10 @@ describe('single canonical session state', () => {
     facts.sessions.set('s', { ...session, archived: true });
     expect(sessionsFor(project)).toEqual([]);
     facts.install({
+      history: null,
+      queue_next: null,
+      queue_range_id: null,
+      communications: { entries: [], before: null },
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [],

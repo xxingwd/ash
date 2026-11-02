@@ -1,11 +1,18 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, mockConversation, openSettings, expandProcesses } from './test-helpers.js';
-const browser = await chromium.launch({ executablePath: process.env.ASH_WEB_BROWSER_PATH, args: ['--no-sandbox'] });
+import { waitForApp, mockConversation, openSettings, expandProcesses, toolPreview } from './test-helpers.js';
+const browser = await chromium.launch({
+  executablePath: process.env.ASH_WEB_BROWSER_PATH,
+  args: ['--no-sandbox'],
+});
 const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
-const page = await context.newPage(), errors = [], fontRequests = [];
-context.on('request', r => { if (r.resourceType() === 'font') fontRequests.push(r.url()); });
-page.on('pageerror', e => errors.push(e.message));
+const page = await context.newPage(),
+  errors = [],
+  fontRequests = [];
+context.on('request', (r) => {
+  if (r.resourceType() === 'font') fontRequests.push(r.url());
+});
+page.on('pageerror', (e) => errors.push(e.message));
 const preferences = () => page.evaluate(() => JSON.parse(localStorage.getItem('ash.fonts')));
 const removeFont = (page, name) => page.getByRole('button', { name: `移除 ${name}`, exact: true }).click();
 async function addFont(page, name) {
@@ -16,46 +23,108 @@ async function addFont(page, name) {
   await page.locator('.font-menu').waitFor({ state: 'hidden' });
 }
 async function assertTypography() {
-  const prose = await page.locator('.markdown p, .markdown h2, .markdown li, .markdown td, .tool-card-header .tool-name').evaluateAll(nodes => nodes.map(n => getComputedStyle(n).fontFamily));
-  const code = await page.locator('.markdown code, .tool-card pre').evaluateAll(nodes => nodes.map(n => getComputedStyle(n).fontFamily));
-  assert.ok(prose.length >= 5 && prose.every(f => f === prose[0]), 'Interface and prose share a font');
-  assert.ok(code.length >= 2 && code.every(f => f === code[0] && f.includes('monospace')), 'Code and tool output keep one monospace stack');
+  const prose = await page
+    .locator('.markdown p, .markdown h2, .markdown li, .markdown td, .tool-card-header .tool-name')
+    .evaluateAll((nodes) => nodes.map((n) => getComputedStyle(n).fontFamily));
+  const code = await page
+    .locator('.markdown code, .tool-card pre')
+    .evaluateAll((nodes) => nodes.map((n) => getComputedStyle(n).fontFamily));
+  assert.ok(prose.length >= 5 && prose.every((f) => f === prose[0]), 'Interface and prose share a font');
+  assert.ok(
+    code.length >= 2 && code.every((f) => f === code[0] && f.includes('monospace')),
+    'Code and tool output keep one monospace stack',
+  );
   assert.notEqual(prose[0], code[0]);
 }
 try {
-  await mockConversation(page, '# 标题\n\nAsh 中文与 English `inline`。\n\n- 列表\n\n| Table |\n| --- |\n| Value |\n\n```rust\nfn main() {}\n```', {tools:[{id:'font-tool',name:'bash',arguments:{command:'pwd'},result:{kind:'ok',text:'done',attachments:[],messages:[]}}]});
+  await mockConversation(
+    page,
+    '# 标题\n\nAsh 中文与 English `inline`。\n\n- 列表\n\n| Table |\n| --- |\n| Value |\n\n```rust\nfn main() {}\n```',
+    {
+      tools: [
+        {
+          id: 'font-tool',
+          name: 'bash',
+          preview: toolPreview('pwd'),
+          input: { command: 'pwd' },
+          result: { kind: 'ok', text: 'done', attachments: [] },
+        },
+      ],
+    },
+  );
   const origin = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178';
-  await page.goto(origin); await waitForApp(page);
+  await page.goto(origin);
+  await waitForApp(page);
   await expandProcesses(page);
   await page.locator('.tool-block').click();
   await page.locator('.tool-output pre').waitFor();
-  await page.locator('.markdown p').first().evaluate(n => window.originalParagraph = n);
-  await assertTypography(); await openSettings(page);
-  assert.equal(await page.getByRole('button',{name:'移除 Inter',exact:true}).count(),1);
-  assert.equal(await page.getByRole('button',{name:'移除 苹方',exact:true}).count(),1);
-  await addFont(page,'Cascadia Code'); await removeFont(page,'思源黑体');
-  assert.deepEqual(await preferences(),{english:['inter','cascadia'],chinese:['pingfang','yahei']});
+  await page
+    .locator('.markdown p')
+    .first()
+    .evaluate((n) => (window.originalParagraph = n));
   await assertTypography();
-  assert.ok(await page.locator('.markdown p').first().evaluate(n => n === window.originalParagraph));
-  await page.locator('#close-settings').click(); await page.reload(); await waitForApp(page); await openSettings(page);
-  assert.deepEqual(await preferences(),{english:['inter','cascadia'],chinese:['pingfang','yahei']});
-  const sibling = await context.newPage(); await mockConversation(sibling,'Other tab'); await sibling.goto(origin); await waitForApp(sibling); await openSettings(sibling);
-  await removeFont(sibling,'Cascadia Code');
-  await page.getByRole('button',{name:'移除 Cascadia Code',exact:true}).waitFor({state:'detached'});
+  await openSettings(page);
+  assert.equal(await page.getByRole('button', { name: '移除 Inter', exact: true }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: '移除 苹方', exact: true }).count(), 1);
+  await addFont(page, 'Cascadia Code');
+  await removeFont(page, '思源黑体');
+  assert.deepEqual(await preferences(), { english: ['inter', 'cascadia'], chinese: ['pingfang', 'yahei'] });
+  await assertTypography();
+  assert.ok(
+    await page
+      .locator('.markdown p')
+      .first()
+      .evaluate((n) => n === window.originalParagraph),
+  );
+  await page.locator('#close-settings').click();
+  await page.reload();
+  await waitForApp(page);
+  await openSettings(page);
+  assert.deepEqual(await preferences(), { english: ['inter', 'cascadia'], chinese: ['pingfang', 'yahei'] });
+  const sibling = await context.newPage();
+  await mockConversation(sibling, 'Other tab');
+  await sibling.goto(origin);
+  await waitForApp(sibling);
+  await openSettings(sibling);
+  await removeFont(sibling, 'Cascadia Code');
+  await page.getByRole('button', { name: '移除 Cascadia Code', exact: true }).waitFor({ state: 'detached' });
   await sibling.evaluate(() => localStorage.removeItem('ash.fonts'));
-  await page.getByRole('button',{name:'移除 思源黑体',exact:true}).waitFor(); await sibling.close();
-  const input = page.getByRole('combobox',{name:'英文字体',exact:true});
-  await input.fill('no-such-font'); await page.getByText('无匹配字体',{exact:true}).waitFor();
-  await input.fill('cascadia'); await input.press('ArrowDown'); await input.press('Enter'); await page.locator('.settings-heading').click();
+  await page.getByRole('button', { name: '移除 思源黑体', exact: true }).waitFor();
+  await sibling.close();
+  const input = page.getByRole('combobox', { name: '英文字体', exact: true });
+  await input.fill('no-such-font');
+  await page.getByText('无匹配字体', { exact: true }).waitFor();
+  await input.fill('cascadia');
+  await input.press('ArrowDown');
+  await input.press('Enter');
+  await page.locator('.settings-heading').click();
   assert.ok((await preferences()).english.includes('cascadia'));
-  await removeFont(page,'Inter'); await removeFont(page,'Cascadia Code');
-  await page.reload(); await waitForApp(page); await openSettings(page);
-  assert.deepEqual((await preferences()).english,[]); await assertTypography(); await addFont(page,'Inter');
-  for (const width of [1440,375,320]) {
-    await page.setViewportSize({width,height:960});
-    assert.equal(await page.locator('#settings-dialog').evaluate(n=>n.scrollWidth>n.clientWidth),false);
-    if(width<1051) assert.ok(await page.locator('.font-value,.font-trigger,.font-search').evaluateAll(nodes=>nodes.every(n=>n.getBoundingClientRect().height>=44)));
+  await removeFont(page, 'Inter');
+  await removeFont(page, 'Cascadia Code');
+  await page.reload();
+  await waitForApp(page);
+  await openSettings(page);
+  assert.deepEqual((await preferences()).english, []);
+  await assertTypography();
+  await addFont(page, 'Inter');
+  for (const width of [1440, 375, 320]) {
+    await page.setViewportSize({ width, height: 960 });
+    assert.equal(
+      await page.locator('#settings-dialog').evaluate((n) => n.scrollWidth > n.clientWidth),
+      false,
+    );
+    if (width < 1051)
+      assert.ok(
+        await page
+          .locator('.font-value,.font-trigger,.font-search')
+          .evaluateAll((nodes) => nodes.every((n) => n.getBoundingClientRect().height >= 44)),
+      );
   }
-  assert.deepEqual(fontRequests,[]); assert.deepEqual(errors,[]);
-  console.log('Consistent interface fonts, separate monospace code, live preferences, retained DOM, persistence, cross-tab sync, keyboard and mobile layout pass');
-} finally { await browser.close(); }
+  assert.deepEqual(fontRequests, []);
+  assert.deepEqual(errors, []);
+  console.log(
+    'Consistent interface fonts, separate monospace code, live preferences, retained DOM, persistence, cross-tab sync, keyboard and mobile layout pass',
+  );
+} finally {
+  await browser.close();
+}

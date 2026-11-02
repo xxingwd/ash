@@ -379,17 +379,6 @@ pub trait Extension: Send + Sync {
     async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput, AshError>;
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplyMode {
-    #[default]
-    None,
-    Sync,
-    Async,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

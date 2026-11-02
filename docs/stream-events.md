@@ -90,5 +90,5 @@ Grep 标题遵循 docs/web-tools.md 的专项约定，保留 pattern、path、in
 
 Runtime 的 current_step 从临时尾部和已确认 Parts 派生，跳过 Context；Context 仍通过同一条
 Message upsert 展示在可折叠过程区。初始化的 Context 提交有真实修订通知，不能当作模型 token 推送。
-ToolProgress.input 的 Json 类型和原文展示保持 web 的定义，协作等待识别使用 send_message /
-create_agent 的 sync 模式及 cancel_request；旧 wait_agent 不再使用。
+工具参数按需读取，协作等待由 wait_agent / interrupt_agent 的类型化预览表达；
+正文经独立 Received 接收，不进入工具结果。详见 [COLLABORATION.md](../COLLABORATION.md)。

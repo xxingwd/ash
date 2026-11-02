@@ -1,11 +1,10 @@
 import { createSignal } from 'solid-js';
 import { agentStatus, agentStatuses } from './agent-status';
 import { Projection } from './state';
-import { recentActivityOrder } from './session-order';
+import { sessionOrder } from './session-order';
 import { type SessionView } from './session-view';
 import type { Project, Models, Session } from './protocol';
 import { projectOf, sessionIdOf, sessionOf, targetFrom, targetReady } from './pane-target';
-import { isCompacting } from './message-parts';
 
 /** Board preview is closed, open, or explicitly missing. These cannot be combined. */
 export type BoardPreview =
@@ -34,7 +33,18 @@ export const projectRegistry = new Map<string, Project>();
 
 export const ui = {
   get projects() {
-    return [...projectRegistry.values()].filter((p) => !p.archived);
+    const activity = new Map<string, string>();
+    for (const session of facts.sessions.values()) {
+      if (!session.archived && session.updated_at > (activity.get(session.project_id) ?? ''))
+        activity.set(session.project_id, session.updated_at);
+    }
+    return [...projectRegistry.values()]
+      .filter((p) => !p.archived)
+      .sort(
+        (a, b) =>
+          (activity.get(b.id) ?? '').localeCompare(activity.get(a.id) ?? '') ||
+          a.directory.localeCompare(b.directory),
+      );
   },
   /** Formally opened session. Independent of board preview. */
   opened: null as SessionView | null,
@@ -105,9 +115,77 @@ export function interactionLocked(view: SessionView | null = ui.opened) {
 export const unread = new Set<string>();
 export function observeView(view: Session) {
   const previous = facts.sessions.get(view.id);
-  if (previous?.active_message_id !== view.active_message_id && openedSessionId() !== view.id)
+  if (
+    previous?.active_message_id &&
+    !view.active_message_id &&
+    view.last_result &&
+    previous.selected_branch_id === view.selected_branch_id &&
+    previous.current_step?.body.kind !== 'summary' &&
+    !sessionVisible(view.id)
+  )
     unread.add(view.id);
 }
+
+export function sessionVisible(id: string) {
+  if (typeof document === 'undefined' || document.hidden || !document.hasFocus()) return false;
+  return [...document.querySelectorAll<HTMLElement>('.conversation-pane')].some(
+    (node) =>
+      node.dataset.session === id &&
+      node.dataset.ready === 'true' &&
+      !!node.getClientRects().length &&
+      !node.closest('[hidden]') &&
+      getComputedStyle(node).visibility === 'visible',
+  );
+}
+
+export function markSessionRead(id: string) {
+  if (sessionVisible(id) && unread.delete(id)) projects.publish();
+}
+
+export const compareSessions = (a: Session, b: Session) => sessionOrder(a, b, unread);
+
+export function visibleSessionIds(ids: readonly string[], limit: number, selected: string | null) {
+  const rows = ids.slice(0, limit);
+  const focused =
+    typeof document === 'undefined'
+      ? undefined
+      : document.activeElement?.closest<HTMLElement>('[data-session]')?.dataset.session;
+  for (const id of [selected, focused]) if (id && ids.includes(id) && !rows.includes(id)) rows.push(id);
+  return rows;
+}
+
+export function recentSessions() {
+  return [...facts.sessions.values()]
+    .filter(
+      (s) =>
+        !s.parent_id &&
+        !s.archived &&
+        projectRegistry.has(s.project_id) &&
+        !projectRegistry.get(s.project_id)!.archived,
+    )
+    .sort(compareSessions);
+}
+
+export function sessionFamily(id: string): Session[] {
+  const children = new Map<string, Session[]>();
+  for (const session of facts.sessions.values()) {
+    if (!session.archived && session.parent_id) {
+      const siblings = children.get(session.parent_id) ?? [];
+      siblings.push(session);
+      children.set(session.parent_id, siblings);
+    }
+  }
+  const visit = (key: string): Session[] => (children.get(key) ?? []).flatMap((s) => [s, ...visit(s.id)]);
+  return visit(id);
+}
+
+export function sessionCounts(sessions: readonly Session[]) {
+  return {
+    unread: sessions.filter((s) => unread.has(s.id)).length,
+    running: sessions.filter((s) => isRunning(s)).length,
+  };
+}
+
 export function projectName(project: { directory: string; name?: string | null }) {
   return project.name || project.directory.split(/[\\/]/).filter(Boolean).at(-1) || project.directory;
 }
@@ -119,7 +197,7 @@ export function phaseLabel(view?: Session | null) {
     ? '正在停止'
     : view?.active_message_id &&
         (facts.messages.get(view.active_message_id)?.kind === 'compaction' ||
-          isCompacting(view.current_step ?? undefined))
+          (view.current_step?.body.kind === 'summary' && view.current_step.body.phase === 'running'))
       ? '正在压缩'
       : agentStatuses[agentStatus(view)];
 }
@@ -150,6 +228,6 @@ export function statusLine(view?: Session | null) {
 export function sessionsFor(project: Project) {
   return [...facts.sessions.values()]
     .filter((s) => s.project_id === project.id && !s.parent_id && !s.archived)
-    .sort(recentActivityOrder)
+    .sort(compareSessions)
     .map((s) => ({ id: s.id, title: s.title || '新会话' }));
 }

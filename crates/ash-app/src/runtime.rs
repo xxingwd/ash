@@ -13,11 +13,11 @@ use ash_agent::{
 };
 use ash_core::{
     AppError, AshError, BranchId, CancellationToken, Input, Message, MessageExecution, MessageId,
-    MessageKind, MessageRef, MessageResult, MessageState, Part, PartBody, PartId, ProjectId, Role,
-    SessionId, ToolContext, ToolOutput, Usage,
+    MessageKind, MessageResult, MessageState, Part, PartBody, PartId, ProjectId, Role, SessionId,
+    ToolContext, ToolOutput, Usage,
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -30,7 +30,7 @@ use tokio::{
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T>>;
 struct CompletedExecution {
-    outcome: engine::Outcome,
+    outcome: engine::ExecutionOutcome,
     changes: Vec<StoredFileChange>,
 }
 pub(crate) struct Queued {
@@ -72,7 +72,37 @@ pub(crate) enum Command {
         id: MessageId,
         reply: Reply<Arc<Message>>,
     },
+    ConfirmedText {
+        id: MessageId,
+        part_ids: Vec<PartId>,
+        reply: Reply<Vec<(PartId, String)>>,
+    },
+    PublicMessage {
+        session_id: SessionId,
+        message_id: MessageId,
+        reply: Reply<Arc<crate::MessageView>>,
+    },
+    ToolInput {
+        session_id: SessionId,
+        message_id: MessageId,
+        part_id: PartId,
+        reply: Reply<crate::ToolInputResponse>,
+    },
+    ToolResult {
+        session_id: SessionId,
+        message_id: MessageId,
+        part_id: PartId,
+        reply: Reply<crate::ToolResultResponse>,
+    },
+    Attachment {
+        session_id: SessionId,
+        message_id: MessageId,
+        part_id: PartId,
+        position: u32,
+        reply: Reply<crate::Attachment>,
+    },
     FileChangePatch {
+        session_id: SessionId,
         id: MessageId,
         position: u32,
         reply: Reply<Option<String>>,
@@ -87,6 +117,10 @@ pub(crate) enum Command {
     ReadSession {
         id: SessionId,
         reply: Reply<Snapshot>,
+    },
+    ExportHistory {
+        session_id: SessionId,
+        reply: Reply<Vec<Arc<Message>>>,
     },
     CopySession {
         source: SessionId,
@@ -178,6 +212,26 @@ pub(crate) enum Command {
         observer: u64,
         registration: u64,
         scope: Scope,
+        history_limit: crate::HistoryLimit,
+        reply: Reply<()>,
+    },
+    Read {
+        observer: u64,
+        registration: u64,
+        request_id: String,
+        request: crate::ReadRequest,
+        reply: Reply<()>,
+    },
+    CancelRead {
+        observer: u64,
+        registration: u64,
+        request_id: String,
+        reply: Reply<()>,
+    },
+    ReleaseRange {
+        observer: u64,
+        registration: u64,
+        range_id: String,
         reply: Reply<()>,
     },
     Unsubscribe {
@@ -196,9 +250,14 @@ pub(crate) enum Command {
     Shutdown {
         reply: Reply<()>,
     },
+    InterruptAgent {
+        context: ToolContext,
+        target: SessionId,
+        reply: Reply<()>,
+    },
     Tool {
         context: ToolContext,
-        name: &'static str,
+        kind: crate::collaboration::ToolKind,
         args: serde_json::Value,
         reply: Reply<ToolOutput>,
     },
@@ -229,6 +288,21 @@ impl Command {
             Self::Message { reply, .. } => {
                 reject!(reply)
             }
+            Self::ConfirmedText { reply, .. } => {
+                reject!(reply)
+            }
+            Self::PublicMessage { reply, .. } => {
+                reject!(reply)
+            }
+            Self::ToolInput { reply, .. } => {
+                reject!(reply)
+            }
+            Self::ToolResult { reply, .. } => {
+                reject!(reply)
+            }
+            Self::Attachment { reply, .. } => {
+                reject!(reply)
+            }
             Self::FileChangePatch { reply, .. } => {
                 reject!(reply)
             }
@@ -236,6 +310,9 @@ impl Command {
                 reject!(reply)
             }
             Self::ReadSession { reply, .. } => {
+                reject!(reply)
+            }
+            Self::ExportHistory { reply, .. } => {
                 reject!(reply)
             }
             Self::Models { reply, .. } => {
@@ -253,6 +330,7 @@ impl Command {
             | Self::CopySession { reply, .. }
             | Self::Cancel { reply, .. }
             | Self::Stop { reply, .. }
+            | Self::InterruptAgent { reply, .. }
             | Self::Resume { reply, .. }
             | Self::Compact { reply, .. }
             | Self::SetModel { reply, .. }
@@ -264,6 +342,9 @@ impl Command {
             | Self::RefreshExtensions { reply, .. }
             | Self::RefreshSkills { reply }
             | Self::Subscribe { reply, .. }
+            | Self::Read { reply, .. }
+            | Self::CancelRead { reply, .. }
+            | Self::ReleaseRange { reply, .. }
             | Self::Unsubscribe { reply, .. }
             | Self::ReleaseObserver { reply, .. }
             | Self::Drain { reply, .. }
@@ -276,7 +357,7 @@ impl Command {
 
 struct PreparedExecution {
     agent: Agent,
-    context: engine::Context,
+    context: engine::ExecutionContext,
     directory: PathBuf,
 }
 
@@ -387,83 +468,83 @@ impl Resources {
         }
     }
 }
-pub(crate) struct Active {
-    pub message: Arc<Message>,
-    pub temporary_parts: Vec<Part>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receiving {
+    Open,
+    Closing,
+}
+
+pub(crate) struct ActiveExecution {
+    pub message: Message,
+    pub temporary_parts: crate::active_parts::ActiveParts,
     pub live_usage: Usage,
     pub session: Session,
     pub cancellation: CancellationToken,
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
+    pub reservations: HashMap<MessageId, Reservation>,
+    receiving: Receiving,
+    staged: Option<Arc<[Part]>>,
+    public_bytes: usize,
 }
-impl Active {
-    fn current_step(&self) -> Option<&Part> {
+impl ActiveExecution {
+    fn part(&self, id: PartId) -> Option<(&Part, crate::PartDurability)> {
         self.temporary_parts
+            .parts
+            .iter()
+            .map(|part| (part, crate::PartDurability::Temporary))
+            .chain(
+                self.message
+                    .parts
+                    .iter()
+                    .map(|part| (part, crate::PartDurability::Confirmed)),
+            )
+            .find(|(part, _)| part.id == id)
+    }
+    fn tool(&self, id: PartId) -> Result<(&ash_core::ToolProgress, crate::PartDurability)> {
+        match self.part(id) {
+            Some((
+                Part {
+                    body: PartBody::Tool { progress, .. },
+                    ..
+                },
+                durability,
+            )) => Ok((progress, durability)),
+            Some(_) => Err(AppError::Conflict.into()),
+            None => Err(AppError::NotFound.into()),
+        }
+    }
+    fn current_step(&self) -> Option<crate::StepPreview> {
+        self.temporary_parts
+            .parts
             .iter()
             .rev()
             .chain(self.message.parts.iter().rev())
-            .find(|part| {
-                !matches!(
-                    part.body,
-                    PartBody::Context { .. } | PartBody::ContextBaseline { .. }
-                )
-            })
-    }
-
-    fn update_tail(&mut self, parts: Vec<Part>, usage: Usage) -> bool {
-        let changed = step_changed(
-            self.current_step(),
-            parts
-                .iter()
-                .rev()
-                .chain(self.message.parts.iter().rev())
-                .find(|part| {
-                    !matches!(
-                        part.body,
-                        PartBody::Context { .. } | PartBody::ContextBaseline { .. }
-                    )
-                }),
-        );
-        self.temporary_parts = parts;
-        self.live_usage = usage;
-        changed
-    }
-
-    fn update_tool(&mut self, part: Part) -> bool {
-        let index = self.temporary_parts.iter().position(|p| p.id == part.id);
-        let changed = index.is_none_or(|i| i + 1 == self.temporary_parts.len())
-            && step_changed(self.current_step(), Some(&part));
-        if let Some(index) = index {
-            self.temporary_parts[index] = part;
-        } else {
-            self.temporary_parts.push(part);
-        }
-        changed
+            .find_map(crate::StepPreview::from_part)
     }
 }
 
-fn step_changed(previous: Option<&Part>, current: Option<&Part>) -> bool {
-    use std::mem::discriminant;
+fn activity_changed(
+    previous: Option<&crate::StepPreview>,
+    current: Option<&crate::StepPreview>,
+) -> bool {
     match (previous, current) {
-        (Some(previous), Some(current)) if previous.id == current.id => {
-            match (&previous.body, &current.body) {
-                (PartBody::Tool { progress: a, .. }, PartBody::Tool { progress: b, .. }) => {
-                    discriminant(a) != discriminant(b)
-                }
-                (PartBody::Summary { progress: a }, PartBody::Summary { progress: b }) => {
-                    discriminant(a) != discriminant(b)
-                }
-                (a, b) => discriminant(a) != discriminant(b),
-            }
-        }
+        (Some(a), Some(b)) => !a.same_activity(b),
         (None, None) => false,
         _ => true,
     }
 }
 
-/// The map key identifies the reserved input; owner identifies its execution.
+#[cfg(test)]
+fn step_changed(previous: Option<&Part>, current: Option<&Part>) -> bool {
+    activity_changed(
+        previous.and_then(crate::StepPreview::from_part).as_ref(),
+        current.and_then(crate::StepPreview::from_part).as_ref(),
+    )
+}
+
+/// An input reserved by the ActiveExecution that owns this record.
 pub(crate) struct Reservation {
-    pub owner: MessageId,
     pub part_id: PartId,
     pub input: Arc<Message>,
 }
@@ -471,64 +552,66 @@ struct BranchPending {
     action: BranchAction,
     reply: Reply<BranchChange>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WaitKind {
-    Reply,
-    Cancel,
+struct PendingRead {
+    observer: u64,
+    registration: u64,
+    request_id: String,
+    request: crate::ReadRequest,
 }
-pub(crate) struct RequestWait {
-    pub context: ToolContext,
-    pub request_id: MessageId,
-    pub kind: WaitKind,
-    pub reply: Reply<ToolOutput>,
-}
-pub(crate) enum DeleteReply {
-    App(Reply<()>),
-    Tool(Reply<ToolOutput>),
-}
+pub(crate) struct DeleteReply(pub Reply<()>);
 impl DeleteReply {
     fn send(self, result: Result<()>) {
-        match self {
-            Self::App(reply) => {
-                let _ = reply.send(result);
-            }
-            Self::Tool(reply) => {
-                let _ = reply.send(result.map(|()| ToolOutput::default()));
-            }
-        }
+        let _ = self.0.send(result);
     }
 }
 /// Keeps eligibility, fair iteration and wakeups in sync.
+#[derive(Clone, Copy)]
+enum ScheduleState {
+    Ready(storage::StartPermission),
+    Paused,
+}
 #[derive(Default)]
 pub(crate) struct Scheduler {
-    enabled: BTreeSet<SessionId>,
-    activated: BTreeSet<SessionId>,
+    states: BTreeMap<SessionId, ScheduleState>,
     order: VecDeque<SessionId>,
     pending: bool,
 }
 impl Scheduler {
     pub(crate) fn enable(&mut self, id: SessionId) {
-        self.activated.insert(id);
-        if self.enabled.insert(id) {
+        let permission = match self.states.get(&id) {
+            Some(ScheduleState::Ready(permission)) => *permission,
+            _ => storage::StartPermission::Active,
+        };
+        self.authorize(id, permission);
+    }
+    fn authorize(&mut self, id: SessionId, permission: storage::StartPermission) {
+        if !self.is_enabled(&id) {
             self.order.push_back(id);
         }
+        self.states.insert(id, ScheduleState::Ready(permission));
         self.wake();
     }
-    fn pause(&mut self, id: SessionId) {
-        self.activated.remove(&id);
-        self.disable(id);
+    fn permission(&self, id: SessionId) -> Option<storage::StartPermission> {
+        match self.states.get(&id) {
+            Some(ScheduleState::Ready(permission)) => Some(*permission),
+            _ => None,
+        }
     }
-    pub(crate) fn can_wake(&self, id: &SessionId) -> bool {
-        self.activated.contains(id)
+    fn pause(&mut self, id: SessionId) {
+        self.disable(id);
+        self.states.insert(id, ScheduleState::Paused);
     }
     fn disable(&mut self, id: SessionId) {
-        self.enabled.remove(&id);
+        self.states.remove(&id);
         self.order.retain(|v| *v != id);
     }
     pub(crate) fn is_enabled(&self, id: &SessionId) -> bool {
-        self.enabled.contains(id)
+        matches!(self.states.get(id), Some(ScheduleState::Ready(_)))
     }
-    fn wake(&mut self) {
+    pub(crate) fn is_paused(&self, id: &SessionId) -> bool {
+        matches!(self.states.get(id), Some(ScheduleState::Paused))
+    }
+    pub(crate) fn wake(&mut self) {
         self.pending = true;
     }
     fn take_pending(&mut self) -> bool {
@@ -543,8 +626,7 @@ impl Scheduler {
         Some(id)
     }
     fn clear(&mut self) {
-        self.activated.clear();
-        self.enabled.clear();
+        self.states.clear();
         self.order.clear();
         self.pending = false;
     }
@@ -555,19 +637,18 @@ pub(crate) struct Runtime {
     pub resources: Arc<Resources>,
     pub selected: String,
     models: Arc<Models>,
-    pub active: HashMap<SessionId, Active>,
+    pub active: HashMap<SessionId, ActiveExecution>,
     pub(crate) scheduler: Scheduler,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
-    pub reservations: HashMap<MessageId, Reservation>,
-    pub waits: Vec<RequestWait>,
-    pub notified: HashSet<MessageId>,
+    pub agent_waits: Vec<crate::waiting::AgentWait>,
     drains: Vec<(SessionId, Reply<()>)>,
     deletions: HashMap<SessionId, DeleteReply>,
     watchers: HashMap<u64, Watcher>,
+    reads: VecDeque<PendingRead>,
     next_observer: u64,
     tasks: JoinSet<CompletedExecution>,
-    events: mpsc::Sender<EngineEvent>,
-    event_receiver: mpsc::Receiver<EngineEvent>,
+    events: engine::Sender,
+    event_receiver: engine::Receiver,
     dirty_messages: HashSet<MessageId>,
     next_message_update: Option<Instant>,
     branch_pending: HashMap<SessionId, BranchPending>,
@@ -584,7 +665,7 @@ impl Runtime {
         selected: String,
         models: Arc<Models>,
     ) -> Self {
-        let (events, event_receiver) = mpsc::channel(64);
+        let (events, event_receiver) = engine::channel(64);
         Self {
             store,
             resources,
@@ -593,12 +674,11 @@ impl Runtime {
             active: HashMap::new(),
             scheduler: Scheduler::default(),
             stopping: HashMap::new(),
-            reservations: HashMap::new(),
-            waits: Vec::new(),
-            notified: HashSet::new(),
+            agent_waits: Vec::new(),
             drains: Vec::new(),
             deletions: HashMap::new(),
             watchers: HashMap::new(),
+            reads: VecDeque::new(),
             next_observer: 0,
             tasks: JoinSet::new(),
             events,
@@ -670,7 +750,11 @@ impl Runtime {
             if self.shutting_down && self.tasks.is_empty() {
                 return Ok(());
             }
-            let deadline = self.next_message_update;
+            let deadline = self
+                .next_message_update
+                .into_iter()
+                .chain(self.agent_waits.iter().map(|wait| wait.deadline))
+                .min();
             tokio::select! {
                 queued = controls.recv(), if !self.shutting_down => match queued {
                     Some(queued) => self.handle(queued.command).await?,
@@ -690,12 +774,22 @@ impl Runtime {
                     Some(queued) => self.handle(queued.command).await?,
                     None => self.begin_shutdown(None),
                 },
+                _ = std::future::ready(()), if !self.reads.is_empty() && !self.shutting_down => {
+                    if let Some(read) = self.reads.pop_front() {
+                        if let Err(error) = self.read(read.observer, read.registration, read.request_id, read.request).await {
+                            if let Some(watcher) = self.watchers.remove(&read.observer) {
+                                watcher.close(match error { AshError::App(kind) => kind, _ => AppError::StorageUnavailable });
+                            }
+                        }
+                    }
+                },
                 _ = async {
                     match deadline {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
                 } => {
+                    self.settle_agent_waits().await;
                     if self.next_message_update.is_some_and(|at| at <= Instant::now()) {
                         self.flush_messages();
                     }
@@ -768,15 +862,154 @@ impl Runtime {
             Command::Message { id, reply } => {
                 let _ = reply.send(self.store.message(id).await);
             }
+            Command::ConfirmedText {
+                id,
+                part_ids,
+                reply,
+            } => {
+                let _ = reply.send(self.store.confirmed_text(id, part_ids).await);
+            }
+            Command::PublicMessage {
+                session_id,
+                message_id,
+                reply,
+            } => {
+                let result = if let Some(active) = self
+                    .active
+                    .get(&session_id)
+                    .filter(|active| active.message.id == message_id)
+                {
+                    Self::active_view(active)
+                } else {
+                    self.store.public_message(session_id, message_id).await
+                };
+                let _ = reply.send(result);
+            }
+            Command::ToolInput {
+                session_id,
+                message_id,
+                part_id,
+                reply,
+            } => {
+                let result = if let Some(active) = self
+                    .active
+                    .get(&session_id)
+                    .filter(|a| a.message.id == message_id)
+                {
+                    active.tool(part_id).and_then(|(progress, durability)| {
+                        if progress.input_byte_len() > crate::MESSAGE_BYTES {
+                            return Err(AppError::PayloadTooLarge.into());
+                        }
+                        match progress {
+                            ash_core::ToolProgress::Preparing { .. } => {
+                                Ok(crate::ToolInputResponse::NotReady)
+                            }
+                            ash_core::ToolProgress::Running { input }
+                            | ash_core::ToolProgress::Finished { input, .. } => {
+                                Ok(crate::ToolInputResponse::Available {
+                                    part_id,
+                                    durability,
+                                    content: input.clone(),
+                                })
+                            }
+                        }
+                    })
+                } else {
+                    self.store
+                        .tool_input(session_id, message_id, part_id)
+                        .await
+                        .map(|content| crate::ToolInputResponse::Available {
+                            part_id,
+                            durability: crate::PartDurability::Confirmed,
+                            content,
+                        })
+                };
+                let _ = reply.send(result);
+            }
+            Command::ToolResult {
+                session_id,
+                message_id,
+                part_id,
+                reply,
+            } => {
+                let result = if let Some(active) = self
+                    .active
+                    .get(&session_id)
+                    .filter(|active| active.message.id == message_id)
+                {
+                    active
+                        .tool(part_id)
+                        .and_then(|(progress, durability)| match progress {
+                            ash_core::ToolProgress::Finished { result, .. } => {
+                                crate::tool_result::check_size(result)?;
+                                Ok(crate::ToolResultResponse::Available {
+                                    part_id,
+                                    durability,
+                                    content: Arc::new(result.clone()),
+                                })
+                            }
+                            _ => Ok(crate::ToolResultResponse::NotReady),
+                        })
+                } else {
+                    self.store
+                        .tool_result(session_id, message_id, part_id)
+                        .await
+                };
+                let _ = reply.send(result);
+            }
+            Command::Attachment {
+                session_id,
+                message_id,
+                part_id,
+                position,
+                reply,
+            } => {
+                let result = if let Some(active) = self
+                    .active
+                    .get(&session_id)
+                    .filter(|active| active.message.id == message_id)
+                {
+                    active
+                        .part(part_id)
+                        .and_then(|(part, _)| {
+                            crate::read_model::images(&part.body).nth(position as usize)
+                        })
+                        .ok_or(AppError::NotFound)
+                        .and_then(|(media_type, data)| {
+                            if data.len() > 16 * 1024 * 1024 {
+                                return Err(AppError::PayloadTooLarge);
+                            }
+                            Ok(crate::Attachment {
+                                media_type: media_type.to_owned(),
+                                data: data.clone(),
+                            })
+                        })
+                        .map_err(Into::into)
+                } else {
+                    self.store
+                        .attachment(session_id, message_id, part_id, position)
+                        .await
+                };
+                let _ = reply.send(result);
+            }
             Command::FileChangePatch {
+                session_id,
                 id,
                 position,
                 reply,
             } => {
-                let _ = reply.send(self.store.file_change_patch(id, position).await);
+                let _ = reply.send(self.store.file_change_patch(session_id, id, position).await);
             }
             Command::ReadSession { id, reply } => {
                 let _ = reply.send(self.snapshot(Scope::Session { session_id: id }).await);
+            }
+            Command::ExportHistory { session_id, reply } => {
+                let result = async {
+                    let session = self.store.session(session_id).await?;
+                    self.store.history(session.selected_branch_id).await
+                }
+                .await;
+                let _ = reply.send(result);
             }
             Command::CopySession {
                 source,
@@ -807,19 +1040,9 @@ impl Runtime {
                 in_reply_to,
                 reply,
             } => {
-                let result = async {
-                    let branch = self.store.branch(branch_id).await?;
-                    self.send_input(
-                        branch.session_id,
-                        message_id,
-                        input,
-                        in_reply_to,
-                        None,
-                        Some(branch_id),
-                    )
-                    .await
-                }
-                .await;
+                let result = self
+                    .send_user_input(branch_id, message_id, input, in_reply_to)
+                    .await;
                 let _ = reply.send(result);
             }
             Command::Withdraw {
@@ -873,7 +1096,7 @@ impl Runtime {
                 expected_revision,
                 reply,
             } => {
-                self.delete_session(session_id, expected_revision, DeleteReply::App(reply))
+                self.delete_session(session_id, expected_revision, DeleteReply(reply))
                     .await;
             }
             Command::RenameSession {
@@ -938,30 +1161,108 @@ impl Runtime {
             Command::Observer { reply } => {
                 self.next_observer += 1;
                 let id = self.next_observer;
-                let (watcher, receiver) = Watcher::new();
+                let (watcher, receiver, closed) = Watcher::new();
                 self.watchers.insert(id, watcher);
-                let _ = reply.send(Ok(Observer { id, receiver }));
+                let _ = reply.send(Ok(Observer {
+                    id,
+                    receiver,
+                    closed,
+                    closed_seen: false,
+                }));
             }
             Command::Subscribe {
                 observer,
                 registration,
                 scope,
+                history_limit,
                 reply,
             } => {
-                let result = self.subscribe(observer, registration, scope).await;
+                let result = self
+                    .subscribe(observer, registration, scope, history_limit)
+                    .await;
                 let _ = reply.send(result);
+            }
+            Command::Read {
+                observer,
+                registration,
+                request_id,
+                request,
+                reply,
+            } => {
+                let result = self.queue_read(PendingRead {
+                    observer,
+                    registration,
+                    request_id,
+                    request,
+                });
+                let _ = reply.send(result);
+            }
+            Command::CancelRead {
+                observer,
+                registration,
+                request_id,
+                reply,
+            } => {
+                let result = if let Some(index) = self.reads.iter().position(|read| {
+                    read.observer == observer
+                        && read.registration == registration
+                        && read.request_id == request_id
+                }) {
+                    self.reads.remove(index);
+                    self.watchers
+                        .get(&observer)
+                        .ok_or(AppError::NotFound)
+                        .map_err(Into::into)
+                        .and_then(|watcher| {
+                            watcher.send(Observed::Page {
+                                registration,
+                                request_id,
+                                page: crate::ReadPage::Error {
+                                    error: crate::ReadError {
+                                        kind: AppError::ReadCancelled,
+                                        message: AppError::ReadCancelled.to_string(),
+                                    },
+                                },
+                                budget: None,
+                            })
+                        })
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Command::ReleaseRange {
+                observer,
+                registration,
+                range_id,
+                reply,
+            } => {
+                if let Some(ranges) = self
+                    .watchers
+                    .get_mut(&observer)
+                    .and_then(|watcher| watcher.ranges.get_mut(&registration))
+                {
+                    ranges.remove(&range_id);
+                }
+                self.prune_observer(observer);
+                let _ = reply.send(Ok(()));
             }
             Command::Unsubscribe {
                 observer,
                 registration,
                 reply,
             } => {
+                self.reads
+                    .retain(|read| read.observer != observer || read.registration != registration);
                 if let Some(watcher) = self.watchers.get_mut(&observer) {
                     watcher.scopes.remove(&registration);
+                    watcher.ranges.remove(&registration);
                 }
+                self.prune_observer(observer);
                 let _ = reply.send(Ok(()));
             }
             Command::ReleaseObserver { observer, reply } => {
+                self.reads.retain(|read| read.observer != observer);
                 self.watchers.remove(&observer);
                 let _ = reply.send(Ok(()));
             }
@@ -977,10 +1278,31 @@ impl Runtime {
             Command::Shutdown { reply } => self.begin_shutdown(Some(reply)),
             Command::Tool {
                 context,
-                name,
+                kind,
                 args,
                 reply,
-            } => self.tool(context, name, args, reply).await,
+            } => self.tool(context, kind, args, reply).await,
+            Command::InterruptAgent {
+                context,
+                target,
+                reply,
+            } => {
+                let authorized = async {
+                    self.validate_context(&context)?;
+                    let child = self.store.session(target).await?;
+                    if child.parent_id != Some(context.session_id) {
+                        return Err(AppError::Forbidden.into());
+                    }
+                    Ok(())
+                }
+                .await;
+                match authorized {
+                    Ok(()) => self.stop_scope(target, Some(reply)),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -989,8 +1311,8 @@ impl Runtime {
         let active_message_id = self.active.get(&id).map(|v| v.message.id);
         let stopping = self.is_stopping(&session);
         let current_step = match self.active.get(&id) {
-            Some(active) => active.current_step().cloned(),
-            None => self.store.head_part(id).await?,
+            Some(active) => active.current_step(),
+            None => self.store.head_preview(id).await?,
         };
         Ok(SessionView {
             session,
@@ -1083,28 +1405,16 @@ impl Runtime {
             created_at,
         })
     }
-    pub async fn send_input(
+    async fn send_user_input(
         &mut self,
-        session_id: SessionId,
+        branch_id: BranchId,
         message_id: MessageId,
         input: Input,
         in_reply_to: Option<MessageId>,
-        source: Option<ToolContext>,
-        branch: Option<BranchId>,
     ) -> Result<()> {
         input.validate()?;
-        let session = self.store.session(session_id).await?;
-        let source = if let Some(context) = source {
-            self.validate_context(&context)?;
-            self.authorize_message(&context, &session).await?;
-            Some(MessageRef {
-                session_id: context.session_id,
-                message_id: context.message_id,
-                part_id: Some(context.part_id),
-            })
-        } else {
-            None
-        };
+        let branch = self.store.branch(branch_id).await?;
+        let session = self.store.session(branch.session_id).await?;
         let reply_to = if let Some(id) = in_reply_to {
             Some(self.store.message(id).await?.reference(None))
         } else {
@@ -1115,11 +1425,11 @@ impl Runtime {
             Err(AshError::App(AppError::NotFound)) => None,
             Err(error) => return Err(error),
         } {
-            return if existing.session_id == session_id
-                && branch.is_none_or(|b| existing.branch_id == b)
+            return if existing.session_id == session.id
+                && existing.branch_id == branch_id
                 && existing.role() == Role::User
                 && existing.input_content() == input
-                && existing.source == source
+                && existing.origin() == Some(&ash_core::InputOrigin::User)
                 && existing.reply_to == reply_to
             {
                 Ok(())
@@ -1127,7 +1437,7 @@ impl Runtime {
                 Err(AppError::Conflict.into())
             };
         }
-        if branch.is_some_and(|b| b != session.selected_branch_id) {
+        if branch_id != session.selected_branch_id {
             return Err(AppError::Conflict.into());
         }
         if self.is_stopping(&session) {
@@ -1139,14 +1449,20 @@ impl Runtime {
                 session.selected_branch_id,
                 message_id,
                 input,
-                source,
+                None,
                 reply_to,
             )
             .await?;
         if fresh {
-            self.scheduler.enable(session_id);
-            self.publish(Change::MessageUpsert { message }, Some(&session));
-            self.publish_session(session_id).await?;
+            self.scheduler.enable(session.id);
+            self.publish(
+                Change::MessageBaseline {
+                    range_id: uuid::Uuid::new_v4().to_string(),
+                    message: Arc::new(crate::MessageView::new(&message)),
+                },
+                Some(&session),
+            );
+            self.publish_session(session.id).await?;
         }
         Ok(())
     }
@@ -1182,9 +1498,8 @@ impl Runtime {
     }
     fn at_capacity(&self) -> bool {
         let waiting = self
-            .waits
+            .agent_waits
             .iter()
-            .filter(|wait| wait.kind == WaitKind::Reply)
             .map(|wait| wait.context.session_id)
             .collect::<HashSet<_>>()
             .len();
@@ -1208,13 +1523,20 @@ impl Runtime {
                 continue;
             }
             let session = self.resolve_model(session).await?;
-            let reserved = self.reservations.keys().copied().collect();
             let Some((input, message)) = self
                 .store
-                .claim(session.selected_branch_id, reserved)
+                .claim_authorized(
+                    session.selected_branch_id,
+                    self.scheduler.permission(id).ok_or(AppError::Conflict)?,
+                )
                 .await?
             else {
-                if self.store.queued_count(id).await? == 0 {
+                if !self.store.input_pending(session.selected_branch_id).await?
+                    || !self
+                        .store
+                        .active_input_pending(session.selected_branch_id)
+                        .await?
+                {
                     self.scheduler.disable(id);
                     self.publish_session(id).await?;
                     self.settle_pending = true;
@@ -1225,8 +1547,20 @@ impl Runtime {
             // fault-injection subprocess can be killed before the turn task is spawned.
             Self::pause_after_claim().await;
             self.start(session.clone(), message.clone(), None).await;
-            self.publish(Change::MessageUpsert { message: input }, Some(&session));
-            self.publish(Change::MessageUpsert { message }, Some(&session));
+            self.publish(
+                Change::MessageBaseline {
+                    range_id: uuid::Uuid::new_v4().to_string(),
+                    message: Arc::new(crate::MessageView::new(&input)),
+                },
+                Some(&session),
+            );
+            self.publish(
+                Change::MessageBaseline {
+                    range_id: uuid::Uuid::new_v4().to_string(),
+                    message: Arc::new(crate::MessageView::new(&message)),
+                },
+                Some(&session),
+            );
             self.publish(
                 Change::Branch {
                     branch: self.store.branch(session.selected_branch_id).await?,
@@ -1283,7 +1617,7 @@ impl Runtime {
                             session_id: running.session_id,
                             kind: running.kind(),
                             committer,
-                            events: Events::new(running.id, route, events),
+                            events: Events::new(running.id, route, events).with_inbox(),
                             cancellation: cancel,
                             limits,
                         },
@@ -1312,23 +1646,127 @@ impl Runtime {
         });
         self.active.insert(
             session.id,
-            Active {
+            ActiveExecution {
                 live_usage: message.usage(),
-                message,
-                temporary_parts: Vec::new(),
+                message: message.as_ref().clone(),
+                temporary_parts: crate::active_parts::ActiveParts::default(),
                 session,
                 cancellation,
                 task_id: handle.id(),
                 compact_reply,
+                reservations: HashMap::new(),
+                receiving: Receiving::Open,
+                staged: None,
+                public_bytes: 1024,
             },
         );
     }
+    async fn receive_inputs(
+        &mut self,
+        message_id: MessageId,
+        boundary: engine::InputBoundary,
+    ) -> Result<Option<engine::InputBatch>> {
+        let active = self
+            .active
+            .values()
+            .find(|a| a.message.id == message_id)
+            .ok_or(AppError::Conflict)?;
+        if active.receiving != Receiving::Open
+            || active.cancellation.is_cancelled()
+            || self.is_stopping(&active.session)
+            || !active.reservations.is_empty()
+        {
+            return Err(AppError::Conflict.into());
+        }
+        let session_id = active.session.id;
+        let messages = self.store.inbox(active.message.branch_id).await?;
+        let active = self.active.get_mut(&session_id).ok_or(AppError::Conflict)?;
+        if messages.is_empty() {
+            if boundary == engine::InputBoundary::Finish {
+                self.scheduler.disable(session_id);
+                active.receiving = Receiving::Closing;
+            }
+            return Ok(None);
+        }
+        let part_id = PartId::new();
+        let inputs = messages
+            .into_iter()
+            .map(|message| {
+                let input = engine::InboxInput {
+                    id: message.id,
+                    content: Arc::new(message.model_input()),
+                };
+                active.reservations.insert(
+                    message.id,
+                    Reservation {
+                        part_id,
+                        input: message,
+                    },
+                );
+                input
+            })
+            .collect();
+        Ok(Some(engine::InputBatch { part_id, inputs }))
+    }
     async fn engine_event(&mut self, event: EngineEvent) -> Result<()> {
+        let observed = |id: MessageId| {
+            self.watchers
+                .values()
+                .any(|watcher| watcher.active.contains(&id))
+        };
+        let message_id = match &event {
+            EngineEvent::Commit(request) => request.message_id,
+            EngineEvent::Inbox { message_id, .. }
+            | EngineEvent::Stage { message_id, .. }
+            | EngineEvent::Inspect { message_id, .. }
+            | EngineEvent::Change { message_id, .. }
+            | EngineEvent::Tool { message_id, .. } => *message_id,
+        };
+        let observed = observed(message_id);
         let changed_session = match event {
-            EngineEvent::Commit(request) => return self.commit(request).await,
-            EngineEvent::Tail {
+            EngineEvent::Inbox {
                 message_id,
-                parts,
+                boundary,
+                reply,
+            } => {
+                let result = self.receive_inputs(message_id, boundary).await;
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            EngineEvent::Commit(request) => return self.commit(request).await,
+            EngineEvent::Stage { message_id, parts } => {
+                let active = self
+                    .active
+                    .values_mut()
+                    .find(|active| active.message.id == message_id)
+                    .ok_or(AppError::Conflict)?;
+                if parts.iter().any(|part| {
+                    active
+                        .message
+                        .parts
+                        .iter()
+                        .any(|confirmed| confirmed.id == part.id)
+                }) {
+                    return Err(AppError::Conflict.into());
+                }
+                active.temporary_parts.stage(&parts, observed)?;
+                active.staged = Some(parts);
+                self.dirty_messages.insert(message_id);
+                None
+            }
+            EngineEvent::Inspect { message_id, reply } => {
+                let result = self
+                    .active
+                    .values()
+                    .find(|active| active.message.id == message_id)
+                    .map(|active| active.temporary_parts.parts.clone())
+                    .ok_or_else(|| AppError::NotFound.into());
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            EngineEvent::Change {
+                message_id,
+                changes,
                 usage,
             } => {
                 let Some(active) = self
@@ -1338,7 +1776,13 @@ impl Runtime {
                 else {
                     return Ok(());
                 };
-                let changed = active.update_tail(parts, usage);
+                let old = active.current_step();
+                for change in changes {
+                    active.temporary_parts.apply(change, observed)?;
+                }
+                active.live_usage = usage;
+                let current = active.current_step();
+                let changed = activity_changed(old.as_ref(), current.as_ref());
                 self.dirty_messages.insert(message_id);
                 changed.then_some(active.session.id)
             }
@@ -1350,12 +1794,43 @@ impl Runtime {
                 else {
                     return Ok(());
                 };
-                let changed = active.update_tool(*part);
+                let old = active.current_step();
+                active.temporary_parts.put(*part, observed)?;
+                let current = active.current_step();
+                let changed = activity_changed(old.as_ref(), current.as_ref());
                 self.dirty_messages.insert(message_id);
                 changed.then_some(active.session.id)
             }
         };
-        self.schedule_update();
+        if let Some(active) = self
+            .active
+            .values()
+            .find(|active| active.message.id == message_id)
+        {
+            if active
+                .public_bytes
+                .saturating_add(active.temporary_parts.bytes)
+                > crate::MESSAGE_BYTES
+            {
+                self.watchers.retain(|_, watcher| {
+                    if watcher.active.contains(&message_id) {
+                        watcher.close(AppError::MessageTooLarge { message_id });
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        if self
+            .active
+            .values()
+            .any(|active| active.temporary_parts.pending_bytes >= 64 * 1024)
+        {
+            self.flush_messages();
+        } else {
+            self.schedule_update();
+        }
         if let Some(id) = changed_session {
             self.publish_session(id).await?;
         }
@@ -1372,44 +1847,109 @@ impl Runtime {
             let _ = request.reply.send(Err(AppError::Conflict.into()));
             return Ok(());
         };
-        let part_ids: HashSet<_> = request.parts.iter().map(|p| p.id).collect();
-        let consumed = self
-            .reservations
-            .values()
-            .filter(|r| r.owner == request.message_id && part_ids.contains(&r.part_id))
-            .map(|r| (r.input.id, r.part_id))
+        let part_ids: HashSet<_> = request.part_ids.iter().copied().collect();
+        let parts = self
+            .active
+            .get_mut(&session.id)
+            .and_then(|active| active.staged.take());
+        let Some(parts) = parts else {
+            let _ = request.reply.send(Err(AppError::Conflict.into()));
+            return Ok(());
+        };
+        let valid = part_ids.len() == request.part_ids.len()
+            && parts
+                .iter()
+                .map(|part| part.id)
+                .eq(request.part_ids.iter().copied())
+            && self
+                .active
+                .get(&session.id)
+                .is_some_and(|active| request.usage.covers(active.live_usage));
+        if !valid {
+            let _ = request.reply.send(Err(AppError::Conflict.into()));
+            return Ok(());
+        }
+        let consumed = parts
+            .iter()
+            .flat_map(|part| match &part.body {
+                PartBody::Received { input_ids } => input_ids
+                    .iter()
+                    .map(|id| (*id, part.id))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
             .collect::<Vec<_>>();
+        if (!consumed.is_empty() && consumed.len() != self.active[&session.id].reservations.len())
+            || consumed.iter().any(|(id, part)| {
+                self.active[&session.id]
+                    .reservations
+                    .get(id)
+                    .is_none_or(|r| r.part_id != *part)
+            })
+        {
+            let _ = request.reply.send(Err(AppError::Conflict.into()));
+            return Ok(());
+        }
+        let mut candidate = self.active[&session.id].message.clone();
+        if let Err(error) = candidate.confirm(parts.as_ref().to_vec(), request.usage) {
+            let _ = request.reply.send(Err(error));
+            return Ok(());
+        }
+        let mut received_inputs = Vec::new();
+        for (id, part) in &consumed {
+            let mut input = self.active[&session.id].reservations[id]
+                .input
+                .as_ref()
+                .clone();
+            if let Err(error) = input.consume(candidate.reference(Some(*part))) {
+                let _ = request.reply.send(Err(error));
+                return Ok(());
+            }
+            received_inputs.push(input);
+        }
+        self.flush_messages();
         match self
             .store
-            .confirm(
-                request.message_id,
-                request.parts,
-                request.usage,
-                consumed.clone(),
-            )
+            .confirm(request.message_id, parts, request.usage, consumed.clone())
             .await
         {
-            Ok(message) => {
-                self.reservations
-                    .retain(|_, r| r.owner != request.message_id || !part_ids.contains(&r.part_id));
+            Ok(parts) => {
                 if let Some(active) = self.active.get_mut(&session.id) {
-                    active.message = message.clone();
-                    active.temporary_parts.clear();
-                    active.live_usage = message.usage();
+                    active
+                        .reservations
+                        .retain(|_, reservation| !part_ids.contains(&reservation.part_id));
+                    active.message = candidate;
+                    active.public_bytes = active
+                        .public_bytes
+                        .saturating_add(active.temporary_parts.bytes);
+                    active.temporary_parts.discard_confirmed();
+                    active.live_usage = request.usage;
                 }
-                self.dirty_messages.remove(&request.message_id);
+                let visible = parts
+                    .iter()
+                    .filter(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                    .map(|part| part.id)
+                    .collect();
                 self.publish(
-                    Change::MessageUpsert {
-                        message: message.clone(),
+                    Change::MessageUpdate {
+                        update: crate::MessageUpdate {
+                            session_id: session.id,
+                            message_id: request.message_id,
+                            state: self
+                                .active
+                                .get(&session.id)
+                                .map(|active| active.message.state.clone()),
+                            changes: None,
+                            operations: vec![crate::PartOperation::Confirm { part_ids: visible }],
+                        },
                     },
                     Some(&session),
                 );
-                for (id, _) in consumed {
-                    let input = self.store.message(id).await?;
-                    self.publish(Change::MessageUpsert { message: input }, Some(&session));
+                for input in received_inputs {
+                    self.publish_metadata(&input, &session);
                 }
+                let _ = request.reply.send(Ok(parts));
                 self.publish_session(session.id).await?;
-                let _ = request.reply.send(Ok(message));
                 self.scheduler.wake();
             }
             Err(error) => {
@@ -1434,7 +1974,7 @@ impl Runtime {
                 (
                     error.id(),
                     CompletedExecution {
-                        outcome: engine::Outcome {
+                        outcome: engine::ExecutionOutcome {
                             message_id: active.message.id,
                             result: MessageResult::Failed(format!(
                                 "execution task failed: {error}"
@@ -1447,29 +1987,46 @@ impl Runtime {
             }
         };
         let CompletedExecution { outcome, changes } = completed;
+        let queued = self.event_receiver.len();
+        for _ in 0..queued {
+            if let Ok(event) = self.event_receiver.try_recv() {
+                self.engine_event(event).await?;
+            }
+        }
+        self.flush_messages();
         let id = self
             .active
             .iter()
             .find(|(_, a)| a.task_id == task_id && a.message.id == outcome.message_id)
             .map(|(id, _)| *id)
             .ok_or(AppError::Conflict)?;
-        let active = self.active.remove(&id).ok_or(AppError::Conflict)?;
-        let message = self
+        let mut active = self.active.remove(&id).ok_or(AppError::Conflict)?;
+        let (message, notification) = self
             .store
-            .finish(outcome.message_id, outcome.result, outcome.usage, changes)
+            .finish_execution(outcome.message_id, outcome.result, outcome.usage, changes)
             .await?;
         if message.result().is_some_and(MessageResult::pauses_queue) {
             self.scheduler.pause(id);
         }
-        self.reservations.retain(|_, r| r.owner != message.id);
         self.dirty_messages.remove(&message.id);
+        active.temporary_parts.clear(true);
         self.publish(
-            Change::MessageUpsert {
-                message: message.clone(),
+            Change::MessageUpdate {
+                update: crate::MessageUpdate {
+                    session_id: id,
+                    message_id: message.id,
+                    state: Some(message.state.clone()),
+                    changes: message.changes.clone(),
+                    operations: active.temporary_parts.drain(),
+                },
             },
             Some(&active.session),
         );
         self.publish_session(id).await?;
+        if let Some(input) = notification {
+            let parent = self.store.session(input.session_id).await?;
+            self.publish_agent_input(&parent, input, true).await?;
+        }
         if let Some(reply) = active.compact_reply {
             let result = match message.result() {
                 Some(MessageResult::Failed(error)) => Err(AshError::Config(error.clone())),
@@ -1486,11 +2043,18 @@ impl Runtime {
             self.next_message_update = Some(Instant::now() + Duration::from_millis(50));
         }
     }
-    fn active_view(active: &Active) -> Arc<Message> {
-        if active.temporary_parts.is_empty() && active.live_usage == active.message.usage() {
-            return active.message.clone();
+    fn active_view(active: &ActiveExecution) -> Result<Arc<crate::MessageView>> {
+        if active
+            .public_bytes
+            .saturating_add(active.temporary_parts.bytes)
+            > crate::MESSAGE_BYTES
+        {
+            return Err(AppError::MessageTooLarge {
+                message_id: active.message.id,
+            }
+            .into());
         }
-        let mut message = (*active.message).clone();
+        let mut message = crate::MessageView::new(&active.message);
         match &mut message.state {
             MessageState::Assistant {
                 execution: MessageExecution::Running { usage, .. },
@@ -1500,23 +2064,83 @@ impl Runtime {
             } => *usage = active.live_usage,
             _ => {}
         }
-        message.parts.extend(active.temporary_parts.iter().cloned());
-        Arc::new(message)
+        message.parts.extend(
+            active
+                .temporary_parts
+                .parts
+                .iter()
+                .filter_map(|part| active.temporary_parts.view(part)),
+        );
+        Ok(Arc::new(message))
     }
     fn flush_messages(&mut self) {
         self.next_message_update = None;
         for id in std::mem::take(&mut self.dirty_messages) {
-            if let Some((message, session)) = self
+            if let Some((update, session)) = self
                 .active
-                .values()
+                .values_mut()
                 .find(|a| a.message.id == id)
-                .map(|active| (Self::active_view(active), active.session.clone()))
+                .map(|active| {
+                    let mut state = active.message.state.clone();
+                    match &mut state {
+                        MessageState::Assistant {
+                            execution: MessageExecution::Running { usage, .. },
+                        }
+                        | MessageState::Compaction {
+                            execution: MessageExecution::Running { usage, .. },
+                        } => *usage = active.live_usage,
+                        _ => {}
+                    }
+                    (
+                        crate::MessageUpdate {
+                            session_id: active.session.id,
+                            message_id: id,
+                            state: Some(state),
+                            changes: None,
+                            operations: active.temporary_parts.drain(),
+                        },
+                        active.session.clone(),
+                    )
+                })
             {
-                self.publish(Change::MessageUpsert { message }, Some(&session));
+                self.publish(Change::MessageUpdate { update }, Some(&session));
             }
         }
     }
     pub fn publish(&mut self, change: Change, session: Option<&Session>) {
+        if let Change::MessageBaseline { message, .. } = &change {
+            if message.delivery().is_some() {
+                self.publish(
+                    Change::QueueChanged {
+                        session_id: message.session_id,
+                    },
+                    session,
+                );
+            }
+            if let (Some(source), Some(delivery)) = (message.source(), message.delivery()) {
+                let text = message
+                    .parts
+                    .iter()
+                    .find_map(|part| match &part.body {
+                        crate::PartContent::Text { text } => Some(text.chars().take(160).collect()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                self.publish(
+                    Change::Communication {
+                        preview: crate::CommunicationPreview {
+                            id: message.id,
+                            session_id: message.session_id,
+                            source: source.clone(),
+                            delivery: delivery.clone(),
+                            created_at: message.created_at.clone(),
+                            text,
+                        },
+                    },
+                    session,
+                );
+            }
+        }
         let change = Arc::new(change);
         self.watchers.retain(|_, watcher| {
             if watcher.sender.is_closed() {
@@ -1528,14 +2152,87 @@ impl Runtime {
                 session.map(|s| s.id),
                 session.map(|s| s.root_id),
             );
+            if let Change::MessageBaseline { range_id, message } = change.as_ref() {
+                if registrations.iter().any(|registration| {
+                    watcher
+                        .ranges
+                        .get(registration)
+                        .is_some_and(|ranges| ranges.len() >= 128 && !ranges.contains_key(range_id))
+                }) {
+                    watcher.close(AppError::Overloaded);
+                    return false;
+                }
+                if !registrations.is_empty() && message.is_running() {
+                    watcher.active.insert(message.id);
+                }
+                for registration in &registrations {
+                    watcher
+                        .ranges
+                        .entry(*registration)
+                        .or_default()
+                        .insert(range_id.clone(), HashSet::from([message.id]));
+                }
+            }
+            if let Change::MessageUpdate { update } = change.as_ref() {
+                if update.state.as_ref().is_some_and(|state| {
+                    matches!(
+                        state,
+                        MessageState::Assistant {
+                            execution: MessageExecution::Finished { .. }
+                        } | MessageState::Compaction {
+                            execution: MessageExecution::Finished { .. }
+                        }
+                    )
+                }) {
+                    watcher.active.remove(&update.message_id);
+                }
+            }
             registrations.is_empty()
                 || watcher
                     .send(Observed::Change {
                         registrations,
                         change: change.clone(),
+                        budget: None,
                     })
                     .is_ok()
         });
+    }
+    fn publish_metadata(&mut self, message: &Message, session: &Session) {
+        self.publish(
+            Change::MessageUpdate {
+                update: crate::MessageUpdate {
+                    session_id: message.session_id,
+                    message_id: message.id,
+                    state: Some(message.state.clone()),
+                    changes: message.changes.clone(),
+                    operations: Vec::new(),
+                },
+            },
+            Some(session),
+        );
+        if let (Some(source), Some(delivery)) = (message.source(), message.delivery()) {
+            let text = message
+                .parts
+                .iter()
+                .find_map(|part| match &part.body {
+                    PartBody::Text { text } => Some(text.chars().take(160).collect()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            self.publish(
+                Change::Communication {
+                    preview: crate::CommunicationPreview {
+                        id: message.id,
+                        session_id: message.session_id,
+                        source: source.clone(),
+                        delivery: delivery.clone(),
+                        created_at: message.created_at.clone(),
+                        text,
+                    },
+                },
+                Some(session),
+            );
+        }
     }
     pub async fn publish_session(&mut self, id: SessionId) -> Result<()> {
         let view = self.view(id).await?;
@@ -1548,35 +2245,254 @@ impl Runtime {
         );
         Ok(())
     }
-    async fn subscribe(&mut self, observer: u64, registration: u64, scope: Scope) -> Result<()> {
+    async fn subscribe(
+        &mut self,
+        observer: u64,
+        registration: u64,
+        scope: Scope,
+        history_limit: crate::HistoryLimit,
+    ) -> Result<()> {
         let watcher = self.watchers.get(&observer).ok_or(AppError::NotFound)?;
         if watcher.scopes.contains_key(&registration) {
             return Err(AppError::Overloaded.into());
         }
-        let snapshot = self.snapshot(scope.clone()).await?;
+        self.flush_messages();
+        let snapshot = self
+            .snapshot_with_limit(scope.clone(), history_limit)
+            .await?;
         let watcher = self.watchers.get_mut(&observer).ok_or(AppError::NotFound)?;
         let root = snapshot
             .sessions
             .iter()
             .find(|v| matches!(&scope, Scope::Session {session_id} if *session_id==v.session.id))
             .map(|v| v.session.root_id);
-        watcher.scopes.insert(registration, (scope, root));
+        watcher
+            .scopes
+            .insert(registration, (scope, root, history_limit));
+        let mut ranges = BTreeMap::new();
+        if let Some(range) = &snapshot.history {
+            ranges.insert(
+                range.range_id.clone(),
+                range.message_ids.iter().copied().collect(),
+            );
+        }
+        let extra = snapshot
+            .messages
+            .iter()
+            .filter(|message| {
+                snapshot
+                    .history
+                    .as_ref()
+                    .is_none_or(|range| !range.message_ids.contains(&message.id))
+            })
+            .map(|message| message.id)
+            .collect();
+        if let Some(range_id) = &snapshot.queue_range_id {
+            ranges.insert(range_id.clone(), extra);
+        }
+        watcher.ranges.insert(registration, ranges);
+        watcher.active.extend(
+            snapshot
+                .messages
+                .iter()
+                .filter(|message| message.is_running())
+                .map(|message| message.id),
+        );
         if let Err(error) = watcher.send(Observed::Snapshot {
             registration,
             snapshot,
+            budget: None,
         }) {
             self.watchers.remove(&observer);
             return Err(error);
         }
         Ok(())
     }
+    fn prune_observer(&mut self, observer: u64) {
+        if let Some(watcher) = self.watchers.get_mut(&observer) {
+            watcher.active.retain(|id| watcher.ranges.values().any(|ranges| ranges.values().any(|ids| ids.contains(id))) || self.active.values().any(|active| active.message.id == *id && watcher.scopes.values().any(|(scope, _, _)| matches!(scope, Scope::Session { session_id } if *session_id == active.session.id))));
+        }
+    }
+    fn queue_read(&mut self, read: PendingRead) -> Result<()> {
+        if read.request_id.is_empty() || read.request_id.len() > 128 {
+            return Err(AppError::Conflict.into());
+        }
+        let scope = self
+            .watchers
+            .get(&read.observer)
+            .and_then(|watcher| watcher.scopes.get(&read.registration))
+            .ok_or(AppError::NotFound)?;
+        if !matches!(scope.0, Scope::Session { .. }) {
+            return Err(AppError::Forbidden.into());
+        }
+        if self.reads.len() >= 64 {
+            return Err(AppError::Overloaded.into());
+        }
+        if self.reads.iter().any(|old| {
+            old.observer == read.observer
+                && old.registration == read.registration
+                && old.request_id == read.request_id
+        }) {
+            return Err(AppError::Conflict.into());
+        }
+        self.reads.push_back(read);
+        Ok(())
+    }
+    async fn read(
+        &mut self,
+        observer: u64,
+        registration: u64,
+        request_id: String,
+        request: crate::ReadRequest,
+    ) -> Result<()> {
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(AppError::Conflict.into());
+        }
+        let watcher = self.watchers.get(&observer).ok_or(AppError::NotFound)?;
+        let (scope, root, _) = watcher
+            .scopes
+            .get(&registration)
+            .ok_or(AppError::NotFound)?;
+        let Scope::Session { session_id } = scope else {
+            return Err(AppError::Forbidden.into());
+        };
+        let session = *session_id;
+        let root = root.ok_or(AppError::NotFound)?;
+        if watcher
+            .ranges
+            .get(&registration)
+            .is_some_and(|ranges| ranges.len() >= 128)
+        {
+            return Err(AppError::Overloaded.into());
+        }
+        self.flush_messages();
+        let result = match request {
+            crate::ReadRequest::History {
+                branch_id,
+                position,
+                limit,
+            } => self
+                .store
+                .history_page(session, branch_id, position, limit)
+                .await
+                .and_then(|mut page| {
+                    for message in &mut page.messages {
+                        if let Some(active) = self
+                            .active
+                            .get(&session)
+                            .filter(|active| active.message.id == message.id)
+                        {
+                            *message = Self::active_view(active)?;
+                        }
+                    }
+                    Ok(crate::ReadPage::History {
+                        range: page.range(),
+                        messages: page.messages,
+                    })
+                }),
+            crate::ReadRequest::Queue { branch_id, after } => self
+                .store
+                .queue_page(session, branch_id, after)
+                .await
+                .map(|page| crate::ReadPage::Queue {
+                    range_id: uuid::Uuid::new_v4().to_string(),
+                    page,
+                }),
+            crate::ReadRequest::Communications { before } => self
+                .store
+                .communication_page(root, before)
+                .await
+                .map(|page| crate::ReadPage::Communications { page }),
+            crate::ReadRequest::Message {
+                session_id,
+                message_id,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => {
+                    let result = if let Some(active) = self
+                        .active
+                        .get(&session_id)
+                        .filter(|active| active.message.id == message_id)
+                    {
+                        Self::active_view(active)
+                    } else {
+                        self.store.public_message(session_id, message_id).await
+                    };
+                    result.map(|message| crate::ReadPage::Message {
+                        range_id: uuid::Uuid::new_v4().to_string(),
+                        message,
+                    })
+                }
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
+        };
+        let page = result.unwrap_or_else(|error| crate::ReadPage::Error {
+            error: crate::ReadError {
+                kind: match &error {
+                    AshError::App(kind) => *kind,
+                    _ => AppError::StorageUnavailable,
+                },
+                message: error.to_string(),
+            },
+        });
+        let (range_id, ids) = match &page {
+            crate::ReadPage::History { range, messages } => (
+                Some(range.range_id.clone()),
+                messages.iter().map(|message| message.id).collect(),
+            ),
+            crate::ReadPage::Queue { range_id, page } => (
+                Some(range_id.clone()),
+                page.messages.iter().map(|message| message.id).collect(),
+            ),
+            crate::ReadPage::Message { range_id, message } => {
+                (Some(range_id.clone()), HashSet::from([message.id]))
+            }
+            _ => (None, HashSet::new()),
+        };
+        let active_ids = ids
+            .iter()
+            .filter(|id| self.active.values().any(|active| active.message.id == **id))
+            .copied()
+            .collect::<Vec<_>>();
+        let watcher = self.watchers.get_mut(&observer).ok_or(AppError::NotFound)?;
+        watcher.send(Observed::Page {
+            registration,
+            request_id,
+            page,
+            budget: None,
+        })?;
+        watcher.active.extend(active_ids);
+        if let Some(range_id) = range_id {
+            watcher
+                .ranges
+                .entry(registration)
+                .or_default()
+                .insert(range_id, ids);
+        }
+        Ok(())
+    }
     async fn snapshot(&self, scope: Scope) -> Result<Snapshot> {
+        self.snapshot_with_limit(scope, crate::HistoryLimit::default())
+            .await
+    }
+    async fn snapshot_with_limit(
+        &self,
+        scope: Scope,
+        history_limit: crate::HistoryLimit,
+    ) -> Result<Snapshot> {
         let mut snapshot = Snapshot {
             scope: scope.clone(),
             projects: Vec::new(),
             sessions: Vec::new(),
             branches: Vec::new(),
             messages: Vec::new(),
+            history: None,
+            queue_next: None,
+            queue_range_id: None,
+            communications: crate::CommunicationPage {
+                entries: Vec::new(),
+                before: None,
+            },
         };
         match scope {
             Scope::Projects => snapshot.projects = self.store.projects().await?,
@@ -1590,25 +2506,42 @@ impl Runtime {
                 let session = self.store.session(session_id).await?;
                 snapshot.sessions = self.views(None, Some(session.root_id)).await?;
                 snapshot.branches = self.store.branches(session_id).await?;
-                snapshot.messages = self.store.history(session.selected_branch_id).await?;
-                snapshot
-                    .messages
-                    .extend(self.store.pending(session.selected_branch_id).await?);
-                let ids: HashSet<_> = snapshot.messages.iter().map(|m| m.id).collect();
-                snapshot.messages.extend(
-                    self.store
-                        .communications(session.root_id)
-                        .await?
-                        .into_iter()
-                        .filter(|m| !ids.contains(&m.id)),
-                );
+                let page = self
+                    .store
+                    .history_page(
+                        session_id,
+                        session.selected_branch_id,
+                        crate::HistoryPosition::Latest,
+                        history_limit,
+                    )
+                    .await?;
+                snapshot.history = Some(page.range());
+                snapshot.messages = page.messages;
+                let queue = self
+                    .store
+                    .queue_page(session_id, session.selected_branch_id, None)
+                    .await?;
+                snapshot.queue_next = queue.next;
+                snapshot.queue_range_id = Some(uuid::Uuid::new_v4().to_string());
+                snapshot.messages.extend(queue.messages);
+                snapshot.communications =
+                    self.store.communication_page(session.root_id, None).await?;
                 for message in &mut snapshot.messages {
                     if let Some(active) = self
                         .active
                         .get(&message.session_id)
                         .filter(|a| a.message.id == message.id)
                     {
-                        *message = Self::active_view(active);
+                        *message = Self::active_view(active)?;
+                    }
+                }
+                if let Some(active) = self.active.get(&session_id) {
+                    if !snapshot
+                        .messages
+                        .iter()
+                        .any(|message| message.id == active.message.id)
+                    {
+                        snapshot.messages.push(Self::active_view(active)?);
                     }
                 }
             }
@@ -1616,14 +2549,23 @@ impl Runtime {
         Ok(snapshot)
     }
     async fn withdraw(&mut self, session_id: SessionId, message_id: MessageId) -> Result<()> {
-        if self.reservations.contains_key(&message_id)
+        if self
+            .active
+            .values()
+            .any(|active| active.reservations.contains_key(&message_id))
             || self.branch_pending.contains_key(&session_id)
         {
             return Err(AppError::Busy.into());
         }
         let message = self.store.withdraw(session_id, message_id).await?;
         let session = self.store.session(session_id).await?;
-        self.publish(Change::MessageUpsert { message }, Some(&session));
+        self.publish(
+            Change::MessageBaseline {
+                range_id: uuid::Uuid::new_v4().to_string(),
+                message: Arc::new(crate::MessageView::new(&message)),
+            },
+            Some(&session),
+        );
         self.publish_session(session_id).await?;
         self.scheduler.wake();
         Ok(())
@@ -1744,13 +2686,31 @@ impl Runtime {
                 };
                 self.publish_session(session_id).await?;
                 let snapshot = self.snapshot(Scope::Session { session_id }).await?;
+                let limits = self
+                    .watchers
+                    .values()
+                    .flat_map(|watcher| watcher.scopes.values())
+                    .filter(|(scope, _, _)| *scope == snapshot.scope)
+                    .map(|(_, _, limit)| *limit)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut snapshots = BTreeMap::new();
+                for limit in limits {
+                    let page = if limit == crate::HistoryLimit::default() {
+                        snapshot.clone()
+                    } else {
+                        self.snapshot_with_limit(snapshot.scope.clone(), limit)
+                            .await?
+                    };
+                    snapshots.insert(limit, page);
+                }
                 // Existing subscriptions receive an authoritative path replacement at the same boundary.
                 for watcher in self.watchers.values() {
-                    for (registration, (scope, _)) in &watcher.scopes {
+                    for (registration, (scope, _, limit)) in &watcher.scopes {
                         if *scope == snapshot.scope {
                             let _ = watcher.send(Observed::Snapshot {
                                 registration: *registration,
-                                snapshot: snapshot.clone(),
+                                snapshot: snapshots[limit].clone(),
+                                budget: None,
                             });
                         }
                     }
@@ -1803,7 +2763,8 @@ impl Runtime {
         }
         for session in self.store.sessions(None, Some(root_id)).await? {
             if self.store.queued_count(session.id).await? > 0 {
-                self.scheduler.enable(session.id);
+                self.scheduler
+                    .authorize(session.id, storage::StartPermission::Resume);
                 self.publish_session(session.id).await?;
             }
         }
@@ -1838,8 +2799,9 @@ impl Runtime {
         match result {
             Ok((session, message, branch)) => {
                 self.publish(
-                    Change::MessageUpsert {
-                        message: message.clone(),
+                    Change::MessageBaseline {
+                        range_id: uuid::Uuid::new_v4().to_string(),
+                        message: Arc::new(crate::MessageView::new(&message)),
                     },
                     Some(&session),
                 );
@@ -1859,13 +2821,7 @@ impl Runtime {
         model: String,
         expected: u64,
     ) -> Result<()> {
-        if self.active.contains_key(&session_id)
-            || self.branch_pending.contains_key(&session_id)
-            || self
-                .reservations
-                .values()
-                .any(|r| r.input.session_id == session_id)
-        {
+        if self.active.contains_key(&session_id) || self.branch_pending.contains_key(&session_id) {
             return Err(AppError::Busy.into());
         }
         self.models
@@ -2003,8 +2959,7 @@ impl Runtime {
                 }
             }
         }
-        self.settle_waits().await;
-        self.publish_request_notifications().await?;
+        self.settle_agent_waits().await;
         let drains = std::mem::take(&mut self.drains);
         for (root, reply) in drains {
             if reply.is_closed() {
@@ -2038,7 +2993,7 @@ impl Runtime {
         for (_, pending) in self.branch_pending.drain() {
             let _ = pending.reply.send(Err(AppError::StorageUnavailable.into()));
         }
-        for wait in self.waits.drain(..) {
+        for wait in self.agent_waits.drain(..) {
             let _ = wait.reply.send(Err(AshError::Cancelled));
         }
     }
@@ -2049,9 +3004,401 @@ mod step_tests {
     use super::*;
     use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
 
+    async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let root = crate::tests::store_root(&store, dir.path()).await;
+        let session = store.session(root).await.unwrap();
+        let mut child = session.clone();
+        child.id = SessionId::new();
+        child.parent_id = Some(root);
+        child.selected_branch_id = BranchId::new();
+        store.create_session(child.clone()).await.unwrap();
+        store
+            .send(
+                session.selected_branch_id,
+                MessageId::new(),
+                "start".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (_, execution) = store
+            .claim(session.selected_branch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .send(
+                child.selected_branch_id,
+                MessageId::new(),
+                "child work".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (sender, _) = mpsc::channel(1);
+        let resources = Arc::new(Resources::new(
+            Arc::new(AppConfig {
+                data_dir: dir.path().into(),
+                ..Default::default()
+            }),
+            sender.downgrade(),
+            Arc::new(Semaphore::new(1024)),
+        ));
+        let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"p":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap());
+        let mut runtime = Runtime::new(store, resources, "p/m".into(), models);
+        let task = runtime.tasks.spawn(std::future::pending());
+        let cancellation = CancellationToken::new();
+        let context = ToolContext {
+            session_id: root,
+            message_id: execution.id,
+            part_id: PartId::new(),
+            cancellation: cancellation.clone(),
+            deadline: None,
+        };
+        runtime.active.insert(
+            root,
+            ActiveExecution {
+                message: execution.as_ref().clone(),
+                temporary_parts: Default::default(),
+                live_usage: Usage::default(),
+                session,
+                cancellation,
+                task_id: task.id(),
+                compact_reply: None,
+                reservations: Default::default(),
+                receiving: Receiving::Open,
+                staged: None,
+                public_bytes: 1024,
+            },
+        );
+        runtime.scheduler.enable(root);
+        runtime.scheduler.enable(child.id);
+        (dir, runtime, context, child)
+    }
+    async fn register_wait(
+        runtime: &mut Runtime,
+        context: ToolContext,
+        target: SessionId,
+    ) -> oneshot::Receiver<Result<ToolOutput>> {
+        let (reply, receiver) = oneshot::channel();
+        runtime
+            .wait_agent(
+                context,
+                crate::waiting::WaitArgs {
+                    agent_ids: Some(vec![target]),
+                    timeout: Some(1),
+                },
+                reply,
+            )
+            .await;
+        receiver
+    }
+    fn wait_reason(output: ToolOutput) -> String {
+        let value: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("messages"));
+        value["reason"].as_str().unwrap().to_owned()
+    }
+    #[tokio::test]
+    async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let active = runtime.active.get_mut(&context.session_id).unwrap();
+        let text = Part::text("latest answer");
+        let receipt = Part::new(PartBody::Received {
+            input_ids: vec![MessageId::new()],
+        });
+        active
+            .message
+            .confirm(vec![text.clone(), receipt.clone()], Usage::default())
+            .unwrap();
+        assert_eq!(active.current_step().unwrap().id, text.id);
+        active.temporary_parts.put(receipt, true).unwrap();
+        active
+            .temporary_parts
+            .put(
+                Part::new(PartBody::ContextBaseline { values: vec![] }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(active.current_step().unwrap().id, text.id);
+        let later = Part::text("later temporary output");
+        active.temporary_parts.put(later.clone(), true).unwrap();
+        assert_eq!(active.current_step().unwrap().id, later.id);
+        active.temporary_parts.clear(true);
+        assert_eq!(active.current_step().unwrap().id, text.id);
+    }
+    #[tokio::test]
+    async fn one_local_input_releases_all_waits_and_late_waits_without_consuming_it() {
+        let (_dir, mut runtime, context, child) = inbox_fixture().await;
+        let first = register_wait(&mut runtime, context.clone(), child.id).await;
+        let mut other = child.clone();
+        other.id = SessionId::new();
+        other.selected_branch_id = BranchId::new();
+        runtime.store.create_session(other.clone()).await.unwrap();
+        runtime
+            .store
+            .send(
+                other.selected_branch_id,
+                MessageId::new(),
+                "other work".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        runtime.scheduler.enable(other.id);
+        let second = register_wait(
+            &mut runtime,
+            ToolContext {
+                part_id: PartId::new(),
+                ..context.clone()
+            },
+            other.id,
+        )
+        .await;
+        assert_eq!(runtime.agent_waits.len(), 2);
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let (input, _) = runtime
+            .store
+            .send_mode(
+                branch,
+                MessageId::new(),
+                "question body".into(),
+                Some(ash_core::MessageRef {
+                    session_id: child.id,
+                    message_id: MessageId::new(),
+                    part_id: Some(PartId::new()),
+                }),
+                None,
+                ash_core::InputMode::Passive,
+            )
+            .await
+            .unwrap();
+        runtime.settle_agent_waits().await;
+        assert_eq!(
+            wait_reason(first.await.unwrap().unwrap()),
+            "input_available"
+        );
+        assert_eq!(
+            wait_reason(second.await.unwrap().unwrap()),
+            "input_available"
+        );
+        let late = register_wait(&mut runtime, context, other.id).await;
+        assert_eq!(wait_reason(late.await.unwrap().unwrap()), "input_available");
+        assert!(runtime.agent_waits.is_empty());
+        assert!(runtime.store.message(input.id).await.unwrap().is_pending());
+        runtime.store.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn wait_timeout_and_cancellation_do_not_cancel_the_target_or_keep_registrations() {
+        let (_dir, mut runtime, context, child) = inbox_fixture().await;
+        let timed = register_wait(&mut runtime, context.clone(), child.id).await;
+        runtime.agent_waits[0].deadline = Instant::now();
+        runtime.settle_agent_waits().await;
+        assert_eq!(wait_reason(timed.await.unwrap().unwrap()), "timed_out");
+        let abandoned = register_wait(&mut runtime, context.clone(), child.id).await;
+        drop(abandoned);
+        runtime.settle_agent_waits().await;
+        assert!(runtime.agent_waits.is_empty());
+        let cancelled = register_wait(&mut runtime, context.clone(), child.id).await;
+        context.cancellation.cancel();
+        runtime.settle_agent_waits().await;
+        assert!(matches!(cancelled.await.unwrap(), Err(AshError::Cancelled)));
+        assert!(runtime.agent_waits.is_empty());
+        assert_eq!(
+            runtime
+                .store
+                .pending(child.selected_branch_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(runtime.scheduler.is_enabled(&child.id));
+        runtime.store.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn finish_closes_receiving_before_later_inputs_can_join_the_execution() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        assert!(runtime
+            .receive_inputs(context.message_id, engine::InputBoundary::Finish)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!runtime.scheduler.is_enabled(&context.session_id));
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let (passive, _) = runtime
+            .store
+            .send_mode(
+                branch,
+                MessageId::new(),
+                "late notice".into(),
+                None,
+                None,
+                ash_core::InputMode::Passive,
+            )
+            .await
+            .unwrap();
+        assert!(!runtime.scheduler.is_enabled(&context.session_id));
+        runtime
+            .send_user_input(branch, MessageId::new(), "new user input".into(), None)
+            .await
+            .unwrap();
+        assert!(runtime.scheduler.is_enabled(&context.session_id));
+        assert!(runtime
+            .receive_inputs(context.message_id, engine::InputBoundary::ModelRequest)
+            .await
+            .is_err());
+        assert!(runtime
+            .store
+            .message(passive.id)
+            .await
+            .unwrap()
+            .is_pending());
+        assert_eq!(runtime.active[&context.session_id].message.parts.len(), 0);
+        runtime.store.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_it() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let id = MessageId::new();
+        runtime
+            .store
+            .send(branch, id, "later input".into(), None, None)
+            .await
+            .unwrap();
+        let second = MessageId::new();
+        runtime
+            .store
+            .send(branch, second, "another input".into(), None, None)
+            .await
+            .unwrap();
+        let batch = runtime
+            .receive_inputs(context.message_id, engine::InputBoundary::ModelRequest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            runtime.withdraw(context.session_id, id).await,
+            Err(AshError::App(AppError::Busy))
+        ));
+        let receipt = batch.part();
+        let mut partial = receipt.clone();
+        partial.body = PartBody::Received {
+            input_ids: vec![id],
+        };
+        runtime.active.get_mut(&context.session_id).unwrap().staged = Some(vec![partial].into());
+        let (reply, response) = oneshot::channel();
+        runtime
+            .commit(CommitRequest {
+                message_id: context.message_id,
+                part_ids: vec![receipt.id],
+                usage: Usage::default(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert_eq!(runtime.active[&context.session_id].reservations.len(), 2);
+        assert!(runtime.store.message(id).await.unwrap().is_pending());
+        assert!(runtime.store.message(second).await.unwrap().is_pending());
+        runtime.active.get_mut(&context.session_id).unwrap().staged =
+            Some(vec![receipt.clone()].into());
+        let (reply, response) = oneshot::channel();
+        runtime
+            .commit(CommitRequest {
+                message_id: context.message_id,
+                part_ids: vec![receipt.id],
+                usage: Usage::default(),
+                reply,
+            })
+            .await
+            .unwrap();
+        response.await.unwrap().unwrap();
+        assert!(runtime.active[&context.session_id].reservations.is_empty());
+        assert!(
+            matches!(runtime.store.message(id).await.unwrap().delivery(), Some(ash_core::Delivery::Consumed { by }) if by.part_id == Some(receipt.id))
+        );
+        runtime.store.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn cancelling_a_queued_read_publishes_one_error_and_never_registers_its_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let config = Arc::new(AppConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        });
+        let (sender, _) = mpsc::channel(1);
+        let resources = Arc::new(Resources::new(
+            config,
+            sender.downgrade(),
+            Arc::new(Semaphore::new(1024)),
+        ));
+        let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"fixture":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap());
+        let mut runtime = Runtime::new(store, resources, String::new(), models);
+        let (mut watcher, mut receiver, _) = Watcher::new();
+        watcher.scopes.insert(
+            7,
+            (
+                Scope::Session {
+                    session_id: SessionId::new(),
+                },
+                None,
+                crate::HistoryLimit::default(),
+            ),
+        );
+        runtime.watchers.insert(1, watcher);
+        runtime
+            .queue_read(PendingRead {
+                observer: 1,
+                registration: 7,
+                request_id: "cancelled".into(),
+                request: crate::ReadRequest::Communications { before: None },
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let (reply, result) = oneshot::channel();
+            runtime
+                .handle(Command::CancelRead {
+                    observer: 1,
+                    registration: 7,
+                    request_id: "cancelled".into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            result.await.unwrap().unwrap();
+        }
+        assert!(runtime.reads.is_empty());
+        assert!(runtime.watchers[&1].ranges.is_empty());
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Observed::Page {
+                page: crate::ReadPage::Error {
+                    error: crate::ReadError {
+                        kind: AppError::ReadCancelled,
+                        ..
+                    }
+                },
+                ..
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+        runtime.store.close().await.unwrap();
+    }
+
     #[test]
     fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
         let mut part = Part::new(PartBody::Tool {
+            preview: Default::default(),
             call_id: ToolCallId::new(),
             name: "wait_agent".into(),
             progress: ToolProgress::Preparing {
@@ -2101,6 +3448,7 @@ mod step_tests {
             body: PartBody::Summary {
                 progress: SummaryProgress::Finished {
                     text: "summary".into(),
+                    covered_part: None,
                     covered_through: MessageId::new(),
                     elapsed_seconds: 1,
                 },

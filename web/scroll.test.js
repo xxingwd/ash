@@ -9,6 +9,7 @@ import {
   mockRpc,
   waitForApp,
   zeroUsage,
+  toolPreview,
 } from './test-helpers.js';
 
 const browser = await chromium.launch({
@@ -29,11 +30,11 @@ const tools = Array.from({ length: 30 }, (_, i) =>
   toolPart({
     id: `tool-${i}`,
     name: 'bash',
-    arguments: { command: `echo ${i}` },
+    preview: toolPreview(`echo ${i}`),
+    input: { command: `echo ${i}` },
     result: {
       kind: 'ok',
       text: Array.from({ length: 80 }, (_, line) => `输出 ${i}:${line} ${'内容 '.repeat(12)}`).join('\n'),
-      messages: [],
       attachments: [],
     },
   }),
@@ -54,7 +55,12 @@ messages[61] = makeMessage(
   [
     {
       id: 'live-thought',
-      body: { kind: 'reasoning', text: Array.from({ length: 20 }, (_, i) => `正在处理内容 ${i}。`).join('\n\n'), elapsed_seconds: 1 },
+      body: {
+        kind: 'reasoning',
+        text: Array.from({ length: 20 }, (_, i) => `正在处理内容 ${i}。`).join('\n\n'),
+        elapsed_seconds: 1,
+        finished: false,
+      },
     },
   ],
   {
@@ -78,7 +84,12 @@ messages[63] = makeMessage(
   [
     {
       id: 'stream-thought',
-      body: { kind: 'reasoning', text: 'Expanded reasoning survives remount.', elapsed_seconds: 1 },
+      body: {
+        kind: 'reasoning',
+        text: 'Expanded reasoning survives remount.',
+        elapsed_seconds: 1,
+        finished: true,
+      },
     },
     ...tools.map((part) => ({
       ...part,
@@ -111,8 +122,8 @@ await page.addInitScript(
     localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
   { project, session },
 );
-await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 1 };
+const sockets = await mockRpc(page, (call) => {
+  if (call.method === 'initialize') return { protocol_version: 7, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -183,11 +194,11 @@ try {
     };
   });
   const returnButton = page.locator('#scroll-bottom');
-  await page.locator('[data-session="scroll-short"]').click();
+  await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('#message-short-message').waitFor({ state: 'attached' });
   await frames();
   assert.equal(await returnButton.isVisible(), false, 'A short session starts at the bottom');
-  await page.locator('[data-session="scroll-session"]').click();
+  await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await frames();
   const readingTop = await page.locator('#conversation').evaluate((host) => {
     host.scrollTop = host.scrollHeight - host.clientHeight - 200;
@@ -195,7 +206,7 @@ try {
     return host.scrollTop;
   });
   assert.equal(await returnButton.isVisible(), true, 'Reading upward shows the return button');
-  await page.locator('[data-session="scroll-short"]').click();
+  await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('#message-short-message').waitFor({ state: 'attached' });
   await frames();
   assert.equal(
@@ -203,7 +214,7 @@ try {
     false,
     'Switching to a cached session already at the bottom clears the previous return button',
   );
-  await page.locator('[data-session="scroll-session"]').click();
+  await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await frames();
   assert.equal(await returnButton.isVisible(), true, 'Returning to a paused session restores its button');
   assert.ok(
@@ -211,7 +222,7 @@ try {
     'Switching sessions preserves the paused reading position',
   );
   await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
-  await page.locator('.agent-card[data-session="scroll-session"] .agent-card-title').click();
+  await page.locator('.agent-card[data-session="scroll-session"] .agent-card-title:visible').first().click();
   await frames();
   const previewTop = await page.locator('#conversation-preview').evaluate((host) => {
     host.scrollTop = host.scrollHeight - host.clientHeight - 300;
@@ -224,11 +235,15 @@ try {
   await page.locator('.right-rail').getByRole('tab', { name: '会话', exact: true }).click();
   await frames();
   assert.ok(
-    Math.abs((await page.locator('#conversation-preview').evaluate((host) => host.scrollTop)) - previewTop) <= 1,
+    Math.abs((await page.locator('#conversation-preview').evaluate((host) => host.scrollTop)) - previewTop) <=
+      1,
     'Hiding and revealing the preview preserves its independent paused reading position',
   );
   assert.equal(await page.locator('#scroll-bottom-preview').isVisible(), true);
-  await page.getByRole('navigation', { name: '导航模式' }).getByRole('link', { name: '会话', exact: true }).click();
+  await page
+    .getByRole('navigation', { name: '导航模式' })
+    .getByRole('link', { name: '会话', exact: true })
+    .click();
   await frames();
   assert.ok(
     Math.abs((await page.locator('#conversation').evaluate((host) => host.scrollTop)) - readingTop) <= 1,
@@ -236,8 +251,14 @@ try {
   );
   assert.equal(await returnButton.isVisible(), true, 'Remounting restores the paused return button');
   await pauseFrames();
-  await page.locator('[data-session="scroll-short"]').evaluate((node) => node.click());
-  await page.locator('[data-session="scroll-session"]').evaluate((node) => node.click());
+  await page
+    .locator('.session-row[data-session="scroll-short"]')
+    .first()
+    .evaluate((node) => node.click());
+  await page
+    .locator('.session-row[data-session="scroll-session"]')
+    .first()
+    .evaluate((node) => node.click());
   await page.evaluate(() => window.resumeScrollFrames());
   await frames();
   assert.ok(
@@ -245,10 +266,10 @@ try {
     'Rapid session switches discard stale frame work without losing the final reading position',
   );
   assert.equal(await returnButton.isVisible(), true);
-  await page.locator('.session-row[data-session="scroll-short"]').click();
+  await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await frames();
   await page.locator('#conversation').evaluate((host) => (host.style.display = 'none'));
-  await page.locator('.session-row[data-session="scroll-session"]').click();
+  await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await frames();
   await page.locator('#conversation').evaluate((host) => host.style.removeProperty('display'));
   await frames();
@@ -258,20 +279,24 @@ try {
   );
   assert.equal(await returnButton.isVisible(), true);
   await returnButton.click();
-  await page.locator('[data-session="scroll-short"]').click();
-  await page.locator('[data-session="scroll-session"]').click();
+  await page.locator('.session-row[data-session="scroll-short"]').first().click();
+  await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await frames();
   assert.equal(await returnButton.isVisible(), false, 'A long session at the bottom keeps the button hidden');
   await page.setViewportSize({ width: 1440, height: 700 });
   await frames();
   assert.ok(
-    await page.locator('#conversation').evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
+    await page
+      .locator('#conversation')
+      .evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
     'Shrinking the viewport keeps a tail-following conversation at the bottom',
   );
   await page.locator('#message-input').fill(Array(8).fill('输入区变高时继续跟随末尾').join('\n'));
   await frames();
   assert.ok(
-    await page.locator('#conversation').evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
+    await page
+      .locator('#conversation')
+      .evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
     'Growing the composer keeps a tail-following conversation at the bottom',
   );
   assert.equal(await returnButton.isVisible(), false, 'Layout changes keep the tail button synchronized');
@@ -293,7 +318,9 @@ try {
     window.messagePlacements = [];
     Object.defineProperty(host, 'scrollTop', {
       configurable: true,
-      get() { return descriptor.get.call(this); },
+      get() {
+        return descriptor.get.call(this);
+      },
       set(top) {
         window.messagePlacements.push(top);
         descriptor.set.call(this, top);
@@ -327,7 +354,10 @@ try {
   });
   await frames();
   assert.equal(
-    await page.evaluate(async () => (await import('/src/pane-state.ts')).readingFor('primary', 'scroll-project/scroll-session').following),
+    await page.evaluate(
+      async () =>
+        (await import('/src/pane-state.ts')).readingFor('primary', 'scroll-project/scroll-session').following,
+    ),
     false,
     'Programmatic message navigation preserves the explicit decision to pause following',
   );
@@ -341,7 +371,9 @@ try {
   });
   await frames();
   assert.ok(
-    await page.locator('#conversation').evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
+    await page
+      .locator('#conversation')
+      .evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
     'An explicit return to bottom supersedes an earlier queued message navigation',
   );
   assert.equal(await returnButton.isVisible(), false);
@@ -353,7 +385,10 @@ try {
   });
   await frames();
   assert.equal(
-    await page.evaluate(async () => (await import('/src/pane-state.ts')).readingFor('primary', 'scroll-project/scroll-session').jumpTo),
+    await page.evaluate(
+      async () =>
+        (await import('/src/pane-state.ts')).readingFor('primary', 'scroll-project/scroll-session').jumpTo,
+    ),
     'row-0',
     'A hidden viewport does not consume its pending message navigation',
   );
@@ -370,7 +405,10 @@ try {
   const historyBeforeMissing = await page.evaluate(async () => {
     const { actions } = await import('/src/actions.ts');
     const { ui } = await import('/src/store.ts');
-    const reading = (await import('/src/pane-state.ts')).readingFor('primary', 'scroll-project/scroll-session');
+    const reading = (await import('/src/pane-state.ts')).readingFor(
+      'primary',
+      'scroll-project/scroll-session',
+    );
     const saved = reading.historyStart;
     actions.jumpToMessage('missing-message', { paneId: 'primary', view: ui.opened });
     return saved;
@@ -378,7 +416,10 @@ try {
   await frames();
   assert.deepEqual(
     await page.evaluate(async () => {
-      const reading = (await import('/src/pane-state.ts')).readingFor('primary', 'scroll-project/scroll-session');
+      const reading = (await import('/src/pane-state.ts')).readingFor(
+        'primary',
+        'scroll-project/scroll-session',
+      );
       return { jumpTo: reading.jumpTo, historyStart: reading.historyStart };
     }),
     { jumpTo: undefined, historyStart: historyBeforeMissing },
@@ -396,10 +437,18 @@ try {
   }
   await reveal(60);
   const row = page.locator('#message-row-60');
-  assert.equal(await row.locator('.message-status').getAttribute('aria-expanded'), 'false',
-    'Finished messages default to a collapsed process');
+  assert.equal(
+    await row.locator('.message-status').getAttribute('aria-expanded'),
+    'false',
+    'Finished messages default to a collapsed process',
+  );
   await row.locator('.message-status').click();
   await row.locator('button.tool-block').evaluateAll((nodes) => nodes.forEach((node) => node.click()));
+  for (const detail of await row.locator('.tool-result').all()) {
+    await detail.scrollIntoViewIfNeeded();
+    await detail.locator('.tool-output').waitFor({ state: 'attached' });
+  }
+  await page.waitForFunction(() => document.querySelectorAll('#message-row-60 .tool-output').length === 30);
   const processWindow = row.locator('.process-window');
   await row
     .locator('.process-window > .conversation-step[data-measured]')
@@ -451,7 +500,7 @@ try {
   await processWindow.evaluate((node) => {
     node.scrollTop = 120;
   });
-  const pre = row.locator('.tool-output-content pre').first();
+  const pre = row.locator('[data-call="tool-0"] .tool-output-content .tool-scroll');
   await pre.evaluate((node) => {
     node.scrollTop = 135;
   });
@@ -475,13 +524,22 @@ try {
     Math.abs((await processWindow.evaluate((node) => node.scrollTop)) - scrolls.process) < 1,
     'Process scroll position survives message remount',
   );
+  // Offscreen details load only when their call becomes visible again.
+  await row.locator('[data-call="tool-0"]').scrollIntoViewIfNeeded();
+  await pre.waitFor({ state: 'attached' });
+  await frames();
   assert.ok(
     Math.abs((await pre.evaluate((node) => node.scrollTop)) - scrolls.output) < 1,
     'Tool output scroll position survives message remount',
   );
-  await page.locator('[data-session="scroll-short"]').click();
+  await processWindow.evaluate((node, top) => {
+    node.scrollTop = top;
+  }, scrolls.process);
+  await frames();
+
+  await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('#message-short-message').waitFor({ state: 'attached' });
-  await page.locator('[data-session="scroll-session"]').click();
+  await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await row.waitFor({ state: 'attached' });
   await frames();
   assert.equal(await row.locator('.message-status').getAttribute('aria-expanded'), 'true');
@@ -491,6 +549,9 @@ try {
     scrolls.process,
     'Session switching preserves process reading',
   );
+  await row.locator('[data-call="tool-0"]').scrollIntoViewIfNeeded();
+  await pre.waitFor({ state: 'attached' });
+  await frames();
   assert.equal(
     await pre.evaluate((node) => node.scrollTop),
     scrolls.output,
@@ -550,12 +611,16 @@ try {
   await page.clock.install({ time: thoughtClock });
   await page.clock.setFixedTime(thoughtClock);
   // Use elapsed text as the baseline: the thought can mount while revealing older rows.
-  const initialThoughtSeconds = await page.locator('#message-row-61 .thought-time').evaluate((node) =>
-    Number(node.textContent.match(/(\d+)s/)[1]));
+  const initialThoughtSeconds = await page
+    .locator('#message-row-61 .thought-time')
+    .evaluate((node) => Number(node.textContent.match(/(\d+)s/)[1]));
   await page.clock.setFixedTime(thoughtClock.getTime() + 2000);
   await page.clock.runFor(1000);
   const thoughtScroll = page.locator('#message-row-61 .thought-scroll');
-  await thoughtScroll.evaluate((node) => { node.scrollTop = 20; node.dispatchEvent(new Event('scroll')); });
+  await thoughtScroll.evaluate((node) => {
+    node.scrollTop = 20;
+    node.dispatchEvent(new Event('scroll'));
+  });
   await frames();
   await page.locator('#message-input').focus();
   await reveal(79);
@@ -563,16 +628,23 @@ try {
   await page.clock.setFixedTime(thoughtClock.getTime() + 6000);
   await page.clock.runFor(1000);
   await reveal(61);
-  assert.equal(await thoughtScroll.evaluate((node) => node.scrollTop), 20,
-    'Remount preserves the paused thought reading position');
-  const remountedSeconds = await page.locator('#message-row-61 .thought-time').evaluate((node) =>
-    Number(node.textContent.match(/(\d+)s/)[1]));
+  assert.equal(
+    await thoughtScroll.evaluate((node) => node.scrollTop),
+    20,
+    'Remount preserves the paused thought reading position',
+  );
+  const remountedSeconds = await page
+    .locator('#message-row-61 .thought-time')
+    .evaluate((node) => Number(node.textContent.match(/(\d+)s/)[1]));
   assert.ok(remountedSeconds >= initialThoughtSeconds + 6, 'Remount does not restart the thought clock');
   messages[61].parts[0].body.text += '\n\n更多思考';
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[61]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[61]));
   await frames();
-  assert.equal(await thoughtScroll.evaluate((node) => node.scrollTop), 20,
-    'Streaming after remount keeps following paused');
+  assert.equal(
+    await thoughtScroll.evaluate((node) => node.scrollTop),
+    20,
+    'Streaming after remount keeps following paused',
+  );
   const thoughtStatus = page.locator('#message-row-61 .message-status');
   assert.equal(
     await thoughtStatus.getAttribute('aria-expanded'),
@@ -586,7 +658,9 @@ try {
   await page.locator('#message-row-61').waitFor({ state: 'detached' });
   await reveal(61);
   assert.equal(
-    await page.locator('#message-row-61 .thought-block').evaluate((node) => node.hasAttribute('data-expanded')),
+    await page
+      .locator('#message-row-61 .thought-block')
+      .evaluate((node) => node.hasAttribute('data-expanded')),
     false,
     'A manually folded live thought stays folded after remount',
   );
@@ -603,7 +677,9 @@ try {
   const thumbSize = await sizing.locator('.process-frame').evaluate((frame) => {
     const node = frame.querySelector('.process-window');
     return {
-      actual: parseFloat(frame.querySelector('.scroll-thumb').style.height),
+      actual: parseFloat(
+        frame.querySelector(':scope > .scroll-area > .scroll-track > .scroll-thumb').style.height,
+      ),
       expected: Math.max(28, node.clientHeight ** 2 / node.scrollHeight),
     };
   });
@@ -612,16 +688,20 @@ try {
     `Tool disclosure updates the scroll thumb without scrolling: ${JSON.stringify(thumbSize)}`,
   );
   const processViewport = sizing.locator('.process-window');
-  await processViewport.evaluate((node) => { node.scrollTop = 100; });
+  await processViewport.evaluate((node) => {
+    node.scrollTop = 100;
+  });
   await frames();
-  const processThumb = sizing.locator('.scroll-thumb');
+  const processThumb = sizing.locator('.process-frame > .scroll-area > .scroll-track > .scroll-thumb');
   const thumbBox = await processThumb.boundingBox();
   await page.mouse.move(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2 + 60, { steps: 5 });
   await page.mouse.up();
-  assert.ok(await processViewport.evaluate((node) => node.scrollTop > 100),
-    'Dragging the visible process thumb scrolls its viewport');
+  assert.ok(
+    await processViewport.evaluate((node) => node.scrollTop > 100),
+    'Dragging the visible process thumb scrolls its viewport',
+  );
 
   await reveal(64);
   const fontRow = page.locator('#message-row-64');
@@ -654,8 +734,11 @@ try {
 
   await reveal(63);
   const runningStatus = page.locator('#message-row-63 .message-status');
-  assert.equal(await runningStatus.getAttribute('aria-expanded'), 'true',
-    'Completed work defaults to open while the message is running');
+  assert.equal(
+    await runningStatus.getAttribute('aria-expanded'),
+    'true',
+    'Completed work defaults to open while the message is running',
+  );
   await runningStatus.click();
   await runningStatus.click();
   const streaming = page.locator('#message-row-63 .process-window');
@@ -670,7 +753,7 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 16 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -679,7 +762,7 @@ try {
   );
   const growth = textPart('stream-growth', 'Growth after opening. '.repeat(40));
   messages[63] = { ...messages[63], parts: [...messages[63].parts, growth] };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -710,7 +793,7 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 17 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await page
     .locator('#message-row-63 .message-stats')
     .getByText('17 out', { exact: true })
@@ -754,7 +837,12 @@ try {
   await reveal(79);
   await page.locator('#message-row-63').waitFor({ state: 'detached' });
   await reveal(63);
-  assert.equal(await page.locator('#message-row-63 .thought-block').evaluate((node) => node.hasAttribute('data-expanded')), true);
+  assert.equal(
+    await page
+      .locator('#message-row-63 .thought-block')
+      .evaluate((node) => node.hasAttribute('data-expanded')),
+    true,
+  );
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
     thoughtReading,
@@ -767,34 +855,49 @@ try {
       textPart('stream-tail', Array(20).fill('More streaming text after restoration.').join('\n\n')),
       {
         id: 'stream-last-thought',
-        body: { kind: 'reasoning', text: 'Keyboard disclosure content. '.repeat(100), elapsed_seconds: 1 },
+        body: {
+          kind: 'reasoning',
+          text: 'Keyboard disclosure content. '.repeat(100),
+          elapsed_seconds: 1,
+          finished: false,
+        },
       },
     ],
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
   assert.ok(
     await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
     'Restoring an expanded disclosure preserves a resumed tail-following state',
   );
-  const liveThumb = page.locator('#message-row-63 .process-frame > .scroll-area > .scroll-track > .scroll-thumb');
+  const liveThumb = page.locator(
+    '#message-row-63 .process-frame > .scroll-area > .scroll-track > .scroll-thumb',
+  );
   const liveBox = await liveThumb.boundingBox();
   await page.mouse.move(liveBox.x + liveBox.width / 2, liveBox.y + liveBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(liveBox.x + liveBox.width / 2, liveBox.y + liveBox.height / 2 - 60, { steps: 5 });
   await page.mouse.up();
   const draggedReading = await streaming.evaluate((node) => node.scrollTop);
-  assert.ok(await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop > 24),
-    'Dragging the process scrollbar moves away from the live tail');
+  assert.ok(
+    await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop > 24),
+    'Dragging the process scrollbar moves away from the live tail',
+  );
   messages[63] = {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 18 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
-  assert.equal(await streaming.evaluate((node) => node.scrollTop), draggedReading,
-    'Streaming updates preserve reading after dragging the process scrollbar');
-  await streaming.evaluate((node) => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+  assert.equal(
+    await streaming.evaluate((node) => node.scrollTop),
+    draggedReading,
+    'Streaming updates preserve reading after dragging the process scrollbar',
+  );
+  await streaming.evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+    node.dispatchEvent(new Event('scroll'));
+  });
   await frames();
   const selectedReading = await streaming.evaluate((node) => {
     const outside = node.closest('.conversation-entry').querySelector('.message-result').firstChild;
@@ -814,7 +917,7 @@ try {
       messages[63].parts.at(-1),
     ],
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
   assert.equal(
     await streaming.evaluate((node) => node.scrollTop),
@@ -841,7 +944,7 @@ try {
     ...messages[63],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 18 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
   assert.ok(
     await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
@@ -879,7 +982,7 @@ try {
     ],
     execution: { ...messages[63].execution, usage: { ...zeroUsage, output_tokens: 19 } },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await frames();
   assert.equal(
     await page
@@ -907,7 +1010,7 @@ try {
       result: { kind: 'stopped', reason: 'end_turn' },
     },
   };
-  await page.evaluate((message) => window.deliverScrollMessage(message), messages[63]);
+  await page.evaluate((message) => window.deliverScrollMessage(message), sockets.messageView(messages[63]));
   await reveal(63);
   assert.equal(
     await page.locator('#message-row-63 .message-status').getAttribute('aria-expanded'),

@@ -1,7 +1,7 @@
 //! Identity mapping belongs to Copy only. Fork never copies a record.
 use ash_core::{
     Branch, BranchId, Delivery, Message, MessageId, MessageRef, MessageState, PartBody, PartId,
-    SessionId, ToolProgress,
+    SessionId,
 };
 use std::collections::HashMap;
 pub(crate) struct CopiedHistory {
@@ -48,15 +48,18 @@ pub(crate) fn history(
             m.session_id = destination;
             m.branch_id = branch_ids[&m.branch_id];
             m.parent_id = m.parent_id.map(|id| message_ids[&id]);
-            for r in m.reply_to.iter_mut().chain(m.source.iter_mut()) {
+            for r in m.reply_to.iter_mut().chain(match &mut m.state {
+                MessageState::Input { origin, .. } => origin.source_mut(),
+                _ => None,
+            }) {
                 reference(r);
             }
             match &mut m.state {
-                MessageState::User {
+                MessageState::Input {
                     delivery: Delivery::Claimed { by },
                     ..
                 } => *by = message_ids[by],
-                MessageState::User {
+                MessageState::Input {
                     delivery: Delivery::Consumed { by },
                     ..
                 } => reference(by),
@@ -65,14 +68,31 @@ pub(crate) fn history(
             for p in &mut m.parts {
                 p.id = part_ids[&p.id];
                 p.provider = None;
+                if let PartBody::Tool { preview, .. } = &mut p.body {
+                    if let Some(ash_core::ToolResource::Session { session_id }) =
+                        &mut preview.resource
+                    {
+                        if *session_id == source {
+                            *session_id = destination;
+                        }
+                    }
+                }
                 match &mut p.body {
+                    PartBody::Received { input_ids } => {
+                        for id in input_ids {
+                            *id = message_ids[id];
+                        }
+                    }
                     PartBody::Summary {
                         progress:
                             ash_core::SummaryProgress::Finished {
-                                covered_through, ..
+                                covered_through,
+                                covered_part,
+                                ..
                             },
                     } => {
                         *covered_through = message_ids[covered_through];
+                        *covered_part = covered_part.map(|id| part_ids[&id]);
                     }
                     PartBody::ContextBaseline { values } => {
                         for update in values {
@@ -80,22 +100,6 @@ pub(crate) fn history(
                         }
                     }
                     PartBody::Context { update } => remap_context(update, source, destination),
-                    PartBody::Tool {
-                        progress:
-                            ToolProgress::Finished {
-                                result: Ok(output), ..
-                            },
-                        ..
-                    } => {
-                        for received in &mut output.messages {
-                            if let Some(id) = message_ids.get(&received.message_id) {
-                                received.message_id = *id;
-                            }
-                            if received.session_id == source {
-                                received.session_id = destination;
-                            }
-                        }
-                    }
                     _ => {}
                 }
             }

@@ -38,7 +38,21 @@ export function createWorkspace(sessionId: () => string | null, directory: strin
     { id: 'git', fixed: true, opened: createSignal(false), spec: { kind: 'git', directory } },
   ];
   const [panels, setPanels] = createSignal(fixed);
-  const [active, select] = createSignal('info');
+  const [active, setActive] = createSignal('info');
+  let inspection: AbortController | undefined;
+  const cancelInspection = () => {
+    inspection?.abort();
+    inspection = undefined;
+  };
+  const beginInspection = () => {
+    cancelInspection();
+    inspection = new AbortController();
+    return inspection.signal;
+  };
+  const select = (id: string) => {
+    cancelInspection();
+    setActive(id);
+  };
   const find = (id: string) => panels().find((panel) => panel.id === id);
   function open(spec: PanelSpec) {
     if (spec.kind === 'web') {
@@ -48,6 +62,7 @@ export function createWorkspace(sessionId: () => string | null, directory: strin
         return;
       }
     }
+    cancelInspection();
     const id = `panel:${encodeURIComponent(JSON.stringify(identity(spec)))}`;
     setPanels((previous) => {
       const existing = previous.find((panel) => panel.id === id);
@@ -58,7 +73,7 @@ export function createWorkspace(sessionId: () => string | null, directory: strin
     });
     // Kobalte registers the new tab before selecting it.
     queueMicrotask(() => {
-      if (find(id)) select(id);
+      if (find(id)) setActive(id);
     });
     return id;
   }
@@ -71,7 +86,7 @@ export function createWorkspace(sessionId: () => string | null, directory: strin
       if (active() === id) select(panels()[Math.max(0, index - 1)]?.id ?? 'info');
     });
   }
-  return { panels, active, select, find, open, close };
+  return { panels, active, select, find, open, close, beginInspection };
 }
 
 function identity(spec: PanelSpec) {

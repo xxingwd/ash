@@ -1,6 +1,13 @@
 use std::{env, error::Error, fs, path::Path, process::Command};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if env::var_os("CARGO_FEATURE_EMBEDDED_UI").is_none() {
+        fs::write(
+            Path::new(&env::var("OUT_DIR")?).join("web_assets.rs"),
+            "pub(super) const ASSETS: &[(&str, &str, &[u8])] = &[];\n",
+        )?;
+        return Ok(());
+    }
     let web = Path::new(&env::var("CARGO_MANIFEST_DIR")?)
         .join("../../web")
         .canonicalize()?;

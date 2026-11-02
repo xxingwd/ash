@@ -132,10 +132,9 @@ fn commit_all(path: &std::path::Path, message: &str) {
 
 async fn assistant(app: &App, id: SessionId) -> ash_core::Message {
     app.drain(id).await.unwrap();
-    app.read_session(id)
+    app.export_history(id)
         .await
         .unwrap()
-        .messages
         .into_iter()
         .rev()
         .find(|message| message.role() == ash_core::Role::Assistant)
@@ -253,7 +252,7 @@ async fn git_snapshot_keeps_net_diffs_renames_and_ignores_reverted_files() {
         .position(|file| file.path == "renamed.txt")
         .unwrap() as u32;
     let renamed_patch = app
-        .file_change_patch(message.id, renamed_position)
+        .file_change_patch(message.session_id, message.id, renamed_position)
         .await
         .unwrap()
         .unwrap();
@@ -268,7 +267,10 @@ async fn git_snapshot_keeps_net_diffs_renames_and_ignores_reverted_files() {
         .iter()
         .position(|file| file.path == "tracked.txt")
         .unwrap() as u32;
-    let patch = app.file_change_patch(message.id, position).await.unwrap();
+    let patch = app
+        .file_change_patch(message.session_id, message.id, position)
+        .await
+        .unwrap();
     assert!(patch
         .as_deref()
         .is_some_and(|text| text.contains("alpha") && !text.contains("workspace now")));
@@ -539,11 +541,7 @@ async fn cancellation_keeps_written_files_and_startup_does_not_backfill() {
         .send(branch, MessageId::new(), "running".into(), None, None)
         .await
         .unwrap();
-    let (_, running) = store
-        .claim(branch, Default::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, running) = store.claim(branch).await.unwrap().unwrap();
     std::fs::write(project.path().join("late.txt"), "after crash\n").unwrap();
     store.close().await.unwrap();
     let store = crate::storage::Store::open(interrupted.path())

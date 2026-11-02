@@ -6,6 +6,7 @@ import {
   mapArray,
   onCleanup,
   onMount,
+  untrack,
   For,
   Show,
 } from 'solid-js';
@@ -28,6 +29,7 @@ import { ScrollArea } from './scroll-area';
 import { MessageList, type MessageListControls } from './message-list';
 import { AshLogo } from './brand';
 import { InputPart, PartStep, Step } from './step';
+import { originLabel } from './input-detail';
 import { partitionParts, partIsActive, isCompacting } from '../message-parts';
 import { assignScroll, bindTailPause, placedScroll, preserveSelection, revealExpansion } from '../reading';
 import { createClock } from '../clock';
@@ -38,6 +40,8 @@ function originOf(pane: PaneBinding) {
   return view ? { paneId: pane.paneId, view } : null;
 }
 import { FileChangeCard } from './file-changes';
+import { subscriptions } from '../subscriptions';
+import { errorDetails } from '../api';
 
 export function Conversation() {
   const pane = usePane();
@@ -45,6 +49,53 @@ export function Conversation() {
     conversation.version();
     const session = sessionIdOf(pane.target());
     return session ? facts.history(session).map((m) => m.id) : [];
+  });
+  const demand = facts.reader();
+  onCleanup(demand.release);
+  createEffect(() => {
+    const session = sessionIdOf(pane.target()),
+      anchor = pane.reading().historyStart;
+    if (session) untrack(() => demand.use(session, anchor ? [anchor] : []));
+  });
+  const historyTarget = createMemo(
+    () => {
+      conversation.version();
+      const session = sessionIdOf(pane.target());
+      return {
+        session,
+        branch: session ? facts.sessions.get(session)?.selected_branch_id : undefined,
+        observation: session ? subscriptions.identity(session) : undefined,
+        reading: pane.reading(),
+      };
+    },
+    undefined,
+    {
+      equals: (a, b) =>
+        a.session === b.session &&
+        a.branch === b.branch &&
+        a.observation === b.observation &&
+        a.reading === b.reading,
+    },
+  );
+  const historyLoad = createMemo(() => ({
+    ...historyTarget(),
+    pending: createSignal<'idle' | 'earlier' | 'gap'>('idle'),
+    error: createSignal(''),
+  }));
+  const expanding = () => historyLoad().pending[0]() === 'earlier';
+  const gapLoading = () => historyLoad().pending[0]() === 'gap';
+  const historyError = () => historyLoad().error[0]();
+  createEffect(() => {
+    const load = historyLoad();
+    const { session, branch, observation, reading } = load;
+    const anchor = untrack(() => reading.historyStart);
+    if (session && branch && observation && anchor && !untrack(() => reading.following))
+      void subscriptions
+        .history(session, branch, { kind: 'anchor', message_id: anchor })
+        .then(() => {
+          if (historyLoad() === load) conversation.publish();
+        })
+        .catch((error) => load.error[1](errorDetails(error).message));
   });
   const latestAssistantId = createMemo(() =>
     allEntries().findLast((id) => facts.messages.get(id)?.role === 'assistant'),
@@ -56,11 +107,15 @@ export function Conversation() {
     host: () => viewport,
     mountMessage: (id) => messageList?.mount(id)?.querySelector<HTMLElement>('.conversation-step') ?? null,
     onScrollAway: (host) => {
-      if (host.scrollTop <= 96) expandHistory(host);
+      if (host.scrollTop <= Math.min(480, host.clientHeight / 2)) scheduleHistory();
     },
   });
   onMount(() => onCleanup(bindTailPause(viewport, scroll.pause)));
-  const [expanding, setExpanding] = createSignal(false);
+  const hasEarlier = () => {
+    conversation.version();
+    const session = sessionIdOf(pane.target());
+    return start() > 0 || (session !== null && facts.before(session) !== null);
+  };
   const history = createMemo((previous?: { session: string | null; ids: string[]; start: number }) => {
     const ids = allEntries();
     const session = sessionIdOf(pane.target());
@@ -80,21 +135,98 @@ export function Conversation() {
     const session = sessionIdOf(pane.target());
     if (session && ids.length) pane.reading().historyStart = ids[start()];
   });
-  const expandHistory = (host: HTMLElement) => {
-    const session = sessionIdOf(pane.target());
-    if (!session || !start() || expanding() || scroll.dragging()) return;
+  const expandHistory = async (host: HTMLElement, intent: 'earlier' | 'fill' = 'earlier') => {
+    const load = historyLoad();
+    const { session, branch, reading } = load;
+    if (!session || !hasEarlier() || load.pending[0]() !== 'idle' || scroll.dragging()) return;
     const anchor = [...host.querySelectorAll<HTMLElement>('.conversation-step')].find(
       (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
     );
     const release = messageList?.hold(anchor);
-    scroll.pause();
-    setExpanding(true);
-    pane.reading().historyStart = allEntries()[Math.max(0, start() - historyPageSize)];
-    conversation.publish();
-    requestAnimationFrame(() => {
-      release?.();
-      setExpanding(false);
+    if (intent === 'earlier') scroll.pause();
+    load.pending[1]('earlier');
+    load.error[1]('');
+    try {
+      if (start() > 0) reading.historyStart = allEntries()[Math.max(0, start() - historyPageSize)];
+      else {
+        const before = facts.before(session);
+        if (!branch || !before) return;
+        const page = await subscriptions.history(session, branch, { kind: 'before', message_id: before });
+        if (historyLoad() !== load) return;
+        if (page.kind === 'history') reading.historyStart = page.messages[0]?.id;
+      }
+      conversation.publish();
+    } catch (error) {
+      load.error[1](errorDetails(error).message);
+    } finally {
+      requestAnimationFrame(() => {
+        release?.();
+        load.pending[1]('idle');
+        scheduleHistory();
+      });
+    }
+  };
+  let historyFrame = 0;
+  function scheduleHistory() {
+    if (historyFrame) return;
+    historyFrame = requestAnimationFrame(() => {
+      historyFrame = 0;
+      const session = sessionIdOf(pane.target());
+      if (
+        !session ||
+        !viewOf(pane.target())?.loaded ||
+        !viewport?.clientHeight ||
+        !viewport.querySelector('.conversation-slot') ||
+        !hasEarlier() ||
+        expanding() ||
+        historyError() ||
+        scroll.dragging() ||
+        pane.reading().jumpTo ||
+        !subscriptions.isReady({ kind: 'session', session_id: session }) ||
+        window.getSelection()?.toString()
+      )
+        return;
+      const reading = pane.reading();
+      if (reading.following && viewport.scrollHeight <= viewport.clientHeight + 1)
+        void expandHistory(viewport, 'fill');
+      else if (!reading.following && viewport.scrollTop <= Math.min(480, viewport.clientHeight / 2))
+        void expandHistory(viewport);
     });
+  }
+  createEffect(() => {
+    conversation.version();
+    const session = sessionIdOf(pane.target());
+    if (session) subscriptions.identity(session);
+    scheduleHistory();
+  });
+  onCleanup(() => cancelAnimationFrame(historyFrame));
+  const gap = () => {
+    conversation.version();
+    const session = sessionIdOf(pane.target());
+    return session
+      ? entries().find((id) => id !== allEntries()[0] && facts.gapBefore(session, id))
+      : undefined;
+  };
+  const fillGap = async () => {
+    const load = historyLoad();
+    const { session, branch } = load;
+    const boundary = gap();
+    if (!session || !branch || !boundary || load.pending[0]() !== 'idle') return;
+    load.pending[1]('gap');
+    load.error[1]('');
+    scroll.pause();
+    const release = messageList?.hold();
+    try {
+      await subscriptions.history(session, branch, { kind: 'before', message_id: boundary });
+      if (historyLoad() === load) conversation.publish();
+    } catch (error) {
+      load.error[1](errorDetails(error).message);
+    } finally {
+      requestAnimationFrame(() => {
+        release?.();
+        load.pending[1]('idle');
+      });
+    }
   };
   const reads = createMemo(() => {
     conversation.version();
@@ -110,16 +242,34 @@ export function Conversation() {
     return !!viewOf(pane.target());
   };
 
+  const jumping = new Set<string>();
   createEffect(() => {
     conversation.version();
     const reading = pane.reading();
     const id = reading.jumpTo;
     if (!id) return;
     if (!allEntries().includes(id)) {
-      // Wait for initial history, but do not retain a target outside a loaded path.
-      if (viewOf(pane.target())?.loaded) {
-        reading.jumpTo = undefined;
-        scroll.schedule();
+      const session = sessionIdOf(pane.target()),
+        branch = session && facts.sessions.get(session)?.selected_branch_id;
+      if (session && branch && viewOf(pane.target())?.loaded && !jumping.has(id)) {
+        const load = historyLoad();
+        jumping.add(id);
+        void subscriptions
+          .history(session, branch, { kind: 'anchor', message_id: id })
+          .then(() => {
+            if (historyLoad() === load && reading.jumpTo === id) {
+              reading.historyStart = id;
+              conversation.publish();
+              scroll.schedule();
+            }
+          })
+          .catch((error) => {
+            if (reading.jumpTo === id) {
+              reading.jumpTo = undefined;
+              load.error[1](errorDetails(error).message);
+            }
+          })
+          .finally(() => jumping.delete(id));
       }
       return;
     }
@@ -146,13 +296,16 @@ export function Conversation() {
         aria-label="会话历史"
         data-pane={pane.paneId}
         data-session={sessionIdOf(pane.target()) ?? ''}
-        onSizeChange={scroll.schedule}
+        onSizeChange={() => {
+          scroll.schedule();
+          scheduleHistory();
+        }}
         onScroll={scroll.onScroll}
         onScrollDragChange={scroll.onDragChange}
         onWheel={(event) => {
           if (event.deltaY < 0 && viewOf(pane.target())) {
             scroll.pause();
-            if (event.currentTarget.scrollTop <= 96) expandHistory(event.currentTarget);
+            scheduleHistory();
           }
         }}
       >
@@ -231,19 +384,25 @@ export function Conversation() {
             </div>
           }
         >
-          <Show when={start() > 0}>
+          <Show when={hasEarlier()}>
             <div class="history-loader">
               <Button
                 class="history-load-button"
                 disabled={expanding()}
+                aria-busy={expanding()}
                 onClick={(event) => {
                   const host = event.currentTarget.closest<HTMLElement>('.conversation');
                   if (host) expandHistory(host);
                 }}
               >
-                <Icon name="up" />
+                <Show when={expanding()} fallback={<Icon name="up" />}>
+                  <Spinner />
+                </Show>
                 更早的记录
               </Button>
+              <Show when={historyError()}>
+                <span role="alert">{historyError()}</span>
+              </Show>
             </div>
           </Show>
           <Show
@@ -307,7 +466,21 @@ export function Conversation() {
                 conversation.version();
                 return facts.messages.get(id) ?? initial;
               });
-              return <MessageRow message={entry()} reads={reads()} latest={latestAssistantId() === id} />;
+              const gapHere = () => {
+                conversation.version();
+                const session = sessionIdOf(pane.target());
+                return session && id !== allEntries()[0] && facts.gapBefore(session, id);
+              };
+              return (
+                <>
+                  <Show when={gapHere()}>
+                    <Button class="secondary-button" disabled={gapLoading()} onClick={fillGap}>
+                      {gapLoading() ? '读取中…' : '补齐这段历史'}
+                    </Button>
+                  </Show>
+                  <MessageRow message={entry()} reads={reads()} latest={latestAssistantId() === id} />
+                </>
+              );
             }}
           />
         </Show>
@@ -339,7 +512,7 @@ function CopyStep(props: { text: string }) {
     </Show>
   );
 }
-const nestedScroll = 'pre, .table-scroll';
+const nestedScroll = 'pre:not(.tool-scroll pre), .table-scroll, .tool-scroll';
 function resultLabel(result?: MessageResult): string {
   switch (result?.kind) {
     case 'failed':
@@ -367,6 +540,9 @@ function phaseLabel(message: Message) {
 }
 function MessageRow(props: { message: Message; reads: ReturnType<typeof readGroups>; latest: boolean }) {
   const pane = usePane();
+  const demand = facts.reader();
+  demand.use(props.message.session_id, [props.message.id]);
+  onCleanup(demand.release);
   const busy = () => {
     header.version();
     return (
@@ -389,9 +565,15 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
   };
   const text = createMemo(() => messageText(props.message));
   const canCopy = () => !running() && !!text().trim();
+  const userInput = () => {
+    conversation.version();
+    const anchor = props.message.reply_to?.message_id;
+    return anchor && facts.messages.get(anchor)?.origin?.kind === 'user';
+  };
   const canRegenerate = () =>
     props.latest &&
     props.message.role === 'assistant' &&
+    userInput() &&
     !running() &&
     (!!text().trim() || props.message.parts.some((p) => p.body.kind === 'tool' || p.body.kind === 'image'));
   const hasActions = () => canCopy() || canRegenerate();
@@ -416,29 +598,61 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
   const scrollKey = (element: HTMLElement) => {
     const part = element.closest<HTMLElement>('[data-part]');
     if (!part) return;
-    return `${part.dataset.part}:${[...part.querySelectorAll(nestedScroll)].indexOf(element)}`;
+    const section = element.closest<HTMLElement>('.tool-section');
+    const call = element.closest<HTMLElement>('[data-call]');
+    const owner = section ?? part;
+    const detail =
+      section && call
+        ? `${call.dataset.call}:${section.classList.contains('tool-input') ? 'input' : 'output'}:`
+        : '';
+    return `${part.dataset.part}:${detail}${[...owner.querySelectorAll(nestedScroll)].indexOf(element)}`;
   };
   onMount(() => {
+    const restored = new WeakSet<HTMLElement>();
     const saveScroll = (event: Event) => {
       const node = event.target as HTMLElement;
       if (!node.matches(nestedScroll)) return;
       const key = scrollKey(node);
+      if (!restored.has(node) && key && messageReading.scrolls.has(key)) return;
       if (key) messageReading.scrolls.set(key, { top: node.scrollTop, left: node.scrollLeft });
     };
     entryElement.addEventListener('scroll', saveScroll, { capture: true, passive: true });
     onCleanup(() => entryElement.removeEventListener('scroll', saveScroll, true));
     // Transcript places its existing part nodes in an effect after this owner mounts.
-    const restore = requestAnimationFrame(() => {
+    let frame = 0;
+    const restore = () => {
+      frame = 0;
       for (const element of entryElement.querySelectorAll<HTMLElement>(nestedScroll)) {
+        if (restored.has(element)) continue;
         const key = scrollKey(element);
         const saved = key ? messageReading.scrolls.get(key) : undefined;
         if (saved) {
           element.scrollTop = saved.top;
           element.scrollLeft = saved.left;
         }
+        if (
+          !saved ||
+          (Math.abs(element.scrollTop - saved.top) < 1 && Math.abs(element.scrollLeft - saved.left) < 1)
+        )
+          restored.add(element);
       }
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(restore);
+    };
+    // Lazy tool results can insert their nested scrollports after the message has mounted.
+    const contents = new MutationObserver(schedule);
+    contents.observe(entryElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden'],
     });
-    onCleanup(() => cancelAnimationFrame(restore));
+    schedule();
+    onCleanup(() => {
+      contents.disconnect();
+      cancelAnimationFrame(frame);
+    });
   });
   const ids = createMemo(() => props.message.parts.map((p) => p.id));
   const toolCount = createMemo(() => props.message.parts.filter((part) => part.body.kind === 'tool').length);
@@ -482,7 +696,17 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
               reading={messageReading}
               groups={groups()}
             />
-            <Show when={result()?.kind === 'failed' && props.message.reply_to}>
+            <Show when={props.message.changes}>
+              {(changes) => (
+                <FileChangeCard
+                  sessionId={props.message.session_id}
+                  messageId={props.message.id}
+                  changes={changes()}
+                  reading={messageReading}
+                />
+              )}
+            </Show>
+            <Show when={result()?.kind === 'failed' && userInput()}>
               <Button
                 class="secondary-button"
                 disabled={busy()}
@@ -520,9 +744,9 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
       >
         <Step
           kind="input"
-          user={!props.message.source}
+          user={props.message.origin?.kind === 'user'}
           actions={
-            props.message.source ? undefined : (
+            props.message.origin?.kind !== 'user' ? undefined : (
               <>
                 <IconButton
                   class="step-action"
@@ -553,6 +777,9 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
             )
           }
         >
+          <Show when={props.message.origin && props.message.origin.kind !== 'user' && props.message.origin}>
+            {(origin) => <div class="process-label">{originLabel(origin())}</div>}
+          </Show>
           <For each={ids()}>
             {(id) => {
               const part = () => props.message.parts.find((p) => p.id === id)!;
@@ -641,6 +868,8 @@ function Transcript(props: {
       const part = () => byId().get(id);
       const content = children(() => (
         <PartStep
+          sessionId={props.message.session_id}
+          messageId={props.message.id}
           part={part()}
           live={partIsActive(part(), props.message.parts.at(-1)?.id, props.streaming)}
           reads={props.reads}
@@ -740,6 +969,7 @@ function createProcessHost(saved: ProcessReading | undefined, remember: (positio
   let measureFrame = 0;
   const pendingSizes = new Map<Element, ResizeObserverEntry>();
   const measured = new Set<Element>();
+  const changedContent = new Set<Element>();
   const measureSizes = () => {
     measureFrame = 0;
     const entries = [...pendingSizes.values()];
@@ -749,16 +979,21 @@ function createProcessHost(saved: ProcessReading | undefined, remember: (positio
     if (changedWidth) {
       measuredWidth = width;
       // Cached intrinsic heights belong to the old line width. Read natural sizes once on resize.
-      for (const node of measured) node.removeAttribute('data-measured');
+      for (const node of measured) changedContent.add(node);
     }
-    const updates = changedWidth
-      ? [...measured].map((node) => ({
+    for (const node of changedContent) node.removeAttribute('data-measured');
+    const updates = [
+      ...[...changedContent]
+        .filter((node) => node.parentElement === element)
+        .map((node) => ({
           node: node as HTMLElement,
           height: node.getBoundingClientRect().height,
-        }))
-      : entries
-          .filter((entry) => entry.target !== element)
-          .map((entry) => ({ node: entry.target as HTMLElement, height: entry.borderBoxSize[0]?.blockSize }));
+        })),
+      ...entries
+        .filter((entry) => entry.target !== element && !changedContent.has(entry.target))
+        .map((entry) => ({ node: entry.target as HTMLElement, height: entry.borderBoxSize[0]?.blockSize })),
+    ];
+    changedContent.clear();
     for (const { node, height } of updates) {
       if (!height) continue; // A collapsed process must not overwrite remembered sizes with zero.
       const value = `${height}px`;
@@ -770,6 +1005,22 @@ function createProcessHost(saved: ProcessReading | undefined, remember: (positio
   const sizes = new ResizeObserver((entries) => {
     for (const entry of entries) pendingSizes.set(entry.target, entry);
     if (!measureFrame) measureFrame = requestAnimationFrame(measureSizes);
+  });
+  // Offscreen intrinsic sizes do not notice lazy result insertion or disclosure changes.
+  const contents = new MutationObserver((records) => {
+    for (const record of records) {
+      const target = record.target instanceof Element ? record.target : record.target.parentElement;
+      const step = target?.closest('.conversation-step');
+      if (step?.parentElement === element) changedContent.add(step);
+    }
+    if (changedContent.size && !measureFrame) measureFrame = requestAnimationFrame(measureSizes);
+  });
+  contents.observe(element, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['hidden'],
   });
   sizes.observe(element);
   const follow = () => {
@@ -844,6 +1095,8 @@ function createProcessHost(saved: ProcessReading | undefined, remember: (positio
       if (wasOpen)
         remember({ top: typeof anchor === 'number' ? anchor : element.scrollTop, following: stick });
       sizes.disconnect();
+      contents.disconnect();
+      changedContent.clear();
       cancelAnimationFrame(measureFrame);
       pendingSizes.clear();
       cancelAnimationFrame(frame);

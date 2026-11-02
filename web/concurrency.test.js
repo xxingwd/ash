@@ -9,10 +9,16 @@ assert.ok(directory?.startsWith('/tmp/'), 'Use the isolated browser fixture with
 
 async function connect() {
   const socket = new WebSocket(base.replace(/^http/, 'ws') + '/rpc');
-  await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-  let serial = 0, notifications = 0;
-  const pending = new Map(), completed = new Map(), waiters = new Map();
-  socket.onmessage = ({data}) => {
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    socket.onerror = reject;
+  });
+  let serial = 0,
+    notifications = 0;
+  const pending = new Map(),
+    completed = new Map(),
+    waiters = new Map();
+  socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     if (message.method === 'event') {
       notifications++;
@@ -28,15 +34,19 @@ async function connect() {
       else promise?.resolve(message.result);
     }
   };
-  const call = (method, params) => new Promise((resolve, reject) => {
-    const id = String(++serial);
-    pending.set(id, {resolve, reject});
-    socket.send(JSON.stringify({jsonrpc: '2.0', id, method, params}));
-  });
-  await call('initialize', {protocol_version: 2});
+  const call = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = String(++serial);
+      pending.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  await call('initialize', { protocol_version: 7 });
   return {
     call,
-    end: id => completed.has(id) ? Promise.resolve(completed.get(id)) : new Promise(resolve => waiters.set(id, resolve)),
+    end: (id) =>
+      completed.has(id)
+        ? Promise.resolve(completed.get(id))
+        : new Promise((resolve) => waiters.set(id, resolve)),
     notifications: () => notifications,
     close: () => socket.close(),
   };
@@ -47,39 +57,75 @@ async function processUsage() {
   if (!pid) return null;
   const stat = (await readFile(`/proc/${pid}/stat`, 'utf8')).split(') ')[1].trim().split(/\s+/);
   const status = await readFile(`/proc/${pid}/status`, 'utf8');
-  return {rss_kib: Number(status.match(/^VmRSS:\s+(\d+)/m)[1]), cpu_ticks: Number(stat[11]) + Number(stat[12])};
+  return {
+    rss_kib: Number(status.match(/^VmRSS:\s+(\d+)/m)[1]),
+    cpu_ticks: Number(stat[11]) + Number(stat[12]),
+  };
 }
-const percentile = (values, fraction) => Math.round([...values].sort((a,b) => a-b)[Math.ceil(values.length * fraction) - 1] * 100) / 100;
-const timeout = setTimeout(() => { console.error('Concurrency fixture exceeded 30 seconds'); process.exit(1); }, 30_000);
+const percentile = (values, fraction) =>
+  Math.round([...values].sort((a, b) => a - b)[Math.ceil(values.length * fraction) - 1] * 100) / 100;
+const timeout = setTimeout(() => {
+  console.error('Concurrency fixture exceeded 30 seconds');
+  process.exit(1);
+}, 30_000);
 try {
   for (const count of [1, 10]) {
-    const peers = await Promise.all(Array.from({length: count}, connect));
+    const peers = await Promise.all(Array.from({ length: count }, connect));
     try {
-      const project = await peers[0].call('project/create', {directory});
-      const enqueue = [], terminal = [];
+      const project = await peers[0].call('project/create', { directory });
+      const enqueue = [],
+        terminal = [];
       const before = await processUsage();
-      await Promise.all(peers.map(async peer => {
-        const session_id = randomUUID();
-        await peer.call('session/create', {session_id, project_id: project.id});
-        await peer.call('subscription/subscribe', {scope: {kind: 'session', session_id}});
-        const started = performance.now();
-        const ended = peer.end(session_id);
-        const snapshot=await peer.call('session/read',{session_id});
-        await peer.call('session/send', {branch_id:snapshot.sessions.find(s=>s.id===session_id).selected_branch_id, message_id: randomUUID(), input: {content: [{kind: 'text', text: 'concurrency'}]}});
-        enqueue.push(performance.now() - started);
-        const turn = await ended;
-        terminal.push(performance.now() - started);
-        assert.equal(turn.result.kind, 'stopped');
-        const page = await peer.call('session/read', {session_id});
-        assert.deepEqual(page.messages.map(message=>message.role), ['user','assistant']);
-      }));
+      await Promise.all(
+        peers.map(async (peer) => {
+          const session_id = randomUUID();
+          await peer.call('session/create', { session_id, project_id: project.id });
+          await peer.call('subscription/subscribe', { scope: { kind: 'session', session_id } });
+          const started = performance.now();
+          const ended = peer.end(session_id);
+          const snapshot = await peer.call('session/read', { session_id });
+          await peer.call('session/send', {
+            branch_id: snapshot.sessions.find((s) => s.id === session_id).selected_branch_id,
+            message_id: randomUUID(),
+            input: { content: [{ kind: 'text', text: 'concurrency' }] },
+          });
+          enqueue.push(performance.now() - started);
+          const turn = await ended;
+          terminal.push(performance.now() - started);
+          assert.equal(turn.result.kind, 'stopped');
+          const page = await peer.call('session/read', { session_id });
+          assert.deepEqual(
+            page.messages.map((message) => message.role),
+            ['user', 'assistant'],
+          );
+        }),
+      );
       const settled = await processUsage();
-      const events = peers.map(peer => peer.notifications());
+      const events = peers.map((peer) => peer.notifications());
       // A test-only idle interval measures silence; production scheduling has no timer scan.
       await delay(1000);
-      assert.deepEqual(peers.map(peer => peer.notifications()), events);
+      assert.deepEqual(
+        peers.map((peer) => peer.notifications()),
+        events,
+      );
       const idle = await processUsage();
-      console.log(JSON.stringify({clients: count, sessions: count, enqueue_p50_ms: percentile(enqueue, .5), enqueue_p95_ms: percentile(enqueue, .95), terminal_p95_ms: percentile(terminal, .95), rss_before_kib: before?.rss_kib, rss_settled_kib: settled?.rss_kib, rss_idle_kib: idle?.rss_kib, idle_cpu_ticks: idle && settled ? idle.cpu_ticks - settled.cpu_ticks : null}));
-    } finally { peers.forEach(peer => peer.close()); }
+      console.log(
+        JSON.stringify({
+          clients: count,
+          sessions: count,
+          enqueue_p50_ms: percentile(enqueue, 0.5),
+          enqueue_p95_ms: percentile(enqueue, 0.95),
+          terminal_p95_ms: percentile(terminal, 0.95),
+          rss_before_kib: before?.rss_kib,
+          rss_settled_kib: settled?.rss_kib,
+          rss_idle_kib: idle?.rss_kib,
+          idle_cpu_ticks: idle && settled ? idle.cpu_ticks - settled.cpu_ticks : null,
+        }),
+      );
+    } finally {
+      peers.forEach((peer) => peer.close());
+    }
   }
-} finally { clearTimeout(timeout); }
+} finally {
+  clearTimeout(timeout);
+}

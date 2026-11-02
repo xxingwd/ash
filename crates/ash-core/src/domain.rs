@@ -1,42 +1,69 @@
-use crate::{Content, Input, SessionId};
+use crate::{Content, MessageRef, MessageResult};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct QueueOrder(pub u64);
 
-/// Immutable input projection embedded in one confirmed tool result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReceivedInput {
-    pub message_id: crate::MessageId,
-    pub session_id: SessionId,
-    pub input: Input,
-}
-impl ReceivedInput {
-    pub fn model_input(&self) -> Input {
-        Input {
-            content: wrap_agent_message(
-                self.input.content.clone(),
-                self.session_id,
-                self.message_id,
-            ),
-        }
-    }
+/// Whether a pending input can authorize a new execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    Active,
+    Passive,
 }
 
-/// Wrap content in the model-visible agent envelope. Callers supply the ids that
-/// belong to their own fact: a received input uses its local ids, while a sourced
-/// user message uses the origin ids.
-pub fn wrap_agent_message(
-    mut content: Vec<Content>,
-    session_id: impl std::fmt::Display,
-    message_id: impl std::fmt::Display,
-) -> Vec<Content> {
-    content.insert(
-        0,
-        Content::Text(format!(
-            "<agent_message session_id=\"{session_id}\" message_id=\"{message_id}\">"
-        )),
-    );
-    content.push(Content::Text("</agent_message>".into()));
-    content
+/// Trusted authorship. References describe provenance, never control permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InputOrigin {
+    User,
+    Agent {
+        source: MessageRef,
+    },
+    AgentFinished {
+        execution: MessageRef,
+        result: MessageResult,
+    },
+    RequestCancelled {
+        request: MessageRef,
+    },
+}
+impl InputOrigin {
+    pub fn source(&self) -> Option<&MessageRef> {
+        match self {
+            Self::User => None,
+            Self::Agent { source } => Some(source),
+            Self::AgentFinished { execution, .. } => Some(execution),
+            Self::RequestCancelled { request } => Some(request),
+        }
+    }
+    pub fn source_mut(&mut self) -> Option<&mut MessageRef> {
+        match self {
+            Self::User => None,
+            Self::Agent { source } => Some(source),
+            Self::AgentFinished { execution, .. } => Some(execution),
+            Self::RequestCancelled { request } => Some(request),
+        }
+    }
+    pub fn model_content(&self, content: Vec<Content>) -> Vec<Content> {
+        let Some(source) = self.source() else {
+            return content;
+        };
+        let (tag, detail) = match self {
+            Self::User => return content,
+            Self::Agent { .. } => ("agent_message", String::new()),
+            Self::AgentFinished { result, .. } => (
+                "agent_finished",
+                format!(" status='{}'", crate::escape_xml(&format!("{result:?}"))),
+            ),
+            Self::RequestCancelled { .. } => ("request_cancelled", String::new()),
+        };
+        std::iter::once(Content::Text(format!(
+            "<{tag} session_id=\"{}\" message_id=\"{}\"{detail}>",
+            source.session_id, source.message_id
+        )))
+        .chain(content)
+        .chain(std::iter::once(Content::Text(format!("</{tag}>"))))
+        .collect()
+    }
 }

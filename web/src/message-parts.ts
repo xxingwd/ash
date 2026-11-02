@@ -7,11 +7,7 @@ export function visiblePart(part: Part, reads?: ReturnType<typeof readGroups>) {
     case 'reasoning':
       return !!part.body.text.trim();
     case 'tool':
-      return (
-        part.body.name !== 'read' ||
-        part.body.progress.kind !== 'finished' ||
-        reads?.get(part.id)?.length !== 0
-      );
+      return reads?.get(part.id)?.length !== 0;
     default:
       return true;
   }
@@ -24,6 +20,8 @@ export function isCompacting(part?: Part) {
 export function partIsActive(part: Part | undefined, lastId: string | undefined, running: boolean): boolean {
   if (!running || !part) return false;
   switch (part.body.kind) {
+    case 'reasoning':
+      return !part.body.finished;
     case 'tool':
       return part.body.progress.kind !== 'finished';
     case 'summary':

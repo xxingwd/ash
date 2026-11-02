@@ -1,6 +1,13 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mockConversation, waitForApp, makeMessage, textPart, toolPart } from './test-helpers.js';
+import {
+  mockConversation,
+  waitForApp,
+  makeMessage,
+  textPart,
+  toolPart,
+  toolPreview,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -26,11 +33,11 @@ try {
         toolPart({
           id: `disclosure-tool-${i}`,
           name: 'bash',
-          arguments: { command: `echo ${i}` },
+          preview: toolPreview(`echo ${i}`),
+          input: { command: `echo ${i}` },
           result: {
             kind: 'ok',
             text: Array.from({ length: 80 }, (_, j) => `Output line ${j}`).join('\n'),
-            messages: [],
             attachments: [],
           },
         }),
@@ -107,9 +114,9 @@ try {
         const win = document.querySelector('#message-disclosures .process-window');
         win.scrollTop = 40;
         win.dispatchEvent(new Event('scroll'));
-        // Model a late image/font size change in the already rendered tool output.
-        const output = win.querySelector('[data-part="disclosure-tool-4"] .tool-output pre');
-        output.style.maxHeight = '400px';
+        // Model late sizing of pending tool details while their input/output is still loading.
+        const output = win.querySelector('[data-part="disclosure-tool-4"] .tool-card-body');
+        output.style.minHeight = '400px';
       });
       await page.evaluate(() => window.resumeDisclosureFrames());
       await frames(page);
@@ -119,7 +126,7 @@ try {
         'An older reveal cannot overwrite a newer reading position even when content grows',
       );
 
-      // Passive summary updates are not a user request to move the reading viewport.
+      // Passive message metadata updates are not a user request to move the reading viewport.
       const summary = makeMessage(
         'summary-disclosure',
         'render-session',
@@ -161,14 +168,22 @@ try {
       await trigger.click();
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
-      assert.ok(await trigger.evaluate((node) => {
-        const content = document.getElementById(node.getAttribute('aria-controls'));
-        return content && !content.hidden && content.contains(node.parentElement.querySelector('.markdown'));
-      }), 'Summary exposes its mounted content through aria-controls');
+      assert.ok(
+        await trigger.evaluate((node) => {
+          const content = document.getElementById(node.getAttribute('aria-controls'));
+          return (
+            content && !content.hidden && content.contains(node.parentElement.querySelector('.markdown'))
+          );
+        }),
+        'Summary exposes its mounted content through aria-controls',
+      );
       const beforeRestore = await page.locator('#conversation').evaluate((host) => host.scrollTop);
-      summary.parts[0].body.progress.elapsed_seconds = 1;
+      summary.execution.usage.output_tokens = 1;
       fixture.emit(summary);
-      await trigger.getByText('· 1s', { exact: false }).waitFor();
+      await page
+        .locator('#message-summary-disclosure .message-stats')
+        .getByText('1 out', { exact: true })
+        .waitFor();
       await frames(page);
       assert.equal(
         await page.locator('#conversation').evaluate((host) => host.scrollTop),
@@ -183,15 +198,23 @@ try {
       await trigger.press('Enter');
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true', 'Keyboard opening still works');
-      assert.ok(await content.evaluate((node) => node.isConnected), 'Keyboard reopening retains summary Markdown');
-      assert.ok(await trigger.evaluate((node) => node === document.activeElement), 'Keyboard reopening retains focus');
+      assert.ok(
+        await content.evaluate((node) => node.isConnected),
+        'Keyboard reopening retains summary Markdown',
+      );
+      assert.ok(
+        await trigger.evaluate((node) => node === document.activeElement),
+        'Keyboard reopening retains focus',
+      );
 
       // Closing before the queued reveal runs must cancel it, even when the trigger is clipped.
       await trigger.click();
       summary.parts.unshift(textPart('summary-prefix', paragraphs('Before summary')));
       fixture.emit(summary);
       const summaryWindow = page.locator('#message-summary-disclosure .process-window');
-      await summaryWindow.getByText('Before summary paragraph 49', { exact: true }).waitFor({ state: 'attached' });
+      await summaryWindow
+        .getByText('Before summary paragraph 49', { exact: true })
+        .waitFor({ state: 'attached' });
       await frames(page);
       await summaryWindow.evaluate((node) => {
         node.scrollTop = 0;
@@ -210,10 +233,16 @@ try {
       });
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
-      assert.equal(await summaryWindow.evaluate((node) => node.scrollTop), beforeClose.top,
-        'A summary closed before its queued reveal cannot move the process');
-      assert.equal(await page.locator('#conversation').evaluate((node) => node.scrollTop), beforeClose.outerTop,
-        'A summary closed before its queued reveal cannot move the conversation');
+      assert.equal(
+        await summaryWindow.evaluate((node) => node.scrollTop),
+        beforeClose.top,
+        'A summary closed before its queued reveal cannot move the process',
+      );
+      assert.equal(
+        await page.locator('#conversation').evaluate((node) => node.scrollTop),
+        beforeClose.outerTop,
+        'A summary closed before its queued reveal cannot move the conversation',
+      );
       assert.deepEqual(errors, []);
       await page.close();
     }

@@ -1,5 +1,6 @@
 //! Local HTTP resources and a JSON-RPC WebSocket client boundary.
 mod assets;
+mod attachments;
 mod dto;
 mod rpc;
 mod settings;
@@ -27,6 +28,7 @@ struct WebState {
     app: Arc<App>,
     shutdown: CancellationToken,
     terminal_slots: Arc<tokio::sync::Semaphore>,
+    read_slots: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Debug)]
 enum ApiError {
@@ -52,9 +54,9 @@ impl From<ash_core::AshError> for ApiError {
         match error {
             ash_core::AshError::App(ash_core::AppError::NotFound) => Self::NotFound(message),
             ash_core::AshError::App(ash_core::AppError::Forbidden) => Self::Forbidden(message),
-            ash_core::AshError::App(ash_core::AppError::PayloadTooLarge) => {
-                Self::PayloadTooLarge(message)
-            }
+            ash_core::AshError::App(
+                ash_core::AppError::PayloadTooLarge | ash_core::AppError::MessageTooLarge { .. },
+            ) => Self::PayloadTooLarge(message),
             ash_core::AshError::App(
                 ash_core::AppError::Overloaded | ash_core::AppError::StorageUnavailable,
             ) => Self::Unavailable(message),
@@ -100,6 +102,7 @@ fn router_with_shutdown(app: Arc<App>, shutdown: CancellationToken) -> Router {
         app,
         shutdown,
         terminal_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        read_slots: Arc::new(tokio::sync::Semaphore::new(4)),
     };
     Router::new()
         .route(
@@ -107,6 +110,7 @@ fn router_with_shutdown(app: Arc<App>, shutdown: CancellationToken) -> Router {
             get(|| async { Json(serde_json::json!({"status":"ok"})) }),
         )
         .route("/rpc", get(rpc::upgrade))
+        .route("/api/session/attachment", get(attachments::read))
         .route(
             "/api/settings/models",
             get(settings::models).put(settings::save_models),

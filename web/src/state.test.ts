@@ -9,12 +9,13 @@ const input = (id: string, order = '1'): Message => ({
   parent_id: null,
   role: 'user',
   kind: 'normal',
-  parts: [{ id: `part-${id}`, body: { kind: 'text', text: 'same' } }],
+  parts: [{ id: `part-${id}`, durability: 'confirmed', body: { kind: 'text', text: 'same' } }],
   queue_order: order,
   queue: { kind: 'queued' },
   execution: null,
   reply_to: null,
-  source: null,
+  mode: 'active',
+  origin: { kind: 'user' },
   created_at: '',
 });
 const output = (): Message => ({
@@ -25,6 +26,10 @@ const output = (): Message => ({
   execution: { kind: 'running', started_at: '', usage },
 });
 const snapshot = (messages: Message[]): Snapshot => ({
+  history: null,
+  queue_next: null,
+  queue_range_id: null,
+  communications: { entries: [], before: null },
   scope: { kind: 'session', session_id: 's' },
   projects: [],
   sessions: [],
@@ -32,6 +37,54 @@ const snapshot = (messages: Message[]): Snapshot => ({
   messages,
 });
 describe('canonical message projection', () => {
+  it('does not reuse confirmed identities from another service instance', () => {
+    const state = new Projection();
+    state.put(input('same-id'));
+    state.queueNext.set('s', 'old-cursor');
+    state.communications.set('same-id', {
+      id: 'same-id',
+      session_id: 's',
+      source: { session_id: 'source', message_id: 'source-message', part_id: null },
+      queue: { kind: 'queued' },
+      created_at: '',
+      text: 'old',
+    });
+    state.resetInstance();
+    expect(state.messages.size).toBe(0);
+    expect(state.communications.size).toBe(0);
+    expect(state.queueNext.size).toBe(0);
+  });
+  it('releases evicted ranges and publishes the gap while protecting a reader', () => {
+    const state = new Projection();
+    const released: string[] = [],
+      changed: string[] = [];
+    state.releaseRange = (_, id) => released.push(id);
+    state.trimmed = (ids) => changed.push(...ids);
+    for (let i = 0; i < 241; i++) {
+      const message = input(String(i));
+      state.put(message);
+      state.ranges.set(String(i), {
+        sessionId: 's',
+        range: {
+          range_id: String(i),
+          branch_id: 'b',
+          path_head: String(i),
+          start_depth: i,
+          message_ids: [message.id],
+          before: null,
+          after: null,
+        },
+      });
+    }
+    const reader = state.reader();
+    reader.use('s', ['0']);
+    state.trim();
+    expect(state.messages.has('0')).toBe(true);
+    expect(state.messages.has('1')).toBe(false);
+    expect(released).not.toContain('0');
+    expect(changed).toContain('s');
+    reader.release();
+  });
   it('retains unchanged part identities across refreshed snapshots', () => {
     const state = new Projection(),
       original = input('in');
@@ -44,7 +97,10 @@ describe('canonical message projection', () => {
       message = output();
     state.put({
       ...message,
-      parts: [...message.parts, { id: 'temporary', body: { kind: 'text', text: 'retry me' } }],
+      parts: [
+        ...message.parts,
+        { id: 'temporary', durability: 'confirmed', body: { kind: 'text', text: 'retry me' } },
+      ],
     });
     state.put(message);
     expect(state.messages.get('out')?.parts).toEqual(message.parts);
@@ -145,8 +201,12 @@ describe('canonical message projection', () => {
     });
     for (let i = 0; i < 50; i++)
       state.apply({
-        kind: 'message_upsert',
-        message: { ...output(), parts: [{ id: 'stream', body: { kind: 'text', text: String(i) } }] },
+        kind: 'message_baseline',
+        range_id: 'test-range',
+        message: {
+          ...output(),
+          parts: [{ id: 'stream', durability: 'temporary', body: { kind: 'text', text: String(i) } }],
+        },
       });
     expect(state.messages.get('out')?.parts[0].body).toEqual({ kind: 'text', text: '49' });
     expect(state.messages.size).toBe(601);

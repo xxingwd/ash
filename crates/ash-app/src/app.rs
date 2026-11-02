@@ -4,7 +4,9 @@ use crate::{
     storage::{Result, Store},
     AppConfig, BranchChange, Models, Observer, Project, Scope, SessionView,
 };
-use ash_core::{AppError, AshError, BranchId, Input, Message, MessageId, ProjectId, SessionId};
+use ash_core::{
+    AppError, AshError, BranchId, Input, Message, MessageId, PartId, ProjectId, SessionId,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -15,6 +17,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 
 pub struct App {
+    instance_id: uuid::Uuid,
     config: Arc<AppConfig>,
     sender: mpsc::Sender<Queued>,
     control: mpsc::Sender<Queued>,
@@ -55,6 +58,7 @@ impl App {
         let runtime = Runtime::new(store, resources, selected, models);
         let task = tokio::spawn(runtime.run(receiver, controls));
         Ok(Self {
+            instance_id: uuid::Uuid::new_v4(),
             config,
             sender,
             control,
@@ -65,6 +69,9 @@ impl App {
     }
     pub fn data_directory(&self) -> &Path {
         &self.config.data_dir
+    }
+    pub fn instance_id(&self) -> uuid::Uuid {
+        self.instance_id
     }
     pub(crate) async fn call<T>(
         &self,
@@ -173,8 +180,127 @@ impl App {
         self.call(false, 0, |reply| Command::Message { id, reply })
             .await
     }
-    pub async fn file_change_patch(&self, id: MessageId, position: u32) -> Result<Option<String>> {
+    pub async fn public_message(
+        &self,
+        session_id: SessionId,
+        message_id: MessageId,
+    ) -> Result<Arc<crate::MessageView>> {
+        self.call(false, 0, |reply| Command::PublicMessage {
+            session_id,
+            message_id,
+            reply,
+        })
+        .await
+    }
+    /// Read only the requested durable text Parts, in execution order.
+    pub async fn confirmed_text(
+        &self,
+        id: MessageId,
+        part_ids: Vec<PartId>,
+    ) -> Result<Vec<(PartId, String)>> {
+        self.call(false, 0, |reply| Command::ConfirmedText {
+            id,
+            part_ids,
+            reply,
+        })
+        .await
+    }
+    pub async fn tool_input(
+        &self,
+        session_id: SessionId,
+        message_id: MessageId,
+        part_id: ash_core::PartId,
+    ) -> Result<crate::ToolInputResponse> {
+        self.call(false, 0, |reply| Command::ToolInput {
+            session_id,
+            message_id,
+            part_id,
+            reply,
+        })
+        .await
+    }
+    pub async fn tool_result(
+        &self,
+        session_id: SessionId,
+        message_id: MessageId,
+        part_id: ash_core::PartId,
+    ) -> Result<crate::ToolResultResponse> {
+        self.call(false, 0, |reply| Command::ToolResult {
+            session_id,
+            message_id,
+            part_id,
+            reply,
+        })
+        .await
+    }
+    pub async fn attachment(
+        &self,
+        session_id: SessionId,
+        message_id: MessageId,
+        part_id: ash_core::PartId,
+        position: u32,
+    ) -> Result<crate::Attachment> {
+        self.call(false, 0, |reply| Command::Attachment {
+            session_id,
+            message_id,
+            part_id,
+            position,
+            reply,
+        })
+        .await
+    }
+    pub async fn read(
+        &self,
+        observer: u64,
+        registration: u64,
+        request_id: String,
+        request: crate::ReadRequest,
+    ) -> Result<()> {
+        self.call(false, request_id.len(), |reply| Command::Read {
+            observer,
+            registration,
+            request_id,
+            request,
+            reply,
+        })
+        .await
+    }
+    pub async fn cancel_read(
+        &self,
+        observer: u64,
+        registration: u64,
+        request_id: String,
+    ) -> Result<()> {
+        self.call(true, request_id.len(), |reply| Command::CancelRead {
+            observer,
+            registration,
+            request_id,
+            reply,
+        })
+        .await
+    }
+    pub async fn release_range(
+        &self,
+        observer: u64,
+        registration: u64,
+        range_id: String,
+    ) -> Result<()> {
+        self.call(true, range_id.len(), |reply| Command::ReleaseRange {
+            observer,
+            registration,
+            range_id,
+            reply,
+        })
+        .await
+    }
+    pub async fn file_change_patch(
+        &self,
+        session_id: SessionId,
+        id: MessageId,
+        position: u32,
+    ) -> Result<Option<String>> {
         self.call(false, 0, |reply| Command::FileChangePatch {
+            session_id,
             id,
             position,
             reply,
@@ -202,6 +328,14 @@ impl App {
     pub async fn read_session(&self, id: SessionId) -> Result<crate::Snapshot> {
         self.call(false, 0, |reply| Command::ReadSession { id, reply })
             .await
+    }
+    /// Explicit complete selected history for export and non-interactive consumers.
+    pub async fn export_history(&self, session_id: SessionId) -> Result<Vec<Arc<Message>>> {
+        self.call(false, 0, |reply| Command::ExportHistory {
+            session_id,
+            reply,
+        })
+        .await
     }
     pub async fn copy_session(&self, source: SessionId, destination: SessionId) -> Result<()> {
         self.call(false, 0, |reply| Command::CopySession {
@@ -382,10 +516,26 @@ impl App {
             .await
     }
     pub async fn subscribe(&self, observer: u64, registration: u64, scope: Scope) -> Result<()> {
+        self.subscribe_with_limit(
+            observer,
+            registration,
+            scope,
+            crate::HistoryLimit::default(),
+        )
+        .await
+    }
+    pub async fn subscribe_with_limit(
+        &self,
+        observer: u64,
+        registration: u64,
+        scope: Scope,
+        history_limit: crate::HistoryLimit,
+    ) -> Result<()> {
         self.call(false, 0, |reply| Command::Subscribe {
             observer,
             registration,
             scope,
+            history_limit,
             reply,
         })
         .await

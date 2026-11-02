@@ -1,84 +1,99 @@
 # 协作契约
 
-Session 保存 parent_id/root_id；Runtime 独占投递、调度、取消、权限校验、结果预留及确认。
-Agent 只在执行 Message 时存在，冷会话也能接收输入。输入与结果都复用 Message、Part 和持久队列；
-普通输入调度遵循 FIFO，同步结果按确切请求身份返回当前工具。
+Session 保存 parent_id/root_id；单 Runtime 独占投递、调度、等待、取消和权限校验。
+Agent 只在执行 Message 时运行，空闲会话仍可持久接收输入。Message 保存正文，Received Part
+保存本地输入的接收位置；工具结果只返回操作信息，不夹带其他 Agent 的报告。
+
+## 工具
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| create_agent | profile?、message?、reply_mode? | 根创建直属子并使用当前全局默认模型；session_id 和 request_id 由宿主生成并返回；可选首条输入与创建同事务提交 |
-| send_message | session_id、message、request_id?、reply_mode?、in_reply_to? | 向父或直属子投递输入，不打断当前执行 |
-| cancel_request | request_id | 撤回自己发送的排队请求，或取消对应执行并等待收尾 |
-| agent_status | 空对象 | 查询自己、父和直属子当前状态 |
-| remove_agent | session_id | 停止直属子、等待收尾并永久删除其会话和历史 |
+| spawn_agent | message、profile?（default/explore/review） | 根创建直属子，必带首任务；使用当前全局默认模型，事务返回 agent_id/message_id |
+| send_message | agent_id、message | 向父或直属子投递 Passive 输入；入队即返回 |
+| followup_task | agent_id、message | 根向直属子投递 Active 输入；可继续使用已有子 Agent |
+| wait_agent | agent_ids?、timeout? | 等待输入或任一目标就绪；返回原因和状态，不消费正文 |
+| list_agents | 空对象 | 查询自己、父和直属子；不启用调度 |
+| interrupt_agent | agent_id | 根停止直属子并等待收尾，保留会话、历史和排队输入 |
 
-来源 MessageRef(session_id,message_id,part_id) 由可信 ToolContext 注入，模型不能指定发起者或
-结果返回目标。每次操作重新验证关系，历史概览和 Copy 来源不授予权限。根可以创建直属子，子
-不能继续创建子树；共享工作目录不提供文件系统隔离。
+根拥有六个工具；子仅拥有 send_message、wait_agent、list_agents。工具根据可信 ToolContext
+构造来源，每次调用验证当前执行与关系。历史来源、Copy 和 Agent 概览不赋予控制权。
+根不能向无关会话发送，子不能继续创建子树。所有 Agent 共用工作目录，不提供文件归属或隔离。
 
-创建始终使用当前全局默认模型，不继承父会话模型。session_id 由宿主自动生成；带首条输入时 request_id 也由宿主自动生成，并在工具结果中返回。
+spawn 的会话和首输入身份、send/followup 的输入身份由当前工具 PartId 稳定导出；同一调用重试
+返回同一事实，改变参数会冲突。不同工具调用创建不同输入，不接受模型指定来源或通知返回地址。
 
-创建返回 session_id；带首条输入时还返回 request_id（输入 MessageId）、execution_id 和 result。
-尚未完成时后两者为 null。创建的 session_id 和首条输入的 request_id 由宿主从当前工具 PartId
-的 UUID 稳定导出；同一调用重试返回已有会话和请求，不重复写入。不同创建调用产生独立子会话，
-后续通信使用返回的 session_id。发送时省略的 request_id 同样由当前工具 PartId 导出；跨调用
-重试发送需复用返回的 request_id 和原参数。相同身份改变参数会冲突。in_reply_to 只表达关联，
-不是消费或权限事实。
+## 输入与调度
 
-## 回复模式
+| 投递方式 | 空闲时 | 执行中 |
+| --- | --- | --- |
+| Active | 授予调度资格 | 下个安全边界接收 |
+| Passive | 持久保留，等待主动输入或显式 Resume | 下个安全边界接收 |
 
-reply_mode 是 none、sync、async，默认 none：
+用户输入、spawn 首任务和 followup_task 为 Active；send_message 与执行完成通知为 Passive。
+来源 InputOrigin 和投递 InputMode 分开建模，普通 Agent 消息也可以是 Active。
 
-- none：持久投递后返回，不自动回送结果；入队成功不等于工作完成。
-- sync：只向直属子发送，等待本请求的执行终态，通过本次工具结果返回，不等待发起会话的
-  普通输入队列排空。多个同步工具可并行。
-- async：持久投递后立即返回；执行终态时向原发起会话的当前所选分支持久投递关联结果。
+工具批次闭合后、请求模型前，执行按 QueueOrder 预留有界输入；Received 仅引用本地 MessageId。
+候选状态包含输入和最新有效 Context，预算校验及必要压缩成功后，Received、Parts、用量和
+Consumed 关联在同一事务确认。确认失败释放预留，正文仍 Queued；确认成功后不重复接收。
+首输入沿历史主链认领，后续输入在执行内接收，不各自启动一个新执行。
 
-请求身份复用输入 MessageId，执行身份复用 assistant MessageId，不增加 Task/Turn/Job。
-同步等待不等待整个子会话空闲，也不取任意下一条消息；进度与追问不能提前结束等待。完成、
-失败、取消、中断、目标删除都产生终态。结果包含最终文本、结构化图片及工具附件，不复制中间
-推理与完整工具日志。执行完成不表示业务目标一定成功。
+正常 EndTurn 还要经 Runtime 串行收口：有输入则继续；无输入则从 Open 变为 Closing，关闭本次
+接收并撤销本轮调度资格。其后到达的 Active 输入授予下一次资格，Passive 输入不重开执行。
+取消、失败、截断或显式 Yield 不因新输入隐式重试。Stop 和重启暂停不会被通知回调解除。
+Resume 明确授权处理已有输入，包括只有 Passive 的情况。CLI drain 不等待空闲被动队列。
 
-执行终态与结果入队使用同一 SQLite 事务；队列中被撤回的请求同样在撤回事务中生成取消结果。
-请求和结果 MessageId 保证交付幂等，重启恢复 Running→Interrupted 时也完成对应路由。内部
-agent_requests/agent_creations 只保存关联与幂等元数据，正文仍只有 Message/Part 一份事实。
-普通通信和结果通知没有自动结果路由，不产生循环应答。来源删除不删除已经投递到其他会话的正文。
+LoopControl::Yield 保留为公开工具扩展能力；内置协作工具当前不产生它。它在工具批次确认后结束
+当前执行，不承担等待或接收报告的职责，历史 MessageResult::Yielded 保持原语义。
 
-同步结果是当前执行的控制返回，不是从普通输入队列取下一条。活动同步工具按请求身份预留其
-确切结果 Message，即使发起会话中已有更早的排队输入，也可返回并确认该结果；否则父执行会
-等待只有它结束后才能处理的队首输入而死锁。这不允许同步工具消费任意通信、进度或其他请求的
-结果，也不改变、认领或消费更早的普通输入；这些输入仍按原 FIFO 顺序调度。
+ContextUpdate 继续按已有 prepare 生命周期维护可覆盖状态，不进入邮箱，不因读取而清除。
+wait 不替换插件机制；准备观察、revision、能力更新及确认路径继续使用现有 Extension。
 
-确认事务核对来源、输入和所属工具 Part，把 ToolOutput、ReceivedInput、消费关联和用量一起
-提交。取消或确认失败释放未确认预留，已确认消费不会恢复 Queued；同一请求重试返回原终态，
-已消费的结果不会再次附入 ReceivedInput。原工具已经结束时，未确认的结果保留为持久排队输入，
-不写入已结束的 Part；重启恢复同样不复活旧工具等待。普通调度（包括没有活动工具接收的结果）
-始终只认领队首，预留队首会阻塞后续输入，不跳过预留项。
+## 等待
 
-等待不占模型或普通工具许可。执行容量允许最多 32 个同步等待的父执行和 32 个可运行执行；
-新增第 33 个等待父执行在投递前返回 Overloaded，同一父的并行子请求共享一个等待名额。
-子不能向父同步委派，避免父子循环等待，不引入通用依赖图。
+wait_agent 是执行内临时注册，不持久化。timeout 默认 30 秒，允许 1–300 秒；显式目标固定为
+注册时的直属子，最多 200 个且不重复；不传目标时固定选择当时运行或有 Active 输入的直属子。
+目标删除返回 deleted；旧结果不会覆盖目标当前 running/queued 状态。
 
-## 取消与暂停
+返回 reason 为 input_available、target_ready、timed_out 或 no_targets，附目标状态元数据。
+当前会话任意待接收输入会结束它的全部等待，包括同一工具批次稍后注册的等待；正文随后经
+Received 统一接收。任一目标就绪即可结束，继续等其余目标时需再次调用 wait_agent。
 
-发起者只能取消自己的请求，不能据此停止目标会话或其他来源的工作。排队请求变为 Withdrawn；
-已认领请求仅取消 parent_id 匹配该输入的活动执行，并等待其收尾。迟到和重复取消返回原终态，
-不会误杀下一输入。同步工具取消默认取消对应请求；异步工具正常返回不取消请求。已确认内容与
-文件、命令等外部效果不回滚。
+等待不占模型或普通工具许可。最多 32 个等待执行和 32 个可运行执行，总活动执行不超过 64；
+同一执行的并行等待共享一个名额。取消、超时和执行结束只移除等待，不取消子执行；Stop、
+interrupt_agent 等显式操作才控制目标执行。重启不恢复旧等待。
 
-单请求取消允许队列继续；Failed/Interrupted 暂停。Stop 禁用根范围调度并取消、等待活动执行，
-保留排队输入。异步结果到达不抢占当前执行；自然空闲的会话可以继续，Stop 和重启后的暂停
-不能被结果回调绕过。Resume 或新输入恢复调度；读取、订阅、重连、取消归档和 Copy 不执行工作。
+## 完成通知
 
-## 展示与分支
+每个普通子执行产生一次 Passive AgentFinished 输入，不按收到的每条请求分别回送。
+执行终态与通知入队为同一个 SQLite 事务，通知身份由执行 MessageId 稳定生成。
+返回最终文本、图片和工具附件的有界内容，省略时明确标记，不回送推理和完整工具日志。
+执行结束不代表业务成功。手动压缩不产生通知。
 
-Context 中的 Agents 只含自己、父和直属子的身份、关系、运行/排队概览，不等待、不消费、不
-启用队列。完整快照包含所选路径、队列、分支游标及真实通信；后续投递/消费更新同一 Message，
-不需要独立通信日志。客户端不能把重连快照当作再次投递。
+完成事务使用父会话当时所选分支；已经投递的通知保留在原分支，不随选择迁移。
+父会话已删除时不建立悬空通知。恢复只处理本次从 Running 封口为 Interrupted 的执行，
+不扫描全部历史补发。原始来源删除不会删除已投递正文，也不撤销其历史来源标记。
 
-Fork 是同 Session 的共享历史分支，队列不转移，不复制 Agent 关系；切换前取消并等待当前执行。
-Regenerate 在原输入前分支并入队，Edit 返回草稿。Copy 创建独立根，复制全部持久历史并重映射
-内部结构化身份，不复制请求路由、控制权、子树或运行资源。所有操作保留已发生的外部效果。
+## 历史与展示
 
-旧 agent/message/wait_agent 工具已移除。不再提供“先异步发送，再显式等待任意旧请求”的接口；
-并行同步调用用于一起收集结果，异步调用用于结果驱动继续，两者模型轮次与成本可能不同。
+快照提供有界消息、队列和通信预览；Received 只含身份，展开后按需读取原输入正文和图片。
+通信预览、主链历史和 Received 引用共享同一 Message 事实；消费更新不重投递，重连不重新入队。
+来源展示使用 typed origin，不能解析正文 XML 猜测作者。
+
+Fork 共享同 Session 历史，队列不转移。Regenerate 仅允许原首输入为本人输入的执行，并只重新
+入队该首输入；后续已接收输入不重排。Edit 本人已接收输入时，在消费执行的首锚点之前分支，
+返回所编辑输入为草稿；旧分支及消费关联保持原样。通知首输入的执行不能重新生成。
+
+Copy 生成独立根，复制完整持久事实并重映射本地 Message/Part/Branch、Received 和摘要游标；
+外部来源只保留历史身份，不复制控制权、子树、调度资格和等待。删除原来源后副本仍能重放图片。
+所有历史操作均不回滚已经发生的文件修改和外部效果。
+
+## 调用示例
+
+根可并行调用 `spawn_agent({"message":"检查输入确认链路","profile":"review"})` 与
+`spawn_agent({"message":"检查模型适配器","profile":"explore"})`；每次返回
+`{"agent_id":"<SessionId>","message_id":"<MessageId>"}`，仅表示创建及投递成功。
+随后调用 `wait_agent({"agent_ids":["<A>","<B>"],"timeout":30})`。
+若返回 `{"reason":"input_available","agents":[{"agent_id":"<A>","state":"idle"},
+{"agent_id":"<B>","state":"running"}]}`，正文会经 Received 进入下一模型请求；
+之后只对 B 再次等待。最终业务是否通过仍由报告正文与证据判断。
+省略可选参数即可使用默认值，不能用空字符串代替未提供的 profile。

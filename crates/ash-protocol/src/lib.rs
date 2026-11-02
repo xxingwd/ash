@@ -556,36 +556,30 @@ mod tests {
     }
 
     #[test]
-    fn received_messages_preserve_provenance_and_image_boundaries_in_every_protocol() {
-        use ash_core::{MessageId, ReceivedInput, SessionId, ToolOutput};
-        let a = SessionId::new();
-        let b = SessionId::new();
-        let output = ToolOutput {
-            text: "wait status".into(),
-            messages: vec![
-                ReceivedInput {
+    fn received_inputs_follow_closed_tools_and_preserve_images_in_every_protocol() {
+        use ash_core::{InputOrigin, MessageId, MessageRef, SessionId, ToolOutput};
+        let source = SessionId::new();
+        let input = Input {
+            content: InputOrigin::Agent {
+                source: MessageRef {
+                    session_id: source,
                     message_id: MessageId::new(),
-                    session_id: a,
-                    input: Input {
-                        content: vec![
-                            Content::Text("image from Alice".into()),
-                            Content::Image {
-                                media_type: "image/png".into(),
-                                data: vec![1, 2, 3].into(),
-                            },
-                        ],
-                    },
+                    part_id: None,
                 },
-                ReceivedInput {
-                    message_id: MessageId::new(),
-                    session_id: b,
-                    input: "message from Bob".into(),
+            }
+            .model_content(vec![
+                Content::Text("report image".into()),
+                Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
                 },
-            ],
-            ..Default::default()
+            ]),
         };
-        let request =
-            test_support::request(vec![test_support::tool_result("wait-call", Ok(output))]);
+        let request = test_support::request(vec![
+            test_support::tool_result("wait-call", Ok(ToolOutput::from("wait status"))),
+            ash_core::Item::Input(std::sync::Arc::new(input)),
+            ash_core::Item::Text("answer after report".into()),
+        ]);
         for body in [
             anthropic::build_request(request.view()),
             completions::build_request(request.view()),
@@ -593,69 +587,17 @@ mod tests {
         ] {
             let wire = body.to_string();
             for text in [
-                a.to_string(),
-                b.to_string(),
+                source.to_string(),
                 "wait status".into(),
-                "image from Alice".into(),
-                "message from Bob".into(),
+                "report image".into(),
                 "AQID".into(),
+                "answer after report".into(),
             ] {
-                assert_eq!(wire.matches(text.as_str()).count(), 1, "{text}: {wire}");
+                assert_eq!(wire.matches(&text).count(), 1, "{text}: {wire}");
             }
-            assert!(wire.contains("Alice"));
-            assert!(wire.contains("agent_message"));
-            let blocks = if body.get("input").is_some() {
-                &body["input"][3]["content"]
-            } else if body["messages"][2]["role"] == "tool" {
-                &body["messages"][3]["content"]
-            } else {
-                &body["messages"][2]["content"][0]["content"]
-            };
-            let blocks = blocks.as_array().unwrap();
-            let image = blocks
-                .iter()
-                .position(|block| {
-                    matches!(
-                        block["type"].as_str(),
-                        Some("image" | "image_url" | "input_image")
-                    )
-                })
-                .unwrap();
-            assert!(blocks[image - 1].to_string().contains("image from Alice"));
-            assert!(blocks[..image]
-                .iter()
-                .any(|block| block.to_string().contains("Alice")));
-            assert!(blocks[image].to_string().contains("AQID"));
-            assert!(blocks[image + 1..]
-                .iter()
-                .any(|block| block.to_string().contains("Bob")));
-        }
-    }
-
-    #[test]
-    fn text_tool_messages_and_attachments_are_sent_once_without_a_following_user_block() {
-        let output = ash_core::ToolOutput {
-            text: "tool status".into(),
-            attachments: vec![Content::Text("attachment text".into())],
-            messages: vec![ash_core::ReceivedInput {
-                message_id: ash_core::MessageId::new(),
-                session_id: ash_core::SessionId::new(),
-                input: "received text".into(),
-            }],
-            ..Default::default()
-        };
-        let request = test_support::request(vec![test_support::tool_result("call", Ok(output))]);
-        for body in [
-            completions::build_request(request.view()),
-            responses::build_request(request.view()),
-        ] {
-            let wire = body.to_string();
-            for text in ["tool status", "attachment text", "received text"] {
-                assert_eq!(wire.matches(text).count(), 1, "{wire}");
-            }
-            let items = body.get("messages").or_else(|| body.get("input")).unwrap();
-            assert_eq!(items.as_array().unwrap().len(), 3);
-            assert_ne!(items[2]["role"], "user");
+            let positions = ["wait status", "report image", "AQID", "answer after report"]
+                .map(|text| wire.find(text).unwrap());
+            assert!(positions.windows(2).all(|p| p[0] < p[1]), "{wire}");
         }
     }
 

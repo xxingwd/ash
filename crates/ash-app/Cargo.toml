@@ -12,6 +12,7 @@ ash-tools.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 tokio.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

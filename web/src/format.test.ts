@@ -79,3 +79,10 @@ test('incomplete streamed formatting is repaired only for display', () => {
   assert.equal(source, '**正在生成');
   assert.ok(!markdown('[还没写完](https://exa', true).includes('href='));
 });
+
+test('renders a complete million-character Unicode paragraph', () => {
+  const text = '中🙂文🌏'.repeat(250_000);
+  const started = performance.now();
+  assert.ok(markdown(text).includes(text));
+  console.info('million Unicode markdown ms', performance.now() - started);
+});

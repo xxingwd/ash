@@ -143,6 +143,7 @@ pub struct Continuation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Item {
+    Input(Arc<Input>),
     Text(String),
     Context(crate::ContextUpdate),
     Thought { text: String, elapsed_seconds: u64 },
@@ -219,6 +220,33 @@ impl ModelContext {
         self.reset_baseline(baseline);
         self.summary = Some(summary);
         Ok(())
+    }
+    /// Replace the confirmed prefix of a long execution, retaining its later tail.
+    pub fn compact_execution(
+        &mut self,
+        item_count: usize,
+        summary: String,
+    ) -> Result<(), crate::AshError> {
+        let baseline = self.effective_context().into_updates();
+        let (input, items) = self.current.as_mut().ok_or(crate::AppError::Conflict)?;
+        if item_count > items.len() {
+            return Err(crate::AppError::Conflict.into());
+        }
+        items.drain(..item_count);
+        *input = Arc::new(Self::continuation_input());
+        self.history.clear();
+        self.reset_baseline(baseline);
+        self.summary = Some(summary);
+        Ok(())
+    }
+    pub fn continuation_input() -> Input {
+        "Continue the execution using the summary and the following inputs.".into()
+    }
+    pub fn finish_current(mut self) -> Self {
+        if let Some(exchange) = self.current.take() {
+            self.history.push(exchange);
+        }
+        self
     }
     pub fn retain_continuations(&mut self, tools_hash: &str) {
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
@@ -329,13 +357,13 @@ fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
         .iter()
         .filter_map(|item| match item.as_ref() {
             Item::Continuation(_) | Item::Context(_) => None,
+            Item::Input(input) => Some(Item::Input(Arc::new(Input {
+                content: summary_content(&input.content),
+            }))),
             Item::ToolCall(call) => {
                 let mut call = call.clone();
                 if let Ok(output) = &mut call.result {
                     output.attachments = summary_content(&output.attachments);
-                    for message in &mut output.messages {
-                        message.input.content = summary_content(&message.input.content);
-                    }
                 }
                 Some(Item::ToolCall(call))
             }

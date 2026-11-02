@@ -35,6 +35,17 @@ pub fn tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, Tool
     ])
 }
 
+fn search_preview(input: &serde_json::Value) -> ash_core::ToolPreview {
+    let description = ["pattern", "path", "include"]
+        .into_iter()
+        .filter_map(|key| input[key].as_str())
+        .filter(|text| !text.is_empty() && *text != ".")
+        .map(|text| text.chars().take(160).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    ash_core::ToolPreview::text(&description)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

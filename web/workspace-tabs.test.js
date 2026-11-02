@@ -50,7 +50,10 @@ try {
   assert.ok(await close.evaluate((node) => node === document.activeElement));
   await page.keyboard.press('Enter');
   await tab.waitFor({ state: 'detached' });
-  assert.equal(await page.getByRole('tab', { name: 'Git', exact: true }).getAttribute('aria-selected'), 'true');
+  assert.equal(
+    await page.getByRole('tab', { name: 'Git', exact: true }).getAttribute('aria-selected'),
+    'true',
+  );
   assert.equal(await frame.evaluate((node) => node.isConnected), false);
   assert.deepEqual(errors, []);
   console.log('Long tab focus reveals its close button; keyboard close selects the previous panel.');

@@ -98,6 +98,14 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
     let mut assistant = Vec::new();
     for item in items {
         match item.as_ref() {
+            Item::Input(value) => {
+                if !assistant.is_empty() {
+                    messages.push(
+                        json!({"role":"assistant", "content":std::mem::take(&mut assistant)}),
+                    );
+                }
+                messages.push(json!({"role":"user", "content":anthropic_blocks(&value.content)}));
+            }
             Item::Context(update) => {
                 if !assistant.is_empty() {
                     messages.push(

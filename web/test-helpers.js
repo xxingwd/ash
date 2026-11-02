@@ -1,3 +1,7 @@
+import assert from 'node:assert/strict';
+
+const toolDetails = new WeakMap();
+
 export async function waitForApp(page) {
   await page.waitForFunction(
     () => document.querySelector('.app-shell')?.getAttribute('aria-busy') === 'false',
@@ -5,7 +9,7 @@ export async function waitForApp(page) {
 }
 
 export async function clickNewSession(page) {
-  const button = page.locator('.new-session').first();
+  const button = page.getByRole('button', { name: /^在 .+ 中新建会话$/ }).first();
   await button.locator('..').hover();
   await button.click();
 }
@@ -93,7 +97,106 @@ export function makeSession(id, projectId, values = {}) {
 }
 export async function mockRpc(page, handler) {
   const sockets = new Set();
+  const results = new Map();
+  const inputs = new Map();
+  sockets.calls = [];
+  const baselines = [];
+  const messageView = (message) => ({
+    ...message,
+    parts: message.parts.map((part) => {
+      const durability =
+        part.durability ?? (message.execution?.kind === 'running' ? 'temporary' : 'confirmed');
+      const { body } = part;
+      if (body.kind === 'reasoning')
+        assert.equal(typeof body.finished, 'boolean', 'Reasoning fixture must declare finished');
+      if (body.kind === 'tool') {
+        assert.ok(body.progress.preview, 'Tool fixture must provide its current protocol preview');
+        assert.ok(
+          !Object.hasOwn(body.progress, 'input') && !Object.hasOwn(body.progress, 'input_text'),
+          'Public tool fixture cannot contain parameters',
+        );
+        if (body.progress.kind === 'finished') assert.equal(typeof body.progress.result.success, 'boolean');
+        const details = toolDetails.get(body.progress);
+        const key = `${message.session_id}/${message.id}/${part.id}`;
+        if (details && Object.hasOwn(details, 'input'))
+          inputs.set(key, { kind: 'available', part_id: part.id, durability, content: details.input });
+        if (details?.result)
+          results.set(key, { kind: 'available', part_id: part.id, durability, content: details.result });
+      }
+      return { ...part, durability };
+    }),
+  });
+  sockets.messageView = messageView;
+
+  let snapshotSerial = 0;
+  const snapshotView = (snapshot) => {
+    const serial = ++snapshotSerial;
+    snapshot.history ??= null;
+    snapshot.queue_next ??= null;
+    snapshot.queue_range_id ??= null;
+    snapshot.communications ??= { entries: [], before: null };
+    snapshot.messages = (snapshot.messages ?? []).map(messageView);
+    if (snapshot.scope.kind === 'session') {
+      const queued = snapshot.messages.filter((message) => message.queue?.kind === 'queued');
+      if (queued.length) snapshot.queue_range_id ??= `fixture-queue-${serial}`;
+      const head = snapshot.branches?.find(
+        (branch) =>
+          branch.id ===
+          snapshot.sessions.find((session) => session.id === snapshot.scope.session_id)?.selected_branch_id,
+      )?.head_message_id;
+      const path = [],
+        seen = new Set();
+      let id = head;
+      while (id && !seen.has(id)) {
+        seen.add(id);
+        const message = snapshot.messages.find((message) => message.id === id);
+        if (!message) break;
+        path.unshift(id);
+        id = message.parent_id;
+      }
+      if (path.length)
+        snapshot.history ??= {
+          range_id: `fixture-history-${serial}`,
+          branch_id: snapshot.sessions.find((session) => session.id === snapshot.scope.session_id)
+            ?.selected_branch_id,
+          path_head: head,
+          start_depth: 0,
+          message_ids: path,
+          before: null,
+          after: null,
+        };
+      if (!snapshot.communications.entries.length)
+        snapshot.communications.entries = snapshot.messages
+          .filter((message) => message.origin && message.origin.kind !== 'user')
+          .map((message) => ({
+            id: message.id,
+            session_id: message.session_id,
+            source:
+              message.origin.kind === 'agent'
+                ? message.origin.source
+                : message.origin.kind === 'agent_finished'
+                  ? message.origin.execution
+                  : message.origin.request,
+            queue: message.queue,
+            created_at: message.created_at,
+            text: [...(message.parts.find((part) => part.body.kind === 'text')?.body.text ?? '')]
+              .slice(0, 160)
+              .join(''),
+          }));
+    }
+    return snapshot;
+  };
   await page.routeWebSocket('**/rpc', (socket) => {
+    const send = socket.send.bind(socket);
+    socket.send = (data) => {
+      if (typeof data !== 'string') return send(data);
+      const packet = JSON.parse(data);
+      for (const item of Array.isArray(packet) ? packet : [packet]) {
+        if (item.params?.snapshot) snapshotView(item.params.snapshot);
+        if (item.result?.snapshot) snapshotView(item.result.snapshot);
+      }
+      return send(JSON.stringify(packet));
+    };
     sockets.add(socket);
     socket.onClose(() => sockets.delete(socket));
     socket.onMessage(async (raw) => {
@@ -101,7 +204,23 @@ export async function mockRpc(page, handler) {
       const reply = async (call) => {
         if (!Object.hasOwn(call, 'id')) return null;
         try {
-          const result = await handler(call, socket);
+          sockets.calls.push(call);
+          const source =
+            call.method === 'session/toolResult'
+              ? results
+              : call.method === 'session/toolInput'
+                ? inputs
+                : undefined;
+          let result = source?.get(
+            `${call.params.session_id}/${call.params.message_id}/${call.params.part_id}`,
+          );
+          if (result === undefined) result = await handler(call, socket);
+          if (call.method === 'subscription/subscribe' && result?.snapshot) {
+            const { snapshot, subscription_id } = result;
+            snapshotView(snapshot);
+            baselines.push({ socket, subscription_id, snapshot });
+            result = { subscription_id };
+          }
           return { jsonrpc: '2.0', id: call.id, result };
         } catch (error) {
           return {
@@ -118,6 +237,14 @@ export async function mockRpc(page, handler) {
         const response = await reply(request);
         if (response) socket.send(JSON.stringify(response));
       }
+      for (const baseline of baselines.splice(0))
+        baseline.socket.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'snapshot',
+            params: { subscription_id: baseline.subscription_id, snapshot: baseline.snapshot },
+          }),
+        );
     });
   });
   return sockets;
@@ -141,7 +268,7 @@ export async function mockConversation(
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 1 };
+        return { protocol_version: 7, instance_id: 'fixture-instance' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -165,12 +292,20 @@ export async function mockConversation(
             id,
             [
               ...(thought
-                ? [{ id: 'reasoning', body: { kind: 'reasoning', text: thought, elapsed_seconds: 1 } }]
+                ? [
+                    {
+                      id: 'reasoning',
+                      body: { kind: 'reasoning', text: thought, elapsed_seconds: 1, finished: true },
+                    },
+                  ]
                 : []),
               textPart('output-text', text),
               ...tools.map(toolPart),
             ],
-            { parent_id: 'input-entry' },
+            {
+              parent_id: 'input-entry',
+              reply_to: { session_id: id, message_id: 'input-entry', part_id: null },
+            },
           ),
           ...(summary
             ? [
@@ -187,6 +322,7 @@ export async function mockConversation(
                           elapsed_seconds: 0,
                           text: summary,
                           covered_through: 'input-entry',
+                          covered_part: null,
                         },
                       },
                     },
@@ -223,17 +359,22 @@ export async function mockConversation(
     id,
     [
       ...(thought
-        ? [{ id: 'reasoning', body: { kind: 'reasoning', text: thought, elapsed_seconds: 1 } }]
+        ? [
+            {
+              id: 'reasoning',
+              body: { kind: 'reasoning', text: thought, elapsed_seconds: 1, finished: true },
+            },
+          ]
         : []),
       textPart('output-text', text),
       ...tools.map(toolPart),
     ],
-    { parent_id: 'input-entry' },
+    { parent_id: 'input-entry', reply_to: { session_id: id, message_id: 'input-entry', part_id: null } },
   );
   render.emit = (message) => {
     for (const socket of sockets) {
       for (const event of [
-        { kind: 'message_upsert', message },
+        { kind: 'message_baseline', range_id: 'fixture-live', message: sockets.messageView(message) },
         { kind: 'branch', branch: makeBranch(id, message.id) },
       ])
         socket.send(
@@ -262,7 +403,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 1 });
+    await call('initialize', { protocol_version: 7 });
     return await call(method, params);
   } finally {
     socket.close();
@@ -270,15 +411,26 @@ export async function rpcCall(base, method, params = {}) {
 }
 
 export const textPart = (id, text) => ({ id, body: { kind: 'text', text } });
-export const toolPart = (call) => ({
-  id: call.id,
-  body: {
-    kind: 'tool',
-    call_id: call.id,
-    name: call.name,
-    progress: { kind: 'finished', input: call.arguments, result: call.result },
-  },
-});
+/** Construct a current public Part and register separate private detail fixtures. */
+export function toolPart({ id, name, preview, input, result, phase = result ? 'finished' : 'running' }) {
+  assert.ok(preview, `Tool ${name} requires an explicit preview`);
+  if (result)
+    assert.ok(!Object.hasOwn(result, 'messages'), 'Tool result fixture cannot contain legacy messages');
+  const progress = {
+    kind: phase,
+    preview,
+    ...(phase === 'finished' ? { result: { success: result.kind === 'ok' } } : {}),
+  };
+  const part = { id, body: { kind: 'tool', call_id: id, name, progress } };
+  toolDetails.set(progress, { ...(phase !== 'preparing' ? { input } : {}), result });
+  return part;
+}
+
+/** A fixture value, without deriving presentation from tool names or private parameters. */
+export function toolPreview(description = '', resource = null, changes = null) {
+  return { description, resource, changes };
+}
+
 export function makeMessage(id, sessionId, parts, values = {}) {
   return {
     id,
@@ -290,7 +442,8 @@ export function makeMessage(id, sessionId, parts, values = {}) {
     parts,
     queue: null,
     queue_order: null,
-    source: null,
+    mode: values.role === 'user' ? 'active' : null,
+    origin: values.role === 'user' ? { kind: 'user' } : null,
     reply_to: null,
     created_at: '',
     execution: {

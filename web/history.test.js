@@ -1,6 +1,15 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeMessage, makeBranch, textPart, makeSession, mockRpc, setTheme, waitForApp, zeroUsage } from './test-helpers.js';
+import {
+  makeMessage,
+  makeBranch,
+  textPart,
+  makeSession,
+  mockRpc,
+  setTheme,
+  waitForApp,
+  zeroUsage,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -13,9 +22,31 @@ page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'history-project', name: '历史检查', directory: '/fixture/history', archived: false };
 const session = makeSession('history-session', project.id);
 const short = makeSession('short-session', project.id, { title: '短会话' });
-function entry(index,sessionId=session.id) {
- const user=index%2===0;
- return makeMessage(`${sessionId}-${index}`,sessionId,[textPart(`text-${index}`,user?`用户输入 ${index}\n**保留原样**\n第二行`:`回复 ${index}\n\n这是一段历史内容，用于检查向上展开后阅读位置保持不变。\n\n继续查看更早的记录。`)],{parent_id:index?`${sessionId}-${index-1}`:null,...(user?{role:'user',execution:null,queue_order:String(index+1),queue:{kind:'claimed',by:`${sessionId}-${index+1}`}}:{})});
+function entry(index, sessionId = session.id) {
+  const user = index % 2 === 0;
+  return makeMessage(
+    `${sessionId}-${index}`,
+    sessionId,
+    [
+      textPart(
+        `text-${index}`,
+        user
+          ? `用户输入 ${index}\n**保留原样**\n第二行`
+          : `回复 ${index}\n\n这是一段历史内容，用于检查向上展开后阅读位置保持不变。\n\n继续查看更早的记录。`,
+      ),
+    ],
+    {
+      parent_id: index ? `${sessionId}-${index - 1}` : null,
+      ...(user
+        ? {
+            role: 'user',
+            execution: null,
+            queue_order: String(index + 1),
+            queue: { kind: 'claimed', by: `${sessionId}-${index + 1}` },
+          }
+        : {}),
+    },
+  );
 }
 const history = Array.from({ length: 105 }, (_, index) => entry(index));
 let registration = 0,
@@ -27,7 +58,7 @@ await page.addInitScript(
 );
 const sockets = await mockRpc(page, (call) => {
   calls.push(call.method);
-  if (call.method === 'initialize') return { protocol_version: 2 };
+  if (call.method === 'initialize') return { protocol_version: 7, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -42,7 +73,29 @@ const sockets = await mockRpc(page, (call) => {
         sessions: scope.kind === 'projects' ? [] : [session, short],
         messages:
           scope.kind !== 'session' ? [] : scope.session_id === session.id ? history : [entry(0, short.id)],
-        branches:scope.kind==='session'?[makeBranch(scope.session_id,scope.session_id===session.id?history.at(-1).id:`${short.id}-0`)]:[],
+        branches:
+          scope.kind === 'session'
+            ? [
+                makeBranch(
+                  scope.session_id,
+                  scope.session_id === session.id ? history.at(-1).id : `${short.id}-0`,
+                ),
+              ]
+            : [],
+        history:
+          scope.kind === 'session'
+            ? {
+                range_id: `history-${id}`,
+                branch_id: `${scope.session_id}-branch`,
+                start_depth: 0,
+                path_head: scope.session_id === session.id ? history.at(-1).id : `${short.id}-0`,
+                message_ids: (scope.session_id === session.id ? history : [entry(0, short.id)]).map(
+                  (message) => message.id,
+                ),
+                before: null,
+                after: null,
+              }
+            : null,
       },
     };
   }
@@ -96,6 +149,7 @@ try {
     await setTheme(page, theme);
     for (const width of [1440, 375, 320]) {
       await page.setViewportSize({ width, height: 960 });
+      await frames();
       const alignment = await page.locator('#message-history-session-104 .step-content').evaluate((node) => {
         const bubble = node.getBoundingClientRect(),
           composer = document.querySelector('.composer').getBoundingClientRect();
@@ -140,10 +194,23 @@ try {
       JSON.stringify({
         jsonrpc: '2.0',
         method: 'event',
-        params: { subscription_id: detailSubscription, event: { kind: 'message_upsert', message: entry(105) } },
+        params: {
+          subscription_id: detailSubscription,
+          event: { kind: 'message_baseline', range_id: 'fixture-live', message: entry(105) },
+        },
       }),
     );
-  for(const socket of sockets) socket.send(JSON.stringify({jsonrpc:'2.0',method:'event',params:{subscription_id:detailSubscription,event:{kind:'branch',branch:makeBranch(session.id,`${session.id}-105`)}}}));
+  for (const socket of sockets)
+    socket.send(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'event',
+        params: {
+          subscription_id: detailSubscription,
+          event: { kind: 'branch', branch: makeBranch(session.id, `${session.id}-105`) },
+        },
+      }),
+    );
   history.push(entry(105));
   await count(81);
   await checkAnchor();
@@ -156,10 +223,10 @@ try {
     'history-session-0',
   );
   const readingBeforeSwitch = await page.locator('#conversation').evaluate(visibleReading);
-  await page.locator('[data-session="short-session"]').click();
+  await page.locator('.session-row[data-session="short-session"]').first().click();
   await count(1);
   assert.equal(await page.getByRole('button', { name: '更早的记录', exact: true }).count(), 0);
-  await page.locator('[data-session="history-session"]').click();
+  await page.locator('.session-row[data-session="history-session"]').first().click();
   await count(106);
   await frames();
   assert.deepEqual(
@@ -230,10 +297,23 @@ try {
       JSON.stringify({
         jsonrpc: '2.0',
         method: 'event',
-        params: { subscription_id: detailSubscription, event: { kind: 'message_upsert', message: appended } },
+        params: {
+          subscription_id: detailSubscription,
+          event: { kind: 'message_baseline', range_id: 'fixture-live', message: appended },
+        },
       }),
     );
-  for(const socket of sockets) socket.send(JSON.stringify({jsonrpc:'2.0',method:'event',params:{subscription_id:detailSubscription,event:{kind:'branch',branch:makeBranch(session.id,`${session.id}-106`)}}}));
+  for (const socket of sockets)
+    socket.send(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'event',
+        params: {
+          subscription_id: detailSubscription,
+          event: { kind: 'branch', branch: makeBranch(session.id, `${session.id}-106`) },
+        },
+      }),
+    );
   await count(41);
   await frames();
   assert.equal(
@@ -273,8 +353,8 @@ try {
     'Jumping to an older entry reveals it before scrolling',
   );
   assert.ok(
-    calls.every((method) => !/session\/(history|content|pending)/.test(method)),
-    'History expands from the complete snapshot without obsolete cursor requests',
+    calls.every((method) => !/session\/(content|pending)/.test(method)),
+    'History uses the observation page interface without obsolete collection endpoints',
   );
   assert.deepEqual(errors, []);
   console.log(

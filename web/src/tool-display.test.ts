@@ -1,31 +1,35 @@
 import { describe, expect, it } from 'vitest';
-import type { Json, Message, Part } from './protocol';
+import type { Message, Part } from './protocol';
 import type { ToolCall } from './tool-display';
 import {
   displayPath,
   displayToolName,
   displayUrl,
-  editChanges,
   headerLabel,
   readGroups,
-  readRange,
   toolOutputText,
   toolOf,
 } from './tool-display';
 const read = (id: string, path = `${id}.rs`): ToolCall => ({
   id,
+  partId: id,
   name: 'read',
-  arguments: { path },
-  inputText: JSON.stringify({ path }, null, 2),
-  result: { kind: 'ok', text: '', attachments: [], messages: [] },
+  ready: true,
+  preview: {
+    description: path,
+    resource: { kind: 'file', path, line: null, limit: null, read: true },
+    changes: null,
+  },
+  summary: { success: true },
 });
 const item = (call: ToolCall): Part => ({
   id: call.id,
+  durability: 'confirmed',
   body: {
     kind: 'tool',
     call_id: call.id,
     name: call.name,
-    progress: { kind: 'finished', input: call.arguments, result: call.result! },
+    progress: { kind: 'finished', preview: call.preview!, result: call.summary! },
   },
 });
 const message = (id: string, parts: Part[]): Message => ({
@@ -39,89 +43,36 @@ const message = (id: string, parts: Part[]): Message => ({
   queue: null,
   queue_order: null,
   execution: null,
-  source: null,
+  mode: 'active',
+  origin: { kind: 'user' },
   reply_to: null,
   created_at: '',
 });
-describe('preparing tool input', () => {
-  const preparing = (input_text: string): Part => ({
-    id: 'tool-part',
-    body: {
-      kind: 'tool',
-      call_id: 'call',
-      name: 'bash',
-      progress: { kind: 'preparing', input_text },
-    },
-  });
-
-  it('shows the complete arguments before execution starts', () => {
-    const part = preparing('{ "command": "cargo test", "cwd": "web" }');
+describe('public tool preview', () => {
+  it('uses bounded metadata without carrying private arguments', () => {
+    const preview = { description: 'cargo test', resource: null, changes: null };
+    const part: Part = {
+      id: 'p',
+      durability: 'temporary',
+      body: { kind: 'tool', call_id: 'c', name: 'bash', progress: { kind: 'running', preview } },
+    };
     const call = toolOf(part)!;
-    expect(headerLabel(call)?.text).toBe('cargo test');
-    expect(call.inputText).toBe('{ "command": "cargo test", "cwd": "web" }');
+    expect(call.preview).toEqual(preview);
+    expect(call).not.toHaveProperty('arguments');
+    expect(call).not.toHaveProperty('inputText');
     expect(toolOf(part)).toBe(call);
-    expect(call.result).toBeUndefined();
   });
-
-  it.each(['{ "command": "unfinished', '', 'null', '[]', '"text"', '42'])(
-    'retains raw input %j without inventing a summary',
-    (raw) => {
-      const call = toolOf(preparing(raw))!;
-      expect(headerLabel(call)).toBeUndefined();
-      expect(call.inputText).toBe(raw);
-    },
-  );
-
-  it('uses structured input after execution starts', () => {
-    const part = preparing('unused');
-    if (part.body.kind !== 'tool') throw new Error('Expected tool');
-    part.body.progress = { kind: 'running', input: { command: 'cargo test' } };
-    const call = toolOf(part)!;
-    expect(headerLabel(call)?.text).toBe('cargo test');
-    expect(call.inputText).toBe('{\n  "command": "cargo test"\n}');
-    expect(call.result).toBeUndefined();
-  });
-
-  it.each(([null, [], ['value'], 'text', 42, true] satisfies Json[]).map((input) => [input] as const))(
-    'retains non-object input %j through running and finished states',
-    (input) => {
-      for (const kind of ['running', 'finished'] as const) {
-        const part = preparing('unused');
-        if (part.body.kind !== 'tool') throw new Error('Expected tool');
-        const result = { kind: 'error' as const, error: 'Expected an object' };
-        part.body.progress = kind === 'running' ? { kind, input } : { kind, input, result };
-        const call = toolOf(part)!;
-        expect(headerLabel(call)).toBeUndefined();
-        expect(call.inputText).toBe(JSON.stringify(input, null, 2));
-        expect(call.result).toEqual(kind === 'finished' ? result : undefined);
-      }
-    },
-  );
 });
 
 describe('plain tool output', () => {
   it('preserves ordinary output and errors verbatim', () => {
-    expect(toolOutputText({ kind: 'ok', text: 'first\n  second\n', attachments: [], messages: [] })).toBe(
+    expect(toolOutputText({ kind: 'ok', text: 'first\n  second\n', attachments: [] })).toBe(
       'first\n  second\n',
     );
     expect(toolOutputText({ kind: 'error', error: 'Failed\nDetails' })).toBe('Failed\nDetails');
   });
 
-  it('includes received Agent messages as raw, copyable JSON', () => {
-    const messages = [
-      {
-        message_id: 'reply',
-        session_id: 'child',
-        input: { content: [{ kind: 'text' as const, text: '**Keep this raw**' }] },
-      },
-    ];
-    expect(toolOutputText({ kind: 'ok', text: '', attachments: [], messages })).toBe(
-      JSON.stringify(messages, null, 2),
-    );
-    expect(toolOutputText({ kind: 'ok', text: 'Results:', attachments: [], messages })).toBe(
-      `Results:\n\n${JSON.stringify(messages, null, 2)}`,
-    );
-  });
+
 });
 
 describe('tool display names', () => {
@@ -142,7 +93,7 @@ describe('read aggregation', () => {
   it('groups adjacent reads inside an execution, retaining repeated paths and failures', () => {
     const first = read('a', 'same.rs'),
       second = read('b', 'same.rs'),
-      failed: ToolCall = { ...read('c'), result: { kind: 'error', error: 'missing' } };
+      failed: ToolCall = { ...read('c'), summary: { success: false } };
     const groups = readGroups([message('1', [item(first), item(second), item(failed)])]);
     expect(groups.get('a')).toEqual([first, second, failed]);
     expect(groups.get('b')).toEqual([]);
@@ -152,14 +103,23 @@ describe('read aggregation', () => {
     const a = read('a'),
       b = read('b');
     const boundaries: Part[] = [
-      { id: 'text', body: { kind: 'text', text: 'Next step' } },
-      { id: 'thought', body: { kind: 'reasoning', text: 'Thinking', elapsed_seconds: 1 } },
-      item({ ...read('shell'), name: 'bash' }),
+      { id: 'text', durability: 'confirmed', body: { kind: 'text', text: 'Next step' } },
+      {
+        id: 'thought',
+        durability: 'confirmed',
+        body: { kind: 'reasoning', text: 'Thinking', elapsed_seconds: 1, finished: true },
+      },
+      item({
+        ...read('shell'),
+        name: 'bash',
+        preview: { description: 'pwd', resource: null, changes: null },
+      }),
       {
         id: 'summary',
+        durability: 'confirmed',
         body: {
           kind: 'summary',
-          progress: { kind: 'finished', text: 'Context', covered_through: 'earlier', elapsed_seconds: 0 },
+          progress: { kind: 'finished', text: 'Context', covered_through: 'earlier', covered_part: null, elapsed_seconds: 0 },
         },
       },
     ];
@@ -195,91 +155,22 @@ describe('tool path labels', () => {
   });
 });
 
-describe('edit line counts', () => {
-  it('sums replacements without counting their unchanged context', () => {
-    expect(
-      editChanges([
-        { oldText: 'before\nold\nafter\n', newText: 'before\nnew\nextra\nafter\n' },
-        { oldText: 'removed\n', newText: '' },
-      ]),
-    ).toEqual({ deletions: 2, additions: 2 });
-  });
-
-  it('counts inserted and removed blank lines without inventing trailing lines', () => {
-    expect(editChanges([{ oldText: '', newText: 'first\n\nlast\n' }])).toEqual({
-      deletions: 0,
-      additions: 3,
-    });
-    expect(editChanges([{ oldText: 'first\n\nlast', newText: '' }])).toEqual({ deletions: 3, additions: 0 });
-  });
-
-  it('handles unchanged text, CRLF lines and missing final newlines', () => {
-    expect(editChanges([])).toEqual({ deletions: 0, additions: 0 });
-    expect(editChanges([{ oldText: 'same\n', newText: 'same\n' }])).toEqual({ deletions: 0, additions: 0 });
-    expect(editChanges([{ oldText: 'same\r\nold', newText: 'same\r\nnew' }])).toEqual({
-      deletions: 1,
-      additions: 1,
-    });
-    expect(editChanges([{ oldText: 'last', newText: 'last\n' }])).toEqual({ deletions: 1, additions: 1 });
-  });
-});
-
 describe('tool previews', () => {
-  const directory = '/home/user/ash';
-  const labeled = (name: string, args: ToolCall['arguments']) =>
-    headerLabel({ name, arguments: args }, directory);
-
-  it('shows only the core parameter and keeps the full value for the tooltip', () => {
-    expect(labeled('bash', { command: 'cargo test', cwd: 'web' })).toEqual({
-      text: 'cargo test',
-      title: 'cargo test',
+  it('displays resources and precomputed statistics independently of the tool name', () => {
+    const call = {
+      name: 'custom_editor',
+      preview: {
+        description: 'file',
+        resource: { kind: 'edit' as const, path: '/home/user/ash/file' },
+        changes: { additions: 12000, deletions: 5 },
+      },
+    };
+    expect(headerLabel(call, '/home/user/ash')).toEqual({
+      text: 'file',
+      title: '/home/user/ash/file',
+      changes: { additions: 12000, deletions: 5 },
     });
-    expect(labeled('grep', { pattern: 'fade', path: `${directory}/web/src`, include: '*.css' })).toEqual({
-      text: 'fade web/src *.css',
-      title: `fade ${directory}/web/src *.css`,
-    });
-    expect(labeled('glob', { pattern: '**/*.ts', path: 'web' })).toEqual({
-      text: '**/*.ts web',
-      title: '**/*.ts web',
-    });
-    expect(labeled('read', { path: `${directory}/src/main.rs`, offset: 12, limit: 4 })).toEqual({
-      text: 'src/main.rs:12–15',
-      title: `${directory}/src/main.rs`,
-    });
-    expect(labeled('write', { path: `${directory}/notes.md`, content: 'secret' })).toEqual({
-      text: 'notes.md',
-      title: `${directory}/notes.md`,
-    });
-    expect(labeled('write', { path: '/tmp/outside.txt', content: 'secret' })).toEqual({
-      text: '/tmp/outside.txt',
-      title: '/tmp/outside.txt',
-    });
-    expect(
-      labeled('edit', { path: `${directory}/src/main.rs`, edits: [{ oldText: 'old', newText: 'new' }] }),
-    ).toEqual({
-      text: 'src/main.rs',
-      title: `${directory}/src/main.rs`,
-      changes: { deletions: 1, additions: 1 },
-    });
-    expect(labeled('webfetch', { url: 'https://example.org/%E4%B8%AD%E6%96%87' })).toEqual({
-      text: 'https://example.org/中文',
-      title: 'https://example.org/%E4%B8%AD%E6%96%87',
-    });
-    expect(labeled('agent', { message: '任务：检查标题。不要修改。\n第二行' })).toEqual({
-      text: '任务：检查标题。不要修改。\n第二行',
-      title: '任务：检查标题。不要修改。\n第二行',
-    });
-    expect(labeled('create_agent', { message: '任务：检查标题。不要修改。', profile: 'review' })).toEqual({
-      text: '任务：检查标题。不要修改。',
-      title: '任务：检查标题。不要修改。',
-    });
-    expect(labeled('mcp__fixture__query', { query: 'notes', limit: 3 })).toEqual({
-      text: 'query: notes · limit: 3',
-      title: 'query: notes · limit: 3',
-    });
-    expect(labeled('bash', {})).toBeUndefined();
   });
-
   it('displays encoded Unicode without changing URL delimiters, spaces or malformed escapes', () => {
     expect(displayUrl('https://example.org/%E4%B8%AD%E6%96%87?q=%E6%B5%8B%E8%AF%95%2F%26%20')).toBe(
       'https://example.org/中文?q=测试%2F%26%20',
@@ -289,8 +180,14 @@ describe('tool previews', () => {
     );
   });
   it('shows requested line ranges and uses the first line for a limit without an offset', () => {
-    expect(readRange({ ...read('a'), arguments: { offset: 12, limit: 4 } })).toBe(':12–15');
-    expect(readRange({ ...read('a'), arguments: { limit: 4 } })).toBe(':1–4');
-    expect(readRange(read('a'))).toBe('');
+    for (const [line, limit, label] of [
+      [12, 4, ':12–15'],
+      [null, 4, ':1–4'],
+      [null, null, ''],
+    ] as const) {
+      const call = read('a');
+      call.preview = { ...call.preview!, resource: { kind: 'file', path: 'a.rs', line, limit, read: true } };
+      expect(headerLabel(call)?.text).toBe(`a.rs${label}`);
+    }
   });
 });

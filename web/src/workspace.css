@@ -609,6 +609,12 @@
   white-space: nowrap;
 }
 .agent-preview {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
   max-width: 100%;
   min-width: 0;
   margin: 0;

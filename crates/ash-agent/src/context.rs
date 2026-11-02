@@ -80,6 +80,7 @@ fn items_bytes(items: &[Arc<Item>]) -> usize {
         .iter()
         .map(|item| match item.as_ref() {
             Item::Context(update) => update.byte_len(),
+            Item::Input(input) => input.byte_len(),
             Item::Continuation(data) => data.data.to_string().len(),
             Item::Text(text) | Item::Thought { text, .. } => text.len(),
             Item::ToolCall(call) => {

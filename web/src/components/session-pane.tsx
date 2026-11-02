@@ -1,4 +1,4 @@
-import { createEffect, createMemo, onCleanup } from 'solid-js';
+import { createEffect, createMemo, onCleanup, onMount } from 'solid-js';
 import { Conversation } from './conversation';
 import { Composer, ConversationHeader } from './composer';
 import { Notice } from './feedback';
@@ -6,9 +6,38 @@ import { subscriptions } from '../subscriptions';
 import { setNotice } from '../overlays';
 import { createPaneBinding, SessionPaneContext, type PaneId, type PaneRefs } from '../session-context';
 import { WorkspaceContext } from '../workspace-context';
+import { projects, header, markSessionRead } from '../store';
 import type { SessionView } from '../session-view';
 
 export function SessionPane(props: { paneId: PaneId; target: () => SessionView | null }) {
+  let host!: HTMLDivElement;
+  let frame = 0;
+  const read = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const id = props.target()?.sessionId;
+      if (id) markSessionRead(id);
+    });
+  };
+  onMount(() => {
+    const resize = new ResizeObserver(read);
+    resize.observe(host);
+    document.addEventListener('visibilitychange', read);
+    window.addEventListener('focus', read);
+    read();
+    onCleanup(() => {
+      resize.disconnect();
+      document.removeEventListener('visibilitychange', read);
+      window.removeEventListener('focus', read);
+      cancelAnimationFrame(frame);
+    });
+  });
+  createEffect(() => {
+    projects.version();
+    header.version();
+    props.target();
+    read();
+  });
   const refs: PaneRefs = {};
   const binding = createPaneBinding({
     paneId: props.paneId,
@@ -36,7 +65,17 @@ export function SessionPane(props: { paneId: PaneId; target: () => SessionView |
   return (
     <SessionPaneContext.Provider value={binding}>
       <WorkspaceContext.Provider value={workspace}>
-        <div class="conversation-pane" data-pane={props.paneId} data-shortcut-scope="conversation">
+        <div
+          ref={host}
+          data-session={sessionId() ?? undefined}
+          data-ready={(() => {
+            projects.version();
+            return !!props.target()?.loaded;
+          })()}
+          class="conversation-pane"
+          data-pane={props.paneId}
+          data-shortcut-scope="conversation"
+        >
           <ConversationHeader shell={props.paneId === 'primary'} />
           <Notice />
           <Conversation />

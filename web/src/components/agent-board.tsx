@@ -1,3 +1,4 @@
+import { preserveListMoves } from '../list-moves';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
 import { createMemo, For, Show } from 'solid-js';
@@ -16,16 +17,22 @@ import {
   projects,
   statusLine,
   ui,
+  unread,
+  sessionCounts,
+  sessionFamily,
+  visibleSessionIds,
 } from '../store';
 import { rpc } from '../rpc';
 import { shortNumber } from '../format';
-import { inspect, ResourceHost } from '../inspector';
-import { PartStep } from './step';
+import { StepPreview } from './step-preview';
 import { BoardPanel } from './board-panel';
 import { SidebarToggle } from './sidebar-toggle';
 import { ScrollArea } from './scroll-area';
 import { SelectField } from './select-field';
 import { CheckField } from './check-field';
+import { createSessionLimit } from '../sidebar-state';
+import { Icon } from './icon';
+import { SessionGroup, SessionCounts } from './session-group';
 
 function filters() {
   header.version();
@@ -59,6 +66,7 @@ function AgentBoard() {
         return project && !project.archived;
       }),
       filters(),
+      unread,
     );
   });
   return (
@@ -89,12 +97,91 @@ function AgentBoard() {
         position={position}
       >
         <Show when={ids().length} fallback={<p class="empty-copy">没有符合筛选的未归档 Agent。</p>}>
-          <div class="agent-cards">
-            <For each={ids()}>{(id) => <AgentCard id={id} />}</For>
-          </div>
+          <BoardGroups ids={ids()} />
         </Show>
       </ScrollArea>
     </section>
+  );
+}
+
+function BoardGroups(props: { ids: string[] }) {
+  const range = createSessionLimit();
+  const recent = () => {
+    header.version();
+    return visibleSessionIds(props.ids, range.limit(), previewSessionId());
+  };
+  const counts = (ids: readonly string[]) => {
+    const family = new Map(
+      ids.flatMap((id) => {
+        const session = facts.sessions.get(id);
+        return session ? [session, ...sessionFamily(id)].map((s) => [s.id, s] as const) : [];
+      }),
+    );
+    return sessionCounts([...family.values()]);
+  };
+  const groups = createMemo(() => {
+    projects.version();
+    return ui.projects
+      .map((p) => p.id)
+      .filter((id) => props.ids.some((key) => facts.sessions.get(key)?.project_id === id));
+  });
+  return (
+    <div ref={preserveListMoves}>
+      <SessionGroup
+        preference="ash.board.recent.collapsed"
+        title="最近"
+        icon={<Icon name="message" />}
+        onCollapse={range.reset}
+        {...counts(props.ids)}
+      >
+        <div ref={preserveListMoves} class="agent-cards" data-board-recent>
+          <For each={recent()}>{(id) => <AgentCard id={id} />}</For>
+        </div>
+        <Show when={recent().length < props.ids.length}>
+          <Button class="more-sessions" onClick={range.more}>
+            更多会话
+          </Button>
+        </Show>
+      </SessionGroup>
+      <For each={groups()}>
+        {(id) => {
+          const range = createSessionLimit();
+          const project = () => {
+            projects.version();
+            return projectRegistry.get(id)!;
+          };
+          const ids = () => props.ids.filter((key) => facts.sessions.get(key)?.project_id === id);
+          const visible = () => {
+            header.version();
+            return visibleSessionIds(ids(), range.limit(), previewSessionId());
+          };
+          const totals = () => {
+            projects.version();
+            return sessionCounts(
+              [...facts.sessions.values()].filter((s) => s.project_id === id && !s.archived),
+            );
+          };
+          return (
+            <SessionGroup
+              preference={`ash.board.project.${id}.collapsed`}
+              title={projectName(project())}
+              icon={<Icon name="folder" />}
+              onCollapse={range.reset}
+              {...totals()}
+            >
+              <div ref={preserveListMoves} class="agent-cards" data-board-project={id}>
+                <For each={visible()}>{(key) => <AgentCard id={key} />}</For>
+              </div>
+              <Show when={visible().length < ids().length}>
+                <Button class="more-sessions" onClick={range.more}>
+                  更多会话
+                </Button>
+              </Show>
+            </SessionGroup>
+          );
+        }}
+      </For>
+    </div>
   );
 }
 
@@ -162,6 +249,14 @@ function AgentCard(props: { id: string }) {
     header.version();
     return previewSessionId() === props.id;
   };
+  const hasUnread = () => {
+    projects.version();
+    return unread.has(props.id);
+  };
+  const descendants = () => {
+    projects.version();
+    return sessionCounts(sessionFamily(props.id));
+  };
   const open = () => actions.previewSession(props.id);
   return (
     <Show when={session()}>
@@ -201,6 +296,11 @@ function AgentCard(props: { id: string }) {
             >
               <span title={name()}>{name()}</span>
             </Button>
+            <Show when={hasUnread()}>
+              <span class="card-unread" aria-label="有未读结果">
+                未读
+              </span>
+            </Show>
             <span class="agent-card-status" data-status={agentStatus(view())} title={statusLine(view())}>
               {phaseLabel(view())}
             </span>
@@ -208,23 +308,13 @@ function AgentCard(props: { id: string }) {
           <div class="agent-card-context" title={context()}>
             {context()}
           </div>
-          <ResourceHost.Provider
-            value={(target) => {
-              const preview = actions.previewSession(view().id);
-              if (preview) inspect(preview.workspace, target);
-            }}
-          >
-            <ScrollArea class="agent-step">
-              <Show when={view().current_step} fallback={<span class="agent-empty">暂无输出</span>}>
-                <PartStep
-                  part={view().current_step ?? undefined}
-                  live={!!view().active_message_id}
-                  directory={projectRegistry.get(view().project_id)?.directory}
-                />
-              </Show>
-            </ScrollArea>
-          </ResourceHost.Provider>
+          <div class="agent-step">
+            <Show when={view().current_step} fallback={<span class="agent-empty">暂无输出</span>}>
+              <StepPreview preview={view().current_step!} />
+            </Show>
+          </div>
           <span class="agent-card-meta">
+            <SessionCounts {...descendants()} prefix="子 Agent " />
             <Show when={view().model}>
               <span class="agent-card-model" title={view().model}>
                 {view().model.split('/').at(-1)}

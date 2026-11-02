@@ -65,11 +65,10 @@ a,
   outline-offset: 3px;
 }
 /* Tool rows are flex lines; underlining the link itself would cover the name and fade gutter. */
-a.tool-block,
 a.tool-file {
   text-decoration: none;
 }
-:is(a.tool-block, a.tool-file):hover :is(.tool-hint, .tool-changes, .tool-file-label) {
+a.tool-file:hover :is(.tool-hint, .tool-changes, .tool-file-label) {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -489,18 +488,17 @@ html[data-keyboard] .app-shell {
 }
 .agent-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
   align-items: start;
   gap: 12px;
 }
 .agent-card {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   gap: 8px;
   min-width: 0;
   width: 100%;
-  max-width: 24rem;
-  height: 12rem;
+  height: 16rem;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -593,11 +591,20 @@ html[data-keyboard] .app-shell {
   margin-top: -4px;
 }
 .agent-step {
-  --step-font-size: 0.75rem;
-  flex: 1;
-  overflow: auto;
+  --step-font-size: 0.8125rem;
   min-width: 0;
   min-height: 0;
+  overflow: clip;
+}
+.agent-step-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 7;
+  overflow: hidden;
+  margin: 0;
+  font-size: var(--step-font-size);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .agent-card-meta {
   display: flex;
@@ -663,8 +670,8 @@ html[data-keyboard] .app-shell {
   .agent-cards {
     grid-template-columns: minmax(0, 1fr);
   }
-  .agent-card {
-    max-width: none;
+  .agent-step-preview {
+    -webkit-line-clamp: 6;
   }
   .board-header,
   .board-filters {
@@ -1190,8 +1197,8 @@ html[data-keyboard] .app-shell {
   font-size: var(--step-font-size, 0.75rem);
   line-height: 1.6;
 }
-.tool-name {
-  flex-shrink: 0;
+.tool-name.tool-block {
+  flex: 0 0 auto;
   max-width: 45%;
   overflow: hidden;
   white-space: nowrap;
@@ -1230,6 +1237,10 @@ html[data-keyboard] .app-shell {
   /* The leaf owns truncation so every wrapped aggregate item fades independently. */
   mask-image: linear-gradient(to right, #000 calc(100% - 0.55em), transparent);
 }
+.tool-changes {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 .tool-card-header .tool-parameters {
   flex-wrap: nowrap;
 }
@@ -1254,6 +1265,15 @@ html[data-keyboard] .app-shell {
   margin-top: 0.25rem;
   padding-left: 0.75rem;
   border-left: 1px solid var(--line);
+}
+.tool-scroll {
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.tool-card-body .tool-scroll pre {
+  max-height: none;
+  overflow: visible;
 }
 .tool-card-body > * {
   margin-block: 0;
@@ -1297,6 +1317,7 @@ html[data-keyboard] .app-shell {
   gap: 2px 6px;
 }
 .tool-result {
+  min-height: 1.6em;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1326,10 +1347,6 @@ html[data-keyboard] .app-shell {
 .tool-output-content {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-.tool-section > .tool-error {
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
 }
 .transcript,
 .process-window {
@@ -1409,8 +1426,7 @@ html[data-keyboard] .app-shell {
   font-weight: 400;
   line-height: 1.6;
 }
-.tool-card.failed .tool-name,
-.tool-file.tool-error .tool-file-label {
+.tool-card.failed .tool-name {
   color: var(--danger);
 }
 .summary-card {
@@ -2311,4 +2327,77 @@ html[data-keyboard] .composer {
   max-width: 100%;
   max-height: 420px;
   object-fit: contain;
+}
+
+.session-group {
+  margin-bottom: 12px;
+  min-width: 0;
+}
+.session-group-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 0.8125rem;
+}
+.session-group-heading:hover {
+  background: var(--surface-2);
+}
+.session-group-heading > svg {
+  width: 15px;
+  height: 15px;
+  color: var(--quiet);
+}
+.group-chevron {
+  transition: transform 150ms;
+}
+[aria-expanded='true'] > .group-chevron {
+  transform: rotate(90deg);
+}
+.session-group-heading > span:first-of-type {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-counts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--quiet);
+  font-size: 0.6875rem;
+}
+.session-counts:empty {
+  display: none;
+}
+.session-group-heading > .session-counts {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.card-unread {
+  flex-shrink: 0;
+  color: var(--text);
+  font-size: 0.75rem;
+}
+.board-scroll .more-sessions {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 8px 0;
+}
+.agent-card-meta > .session-counts {
+  white-space: normal;
+}
+@media (max-width: 1050px), (pointer: coarse) {
+  .session-group-heading {
+    min-height: 44px;
+  }
 }

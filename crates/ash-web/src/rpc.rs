@@ -1,5 +1,6 @@
 use crate::{dto, WebState};
 use ash_app::{App, Observed};
+use ash_core::ByteCount as Count;
 use ash_core::{AppError, AshError, BranchId, MessageId, ProjectId, SessionId};
 use axum::{
     extract::{
@@ -20,7 +21,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 type RpcResult = Result<Value, Error>;
 type Barrier = Arc<Mutex<Option<oneshot::Receiver<Value>>>>;
@@ -29,7 +30,10 @@ struct Pending {
     barrier: Barrier,
 }
 enum Outbound {
-    Text(String),
+    Text {
+        text: String,
+        _budget: OwnedSemaphorePermit,
+    },
     Barrier(oneshot::Receiver<Value>),
 }
 struct Connection {
@@ -38,23 +42,53 @@ struct Connection {
     initialized: AtomicBool,
     registrations: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
-    out: mpsc::UnboundedSender<Outbound>,
+    out: mpsc::Sender<Outbound>,
+    bytes: Arc<Semaphore>,
     closed: CancellationToken,
+    terminal: mpsc::Sender<AppError>,
 }
 impl Connection {
     fn emit(&self, value: &impl Serialize) {
-        let Ok(text) = serde_json::to_string(value) else {
-            self.closed.cancel();
-            return;
-        };
-        if self.out.send(Outbound::Text(text)).is_err() {
-            self.closed.cancel();
+        match encode(value, &self.bytes) {
+            Ok((text, budget)) => {
+                if self
+                    .out
+                    .try_send(Outbound::Text {
+                        text,
+                        _budget: budget,
+                    })
+                    .is_err()
+                {
+                    self.stop(AppError::Overloaded);
+                }
+            }
+            Err(reason) => self.stop(reason),
         }
     }
+    fn stop(&self, reason: AppError) {
+        let _ = self.terminal.try_send(reason);
+    }
+}
+
+fn encode(
+    value: &impl Serialize,
+    bytes: &Arc<Semaphore>,
+) -> Result<(String, OwnedSemaphorePermit), AppError> {
+    let mut size = Count(0);
+    serde_json::to_writer(&mut size, value).map_err(|_| AppError::StorageUnavailable)?;
+    if size.0 > 32 * 1024 * 1024 {
+        return Err(AppError::PayloadTooLarge);
+    }
+    let permit = bytes
+        .clone()
+        .try_acquire_many_owned(size.0 as u32)
+        .map_err(|_| AppError::Overloaded)?;
+    let text = serde_json::to_string(value).map_err(|_| AppError::StorageUnavailable)?;
+    Ok((text, permit))
 }
 pub(super) async fn upgrade(State(state): State<WebState>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(usize::MAX)
-        .max_frame_size(usize::MAX)
+    ws.max_message_size(16 * 1024 * 1024)
+        .max_frame_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| serve(socket, state))
 }
 async fn serve(socket: WebSocket, state: WebState) {
@@ -62,7 +96,9 @@ async fn serve(socket: WebSocket, state: WebState) {
         return;
     };
     let observer_id = observer.id();
-    let (out, mut outgoing) = mpsc::unbounded_channel();
+    let (out, mut outgoing) = mpsc::channel(128);
+    let bytes = Arc::new(Semaphore::new(64 * 1024 * 1024));
+    let (terminal, mut terminal_receiver) = mpsc::channel(1);
     let closed = state.shutdown.child_token();
     let connection = Arc::new(Connection {
         app: state.app.clone(),
@@ -71,21 +107,31 @@ async fn serve(socket: WebSocket, state: WebState) {
         registrations: AtomicU64::new(0),
         pending: Mutex::new(HashMap::new()),
         out,
+        bytes: bytes.clone(),
         closed: closed.clone(),
+        terminal,
     });
     let (mut writer, mut reader) = socket.split();
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {
         loop {
             let item = tokio::select! {
+                biased;
+                reason=terminal_receiver.recv()=> {
+                    if let Some(reason)=reason {
+                        let text=json!({"jsonrpc":"2.0","method":"observation/closed","params":{"kind":app_error_kind(reason),"message":reason.to_string()}}).to_string();
+                        let _=tokio::time::timeout(Duration::from_secs(10),writer.send(Message::Text(text.into()))).await;
+                    }
+                    break;
+                },
                 _ = writer_closed.cancelled() => break,
                 item = outgoing.recv() => match item {
                     Some(item) => item,
                     None => break,
                 },
             };
-            let text = match item {
-                Outbound::Text(text) => text,
+            let (text, _budget) = match item {
+                Outbound::Text { text, _budget } => (text, _budget),
                 Outbound::Barrier(receiver) => {
                     let value = tokio::select! {
                         _ = writer_closed.cancelled() => break,
@@ -94,10 +140,10 @@ async fn serve(socket: WebSocket, state: WebState) {
                             Err(_) => break,
                         },
                     };
-                    let Ok(text) = serde_json::to_string(&value) else {
+                    let Ok((text, budget)) = encode(&value, &bytes) else {
                         break;
                     };
-                    text
+                    (text, budget)
                 }
             };
             let result = tokio::select! {
@@ -131,28 +177,43 @@ async fn serve(socket: WebSocket, state: WebState) {
                 Observed::Snapshot {
                     registration,
                     snapshot,
+                    budget: _budget,
                 } => {
                     let pending = pump.pending.lock().await.remove(&registration);
                     if let Some(pending) = pending {
                         if let Some(receiver) = pending.barrier.lock().await.take() {
-                            if pump.out.send(Outbound::Barrier(receiver)).is_err() {
+                            if pump.out.try_send(Outbound::Barrier(receiver)).is_err() {
                                 pump.closed.cancel();
                                 break;
                             }
                         }
-                        let _ = pending.reply.send(Ok(json!({ "subscription_id":registration.to_string(),"snapshot":dto::Snapshot::from(&snapshot)})));
-                    } else {
-                        pump.emit(&json!({"jsonrpc":"2.0","method":"snapshot","params":{"subscription_id":registration.to_string(),"snapshot":dto::Snapshot::from(&snapshot)}}));
+                        let _ = pending
+                            .reply
+                            .send(Ok(json!({ "subscription_id":registration.to_string()})));
                     }
+                    pump.emit(&json!({"jsonrpc":"2.0","method":"snapshot","params":{"subscription_id":registration.to_string(),"snapshot":dto::Snapshot::from(&snapshot)}}));
                 }
                 Observed::Change {
                     registrations,
                     change,
+                    budget: _budget,
                 } => {
                     let event = dto::Change::from(change.as_ref());
                     for registration in registrations {
                         pump.emit(&json!({ "jsonrpc":"2.0","method":"event","params":{ "subscription_id":registration.to_string(),"event":event} }));
                     }
+                }
+                Observed::Page {
+                    registration,
+                    request_id,
+                    page,
+                    budget: _budget,
+                } => {
+                    pump.emit(&json!({"jsonrpc":"2.0","method":"page","params":{"subscription_id":registration.to_string(),"request_id":request_id,"page":dto::ReadPage::from(&page)}}));
+                }
+                Observed::Closed { reason } => {
+                    pump.stop(reason);
+                    break;
                 }
             }
         }
@@ -191,6 +252,14 @@ async fn serve(socket: WebSocket, state: WebState) {
             Request::Single(call) => (vec![call], false),
             Request::Batch(calls) => (calls, true),
         };
+        if requests.len() >= 16 || calls.len() > 32 {
+            connection.emit(&Output::from(
+                Err(business(AppError::Overloaded.into())),
+                Id::Null,
+                Some(Version::V2),
+            ));
+            continue;
+        }
         if calls.is_empty() {
             connection.emit(&Output::invalid_request(Id::Null, Some(Version::V2)));
             continue;
@@ -265,7 +334,7 @@ fn business(error: AshError) -> Error {
         data: Some(json!({"kind": kind})),
     }
 }
-const fn app_error_kind(kind: ash_core::AppError) -> &'static str {
+pub(crate) const fn app_error_kind(kind: ash_core::AppError) -> &'static str {
     match kind {
         ash_core::AppError::Busy => "Busy",
         ash_core::AppError::Conflict => "Conflict",
@@ -273,8 +342,10 @@ const fn app_error_kind(kind: ash_core::AppError) -> &'static str {
         ash_core::AppError::Forbidden => "Forbidden",
         ash_core::AppError::Overloaded => "Overloaded",
         ash_core::AppError::PayloadTooLarge => "PayloadTooLarge",
+        ash_core::AppError::MessageTooLarge { .. } => "MessageTooLarge",
         ash_core::AppError::StorageUnavailable => "StorageUnavailable",
         ash_core::AppError::OutcomeUnknown => "OutcomeUnknown",
+        ash_core::AppError::ReadCancelled => "ReadCancelled",
     }
 }
 fn parse<T: serde::de::DeserializeOwned>(params: Params) -> Result<T, Error> {
@@ -303,8 +374,9 @@ parameters! {
     ProjectRename {project_id:ProjectId,name:Option<String>}
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
-    ReadMessage {message_id:MessageId}
-    FileChange {message_id:MessageId,position:u32}
+    ReadMessage {session_id:SessionId,message_id:MessageId}
+    ReadToolResult {session_id:SessionId,message_id:MessageId,part_id:ash_core::PartId}
+    FileChange {session_id:SessionId,message_id:MessageId,position:u32}
     Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>}
     MessageTarget {session_id:SessionId,message_id:MessageId}
 
@@ -314,8 +386,14 @@ parameters! {
     ModelList {current:Option<String>}
     RenameSession {session_id:SessionId,title:String,expected_revision:String}
     Mark {session_id:SessionId,mark:String,value:bool,expected_revision:String}
-    Subscribe {scope:dto::Scope}
+    Subscribe {scope:dto::Scope,history_limit:Option<ash_app::HistoryLimit>}
     Unsubscribe {subscription_id:String}
+    History {subscription_id:String,request_id:String,branch_id:BranchId,position:dto::HistoryPosition,limit:Option<ash_app::HistoryLimit>}
+    QueuePage {subscription_id:String,request_id:String,branch_id:BranchId,after:Option<String>}
+    CommunicationPage {subscription_id:String,request_id:String,before:Option<MessageId>}
+    MessagePage {subscription_id:String,request_id:String,session_id:SessionId,message_id:MessageId}
+    ReleaseRange {subscription_id:String,range_id:String}
+    CancelRead {subscription_id:String,request_id:String}
     CopySession {source_session_id:SessionId,session_id:SessionId}
     Fork {session_id:SessionId,branch_id:BranchId,after_message_id:Option<MessageId>,expected_revision:String}
     Regenerate {session_id:SessionId,assistant_message_id:MessageId,branch_id:BranchId,input_message_id:MessageId,expected_revision:String}
@@ -325,11 +403,11 @@ parameters! {
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 2 {
+        if p.protocol_version != 7 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":2}));
+        return Ok(json!({"protocol_version":7,"instance_id":c.app.instance_id().to_string()}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
@@ -417,14 +495,47 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
         "session/message" => {
             let p: ReadMessage = parse(params)?;
             value(dto::Message::from(
-                app.message(p.message_id).await.map_err(business)?.as_ref(),
+                app.public_message(p.session_id, p.message_id)
+                    .await
+                    .map_err(business)?
+                    .as_ref(),
             ))
+        }
+        "session/toolInput" => {
+            let p: ReadToolResult = parse(params)?;
+            let response = dto::ToolInputResponse::from(
+                app.tool_input(p.session_id, p.message_id, p.part_id)
+                    .await
+                    .map_err(business)?,
+            );
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, &response).map_err(|_| Error::internal_error())?;
+            if count.0 > ash_app::MESSAGE_BYTES {
+                return Err(business(AppError::PayloadTooLarge.into()));
+            }
+            value(response)
+        }
+        "session/toolResult" => {
+            let p: ReadToolResult = parse(params)?;
+            let response = dto::ToolResultResponse::from_app(
+                &app.tool_result(p.session_id, p.message_id, p.part_id)
+                    .await
+                    .map_err(business)?,
+                p.session_id,
+                p.message_id,
+            );
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, &response).map_err(|_| Error::internal_error())?;
+            if count.0 > ash_app::MESSAGE_BYTES {
+                return Err(business(AppError::PayloadTooLarge.into()));
+            }
+            value(response)
         }
         "session/fileChange" => {
             let p: FileChange = parse(params)?;
             value(dto::FileChangePatch {
                 patch: app
-                    .file_change_patch(p.message_id, p.position)
+                    .file_change_patch(p.session_id, p.message_id, p.position)
                     .await
                     .map_err(business)?,
             })
@@ -571,6 +682,7 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
         }
         "subscription/subscribe" => {
             let p: Subscribe = parse(params)?;
+            let history_limit = p.history_limit.unwrap_or_default();
             let scope = p.scope.clone().try_into().map_err(business)?;
             let registration = c.registrations.fetch_add(1, Ordering::Relaxed) + 1;
             let (reply, result) = oneshot::channel();
@@ -578,11 +690,89 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 .lock()
                 .await
                 .insert(registration, Pending { reply, barrier });
-            if let Err(error) = app.subscribe(c.observer, registration, scope).await {
+            if let Err(error) = app
+                .subscribe_with_limit(c.observer, registration, scope, history_limit)
+                .await
+            {
                 c.pending.lock().await.remove(&registration);
                 return Err(business(error));
             }
             result.await.map_err(|_| Error::internal_error())?
+        }
+        "session/history" => {
+            let p: History = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::History {
+                    branch_id: p.branch_id,
+                    position: p.position.into(),
+                    limit: p.limit.unwrap_or_default(),
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/queue" => {
+            let p: QueuePage = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::Queue {
+                    branch_id: p.branch_id,
+                    after: p
+                        .after
+                        .map(|order| revision(&order).map(ash_core::QueueOrder))
+                        .transpose()?,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/communications" => {
+            let p: CommunicationPage = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::Communications { before: p.before },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/detail" => {
+            let p: MessagePage = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::Message {
+                    session_id: p.session_id,
+                    message_id: p.message_id,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "subscription/cancelRead" => {
+            let p: CancelRead = parse(params)?;
+            app.cancel_read(c.observer, revision(&p.subscription_id)?, p.request_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "subscription/releaseRange" => {
+            let p: ReleaseRange = parse(params)?;
+            app.release_range(c.observer, revision(&p.subscription_id)?, p.range_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
         }
         "subscription/unsubscribe" => {
             let p: Unsubscribe = parse(params)?;

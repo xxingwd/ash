@@ -65,7 +65,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 1 };
+      return { protocol_version: 7, instance_id: 'fixture-instance' };
     case 'model/list':
       return {
         current: 'fixture/coding',
@@ -94,7 +94,7 @@ await mockRpc(page, async (call, socket) => {
     case 'session/send': {
       const entry = pending(call.params.message_id, '9007199254741037', call.params.input.content[0].text);
       entries.set(entry.id, entry);
-      emit({ kind: 'message_upsert', message: entry });
+      emit({ kind: 'message_baseline', range_id: 'fixture-live', message: entry });
       session = { ...session, queued: session.queued + 1 };
       emit({ kind: 'session', view: session });
       return null;
@@ -111,7 +111,7 @@ await mockRpc(page, async (call, socket) => {
         queue: { kind: 'withdrawn', at: '2026-10-19T00:00:00.000000000Z' },
       };
       entries.set(entry.id, entry);
-      emit({ kind: 'message_upsert', message: entry });
+      emit({ kind: 'message_baseline', range_id: 'fixture-live', message: entry });
       session = { ...session, queued: session.queued - 1 };
       emit({ kind: 'session', view: session });
       return null;
@@ -230,7 +230,7 @@ try {
   const history = await page.locator('#message-history .step-content').elementHandle();
   const claimed = entries.get('queued-1');
   entries.set(claimed.id, { ...claimed, parent_id: 'history', queue: { kind: 'claimed', by: 'next' } });
-  emit({ kind: 'message_upsert', message: entries.get(claimed.id) });
+  emit({ kind: 'message_baseline', range_id: 'fixture-live', message: entries.get(claimed.id) });
   emit({ kind: 'branch', branch: makeBranch(session.id, claimed.id) });
   await second.waitFor({ state: 'detached' });
   await page.locator('#message-queued-1 .user-step').waitFor();
@@ -248,7 +248,8 @@ try {
   for (const entry of entries.values()) {
     if (entry.session_id !== session.id || entry.role !== 'user' || entry.queue?.kind !== 'queued') continue;
     emit({
-      kind: 'message_upsert',
+      kind: 'message_baseline',
+      range_id: `withdrawn-${entry.id}`,
       message: { ...entry, queue: { kind: 'withdrawn', at: '2026-10-19T00:00:00.000000000Z' } },
     });
   }

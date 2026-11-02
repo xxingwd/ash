@@ -31,9 +31,8 @@ async fn oversized_catalogs_fail_before_context_commit_and_can_be_reduced_for_re
         matches!(app.session(id).await.unwrap().last_result, Some(MessageResult::Failed(error)) if error.contains("context catalogs exceed the 64 KiB limit"))
     );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = app.export_history(id).await.unwrap();
     assert!(snapshot
-        .messages
         .iter()
         .flat_map(|message| &message.parts)
         .all(|part| !matches!(part.body, PartBody::Context { .. })));
@@ -113,9 +112,8 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
         "once"
     );
     assert!(dir.path().join("batch-effect").exists());
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = app.export_history(id).await.unwrap();
     let changes = snapshot
-        .messages
         .iter()
         .find_map(|message| message.changes.as_ref())
         .unwrap();
@@ -123,7 +121,6 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
     assert_eq!(changes.files[0].path, "nested/created.txt");
     assert_eq!(changes.files[0].stats.lines(), Some((1, 0)));
     let updates = snapshot
-        .messages
         .iter()
         .flat_map(|message| &message.parts)
         .filter_map(|part| match &part.body {
@@ -135,7 +132,6 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
         .collect::<Vec<_>>();
     assert!(updates.is_empty());
     assert!(snapshot
-        .messages
         .iter()
         .flat_map(|message| &message.parts)
         .any(|part| matches!(part.body, PartBody::ContextBaseline { .. })));
@@ -218,9 +214,8 @@ async fn changed_cwd_rules_require_a_new_decision_before_any_batch_effect() {
         "once"
     );
     assert!(!dir.path().join("blocked-effect").exists());
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = app.export_history(id).await.unwrap();
     let updates = snapshot
-        .messages
         .iter()
         .flat_map(|message| &message.parts)
         .filter(|part| {
@@ -254,11 +249,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
             .send(branch, MessageId::new(), "input".into(), None, None)
             .await
             .unwrap();
-        let (_, execution) = store
-            .claim(branch, Default::default())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, execution) = store.claim(branch).await.unwrap().unwrap();
         store
             .confirm(
                 execution.id,
@@ -290,6 +281,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
                 Part::new(PartBody::Summary {
                     progress: SummaryProgress::Finished {
                         text: "summary".into(),
+                        covered_part: None,
                         covered_through: first.id,
                         elapsed_seconds: 0,
                     },
@@ -400,9 +392,8 @@ async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_
             .unwrap();
         app.drain(id).await.unwrap();
     }
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = app.export_history(id).await.unwrap();
     let assistants = snapshot
-        .messages
         .iter()
         .filter(|message| message.role() == ash_core::Role::Assistant)
         .collect::<Vec<_>>();
@@ -501,9 +492,8 @@ async fn restrictive_profiles_keep_the_loader_and_only_activate_declared_skill_t
         app.session(id).await.unwrap().last_result,
         Some(MessageResult::Stopped(StopReason::EndTurn))
     );
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = app.export_history(id).await.unwrap();
     let changes = snapshot
-        .messages
         .iter()
         .find_map(|message| message.changes.as_ref())
         .unwrap();

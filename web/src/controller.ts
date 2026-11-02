@@ -49,7 +49,8 @@ import {
 } from './store';
 import { copyText } from './clipboard';
 import { forgetAgent } from './sidebar-state';
-import { inputOf } from './state';
+import { matchesInput } from './state';
+import { toolDetails } from './tool-details';
 import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
 import type { Project, Models, BranchChange, Input } from './protocol';
@@ -74,6 +75,7 @@ export function initialize(navigation: NavigationPort): Controller {
     reconnect: ReturnType<typeof setTimeout> | null = null,
     attempts = 0;
   let hydrated = false;
+  const checking = new WeakMap<SessionView, object>();
   const projectSubscriptions = new Map<string, ReturnType<typeof subscriptions.retain>>();
   const dirtyDrafts = new Set<SessionView>();
   let draftTimer: ReturnType<typeof setTimeout> | undefined;
@@ -98,9 +100,18 @@ export function initialize(navigation: NavigationPort): Controller {
   }
   function publishChange(event: Change) {
     switch (event.kind) {
-      case 'message_upsert':
+      case 'message_update':
+        publishConversation(event.update.session_id);
+        break;
+      case 'message_baseline':
         publishConversation(event.message.session_id);
-        if (event.message.source) publish(messages);
+        if (event.message.origin && event.message.origin.kind !== 'user') publish(messages);
+        break;
+      case 'communication':
+        publish(messages);
+        break;
+      case 'queue_changed':
+        publishConversation(event.session_id);
         break;
       case 'branch':
         publishConversation(event.branch.session_id);
@@ -186,6 +197,18 @@ export function initialize(navigation: NavigationPort): Controller {
     }
     const deleted = event.kind === 'session_deleted' ? facts.sessions.get(event.session_id) : null;
     facts.apply(event);
+    if (
+      event.kind === 'message_baseline' ||
+      (event.kind === 'message_update' &&
+        event.update.state?.role !== 'user' &&
+        event.update.state?.execution.kind === 'finished')
+    )
+      requestAnimationFrame(() => facts.trim());
+    if (event.kind === 'queue_changed') {
+      const branch = facts.sessions.get(event.session_id)?.selected_branch_id;
+      if (branch && subscriptions.isReady({ kind: 'session', session_id: event.session_id }))
+        void subscriptions.queue(event.session_id, branch, null).catch(report);
+    }
     if (event.kind === 'session_deleted') forgetSession(event.session_id, deleted?.project_id);
     confirmInput();
     publishChange(event);
@@ -200,11 +223,19 @@ export function initialize(navigation: NavigationPort): Controller {
         !message ||
         message.session_id !== pending.session ||
         message.role !== 'user' ||
-        message.source ||
-        JSON.stringify(inputOf(message)) !== JSON.stringify(pending.input)
+        message.origin?.kind !== 'user' ||
+        checking.get(view) === pending
       )
         continue;
-      confirmSubmission(view, pending.id);
+      checking.set(view, pending);
+      void matchesInput(message, pending.input)
+        .then((matches) => {
+          if (matches && view.uncertain === pending) confirmSubmission(view, pending.id);
+        })
+        .catch((error) => setNotice(String(error)))
+        .finally(() => {
+          if (checking.get(view) === pending) checking.delete(view);
+        });
     }
   }
   function confirmSubmission(view: SessionView, messageId: string) {
@@ -219,7 +250,24 @@ export function initialize(navigation: NavigationPort): Controller {
     }
   }
   subscriptions.install = install;
+  subscriptions.released = () => facts.trim();
+  facts.trimmed = (sessionIds) => {
+    for (const sessionId of sessionIds) publishConversation(sessionId);
+    publish(messages);
+  };
+  facts.releaseRange = (sessionId, rangeId) => {
+    void subscriptions.releaseRange(sessionId, rangeId).catch(report);
+  };
+  facts.invalid = (sessionId, messageId) => {
+    void subscriptions.detail(sessionId, sessionId, messageId).catch(report);
+  };
   subscriptions.change = change;
+  subscriptions.page = (sessionId, page) => {
+    facts.page(sessionId, page);
+    publishConversation(sessionId);
+    publish(messages);
+    requestAnimationFrame(() => facts.trim());
+  };
   async function watchProject(id: string) {
     let observation = projectSubscriptions.get(id);
     if (!observation) {
@@ -250,7 +298,6 @@ export function initialize(navigation: NavigationPort): Controller {
     saveDraft(ui.opened);
     ui.surface = { kind: 'session' };
     ui.opened = view;
-    if (view.sessionId) unread.delete(view.sessionId);
     setNotice('');
     publish(header, projects, conversation);
     closeContextMenu(false);
@@ -727,7 +774,10 @@ export function initialize(navigation: NavigationPort): Controller {
     subscriptions.reset();
     publish(header, conversation);
     try {
+      const previousInstance = rpc.instanceId;
       await rpc.connect();
+      if (previousInstance && previousInstance !== rpc.instanceId) facts.resetInstance();
+      toolDetails.reset(previousInstance !== rpc.instanceId);
       if (disposed) return;
       if (!globalObservation) globalObservation = subscriptions.retain({ kind: 'projects' });
       await subscriptions.restore();
@@ -750,6 +800,10 @@ export function initialize(navigation: NavigationPort): Controller {
   function recover() {
     publish(header, conversation);
     if (disposed || reconnect) return;
+    if (rpc.terminalError) {
+      setNotice(rpc.terminalError.message);
+      return;
+    }
     if (attempts >= 3) {
       setNotice('连接已断开，请刷新状态重连。草稿已保留。');
       return;
@@ -764,11 +818,12 @@ export function initialize(navigation: NavigationPort): Controller {
   }
   rpc.onDisconnect = () => {
     subscriptions.reset();
+    toolDetails.reset();
     recover();
   };
   const visibility = () => {
     if (document.hidden) saveDrafts();
-    else if (!rpc.connected) {
+    else if (!rpc.connected && !rpc.terminalError) {
       attempts = 0;
       void start();
     }

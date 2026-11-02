@@ -135,13 +135,10 @@ async fn kill_window(mode: &str) -> Observed {
             .iter()
             .filter(|view| {
                 view.role() == Role::Assistant
-                    && view.parts.iter().any(|part| {
-                        !matches!(
-                            part.body,
-                            ash_core::PartBody::Context { .. }
-                                | ash_core::PartBody::ContextBaseline { .. }
-                        )
-                    })
+                    && view
+                        .parts
+                        .iter()
+                        .any(|part| !matches!(part.body, ash_app::PartContent::Context { .. }))
             })
             .count(),
         result: view.last_result,

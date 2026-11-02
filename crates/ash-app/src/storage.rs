@@ -6,10 +6,9 @@ use ash_core::{
     AppError, AshError, Branch, BranchId, Input, Message, MessageId, MessageRef, MessageResult,
     Part, PartId, ProjectId, SessionId, Usage,
 };
-pub(crate) use requests::AgentRequest;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{collections::HashSet, fs::OpenOptions, path::Path, sync::Arc, thread};
+use std::{fs::OpenOptions, path::Path, sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot};
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 const SCHEMA: &str = r#"
@@ -116,11 +115,24 @@ enum Job {
     Run(Work),
     Close(oneshot::Sender<()>),
 }
+#[derive(Clone, Copy)]
+pub(crate) enum StartPermission {
+    Active,
+    Resume,
+}
 #[derive(Clone)]
 pub(crate) struct Store {
     sender: mpsc::Sender<Job>,
 }
 impl Store {
+    pub async fn confirmed_text(
+        &self,
+        id: MessageId,
+        parts: Vec<PartId>,
+    ) -> Result<Vec<(PartId, String)>> {
+        self.call(move |c| messages::confirmed_text(c, id, &parts))
+            .await
+    }
     pub async fn open(directory: &Path) -> Result<Self> {
         let directory = directory.to_owned();
         let (sender, mut receiver) = mpsc::channel::<Job>(128);
@@ -140,9 +152,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=10; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 10 {
-                        return Err(db(format!("unsupported schema version {version}; expected 10 (start with a new --data-dir)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=14; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 14 {
+                        return Err(db(format!("unsupported schema version {version}; expected 14 (use scripts/migrate-schema14.py for schema 13)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -297,7 +309,6 @@ impl Store {
                 [id.to_string()],
                 session,
             )?;
-            requests::delete_targets_in(&tx, &deleted)?;
             tx.execute(
                 "DELETE FROM sessions WHERE id=?1 OR root_id=?1",
                 [id.to_string()],
@@ -365,6 +376,87 @@ impl Store {
         self.call(move |c| messages::message(c, id).map(Arc::new))
             .await
     }
+    pub async fn public_message(
+        &self,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<Arc<crate::MessageView>> {
+        self.call(move |c| messages::public_message(c, session, message))
+            .await
+    }
+    pub async fn history_page(
+        &self,
+        session: SessionId,
+        branch: BranchId,
+        position: crate::HistoryPosition,
+        limit: crate::HistoryLimit,
+    ) -> Result<crate::HistoryPage> {
+        self.call(move |c| messages::history_page(c, session, branch, position, limit))
+            .await
+    }
+    pub async fn tool_input(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        part: ash_core::PartId,
+    ) -> Result<serde_json::Value> {
+        self.call(move |c| messages::tool_input(c, session, message, part))
+            .await
+    }
+    pub async fn tool_result(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        part: ash_core::PartId,
+    ) -> Result<crate::ToolResultResponse> {
+        self.call(move |c| messages::tool_result(c, session, message, part))
+            .await
+    }
+    pub async fn queue_page(
+        &self,
+        session: SessionId,
+        branch: BranchId,
+        after: Option<ash_core::QueueOrder>,
+    ) -> Result<crate::QueuePage> {
+        self.call(move |c| messages::queue_page(c, session, branch, after))
+            .await
+    }
+    pub async fn communication_page(
+        &self,
+        root: SessionId,
+        before: Option<MessageId>,
+    ) -> Result<crate::CommunicationPage> {
+        self.call(move |c| messages::communication_page(c, root, before))
+            .await
+    }
+    pub async fn attachment(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        part: PartId,
+        position: u32,
+    ) -> Result<crate::Attachment> {
+        self.call(move |c| messages::attachment(c, session, message, part, position))
+            .await
+    }
+    pub async fn input_pending(&self, branch: BranchId) -> Result<bool> {
+        self.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued')", [branch.to_string()], |r| r.get(0)).map_err(db)).await
+    }
+    pub async fn active_input_pending(&self, branch: BranchId) -> Result<bool> {
+        self.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND input_mode='active')", [branch.to_string()], |r| r.get(0)).map_err(db)).await
+    }
+    pub async fn inbox(&self, branch: BranchId) -> Result<Vec<Arc<Message>>> {
+        self.call(move |c| {
+            Ok(messages::inbox(c, branch)?
+                .into_iter()
+                .map(Arc::new)
+                .collect())
+        })
+        .await
+    }
+    pub async fn input_messages(&self, ids: Vec<MessageId>) -> Result<Vec<Message>> {
+        self.call(move |c| messages::input_messages(c, ids)).await
+    }
     pub async fn branches(&self, session: SessionId) -> Result<Vec<Branch>> {
         self.call(move |c| messages::branches(c, session)).await
     }
@@ -383,6 +475,7 @@ impl Store {
     pub async fn context(&self, id: BranchId) -> Result<Vec<Message>> {
         self.call(move |c| messages::context(c, id)).await
     }
+    #[cfg(test)]
     pub async fn pending(&self, id: BranchId) -> Result<Vec<Arc<Message>>> {
         self.call(move |c| {
             Ok(messages::pending(c, id)?
@@ -392,6 +485,7 @@ impl Store {
         })
         .await
     }
+    #[cfg(test)]
     pub async fn communications(&self, root: SessionId) -> Result<Vec<Arc<Message>>> {
         self.call(move |c| messages::communications(c, root)).await
     }
@@ -402,6 +496,25 @@ impl Store {
         input: Input,
         source: Option<MessageRef>,
         reply_to: Option<MessageRef>,
+    ) -> Result<(Arc<Message>, bool)> {
+        self.send_mode(
+            branch_id,
+            id,
+            input,
+            source,
+            reply_to,
+            ash_core::InputMode::Active,
+        )
+        .await
+    }
+    pub async fn send_mode(
+        &self,
+        branch_id: BranchId,
+        id: MessageId,
+        input: Input,
+        source: Option<MessageRef>,
+        reply_to: Option<MessageRef>,
+        mode: ash_core::InputMode,
     ) -> Result<(Arc<Message>, bool)> {
         self.call(move |c| {
             if let Some(reply) = &reply_to {
@@ -421,10 +534,13 @@ impl Store {
             let submitted = messages::enqueue_in(
                 &tx,
                 messages::Submission {
+                    mode,
                     id,
                     branch_id,
                     input,
-                    source,
+                    origin: source.map_or(ash_core::InputOrigin::User, |source| {
+                        ash_core::InputOrigin::Agent { source }
+                    }),
                     reply_to,
                     created_at: now(),
                 },
@@ -441,14 +557,18 @@ impl Store {
         })
         .await
     }
-    pub async fn claim(
+    #[cfg(test)]
+    pub async fn claim(&self, branch: BranchId) -> Result<Option<(Arc<Message>, Arc<Message>)>> {
+        self.claim_authorized(branch, StartPermission::Resume).await
+    }
+    pub async fn claim_authorized(
         &self,
         branch: BranchId,
-        reserved: HashSet<MessageId>,
+        permission: StartPermission,
     ) -> Result<Option<(Arc<Message>, Arc<Message>)>> {
         self.call(move |c| {
             Ok(
-                messages::claim_head(c, branch, MessageId::new(), &reserved, now())?
+                messages::claim_authorized(c, branch, MessageId::new(), now(), permission)?
                     .map(|(i, a)| (Arc::new(i), Arc::new(a))),
             )
         })
@@ -461,12 +581,13 @@ impl Store {
     pub async fn confirm(
         &self,
         id: MessageId,
-        parts: Vec<Part>,
+        parts: impl Into<Arc<[Part]>>,
         usage: Usage,
         consumed: Vec<(MessageId, PartId)>,
-    ) -> Result<Arc<Message>> {
+    ) -> Result<Arc<[Part]>> {
+        let parts = parts.into();
         self.call(move |c| {
-            messages::confirm(
+            messages::confirm_batch(
                 c,
                 id,
                 parts,
@@ -476,10 +597,10 @@ impl Store {
                     .map(|(input, part)| messages::Consumption { input, part })
                     .collect::<Vec<_>>(),
             )
-            .map(Arc::new)
         })
         .await
     }
+    #[cfg(test)]
     pub async fn finish(
         &self,
         id: MessageId,
@@ -487,11 +608,30 @@ impl Store {
         usage: Usage,
         changes: Vec<crate::file_changes::StoredFileChange>,
     ) -> Result<Arc<Message>> {
-        self.call(move |c| messages::finish(c, id, result, now(), usage, &changes).map(Arc::new))
+        self.finish_execution(id, result, usage, changes)
             .await
+            .map(|(message, _)| message)
     }
-    pub async fn file_change_patch(&self, id: MessageId, position: u32) -> Result<Option<String>> {
-        self.call(move |c| messages::file_change_patch(c, id, position))
+    pub async fn finish_execution(
+        &self,
+        id: MessageId,
+        result: MessageResult,
+        usage: Usage,
+        changes: Vec<crate::file_changes::StoredFileChange>,
+    ) -> Result<(Arc<Message>, Option<Arc<Message>>)> {
+        self.call(move |c| {
+            messages::finish_header(c, id, result, now(), usage, &changes)
+                .map(|(message, notice)| (Arc::new(message), notice.map(Arc::new)))
+        })
+        .await
+    }
+    pub async fn file_change_patch(
+        &self,
+        session_id: SessionId,
+        id: MessageId,
+        position: u32,
+    ) -> Result<Option<String>> {
+        self.call(move |c| messages::file_change_patch(c, session_id, id, position))
             .await
     }
     pub async fn withdraw(&self, session: SessionId, id: MessageId) -> Result<Arc<Message>> {
@@ -553,8 +693,8 @@ impl Store {
     pub async fn usage(&self, session: SessionId) -> Result<Usage> {
         self.call(move|c|c.query_row("SELECT coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(generation_ms),0) generation_ms FROM messages WHERE session_id=?1",[session.to_string()],|r|Ok(Usage{input_tokens:natural(r,"input_tokens")?,output_tokens:natural(r,"output_tokens")?,generation_ms:natural(r,"generation_ms")?})).map_err(db)).await
     }
-    pub async fn head_part(&self, session: SessionId) -> Result<Option<Part>> {
-        self.call(move |c| messages::head_part(c, session)).await
+    pub async fn head_preview(&self, session: SessionId) -> Result<Option<crate::StepPreview>> {
+        self.call(move |c| messages::head_preview(c, session)).await
     }
     pub async fn copy_session(&self, source: SessionId, destination: SessionId) -> Result<()> {
         self.call(move |c| messages::copy(c, source, destination))
