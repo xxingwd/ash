@@ -50,7 +50,7 @@ let registration = 0,
   navigations = 0,
   projectSubscription;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 7, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
   if (call.method === 'model/list')
     return {
       current: 'fixture/coding',

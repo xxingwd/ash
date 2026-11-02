@@ -131,6 +131,7 @@ try {
         'summary-disclosure',
         'render-session',
         [
+          textPart('summary-prefix', paragraphs('Before summary')),
           {
             id: 'summary-content',
             body: {
@@ -149,13 +150,8 @@ try {
       );
       fixture.emit(summary);
       const details = page.locator('#message-summary-disclosure .summary-card');
-      await details.waitFor({ state: 'attached' });
-      assert.equal(
-        await details.locator('.markdown').evaluate((node) => getComputedStyle(node).marginInlineStart),
-        '16px',
-        'Summary Markdown is indented inside its own content area',
-      );
       await page.locator('#message-summary-disclosure').getByRole('button', { name: '展开过程' }).click();
+      await details.waitFor({ state: 'attached' });
       await frames(page);
       await page.locator('#conversation').evaluate((host) => {
         const details = document.querySelector('#message-summary-disclosure .summary-card');
@@ -164,9 +160,10 @@ try {
       });
       await frames(page);
       const trigger = details.getByRole('button', { name: /上下文摘要/ });
-      const content = await details.locator('.markdown').elementHandle();
       await trigger.click();
       await frames(page);
+      const content = await details.locator('.markdown').elementHandle();
+      assert.equal(await content.evaluate((node) => getComputedStyle(node).marginInlineStart), '16px', 'Summary Markdown is indented inside its own content area');
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
       assert.ok(
         await trigger.evaluate((node) => {
@@ -194,14 +191,11 @@ try {
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await details.locator('.markdown').isHidden(), true);
-      assert.ok(await content.evaluate((node) => node.isConnected), 'Collapsed summary retains Markdown');
+      assert.equal(await content.evaluate((node) => node.isConnected), false, 'Collapsed summary releases Markdown');
       await trigger.press('Enter');
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true', 'Keyboard opening still works');
-      assert.ok(
-        await content.evaluate((node) => node.isConnected),
-        'Keyboard reopening retains summary Markdown',
-      );
+      await details.locator('.markdown').waitFor();
       assert.ok(
         await trigger.evaluate((node) => node === document.activeElement),
         'Keyboard reopening retains focus',
@@ -209,8 +203,6 @@ try {
 
       // Closing before the queued reveal runs must cancel it, even when the trigger is clipped.
       await trigger.click();
-      summary.parts.unshift(textPart('summary-prefix', paragraphs('Before summary')));
-      fixture.emit(summary);
       const summaryWindow = page.locator('#message-summary-disclosure .process-window');
       await summaryWindow
         .getByText('Before summary paragraph 49', { exact: true })

@@ -1,4 +1,4 @@
-# Ash Web 协议 v7
+# Ash Web 协议 v8
 
 Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端同时更新，不兼容旧 Turn/Entry
 客户端。具体字段以 ash-web/src/dto.rs 和生成的 web/src/protocol.ts 为准。架构见
@@ -9,7 +9,7 @@ Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端�
 应用 WebSocket 为 `/rpc`，使用标准 JSON-RPC 2.0。PTY、文件/Git/设置保留资源入口与同源检查。
 request id 只关联一次网络调用，SessionId、BranchId、MessageId、PartId 是业务身份；
 subscription_id 只在当前连接有效。revision 和 queue_order 是十进制字符串，ID 为不透明 UUID。
-Part 顺序直接使用数组，不暴露 seq、response_seq 或 history_seq。
+Part.position 是执行内的持久位置；页内按 position 升序，不以数组索引代替身份。
 
 业务方法要求具名参数和 request id；没有 id 的业务 notification 不执行。标准 parse/batch/error
 信封按 JSON-RPC 处理。不同调用可同时在途；接收循环不能因 compact/stop/copy/fork 等待结果而
@@ -22,7 +22,7 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| initialize | `{protocol_version:7}` → `{protocol_version:7,instance_id}` |
+| initialize | `{protocol_version:8}` → `{protocol_version:8,instance_id}` |
 | project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
 | model/list、model/setDefault | 模型目录/默认模型，不返回凭据 |
 | session/create | session_id、project_id、model? → null |
@@ -31,6 +31,7 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 | session/history | subscription_id、request_id、branch_id、position、limit? → null；页面经观察流交付 |
 | session/queue | subscription_id、request_id、branch_id、after? → null；队首或后继页 |
 | session/communications | subscription_id、request_id、before? → null；通信预览页 |
+| session/process | subscription_id、request_id、session_id、message_id、position → null；有界过程页 |
 | session/detail | subscription_id、request_id、session_id、message_id → null；同根消息基线 |
 | session/toolInput | session_id、message_id、part_id → NotReady / Available（完整 JSON 参数） |
 | session/toolResult | session_id、message_id、part_id → NotReady / Available |
@@ -88,7 +89,7 @@ Preparing 不推送生成中的原始参数；Running/Finished 的完整 JSON �
 Preparing 返回 NotReady。输入和输出都按 SessionId/MessageId/PartId 核验；输入 JSON、无图片字节的
 结果元数据 JSON 分别最多 8 MiB，响应封装另受 WebSocket 单帧预算约束。
 输出、完整错误、图片附件和结构化 Agent 输入通过 session/toolResult 读取，不重复返回参数。
-Available 携 part_id、durability 和 content；content.kind 为 ok（text、attachments、messages）或 error（error）。
+Available 携 part_id、durability 和 content；content.kind 为 ok（text、attachments）或 error（error）。
 空成功与 NotReady 不同；错误归属为 Forbidden，非工具为 Conflict，不存在为 NotFound。
 Part.durability 为 temporary / confirmed，与工具阶段正交；确认后公开内容不可变。
 Reasoning 携 finished 与 elapsed_seconds，结束后不能继续追加，即使结束耗时为 0。
@@ -103,7 +104,7 @@ servers、agents；每次完整替换该类别，空值撤销，历史内容保�
 后续变化追加 Context Part，不重写已有前缀。成功压缩将包括保留尾部变化的最新有效上下文作为
 baseline 与 Finished Summary 原子确认；旧窗口更新仅从模型投影移除，持久历史保留。失败或取消
 保留原上下文。模型请求中的 baseline 使用 `<context kind="...">`，后续更新使用
-`<context_update kind="...">`；Summary 不保存 context。服务端和客户端须统一使用协议 v7，v1/v2/v3/v4/v5/v6
+`<context_update kind="...">`；Summary 不保存 context。服务端和客户端须统一使用协议 v8，v1/v2/v3/v4/v5/v6/v7
 初始化会拒绝。协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
@@ -112,10 +113,28 @@ baseline 与 Finished Summary 原子确认；旧窗口更新仅从模型投影�
 
 scope 是 projects、project(project_id) 或 session(session_id)。Snapshot 携
 `{scope,projects,sessions,branches,messages,history,queue_range_id,queue_next,communications}`。
-项目 scope 不加载消息。会话 scope 包含所选路径最近一页、队首一页、完整活动公开基线、分支游标和同根概览；
+### 消息概览与过程范围
+
+Message.overview 明确 outside、process_count、tool_count、copy、has_output 和 phase；parts 只携直接可见正文。
+用户输入完整可读，最终 Text 和失败/取消摘要保留在 outside；其他中间正文仅展开过程后读取。
+copy 是最后一个非空白末条 Text 的 ProcessCursor；末条空白不回退到前一段。未加载复制目标时读取锚点页。
+
+ProcessPosition 为 latest、before、anchor、after，后三者携 cursor。游标绑定 session_id、message_id、part_id
+和 confirmed_through；临时 Part 确认后游标继续有效，撤销后失效。anchor 从目标向后取页，before 向前取页。
+每页最多 50 个公开 Part，目标 256 KiB；超目标单项独占一页，超过 8 MiB 返回 MessageTooLarge。
+SQL 先选择位置和字节预算，再读取选中公开 payload，不恢复工具参数、结果、Provider 或图片字节。
+过程页携 range（range_id、session_id、message_id、start、end、before、after）与 parts；范围为半开区间。
+after=null 的活动尾范围继续接收后续 Part；其他范围只接收区间内增量。
+
+Runtime 顺序 flush、建立基线、登记需求、交付 page，随后投递该范围增量。无过程需求时只传概览和必要可见正文。
+新可见 Part 仅在客户端尚未持有时携基线；Confirm 只确认已持有身份，不触发正文或工具详情重读。
+多面板共享事实和读取，每个面板保留自己的过程需求；最后一个读者收起时释放范围和重组件。
+已确认过程页按字节缓存，重叠按 PartId 合并；断线冻结已确认范围、撤销临时过程内容，按锚点恢复必要范围。
+
+项目 scope 不加载消息。会话 scope 包含所选路径最近一页、队首一页、轻量活动基线、分支游标和同根概览；
 通信仅携 160 Unicode 字符的预览。每类页最多 20 项；历史和队列还受 12 MiB 页面预算限制。
 会话订阅的 history_limit 和历史读取的 limit 可取 1–20，省略时为 20；非法值拒绝受理。
-history_limit 同样约束该观察后续的分支替换快照，不改变队列或完整活动基线。
+history_limit 同样约束该观察后续的分支替换快照，不改变队列或活动概览。
 Web 首次请求 5 条；正文挂载后按视口补齐，每次再取 5 条，铺满即停止。
 向上翻阅进入距顶部半屏（最多 480 px）范围时提前取上一页，保持可见节点和阅读锚点。
 未出现的历史表示未加载；重连不删除已读历史缓存，也不全量下载历史或通信。
@@ -128,7 +147,7 @@ HistoryRange 携 range_id、branch_id、path_head、start_depth、message_ids、
 
 读请求先登记 request_id，再发送 RPC；RPC null 只表示受理。Runtime 在读取前 flush 已接受的增量，
 在同一串行边界捕获页面、加入该观察 FIFO 并登记范围。page notification 为
-`{subscription_id,request_id,page}`，page.kind 为 history / queue / communications / message / error。
+`{subscription_id,request_id,page}`，page.kind 为 history / queue / communications / message / process / error。
 页面可能先于 RPC 响应；晚到的受理响应不重装页面。读取错误以同 request_id 的 error 结束。
 队列页还携 branch_id、after、next；通信页携 entries、before；显式消息页携 range_id、message。
 取消仅能移除尚未开始读取的请求，以 ReadCancelled 页面结束且不登记范围；已交付时取消幂等无效。
@@ -145,7 +164,7 @@ queue_changed、communication。message_baseline 携显式 range_id，仅用于�
 只有已持有相应范围或当前活动基线的会话观察收到消息增量；项目观察只收概览。
 queue_changed 提示重新读取队首；communication 只更新预览，查看完整消息显式请求 detail。
 
-MessageUpdate 携 session_id、message_id、可选 state/changes 和有序 operations。客户端先完整校验，
+MessageUpdate 携 session_id、message_id、可选 state/overview、新可见 Part 基线 parts 和有序 operations。客户端先完整校验，
 再原子安装全部操作；失败只重建相应消息基线。操作为 insert、replace、append、start_tool、finish_tool、
 finish_reasoning、confirm、remove。append.offset 以 UTF-16 code units 计数，必须等于当前原始字符串长度；
 确认和撤销携 PartId 数组；start_tool 安装 preview，finish_tool 更新 preview 与成功/目标概要；
@@ -184,7 +203,7 @@ waiting_for_agent 或摘要 phase。没有参数、输出、图片字节或完�
 工具自身的 ToolPreview.changes 与工作区 Git 接口保留。过程分页仍在实施中，整体完成后统一升级为 v8；
 当前代码检查点不能作为完整 v8 部署。
 
-## v7 统一输入
+## v8 统一输入与按需过程
 
 输入的 wire role 仍为 user，领域来源由必需的 mode（active/passive）与 origin 表达；
 origin 为 user、agent { source }、agent_finished { execution, result } 或历史 request_cancelled
@@ -196,4 +215,4 @@ PartBody.received { input_ids } 仅保存同会话本地输入身份；正文通
 Summary.finished 增加 covered_part：null 表示完整历史覆盖；非 null 与 covered_through 一起
 指向当前执行已确认前缀，之后的 Parts 仍按顺序重放。
 
-初始化严格要求 v7，不提供缺字段默认或 v6 兼容解释；前端与服务端必须同时更新。
+初始化严格要求 v8，不提供缺字段默认或 v7 兼容解释；前端与服务端必须同时更新。

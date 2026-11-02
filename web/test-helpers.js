@@ -102,6 +102,13 @@ export async function mockRpc(page, handler) {
   sockets.calls = [];
   const baselines = [];
   const processes = new Map();
+  const delivered = new WeakMap();
+  const processLeases = new WeakMap();
+  const knownMessage = (socket, messageId) => {
+    let messages = delivered.get(socket);
+    if (!messages) delivered.set(socket, (messages = new Map()));
+    return messages.get(messageId);
+  };
   const messageView = (message) => {
     if (message.overview) return message;
     const parts = message.parts.map((part, position) => {
@@ -171,6 +178,102 @@ export async function mockRpc(page, handler) {
     return { ...message, parts: outside, overview };
   };
   sockets.messageView = messageView;
+  // Emit current wire operations, including only bodies covered by this socket's demand.
+  sockets.emitMessage = (socket, message, subscription_id) => {
+    const next = messageView(message);
+    const publicParts = processes.get(`${message.session_id}/${message.id}`).parts;
+    const known = knownMessage(socket, message.id);
+    let event;
+    if (!known) {
+      event = { kind: 'message_baseline', range_id: `fixture-live-${message.id}`, message: next };
+      delivered
+        .get(socket)
+        .set(message.id, new Map(next.parts.map((part) => [part.id, structuredClone(part)])));
+    } else {
+      const outside = new Set(next.overview.outside);
+      const wanted = (part) =>
+        outside.has(part.id) ||
+        [...(processLeases.get(socket)?.values() ?? [])].some(
+          (range) =>
+            range.message_id === message.id &&
+            part.position >= range.start &&
+            (range.after === null || part.position < range.end),
+        );
+      const baselines = [],
+        operations = [];
+      const present = new Set(publicParts.map((part) => part.id));
+      const removed = [...known.values()]
+        .filter((part) => !present.has(part.id) && part.durability === 'temporary')
+        .map((part) => part.id);
+      if (removed.length) operations.push({ kind: 'remove', part_ids: removed });
+      for (const part of publicParts.filter(wanted)) {
+        const old = known.get(part.id);
+        if (!old) {
+          if (outside.has(part.id)) baselines.push(part);
+          else operations.push({ kind: 'insert', part: { ...part, durability: 'temporary' } });
+        } else if (old.durability === 'temporary') {
+          const body = part.body,
+            previous = old.body;
+          if ((body.kind === 'text' || body.kind === 'reasoning') && body.text !== previous.text) {
+            if (!body.text.startsWith(previous.text)) operations.push({ kind: 'replace', part: {
+              ...part, durability: 'temporary', body: body.kind === 'reasoning' ? { ...body, finished: previous.finished } : body,
+            } });
+            else operations.push({
+              kind: 'append',
+              part_id: part.id,
+              offset: previous.text.length,
+              text: body.text.slice(previous.text.length),
+            });
+          }
+          if (body.kind === 'reasoning' && body.finished && !previous.finished)
+            operations.push({
+              kind: 'finish_reasoning',
+              part_id: part.id,
+              elapsed_seconds: body.elapsed_seconds,
+            });
+          if (body.kind === 'tool' && body.progress.kind !== previous.progress.kind) {
+            if (previous.progress.kind === 'preparing')
+              operations.push({ kind: 'start_tool', part_id: part.id, preview: body.progress.preview });
+            if (body.progress.kind === 'finished')
+              operations.push({
+                kind: 'finish_tool',
+                part_id: part.id,
+                preview: body.progress.preview,
+                result: body.progress.result,
+              });
+          }
+          if (body.kind === 'summary' && JSON.stringify(body) !== JSON.stringify(previous))
+            operations.push({ kind: 'replace', part: { ...part, durability: 'temporary' } });
+        }
+        if (part.durability === 'confirmed' && old?.durability !== 'confirmed' && !baselines.includes(part))
+          operations.push({ kind: 'confirm', part_ids: [part.id] });
+      }
+      delivered
+        .get(socket)
+        .set(message.id, new Map(publicParts.filter(wanted).map((part) => [part.id, structuredClone(part)])));
+      event = {
+        kind: 'message_update',
+        update: {
+          session_id: message.session_id,
+          message_id: message.id,
+          state:
+            next.role === 'user'
+              ? {
+                  role: 'user',
+                  mode: next.mode,
+                  origin: next.origin,
+                  queue_order: next.queue_order,
+                  queue: next.queue,
+                }
+              : { role: next.role, execution: next.execution },
+          overview: next.overview,
+          parts: baselines,
+          operations,
+        },
+      };
+    }
+    socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }));
+  };
 
   let snapshotSerial = 0;
   const snapshotView = (snapshot) => {
@@ -238,6 +341,11 @@ export async function mockRpc(page, handler) {
       for (const item of Array.isArray(packet) ? packet : [packet]) {
         if (item.params?.snapshot) snapshotView(item.params.snapshot);
         if (item.result?.snapshot) snapshotView(item.result.snapshot);
+        const page = item.params?.page;
+        if (page?.kind === 'history' || page?.kind === 'queue') page.messages = page.messages.map(messageView);
+        if (page?.kind === 'message') page.message = messageView(page.message);
+        const event = item.params?.event;
+        if (event?.kind === 'message_baseline') event.message = messageView(event.message);
       }
       return send(JSON.stringify(packet));
     };
@@ -270,9 +378,9 @@ export async function mockRpc(page, handler) {
                 (position.cursor.session_id !== session_id || position.cursor.message_id !== message_id))
             )
               throw new Error('invalid process cursor');
-            const forward = position.kind === 'after';
+            const forward = position.kind === 'after' || position.kind === 'anchor';
             const candidates = forward
-              ? parts.slice(anchor + 1)
+              ? parts.slice(anchor + (position.kind === 'after' ? 1 : 0))
               : parts
                   .slice(
                     0,
@@ -307,6 +415,11 @@ export async function mockRpc(page, handler) {
               before: first && first.position > 0 ? cursor(first) : null,
               after: last && last.position < parts.length - 1 ? cursor(last) : null,
             };
+            let leases = processLeases.get(socket);
+            if (!leases) processLeases.set(socket, (leases = new Map()));
+            leases.set(range.range_id, range);
+            const known = knownMessage(socket, message_id);
+            if (known) for (const part of selected) known.set(part.id, structuredClone(part));
             socket.send(
               JSON.stringify({
                 jsonrpc: '2.0',
@@ -318,6 +431,10 @@ export async function mockRpc(page, handler) {
                 },
               }),
             );
+            return { jsonrpc: '2.0', id: call.id, result: null };
+          }
+          if (call.method === 'subscription/releaseRange') {
+            processLeases.get(socket)?.delete(call.params.range_id);
             return { jsonrpc: '2.0', id: call.id, result: null };
           }
           let result = source?.get(
@@ -377,7 +494,7 @@ export async function mockConversation(
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 7, instance_id: 'fixture-instance' };
+        return { protocol_version: 8, instance_id: 'fixture-instance' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -482,10 +599,8 @@ export async function mockConversation(
   );
   render.emit = (message) => {
     for (const socket of sockets) {
-      for (const event of [
-        { kind: 'message_baseline', range_id: 'fixture-live', message: sockets.messageView(message) },
-        { kind: 'branch', branch: makeBranch(id, message.id) },
-      ])
+      sockets.emitMessage(socket, message, '3');
+      for (const event of [{ kind: 'branch', branch: makeBranch(id, message.id) }])
         socket.send(
           JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: '3', event } }),
         );
@@ -512,7 +627,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 7 });
+    await call('initialize', { protocol_version: 8 });
     return await call(method, params);
   } finally {
     socket.close();

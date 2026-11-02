@@ -252,6 +252,15 @@ Store 在 SQL 中选择有界字段，不读取 Provider 列或恢复图片；�
 预览 JSON 提取不再解析工具结果。
 Web DTO 机械转换预览；卡片使用纯文本，完整 Markdown、工具参数与输出在会话面板展示。
 
+### 消息正文与过程范围
+
+公开 MessageView 由消息概览和 outside Parts 组成；完整执行事实只在模型/持久化边界还原。
+存储先选择消息及过程位置和字节预算，再按选中身份读取公开 payload；不以全量公开 Parts 再切片。
+ProcessCursor 绑定会话、消息和确认边界；ProcessRange 表示已加载区间，沿用现有观察注册和 FIFO。
+Runtime 对观察者按概览与过程范围投影增量，释放后清理身份跟踪，Confirm 不重读正文。
+前端共用 Projection 中唯一 Part 事实；每个面板的 reader 声明过程需求，关闭后卸载重组件和嵌套详情。
+已确认过程页复用字节缓存，临时内容在失去需求或断线后失效；阅读锚点、跟随与折叠状态属于面板。
+
 ### 工具预览与详情边界
 
 Tool::preview 提供有界的 ToolPreview；Tool::finish_preview 只在成功后补充执行事实。

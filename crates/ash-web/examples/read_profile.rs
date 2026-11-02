@@ -190,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
     let serving = app.clone();
     let server = tokio::spawn(async move { ash_web::serve(serving, listener).await });
     let (mut socket, _) = connect_async(format!("ws://{address}/rpc")).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":7})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":8})).await?;
     let (initialized, _) = receive(&mut socket).await?;
     anyhow::ensure!(initialized.get("error").is_none(), "{initialized}");
     let (_, project_bytes) = snapshot(
@@ -306,7 +306,7 @@ async fn profile_copy(path: &std::path::Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let (mut socket, _) = connect_async(format!("ws://{address}/rpc")).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":7})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":8})).await?;
     let (initialized, _) = receive(&mut socket).await?;
     anyhow::ensure!(initialized.get("error").is_none(), "initialize failed");
     let mut samples = Vec::new();

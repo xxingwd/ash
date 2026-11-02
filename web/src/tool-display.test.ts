@@ -48,7 +48,7 @@ const message = (id: string, parts: Part[]): Message => ({
     has_output: true,
     phase: 'working',
   },
-  parts,
+  parts: parts.map((part, position) => ({ ...part, position })),
   queue: null,
   queue_order: null,
   execution: null,
@@ -98,6 +98,21 @@ describe('tool display names', () => {
 });
 
 describe('read aggregation', () => {
+  it('does not merge tools across an unloaded range and joins adjacent pages after loading', () => {
+    const a = read('a'),
+      b = read('b'),
+      c = read('c');
+    const partial = message('1', []);
+    partial.parts = [
+      { ...item(a), position: 0 },
+      { ...item(c), position: 2 },
+    ];
+    expect(readGroups([partial]).get('a')).toEqual([a]);
+    expect(readGroups([partial]).get('c')).toEqual([c]);
+    partial.parts.splice(1, 0, { ...item(b), position: 1 });
+    expect(readGroups([partial]).get('a')).toEqual([a, b, c]);
+    expect(readGroups([partial]).get('c')).toEqual([]);
+  });
   it('groups adjacent reads inside an execution, retaining repeated paths and failures', () => {
     const first = read('a', 'same.rs'),
       second = read('b', 'same.rs'),

@@ -32,7 +32,7 @@ async function connect(client: RpcClient) {
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 7, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 8, instance_id: 'test-instance' });
   await connected;
   return socket;
 }

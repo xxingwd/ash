@@ -120,6 +120,8 @@ try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
   await page.locator('#message-output-entry').getByRole('button', { name: '展开过程' }).click();
+  await page.locator('#message-summary-entry').getByRole('button', { name: '展开过程' }).click();
+  await page.locator('.summary-card').waitFor();
   await page.waitForFunction(() => document.querySelector('.code-block span[style]'));
   assert.deepEqual(
     await page.locator('.conversation-step').evaluateAll((nodes) => nodes.map((node) => node.dataset.step)),
@@ -252,8 +254,8 @@ try {
     'Streaming keeps prefix DOM',
   );
   message.parts = [
-    thought,
     text,
+    { ...thought, id: 'later-thought' },
     toolPart({ id: 'live-tool', name: 'bash', preview: toolPreview('pwd'), input: { command: 'pwd' } }),
   ];
   fixture.emit(message);
@@ -303,7 +305,7 @@ try {
     await page
       .locator('#message-live-entry .conversation-step')
       .evaluateAll((nodes) => nodes.map((node) => node.dataset.step)),
-    ['thought', 'text', 'tool'],
+    ['text', 'thought', 'tool'],
   );
   message.execution = {
     ...message.execution,
@@ -357,6 +359,7 @@ try {
   };
   fixture.emit(message);
   await page.getByText('Confirmed once', { exact: true }).waitFor();
+  await page.locator('#message-live-entry [data-step="text"] .markdown p').evaluate((node) => { window.finalNode = node; });
   assert.equal(await page.locator('#message-live-entry').count(), 1);
   assert.equal(await page.locator('#message-live-entry').getAttribute('aria-busy'), 'false');
   await page.locator('#message-live-entry .message-result').getByText('Worked', { exact: true }).waitFor();
@@ -399,7 +402,7 @@ try {
   assert.ok(
     await page.evaluate(
       () =>
-        window.prefixNode === document.querySelector('#message-live-entry [data-step="text"] .markdown p'),
+        window.finalNode === document.querySelector('#message-live-entry [data-step="text"] .markdown p'),
     ),
     'Hiding empty metrics preserves message content',
   );
@@ -439,19 +442,13 @@ try {
     0,
     'A finished reply keeps its process folded',
   );
-  assert.ok(
-    await keptAnswer.evaluate((node) => node.isConnected && node.closest('.process-window') !== null),
-    'Text before a trailing tool stays folded',
-  );
+  assert.equal(await keptAnswer.evaluate((node) => node.isConnected), false, 'Text before a trailing tool is unmounted when the process folds');
   assert.ok(
     await keptSummary.evaluate((node) => node.isConnected && node.closest('.process-window') !== null),
     'A finished compaction keeps its summary inside its process',
   );
-  assert.equal(
-    await page.locator('#message-summary-entry .summary-card').isVisible(),
-    false,
-    'A finished compaction starts folded',
-  );
+  await page.locator('#message-summary-entry').getByRole('button', { name: '收起过程' }).click();
+  assert.equal(await page.locator('#message-summary-entry .summary-card').count(), 0, 'A folded compaction releases its summary');
   const compacted = makeMessage(
     'compacted-entry',
     'render-session',
@@ -478,11 +475,7 @@ try {
   );
   fixture.emit(compacted);
   const compactedEntry = page.locator('#message-compacted-entry');
-  await compactedEntry.locator('.summary-card').waitFor({ state: 'attached' });
-  assert.ok(
-    await compactedEntry.locator('.summary-card').evaluate((node) => !!node.closest('.process-window')),
-    'A context summary belongs to the reply process',
-  );
+  await compactedEntry.locator('[data-step="text"]').waitFor();
   assert.equal(
     await compactedEntry.locator('[data-step="text"]').evaluate((node) => !!node.closest('.process-window')),
     false,
@@ -495,6 +488,7 @@ try {
   );
   await compactedEntry.getByRole('button', { name: '展开过程' }).click();
   await compactedEntry.locator('.summary-card').waitFor();
+  assert.ok(await compactedEntry.locator('.summary-card').evaluate((node) => !!node.closest('.process-window')), 'A context summary belongs to the reply process');
   assert.equal(
     await compactedEntry.locator('.summary-card').isVisible(),
     true,
@@ -549,7 +543,7 @@ try {
     1,
     'A running reply keeps completed text inside the scroller',
   );
-  assert.equal(await running.locator('.process-window > :not(.conversation-step)').count(), 0);
+  assert.equal(await running.locator('.process-window > :not(.conversation-step):visible').count(), 0);
   const gaps = await running.locator('.process-window').evaluate((node) => {
     const rows = [...node.querySelectorAll('.conversation-step')].map((item) => item.getBoundingClientRect());
     return rows.slice(1).map((box, index) => box.top - rows[index].bottom);

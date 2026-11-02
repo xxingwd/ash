@@ -25,16 +25,20 @@ export class Projection {
     const key = Symbol();
     return {
       use: (sessionId: string, ids: readonly string[]) => {
+        const previous = this.readers.get(key)?.process;
         this.readers.set(key, { sessionId, ids: new Set(ids) });
         this.releaseProcesses();
+        if (previous) this.pruneParts(previous);
       },
       process: (sessionId: string, messageId: string) => {
         this.readers.set(key, { sessionId, ids: new Set([messageId]), process: messageId });
         this.releaseProcesses();
       },
       release: () => {
+        const previous = this.readers.get(key)?.process;
         this.readers.delete(key);
         this.releaseProcesses();
+        if (previous) this.pruneParts(previous);
         this.trim();
       },
     };
@@ -176,7 +180,7 @@ export class Projection {
       if (part.durability === 'confirmed') toolDetails.confirm(part.id);
     }
     this.messages.set(message.id, message);
-    this.pruneParts(message.id);
+    if (!this.processHeld(message.id)) this.pruneParts(message.id);
   }
   private pruneParts(messageId: string) {
     const message = this.messages.get(messageId);
@@ -210,6 +214,42 @@ export class Projection {
     return [...this.processRanges.values()]
       .filter((entry) => entry.range.message_id === messageId)
       .sort((a, b) => a.range.start - b.range.start);
+  }
+  releaseObservation(sessionId: string) {
+    const changed = new Set<string>();
+    for (const [id, entry] of this.processRanges) {
+      if (entry.sessionId !== sessionId) continue;
+      entry.watched = false;
+      const message = this.messages.get(entry.range.message_id);
+      if (
+        message?.execution?.kind === 'running' ||
+        message?.parts.some((part) => entry.ids.has(part.id) && part.durability === 'temporary')
+      ) {
+        const confirmed = message.parts.filter(
+          (part) => entry.ids.has(part.id) && part.durability === 'confirmed',
+        );
+        if (confirmed.length) {
+          const first = confirmed[0],
+            last = confirmed.at(-1)!;
+          const cursor = (part: Part) => ({
+            session_id: message.session_id,
+            message_id: message.id,
+            part_id: part.id,
+            confirmed_through: last.id,
+          });
+          entry.ids = new Set(confirmed.map((part) => part.id));
+          entry.range = {
+            ...entry.range,
+            start: first.position,
+            end: last.position + 1,
+            before: first.position > 0 ? cursor(first) : null,
+            after: cursor(last),
+          };
+        } else this.processRanges.delete(id);
+        changed.add(entry.range.message_id);
+      }
+    }
+    for (const id of changed) this.pruneParts(id);
   }
   private mergeProcessParts(messageId: string, parts: Part[]) {
     const message = this.messages.get(messageId);
@@ -279,7 +319,18 @@ export class Projection {
       for (const entry of snapshot.communications.entries) this.communications.set(entry.id, entry);
       this.communicationBefore.set(scope.session_id, snapshot.communications.before);
     }
-    for (const message of snapshot.messages) this.put(message);
+    for (const message of snapshot.messages) {
+      const previous = this.messages.get(message.id);
+      if (previous) {
+        const current = new Set(message.parts.map((part) => part.id));
+        this.messages.set(message.id, { ...previous, parts: previous.parts.filter((part) =>
+          part.durability === 'confirmed' || current.has(part.id) || [...this.processRanges.values()].some(
+            (entry) => entry.watched && entry.range.message_id === message.id && entry.ids.has(part.id),
+          ),
+        ) });
+      }
+      this.put(message);
+    }
   }
   page(sessionId: string, page: ReadPage) {
     switch (page.kind) {
@@ -287,6 +338,17 @@ export class Projection {
         if (!this.messages.has(page.range.message_id)) {
           this.releaseRange(sessionId, page.range.range_id);
           break;
+        }
+        for (const [id, entry] of this.processRanges) {
+          if (
+            entry.range.message_id !== page.range.message_id ||
+            entry.range.start < page.range.start ||
+            entry.range.end > page.range.end ||
+            (entry.range.after === null && page.range.after !== null)
+          )
+            continue;
+          this.processRanges.delete(id);
+          if (entry.watched) this.releaseRange(entry.sessionId, id);
         }
         this.processRanges.set(page.range.range_id, {
           sessionId,
@@ -382,7 +444,7 @@ export class Projection {
             if (part.durability === 'confirmed') toolDetails.confirm(part.id);
           }
           this.messages.set(next.id, next);
-          this.pruneParts(next.id);
+          if (!this.processHeld(next.id)) this.pruneParts(next.id);
         } catch {
           this.invalid(previous.session_id, previous.id);
         }

@@ -22,7 +22,7 @@ import { inputText, inputOf, messageText } from '../state';
 import { actions } from '../actions';
 import { openCommandPalette, openProjectDialog } from '../overlays';
 import { readGroups } from '../tool-display';
-import type { Message, MessageResult, ProcessPosition } from '../protocol';
+import type { Message, MessageResult, ProcessPosition, ProcessCursor } from '../protocol';
 import { shortNumber, formatTokensPerSecond, formatDuration } from '../format';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
@@ -900,19 +900,22 @@ function Transcript(props: {
         a.streaming === b.streaming,
     },
   );
-  const loading = createMemo(() => ({ ...target(), pending: createSignal(false), error: createSignal('') }));
+  type LoadState =
+    | { kind: 'idle' }
+    | { kind: 'loading'; position: ProcessPosition }
+    | { kind: 'ready' }
+    | { kind: 'error'; position: ProcessPosition; message: string };
+  const loading = createMemo(() => ({ ...target(), state: createSignal<LoadState>({ kind: 'idle' }) }));
   const load = async (position: ProcessPosition) => {
     const state = loading();
-    if (!state.session || !state.observation || state.pending[0]()) return;
-    state.pending[1](true);
-    state.error[1]('');
+    if (!state.session || !state.observation || state.state[0]().kind === 'loading') return;
+    state.state[1]({ kind: 'loading', position });
     try {
       await subscriptions.process(state.session, state.owner, state.message, position);
+      state.state[1]({ kind: 'ready' });
       if (loading() === state) conversation.publish();
     } catch (error) {
-      state.error[1](errorDetails(error).message);
-    } finally {
-      state.pending[1](false);
+      state.state[1]({ kind: 'error', position, message: errorDetails(error).message });
     }
   };
   const restorePosition = (): ProcessPosition => {
@@ -925,22 +928,65 @@ function Transcript(props: {
     const state = loading();
     if (!state.open || !state.observation) return;
     const cached = untrack(pages);
-    if (!state.streaming && cached.length) return;
-    void untrack(() => load(restorePosition()));
+    const position = untrack(restorePosition);
+    const retained =
+      position.kind === 'anchor'
+        ? cached.some((page) => page.ids.has(position.cursor.part_id))
+        : cached.some((page) => page.range.after === null);
+    if (!state.streaming && retained) return;
+    void untrack(() => load(position));
   });
   const before = () => pages()[0]?.range.before;
+  const gaps = createMemo(() => {
+    const result: { position: number; cursor: ProcessCursor }[] = [];
+    let edge: ReturnType<typeof pages>[number] | undefined;
+    for (const page of pages()) {
+      if (edge && page.range.start > edge.range.end && edge.range.after)
+        result.push({ position: edge.range.end, cursor: edge.range.after });
+      if (!edge || page.range.end > edge.range.end) edge = page;
+    }
+    if (edge?.range.after) result.push({ position: edge.range.end, cursor: edge.range.after });
+    return result;
+  });
+  const gapControls = mapArray(
+    () => (props.open ? gaps().map((gap) => gap.cursor.part_id) : []),
+    (id) => ({
+      id,
+      content: children(() => (
+        <div class="process-paging">
+          <Button
+            class="text-button"
+            disabled={loading().state[0]().kind === 'loading'}
+            onClick={() => {
+              const gap = gaps().find((gap) => gap.cursor.part_id === id);
+              if (gap) void load({ kind: 'after', cursor: gap.cursor });
+            }}
+          >
+            补齐后续步骤
+          </Button>
+        </div>
+      )),
+    }),
+  );
   const earlier = () => {
     const cursor = before();
-    if (cursor) void load({ kind: 'before', cursor });
+    if (cursor) {
+      process?.pause();
+      void load({ kind: 'before', cursor });
+    }
+  };
+  const failure = () => {
+    const state = loading().state[0]();
+    return state.kind === 'error' ? state : undefined;
   };
   const paging = children(() => (
     <Show when={props.open}>
       <div class="process-paging">
         <Show
-          when={loading().error[0]()}
+          when={failure()}
           fallback={
             <Show
-              when={loading().pending[0]()}
+              when={loading().state[0]().kind === 'loading'}
               fallback={
                 <Show when={before()}>
                   <Button class="text-button" onClick={earlier}>
@@ -954,8 +1000,8 @@ function Transcript(props: {
           }
         >
           {(error) => (
-            <Button class="text-button" onClick={() => (before() ? earlier() : void load(restorePosition()))}>
-              {error()} · 重试
+            <Button class="text-button" onClick={() => void load(error().position)}>
+              {error().message} · 重试
             </Button>
           )}
         </Show>
@@ -973,7 +1019,7 @@ function Transcript(props: {
           sessionId={props.message.session_id}
           messageId={props.message.id}
           part={part()}
-          live={partIsActive(part(), props.message.parts.at(-1)?.id, props.streaming)}
+          live={partIsActive(part(), props.message.overview.outside.at(-1), props.streaming)}
           reads={props.reads}
           directory={directoryOf(pane.target())}
           expanded={pane.reading().expanded}
@@ -996,7 +1042,16 @@ function Transcript(props: {
   createEffect(() =>
     preserveSelection(host, () => {
       const nodesFor = (ids: readonly string[]) => ids.flatMap((id) => stepElements(content().get(id)));
-      const nodes = nodesFor(props.groups.process);
+      const gapContent = new Map(gapControls().map((gap) => [gap.id, gap.content]));
+      const nodes = [
+        ...props.groups.process.map((id) => ({ position: byId().get(id)!.position, nodes: nodesFor([id]) })),
+        ...gaps().map((gap) => ({
+          position: gap.position - 0.5,
+          nodes: stepElements(gapContent.get(gap.cursor.part_id)),
+        })),
+      ]
+        .sort((a, b) => a.position - b.position)
+        .flatMap((entry) => entry.nodes);
       const ordered: Node[] = [];
       if (props.open && props.message.overview.process_count > 0) {
         process ??= createProcessHost(
@@ -1006,13 +1061,14 @@ function Transcript(props: {
             const rect = host?.getBoundingClientRect();
             const node =
               rect &&
-              [...host!.querySelectorAll<HTMLElement>('[data-part]')].findLast(
+              [...host!.querySelectorAll<HTMLElement>('[data-part]')].find(
                 (node) =>
                   node.getBoundingClientRect().top < rect.bottom &&
                   node.getBoundingClientRect().bottom > rect.top,
               );
             const part = node?.dataset.part;
             props.reading.process = {
+              ...props.reading.process,
               ...position,
               ...(part && rect
                 ? {
@@ -1028,7 +1084,7 @@ function Transcript(props: {
             };
           },
           () => {
-            if (before() && !loading().pending[0]() && !loading().error[0]()) earlier();
+            if (before() && loading().state[0]().kind === 'ready') earlier();
           },
         );
         if (!process.root.isConnected) host.append(process.root);
@@ -1046,7 +1102,9 @@ function Transcript(props: {
       }
       ordered.push(...nodesFor(props.groups.outside));
       place(host, ordered);
-      if (props.open && props.message.overview.process_count > 0) process?.settle();
+      if (props.open && props.message.overview.process_count > 0) {
+        if (pages().length) process?.settle();
+      }
       else {
         process?.dispose();
         process = undefined;
@@ -1103,7 +1161,8 @@ function createProcessHost(
   let frame = 0;
   let following = false;
   let wasOpen = false;
-  let anchor: number | 'end' | undefined = saved?.top;
+  let savedAnchor = saved?.following === false ? saved.anchor?.part_id : undefined;
+  let anchor: number | 'end' | undefined = savedAnchor ? undefined : saved?.top;
   const releasePause = bindTailPause(element, () => {
     stick = false;
   });
@@ -1184,7 +1243,23 @@ function createProcessHost(
   };
   // The window cannot scroll until it is inserted. Apply the pending position before paint.
   const settle = () => {
-    if (!element.isConnected || root.hidden || anchor === undefined) return;
+    if (!element.isConnected || root.hidden) return;
+    if (savedAnchor) {
+      const node = [...element.querySelectorAll<HTMLElement>('[data-part]')].find(
+        (node) => node.dataset.part === savedAnchor,
+      );
+      if (!node) return;
+      assignScroll(
+        element,
+        element.scrollTop +
+          node.getBoundingClientRect().top -
+          element.getBoundingClientRect().top -
+          (saved?.offset ?? 0),
+      );
+      savedAnchor = undefined;
+      return;
+    }
+    if (anchor === undefined) return;
     const top = anchor === 'end' ? element.scrollHeight : anchor;
     assignScroll(element, top);
     const placed =
@@ -1206,6 +1281,7 @@ function createProcessHost(
     root,
     element,
     following: () => stick,
+    pause: () => { stick = false; },
     sync(open: boolean, streaming: boolean) {
       const opening = open && !wasOpen;
       if (!open) anchor = undefined;
@@ -1223,7 +1299,7 @@ function createProcessHost(
       }
       root.hidden = !open;
       following = open && streaming;
-      if (opening && anchor === undefined) {
+      if (opening && anchor === undefined && !savedAnchor) {
         stick = true;
         anchor = 'end';
       }

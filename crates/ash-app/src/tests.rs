@@ -20,6 +20,50 @@ fn generated_timestamps_are_fixed_width_utc_nanoseconds() {
 }
 
 #[tokio::test]
+async fn completion_keeps_the_confirmed_answer_in_the_observed_overview() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let session = root(&app, dir.path()).await;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(
+        observer.id(),
+        1,
+        Scope::Session {
+            session_id: session,
+        },
+    )
+    .await
+    .unwrap();
+    send(&app, session, MessageId::new(), "answer".into(), None)
+        .await
+        .unwrap();
+    let update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(Observed::Change { change, .. }) = observer.recv().await {
+                if let Change::MessageUpdate { update } = change.as_ref() {
+                    if matches!(
+                        &update.state,
+                        Some(ash_core::MessageState::Assistant {
+                            execution: ash_core::MessageExecution::Finished { .. }
+                        })
+                    ) {
+                        break update.clone();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let message = app.message(update.message_id).await.unwrap();
+    let expected = crate::MessageView::new(&message).overview;
+    assert!(!expected.outside.is_empty());
+    assert!(expected.copy.is_some());
+    assert_eq!(update.overview, Some(expected));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_pages_and_read_errors_are_delivered_only_on_the_requested_observation() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(dir.path(), Fake::new(false)).await;

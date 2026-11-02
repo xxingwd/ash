@@ -69,6 +69,7 @@ export class Subscriptions {
     const observation = this.desired.get(key);
     this.desired.delete(key);
     this.cancelReads(id);
+    this.released(id);
     this.publish();
     if (observation?.id && this.client.connected)
       void this.client.unsubscribe(observation.id).catch(() => {});
@@ -91,6 +92,7 @@ export class Subscriptions {
     for (const observation of this.desired.values()) {
       observation.id = undefined;
       observation.pending = undefined;
+      if (observation.scope.kind === 'session') this.released(observation.scope.session_id);
     }
     this.publish();
   }

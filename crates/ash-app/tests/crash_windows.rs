@@ -128,19 +128,23 @@ async fn kill_window(mode: &str) -> Observed {
     app.drain(session).await.unwrap();
     let after = app.session(session).await.unwrap();
     let history = app.read_session(session).await.unwrap();
+    let mut outputs = 0;
+    for message in history
+        .messages
+        .iter()
+        .filter(|message| message.role() == Role::Assistant)
+    {
+        let message = app.message(message.id).await.unwrap();
+        outputs += usize::from(message.parts.iter().any(|part| {
+            !matches!(
+                part.body,
+                ash_core::PartBody::Context { .. } | ash_core::PartBody::ContextBaseline { .. }
+            )
+        }));
+    }
     let observed = Observed {
         marker: fs::read_to_string(&marker).ok(),
-        outputs: history
-            .messages
-            .iter()
-            .filter(|view| {
-                view.role() == Role::Assistant
-                    && view
-                        .parts
-                        .iter()
-                        .any(|part| !matches!(part.body, ash_app::PartContent::Context { .. }))
-            })
-            .count(),
+        outputs,
         result: view.last_result,
         pending: app.message(entry).await.unwrap().is_pending(),
         usage_input: view.usage.input_tokens,

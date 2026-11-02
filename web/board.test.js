@@ -47,7 +47,7 @@ const sockets = await mockRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 7, instance_id: 'fixture-instance' };
+      return { protocol_version: 8, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':

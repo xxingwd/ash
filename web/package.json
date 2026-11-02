@@ -19,6 +19,7 @@
     "test:render": "node render.test.js",
     "test:thinking": "node thinking.test.js",
     "test:process": "node process.test.js",
+    "test:process-pagination": "node process-pagination.test.js",
     "test:messages": "node message-actions.test.js",
     "test:tools": "node tools.test.js",
     "test:agent-tools": "node agent-tools.test.js",

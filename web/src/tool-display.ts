@@ -86,7 +86,10 @@ export function readGroups(messages: readonly Message[]) {
   const groups = new Map<string, ToolCall[]>();
   for (const message of messages) {
     let group: ToolCall[] | undefined;
+    let previous: number | undefined;
     for (const part of message.parts) {
+      if (previous !== undefined && part.position !== previous + 1) group = undefined;
+      previous = part.position;
       if ((part.body.kind === 'text' || part.body.kind === 'reasoning') && !part.body.text) continue;
       const call = toolOf(part);
       if (

@@ -71,7 +71,7 @@ try {
     const sockets = await mockRpc(page, (call, socket) => {
       switch (call.method) {
         case 'initialize':
-          return { protocol_version: 7, instance_id: 'unified-input' };
+          return { protocol_version: 8, instance_id: 'unified-input' };
         case 'model/list':
           return { current: '', choices: [] };
         case 'subscription/unsubscribe':

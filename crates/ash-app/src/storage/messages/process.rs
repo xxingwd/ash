@@ -53,7 +53,7 @@ pub(in crate::storage) fn process_page(
     let (comparison, direction) = match position {
         ProcessPosition::Latest => ("<=", "DESC"),
         ProcessPosition::Before { .. } => ("<", "DESC"),
-        ProcessPosition::Anchor { .. } => ("<=", "DESC"),
+        ProcessPosition::Anchor { .. } => (">=", "ASC"),
         ProcessPosition::After { .. } => (">", "ASC"),
     };
     let boundary = cursor_position.unwrap_or(i64::MAX as u64);
@@ -79,12 +79,16 @@ pub(in crate::storage) fn process_page(
         },
     )?;
     candidates.extend(temporary.iter().copied().filter(|part| match position {
-        ProcessPosition::Latest | ProcessPosition::Anchor { .. } => part.position <= boundary,
+        ProcessPosition::Latest => part.position <= boundary,
+        ProcessPosition::Anchor { .. } => part.position >= boundary,
         ProcessPosition::Before { .. } => part.position < boundary,
         ProcessPosition::After { .. } => part.position > boundary,
     }));
     candidates.sort_unstable_by_key(|part| part.position);
-    let forward = matches!(position, ProcessPosition::After { .. });
+    let forward = matches!(
+        position,
+        ProcessPosition::After { .. } | ProcessPosition::Anchor { .. }
+    );
     if !forward {
         candidates.reverse();
     }

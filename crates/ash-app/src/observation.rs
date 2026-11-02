@@ -79,6 +79,10 @@ impl ReadRange {
             Self::Process(range) => range.message_id == *id,
         }
     }
+    fn covers_part(&self, message: ash_core::MessageId, position: u64) -> bool {
+        matches!(self, Self::Process(range) if range.message_id == message
+            && position >= range.start && (range.after.is_none() || position < range.end))
+    }
 }
 impl Watcher {
     pub fn new() -> (
@@ -123,10 +127,39 @@ impl Watcher {
         self.ranges
             .values()
             .flat_map(|ranges| ranges.values())
-            .any(|range| {
-                matches!(range, ReadRange::Process(range) if range.message_id == message
-                && position >= range.start && (range.after.is_none() || position < range.end))
-            })
+            .any(|range| range.covers_part(message, position))
+    }
+    pub fn wants_part(
+        &self,
+        message: ash_core::MessageId,
+        part: &crate::PartMetadata,
+        overview: Option<&crate::MessageOverview>,
+    ) -> bool {
+        overview.is_some_and(|overview| overview.outside.contains(&part.id))
+            || self.wants_process(message, part.position)
+    }
+    pub fn prune_parts(&mut self) {
+        self.outside.retain(|message, _| {
+            self.active.contains(message)
+                || self
+                    .ranges
+                    .values()
+                    .flat_map(|ranges| ranges.values())
+                    .any(|range| range.contains(message))
+        });
+        self.parts.retain(|message, parts| {
+            parts.retain(|id, position| {
+                self.outside
+                    .get(message)
+                    .is_some_and(|ids| ids.contains(id))
+                    || self
+                        .ranges
+                        .values()
+                        .flat_map(|ranges| ranges.values())
+                        .any(|range| range.covers_part(*message, *position))
+            });
+            !parts.is_empty()
+        });
     }
     pub fn project_update(
         &mut self,
@@ -143,6 +176,12 @@ impl Watcher {
             .unwrap_or_else(|| previous.clone());
         let mut baselines: Vec<_> = outside
             .difference(&previous)
+            .filter(|id| {
+                !self
+                    .parts
+                    .get(&message)
+                    .is_some_and(|parts| parts.contains_key(id))
+            })
             .filter_map(|id| {
                 update
                     .parts
@@ -207,6 +246,7 @@ impl Watcher {
         }
         self.remember_parts(message, &baselines);
         self.outside.insert(message, outside);
+        self.prune_parts();
         crate::MessageUpdate {
             session_id: update.session_id,
             message_id: message,
@@ -307,5 +347,173 @@ impl Watcher {
                 matches.then_some(*id)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        MessageOverview, MessagePhase, MessageUpdate, PartDurability, PartOperation, PartView,
+        ProcessRange, Utf16Units,
+    };
+    use ash_core::{MessageId, Part, PartId};
+
+    fn update(
+        message: MessageId,
+        outside: Vec<PartId>,
+        operations: Vec<PartOperation>,
+    ) -> MessageUpdate {
+        MessageUpdate {
+            session_id: SessionId::new(),
+            message_id: message,
+            state: None,
+            overview: Some(MessageOverview {
+                outside,
+                process_count: 1,
+                tool_count: 0,
+                copy: None,
+                has_output: true,
+                phase: MessagePhase::Working,
+            }),
+            parts: vec![],
+            operations,
+        }
+    }
+    fn part(position: u64, text: &str) -> PartView {
+        PartView::new(&Part::text(text), PartDurability::Temporary, position).unwrap()
+    }
+    fn process(watcher: &mut Watcher, message: MessageId, name: &str) {
+        watcher.ranges.entry(1).or_default().insert(
+            name.into(),
+            ReadRange::Process(ProcessRange {
+                range_id: name.into(),
+                session_id: SessionId::new(),
+                message_id: message,
+                start: 0,
+                end: 2,
+                before: None,
+                after: None,
+            }),
+        );
+    }
+    #[test]
+    fn folded_updates_only_load_new_visible_parts_and_release_hidden_tracking() {
+        let (mut watcher, _, _) = Watcher::new();
+        let message = MessageId::new();
+        watcher.active.insert(message);
+        let hidden = part(0, "hidden");
+        let visible = part(1, "answer");
+        let publication = update(
+            message,
+            vec![visible.id],
+            vec![
+                PartOperation::Insert {
+                    part: hidden.clone(),
+                },
+                PartOperation::Insert {
+                    part: visible.clone(),
+                },
+            ],
+        );
+        let projected = watcher.project_update(&publication, |id| {
+            assert_eq!(id, visible.id);
+            Some(visible.clone())
+        });
+        assert_eq!(projected.parts, std::slice::from_ref(&visible));
+        assert!(projected.operations.is_empty());
+        assert!(!watcher.parts[&message].contains_key(&hidden.id));
+        let mut next = publication;
+        next.operations = vec![PartOperation::Append {
+            part_id: hidden.id,
+            offset: Utf16Units(6),
+            text: " more".into(),
+        }];
+        let projected =
+            watcher.project_update(&next, |_| panic!("unchanged visible part must not reload"));
+        assert!(projected.parts.is_empty());
+        assert!(projected.operations.is_empty());
+    }
+    #[test]
+    fn process_ranges_share_deltas_and_confirmation_without_reloading_bodies() {
+        let (mut watcher, _, _) = Watcher::new();
+        let message = MessageId::new();
+        watcher.active.insert(message);
+        let hidden = part(0, "hidden");
+        let visible = part(1, "answer");
+        process(&mut watcher, message, "one");
+        process(&mut watcher, message, "two");
+        watcher.remember_parts(message, &[hidden.clone(), visible.clone()]);
+        watcher.outside.insert(message, HashSet::from([visible.id]));
+        let append = update(
+            message,
+            vec![visible.id],
+            vec![PartOperation::Append {
+                part_id: hidden.id,
+                offset: Utf16Units(6),
+                text: " more".into(),
+            }],
+        );
+        assert_eq!(
+            watcher
+                .project_update(&append, |_| panic!("baseline already loaded"))
+                .operations,
+            append.operations
+        );
+        watcher.ranges.get_mut(&1).unwrap().remove("one");
+        watcher.prune_parts();
+        assert_eq!(
+            watcher.project_update(&append, |_| None).operations,
+            append.operations
+        );
+        let confirm = update(
+            message,
+            vec![hidden.id, visible.id],
+            vec![PartOperation::Confirm {
+                part_ids: vec![hidden.id, visible.id],
+            }],
+        );
+        let projected =
+            watcher.project_update(&confirm, |_| panic!("moving loaded facts must not reload"));
+        assert_eq!(projected.operations, confirm.operations);
+        assert!(projected.parts.is_empty());
+        // Releasing the final process range only leaves the current overview's identities.
+        watcher.ranges.clear();
+        watcher.project_update(&update(message, vec![visible.id], vec![]), |_| None);
+        assert!(!watcher.parts[&message].contains_key(&hidden.id));
+        assert!(watcher
+            .project_update(&append, |_| None)
+            .operations
+            .is_empty());
+    }
+    #[test]
+    fn removal_revokes_a_temporary_identity_before_its_position_is_reused() {
+        let (mut watcher, _, _) = Watcher::new();
+        let message = MessageId::new();
+        process(&mut watcher, message, "tail");
+        let old = part(0, "discard");
+        let next = part(0, "replacement");
+        watcher.remember_parts(message, std::slice::from_ref(&old));
+        let change = update(
+            message,
+            vec![],
+            vec![
+                PartOperation::Remove {
+                    part_ids: vec![old.id],
+                },
+                PartOperation::Insert { part: next.clone() },
+            ],
+        );
+        assert_eq!(
+            watcher.project_update(&change, |_| None).operations,
+            change.operations
+        );
+        assert!(!watcher.parts[&message].contains_key(&old.id));
+        assert_eq!(watcher.parts[&message][&next.id], 0);
+        watcher.ranges.clear();
+        watcher.prune_parts();
+        assert!(watcher.parts.is_empty());
+        assert!(watcher.outside.is_empty());
+        assert!(matches!(next.body, crate::PartContent::Text { .. }));
     }
 }

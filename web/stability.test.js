@@ -62,7 +62,7 @@ async function fixture() {
   );
   const sockets = await mockRpc(page, (call) => {
     calls.push(call.method);
-    if (call.method === 'initialize') return { protocol_version: 7, instance_id: 'fixture-instance' };
+    if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
     if (call.method === 'model/list')
       return {
         current: 'fixture/coding',

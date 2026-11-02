@@ -242,7 +242,11 @@ try {
         outsideStyle,
       );
       await page.screenshot({ path: `../tmp/ui-review/process-${viewport.width}-${colorScheme}.png` });
-      assert.equal(await entry.locator('[data-part="middle"]').count(), 1);
+      assert.equal(
+        await entry.locator('[data-part="middle"]').count(),
+        0,
+        'Collapsed process bodies are unmounted',
+      );
       await page.evaluate(() => getSelection().removeAllRanges());
 
       // A completed Text must stop repairing unfinished Markdown before its message finishes.
@@ -364,8 +368,12 @@ try {
             (id) => document.querySelector(`#message-${id}`)?.getAttribute('aria-busy') === 'false',
             id,
           );
-          assert.ok(await node.evaluate((n) => n.isConnected), 'Finishing compaction keeps the same block');
           if (result === 'finished') {
+            assert.equal(
+              await node.evaluate((n) => n.isConnected),
+              false,
+              'Finishing unmounts the folded process',
+            );
             assert.equal(
               await block.isHidden(),
               true,
@@ -381,6 +389,10 @@ try {
             await block.locator('.disclosure-trigger').click();
             await block.getByText('Compacted history', { exact: true }).waitFor();
           } else {
+            assert.ok(
+              await node.evaluate((n) => n.isConnected),
+              'Failed or cancelled summaries keep their visible block',
+            );
             await block.waitFor();
             assert.equal(await block.evaluate((n) => !n.closest('.process-window')), true);
             assert.match(

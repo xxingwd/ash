@@ -223,3 +223,138 @@ describe('canonical message projection', () => {
     expect(state.messages.size).toBe(601);
   });
 });
+
+describe('bounded process facts and readers', () => {
+  const part = (id: string, position: number, durability: 'temporary' | 'confirmed' = 'confirmed') => ({
+    id,
+    position,
+    durability,
+    body: { kind: 'text' as const, text: id },
+  });
+  const message = (running = false): Message => ({
+    ...output(),
+    overview: { ...output().overview, outside: ['answer'], process_count: 100 },
+    parts: [part('answer', 100, running ? 'temporary' : 'confirmed')],
+    execution: running
+      ? output().execution
+      : {
+          kind: 'finished',
+          started_at: '',
+          finished_at: '',
+          usage,
+          result: { kind: 'stopped', reason: 'end_turn' },
+        },
+  });
+  const page = (range: string, parts: Message['parts']): import('./protocol').ReadPage => ({
+    kind: 'process',
+    range: {
+      range_id: range,
+      session_id: 's',
+      message_id: 'out',
+      start: parts[0].position,
+      end: parts.at(-1)!.position + 1,
+      before: null,
+      after: null,
+    },
+    parts,
+  });
+  it('merges overlapping pages by identity and retains confirmed body objects', () => {
+    const state = new Projection();
+    state.put(message());
+    const original = part('step', 0);
+    state.page('s', page('one', [original]));
+    state.page('s', page('two', [structuredClone(original)]));
+    expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['step', 'answer']);
+    expect(state.messages.get('out')!.parts[0]).toBe(original);
+    expect(state.processPages('out')).toHaveLength(1);
+  });
+  it('releases shared process demand after its final pane closes and drops temporary pages', () => {
+    const state = new Projection();
+    const releases: string[] = [];
+    state.releaseRange = (_, range) => releases.push(range);
+    state.put(message(true));
+    const one = state.reader(),
+      two = state.reader();
+    one.process('s', 'out');
+    two.process('s', 'out');
+    state.page('s', page('live', [part('step', 0, 'temporary')]));
+    one.release();
+    expect(releases).toEqual([]);
+    expect(state.processPages('out')[0].watched).toBe(true);
+    two.release();
+    expect(releases).toEqual(['live']);
+    expect(state.processPages('out')).toEqual([]);
+    expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['answer']);
+  });
+  it('keeps immutable cached pages after collapse without retaining a live lease', () => {
+    const state = new Projection();
+    const releases: string[] = [];
+    state.releaseRange = (_, range) => releases.push(range);
+    state.put(message());
+    const reader = state.reader();
+    reader.process('s', 'out');
+    const original = part('step', 0);
+    state.page('s', page('completed', [original]));
+    reader.release();
+    expect(releases).toEqual(['completed']);
+    expect(state.processPages('out')[0].watched).toBe(false);
+    reader.process('s', 'out');
+    expect(state.messages.get('out')!.parts[0]).toBe(original);
+    reader.release();
+  });
+  it('confirms loaded bodies without fetching and revokes removed identities', () => {
+    const state = new Projection();
+    state.put(message(true));
+    const reader = state.reader();
+    reader.process('s', 'out');
+    state.page('s', page('live', [part('keep', 0, 'temporary'), part('revoke', 1, 'temporary')]));
+    state.apply({
+      kind: 'message_update',
+      update: {
+        session_id: 's',
+        message_id: 'out',
+        state: null,
+        overview: null,
+        parts: [],
+        operations: [
+          { kind: 'confirm', part_ids: ['keep'] },
+          { kind: 'remove', part_ids: ['revoke'] },
+        ],
+      },
+    });
+    expect(state.messages.get('out')!.parts[0].durability).toBe('confirmed');
+    expect(state.processPages('out')[0].ids).toEqual(new Set(['keep', 'answer']));
+    expect(state.messages.get('out')!.parts.some((part) => part.id === 'revoke')).toBe(false);
+    reader.release();
+  });
+  it('invalidates running ranges on disconnect and preserves immutable completed pages', () => {
+    const state = new Projection();
+    const reader = state.reader();
+    state.put(message(true));
+    reader.process('s', 'out');
+    state.page('s', page('running', [part('stale', 0, 'temporary')]));
+    state.releaseObservation('s');
+    expect(state.processPages('out')).toEqual([]);
+    state.put(message());
+    expect(state.messages.get('out')!.parts.map((part) => part.id)).toEqual(['answer']);
+    state.page('s', page('completed', [part('confirmed', 0)]));
+    const saved = state.messages.get('out')!.parts[0];
+    state.releaseObservation('s');
+    expect(state.processPages('out')).toHaveLength(1);
+    expect(state.processPages('out')[0].watched).toBe(false);
+    expect(state.messages.get('out')!.parts[0]).toBe(saved);
+    reader.release();
+  });
+  it('evicts unused process pages while a reader protects the overview', () => {
+    const state = new Projection();
+    state.put(message());
+    const reader = state.reader();
+    reader.use('s', ['out']);
+    for (let i = 0; i < 98; i++) state.page('s', page(String(i), [part(`step-${i}`, i)]));
+    state.trim();
+    expect(state.processPages('out')).toHaveLength(96);
+    expect(state.messages.get('out')!.parts.some((part) => part.id === 'step-0')).toBe(false);
+    expect(state.messages.get('out')!.parts.some((part) => part.id === 'answer')).toBe(true);
+    reader.release();
+  });
+});

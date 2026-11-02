@@ -250,7 +250,10 @@ export function initialize(navigation: NavigationPort): Controller {
     }
   }
   subscriptions.install = install;
-  subscriptions.released = () => facts.trim();
+  subscriptions.released = (sessionId) => {
+    facts.releaseObservation(sessionId);
+    facts.trim();
+  };
   facts.trimmed = (sessionIds) => {
     for (const sessionId of sessionIds) publishConversation(sessionId);
     publish(messages);

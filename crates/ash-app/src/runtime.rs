@@ -548,6 +548,11 @@ impl Scheduler {
             _ => None,
         }
     }
+    fn started(&mut self, id: SessionId) {
+        if let Some(ScheduleState::Ready(permission)) = self.states.get_mut(&id) {
+            *permission = storage::StartPermission::Active;
+        }
+    }
     fn pause(&mut self, id: SessionId) {
         self.disable(id);
         self.states.insert(id, ScheduleState::Paused);
@@ -1477,6 +1482,7 @@ impl Runtime {
                 }
                 continue;
             };
+            self.scheduler.started(id);
             // The claim transaction is already durable. This pause exists only so a
             // fault-injection subprocess can be killed before the turn task is spawned.
             Self::pause_after_claim().await;
@@ -1898,7 +1904,8 @@ impl Runtime {
         }
         self.dirty_messages.remove(&message.id);
         active.temporary_parts.clear(true);
-        let visible = crate::MessageView::new(&message);
+        active.message.state = message.state.clone();
+        let visible = crate::MessageView::new(&active.message);
         self.publish(
             Change::MessageUpdate {
                 update: crate::MessageUpdate {
@@ -2070,6 +2077,11 @@ impl Runtime {
                 .find(|active| active.message.id == update.message_id),
             _ => None,
         };
+        let oversized: Vec<_> = source
+            .into_iter()
+            .flat_map(|active| active.temporary_parts.metadata())
+            .filter(|part| part.bytes > crate::MESSAGE_BYTES)
+            .collect();
         self.watchers.retain(|_, watcher| {
             if watcher.sender.is_closed() {
                 return false;
@@ -2080,6 +2092,18 @@ impl Runtime {
                 session.map(|s| s.id),
                 session.map(|s| s.root_id),
             );
+            if !registrations.is_empty() {
+                if let Change::MessageUpdate { update } = change.as_ref() {
+                    if oversized.iter().any(|part| {
+                        watcher.wants_part(update.message_id, part, update.overview.as_ref())
+                    }) {
+                        watcher.close(AppError::MessageTooLarge {
+                            message_id: update.message_id,
+                        });
+                        return false;
+                    }
+                }
+            }
             if let Change::MessageBaseline { range_id, message } = change.as_ref() {
                 if registrations.iter().any(|registration| {
                     watcher
@@ -2278,6 +2302,7 @@ impl Runtime {
     fn prune_observer(&mut self, observer: u64) {
         if let Some(watcher) = self.watchers.get_mut(&observer) {
             watcher.active.retain(|id| watcher.ranges.values().any(|ranges| ranges.values().any(|ids| ids.contains(id))) || self.active.values().any(|active| active.message.id == *id && watcher.scopes.values().any(|(scope, _, _)| matches!(scope, Scope::Session { session_id } if *session_id == active.session.id))));
+            watcher.prune_parts();
         }
     }
     fn queue_read(&mut self, read: PendingRead) -> Result<()> {
@@ -3031,6 +3056,100 @@ impl Runtime {
 mod step_tests {
     use super::*;
     use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
+
+    #[tokio::test]
+    async fn resume_authorizes_one_passive_execution_and_preserves_future_active_tasks() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let active = runtime.active.remove(&context.session_id).unwrap();
+        active.cancellation.cancel();
+        runtime
+            .store
+            .finish_execution(
+                context.message_id,
+                MessageResult::Stopped(ash_core::StopReason::EndTurn),
+                Usage::default(),
+            )
+            .await
+            .unwrap();
+        let branch = active.session.selected_branch_id;
+        let (first, _) = runtime
+            .store
+            .send_mode(
+                branch,
+                MessageId::new(),
+                "report to resume".into(),
+                None,
+                None,
+                ash_core::InputMode::Passive,
+            )
+            .await
+            .unwrap();
+        runtime
+            .scheduler
+            .authorize(context.session_id, storage::StartPermission::Resume);
+        runtime.dispatch().await.unwrap();
+        let execution = runtime.active[&context.session_id].message.id;
+        assert!(matches!(
+            runtime.store.message(first.id).await.unwrap().delivery(),
+            Some(ash_core::Delivery::Claimed { .. })
+        ));
+        runtime.close_inbox(execution).unwrap();
+        let (later, _) = runtime
+            .store
+            .send_mode(
+                branch,
+                MessageId::new(),
+                "report during final response".into(),
+                None,
+                None,
+                ash_core::InputMode::Passive,
+            )
+            .await
+            .unwrap();
+        runtime
+            .store
+            .finish_execution(
+                execution,
+                MessageResult::Stopped(ash_core::StopReason::EndTurn),
+                Usage::default(),
+            )
+            .await
+            .unwrap();
+        assert!(runtime
+            .store
+            .claim_authorized(
+                branch,
+                runtime.scheduler.permission(context.session_id).unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(runtime.store.message(later.id).await.unwrap().is_pending());
+        let (task, _) = runtime
+            .store
+            .send(
+                branch,
+                MessageId::new(),
+                "next active task".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (claimed, _) = runtime
+            .store
+            .claim_authorized(
+                branch,
+                runtime.scheduler.permission(context.session_id).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, later.id);
+        assert!(runtime.store.message(task.id).await.unwrap().is_pending());
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
 
     async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext, Session) {
         let dir = tempfile::tempdir().unwrap();

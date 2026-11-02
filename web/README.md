@@ -439,7 +439,7 @@ internal action/reading-state checks; pagination, progressive-history and large-
 工具详情使用协议 v6：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
 
-### Unified input (protocol v7)
+### Unified input (protocol v8)
 
 Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
 `Received` process records reference canonical local messages. Expanding one uses `session/detail`
@@ -447,3 +447,15 @@ and releases its reader on collapse; tool results contain only tool output and m
 The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATION.md).
 Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
 browser tests to check lazy report loading, origin labels and answer DOM continuity.
+
+### Conversation process pagination (protocol v8)
+
+Initial messages contain explicit overview facts and directly visible Parts. Expanding a process reads at most
+50 Parts with a 256 KiB target; one larger Part occupies its own page up to the 8 MiB hard limit.
+Process pages and visible output share Part identities. Confirm does not download bodies again.
+Closing the last pane reader releases process demand and heavy components; confirmed pages remain in the
+existing byte cache. A disconnected running range retains its immutable prefix and restores from the reading anchor.
+
+Run `npm run test:process-pagination` against the isolated Vite/host fixture. Its thousand-step matrix checks
+initial bytes and DOM, bounded requests, screen anchors, cached reopening, outside node identity and selection
+on desktop/narrow viewports in both themes. `test:process`, `test:thinking` and `test:disclosures` cover live lifecycles.

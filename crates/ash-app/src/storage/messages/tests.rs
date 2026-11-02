@@ -2178,3 +2178,121 @@ fn overview_projects_bounded_content_without_loading_images_or_provider_data() {
     .unwrap();
     assert_eq!(head_preview(&c, root.session_id).unwrap(), before);
 }
+
+#[test]
+fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
+    use crate::{MessagePhase, ProcessPosition};
+    use ash_core::{ContextUpdate, InstructionFile, SummaryProgress};
+    let (mut c, root) = fixture();
+    let input = submit(&mut c, root.id, "mixed execution");
+    let (_, assistant) = claim(&mut c, root.id);
+    let report = submit(&mut c, root.id, "received report");
+    let received = Part::new(PartBody::Received {
+        input_ids: vec![report.id],
+    });
+    let mut parts = vec![Part::new(PartBody::ContextBaseline { values: vec![] })];
+    parts.extend((0..990).map(|_| {
+        Part::new(PartBody::Reasoning {
+            text: "large thought ".repeat(200),
+            elapsed_seconds: 1,
+        })
+    }));
+    parts.extend((0..4).map(|_| tool()));
+    parts.extend([
+        Part::new(PartBody::Context {
+            update: ContextUpdate::Instructions {
+                files: vec![InstructionFile {
+                    path: "AGENTS.md".into(),
+                    body: "large context ".repeat(40_000),
+                }],
+            },
+        }),
+        Part::new(PartBody::Summary {
+            progress: SummaryProgress::Finished {
+                text: "summary ".repeat(200),
+                covered_through: input.id,
+                covered_part: None,
+                elapsed_seconds: 2,
+            },
+        }),
+        Part::new(PartBody::Summary {
+            progress: SummaryProgress::Failed {
+                error: "visible failure".into(),
+                elapsed_seconds: 3,
+            },
+        }),
+        received.clone(),
+        Part::new(PartBody::Image {
+            media_type: "image/png".into(),
+            data: vec![1; 1024 * 1024].into(),
+            alt: Some("public image".into()),
+        }),
+        Part::text(" \n\u{2003}"),
+    ]);
+    let expected: Vec<_> = parts.iter().skip(1).map(|part| part.id).collect();
+    confirm(
+        &mut c,
+        assistant.id,
+        parts,
+        Usage::default(),
+        &[Consumption {
+            input: report.id,
+            part: received.id,
+        }],
+    )
+    .unwrap();
+    let (overview, _, stats) = measure(&mut c, |c| {
+        public_message(c, root.session_id, assistant.id).unwrap()
+    });
+    assert_eq!(overview.overview.tool_count, 4);
+    assert_eq!(overview.overview.process_count, 998);
+    assert!(
+        overview.overview.copy.is_none(),
+        "Blank last Text must not enable copying"
+    );
+    assert!(
+        overview.overview.has_output,
+        "Tools and image retain regeneration capability"
+    );
+    assert_eq!(overview.overview.phase, MessagePhase::Working);
+    assert_eq!(
+        overview.parts.len(),
+        2,
+        "Failed summary and final Text stay visible"
+    );
+    assert!(serde_json::to_vec(&overview).unwrap().len() < 4096);
+    assert_eq!(
+        stats.rows, 7,
+        "Header, overview, flags and two visible Parts: {stats:?}"
+    );
+    assert_eq!(stats.fullscan_steps, 0);
+    assert_eq!(
+        overview.overview,
+        crate::MessageView::new(&message(&c, assistant.id).unwrap()).overview
+    );
+    let mut page = process_page(
+        &c,
+        root.session_id,
+        assistant.id,
+        ProcessPosition::Latest,
+        &[],
+    )
+    .unwrap();
+    let mut seen: Vec<_> = page.parts.iter().map(|part| part.id).collect();
+    while let Some(cursor) = page.range.before {
+        page = process_page(
+            &c,
+            root.session_id,
+            assistant.id,
+            ProcessPosition::Before { cursor },
+            &[],
+        )
+        .unwrap();
+        assert!(!page.parts.is_empty());
+        assert!(page.parts.len() <= crate::PROCESS_LIMIT);
+        let mut previous: Vec<_> = page.parts.iter().map(|part| part.id).collect();
+        previous.extend(seen);
+        seen = previous;
+    }
+    assert_eq!(seen, expected);
+}

@@ -674,7 +674,7 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "old-init",
         "initialize",
-        object!({"protocol_version":2}),
+        object!({"protocol_version":7}),
     )
     .await;
     assert_eq!(
@@ -685,12 +685,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":7}),
+        object!({ "protocol_version":8}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        7
+        8
     );
     send_rpc(
         &mut socket,
@@ -754,7 +754,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":7}),
+        object!({"protocol_version":8}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -869,7 +869,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":7}),
+        object!({ "protocol_version":8}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1033,12 +1033,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 7}),
+        object!({"protocol_version": 8}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        7
+        8
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1088,7 +1088,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":7}),
+        object!({ "protocol_version":8}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1192,7 +1192,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":7}),
+        object!({"protocol_version":8}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1227,7 +1227,30 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
             ash_core::ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Local instructions")
         ))
     )));
-    let tool = output["parts"]
+    assert_eq!(output["overview"]["tool_count"], 1);
+    send_rpc(
+        &mut socket,
+        "process",
+        "session/process",
+        object!({
+            "subscription_id": reply["result"]["subscription_id"], "request_id":"process-page",
+            "session_id":id, "message_id":output["id"], "position":{"kind":"latest"}
+        }),
+    )
+    .await;
+    let page = loop {
+        let packet = next_json(&mut socket).await;
+        if packet["method"] == "page" && packet["params"]["request_id"] == "process-page" {
+            break packet["params"]["page"].clone();
+        }
+    };
+    assert_eq!(page["kind"], "process");
+    assert!(page["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|part| part["body"]["kind"] != "context_baseline"));
+    let tool = page["parts"]
         .as_array()
         .unwrap()
         .iter()
@@ -1315,12 +1338,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":7}),
+        object!({"protocol_version":8}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        7
+        8
     );
     send_rpc(
         &mut socket,
@@ -1469,6 +1492,34 @@ fn public_message_parts_preserve_images_and_never_expose_provider_continuation()
         &message,
     )))
     .unwrap();
+    assert!(public["parts"].as_array().unwrap().is_empty());
+    assert_eq!(public["overview"]["process_count"], 2);
+    let page = ash_app::ReadPage::Process {
+        page: ash_app::ProcessPage {
+            range: ash_app::ProcessRange {
+                range_id: "page".into(),
+                session_id: session,
+                message_id: message.id,
+                start: 0,
+                end: 2,
+                before: None,
+                after: None,
+            },
+            parts: message
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(position, part)| {
+                    ash_app::PartView::new(
+                        part,
+                        ash_app::PartDurability::Confirmed,
+                        position as u64,
+                    )
+                })
+                .collect(),
+        },
+    };
+    let public = serde_json::to_value(crate::dto::ReadPage::from(&page)).unwrap();
     assert_eq!(public["parts"][0]["body"]["text"], "visible thought");
     assert!(public["parts"][1]["body"].get("data").is_none());
     assert!(public["parts"][1]["body"]["url"]

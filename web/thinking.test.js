@@ -96,17 +96,17 @@ try {
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await scroll.isHidden(), true);
-      assert.ok(await content.evaluate((node) => node.isConnected), 'Collapsing retains thought Markdown');
+      assert.equal(await content.evaluate((node) => node.isConnected), false, 'Collapsing releases thought Markdown');
       assert.ok(
         await trigger.evaluate((node) => node === document.activeElement),
         'Collapsing retains trigger focus',
       );
       const reopened = await page.evaluate(async () => {
         const block = document.querySelector('#message-thinking .thought-block');
-        const scroller = block.querySelector('.thought-scroll');
         const first = {};
         const frame = new Promise((resolve) =>
           requestAnimationFrame(() => {
+            const scroller = block.querySelector('.thought-scroll');
             first.top = scroller.scrollTop;
             first.range = scroller.scrollHeight - scroller.clientHeight;
             first.live = block.classList.contains('thought-live');
@@ -134,10 +134,7 @@ try {
       await details.locator('.disclosure-trigger').press('Enter');
       await frames(page);
       assert.equal(await details.evaluate((node) => node.hasAttribute('data-expanded')), true);
-      assert.ok(
-        await content.evaluate((node) => node.isConnected),
-        'Keyboard reopening keeps the same Markdown',
-      );
+      await details.getByText('Still thinking', { exact: true }).waitFor();
       thought.body.elapsed_seconds = 3;
       thought.body.finished = true;
       message.parts = [
@@ -189,10 +186,7 @@ try {
       await page.clock.setFixedTime(new Date(start.getTime() + 10000));
       await page.clock.runFor(1000);
       assert.equal(await details.locator('.thought-time').innerText(), '· 3s', 'Completed duration is fixed');
-      assert.ok(
-        await original.evaluate((node) => node.isConnected),
-        'Same disclosure survives streaming/completion',
-      );
+      assert.equal(await original.evaluate((node) => node.isConnected), false, 'Folded process releases its disclosure component');
 
       const onlyThought = {
         id: 'only-thought',
@@ -253,6 +247,8 @@ try {
       };
       fixture.emit(lastMessage);
       await frames(page);
+      await page.locator('#message-thinking-only').getByRole('button', { name: '展开过程', exact: true }).click();
+      await finalDetails.waitFor();
       assert.equal(
         await finalDetails.evaluate((node) => node.hasAttribute('data-expanded')),
         false,
