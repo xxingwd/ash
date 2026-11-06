@@ -16,6 +16,7 @@ async function mount(page) {
   await page.evaluate(async () => {
     const { render } = await import('/node_modules/.vite/deps/solid-js_web.js');
     const { ScrollArea } = await import('/src/components/scroll-area.tsx');
+    const { placedScroll } = await import('/src/reading.ts');
     await import('/src/styles.css');
     const style = document.createElement('style');
     style.textContent = `
@@ -29,7 +30,14 @@ async function mount(page) {
     content.id = 'fixture-content';
     content.textContent = 'Native ScrollArea content';
     render(
-      () => ScrollArea({ class: 'fixture-viewport', children: content }),
+      () =>
+        ScrollArea({
+          class: 'fixture-viewport',
+          children: content,
+          onScroll: (event) => {
+            if (window.fixturePlacements) window.fixturePlacements.push(placedScroll(event.currentTarget));
+          },
+        }),
       document.getElementById('app'),
     );
     window.fixtureWheels = [];
@@ -120,10 +128,32 @@ try {
       await checkGeometry(page);
       await page.evaluate(async () => {
         const { assignScroll } = await import('/src/reading.ts');
+        window.fixturePlacements = [];
+        assignScroll(document.querySelector('.fixture-viewport'), 50);
+      });
+      await page.waitForFunction(() => window.fixturePlacements.length === 1);
+      assert.deepEqual(
+        await page.evaluate(() => window.fixturePlacements),
+        [true],
+        'The later reading listener recognizes a placed scroll after the capture listener runs',
+      );
+      await page.evaluate(() => {
+        window.fixturePlacements = undefined;
+      });
+      await page.evaluate(async () => {
+        const { assignScroll } = await import('/src/reading.ts');
         const viewport = document.querySelector('.fixture-viewport');
         assignScroll(viewport, 100);
       });
       await frames(page);
+      assert.equal(
+        await page.evaluate(async () => {
+          const { isPlacedScroll } = await import('/src/reading.ts');
+          return isPlacedScroll(document.querySelector('.fixture-viewport'));
+        }),
+        false,
+        'A scrollport without a reading listener releases its unclaimed placement',
+      );
       assert.equal(
         await page.locator('.scroll-area').evaluate((node) => node.classList.contains('scroll-active')),
         false,

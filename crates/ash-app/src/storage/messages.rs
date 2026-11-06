@@ -1566,13 +1566,16 @@ pub(super) fn claim_authorized(
 }
 pub(super) fn withdraw(c: &mut Connection, id: MessageId, at: String) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
-    let mut input = message(&tx, id)?;
+    let original = stored_message_header(&tx, id)?.message;
+    let mut input = load_parts(&tx, vec![original])?
+        .pop()
+        .ok_or(AppError::NotFound)?;
     input.withdraw(at)?;
     let Some(Delivery::Withdrawn { at }) = &input.delivery() else {
         return Err(AppError::Conflict.into());
     };
     tx.execute(
-        "UPDATE messages SET delivery_kind='withdrawn',delivery_at=?1 WHERE id=?2",
+        "UPDATE messages SET delivery_kind='withdrawn',delivery_at=?1,steer_by=NULL WHERE id=?2",
         params![at, id.to_string()],
     )
     .map_err(db)?;
@@ -2068,7 +2071,7 @@ fn mode_name(mode: ash_core::InputMode) -> &'static str {
 
 fn clear_promotions(c: &Connection, execution: MessageId) -> Result<()> {
     c.execute(
-        "UPDATE messages SET steer_by=NULL WHERE steer_by=?1 AND delivery_kind='queued'",
+        "UPDATE messages SET steer_by=NULL WHERE steer_by=?1 AND delivery_kind IN ('queued','withdrawn')",
         [execution.to_string()],
     )
     .map_err(db)?;

@@ -297,7 +297,18 @@ try {
     execution: null,
   });
   publish({ kind: 'message_baseline', range_id: 'fixture-live', message: accepted });
-  await page.waitForFunction(() => document.querySelector('#message-input').value === '');
+  await page.waitForFunction(async (id) => (await import('/src/store.ts')).facts.messages.has(id), messageId);
+  assert.equal(
+    await page.locator('#message-input').inputValue(),
+    'Start working',
+    'An observed input cannot confirm the exact submission identity before the server reply',
+  );
+  finishSend();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('#message-input').value === '' &&
+      document.querySelector('#composer').getAttribute('aria-busy') === 'false',
+  );
   await page.locator('#message-input').fill('Start working');
   await page.waitForFunction(
     () =>
@@ -313,7 +324,10 @@ try {
     'Opening a new-session input does not allocate a session id',
   );
   await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
-  finishSend();
+  publish({ kind: 'message_baseline', range_id: 'fixture-live', message: accepted });
+  session = { ...session, title: 'Confirmation replay observed' };
+  publish();
+  await page.locator('#session-title').getByText(session.title, { exact: true }).waitFor();
   await page.waitForFunction(
     () =>
       document.querySelector('#composer').dataset.phase === 'running' &&
@@ -322,19 +336,19 @@ try {
   assert.equal(
     await page.locator('#message-input').inputValue(),
     'Start working',
-    'A late send reply preserves a new draft with identical text after push confirmation',
+    'A repeated confirmation push preserves a new draft with identical text after server confirmation',
   );
   assert.equal(
     await page.evaluate(
       () => JSON.parse(localStorage.getItem('ash.input.composer-project/composer-session'))?.text,
     ),
     'Start working',
-    'The late reply also preserves the new persisted draft',
+    'Repeated confirmation also preserves the new persisted draft',
   );
   assert.equal(
     await page.evaluate(() => JSON.parse(localStorage.getItem('ash.input.composer-project/'))?.text),
     'Next session draft',
-    'A late send reply preserves the project’s new-session input',
+    'Confirmation of an earlier input preserves the project’s new-session input',
   );
   await clickNewSession(page);
   assert.equal(await page.locator('#message-input').inputValue(), 'Next session draft');

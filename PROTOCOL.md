@@ -7,6 +7,9 @@ Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端�
 ## 传输和身份
 
 应用 WebSocket 为 `/rpc`，使用标准 JSON-RPC 2.0。PTY、文件/Git/设置保留资源入口与同源检查。
+域名访问无需 Host 允许列表。Origin 存在时仅接受 HTTP(S) 且 authority 与 Host 一致，
+`Sec-Fetch-Site: cross-site` 拒绝；不信任转发 Host 头。同源检查不是身份认证，也不能防止
+DNS rebinding，远程部署仍需外部访问控制。
 request id 只关联一次网络调用，SessionId、BranchId、MessageId、PartId 是业务身份；
 subscription_id 只在当前连接有效。revision 和 queue_order 是十进制字符串，ID 为不透明 UUID。
 Part.position 是执行内的持久位置；页内按 position 升序，不以数组索引代替身份。

@@ -99,6 +99,11 @@ Submissions keep their originating session when the user navigates away; navigat
 which pane receives route and feedback updates.
 The first visit restores its local draft and pending request identities in either layout.
 Drafts use only `ash.input.<project>/<session>`; legacy `ash.draft.*` keys are neither restored nor deleted.
+The only submission-mode compatibility is at local recovery: a pre-v10 `ash.uncertain.*` record
+without mode restores as `steer`, preserving its original request identity. New records always save
+mode explicitly. Retain this normalization while upgrading existing browser storage is supported;
+remove it only at an explicit storage reset/version boundary that handles unresolved submissions
+without silently retrying them as Followup. It is not a server wire fallback.
 `preferences.ts` owns browser storage access; creating a view does not import application state.
 Navigation prepares session views before publishing pane targets; rendering only reads prepared views.
 If transferring an input to its server session fails, the original input and creation request remain
@@ -216,6 +221,13 @@ application shortcuts resume when focus returns to the surrounding workspace con
 
 ## Host and client semantics
 
+Domain access needs no backend hostname configuration. The backend retains its same-origin checks:
+when Origin is present it must use HTTP(S) and match Host, and `Sec-Fetch-Site: cross-site` is rejected.
+A reverse proxy must preserve the browser's Host and Origin; forwarded-host headers are not trusted.
+Vite's `allowedHosts` remains a separate frontend development-server check. The backend defaults to
+binding all interfaces, and these checks neither authenticate clients nor prevent DNS rebinding;
+restrict network access or use an authenticated proxy for remote use.
+
 Projects and Session facts live in the host's SQLite database and are shared across clients.
 Open an existing server directory to register it. Removing it archives navigation; reopening its
 canonical path restores the registration. A new conversation stays a per-project browser draft
@@ -238,23 +250,28 @@ A small Service Worker displays notifications and opens their session through th
 it does not intercept requests or cache resources. HTTPS (or localhost) and browser notification support
 are required. The page must remain open; server Web Push for closed pages is not implemented.
 
-The client subscribes to the project registry, complete project summaries and complete
-Session state. A Session snapshot contains the selected Message path and queue, all Branch cursors,
-marks/configuration/usage and related Agent/communication state. Later changes directly
-update the canonical Store. No page/content query or separate collaboration subscription is
-required to finish hydration. There is no fixed project eviction or silent record cutoff.
+The client subscribes to the project registry and complete project summaries. A Session snapshot
+contains a bounded recent-history page, the first queue page, branch cursors, lightweight active
+message and Agent/communication summaries, and configuration/usage. Earlier history, additional queue
+items, communication previews and process Parts load through scoped page requests. Full tool inputs
+and results load on disclosure. Snapshots, pages and later changes install through the same
+observation stream; project scopes do not load message bodies.
 
 One client owner manages subscriptions for current and bound Agent panels, shares identical scopes
 and restores every still-used scope after reconnect. Components render state; they do not own model
-streams or separate recovery loops. Complete replacement snapshots and old-connection isolation
-provide recovery without event replay or business-command retries.
+streams or separate recovery loops. Replacement snapshots and old-connection isolation restore
+observed ranges without business-command retries; confirmed history can be retained and needed
+ranges recovered by anchor rather than downloading the whole conversation.
 
-Each message upsert replaces the complete public Message, including its Parts array. The host
+Message baselines carry public state, overview and the Parts required by their loaded ranges;
+MessageUpdate operations update those facts without replacing every Part on each event. The host
 keeps confirmed Parts durable and streams a temporary tail; retries and cancellation replace that
 tail with confirmed content. Stable MessageId/PartId identities preserve unchanged DOM and Markdown
-prefix nodes. Rendering may window DOM nodes, but must not evict facts or truncate history to fit
-a byte budget. Public attachments are complete; private provider continuation and credentials stay
-on the host. Queue order fields use decimal strings and BigInt.
+prefix nodes. Shared client facts and byte-bounded caches represent loaded content, not the complete
+server history. Releasing a range can evict unused cached content; expanding it reads it again while
+pane-local anchors and disclosures remain. Public attachment references are complete; image bytes,
+private provider continuation and credentials stay on the host. Queue order fields use decimal
+strings and BigInt.
 
 Running assistant messages show animated Working/Thinking text followed by elapsed time, input/output
 tokens, tool count and average generation speed, separated by dots. Metrics use compact k/m/b units; usage updates follow the
@@ -407,13 +424,16 @@ identity before transmission, a committed send with its response lost across pag
 archiving/deletion, failed-input draft refill and bound Agent reconnect. Rust tests cover
 full snapshots and transactional copying.
 `test:images` covers upload/paste/drop, image-only messages, draft recovery, editing and regeneration.
-`test:composer` also checks resizing an existing draft and preserving a new, identical draft when
-a send response arrives after its confirmation push, creation recovery with the original model,
+`test:composer` also checks resizing an existing draft, retaining an observed submission until its
+exact send response confirms the original identity, and preserving a fresh identical draft through
+repeated confirmation pushes. It covers creation recovery with the original model,
 failed input transfers followed by session navigation, board preview or browser history changes,
 and starting another project input before an already opened creation receives its reply.
 `test:controller` covers stale model responses, branch/copy recovery ownership, known copy failure cleanup,
 input immediately after switching sessions, isolated composer updates without custom resize tasks during typing,
 deferred draft persistence with page-exit saving, direct board-entry draft restoration, and attachment isolation after deleting a session.
+It also checks that delayed automatic submission-check failures belong only to the visible primary
+or board-preview owner, without clearing drafts or replaying the request when returning to a session.
 `test:notifications` uses full Chromium with browser notification permissions and a real Service Worker;
 it verifies delivery, quiet cases, duplicate scopes, click routing, snapshot recovery and settings.
 Chromium Headless Shell always denies notifications and cannot run this test.
@@ -456,11 +476,14 @@ clients with independent Sessions, waits for terminal events and checks that idl
 On Linux, `ASH_WEB_FIXTURE_PID` additionally reports host RSS and idle CPU ticks. These local
 measurements include the fixture model's deliberate delay and are not a production latency SLA.
 
-`test:history`, `test:composer` and `test:scroll` also exercise internal recovery and reading-state transitions through
-Vite source-module imports. Run these against a Vite development URL, with `ASH_WEB_API_URL`
-pointing at the isolated fixture; an embedded production server does not serve `/src/*.ts`.
-The other browser suites can use the embedded fixture URL directly. Run `test:settings` after suites
-that depend on the fixture model catalog, because it intentionally edits that isolated catalog.
+`test:history`, `test:composer`, `test:controller`, `test:scroll`, `test:board-navigation`,
+`test:debug`, `test:process-pagination`, `test:process-ranges`, `test:promotion`, `test:receipt`,
+`test:receipt-stream` and `test:scroll-area` use Vite source-module imports for internal state checks.
+Run these against a Vite development URL; an embedded production server does not serve `/src/*.ts`.
+For suites that require real backend IO, point `ASH_WEB_API_URL` at the isolated fixture before
+starting Vite. Mock-only suites need no backend. Other browser suites can use the embedded fixture
+URL directly. Run `test:settings` after suites that depend on the fixture model catalog, because it
+intentionally edits that isolated catalog.
 
 The Web handshake is protocol v10 with a service instance UUID. Subscribe returns only its ID;
 initial snapshots, read pages and updates share the observation stream. Session history and queue
@@ -486,9 +509,9 @@ SQLite/real-RPC fixture and prints wire bytes, read latency, process RSS and str
 It never opens the user data directory. The synthetic profile requests five history messages, matching the UI.
 `read_profile --copy /tmp/migrated-data` profiles a migrated SQLite copy; adding `--serve` serves only that
 copy for browser measurement until Ctrl+C. Copies must be under the temporary directory.
-Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an
-installed Chromium. `test:history`, `test:composer` and `test:scroll` use a Vite development URL for their
-internal action/reading-state checks; pagination, progressive-history and large-message suites use production assets.
+Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. Use the Vite-required
+suite list above for source-module checks; pagination, progressive-history and large-message suites
+can use production assets.
 
 工具详情使用协议 v10：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。

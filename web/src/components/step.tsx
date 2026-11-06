@@ -270,28 +270,27 @@ function ReceivedForeign(props: { sessionId: string; id: string }) {
 function ContextBlock(props: { part: Part; expanded: Set<string> }) {
   const update = () => (props.part.body as Extract<PartBody, { kind: 'context' }>).update;
   const [expanded, setExpanded] = createSignal(props.expanded.has(props.part.id));
-  const toggle = () => {
-    const next = !expanded();
-    setExpanded(next);
-    if (next) props.expanded.add(props.part.id);
-    else props.expanded.delete(props.part.id);
-  };
   return (
-    <div class="context-update" data-part={props.part.id}>
-      <button
-        type="button"
-        class="context-update-row"
-        aria-expanded={expanded()}
-        aria-label={contextLabel(update())}
-        onClick={toggle}
-      >
+    <Collapsible
+      class="context-update"
+      data-part={props.part.id}
+      open={expanded()}
+      onOpenChange={(open) => {
+        setExpanded(open);
+        if (open) props.expanded.add(props.part.id);
+        else props.expanded.delete(props.part.id);
+      }}
+    >
+      <Collapsible.Trigger class="context-update-row" aria-label={contextLabel(update())}>
         <span class="context-kind">{contextTag(update())}</span>
         <span class="context-preview">{contextPreview(update())}</span>
-      </button>
-      <div class="disclosure-content" hidden={!expanded()}>
-        <div class="prose">{contextText(update())}</div>
-      </div>
-    </div>
+      </Collapsible.Trigger>
+      <Collapsible.Content hidden={!expanded()}>
+        <div class="disclosure-content">
+          <div class="prose">{contextText(update())}</div>
+        </div>
+      </Collapsible.Content>
+    </Collapsible>
   );
 }
 function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean }) {

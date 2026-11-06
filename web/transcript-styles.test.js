@@ -246,10 +246,14 @@ try {
         .locator('.tool-output .tool-text')
         .getByText('Recovered raw output', { exact: true })
         .waitFor();
-      await page
-        .locator('[data-input="report"]')
-        .getByText('Recovered Agent report', { exact: true })
-        .waitFor();
+      const reportBody = page.locator('[data-input="report"] .prose');
+      await reportBody.filter({ hasText: 'Recovered Agent report' }).waitFor();
+      assert.match(await reportBody.innerText(), /Recovered Agent report/);
+      assert.equal(
+        await reportBody.getByRole('link').getAttribute('href'),
+        '/sessions/child',
+        'The recovered report keeps its source session link separate from its message body',
+      );
       assert.equal(await page.locator('.read-error').count(), 0, 'Successful retries remove all errors');
 
       await page.locator('[data-part="thought"] .disclosure-trigger').click();

@@ -257,7 +257,7 @@ export function initialize(navigation: NavigationPort): Controller {
             writePreference(`ash.uncertain.${pending.session}`, null);
             view.uncertain = null;
           }
-          report(error);
+          if (paneShows(ui.surface.kind === 'board' ? 'preview' : 'primary', view)) report(error);
         })
         .finally(() => {
           if (view.inflight.send === ticket) view.inflight.send = null;

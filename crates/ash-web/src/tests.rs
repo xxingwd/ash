@@ -1130,6 +1130,35 @@ async fn browser_resource_paths_fall_back_to_the_embedded_app() {
 }
 
 #[tokio::test]
+async fn domains_work_without_host_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let routes = router(app.clone());
+    for host in [
+        "custom.internal:5178",
+        "ash.golang.love",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+    ] {
+        for origin in [None, Some(format!("https://{host}"))] {
+            let mut request = Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, host);
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = routes
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{host}");
+        }
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn same_origin_accepts_https_behind_a_proxy_and_rejects_foreign_requests() {
     let dir = tempfile::tempdir().unwrap();
     let app = embedded(dir.path()).await;

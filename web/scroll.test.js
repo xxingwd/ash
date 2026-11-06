@@ -915,8 +915,45 @@ try {
     await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
     'Restoring an expanded disclosure preserves a resumed tail-following state',
   );
+  // Programmatic following keeps the idle scrollbar hidden. Activate it as a reader would,
+  // then return to the live tail before testing that a thumb drag pauses following.
+  const processBox = await streaming.boundingBox();
+  await page.mouse.move(processBox.x + processBox.width - 1, processBox.y + processBox.height / 2);
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(() => {
+    const node = document.querySelector('#message-row-63 .process-window');
+    return (
+      node.scrollHeight - node.clientHeight - node.scrollTop > 24 &&
+      node.parentElement.classList.contains('scroll-active')
+    );
+  });
+  await page.mouse.wheel(0, 200);
+  await page.waitForFunction(() => {
+    const node = document.querySelector('#message-row-63 .process-window');
+    return (
+      node.scrollHeight - node.clientHeight - node.scrollTop <= 1 &&
+      node.parentElement.classList.contains('scroll-active')
+    );
+  });
+  assert.equal(
+    await page.evaluate(async () => {
+      const { readingFor } = await import('/src/pane-state.ts');
+      return readingFor('primary', 'scroll-project/scroll-session')
+        .messages.get('row-63')
+        .processSegments.get('').following;
+    }),
+    true,
+    'Returning to the live tail resumes process following before the drag',
+  );
   const liveThumb = page.locator(
     '#message-row-63 .process-frame > .scroll-area > .scroll-viewport > .scroll-overlay > .scroll-track > .scroll-thumb',
+  );
+  assert.ok(
+    await liveThumb.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === node;
+    }),
+    'The active process thumb is the actual pointer hit target',
   );
   const liveBox = await liveThumb.boundingBox();
   await page.mouse.move(liveBox.x + liveBox.width / 2, liveBox.y + liveBox.height / 2);

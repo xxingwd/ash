@@ -1,6 +1,14 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeSession, mockRpc, waitForApp, clickNewSession } from './test-helpers.js';
+import {
+  makeBranch,
+  makeMessage,
+  makeSession,
+  mockRpc,
+  textPart,
+  waitForApp,
+  clickNewSession,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -116,6 +124,147 @@ await mockRpc(page, async (call, socket) => {
       throw new Error(`Unexpected controller RPC: ${call.method}`);
   }
 });
+async function checkLateConfirmationFeedback() {
+  for (const [destination, visible] of [
+    ['/sessions/session-b', false],
+    ['/board/sessions/session-b', false],
+    ['/board/sessions/session-a', true],
+    ['/sessions/session-a', true],
+  ]) {
+    const recovery = await browser.newPage();
+    const failures = [];
+    recovery.on('pageerror', (error) => failures.push(error.message));
+    const observed = new Map();
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    let serial = 0;
+    let attempts = 0;
+    const requests = [];
+    try {
+      await mockRpc(recovery, async (call, socket) => {
+        switch (call.method) {
+          case 'initialize':
+            return { protocol_version: 10, instance_id: 'confirmation-fixture' };
+          case 'model/list':
+            return { current: 'fixture/a', choices: [] };
+          case 'subscription/subscribe': {
+            const scope = call.params.scope;
+            const subscription_id = String(++serial);
+            observed.set(subscription_id, { socket, scope });
+            return {
+              subscription_id,
+              snapshot: {
+                scope,
+                projects: scope.kind === 'projects' ? [project] : [],
+                sessions: scope.kind === 'projects' ? [] : sessions,
+                messages: [],
+                branches: scope.kind === 'session' ? [makeBranch(scope.session_id, null)] : [],
+              },
+            };
+          }
+          case 'subscription/unsubscribe':
+            observed.delete(call.params.subscription_id);
+            return null;
+          case 'session/send':
+            requests.push(structuredClone(call.params));
+            if (++attempts === 1)
+              throw Object.assign(new Error('Send outcome unknown'), { kind: 'OutcomeUnknown' });
+            started.resolve();
+            await reply.promise;
+            throw Object.assign(new Error('Confirmation identity conflict'), { kind: 'Conflict' });
+          default:
+            throw new Error(`Unexpected confirmation RPC: ${call.method}`);
+        }
+      });
+      await recovery.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/session-a`);
+      await waitForApp(recovery);
+      await recovery.locator('#message-input').fill('Keep uncertain draft A');
+      await recovery.locator('#send').click();
+      await recovery.getByText('Send outcome unknown', { exact: true }).waitFor();
+      await recovery.locator('#dismiss-notice').click();
+      await recovery.waitForFunction(async () => {
+        const { sessionViews } = await import('/src/session-view.ts');
+        return sessionViews.get('session-a')?.inflight.send === null;
+      });
+      const pending = await recovery.evaluate(() =>
+        JSON.parse(localStorage.getItem('ash.uncertain.session-a')),
+      );
+      const accepted = makeMessage(
+        pending.id,
+        'session-a',
+        [textPart('confirmation-input', 'Keep uncertain draft A')],
+        { role: 'user', execution: null },
+      );
+      for (const [subscription_id, { socket, scope }] of observed)
+        if (scope.kind === 'session' && scope.session_id === 'session-a')
+          socket.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'event',
+              params: {
+                subscription_id,
+                event: { kind: 'message_baseline', range_id: 'confirmation-range', message: accepted },
+              },
+            }),
+          );
+      await started.promise;
+      assert.deepEqual(requests[1], requests[0], 'Recovery checks the exact uncertain request identity');
+      await recovery.evaluate((path) => {
+        history.pushState(history.state, '', path);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+      }, destination);
+      const input = recovery.locator(
+        destination.startsWith('/board/') ? '#message-input-preview' : '#message-input',
+      );
+      await input.waitFor({ state: 'visible' });
+      if (!visible) await input.fill('Unrelated draft B');
+      await input.evaluate((node) => {
+        window.confirmationInput = node;
+      });
+      reply.resolve();
+      await recovery.waitForFunction(async () => {
+        const { sessionViews } = await import('/src/session-view.ts');
+        const view = sessionViews.get('session-a');
+        return view?.uncertain === null && view.inflight.send === null;
+      });
+      await recovery.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      assert.equal(
+        await recovery.locator('#notice').isVisible(),
+        visible,
+        `Confirmation failure is reported only for the displayed owner: ${destination}`,
+      );
+      if (visible)
+        assert.equal(await recovery.locator('#notice-text').innerText(), 'Confirmation identity conflict');
+      assert.equal(await input.inputValue(), visible ? 'Keep uncertain draft A' : 'Unrelated draft B');
+      assert.ok(
+        await input.evaluate((node) => node === window.confirmationInput && node.isConnected),
+        'Late confirmation preserves the visible input node',
+      );
+      assert.equal(await recovery.evaluate(() => localStorage.getItem('ash.uncertain.session-a')), null);
+      assert.equal(attempts, 2, 'A definitive conflict never automatically resubmits the input');
+      if (!visible) {
+        await recovery.evaluate(() => {
+          history.pushState(history.state, '', '/sessions/session-a');
+          window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+        });
+        await recovery.waitForFunction(
+          () => document.querySelector('#message-input')?.value === 'Keep uncertain draft A',
+        );
+        assert.equal(
+          await recovery.locator('#notice').isVisible(),
+          false,
+          'Returning does not replay stale feedback',
+        );
+      }
+      assert.deepEqual(failures, []);
+    } finally {
+      await recovery.close();
+    }
+  }
+}
+
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
@@ -125,7 +274,7 @@ try {
   delayModels = true;
   emit({ kind: 'preferences', model: 'fixture/default' });
   await modelStarted.promise;
-  await page.locator('.session-row[data-session="session-b"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="session-b"]').click();
   const model = page.locator('.model-trigger');
   await model.filter({ hasText: 'fixture/default:fixture/b' }).waitFor();
   finishModels();
@@ -152,7 +301,9 @@ try {
   ]) {
     copyOutcome = outcome;
     copyStarted = Promise.withResolvers();
-    await page.locator(`.session-row[data-session="${source}"]`).click({ button: 'right' });
+    await page
+      .locator(`[data-sidebar-projects] .session-row[data-session="${source}"]`)
+      .click({ button: 'right' });
     await page.locator('[data-menu-action="copy-session"]').click();
     await copyStarted.promise;
     emit({ kind: 'session', view: sessions[1] });
@@ -176,7 +327,7 @@ try {
         0,
         'An uncertain copy belongs to its source session',
       );
-      await page.locator(`.session-row[data-session="${source}"]`).click();
+      await page.locator(`[data-sidebar-projects] .session-row[data-session="${source}"]`).click();
       await page.getByRole('button', { name: '确认上次复制结果', exact: true }).waitFor();
     }
     assert.equal(
@@ -189,7 +340,8 @@ try {
       copyOutcome === 'OutcomeUnknown',
       'Known copy failures remove their saved request identity',
     );
-    if (source !== 'session-b') await page.locator('.session-row[data-session="session-b"]').click();
+    if (source !== 'session-b')
+      await page.locator('[data-sidebar-projects] .session-row[data-session="session-b"]').click();
   }
 
   await page.evaluate(
@@ -248,12 +400,12 @@ try {
   );
 
   await page.locator('#message-input').fill('Draft B');
-  await page.locator('.session-row[data-session="session-a"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="session-a"]').click();
   await page.locator('#message-input').fill('Draft A');
-  await page.locator('.session-row[data-session="session-b"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="session-b"]').click();
   await page.waitForFunction(() => document.querySelector('#message-input').value === 'Draft B');
   await page.evaluate(async () => {
-    document.querySelector('.session-row[data-session="session-a"]').click();
+    document.querySelector('[data-sidebar-projects] .session-row[data-session="session-a"]').click();
     await new Promise(queueMicrotask);
     const input = document.querySelector('#message-input');
     input.value += '!';
@@ -265,7 +417,7 @@ try {
     'Draft A!',
     'Typing immediately after navigation uses the destination draft',
   );
-  await page.locator('.session-row[data-session="session-b"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="session-b"]').click();
   await page.waitForFunction(() => document.querySelector('#message-input').value === 'Draft B');
 
   await page.locator('#composer input[type="file"]').setInputFiles({
@@ -311,7 +463,7 @@ try {
   );
   const unvisited = makeSession('unvisited-session', project.id);
   emit({ kind: 'session', view: unvisited });
-  await page.locator('.session-row[data-session="unvisited-session"]').waitFor();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="unvisited-session"]').waitFor();
   await page.evaluate(() =>
     localStorage.setItem(
       'ash.input.controller-project/unvisited-session',
@@ -332,7 +484,7 @@ try {
   );
   const pendingCreation = makeSession('pending-creation', project.id);
   emit({ kind: 'session', view: pendingCreation });
-  await page.locator('.session-row[data-session="pending-creation"]').waitFor();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="pending-creation"]').waitFor();
   await page.evaluate(() => {
     localStorage.setItem(
       'ash.create.controller-project',
@@ -353,9 +505,10 @@ try {
       localStorage.getItem('ash.create.controller-project') === null &&
       localStorage.getItem('ash.input.controller-project/') === null,
   );
+  await checkLateConfirmationFeedback();
   assert.deepEqual(errors, []);
   console.log(
-    'Controller: stale model responses, branch/copy recovery ownership, immediate draft switching and deleted-session attachment isolation pass',
+    'Controller: stale model responses, branch/copy recovery ownership, immediate draft switching, deleted-session attachment isolation and surface-owned confirmation feedback pass',
   );
 } catch (error) {
   console.error(await page.locator('body').innerText());

@@ -255,6 +255,68 @@ try {
         beforeClose.outerTop,
         'A summary closed before its queued reveal cannot move the conversation',
       );
+      const contextMessage = makeMessage(
+        'context-disclosure',
+        'render-session',
+        [
+          {
+            id: 'context-rules',
+            body: {
+              kind: 'context',
+              update: {
+                kind: 'instructions',
+                files: [{ path: '/workspace/AGENTS.md', body: 'Context disclosure rule' }],
+              },
+            },
+          },
+          textPart('context-answer', 'Answer after context'),
+        ],
+        { parent_id: 'summary-disclosure' },
+      );
+      fixture.emit(contextMessage);
+      const contextEntry = page.locator('#message-context-disclosure');
+      await contextEntry.getByRole('button', { name: '展开过程', exact: true }).click();
+      const contextBlock = contextEntry.locator('[data-part="context-rules"]');
+      const contextTrigger = contextBlock.getByRole('button');
+      assert.equal(await contextTrigger.getAttribute('aria-expanded'), 'false');
+      await contextTrigger.focus();
+      await contextTrigger.press('Enter');
+      await contextBlock.locator('.prose').waitFor();
+      assert.equal(await contextTrigger.getAttribute('aria-expanded'), 'true');
+      assert.ok(
+        await contextTrigger.evaluate((node) => {
+          const content = document.getElementById(node.getAttribute('aria-controls'));
+          return content && !content.hidden && content.contains(node.parentElement.querySelector('.prose'));
+        }),
+        'Context uses the shared disclosure primitive and associates its trigger with visible content',
+      );
+      const contextControl = await contextTrigger.elementHandle();
+      contextMessage.execution.usage.output_tokens = 2;
+      fixture.emit(contextMessage);
+      await contextEntry.locator('.message-stats').getByText('2 out', { exact: true }).waitFor();
+      assert.ok(
+        await contextControl.evaluate((node) => node.isConnected && node === document.activeElement),
+        'A passive context update preserves the trigger node, keyboard focus and expanded state',
+      );
+      assert.equal(await contextTrigger.getAttribute('aria-expanded'), 'true');
+      await contextTrigger.press('Space');
+      assert.equal(await contextTrigger.getAttribute('aria-expanded'), 'false');
+      assert.equal(await contextBlock.locator('.prose').isVisible(), false);
+      await contextTrigger.press('Enter');
+      await contextBlock.locator('.prose').waitFor();
+      await contextEntry
+        .getByRole('button', { name: '收起过程', exact: true })
+        .evaluate((node) => node.click());
+      await page.waitForFunction(() => !document.querySelector('#message-context-disclosure .process-frame'));
+      await contextEntry
+        .getByRole('button', { name: '展开过程', exact: true })
+        .evaluate((node) => node.click());
+      await contextBlock.locator('.prose').waitFor();
+      assert.equal(
+        await contextTrigger.getAttribute('aria-expanded'),
+        'true',
+        'Context restores the existing expanded-state set when its process is remounted',
+      );
       assert.deepEqual(errors, []);
       await page.close();
     }

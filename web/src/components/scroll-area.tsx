@@ -1,5 +1,5 @@
 import { createSignal, onCleanup, onMount, splitProps, type JSX } from 'solid-js';
-import { assignScroll, isPlacedScroll, placedScroll } from '../reading';
+import { assignScroll, isPlacedScroll, settlePlacedScroll } from '../reading';
 
 /** A native scrollport with a draggable vertical thumb that takes no layout space. */
 export function ScrollArea(
@@ -26,6 +26,7 @@ export function ScrollArea(
   let drag: { pointer: number; y: number; pendingY?: number } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let frame = 0;
+  let placementFrame = 0;
   const measure = () => {
     const height = viewport.clientHeight;
     const style = getComputedStyle(viewport);
@@ -74,8 +75,9 @@ export function ScrollArea(
   const scroll = () => {
     if (local.position) local.position.top = viewport.scrollTop;
     schedule();
+    cancelAnimationFrame(placementFrame);
+    placementFrame = settlePlacedScroll(viewport);
     if (isPlacedScroll(viewport)) {
-      queueMicrotask(() => placedScroll(viewport));
       clearTimeout(timer);
       setActive(false);
       return;
@@ -105,13 +107,13 @@ export function ScrollArea(
     mutations.observe(viewport, { childList: true, subtree: true, characterData: true });
     observeContent();
     viewport.addEventListener('scroll', scroll, { passive: true, capture: true });
-    if (local.position) queueMicrotask(() => placedScroll(viewport));
     onCleanup(() => {
       resize.disconnect();
       mutations.disconnect();
       viewport.removeEventListener('scroll', scroll, true);
       clearTimeout(timer);
       cancelAnimationFrame(frame);
+      cancelAnimationFrame(placementFrame);
     });
   });
   return (

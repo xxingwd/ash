@@ -3712,7 +3712,7 @@ mod step_tests {
         active.temporary_parts.clear(true);
         assert_eq!(active.current_step().unwrap().id, text.id);
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn followup_waits_while_steer_and_inject_are_received_in_queue_order() {
         let (_dir, mut runtime, context, child) = inbox_fixture().await;
         let branch = runtime.active[&context.session_id].message.branch_id;
@@ -3729,10 +3729,11 @@ mod step_tests {
             .await
             .unwrap();
         runtime.settle_agent_waits().await;
-        assert!(matches!(
-            waiting.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
+        let result = waiting.try_recv();
+        assert!(
+            matches!(result, Err(oneshot::error::TryRecvError::Empty)),
+            "followup unexpectedly released the wait: {result:?}"
+        );
         assert!(runtime
             .receive_inputs(context.message_id)
             .await
@@ -4039,7 +4040,7 @@ mod step_tests {
         runtime.tasks.abort_all();
         runtime.store.close().await.unwrap();
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_local_input_releases_all_waits_and_late_waits_without_consuming_it() {
         let (_dir, mut runtime, context, child) = inbox_fixture().await;
         let first = register_wait(&mut runtime, context.clone(), child.id).await;
@@ -4101,7 +4102,7 @@ mod step_tests {
         assert!(runtime.store.message(input.id).await.unwrap().is_pending());
         runtime.store.close().await.unwrap();
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wait_timeout_and_cancellation_do_not_cancel_the_target_or_keep_registrations() {
         let (_dir, mut runtime, context, child) = inbox_fixture().await;
         let timed = register_wait(&mut runtime, context.clone(), child.id).await;

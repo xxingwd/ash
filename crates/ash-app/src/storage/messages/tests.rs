@@ -2922,6 +2922,82 @@ fn promoted_followup_keeps_original_identity_for_replay_and_reverts_on_finish() 
 }
 
 #[test]
+fn withdrawing_promoted_followup_restores_original_mode() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let input = submit(&mut c, root.id, "queued");
+    promote_input(&mut c, root.id, input.id, execution.id).unwrap();
+
+    let withdrawn = withdraw(&mut c, input.id, TIME.into()).unwrap();
+    assert_eq!(withdrawn.input_mode(), Some(ash_core::InputMode::Followup));
+    assert!(matches!(
+        withdrawn.delivery(),
+        Some(Delivery::Withdrawn { .. })
+    ));
+    assert_eq!(message(&c, input.id).unwrap(), withdrawn);
+    assert!(stored_message_header(&c, input.id)
+        .unwrap()
+        .promoted_by
+        .is_none());
+    assert!(!input_receivable(&c, root.id, execution.id).unwrap());
+
+    let retry = enqueue(
+        &mut c,
+        Submission {
+            mode: ash_core::InputMode::Followup,
+            id: input.id,
+            branch_id: root.id,
+            input: input.input_content(),
+            reply_to: None,
+            origin: ash_core::InputOrigin::User,
+            created_at: TIME.into(),
+        },
+    )
+    .unwrap();
+    assert!(!retry.inserted);
+    assert_eq!(retry.message, withdrawn);
+}
+
+#[test]
+fn finish_and_recovery_clear_legacy_withdrawn_promotions() {
+    for recovering in [false, true] {
+        let (mut c, root) = fixture();
+        submit(&mut c, root.id, "start");
+        let (_, execution) = claim(&mut c, root.id);
+        let input = submit(&mut c, root.id, "queued");
+        promote_input(&mut c, root.id, input.id, execution.id).unwrap();
+        // Earlier hosts withdrew pending inputs without removing their promotion.
+        c.execute(
+            "UPDATE messages SET delivery_kind='withdrawn',delivery_at=?1 WHERE id=?2",
+            params![TIME, input.id.to_string()],
+        )
+        .unwrap();
+
+        if recovering {
+            recover(&mut c, TIME).unwrap();
+        } else {
+            finish(
+                &mut c,
+                execution.id,
+                MessageResult::Yielded,
+                TIME.into(),
+                Usage::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            message(&c, input.id).unwrap().input_mode(),
+            Some(ash_core::InputMode::Followup)
+        );
+        assert!(stored_message_header(&c, input.id)
+            .unwrap()
+            .promoted_by
+            .is_none());
+    }
+}
+
+#[test]
 fn repeated_promotion_is_a_replay_without_a_revision_or_payload_read() {
     let (mut c, root) = fixture();
     submit(&mut c, root.id, "start");

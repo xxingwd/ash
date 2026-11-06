@@ -1,25 +1,35 @@
 const margin = 16;
-const placedTops = new WeakMap<Element, number>();
+const placedTops = new WeakMap<Element, { top: number }>();
 const tailPauses = new WeakMap<HTMLElement, () => void>();
 
 /** A programmatic scroll is not the reader resuming tail following. */
 export function assignScroll(host: HTMLElement, top: number) {
   const next = Math.max(0, Math.min(top, Math.max(0, host.scrollHeight - host.clientHeight)));
   if (Math.abs(host.scrollTop - next) <= 0.5) return;
-  placedTops.set(host, next);
+  placedTops.set(host, { top: next });
   host.scrollTop = next;
 }
 
 export function isPlacedScroll(host: HTMLElement) {
   const placed = placedTops.get(host);
-  return placed !== undefined && Math.abs(host.scrollTop - placed) <= 1;
+  return placed !== undefined && Math.abs(host.scrollTop - placed.top) <= 1;
 }
 
 export function placedScroll(host: HTMLElement) {
   const placed = placedTops.get(host);
   if (placed === undefined) return false;
   placedTops.delete(host);
-  return Math.abs(host.scrollTop - placed) <= 1;
+  return Math.abs(host.scrollTop - placed.top) <= 1;
+}
+
+/** Clear an unclaimed placement after every listener for its scroll event has run. */
+export function settlePlacedScroll(host: HTMLElement) {
+  const placed = placedTops.get(host);
+  if (!placed) return 0;
+  return requestAnimationFrame(() => {
+    // Another listener may have placed the viewport again before this frame.
+    if (placedTops.get(host) === placed) placedTops.delete(host);
+  });
 }
 
 /** The scrollport owns tail following. Opening content asks it to pause. */
