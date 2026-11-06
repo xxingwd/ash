@@ -24,8 +24,8 @@ pub struct Session {
     pub revision: u64,
     pub origin: Option<Origin>,
     pub created_at: String,
-    /// Maximum creation, message submission or execution completion time; never moves backwards.
-    /// Reads and metadata edits do not change it.
+    /// Maximum creation or Followup/Steer submission time; never moves backwards.
+    /// Reads, metadata edits, Inject submissions and execution completion do not change it.
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +33,8 @@ pub struct SessionView {
     #[serde(flatten)]
     pub session: Session,
     pub active_message_id: Option<MessageId>,
+    /// Start of the active execution, unchanged by session or progress updates.
+    pub active_started_at: Option<String>,
     pub last_result: Option<MessageResult>,
     pub queued: usize,
     pub dispatch_enabled: bool,

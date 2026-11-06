@@ -10,8 +10,31 @@ export function contextLabel(update: ContextUpdate): string {
       return '激活技能已更新';
     case 'mcp_catalog':
       return 'MCP 目录已更新';
-    case 'agents':
-      return 'Agent 概览已更新';
+  }
+}
+
+export function contextTag(update: ContextUpdate): string {
+  switch (update.kind) {
+    case 'instructions':
+      return '指令';
+    case 'skill_catalog':
+    case 'active_skill':
+      return '技能';
+    case 'mcp_catalog':
+      return 'MCP';
+  }
+}
+
+export function contextPreview(update: ContextUpdate): string {
+  switch (update.kind) {
+    case 'instructions':
+      return update.files[0]?.path || '已撤销';
+    case 'skill_catalog':
+      return update.entries[0]?.name || '没有可用技能';
+    case 'active_skill':
+      return update.skill?.name || '已撤销';
+    case 'mcp_catalog':
+      return update.servers[0]?.name || '没有 MCP';
   }
 }
 
@@ -33,15 +56,6 @@ export function contextText(update: ContextUpdate): string {
               `${server.name}：${server.description}\n${server.instructions}\n${server.tools.map((tool) => `${tool.name}：${tool.description}`).join('\n')}`,
           )
           .join('\n\n') || '没有已启用的 MCP 服务器'
-      );
-    case 'agents':
-      return (
-        update.agents
-          .map(
-            (agent) =>
-              `${agent.name} · ${agent.running ? '运行中' : '空闲'}${agent.queued ? ` · ${agent.queued} 条排队` : ''}\n${agent.session_id}`,
-          )
-          .join('\n\n') || '没有相关 Agent'
       );
   }
 }

@@ -9,8 +9,8 @@ Agent 只在执行 Message 时运行，空闲会话仍可持久接收输入。Me
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
 | spawn_agent | message、profile?（default/explore/review） | 根创建直属子，必带首任务；使用当前全局默认模型，事务返回 agent_id/message_id |
-| send_message | agent_id、message | 向父或直属子投递 Passive 输入；入队即返回 |
-| followup_task | agent_id、message | 根向直属子投递 Active 输入；可继续使用已有子 Agent |
+| send_message | agent_id、message | 向父或直属子投递 Inject 输入；入队即返回 |
+| followup_task | agent_id、message | 根向直属子投递 Followup 输入；可继续使用已有子 Agent |
 | wait_agent | agent_ids?、timeout? | 等待输入或任一目标就绪；返回原因和状态，不消费正文 |
 | list_agents | 空对象 | 查询自己、父和直属子；不启用调度 |
 | interrupt_agent | agent_id | 根停止直属子并等待收尾，保留会话、历史和排队输入 |
@@ -26,11 +26,15 @@ spawn 的会话和首输入身份、send/followup 的输入身份由当前工具
 
 | 投递方式 | 空闲时 | 执行中 |
 | --- | --- | --- |
-| Active | 授予调度资格 | 下一次正常模型请求前接收；本轮已结束则启动下一轮 |
-| Passive | 持久保留，等待主动输入或显式 Resume | 下一次正常模型请求前接收；本轮已结束则继续排队 |
+| Followup | 授予调度资格，作为下一次执行的首输入 | 保留在队列，等待下一次执行 |
+| Steer | 授予调度资格，作为下一次执行的首输入 | 下一次正常模型请求前接收 |
+| Inject | 持久保留，等待可启动的输入或显式 Resume | 下一次正常模型请求前接收 |
 
-用户输入、spawn 首任务和 followup_task 为 Active；send_message 与执行完成通知为 Passive。
-来源 InputOrigin 和投递 InputMode 分开建模，普通 Agent 消息也可以是 Active。
+用户、CLI 输入、spawn 首任务和 followup_task 默认为 Followup；send_message 与执行完成通知为 Inject。
+来源 InputOrigin 和投递 InputMode 分开建模。运行中只能接收 Steer 和 Inject，Inject 不启动其他任务。
+用户可将已排队的 Followup 提升为 Steer，提升绑定当前执行；执行结束或恢复时未消费的提升回退
+为 Followup。原始提交模式不可变，同身份重试仍按原始请求比较。显式 Resume 一次性允许只含
+Inject 的队列启动；存在非 Inject 输入时优先以最早的非 Inject 为首输入，否则以最早 Inject 启动。
 
 工具批次闭合后、请求模型前，执行按 QueueOrder 预留有界输入；Received 仅引用本地 MessageId。
 候选状态包含输入和最新有效 Context，预算校验及必要压缩成功后，Received、Parts、用量和
@@ -38,22 +42,25 @@ Consumed 关联在同一事务确认。确认失败释放预留，正文仍 Queu
 首输入沿历史主链认领，后续输入在执行内接收，不各自启动一个新执行。
 
 正常无工具最终回复经 Runtime 串行收口，从 Open 变为 Closing，不再读取待接收输入或请求模型。
-最终回复生成期间到达的输入保留在队列中；Active 输入授权下一轮，Passive 输入不重开执行。
+最终回复生成期间到达的输入保留在队列中；Followup 和 Steer 授权下一轮，Inject 不重开执行。
 取消、失败、截断或显式 Yield 不因新输入隐式重试。Stop 和重启暂停不会被通知回调解除。
-Resume 明确授权处理已有输入，包括只有 Passive 的情况。CLI drain 不等待空闲被动队列。
+Resume 明确授权处理已有输入，包括只有 Inject 的情况。CLI drain 不等待空闲 Inject 队列。
 
 LoopControl::Yield 保留为公开工具扩展能力；内置协作工具当前不产生它。它在工具批次确认后结束
 当前执行，不承担等待或接收报告的职责，历史 MessageResult::Yielded 保持原语义。
+MessageResult::Preserved 只用于 Edit 物化的历史前缀，明确不是执行结果；旧执行记录及其
+Delivery、时间和用量均不迁移、不改写。
 
 ContextUpdate 继续按已有 prepare 生命周期维护可覆盖状态，不进入邮箱，不因读取而清除。
 wait 不替换插件机制；准备观察、revision、能力更新及确认路径继续使用现有 Extension。
 Collaboration 只在执行开始安装协作工具，不再每轮注入 Agent 概览；当前状态由 list_agents 或 wait_agent 查询。
-历史 ContextUpdate::Agents 仍可读取、重放和复制，不从当前会话状态重建。
+历史 ContextUpdate::Agents 仅通过 schema 15 → 16 离线迁移转换为明确标注非实时的历史 Text；
+运行时不再保留该类别，不从当前会话状态重建历史概览。
 
 ## 等待
 
 wait_agent 是执行内临时注册，不持久化。timeout 默认 30 秒，允许 1–300 秒；显式目标固定为
-注册时的直属子，最多 200 个且不重复；不传目标时固定选择当时运行或有 Active 输入的直属子。
+注册时的直属子，最多 200 个且不重复；不传目标时固定选择当时运行或有非 Inject 输入的直属子。
 目标删除返回 deleted；旧结果不会覆盖目标当前 running/queued 状态。
 
 返回 reason 为 input_available、target_ready、timed_out 或 no_targets，附目标状态元数据。
@@ -66,7 +73,7 @@ interrupt_agent 等显式操作才控制目标执行。重启不恢复旧等待�
 
 ## 完成通知
 
-每个普通子执行产生一次 Passive AgentFinished 输入，不按收到的每条请求分别回送。
+每个普通子执行产生一次 Inject AgentFinished 输入，不按收到的每条请求分别回送。
 执行终态与通知入队为同一个 SQLite 事务，通知身份由执行 MessageId 稳定生成。
 返回最终文本、图片和工具附件的有界内容，省略时明确标记，不回送推理和完整工具日志。
 执行结束不代表业务成功。手动压缩不产生通知。
@@ -77,13 +84,19 @@ interrupt_agent 等显式操作才控制目标执行。重启不恢复旧等待�
 
 ## 历史与展示
 
-快照提供有界消息、队列和通信预览；Received 只含身份，展开后按需读取原输入正文和图片。
-通信预览、主链历史和 Received 引用共享同一 Message 事实；消费更新不重投递，重连不重新入队。
+快照提供有界消息、队列和通信预览；Received 只含身份。消息概览的 user_receipts 只投影真实
+用户输入的接收 Part、位置和身份，Web 按会话批量读取并直接展示这些用户输入；纯 Agent 接收
+仍在过程内按需展开，正文与图片仍属于原输入。通信预览、主链历史和 Received 引用共享同一
+Message 事实；消费更新不重投递，重连不重新入队。
 来源展示使用 typed origin，不能解析正文 XML 猜测作者。
 
 Fork 共享同 Session 历史，队列不转移。Regenerate 仅允许原首输入为本人输入的执行，并只重新
-入队该首输入；后续已接收输入不重排。Edit 本人已接收输入时，在消费执行的首锚点之前分支，
-返回所编辑输入为草稿；旧分支及消费关联保持原样。通知首输入的执行不能重新生成。
+入队该首输入；后续已接收输入不重排。Edit 本人已消费输入时，在消费执行父节点后分支，按所选
+路径的接收 Part 精确保留该输入之前的已确认前缀；同一 receipt 只保留位于其前的输入，前缀为
+空时不物化 assistant Message。新前缀使用全新 Message/Part 身份、不携 provider、usage 为零，
+终态 Preserved 表示历史物化而非一次执行，且开始与结束时间相同、不虚构耗时。原输入及其
+Delivery 不动，旧分支、后续输入和消费关联保持原样；编辑只返回草稿，不重新入队。通知首输入
+的执行不能重新生成。编辑 Claimed 首输入仍在其之前分支并返回草稿，同样不改写原执行。
 
 Copy 生成独立根，复制完整持久事实并重映射本地 Message/Part/Branch、Received 和摘要游标；
 外部来源只保留历史身份，不复制控制权、子树、调度资格和等待。删除原来源后副本仍能重放图片。

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+schemars.workspace = true
 ash-core = { workspace = true }
 reqwest = { workspace = true }
 eventsource-stream = { workspace = true }

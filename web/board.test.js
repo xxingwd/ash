@@ -47,7 +47,7 @@ const sockets = await mockRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 8, instance_id: 'fixture-instance' };
+      return { protocol_version: 10, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -125,13 +125,20 @@ try {
   const childCard = page.locator('[data-board-project] .agent-card[data-session="child"]');
   assert.equal(await childCard.count(), 0);
   assert.equal(await page.locator('[data-board-project] .agent-card').count(), sessions.length - 1);
+  const headingCounts = page.locator('main .session-group-heading .session-counts > span');
+  const card = page.locator('[data-board-project] .agent-card[data-session="root"]');
+  await update(1, { active_message_id: 'hidden-child-run' });
+  await card.getByText('子 Agent 1 · 运行 1', { exact: true }).waitFor();
+  assert.equal(await headingCounts.count(), 0, 'Hidden children do not contribute to group counts');
   await setChecked(childToggle, true);
   await page.waitForFunction(
     () => JSON.parse(localStorage.getItem('ash.board.filters')).showChildren === true,
   );
   await childCard.waitFor();
+  assert.deepEqual(await headingCounts.allTextContents(), ['运行 1', '运行 1']);
   await childToggle.press('Space');
   await childCard.waitFor({ state: 'detached' });
+  assert.equal(await headingCounts.count(), 0, 'Hiding children updates recent and project counts');
   assert.ok(await childToggle.evaluate((node) => node === document.activeElement));
   assert.equal(
     await page
@@ -142,7 +149,28 @@ try {
   );
   await childToggle.press('Space');
   await childCard.waitFor();
-  const card = page.locator('[data-board-project] .agent-card[data-session="root"]');
+  await update(1, {
+    active_message_id: null,
+    last_result: { kind: 'stopped', reason: 'end_turn' },
+  });
+  await childCard.locator('.card-unread').waitFor();
+  assert.deepEqual(await headingCounts.allTextContents(), ['未读 1', '未读 1']);
+  await childToggle.press('Space');
+  await childCard.waitFor({ state: 'detached' });
+  assert.equal(await headingCounts.count(), 0, 'Hidden unread children do not contribute to counts');
+  await childToggle.press('Space');
+  await childCard.waitFor();
+  assert.deepEqual(await headingCounts.allTextContents(), ['未读 1', '未读 1']);
+  await page.getByRole('textbox', { name: '搜索 Agent', exact: true }).fill('根任务');
+  await childCard.waitFor({ state: 'detached' });
+  assert.equal(
+    await headingCounts.count(),
+    0,
+    'Counts follow search filters instead of all project sessions',
+  );
+  await page.getByRole('textbox', { name: '搜索 Agent', exact: true }).fill('');
+  await childCard.waitFor();
+  assert.deepEqual(await headingCounts.allTextContents(), ['未读 1', '未读 1']);
   await card.waitFor();
   const cardTitle = card.locator('.agent-card-title');
   await cardTitle.focus();
@@ -159,7 +187,13 @@ try {
   assert.ok(
     await page
       .locator('[data-board-project] .agent-card')
-      .evaluateAll((nodes) => new Set(nodes.map((node) => node.parentElement)).size === 1),
+      .evaluateAll((nodes) =>
+        nodes.every(
+          (node) =>
+            node.closest('.row-menu-anchor')?.parentElement ===
+            document.querySelector('[data-board-project]'),
+        ),
+      ),
   );
   await update(0, { title: '更新后的根任务', revision: '2' });
   await card.getByText('更新后的根任务', { exact: true }).waitFor();
@@ -176,9 +210,172 @@ try {
         },
       }),
     );
-  await card.locator('.agent-card-context').getByText('新项目名称', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '折叠新项目名称', exact: true }).waitFor();
+  assert.equal(await card.locator('.agent-card-context').count(), 0, 'Cards do not repeat project names');
   assert.ok(await grid.evaluate((node) => node.isConnected));
   console.log('PASS board metadata updates preserve grid/card nodes and focused card');
+
+  const clockTime = Date.now();
+  await page.clock.setFixedTime(new Date(clockTime));
+  const originalSession = { ...sessions[0] };
+  const originalChild = { ...sessions[1] };
+  await update(0, {
+    active_message_id: 'timed-run',
+    active_started_at: new Date(clockTime - 65000).toISOString(),
+  });
+  const elapsed = card.locator('.agent-card-elapsed');
+  await elapsed.getByText('已执行 1m 5s', { exact: true }).waitFor();
+  const elapsedNode = await elapsed.elementHandle();
+  const childCount = card.locator('.agent-card-children');
+  assert.equal((await childCount.innerText()).trim(), '子 Agent 1');
+  await update(1, { active_message_id: 'child-run' });
+  await childCount.getByText('子 Agent 1 · 运行 1', { exact: true }).waitFor();
+  await page.clock.setFixedTime(new Date(clockTime + 10000));
+  await elapsed.getByText('已执行 1m 15s', { exact: true }).waitFor();
+  await update(0, { updated_at: new Date(clockTime + 10000).toISOString(), stopping: true });
+  assert.equal((await elapsed.innerText()).trim(), '已执行 1m 15s', 'Metadata does not reset elapsed time');
+  assert.ok(await elapsedNode.evaluate((node) => node.isConnected));
+  assert.ok(await original.evaluate((node) => node.isConnected && node === document.activeElement));
+  await update(1, { archived: true });
+  await childCount.waitFor({ state: 'detached' });
+  await update(0, originalSession);
+  await elapsed.waitFor({ state: 'detached' });
+  await update(1, originalChild);
+  await childCard.waitFor();
+  await page.clock.setFixedTime(new Date());
+  console.log(
+    'PASS elapsed time follows the execution start and child counts include idle but not archived Agents',
+  );
+
+  const previousSessions = sessions.map((session) => ({ ...session }));
+  const states = [
+    { active_message_id: 'board-running', last_result: { kind: 'failed', error: '上轮错误' } },
+    {
+      active_message_id: 'board-waiting',
+      current_step: {
+        id: 'board-wait',
+        body: { kind: 'tool', name: 'wait_agent', phase: 'running', waiting_for_agent: true },
+      },
+    },
+    { last_result: { kind: 'stopped', reason: 'end_turn' } },
+    { last_result: { kind: 'failed', error: '执行失败' } },
+    { stopping: true },
+    { last_result: { kind: 'stopped', reason: 'max_tokens' } },
+  ];
+  const labels = ['运行中', '等待中', '已完成', '执行失败', '正在停止', '达到上限'];
+  const badge = await card.locator('.agent-card-status').elementHandle();
+  const idleIcon = await card.locator('.agent-card-status > :first-child').innerHTML();
+  const stateIcons = new Set();
+  for (const [index, changes] of states.entries()) {
+    await update(index, changes);
+    const status = page.locator(
+      `[data-board-project] .agent-card[data-session="${sessions[index].id}"] .agent-card-status`,
+    );
+    await status.getByText(labels[index], { exact: true }).waitFor();
+    const indicator = status.locator('svg, .agent-status-dot');
+    assert.equal(await indicator.count(), 1, 'Every status has a visual indicator as well as a label');
+    stateIcons.add(await indicator.innerHTML());
+  }
+  assert.equal(stateIcons.size, 5, 'Running, waiting, completed, failed and stopping have distinct icons');
+  assert.notEqual(
+    await card.locator('.agent-card-status > :first-child').innerHTML(),
+    idleIcon,
+    'The icon updates with the status',
+  );
+  const dot = card.locator('.agent-status-dot');
+  assert.equal(await dot.getAttribute('aria-hidden'), 'true');
+  const dotNode = await dot.elementHandle();
+  const breathing = await dot.evaluate((node) => {
+    const animation = node.getAnimations({ subtree: true })[0];
+    animation.pause();
+    animation.currentTime = 0;
+    const bright = getComputedStyle(node, '::before').opacity;
+    const before = node.getBoundingClientRect().toJSON();
+    animation.currentTime = 1200;
+    const dim = getComputedStyle(node, '::before').opacity;
+    const after = node.getBoundingClientRect().toJSON();
+    const frames = animation.effect.getKeyframes();
+    animation.play();
+    return { bright, dim, before, after, frames };
+  });
+  assert.equal(breathing.bright, '1');
+  assert.equal(breathing.dim, '0.4');
+  assert.deepEqual(breathing.before, breathing.after, 'Breathing does not move or resize the indicator');
+  assert.ok(
+    breathing.frames.every((frame) =>
+      Object.keys(frame).every((key) =>
+        ['offset', 'computedOffset', 'easing', 'composite', 'opacity'].includes(key),
+      ),
+    ),
+    'The breathing animation changes only opacity',
+  );
+  await update(0, { current_step: textPart('breathing-update', '运行中的预览更新') });
+  assert.ok(await dotNode.evaluate((node) => node.isConnected), 'Streaming updates preserve the dot');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await dot.evaluate((node) => getComputedStyle(node, '::before').animationName), 'none');
+  assert.equal(await dot.evaluate((node) => getComputedStyle(node, '::before').opacity), '1');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  assert.equal(
+    await dot.evaluate((node) => getComputedStyle(node, '::before').animationName),
+    'agent-status-breathe',
+  );
+  assert.equal(
+    await page
+      .locator('[data-board-project] .agent-card:not([data-status="running"]) .agent-status-dot')
+      .count(),
+    0,
+    'Only running cards breathe',
+  );
+  assert.ok(
+    await page
+      .locator('[data-board-project] .agent-card')
+      .evaluateAll((nodes) => nodes.every((node) => getComputedStyle(node, '::before').content === 'none')),
+    'Cards do not have a breathing border or background layer',
+  );
+  assert.ok(await badge.evaluate((node) => node.isConnected), 'Status updates preserve the badge node');
+  assert.ok(await original.evaluate((node) => node.isConnected && node === document.activeElement));
+  await mkdir('../tmp/ui-review', { recursive: true });
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(
+      (theme) => window.dispatchEvent(new CustomEvent('ash-set-theme', { detail: theme })),
+      theme,
+    );
+    await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, theme);
+    const contrasts = await page.locator('[data-board-project] .agent-card-status').evaluateAll((nodes) => {
+      const context = document.createElement('canvas').getContext('2d');
+      const luminance = (color) => {
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+        return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).reduce((sum, channel, index) => {
+          const value = channel / 255;
+          return (
+            sum +
+            (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4) *
+              [0.2126, 0.7152, 0.0722][index]
+          );
+        }, 0);
+      };
+      return nodes.map((node) => {
+        const style = getComputedStyle(node);
+        const text = luminance(style.color),
+          background = luminance(style.backgroundColor);
+        return {
+          label: node.textContent,
+          ratio: (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05),
+        };
+      });
+    });
+    for (const { label, ratio } of contrasts)
+      assert.ok(ratio >= 4.5, `${theme} ${label} status contrast ${ratio.toFixed(2)} must reach 4.5:1`);
+    await page.locator('.board-scroll').evaluate((node) => (node.scrollTop = 0));
+    await page.screenshot({ path: `../tmp/ui-review/board-status-${theme}.png`, animations: 'disabled' });
+  }
+  for (const [index, session] of previousSessions.entries()) await update(index, session);
+  await card.locator('.agent-card-status').getByText('空闲', { exact: true }).waitFor();
+  await dot.waitFor({ state: 'detached' });
+  assert.equal(await card.evaluate((node) => getComputedStyle(node, '::before').content), 'none');
+  console.log('PASS status breathing is opacity-only, respects reduced motion and ends with execution');
+  console.log('PASS distinct status badges preserve card focus and meet light/dark text contrast');
 
   const projectFilter = page.getByRole('button', { name: /^项目筛选/ });
   assert.equal(await projectFilter.innerText(), '全部项目', 'The empty-valued option displays its label');
@@ -240,7 +437,7 @@ try {
   await page.setViewportSize({ width: 1440, height: 960 });
   console.log('PASS long output keeps card height fixed and wheel input scrolls the board');
 
-  await page.locator('[data-board-project] .agent-card[data-session="child"] .agent-card-context').click();
+  await page.locator('[data-board-project] .agent-card[data-session="child"] .agent-card-footer').click();
   assert.equal(
     await page.locator('.right-rail').count(),
     1,
@@ -513,6 +710,15 @@ try {
     Math.abs((await boardScroll.evaluate((node) => node.scrollTop)) - savedBoardTop) <= 1,
     'Returning to the board restores its saved reading position after the cards mount',
   );
+  const footerSession = { ...sessions[0] };
+  await update(0, {
+    model: `provider/${'long-model-name-'.repeat(8)}`,
+    active_message_id: 'footer-running',
+    active_started_at: new Date(Date.now() - 65000).toISOString(),
+    queued: 3,
+    usage: { input_tokens: 12345, output_tokens: 6789, generation_ms: 1000 },
+  });
+  await card.locator('.agent-card-meta').getByText('排队 3', { exact: true }).waitFor();
   await mkdir('../tmp/ui-review', { recursive: true });
   for (const width of [1920, 1440, 1051, 1050, 812, 701, 700, 375, 320]) {
     await page.setViewportSize({ width, height: 812 });
@@ -525,17 +731,44 @@ try {
       // Portalled popovers and tooltips reposition after viewport changes.
       await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth);
       const layout = await page.locator('[data-board-project]').evaluate((grid) => {
-        const cards = [...grid.children].map((card) => card.getBoundingClientRect());
+        const cards = [...grid.querySelectorAll('.agent-card')].map((card) => {
+          const box = card.getBoundingClientRect();
+          const title = card.querySelector('.agent-card-title').getBoundingClientRect();
+          const status = card.querySelector('.agent-card-status').getBoundingClientRect();
+          const step = card.querySelector('.agent-step').getBoundingClientRect();
+          const footer = card.querySelector('.agent-card-footer');
+          const meta = footer.querySelector('.agent-card-meta');
+          const model = footer.querySelector('.agent-card-model')?.getBoundingClientRect();
+          return {
+            width: box.width,
+            height: box.height,
+            titleWidth: title.width,
+            headingCenterOffset: Math.abs(title.y + title.height / 2 - status.y - status.height / 2),
+            headingGap: status.left - title.right,
+            footerAfterPreview: footer.getBoundingClientRect().top >= step.bottom,
+            modelVisible: !model || model.width > 0,
+            footerFits:
+              meta.scrollWidth <= meta.clientWidth &&
+              footer.scrollWidth <= footer.clientWidth &&
+              footer.getBoundingClientRect().bottom <= box.bottom - 10,
+          };
+        });
         return {
           width: grid.clientWidth,
           columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
-          cards: cards.map(({ width, height }) => ({ width, height })),
-          height: parseFloat(getComputedStyle(document.documentElement).fontSize) * 16,
+          cards,
+          height: parseFloat(getComputedStyle(document.documentElement).fontSize) * 13.5,
         };
       });
       for (const card of layout.cards) {
         assert.equal(card.height, layout.height, 'Cards keep their fixed height at every viewport');
         assert.ok(card.width >= Math.min(320, layout.width) - 1, 'Cards retain a readable width');
+        assert.ok(card.titleWidth > 0, 'The title remains visible beside the status');
+        assert.ok(card.headingCenterOffset <= 1, 'The title and status are aligned on the same row');
+        assert.ok(card.headingGap >= 8, 'The status does not overlap the title');
+        assert.ok(card.footerAfterPreview, 'Metadata stays below the preview');
+        assert.ok(card.modelVisible, 'Long model names retain visible space beside statistics');
+        assert.ok(card.footerFits, 'Model, elapsed time and statistics fit in the card footer');
       }
       assert.ok(
         Math.abs(layout.cards[0].width * layout.columns + 12 * (layout.columns - 1) - layout.width) <= 1,
@@ -566,7 +799,7 @@ try {
       if ([1440, 375].includes(width))
         await page.screenshot({ path: `../tmp/ui-review/board-grid-${theme}-${width}.png` });
     }
-    await page.locator('[data-board-project] .agent-card[data-session="child"] .agent-card-context').click();
+    await page.locator('[data-board-project] .agent-card[data-session="child"] .agent-card-footer').click();
     if (width > 1050)
       assert.equal(
         await page.locator('.right-rail').isVisible(),
@@ -584,6 +817,7 @@ try {
     }
     assert.equal(await page.locator('[data-board-project] .agent-card').count(), sessions.length);
   }
+  await update(0, footerSession);
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/board/sessions/child`);
   await waitForApp(page);
   await page.locator('#message-input-preview').waitFor();

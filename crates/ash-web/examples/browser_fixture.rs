@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let session = SessionId::new();
     app.create_session(session, project.id, None, None).await?;
-    app.send(
+    app.followup(
         app.session(session).await?.session.selected_branch_id,
         MessageId::new(),
         "browser fixture history".into(),

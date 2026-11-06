@@ -19,7 +19,7 @@ const sessions = Array.from({ length: 12 }, (_, n) =>
 let serial = 0,
   projectSubscription;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 10, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -58,7 +58,7 @@ const card = (id) => projectCards.locator(`.agent-card[data-session="${id}"]`);
 const sidebar = page.locator('[data-sidebar-projects] .project-group .session-list');
 const order = (host) =>
   host
-    .locator(':scope > [data-session], :scope > .session-node .session-row')
+    .locator(':scope > .row-menu-anchor > [data-session], :scope > .session-node .session-row')
     .evaluateAll((nodes) => nodes.map((n) => n.dataset.session));
 try {
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5198'}/board`);
@@ -83,7 +83,7 @@ try {
     await group.getByRole('button', { name: '更多会话', exact: true }).click();
     assert.equal(await items.count(), 12);
     const trigger = group.locator(
-      ':scope > .session-group-heading, :scope > .row-menu-anchor .project-label',
+      ':scope > .session-group-heading, :scope > .row-menu-anchor .project-label, :scope > .row-menu-anchor .board-project-heading > .session-group-heading',
     );
     await trigger.click();
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
@@ -113,6 +113,7 @@ try {
     8,
     'Collapsing all projects resets expanded ranges',
   );
+  await page.mouse.move(400, 20);
   const peerGeometry = await page.locator('#project-list').evaluate((host) => {
     const [recent, project] = host.querySelectorAll(':scope > .session-group');
     return {
@@ -139,7 +140,11 @@ try {
     peerGeometry.headers[1],
     'Recent and project headings share their geometry and typography',
   );
-  assert.equal((await card('s0').boundingBox()).height, 256);
+  assert.equal((await card('s0').boundingBox()).height, 216);
+  await boardProject.getByRole('button', { name: '更多会话', exact: true }).click();
+  await sidebarProject.getByRole('button', { name: '更多会话', exact: true }).click();
+  const idleBoardOrder = await order(projectCards);
+  const idleSidebarOrder = await order(sidebar);
   await page.getByRole('button', { name: '折叠排序项目', exact: true }).click();
   assert.equal(await projectCards.isVisible(), false);
   await update(11, { active_message_id: 'run11' });
@@ -149,10 +154,10 @@ try {
     .waitFor();
   assert.equal(await projectCards.isVisible(), false, 'Updates do not reopen collapsed projects');
   await page.getByRole('button', { name: '展开排序项目', exact: true }).click();
+  await boardProject.getByRole('button', { name: '更多会话', exact: true }).click();
   await update(11, {
     active_message_id: null,
     last_result: { kind: 'stopped', reason: 'end_turn' },
-    updated_at: '2026-11-01T00:00:00.000000000Z',
   });
   await card('s11').getByText('未读', { exact: true }).waitFor();
   const sidebarStatus = (id) => sidebar.locator(`.session-row[data-session="${id}"]`);
@@ -167,9 +172,8 @@ try {
   );
   await update(11, { active_message_id: null });
   await sidebarStatus('s11').locator('.session-state.loading').waitFor({ state: 'detached' });
-  assert.equal(await projectCards.locator('.agent-card').first().getAttribute('data-session'), 's11');
-  assert.equal(await sidebar.locator('.session-row').first().getAttribute('data-session'), 's11');
-  await boardProject.getByRole('button', { name: '更多会话', exact: true }).click();
+  assert.deepEqual(await order(projectCards), idleBoardOrder, 'Completion retains submission ordering');
+  assert.deepEqual(await order(sidebar), idleSidebarOrder, 'Unread results do not gain priority');
   const title = card('s10').locator('.agent-card-title');
   await title.focus();
   const titleNode = await title.elementHandle();
@@ -179,13 +183,17 @@ try {
     await titleNode.evaluate((n) => n.isConnected && n === document.activeElement),
     'Reordering retains the focused card',
   );
-  assert.equal(await projectCards.locator('.agent-card').nth(1).getAttribute('data-session'), 's10');
+  assert.equal(await projectCards.locator('.agent-card').first().getAttribute('data-session'), 's10');
   assert.equal(await card('s10').locator('.card-unread').count(), 0, 'Starting execution is not unread');
   assert.equal(await sidebarStatus('s10').locator('.session-state.loading').count(), 1);
   assert.equal(await sidebarStatus('s10').locator('.session-state.unread').count(), 0);
+  const boardOrder = await order(projectCards);
+  const sidebarOrder = await order(sidebar);
   await card('s11').locator('.agent-card-title').click();
   await page.locator('#message-input-preview').fill('保留草稿');
   await card('s11').locator('.card-unread').waitFor({ state: 'detached' });
+  assert.deepEqual(await order(projectCards), boardOrder, 'Reading a result does not reorder board cards');
+  assert.deepEqual(await order(sidebar), sidebarOrder, 'Reading a result does not reorder sidebar rows');
   const input = await page.locator('#message-input-preview').elementHandle();
   const text = card('s10').locator('.agent-step-preview');
   await text.evaluate((node) => {
@@ -193,7 +201,8 @@ try {
     selection.setBaseAndExtent(node.firstChild, 0, node.firstChild, 2);
     window.savedOverviewAnchor = selection.anchorNode;
   });
-  await update(9, { active_message_id: 'run9', updated_at: '2026-11-03T00:00:00.000000000Z' });
+  await update(9, { updated_at: '2026-11-03T00:00:00.000000000Z' });
+  await update(9, { active_message_id: 'run9' });
   await card('s9').getByText('运行中', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.getSelection().toString()), '短预');
   assert.ok(await page.evaluate(() => window.getSelection().anchorNode === window.savedOverviewAnchor));
@@ -203,7 +212,6 @@ try {
   await update(11, {
     active_message_id: null,
     last_result: { kind: 'failed', error: 'fixture' },
-    updated_at: '2026-11-02T00:00:00.000000000Z',
   });
   await card('s11').locator('.card-unread').waitFor();
   await page.getByRole('tab', { name: '会话', exact: true }).last().click();

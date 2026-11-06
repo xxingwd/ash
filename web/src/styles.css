@@ -174,6 +174,36 @@ html[data-keyboard] .app-shell {
   width: 15px;
   height: 15px;
 }
+.text-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.text-button:is(:hover, :focus-visible):not(:disabled) {
+  color: var(--text);
+}
+.text-button svg {
+  width: 15px;
+  height: 15px;
+}
+.read-error {
+  color: var(--danger);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
 .primary-button,
 .secondary-button {
   display: inline-flex;
@@ -380,11 +410,23 @@ html[data-keyboard] .app-shell {
   color: var(--muted);
   font-size: 0.75rem;
 }
+.board-count {
+  min-width: 24px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.board-stale {
+  color: var(--amber);
+}
 .board-filters {
   flex-wrap: wrap;
   padding: 0 16px 12px;
 }
 .board-filters .select-trigger,
+.debug-filter .select-trigger,
 .board-search input {
   height: 30px;
   max-width: 100%;
@@ -486,6 +528,37 @@ html[data-keyboard] .app-shell {
   min-height: 0;
   padding: 0 16px 16px;
 }
+.board-project-heading {
+  display: flex;
+  align-items: center;
+  padding-right: 4px;
+}
+.board-project-heading > .session-group-heading {
+  flex: 1;
+  width: auto;
+}
+.board-new-session {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 6px;
+  color: var(--quiet);
+  opacity: 0;
+  pointer-events: none;
+}
+.board-new-session svg {
+  width: 15px;
+  height: 15px;
+}
+.board-project-heading:is(:hover, :focus-within) > .board-new-session,
+[data-menu-open] > .board-project-heading > .board-new-session {
+  opacity: 1;
+  pointer-events: auto;
+}
+.board-project-heading:is(:hover, :focus-within) .group-chevron {
+  opacity: 1;
+}
 .agent-cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
@@ -493,12 +566,13 @@ html[data-keyboard] .app-shell {
   gap: 12px;
 }
 .agent-card {
+  --card-status-color: var(--muted);
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 8px;
   min-width: 0;
   width: 100%;
-  height: 16rem;
+  height: 13.5rem;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -524,18 +598,30 @@ html[data-keyboard] .app-shell {
     box-shadow: 0 2px 8px color-mix(in srgb, var(--line-strong) 35%, transparent);
   }
 }
+.agent-card[data-status='running'] {
+  --card-status-color: var(--skill);
+}
+.agent-card[data-status='completed'] {
+  --card-status-color: var(--success);
+}
+.agent-card:is([data-status='waiting'], [data-status='limited'], [data-status='interrupted']) {
+  --card-status-color: var(--amber);
+}
+.agent-card[data-status='failed'] {
+  --card-status-color: var(--danger);
+}
 .agent-card:hover,
 .agent-card:focus-within {
   border-color: var(--line-strong);
 }
 .agent-card.selected {
-  border-color: var(--line-strong);
+  border-color: var(--accent);
   background: var(--surface);
 }
 .agent-card-heading {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
 }
 .agent-card-title {
@@ -549,46 +635,66 @@ html[data-keyboard] .app-shell {
   color: inherit;
   text-align: left;
   font-size: 0.875rem;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
 }
 .agent-card-title > span,
-.agent-card-context,
 .agent-card-meta > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .agent-card-status,
-.agent-card-context,
 .agent-card-meta,
 .agent-empty {
   color: var(--muted);
   font-size: 0.75rem;
 }
 .agent-card-status {
-  display: flex;
+  display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 5px;
-  flex-shrink: 0;
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--card-status-color) 8%, var(--canvas));
+  color: var(--card-status-color);
+  font-weight: 600;
+  white-space: nowrap;
 }
-.agent-card-status::before {
+.agent-card-status > svg,
+.card-unread > svg {
+  width: 14px;
+  height: 14px;
+}
+.agent-status-dot {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+.agent-status-dot::before {
   content: '';
-  width: 5px;
-  height: 5px;
-  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: var(--line-strong);
+  background: currentColor;
 }
-.agent-card-status[data-status='running']::before {
-  background: var(--success);
-  animation: agent-running 1800ms ease-in-out infinite;
+@media (prefers-reduced-motion: no-preference) {
+  .agent-status-dot::before {
+    animation: agent-status-breathe 2400ms ease-in-out infinite;
+  }
 }
-.agent-card-status[data-status='attention']::before {
-  background: var(--amber);
-}
-.agent-card-context {
-  margin-top: -4px;
+@keyframes agent-status-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
 }
 .agent-step {
   --step-font-size: 0.8125rem;
@@ -599,34 +705,39 @@ html[data-keyboard] .app-shell {
 .agent-step-preview {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 7;
+  -webkit-line-clamp: 5;
   overflow: hidden;
   margin: 0;
   font-size: var(--step-font-size);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.agent-card-footer {
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 0.75rem;
+}
 .agent-card-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 12px;
+  min-width: 0;
   min-height: 1lh;
-  color: var(--quiet);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
-.agent-card-model {
+.agent-card-meta > span {
+  max-width: 100%;
+}
+.agent-card-meta > .agent-card-model {
+  flex: 1 1 4rem;
+  min-width: 0;
   margin-right: auto;
 }
-.agent-card-error {
-  color: var(--danger);
-}
-@keyframes agent-running {
-  50% {
-    opacity: 0.4;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .agent-card,
-  .agent-card-status[data-status='running']::before {
+  .agent-card {
     animation: none;
     transition: none;
   }
@@ -669,9 +780,6 @@ html[data-keyboard] .app-shell {
 @media (max-width: 700px) {
   .agent-cards {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .agent-step-preview {
-    -webkit-line-clamp: 6;
   }
   .board-header,
   .board-filters {
@@ -973,22 +1081,6 @@ html[data-keyboard] .app-shell {
   max-width: var(--conversation-width);
   margin: 0 auto 12px;
 }
-.history-load-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 28px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--quiet);
-  font-size: 0.75rem;
-}
-.history-load-button:hover {
-  background: var(--surface);
-  color: var(--text);
-}
 .prose,
 .markdown {
   color: var(--text);
@@ -1114,9 +1206,10 @@ html[data-keyboard] .app-shell {
   border-bottom: 1px solid var(--line);
   color: var(--muted);
   font-size: var(--step-font-size, 0.75rem);
+  font-weight: 400;
 }
 .code-block,
-.tool-card pre {
+.tool-text {
   max-height: 360px;
   overflow: auto;
   padding: 14px;
@@ -1269,7 +1362,14 @@ html[data-keyboard] .app-shell {
 .tool-scroll {
   max-height: 240px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+}
+/* The process window owns vertical scrolling for expanded tool details. */
+.process-window .tool-scroll {
+  max-height: none;
+  overflow: visible;
+}
+.process-window .tool-card-body :is(pre, .code-block) {
+  max-height: none;
 }
 .tool-card-body .tool-scroll pre {
   max-height: none;
@@ -1278,7 +1378,7 @@ html[data-keyboard] .app-shell {
 .tool-card-body > * {
   margin-block: 0;
 }
-.tool-card-body pre {
+.tool-card-body .tool-text {
   max-height: 240px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1360,14 +1460,79 @@ html[data-keyboard] .app-shell {
   position: relative;
   min-width: 0;
 }
+.process-frame[data-collapsed='true'] > .scroll-area {
+  overflow: visible;
+  flex: none;
+  min-height: auto;
+}
+.process-frame[data-collapsed='true'] .process-window {
+  max-height: none;
+  overflow: visible;
+}
+.input-tag {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+a.input-source {
+  color: var(--accent);
+  text-decoration: none;
+}
+a.input-source:is(:hover, :focus-visible) {
+  text-decoration: underline;
+}
+.context-update {
+  width: 100%;
+  min-width: 0;
+}
+.context-update-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+}
+.context-kind {
+  flex: none;
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+.context-preview {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-update .disclosure-content {
+  margin: 2px 0 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+}
+.context-update .disclosure-content .prose {
+  color: var(--muted);
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+}
 .process-window {
   line-height: 1.6;
   max-height: min(12lh, 36dvh);
   padding-right: 0.5rem;
   overflow-y: auto;
   overflow-anchor: none;
-  overscroll-behavior: contain;
   scrollbar-width: none;
+}
+.process-window > .scroll-overlay {
+  margin-bottom: calc(-1 * var(--step-gap));
 }
 /* Keep remembered offscreen heights from shrinking in the flex column. */
 .process-window > .conversation-step {
@@ -1379,9 +1544,16 @@ html[data-keyboard] .app-shell {
 }
 .process-label,
 .tool-name,
+.disclosure-content .prose,
+.disclosure-content .markdown,
+.disclosure-content .markdown blockquote,
+.disclosure-content .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong),
 .process-window .conversation-step[data-step='text'] .markdown,
+.process-window .conversation-step[data-step='text'] .markdown blockquote,
 .process-window .conversation-step[data-step='text'] .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong),
+.tool-output .tool-text,
 .tool-output .markdown,
+.tool-output .markdown blockquote,
 .tool-output .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong) {
   color: var(--tool);
   font-size: var(--step-font-size, 0.8125rem);
@@ -1389,6 +1561,7 @@ html[data-keyboard] .app-shell {
   line-height: 1.6;
 }
 .thought-block .markdown,
+.thought-block .markdown blockquote,
 .thought-block .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong) {
   color: var(--thinking);
   font-size: var(--step-font-size, 0.8125rem);
@@ -1399,18 +1572,26 @@ html[data-keyboard] .app-shell {
   max-height: 6lh;
   overflow-y: auto;
   overflow-anchor: none;
-  overscroll-behavior: contain;
   padding-right: 0.75rem;
 }
-.thought-block .scroll-area:not(.scroll-active, .scroll-dragging) > .scroll-track {
+.thought-scroll .code-block {
+  max-height: none;
+}
+.thought-block
+  .scroll-area:not(.scroll-active, .scroll-dragging)
+  > .scroll-viewport
+  > .scroll-overlay
+  > .scroll-track {
   opacity: 0;
   pointer-events: none;
 }
-:is(.thought-block, .tool-output) .markdown > :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote) {
+:is(.disclosure-content, .tool-output) .markdown > :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote) {
   margin-block: 0.25rem;
 }
-:is(.thought-block, .tool-card) :is(.code-card, .code-block, pre) {
+:is(.process-window, .disclosure-content, .tool-card) .code-card {
   margin-block: 0.25rem;
+}
+:is(.process-window, .disclosure-content, .tool-card) :is(.code-block, .tool-text) {
   padding: 0.5rem 0.625rem;
 }
 .process-meta,
@@ -1426,16 +1607,12 @@ html[data-keyboard] .app-shell {
   font-weight: 400;
   line-height: 1.6;
 }
-.tool-card.failed .tool-name {
+.tool-card.failed .tool-name,
+.process-label.tool-error {
   color: var(--danger);
 }
 .summary-card {
   min-width: 0;
-}
-.summary-card .markdown {
-  font-size: var(--step-font-size, 0.8125rem);
-  margin-top: 8px;
-  margin-inline-start: 1rem;
 }
 .pending-inputs {
   flex-shrink: 0;
@@ -1445,19 +1622,44 @@ html[data-keyboard] .app-shell {
   border-radius: 12px;
   background: color-mix(in srgb, var(--surface) 65%, var(--canvas));
 }
+.pending-collapse {
+  min-width: 0;
+}
 .pending-heading {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   min-height: 28px;
   padding: 0 6px 4px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
   color: var(--muted);
   font-size: 0.75rem;
   font-weight: 500;
+  text-align: left;
+}
+.pending-heading:hover {
+  color: var(--text);
+}
+.pending-heading:focus-visible {
+  outline-offset: 1px;
 }
 .pending-heading > svg {
   width: 14px;
   height: 14px;
+}
+.pending-heading > .pending-chevron {
+  margin-left: auto;
+  color: var(--quiet);
+  transition: transform 150ms;
+}
+.pending-heading:is(:hover, :focus-visible) > .pending-chevron {
+  color: var(--muted);
+}
+[aria-expanded='true'] > .pending-chevron {
+  transform: rotate(90deg);
 }
 .pending-count {
   min-width: 20px;
@@ -1470,10 +1672,11 @@ html[data-keyboard] .app-shell {
 }
 .pending-list {
   max-height: min(200px, 24dvh);
+  overscroll-behavior: contain;
+}
+.pending-list-items {
   margin: 0;
   padding: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
   list-style: none;
 }
 .pending-input {
@@ -1496,6 +1699,30 @@ html[data-keyboard] .app-shell {
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
   text-align: center;
+}
+.pending-mode {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pending-mode:empty {
+  display: none;
+}
+.pending-mode .input-tag,
+.pending-mode a.input-source {
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  vertical-align: baseline;
+}
+.pending-promote {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .pending-text {
   flex: 1;
@@ -1624,12 +1851,15 @@ html[data-keyboard] .app-shell {
 }
 .model-menu ul,
 .font-menu ul {
-  max-height: min(320px, 50dvh);
-  overflow: auto;
   list-style: none;
   margin: 0;
   padding: 0;
   outline: none;
+}
+.model-options,
+.font-options {
+  max-height: min(320px, 50dvh);
+  overflow-y: auto;
 }
 .model-option {
   position: relative;
@@ -1883,9 +2113,17 @@ kbd {
 .scroll-viewport::-webkit-scrollbar {
   display: none;
 }
+.scroll-overlay {
+  display: block;
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  height: 0;
+}
 .scroll-track {
   position: absolute;
-  inset-block: 0;
   right: 0;
   width: 12px;
   opacity: 0;
@@ -1894,12 +2132,13 @@ kbd {
   touch-action: none;
 }
 .scroll-thumb {
+  display: block;
   width: 4px;
   margin-inline: auto;
   border-radius: 4px;
   background: var(--line-strong);
 }
-.scroll-area:is(.scroll-active, .scroll-dragging) > .scroll-track {
+.scroll-area:is(.scroll-active, .scroll-dragging) > .scroll-viewport > .scroll-overlay > .scroll-track {
   opacity: 1;
   pointer-events: auto;
 }
@@ -1967,6 +2206,30 @@ kbd {
     margin-top: 4px;
     padding: 4px;
   }
+  .pending-input {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto 44px;
+    gap: 2px 8px;
+  }
+  .pending-order {
+    grid-area: 1 / 1;
+  }
+  .pending-text {
+    grid-area: 1 / 2 / 2 / -1;
+  }
+  .pending-mode {
+    grid-area: 2 / 1 / 3 / 3;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pending-promote {
+    grid-area: 2 / 3;
+  }
+  .pending-input > .icon-button {
+    grid-area: 2 / 4;
+  }
   .user-step > .step-content {
     padding: 6px 10px;
   }
@@ -1985,7 +2248,7 @@ kbd {
     margin: 12px 0;
   }
   .code-block,
-  .tool-card pre {
+  .tool-text {
     padding: 10px;
   }
   .dialog-content {
@@ -2017,7 +2280,7 @@ kbd {
     .send-button,
     .primary-button,
     .secondary-button,
-    .history-load-button,
+    .text-button,
     .scroll-bottom,
     .model-trigger,
     .sidebar-search,
@@ -2029,7 +2292,7 @@ kbd {
   ) {
     min-height: 44px;
   }
-  :is(.icon-button, .step-action, .send-button, .copy-button, .scroll-bottom) {
+  :is(.icon-button, .step-action, .send-button, .copy-button, .text-button, .scroll-bottom) {
     min-width: 44px;
   }
   .left-rail {
@@ -2265,17 +2528,24 @@ html[data-keyboard] .composer {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: var(--text);
+  color: var(--muted);
   text-align: left;
-  font-size: 0.8125rem;
+  font-size: 0.875rem;
 }
 .session-group-heading:hover {
-  background: var(--surface-2);
+  color: var(--text);
 }
 .session-group-heading > svg {
   width: 15px;
   height: 15px;
   color: var(--quiet);
+  flex-shrink: 0;
+}
+.session-group-heading > .group-chevron {
+  opacity: 0;
+}
+.session-group-heading:is(:hover, :focus-visible) > .group-chevron {
+  opacity: 1;
 }
 .group-chevron {
   transition: transform 150ms;
@@ -2304,9 +2574,16 @@ html[data-keyboard] .composer {
   flex-shrink: 0;
 }
 .card-unread {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--surface-2);
   color: var(--text);
   font-size: 0.75rem;
+  font-weight: 500;
 }
 .board-scroll .more-sessions {
   border: 0;
@@ -2318,8 +2595,23 @@ html[data-keyboard] .composer {
   white-space: normal;
 }
 @media (max-width: 1050px), (pointer: coarse) {
+  .board-new-session {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
   .session-group-heading {
     min-height: 44px;
+  }
+}
+@media (max-width: 1050px), (pointer: coarse), (hover: none) {
+  .board-new-session {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .session-group-heading > .group-chevron {
+    opacity: 1;
   }
 }
 .process-paging {

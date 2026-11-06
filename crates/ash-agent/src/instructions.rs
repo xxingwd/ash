@@ -43,7 +43,7 @@ impl Extension for Instructions {
             Ok::<_, AshError>(files)
         })
         .await
-        .map_err(|error| AshError::Config(error.to_string()))??;
+        .map_err(|error| AshError::Config(error.into()))??;
         Ok(PrepareOutput::Instructions { files })
     }
 }

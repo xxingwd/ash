@@ -1,4 +1,5 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
+mod edit;
 use ash_core::{
     AppError, AshError, BranchId, Delivery, Input, Message, MessageId, MessageResult, ModelClient,
     ModelEvent, ModelRequest, ModelStream, Part, PartBody, ProtocolError, SessionId, StopReason,
@@ -300,6 +301,260 @@ async fn invalid_extensions_are_rejected_before_runtime_starts_mcp_or_models() {
 }
 
 #[tokio::test]
+async fn queued_followup_promotion_is_pinned_and_retry_keeps_original_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(true);
+    let app = open(dir.path(), fake.clone()).await;
+    let session = root(&app, dir.path()).await;
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    app.followup(branch, MessageId::new(), "first".into(), None)
+        .await
+        .unwrap();
+    fake.started.notified().await;
+    let execution = app
+        .session(session)
+        .await
+        .unwrap()
+        .active_message_id
+        .unwrap();
+    let input = MessageId::new();
+    app.followup(branch, input, "next".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.message(input).await.unwrap().input_mode(),
+        Some(ash_core::InputMode::Followup)
+    );
+    assert!(app
+        .promote_input(branch, input, MessageId::new())
+        .await
+        .is_err());
+    app.promote_input(branch, input, execution).await.unwrap();
+    assert_eq!(
+        app.message(input).await.unwrap().input_mode(),
+        Some(ash_core::InputMode::Steer)
+    );
+    app.followup(branch, input, "next".into(), None)
+        .await
+        .unwrap();
+    assert!(app.steer(branch, input, "next".into(), None).await.is_err());
+    app.stop(session).await.unwrap();
+    let pending = app.message(input).await.unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(pending.input_mode(), Some(ash_core::InputMode::Followup));
+    assert!(app.promote_input(branch, input, execution).await.is_err());
+    app.shutdown().await.unwrap();
+}
+
+struct BoundaryModel {
+    calls: AtomicUsize,
+    started: Notify,
+    release: Arc<Notify>,
+    resumed: Notify,
+    finish: Arc<Notify>,
+}
+
+impl ModelClient for BoundaryModel {
+    fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.started.notify_one();
+            let release = self.release.clone();
+            use futures::StreamExt;
+            Ok(Box::pin(
+                futures::stream::once(async move {
+                    release.notified().await;
+                    Ok(ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: "list_agents".into(),
+                        arguments: "{}".into(),
+                    })
+                })
+                .chain(futures::stream::iter([Ok(ModelEvent::Stop(
+                    StopReason::EndTurn,
+                ))])),
+            ))
+        } else {
+            self.resumed.notify_one();
+            let finish = self.finish.clone();
+            use futures::StreamExt;
+            Ok(Box::pin(
+                futures::stream::iter([Ok(ModelEvent::Text("answer".into()))]).chain(
+                    futures::stream::once(async move {
+                        finish.notified().await;
+                        Ok(ModelEvent::Stop(StopReason::EndTurn))
+                    }),
+                ),
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn busy_followup_waits_while_steer_is_received_and_overview_survives_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(BoundaryModel {
+        calls: AtomicUsize::new(0),
+        started: Notify::new(),
+        release: Arc::new(Notify::new()),
+        resumed: Notify::new(),
+        finish: Arc::new(Notify::new()),
+    });
+    let app = open(dir.path(), model.clone()).await;
+    let session = root(&app, dir.path()).await;
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    app.followup(branch, MessageId::new(), "start".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.started.notified())
+        .await
+        .unwrap();
+    let execution = app
+        .session(session)
+        .await
+        .unwrap()
+        .active_message_id
+        .unwrap();
+    let followup = MessageId::new();
+    let steer = MessageId::new();
+    app.followup(branch, followup, "next task".into(), None)
+        .await
+        .unwrap();
+    app.steer(branch, steer, "steering".into(), None)
+        .await
+        .unwrap();
+    model.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.resumed.notified())
+        .await
+        .unwrap();
+    assert!(app.message(followup).await.unwrap().is_pending());
+    assert!(matches!(
+        app.message(steer).await.unwrap().delivery(),
+        Some(Delivery::Consumed { .. })
+    ));
+    let live = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let snapshot = app.read_session(session).await.unwrap();
+            let overview = snapshot
+                .messages
+                .iter()
+                .find(|m| m.id == execution)
+                .unwrap()
+                .overview
+                .clone();
+            if overview.outside.len() >= 2 {
+                break overview;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live.user_receipts.len(), 1);
+    assert_eq!(live.user_receipts[0].input_ids, vec![steer]);
+    assert_eq!(live.outside[0], live.user_receipts[0].part_id);
+    app.withdraw(session, followup).await.unwrap();
+    model.finish.notify_one();
+    app.drain(session).await.unwrap();
+    let restored = app
+        .read_session(session)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.id == execution)
+        .unwrap()
+        .overview
+        .clone();
+    assert_eq!(restored.user_receipts, live.user_receipts);
+    assert_eq!(restored.outside, live.outside);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn inject_alone_does_not_start_an_idle_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Fake::new(false);
+    let app = open(dir.path(), model.clone()).await;
+    let session = root(&app, dir.path()).await;
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    let input = MessageId::new();
+    app.inject(branch, input, "background".into(), None)
+        .await
+        .unwrap();
+    app.drain(session).await.unwrap();
+    assert!(app.message(input).await.unwrap().is_pending());
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    assert!(app
+        .session(session)
+        .await
+        .unwrap()
+        .active_message_id
+        .is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_started_at_matches_execution_and_stays_stable_until_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(true);
+    let app = open(dir.path(), fake.clone()).await;
+    let id = root(&app, dir.path()).await;
+    assert!(app.session(id).await.unwrap().active_started_at.is_none());
+
+    send(&app, id, MessageId::new(), "first".into(), None)
+        .await
+        .unwrap();
+    fake.started.notified().await;
+    let before = app.session(id).await.unwrap();
+    let message = app
+        .message(before.active_message_id.unwrap())
+        .await
+        .unwrap();
+    let Some(ash_core::MessageExecution::Running { started_at, .. }) = message.execution() else {
+        panic!("active message must be running");
+    };
+    assert_eq!(before.active_started_at.as_ref(), Some(started_at));
+    let dto = serde_json::to_value(&before).unwrap();
+    assert_eq!(dto["active_started_at"], started_at.as_str());
+
+    send(&app, id, MessageId::new(), "queued".into(), None)
+        .await
+        .unwrap();
+    let updated = app.session(id).await.unwrap();
+    assert!(updated.session.updated_at > before.session.updated_at);
+    assert_eq!(updated.active_message_id, before.active_message_id);
+    assert_eq!(updated.active_started_at, before.active_started_at);
+
+    app.rename_session(id, "renamed".into(), updated.session.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.session(id).await.unwrap().active_started_at,
+        before.active_started_at
+    );
+    app.stop(id).await.unwrap();
+    let stopped = app.session(id).await.unwrap();
+    assert!(stopped.active_message_id.is_none());
+    assert!(stopped.active_started_at.is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn renaming_a_session_persists_its_display_title_without_interrupting_work() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(true);
@@ -431,7 +686,7 @@ async fn durable_enqueue_executes_without_polling_and_identity_deduplicates() {
     assert_eq!(view.usage.input_tokens, 7);
     assert_eq!(view.usage.output_tokens, 3);
     assert!(view.active_message_id.is_none());
-    app.set_mark(id, "archived".into(), true, view.session.revision)
+    app.set_archived(id, true, view.session.revision)
         .await
         .unwrap();
     send(&app, id, input, "question".into(), None)
@@ -813,7 +1068,7 @@ async fn editing_forks_before_input_without_copying_or_mutating_the_source() {
         app.message(input).await.unwrap().delivery(),
         Some(Delivery::Claimed { .. })
     ));
-    app.send(branch, MessageId::new(), "new question".into(), None)
+    app.followup(branch, MessageId::new(), "new question".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
@@ -925,16 +1180,12 @@ async fn session_activity_survives_reopen_without_changing_on_reads_or_metadata_
         store.session(id).await.unwrap().updated_at,
         submitted.updated_at
     );
-    let finished = store
+    store
         .finish(assistant.id, MessageResult::Yielded, Usage::default())
         .await
         .unwrap();
-    let ash_core::MessageExecution::Finished { finished_at, .. } = finished.execution().unwrap()
-    else {
-        panic!("execution must be finished");
-    };
     let mut session = store.session(id).await.unwrap();
-    assert_eq!(&session.updated_at, finished_at);
+    assert_eq!(session.updated_at, submitted.updated_at);
     session.title = Some("renamed".into());
     session.archived = true;
     store
@@ -1169,29 +1420,41 @@ async fn old_schema_is_rejected_without_rewriting_history() {
 }
 
 #[tokio::test]
-async fn schema_five_is_rejected_without_rewriting_history() {
+async fn schema_seventeen_is_rejected_without_rewriting_history() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let id = store_root(&store, dir.path()).await;
-    let branch = store.session(id).await.unwrap().selected_branch_id;
-    let input = MessageId::new();
-    store
-        .send(branch, input, "preserved".into(), None, None)
-        .await
-        .unwrap();
-    store.close().await.unwrap();
     let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
-    database.execute_batch("PRAGMA user_version=5;").unwrap();
+    database
+        .execute_batch(concat!(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY);",
+            include_str!("../../../scripts/fixtures/messages-schema17.sql"),
+            "PRAGMA user_version=17;"
+        ))
+        .unwrap();
+    let input = MessageId::new();
+    database
+        .execute("INSERT INTO sessions VALUES('s')", [])
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO branches(id,session_id,request) VALUES('b','s','{}')",
+            [],
+        )
+        .unwrap();
+    database.execute(
+        "INSERT INTO messages(id,session_id,branch_id,role,kind,input_origin,queue_order,delivery_kind,created_at) VALUES(?1,'s','b','user','normal','{\"kind\":\"user\"}',1,'queued','t')",
+        [input.to_string()],
+    ).unwrap();
     let error = match Store::open(dir.path()).await {
         Err(error) => error.to_string(),
-        Ok(_) => panic!("schema 5 was accepted"),
+        Ok(_) => panic!("schema 17 was accepted"),
     };
-    assert!(error.contains("expected 15"), "{error}");
+    assert!(error.contains("expected 18"), "{error}");
+    assert!(error.contains("migrate-schema18.py"), "{error}");
     assert_eq!(
         database
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        17
     );
     assert_eq!(
         database
@@ -1921,7 +2184,7 @@ async fn copy_is_idempotent_after_source_changes_and_rolls_back_mid_transaction(
         Err(AshError::App(AppError::Conflict))
     ));
     let failed = SessionId::new();
-    store.call(move|c|{c.execute_batch(&format!("CREATE TRIGGER fail_copy BEFORE INSERT ON messages WHEN NEW.session_id='{failed}' AND NEW.depth=1 BEGIN SELECT RAISE(ABORT,'copy fixture'); END;")).map_err(|e|AshError::Storage(e.to_string()))}).await.unwrap();
+    store.call(move|c|{c.execute_batch(&format!("CREATE TRIGGER fail_copy BEFORE INSERT ON messages WHEN NEW.session_id='{failed}' AND NEW.depth=1 BEGIN SELECT RAISE(ABORT,'copy fixture'); END;")).map_err(|e|AshError::Storage(e.into()))}).await.unwrap();
     assert!(store.copy_session(source, failed).await.is_err());
     assert!(store.session(failed).await.is_err());
     assert_eq!(
@@ -1964,12 +2227,13 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         content: vec![image.clone()],
     };
     store
-        .send(
+        .send_mode(
             branch,
             received,
             input.clone(),
             Some(assistant.reference(Some(part.id))),
             Some(store.message(trigger).await.unwrap().reference(None)),
+            ash_core::InputMode::Inject,
         )
         .await
         .unwrap();
@@ -2030,7 +2294,7 @@ async fn copy_maps_consumption_reply_provenance_and_structured_received_inputs()
         history[0].id
     );
     assert!(
-        matches!(&received.delivery(),Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==Some(output.parts[1].id))
+        matches!(&received.delivery(),Some(Delivery::Consumed{by}) if by.message_id==output.id&&by.part_id==output.parts[1].id)
     );
     let call = output.parts[0].tool_call().unwrap();
     assert_eq!(call.arguments["literal"], trigger.to_string());
@@ -2064,9 +2328,9 @@ async fn copied_pending_is_idle_and_marks_restore_without_running_it() {
     let destination = SessionId::new();
     app.copy_session(source, destination).await.unwrap();
     assert!(!app.session(destination).await.unwrap().dispatch_enabled);
-    for (mark, value) in [("archived", true), ("archived", false)] {
+    for value in [true, false] {
         let view = app.session(destination).await.unwrap();
-        app.set_mark(destination, mark.into(), value, view.session.revision)
+        app.set_archived(destination, value, view.session.revision)
             .await
             .unwrap();
     }
@@ -2190,7 +2454,7 @@ async fn send(
     reply: Option<MessageId>,
 ) -> Result<(), AshError> {
     let branch = app.session(session).await?.session.selected_branch_id;
-    app.send(branch, id, input, reply).await.map(|_| ())
+    app.followup(branch, id, input, reply).await.map(|_| ())
 }
 async fn stored_response(
     store: &Store,
@@ -2814,6 +3078,7 @@ async fn stop_keeps_pending_regeneration_paused_after_cancellation_finishes() {
 
 mod requests;
 
+mod completion;
 mod extensions;
 
 #[tokio::test]
@@ -2829,7 +3094,14 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
     let (_, execution) = store.claim(branch).await.unwrap().unwrap();
     let first = MessageId::new();
     store
-        .send(branch, first, "followup task".into(), None, None)
+        .send_mode(
+            branch,
+            first,
+            "followup task".into(),
+            None,
+            None,
+            ash_core::InputMode::Steer,
+        )
         .await
         .unwrap();
     let receipt = Part::new(PartBody::Received {
@@ -2867,7 +3139,14 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
     // The suffix includes a receipt and context, not just a later Text Part.
     let between = MessageId::new();
     store
-        .send(branch, between, "input before summary".into(), None, None)
+        .send_mode(
+            branch,
+            between,
+            "input before summary".into(),
+            None,
+            None,
+            ash_core::InputMode::Steer,
+        )
         .await
         .unwrap();
     let between_receipt = Part::new(PartBody::Received {
@@ -2927,7 +3206,14 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
         ],
     };
     store
-        .send(branch, next, input.clone(), None, None)
+        .send_mode(
+            branch,
+            next,
+            input.clone(),
+            None,
+            None,
+            ash_core::InputMode::Steer,
+        )
         .await
         .unwrap();
     let received = Part::new(PartBody::Received {
@@ -2974,7 +3260,7 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
 }
 
 #[tokio::test]
-async fn editing_a_received_user_input_forks_before_the_execution_without_requeuing_others() {
+async fn editing_a_received_user_input_keeps_its_trigger_without_requeuing_others() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let session = store_root(&store, dir.path()).await;
@@ -2988,7 +3274,14 @@ async fn editing_a_received_user_input_forks_before_the_execution_without_requeu
     let (_, execution) = store.claim(branch).await.unwrap().unwrap();
     let later = MessageId::new();
     store
-        .send(branch, later, "B".into(), None, None)
+        .send_mode(
+            branch,
+            later,
+            "B".into(),
+            None,
+            None,
+            ash_core::InputMode::Steer,
+        )
         .await
         .unwrap();
     let receipt = Part::new(PartBody::Received {
@@ -3014,7 +3307,11 @@ async fn editing_a_received_user_input_forks_before_the_execution_without_requeu
     let revision = store.session(session).await.unwrap().revision;
     let (fork, draft) = store.edit(later, BranchId::new(), revision).await.unwrap();
     assert_eq!(draft.text(), "B");
-    assert_eq!(fork.head_message_id, Some(before.id));
+    assert_eq!(fork.fork_message_id, Some(first));
+    assert_eq!(fork.head_message_id, Some(first));
+    let path = store.history(fork.id).await.unwrap();
+    assert_eq!(path[path.len() - 2].id, before.id);
+    assert_eq!(path.last().unwrap().id, first);
     assert!(store.pending(fork.id).await.unwrap().is_empty());
     assert_eq!(
         store.message(first).await.unwrap().delivery(),
@@ -3094,7 +3391,7 @@ impl ModelClient for LateChild {
 }
 
 #[tokio::test]
-async fn a_child_report_arriving_after_parent_completion_waits_for_the_next_active_input() {
+async fn a_child_report_arriving_after_parent_completion_waits_for_the_next_followup() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(LateChild {
         release: Arc::new(Notify::new()),
@@ -3140,7 +3437,7 @@ async fn a_child_report_arriving_after_parent_completion_waits_for_the_next_acti
 }
 
 #[tokio::test]
-async fn reports_arriving_during_a_final_response_wait_while_active_tasks_start_a_new_execution() {
+async fn reports_arriving_during_a_final_response_wait_while_followups_start_a_new_execution() {
     for submit_task in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let started = Arc::new(Notify::new());

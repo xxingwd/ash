@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ash_core::{AshError, ModelId, Tool, ToolError};
+use ash_core::{AshError, ModelId, Tool};
 
 use crate::{Profile, PromptContext};
 
@@ -23,7 +23,6 @@ pub struct Agent {
     pub(crate) extensions: Vec<Arc<dyn ash_core::Extension>>,
     pub(crate) config: AgentConfig,
     prompt_context: Option<Arc<PromptContext>>,
-    tools: Vec<String>,
     max_context_tokens: usize,
 }
 
@@ -40,13 +39,11 @@ impl AgentConfig {
 impl Agent {
     #[must_use]
     pub fn new(model: impl Into<ModelId>, tools: Vec<Arc<dyn Tool>>) -> Self {
-        let tools = deduplicate_tools(tools);
         Self {
-            catalog: tools.clone(),
+            catalog: tools,
             extensions: Vec::new(),
             config: AgentConfig::new(model.into(), None, None),
             prompt_context: None,
-            tools: tools.iter().map(|tool| tool.name().to_string()).collect(),
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
         }
     }
@@ -65,14 +62,6 @@ impl Agent {
     /// Tool names are validated during preparation, after all extensions provide their catalogs.
     /// This performs synchronous filesystem IO; async runtimes use blocking workers.
     pub fn configure(mut self, config: &AgentConfig) -> Result<Self, AshError> {
-        let selected = config.profile.as_ref().map_or_else(
-            || self.catalog.clone(),
-            |profile| profile.available_tools(&self.catalog),
-        );
-        self.tools = selected
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
         self.config = config.clone();
         self.prompt_context = self
             .prompt_context
@@ -95,73 +84,15 @@ impl Agent {
             .unwrap_or_default()
     }
 
-    pub fn installing_tools(
-        mut self,
-        tools: impl IntoIterator<Item = Arc<dyn Tool>>,
-    ) -> Result<Self, ToolError> {
-        let incoming = tools.into_iter().collect::<Vec<_>>();
-        let mut names = self
-            .tools
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::HashSet<_>>();
-        for tool in &incoming {
-            if !names.insert(tool.name()) {
-                return Err(ToolError::Execution(format!(
-                    "tool already installed: {}",
-                    tool.name()
-                )));
-            }
-        }
-        for tool in &incoming {
-            if let Some(existing) = self
-                .catalog
-                .iter()
-                .find(|existing| existing.name() == tool.name())
-            {
-                if !Arc::ptr_eq(existing, tool) {
-                    return Err(ToolError::Execution(format!(
-                        "conflicting tool implementation: {}",
-                        tool.name()
-                    )));
-                }
-            } else {
-                self.catalog.push(tool.clone());
-            }
-        }
-        self.tools
-            .extend(incoming.iter().map(|tool| tool.name().to_string()));
-        Ok(self)
-    }
-
     #[must_use]
     pub const fn with_max_context_tokens(mut self, max_context_tokens: usize) -> Self {
         self.max_context_tokens = max_context_tokens;
         self
     }
 
-    /// Add tools by name. A later tool replaces an existing tool with the same
-    /// name in place, so the model and executor always share one definition.
-    #[must_use]
-    pub fn pushing_tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
-        for tool in tools {
-            if !self.tools.iter().any(|name| name == tool.name()) {
-                self.tools.push(tool.name().to_string());
-            }
-            upsert_tool(&mut self.catalog, tool);
-        }
-        self
-    }
-
-    pub fn restrict_tools(mut self, names: &[&str]) -> Self {
-        self.tools.retain(|name| !names.contains(&name.as_str()));
-        self.catalog.retain(|tool| !names.contains(&tool.name()));
-        self
-    }
-
-    #[must_use]
-    pub fn system_prompt(&self) -> Option<String> {
-        self.prompt_with_tools(self.tools())
+    #[cfg(test)]
+    pub(crate) fn system_prompt(&self) -> Option<String> {
+        self.prompt_with_tools(crate::capabilities::Capabilities::new(self).model_tools())
     }
 
     pub(crate) fn prompt_with_tools<'a>(
@@ -189,17 +120,6 @@ impl Agent {
         (!sections.is_empty()).then(|| sections.join("\n\n"))
     }
 
-    pub fn tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
-        self.tools.iter().filter_map(|name| {
-            let tool = self.catalog.iter().find(|tool| tool.name() == name);
-            debug_assert!(
-                tool.is_some(),
-                "installed tool missing from catalog: {name}"
-            );
-            tool
-        })
-    }
-
     #[must_use]
     pub const fn model(&self) -> &ModelId {
         &self.config.model
@@ -211,41 +131,9 @@ impl Agent {
     }
 }
 
-pub(crate) fn select_tool_names(
-    profile: Option<&Profile>,
-    catalog: &[Arc<dyn Tool>],
-) -> Result<Vec<String>, AshError> {
-    match profile {
-        Some(profile) => Ok(profile
-            .select_tools(catalog)?
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect()),
-        None => Ok(catalog.iter().map(|tool| tool.name().to_string()).collect()),
-    }
-}
-
-fn deduplicate_tools(tools: Vec<Arc<dyn Tool>>) -> Vec<Arc<dyn Tool>> {
-    tools.into_iter().fold(Vec::new(), |mut unique, tool| {
-        upsert_tool(&mut unique, tool);
-        unique
-    })
-}
-
-fn upsert_tool(tools: &mut Vec<Arc<dyn Tool>>, tool: Arc<dyn Tool>) {
-    if let Some(existing) = tools
-        .iter_mut()
-        .find(|existing| existing.name() == tool.name())
-    {
-        *existing = tool;
-    } else {
-        tools.push(tool);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use ash_core::{define_tool, with_tool_instructions};
+    use ash_core::define_tool;
 
     use super::*;
 
@@ -363,13 +251,13 @@ mod tests {
             named_tool("skill", "skill"),
         ];
         let snapshot = AgentConfig::new(ModelId::new("test"), Some(profile), None);
-        let current =
-            Agent::new(ModelId::new("test"), catalog).pushing_tools([with_tool_instructions(
-                named_tool("skill", "skill"),
-                "current skill instructions",
-            )]);
+        let current = Agent::new(ModelId::new("test"), catalog);
         let restored = current.configure(&snapshot).unwrap();
-        let names = restored.tools().map(|tool| tool.name()).collect::<Vec<_>>();
+        let selected = crate::capabilities::Capabilities::new(&restored);
+        let names = selected
+            .selected_tools()
+            .map(|tool| tool.name())
+            .collect::<Vec<_>>();
         assert_eq!(names, ["read"]);
         assert!(!restored
             .system_prompt()
@@ -389,8 +277,6 @@ mod tests {
             vec![named_tool("read", "read"), named_tool("write", "write")],
         )
         .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
-        .unwrap()
-        .installing_tools([named_tool("runtime", "runtime")])
         .unwrap();
         let snapshot = agent.config();
         let mut capabilities = crate::capabilities::Capabilities::new(&agent);
@@ -406,24 +292,28 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(capabilities.tools().count(), 3);
-        assert_eq!(agent.tools().count(), 2);
+        assert_eq!(capabilities.selected_tools().count(), 2);
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&agent)
+                .selected_tools()
+                .count(),
+            1
+        );
 
         let restored = agent.configure(&snapshot).unwrap();
         assert_eq!(
-            restored.tools().map(|tool| tool.name()).collect::<Vec<_>>(),
+            crate::capabilities::Capabilities::new(&restored)
+                .selected_tools()
+                .map(|tool| tool.name())
+                .collect::<Vec<_>>(),
             ["read"]
         );
     }
 
     #[test]
-    fn restricted_tools_cannot_return_through_capability_outputs_or_configuration() {
-        let base = Agent::new(
-            ModelId::new("test"),
-            vec![named_tool("read", "read"), named_tool("agent", "create")],
-        );
-        let snapshot = base.config();
-        let worker = base.restrict_tools(&["agent"]);
+    fn absent_tools_cannot_return_through_capability_outputs_or_configuration() {
+        let worker = Agent::new(ModelId::new("test"), vec![named_tool("read", "read")]);
+        let snapshot = worker.config();
         let mut capabilities = crate::capabilities::Capabilities::new(&worker);
         let output = ash_core::ToolOutput {
             effects: vec![ash_core::ToolEffect::SkillLoaded {
@@ -433,8 +323,18 @@ mod tests {
             ..ash_core::ToolOutput::from("skill requests agent creation")
         };
         assert!(capabilities.apply_output(&worker, &output).is_err());
-        assert_eq!(worker.tools().count(), 1);
-        assert_eq!(worker.configure(&snapshot).unwrap().tools().count(), 1);
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&worker)
+                .selected_tools()
+                .count(),
+            1
+        );
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&worker.configure(&snapshot).unwrap())
+                .selected_tools()
+                .count(),
+            1
+        );
     }
 
     fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
@@ -462,7 +362,7 @@ mod tests {
             ..Default::default()
         };
         capabilities.validate_output(&agent, &output).unwrap();
-        assert!(capabilities.tools().next().is_none());
+        assert!(capabilities.selected_tools().next().is_none());
 
         let ash_core::ToolEffect::SkillLoaded { tools, .. } = &mut output.effects[0];
         tools.push("missing".into());
@@ -474,82 +374,12 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         );
-        assert!(capabilities.tools().next().is_none());
+        assert!(capabilities.selected_tools().next().is_none());
 
         let ash_core::ToolEffect::SkillLoaded { tools, .. } = &mut output.effects[0];
         tools.pop();
         capabilities.apply_output(&agent, &output).unwrap();
-        assert_eq!(capabilities.tools().next().unwrap().name(), "read");
-    }
-
-    #[test]
-    fn later_duplicate_tools_replace_the_existing_definition_in_place() {
-        let agent = Agent::new(
-            ModelId::new("model"),
-            vec![named_tool("read", "old"), named_tool("bash", "bash")],
-        )
-        .pushing_tools([named_tool("read", "new")]);
-
-        assert_eq!(agent.tools().count(), 2);
-        assert_eq!(agent.tools().next().unwrap().name(), "read");
-        assert_eq!(agent.tools().next().unwrap().description(), "new");
-        assert_eq!(agent.tools().nth(1).unwrap().name(), "bash");
-    }
-
-    #[test]
-    fn tool_instructions_follow_installation_replacement_and_removal() {
-        let base = Agent::new(ModelId::new("model"), Vec::new())
-            .configure(&AgentConfig::new(
-                ModelId::new("model"),
-                None,
-                Some("explicit".into()),
-            ))
-            .unwrap();
-        let installed = base
-            .clone()
-            .installing_tools([
-                with_tool_instructions(named_tool("first", "first"), "first rules"),
-                with_tool_instructions(named_tool("second", "second"), "second rules"),
-            ])
-            .unwrap();
-        assert_eq!(
-            installed.system_prompt().as_deref(),
-            Some("explicit\n\nfirst rules\n\nsecond rules")
-        );
-        assert_eq!(base.system_prompt().as_deref(), Some("explicit"));
-        let replaced = installed.pushing_tools([with_tool_instructions(
-            named_tool("first", "replacement"),
-            "new rules",
-        )]);
-        assert_eq!(
-            replaced.system_prompt().as_deref(),
-            Some("explicit\n\nnew rules\n\nsecond rules")
-        );
-        assert_eq!(
-            replaced
-                .restrict_tools(&["first", "second"])
-                .system_prompt()
-                .as_deref(),
-            Some("explicit")
-        );
-    }
-
-    #[test]
-    fn strict_installation_rejects_existing_and_incoming_duplicates() {
-        let base = Agent::new(
-            ash_core::ModelId::new("model"),
-            vec![named_tool("read", "original")],
-        );
-        assert!(base
-            .clone()
-            .installing_tools([named_tool("read", "other")])
-            .is_err());
-        assert!(base
-            .clone()
-            .installing_tools([named_tool("new", "first"), named_tool("new", "second"),])
-            .is_err());
-        assert_eq!(base.tools().count(), 1);
-        assert_eq!(base.tools().next().unwrap().description(), "original");
+        assert_eq!(capabilities.selected_tools().next().unwrap().name(), "read");
     }
 
     #[test]
@@ -578,14 +408,24 @@ mod tests {
                 None,
             ))
             .unwrap();
-        assert_eq!(inspect.tools().count(), 1);
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&inspect)
+                .selected_tools()
+                .count(),
+            1
+        );
         assert_eq!(inspect.system_prompt().as_deref(), Some("inspect rules"));
-        assert_eq!(default.tools().count(), 2);
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&default)
+                .selected_tools()
+                .count(),
+            2
+        );
         assert!(!default.system_prompt().unwrap().contains("inspect rules"));
     }
 
     #[test]
-    fn profile_changes_resolve_the_full_catalog_and_latest_implementation() {
+    fn profile_changes_resolve_the_full_catalog() {
         let restricted = Profile::parse(
             "inspect",
             "---\ndescription: Inspect\ntools: read\n---\ninspect",
@@ -593,7 +433,7 @@ mod tests {
         .unwrap();
         let agent = Agent::new(
             ModelId::new("test"),
-            vec![named_tool("read", "old"), named_tool("write", "write")],
+            vec![named_tool("read", "new"), named_tool("write", "write")],
         )
         .configure(&AgentConfig::new(
             ModelId::new("test"),
@@ -601,15 +441,26 @@ mod tests {
             None,
         ))
         .unwrap()
-        .pushing_tools([named_tool("read", "new")])
         .configure(&AgentConfig::new(
             ModelId::new("test"),
             Some(Profile::builtin("default").unwrap()),
             None,
         ))
         .unwrap();
-        assert_eq!(agent.tools().count(), 2);
-        assert_eq!(agent.tools().next().unwrap().description(), "new");
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&agent)
+                .selected_tools()
+                .count(),
+            2
+        );
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&agent)
+                .selected_tools()
+                .next()
+                .unwrap()
+                .description(),
+            "new"
+        );
         let agent = agent
             .configure(&AgentConfig::new(
                 ModelId::new("test"),
@@ -617,7 +468,19 @@ mod tests {
                 None,
             ))
             .unwrap();
-        assert_eq!(agent.tools().count(), 1);
-        assert_eq!(agent.tools().next().unwrap().description(), "new");
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&agent)
+                .selected_tools()
+                .count(),
+            1
+        );
+        assert_eq!(
+            crate::capabilities::Capabilities::new(&agent)
+                .selected_tools()
+                .next()
+                .unwrap()
+                .description(),
+            "new"
+        );
     }
 }

@@ -2,6 +2,7 @@ import { createSignal, Show, type Component } from 'solid-js';
 import type { PanelInstance } from '../panels';
 import { createResourceView } from '../detail-state';
 import { createBrowserState } from '../panel-state';
+import { createDebugState } from '../debug-state';
 
 // A refreshing resource suspends its ancestor. Keep module loading outside Suspense.
 function loader(load: () => Promise<Component<any>>) {
@@ -16,6 +17,7 @@ function loader(load: () => Promise<Component<any>>) {
 }
 
 const panels = {
+  debug: loader(() => import('./debug-panel').then((module) => module.DebugPanel)),
   agent: loader(() => import('./agent-plugin').then((module) => module.AgentPlugin)),
   web: loader(() => import('./preview-panel').then((module) => module.PreviewPanel)),
   diff: loader(() => import('./diff-panel').then((module) => module.DiffPanel)),
@@ -53,6 +55,14 @@ function PanelBody(props: {
   const Panel = props.component;
   const spec = props.panel.spec;
   switch (spec.kind) {
+    case 'debug':
+      return (
+        <Panel
+          sessionId={spec.sessionId}
+          active={props.active}
+          state={(props.panel.debug ??= createDebugState())}
+        />
+      );
     case 'agent':
       return <Panel sessionId={spec.sessionId} active={props.active} select={props.selectAgent} />;
     case 'web':

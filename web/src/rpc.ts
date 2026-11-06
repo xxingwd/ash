@@ -90,7 +90,12 @@ export class RpcClient {
               continue;
             }
             if (message.method === 'observation/closed') {
-              this.terminalError = new RpcError('观察已终止：' + message.params.kind, message.params.kind);
+              this.terminalError = new RpcError(
+                '观察已终止：' +
+                  message.params.kind +
+                  (message.params.message ? ' — ' + message.params.message : ''),
+                message.params.kind,
+              );
               continue;
             }
             const pending = this.pending.get(String(message.id));
@@ -118,9 +123,9 @@ export class RpcClient {
     });
     if (generation !== this.generation) throw new RpcError('连接已替换');
     const initialized = await this.call<{ instance_id: string; protocol_version: number }>('initialize', {
-      protocol_version: 8,
+      protocol_version: 10,
     });
-    if (initialized.protocol_version !== 8 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 10 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }

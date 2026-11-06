@@ -270,7 +270,7 @@ impl Watcher {
             }
             Observed::Closed { .. } => return Err(AppError::Conflict.into()),
         };
-        result.map_err(|error| AshError::Storage(error.to_string()))?;
+        result.map_err(|error| AshError::Storage(error.into()))?;
         let permit = self
             .bytes
             .clone()
@@ -369,6 +369,7 @@ mod tests {
             message_id: message,
             state: None,
             overview: Some(MessageOverview {
+                user_receipts: Vec::new(),
                 outside,
                 process_count: 1,
                 tool_count: 0,

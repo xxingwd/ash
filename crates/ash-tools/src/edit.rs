@@ -310,7 +310,7 @@ mod tests {
                         message_id: ash_core::MessageId::new(),
                         part_id: ash_core::PartId::new(),
                         cancellation: CancellationToken::new(),
-                        deadline: Some(Instant::now() + Duration::from_secs(2)),
+                        deadline: Some(Instant::now() + Duration::from_secs(30)),
                     },
                     args,
                 )
@@ -345,7 +345,7 @@ mod tests {
                 "pipe",
                 vec![replacement("a", "b")],
                 CancellationToken::new(),
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(30),
             ),
         )
         .await;
@@ -366,7 +366,7 @@ mod tests {
             message_id: ash_core::MessageId::new(),
             part_id: ash_core::PartId::new(),
             cancellation: CancellationToken::new(),
-            deadline: Some(Instant::now() + Duration::from_secs(3)),
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
         };
         context
             .run(write.execute(

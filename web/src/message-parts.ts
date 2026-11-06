@@ -1,5 +1,31 @@
-import type { Part } from './protocol';
+import type { InputOrigin, Part } from './protocol';
 import type { readGroups } from './tool-display';
+
+export function sourceSessionId(origin: InputOrigin | null) {
+  switch (origin?.kind) {
+    case 'agent':
+      return origin.source.session_id;
+    case 'agent_finished':
+      return origin.execution.session_id;
+    case 'request_cancelled':
+      return origin.request.session_id;
+    default:
+      return undefined;
+  }
+}
+
+export function sourceFallback(origin: InputOrigin | null) {
+  switch (origin?.kind) {
+    case 'agent':
+      return 'Agent';
+    case 'agent_finished':
+      return '完成';
+    case 'request_cancelled':
+      return '取消';
+    default:
+      return 'Agent';
+  }
+}
 
 export function visiblePart(part: Part, reads?: ReturnType<typeof readGroups>) {
   switch (part.body.kind) {

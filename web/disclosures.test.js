@@ -29,7 +29,7 @@ try {
       const fixture = await mockConversation(page, paragraphs('Earlier'));
       await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
       await waitForApp(page);
-      const tools = Array.from({ length: 12 }, (_, i) =>
+      const tools = Array.from({ length: 24 }, (_, i) =>
         toolPart({
           id: `disclosure-tool-${i}`,
           name: 'bash',
@@ -53,6 +53,10 @@ try {
       await entry.getByRole('button', { name: '展开过程' }).evaluate((node) => node.click());
       await frames(page);
       const win = entry.locator('.process-window');
+      assert.ok(
+        await win.evaluate((node) => node.scrollHeight > node.clientHeight),
+        'The collapsed tool fixture fills the capped process viewport before opening details',
+      );
       const control = entry.locator('[data-part="disclosure-tool-8"] .tool-block');
       await page.locator('#conversation').evaluate((host) => {
         host.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1 }));
@@ -163,10 +167,18 @@ try {
       await trigger.click();
       await frames(page);
       const content = await details.locator('.markdown').elementHandle();
-      assert.equal(
-        await content.evaluate((node) => getComputedStyle(node).marginInlineStart),
-        '16px',
-        'Summary Markdown is indented inside its own content area',
+      assert.deepEqual(
+        await content.evaluate((node) => {
+          const frame = getComputedStyle(node.closest('.disclosure-content'));
+          return {
+            border: frame.borderLeftWidth,
+            padding: frame.paddingLeft,
+            margin: frame.marginTop,
+            contentMargin: getComputedStyle(node).marginInlineStart,
+          };
+        }),
+        { border: '1px', padding: '12px', margin: '4px', contentMargin: '0px' },
+        'Summary Markdown uses the shared disclosure frame without extra indentation',
       );
       assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
       assert.ok(

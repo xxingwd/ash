@@ -48,7 +48,7 @@ export function ArchivedSessionsSettings() {
                   aria-label="取消归档"
                   tooltip="取消归档"
                   disabled={busy()}
-                  onClick={() => actions.setSessionMark(id, 'archived', false)}
+                  onClick={() => actions.setSessionArchived(id, false)}
                 >
                   <Icon name="restore" />
                 </IconButton>

@@ -54,7 +54,7 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
             json!({
                 "name": tool.name,
                 "description": tool.description,
-                "input_schema": tool.parameters_schema,
+                "input_schema": crate::tool_schema::parameters(&tool.parameters_schema),
             })
         })
         .collect();
@@ -78,10 +78,12 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
 fn anthropic_blocks(contents: &[ash_core::Content]) -> Vec<Value> {
     contents
         .iter()
-        .map(|content| match content {
-            ash_core::Content::Text(text) => json!({"type": "text", "text": text}),
+        .filter_map(|content| match content {
+            // Anthropic rejects empty text blocks, including image-only tool projections.
+            ash_core::Content::Text(text) if text.is_empty() => None,
+            ash_core::Content::Text(text) => Some(json!({"type": "text", "text": text})),
             ash_core::Content::Image { media_type, data } => {
-                anthropic_image_block(media_type, data)
+                Some(anthropic_image_block(media_type, data))
             }
         })
         .collect()
@@ -678,6 +680,124 @@ mod tests {
 
         assert_eq!(result["content"][0]["text"], "permission denied");
         assert_eq!(result["is_error"], true);
+    }
+
+    #[test]
+    fn sends_image_only_tool_results_without_an_empty_text_block() {
+        // MCP image-only results have empty output.text and an image attachment.
+        let request = test_support::request(vec![test_support::tool_result(
+            "call",
+            Ok(test_support::output(
+                "",
+                vec![Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+            )),
+        )]);
+
+        let body = build_request(request.view());
+
+        assert_eq!(
+            body["messages"][2]["content"][0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "call",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "AQID"},
+                }],
+                "is_error": false,
+            })
+        );
+    }
+
+    #[test]
+    fn omits_empty_text_blocks_without_reordering_tool_content() {
+        let request = test_support::request(vec![test_support::tool_result(
+            "call",
+            Ok(test_support::output(
+                "head",
+                vec![
+                    Content::Image {
+                        media_type: "image/png".into(),
+                        data: vec![1, 2, 3].into(),
+                    },
+                    Content::Text("[truncated]".into()),
+                    // Cross-block head/tail truncation can empty intermediate blocks.
+                    Content::Text(String::new()),
+                    Content::Image {
+                        media_type: "image/jpeg".into(),
+                        data: vec![4, 5, 6].into(),
+                    },
+                    Content::Text(String::new()),
+                    Content::Text("tail".into()),
+                    Content::Text(" ".into()),
+                    Content::Text(String::new()),
+                ],
+            )),
+        )]);
+
+        let body = build_request(request.view());
+
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"],
+            json!([
+                {"type": "text", "text": "head"},
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "AQID"},
+                },
+                {"type": "text", "text": "[truncated]"},
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": "BAUG"},
+                },
+                {"type": "text", "text": "tail"},
+                {"type": "text", "text": " "},
+            ])
+        );
+    }
+
+    #[test]
+    fn sends_empty_tool_results_as_empty_content() {
+        for output in [
+            ash_core::ToolOutput::default(),
+            test_support::output("", vec![Content::Text(String::new())]),
+        ] {
+            let request =
+                test_support::request(vec![test_support::tool_result("call", Ok(output))]);
+
+            let body = build_request(request.view());
+
+            assert_eq!(
+                body["messages"][2]["content"][0],
+                json!({
+                    "type": "tool_result",
+                    "tool_use_id": "call",
+                    "content": [],
+                    "is_error": false,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_is_error_for_empty_tool_errors() {
+        let request =
+            test_support::request(vec![test_support::tool_result("call", Err(String::new()))]);
+
+        let body = build_request(request.view());
+
+        assert_eq!(
+            body["messages"][2]["content"][0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "call",
+                "content": [],
+                "is_error": true,
+            })
+        );
     }
 
     #[test]

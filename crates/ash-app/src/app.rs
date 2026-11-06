@@ -30,8 +30,8 @@ impl App {
         let options = config.clone();
         let models = tokio::task::spawn_blocking(move || Models::load(&options))
             .await
-            .map_err(|e| AshError::Config(e.to_string()))?
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?
+            .map_err(|e| AshError::Config(e.into()))?;
         Self::open(config, models).await
     }
     /// Open the same persistent host with explicitly supplied external model capabilities.
@@ -43,7 +43,7 @@ impl App {
                 config.model.as_deref(),
                 store.preference("model".into()).await?.as_deref(),
             )
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?;
         store
             .set_preference("model".into(), selected.clone())
             .await?;
@@ -100,11 +100,10 @@ impl App {
         name: Option<String>,
     ) -> Result<Project> {
         let directory = tokio::task::spawn_blocking(move || {
-            crate::project::canonical_working_dir(directory)
-                .map_err(|e| AshError::Config(e.to_string()))
+            crate::project::canonical_working_dir(directory).map_err(|e| AshError::Config(e.into()))
         })
         .await
-        .map_err(|e| AshError::Config(e.to_string()))??;
+        .map_err(|e| AshError::Config(e.into()))??;
         let weight = directory.as_os_str().len() + name.as_ref().map_or(0, String::len);
         self.call(false, weight, |reply| Command::RegisterProject {
             directory,
@@ -179,6 +178,21 @@ impl App {
     pub async fn message(&self, id: MessageId) -> Result<Arc<Message>> {
         self.call(false, 0, |reply| Command::Message { id, reply })
             .await
+    }
+    /// Inspect all session records, or a branch's inherited path and detached inputs.
+    pub async fn debug_messages(
+        &self,
+        session_id: SessionId,
+        branch_id: Option<BranchId>,
+        before: Option<MessageId>,
+    ) -> Result<crate::DebugPage> {
+        self.call(false, 0, |reply| Command::DebugMessages {
+            session_id,
+            branch_id,
+            before,
+            reply,
+        })
+        .await
     }
     pub async fn public_message(
         &self,
@@ -293,12 +307,83 @@ impl App {
         })
         .await
     }
-    pub async fn send(
+    pub async fn inputs(
+        &self,
+        session_id: SessionId,
+        input_ids: Vec<MessageId>,
+    ) -> Result<Vec<Arc<crate::MessageView>>> {
+        if input_ids.is_empty() || input_ids.len() > 32 {
+            return Err(AppError::Conflict.into());
+        }
+        self.call(
+            false,
+            input_ids.len() * std::mem::size_of::<MessageId>(),
+            |reply| Command::Inputs {
+                session_id,
+                input_ids,
+                reply,
+            },
+        )
+        .await
+    }
+    /// Queue an independent task, starting it when the Agent is idle.
+    pub async fn followup(
         &self,
         branch_id: BranchId,
         message_id: MessageId,
         input: Input,
         in_reply_to: Option<MessageId>,
+    ) -> Result<()> {
+        self.submit(
+            branch_id,
+            message_id,
+            input,
+            in_reply_to,
+            ash_core::InputMode::Followup,
+        )
+        .await
+    }
+    /// Supply input at the next model request, or start an idle Agent.
+    pub async fn steer(
+        &self,
+        branch_id: BranchId,
+        message_id: MessageId,
+        input: Input,
+        in_reply_to: Option<MessageId>,
+    ) -> Result<()> {
+        self.submit(
+            branch_id,
+            message_id,
+            input,
+            in_reply_to,
+            ash_core::InputMode::Steer,
+        )
+        .await
+    }
+    /// Supply background information without starting an idle Agent.
+    pub async fn inject(
+        &self,
+        branch_id: BranchId,
+        message_id: MessageId,
+        input: Input,
+        in_reply_to: Option<MessageId>,
+    ) -> Result<()> {
+        self.submit(
+            branch_id,
+            message_id,
+            input,
+            in_reply_to,
+            ash_core::InputMode::Inject,
+        )
+        .await
+    }
+    async fn submit(
+        &self,
+        branch_id: BranchId,
+        message_id: MessageId,
+        input: Input,
+        in_reply_to: Option<MessageId>,
+        mode: ash_core::InputMode,
     ) -> Result<()> {
         let bytes = input.byte_len();
         input.validate()?;
@@ -307,6 +392,22 @@ impl App {
             message_id,
             input,
             in_reply_to,
+            mode,
+            reply,
+        })
+        .await
+    }
+    /// Apply a queued user task to this specific execution without resubmitting it.
+    pub async fn promote_input(
+        &self,
+        branch_id: BranchId,
+        message_id: MessageId,
+        execution_id: MessageId,
+    ) -> Result<()> {
+        self.call(false, 0, |reply| Command::PromoteInput {
+            branch_id,
+            message_id,
+            execution_id,
             reply,
         })
         .await
@@ -457,16 +558,14 @@ impl App {
         })
         .await
     }
-    pub async fn set_mark(
+    pub async fn set_archived(
         &self,
         session_id: SessionId,
-        mark: String,
         value: bool,
         expected_revision: u64,
     ) -> Result<()> {
-        self.call(false, mark.len(), |reply| Command::SetMark {
+        self.call(false, 0, |reply| Command::SetArchived {
             session_id,
-            mark,
             value,
             expected_revision,
             reply,
@@ -481,7 +580,7 @@ impl App {
     }
     pub(crate) async fn replace_models(&self, config: crate::ModelConfiguration) -> Result<()> {
         let weight = serde_json::to_vec(&config)
-            .map_err(|error| AshError::Config(error.to_string()))?
+            .map_err(|error| AshError::Config(error.into()))?
             .len();
         self.call(false, weight, |reply| Command::SaveModels { config, reply })
             .await
@@ -564,7 +663,7 @@ impl App {
             } else {
                 Err(AppError::StorageUnavailable.into())
             };
-            let joined = handle.await.map_err(|e| AshError::Storage(e.to_string()))?;
+            let joined = handle.await.map_err(|e| AshError::Storage(e.into()))?;
             joined?;
             response??;
         }
@@ -597,4 +696,76 @@ pub(crate) async fn request<T>(
         })
         .map_err(|_| AppError::Overloaded)?;
     result.await.map_err(|_| AppError::StorageUnavailable)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_extension_saves_share_and_release_the_command_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models::from_config(
+            serde_json::from_value(serde_json::json!({
+                "providers": {"fixture": {"api_key": "fixture", "models": {
+                    "model": {"protocol": "openai", "context_window": 200000}
+                }}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app = App::open(
+            AppConfig {
+                data_dir: dir.path().into(),
+                ..Default::default()
+            },
+            Arc::new(models),
+        )
+        .await
+        .unwrap();
+        app.save_extension_configuration(crate::ExtensionConfiguration::default())
+            .await
+            .unwrap();
+        let path = dir.path().join("extensions.json");
+        let saved = std::fs::read(&path).unwrap();
+        // Exercise the real shared budget with small fixtures instead of multi-megabyte files.
+        app.bytes
+            .forget_permits(app.bytes.available_permits() - 1024);
+        let first = crate::ExtensionConfiguration {
+            disabled_skills: ["a".repeat(600)].into(),
+            ..Default::default()
+        };
+        let second = crate::ExtensionConfiguration {
+            disabled_skills: ["b".repeat(600)].into(),
+            ..Default::default()
+        };
+        let first_weight = serde_json::to_vec(&first).unwrap().len();
+        let second_weight = serde_json::to_vec(&second).unwrap().len();
+        let budget = app.bytes.available_permits();
+        assert!(first_weight < budget && second_weight < budget);
+        assert!(first_weight + second_weight > budget);
+
+        let first = app.save_extension_configuration(first);
+        tokio::pin!(first);
+        // Poll without yielding: on this executor Runtime cannot consume the queued save yet.
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert_eq!(app.bytes.available_permits(), budget - first_weight);
+        assert!(matches!(
+            app.save_extension_configuration(second.clone()).await,
+            Err(AshError::App(AppError::Overloaded))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        first.await.unwrap();
+        assert_eq!(app.bytes.available_permits(), budget);
+        app.save_extension_configuration(second.clone())
+            .await
+            .unwrap();
+        assert_eq!(app.bytes.available_permits(), budget);
+        assert_eq!(
+            app.extension_configuration().await.unwrap().disabled_skills,
+            second.disabled_skills
+        );
+        app.shutdown().await.unwrap();
+    }
 }

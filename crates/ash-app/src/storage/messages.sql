@@ -24,10 +24,10 @@ CREATE TABLE messages (
     role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
     kind TEXT NOT NULL CHECK(kind IN ('normal','compaction')),
     reply_to TEXT,
-    source TEXT,
     input_origin TEXT CHECK(input_origin IS NULL OR json_valid(input_origin)),
     queue_order INTEGER CHECK(queue_order>0),
-    input_mode TEXT NOT NULL DEFAULT 'active' CHECK(input_mode IN ('active','passive')),
+    input_mode TEXT NOT NULL DEFAULT 'followup' CHECK(input_mode IN ('followup','steer','inject')),
+    steer_by TEXT,
     delivery_kind TEXT CHECK(delivery_kind IN ('queued','claimed','consumed','withdrawn')),
     delivery_by TEXT,
     delivery_part TEXT,
@@ -40,7 +40,6 @@ CREATE TABLE messages (
     output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens>=0),
     generation_ms INTEGER NOT NULL DEFAULT 0 CHECK(generation_ms>=0),
     created_at TEXT NOT NULL,
-    public_bytes INTEGER NOT NULL DEFAULT 1024 CHECK(public_bytes>=0),
     UNIQUE(id,session_id),
     UNIQUE(branch_id,queue_order),
     FOREIGN KEY(branch_id,session_id) REFERENCES branches(id,session_id),
@@ -65,13 +64,14 @@ CREATE TABLE messages (
         OR (execution_kind IS 'running' AND started_at IS NOT NULL AND finished_at IS NULL AND result IS NULL)
         OR (execution_kind IS 'finished' AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at>=started_at AND result IS NOT NULL))
 );
+CREATE INDEX messages_session ON messages(session_id);
+CREATE INDEX messages_branch ON messages(branch_id);
 CREATE INDEX messages_children ON messages(session_id,parent_id,id);
 CREATE INDEX messages_delivery_by ON messages(delivery_by,session_id);
+CREATE INDEX messages_steer_by ON messages(steer_by) WHERE steer_by IS NOT NULL;
 CREATE INDEX messages_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued';
-CREATE INDEX messages_active_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued' AND input_mode='active';
+CREATE INDEX messages_startable_queue ON messages(branch_id,queue_order) WHERE delivery_kind='queued' AND input_mode IN ('followup','steer');
 CREATE UNIQUE INDEX messages_active ON messages(session_id) WHERE execution_kind='running';
-CREATE INDEX messages_source ON messages(json_extract(source,'$.message_id'),branch_id,queue_order)
-    WHERE source IS NOT NULL;
 CREATE TABLE message_parts (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -123,7 +123,7 @@ END;
 CREATE TRIGGER message_identity_update BEFORE UPDATE ON messages BEGIN
     SELECT CASE WHEN NEW.id!=OLD.id OR NEW.session_id!=OLD.session_id OR NEW.branch_id!=OLD.branch_id
         OR NEW.role!=OLD.role OR NEW.kind!=OLD.kind OR NEW.created_at!=OLD.created_at
-        OR NEW.input_origin IS NOT OLD.input_origin OR NEW.input_mode IS NOT OLD.input_mode OR NEW.queue_order IS NOT OLD.queue_order OR NEW.reply_to IS NOT OLD.reply_to OR NEW.source IS NOT OLD.source
+        OR NEW.input_origin IS NOT OLD.input_origin OR NEW.input_mode IS NOT OLD.input_mode OR NEW.queue_order IS NOT OLD.queue_order OR NEW.reply_to IS NOT OLD.reply_to
         OR OLD.execution_kind IS 'finished'
         OR NEW.input_tokens<OLD.input_tokens OR NEW.output_tokens<OLD.output_tokens OR NEW.generation_ms<OLD.generation_ms
         THEN RAISE(ABORT,'immutable message or decreasing usage') END;

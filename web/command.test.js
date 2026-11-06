@@ -20,7 +20,7 @@ let serial = 0;
 let projectSubscription;
 let sessionSubscriptions = 0;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 10, instance_id: 'fixture-instance' };
   if (call.method === 'model/list')
     return {
       current: 'fixture/coding',
@@ -77,7 +77,10 @@ const emit = (session) => {
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');
   await waitForApp(page);
-  await page.locator('.session-row[data-session="command-session-0"][aria-current="true"]').waitFor();
+  const selectedRow = page.locator(
+    '.recent-sessions .session-row[data-session="command-session-0"][aria-current="true"]',
+  );
+  await selectedRow.waitFor();
   const subscriptions = sessionSubscriptions;
   await page.locator('#show-commands').click();
   await search.fill('面板测试会话');
@@ -165,7 +168,7 @@ try {
   );
   const dialogTop = (await page.locator('#settings-dialog').boundingBox()).y;
   await page.locator('#close-settings').click();
-  await page.locator('.session-row[data-session="command-session-0"]').click({ button: 'right' });
+  await selectedRow.click({ button: 'right' });
   await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
   const rename = page.locator('#rename-session-dialog');
   await rename.waitFor();

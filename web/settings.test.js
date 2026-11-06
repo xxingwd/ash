@@ -154,8 +154,26 @@ try {
     true,
     'Editing identity preserves focus',
   );
-  await model.getByRole('textbox', { name: '模型显示名称', exact: true }).fill('编码模型');
-  await chooseOption(model.locator('button[aria-label="模型协议"]'), 'OpenAI Responses');
+  const displayName = model.getByRole('textbox', { name: '模型显示名称', exact: true });
+  await displayName.fill('编码模型');
+  const endpoint = model.getByRole('textbox', { name: '模型请求地址', exact: true });
+  const customEndpoint = 'https://gateway.example/custom/responses?version=1';
+  await endpoint.fill(customEndpoint);
+  const protocol = model.locator('button[aria-label="模型协议"]');
+  await displayName.focus();
+  await page.keyboard.press('Tab');
+  assert.equal(
+    await protocol.evaluate((node) => node === document.activeElement),
+    true,
+    'The protocol follows the display name in keyboard order',
+  );
+  await page.keyboard.press('Tab');
+  assert.equal(
+    await endpoint.evaluate((node) => node === document.activeElement),
+    true,
+    'The request endpoint follows the protocol in keyboard order',
+  );
+  await chooseOption(protocol, 'OpenAI Responses');
   const contextWindow = model.getByRole('spinbutton', { name: '模型上下文窗口', exact: true });
   await contextWindow.fill('32000');
   assert.equal(await contextWindow.inputValue(), '32000', 'Tokens are not locale-formatted');
@@ -187,6 +205,15 @@ try {
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.locator('.models-settings [role=alert]').waitFor();
   await options.fill('{"reasoning":{"effort":"high"}}');
+  await endpoint.fill('not-a-url');
+  await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
+  await page.getByText(/invalid model endpoint/).waitFor();
+  assert.equal(
+    (await (await page.request.get(`${url}/api/settings/models`)).json()).gateway,
+    undefined,
+    'An invalid endpoint does not replace the saved model configuration',
+  );
+  await endpoint.fill(customEndpoint);
   await id.fill('renamed-model');
   await gateway.getByRole('button', { name: '添加模型', exact: true }).click();
   const second = gateway.locator('.model-editor').nth(1);
@@ -213,17 +240,35 @@ try {
   );
   assert.equal(await key.inputValue(), 'gateway-secret');
   await page.route('**/api/settings/models/discover', (route) =>
-    route.fulfill({ json: [{ id: 'remote-model' }] }),
+    route.fulfill({
+      json: [{ id: 'remote-model' }, ...Array.from({ length: 24 }, (_, i) => ({ id: `remote-${i}` }))],
+    }),
   );
   await gateway.getByRole('button', { name: '拉取模型', exact: true }).click();
   await chooseOption(gateway.locator('button[aria-label="拉取协议"]'), 'OpenAI Responses');
   await gateway.getByRole('button', { name: '拉取模型', exact: true }).click();
-  await gateway.locator('.remote-model-list').getByRole('button', { name: '添加', exact: true }).click();
+  const remoteList = gateway.locator('.remote-model-list');
+  await remoteList.getByRole('button', { name: '添加', exact: true }).last().waitFor();
+  const beforeScroll = await remoteList.evaluate((node) => ({
+    width: node.clientWidth,
+    height: node.clientHeight,
+    contentHeight: node.scrollHeight,
+    scrollbar: getComputedStyle(node).scrollbarWidth,
+  }));
+  assert.ok(beforeScroll.contentHeight > beforeScroll.height && beforeScroll.height <= 240);
+  assert.equal(beforeScroll.scrollbar, 'none');
+  await remoteList.focus();
+  await page.keyboard.press('PageDown');
+  await page.waitForFunction(() => document.querySelector('.remote-model-list').scrollTop > 0);
+  assert.equal(await remoteList.evaluate((node) => node.clientWidth), beforeScroll.width);
+  assert.equal(await remoteList.locator('..').locator('.scroll-track').isVisible(), true);
+  await remoteList.getByRole('button', { name: '添加', exact: true }).first().click();
   assert.match(await trigger.textContent(), /3 个模型/);
   await page.getByRole('tab', { name: '快捷键', exact: true }).click();
   assert.equal(await page.locator('.settings-panels').evaluate((node) => node.scrollTop), 0);
   await page.getByRole('tab', { name: '模型管理', exact: true }).click();
   assert.equal(await options.inputValue(), '{"reasoning":{"effort":"high"}}');
+  assert.equal(await endpoint.inputValue(), customEndpoint, 'Changing settings tabs preserves the endpoint');
   const peer = await page.context().newPage();
   await peer.goto(url);
   await waitForApp(peer);
@@ -236,6 +281,8 @@ try {
   assert.equal(saved.gateway.models['renamed-model'].context_window, 32000);
   assert.equal(saved.gateway.models['manual-model'].context_window, null);
   assert.equal(saved.gateway.models['renamed-model'].protocol, 'openai-responses');
+  assert.equal(saved.gateway.models['renamed-model'].endpoint, customEndpoint);
+  assert.equal(saved.gateway.models['manual-model'].endpoint ?? null, null);
   assert.deepEqual(saved.gateway.models['renamed-model'].options, { reasoning: { effort: 'high' } });
   assert.equal(saved.gateway.models['renamed-model'].name, '编码模型');
   assert.equal(saved.gateway.models['original-model'], undefined);
@@ -252,6 +299,7 @@ try {
   await page.getByText('模型配置已保存并生效。', { exact: true }).waitFor();
   const renamed = await (await page.request.get(`${url}/api/settings/models`)).json();
   assert.equal(renamed.gateway.models['renamed-model'], undefined);
+  assert.equal(renamed.gateway.models['edited-model'].endpoint, customEndpoint);
   assert.equal(
     renamed.gateway.models['edited-model'].name,
     '编码模型更新',
@@ -300,7 +348,9 @@ try {
   assert.ok(await serverDraft.evaluate((node) => node.isConnected && node.value === '["-y","example-mcp"]'));
   await server.locator('.settings-item-trigger').click();
   assert.equal(
-    await serverDraft.evaluate((node) => node === document.querySelector('[aria-label="MCP 参数"]')),
+    await server
+      .getByRole('textbox', { name: 'MCP 参数', exact: true })
+      .evaluate((node, original) => node === original, serverDraft),
     true,
   );
   await server.locator('.settings-item-trigger').click();

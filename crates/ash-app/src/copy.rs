@@ -1,4 +1,4 @@
-//! Identity mapping belongs to Copy only. Fork never copies a record.
+//! Copy maps identities across sessions. Ordinary Fork shares records; Edit may preserve a prefix.
 use ash_core::{
     Branch, BranchId, Delivery, Message, MessageId, MessageRef, MessageState, PartBody, PartId,
     SessionId,
@@ -8,6 +8,7 @@ pub(crate) struct CopiedHistory {
     pub branches: Vec<Branch>,
     pub messages: Vec<Message>,
     pub branch_ids: HashMap<BranchId, BranchId>,
+    pub message_ids: HashMap<MessageId, MessageId>,
 }
 pub(crate) fn history(
     source: SessionId,
@@ -61,7 +62,11 @@ pub(crate) fn history(
                 MessageState::Input {
                     delivery: Delivery::Consumed { by },
                     ..
-                } => reference(by),
+                } => {
+                    by.session_id = destination;
+                    by.message_id = message_ids[&by.message_id];
+                    by.part_id = part_ids[&by.part_id];
+                }
                 _ => {}
             }
             for p in &mut m.parts {
@@ -93,12 +98,6 @@ pub(crate) fn history(
                         *covered_through = message_ids[covered_through];
                         *covered_part = covered_part.map(|id| part_ids[&id]);
                     }
-                    PartBody::ContextBaseline { values } => {
-                        for update in values {
-                            remap_context(update, source, destination);
-                        }
-                    }
-                    PartBody::Context { update } => remap_context(update, source, destination),
                     _ => {}
                 }
             }
@@ -109,29 +108,17 @@ pub(crate) fn history(
         branches,
         messages,
         branch_ids,
-    }
-}
-
-fn remap_context(update: &mut ash_core::ContextUpdate, source: SessionId, destination: SessionId) {
-    if let ash_core::ContextUpdate::Agents { agents } = update {
-        for agent in agents {
-            if agent.session_id == source {
-                agent.session_id = destination;
-            }
-            if agent.parent_id == Some(source) {
-                agent.parent_id = Some(destination);
-            }
-        }
+        message_ids,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{AgentSummary, ContextUpdate, Part, QueueOrder};
+    use ash_core::{ContextUpdate, InstructionFile, Part, QueueOrder};
 
     #[test]
-    fn copy_remaps_agents_in_context_baseline() {
+    fn copy_preserves_context_baseline_and_historical_text() {
         let source = SessionId::new();
         let destination = SessionId::new();
         let branch_id = BranchId::new();
@@ -143,31 +130,33 @@ mod tests {
             QueueOrder(1),
             String::new(),
         );
-        message.parts.push(Part::new(PartBody::ContextBaseline {
-            values: vec![ContextUpdate::Agents {
-                agents: vec![AgentSummary {
-                    session_id: source,
-                    parent_id: Some(source),
-                    name: "agent".into(),
-                    running: false,
-                    queued: 0,
-                }],
+        let values = vec![ContextUpdate::Instructions {
+            files: vec![InstructionFile {
+                path: "/past/AGENTS.md".into(),
+                body: "historical instructions".into(),
             }],
+        }];
+        let historical = format!("Historical snapshot of {source}");
+        message.parts.push(Part::text(historical.clone()));
+        message.parts.push(Part::new(PartBody::ContextBaseline {
+            values: values.clone(),
         }));
+        let original_id = message.id;
         let copied = history(
             source,
             destination,
             vec![Branch::root(branch_id, source)],
             vec![message],
         );
-        let PartBody::ContextBaseline { values } = &copied.messages[0].parts.last().unwrap().body
-        else {
-            panic!("expected baseline");
-        };
-        let ContextUpdate::Agents { agents } = &values[0] else {
-            panic!("expected agents");
-        };
-        assert_eq!(agents[0].session_id, destination);
-        assert_eq!(agents[0].parent_id, Some(destination));
+        assert_eq!(copied.message_ids[&original_id], copied.messages[0].id);
+        assert_ne!(copied.messages[0].id, original_id);
+        assert_eq!(
+            copied.messages[0].parts[1].body,
+            PartBody::Text { text: historical }
+        );
+        assert_eq!(
+            copied.messages[0].parts.last().unwrap().body,
+            PartBody::ContextBaseline { values }
+        );
     }
 }

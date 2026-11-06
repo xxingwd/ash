@@ -2,7 +2,7 @@ import { createWorkspace } from './panels';
 import { createStore } from 'solid-js/store';
 import { batch, createSignal } from 'solid-js';
 import { persistSubmission, readPreference, writePreference } from './preferences';
-import type { Input, Project } from './protocol';
+import type { Input, InputMode, Project } from './protocol';
 
 type ComposerAttachment =
   { kind: 'image'; media_type: string; data: string } | { kind: 'file'; name: string; text: string };
@@ -88,7 +88,14 @@ function createSessionView(project: Project, sessionId: string | null) {
     },
     composer,
     setComposer,
-    uncertain: null as { id: string; session: string; branch: string; text: string; input: Input } | null,
+    uncertain: null as {
+      id: string;
+      session: string;
+      branch: string;
+      text: string;
+      input: Input;
+      mode: InputMode;
+    } | null,
     pendingCopy: null as CopyRequest | null,
     pendingBranch: null as BranchRequest | null,
     inflight: { send: null, model: null, action: null } as InFlight,
@@ -173,8 +180,6 @@ export function completeSession(view: SessionView, id: string) {
     sessionViews.set(id, view);
     projectViews.delete(view.projectId);
     writePreference(`ash.input.${projectKey}`, null);
-    for (const legacyKey of [`ash.draft.${view.projectId}`, `ash.draft.${id}`])
-      writePreference(legacyKey, null);
     writePreference(`ash.create.${view.projectId}`, null);
   });
 }
@@ -182,28 +187,19 @@ export function completeSession(view: SessionView, id: string) {
 function restoreInput(view: SessionView) {
   try {
     const currentKey = `ash.input.${view.key}`;
-    const legacyKeys = [`ash.draft.${view.sessionId ?? view.projectId}`];
-    // A pending creation draft belongs to the project view, not to every session
-    // in that project. Otherwise visiting another session can display its input.
-    if (view.sessionId === null) {
-      const pending = pendingCreation(view.projectId);
-      if (pending) legacyKeys.push(`ash.draft.${pending.session_id}`);
-    }
-    const saved =
-      readPreference(currentKey) ?? legacyKeys.map(readPreference).find((value) => value !== null);
+    const saved = readPreference(currentKey);
     const input = JSON.parse(saved || 'null');
     if (input) {
       view.setComposer({ message: input.text || '', attachments: input.attachments || [] });
-      // Do not delete the legacy copy unless the replacement was saved.
-      if (readPreference(currentKey) === null) persistSubmission(currentKey, input);
-      for (const key of legacyKeys) writePreference(key, null);
     }
   } catch {
     /* Ignore unreadable local input. */
   }
   if (view.sessionId === null) return;
   try {
-    view.uncertain = JSON.parse(readPreference(`ash.uncertain.${view.sessionId}`) || 'null');
+    const uncertain = JSON.parse(readPreference(`ash.uncertain.${view.sessionId}`) || 'null');
+    // Pre-v10 submissions used Steer semantics. Normalize once at the persistence boundary.
+    view.uncertain = uncertain ? { ...uncertain, mode: uncertain.mode ?? 'steer' } : null;
     view.pendingCopy = JSON.parse(readPreference(`ash.copy.${view.sessionId}`) || 'null');
     view.pendingBranch = JSON.parse(readPreference(`ash.branch.${view.sessionId}`) || 'null');
     if (view.uncertain && !view.composer.message && !view.composer.attachments.length)

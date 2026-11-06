@@ -126,17 +126,17 @@ function SentMessages(props: { ids: readonly string[]; observed: string; open: (
   createEffect(() => {
     props.ids;
     if (!list) return;
-    const height = [...list.children]
+    const height = [...list.querySelectorAll('.agent-message')]
       .slice(0, 3)
       .reduce((sum, item) => sum + (item instanceof HTMLElement ? item.offsetHeight : 0), 0);
     if (height) list.style.maxHeight = `${height}px`;
   });
   return (
-    <div class="agent-sent-messages" ref={list}>
+    <ScrollArea class="agent-sent-messages" ref={list}>
       <For each={props.ids}>
         {(id) => <CollaborationMessage id={id} observed={props.observed} open={props.open} />}
       </For>
-    </div>
+    </ScrollArea>
   );
 }
 
@@ -409,7 +409,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
           </section>
         </Show>
         <Show when={earlier()}>
-          <Button class="secondary-button" disabled={loadingMessages()} onClick={loadMessages}>
+          <Button class="text-button" disabled={loadingMessages()} onClick={loadMessages}>
             {loadingMessages() ? '读取中…' : '更早的协作消息'}
           </Button>
         </Show>

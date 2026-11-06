@@ -24,8 +24,8 @@ describe('panel instances', () => {
     await Promise.resolve();
     expect(workspace.active()).toBe(id);
     workspace.close('files');
-    expect(workspace.panels()).toHaveLength(4);
-    expect(workspace.panels().filter((panel) => panel.fixed)).toHaveLength(3);
+    expect(workspace.panels()).toHaveLength(5);
+    expect(workspace.panels().filter((panel) => panel.fixed)).toHaveLength(4);
     expect(workspace.find(id)?.spec).toEqual({
       kind: 'explorer',
       directory: '/project',
@@ -36,7 +36,7 @@ describe('panel instances', () => {
   it('reuses relative and absolute file links and updates the requested line', () => {
     const id = inspect(workspace, file('a.md', 2))!;
     expect(inspect(workspace, file('/project/a.md', 42))).toBe(id);
-    expect(workspace.panels()).toHaveLength(4);
+    expect(workspace.panels()).toHaveLength(5);
     expect(workspace.find(id)?.spec).toMatchObject({ line: 42 });
   });
   it('binds independent agent instances to explicit session ids', () => {
@@ -79,30 +79,30 @@ describe('panel instances', () => {
     await Promise.resolve();
     workspace.close(id);
     expect(workspace.find(id)).toBeUndefined();
-    expect(workspace.active()).toBe('git');
+    expect(workspace.active()).toBe('debug');
   });
   it('bounds retained instances without evicting fixed panels', () => {
     for (let i = 0; i < 20; i++) inspect(workspace, file(`/project/${i}.txt`));
-    expect(workspace.panels()).toHaveLength(11);
+    expect(workspace.panels()).toHaveLength(12);
     expect(
       workspace
         .panels()
-        .slice(0, 3)
+        .slice(0, 4)
         .map((panel) => panel.id),
-    ).toEqual(['info', 'files', 'git']);
+    ).toEqual(['info', 'files', 'git', 'debug']);
     expect(workspace.find(inspect(workspace, file('/project/19.txt'))!)).toBeDefined();
   });
   it('rejects unsafe and malformed web links', () => {
     inspect(workspace, { kind: 'url', url: 'https://example.invalid' });
     inspect(workspace, { kind: 'url', url: 'javascript:alert(1)' });
     inspect(workspace, { kind: 'url', url: 'invalid' });
-    expect(workspace.panels()).toHaveLength(4);
+    expect(workspace.panels()).toHaveLength(5);
   });
   it('isolates targets, active tabs and panel lifetime between sessions', async () => {
     const other = createWorkspace(() => 'other', '/other');
     const id = inspect(workspace, file())!;
     await Promise.resolve();
-    expect(other.panels()).toHaveLength(3);
+    expect(other.panels()).toHaveLength(4);
     expect(other.active()).toBe('info');
     expect(other.find('files')?.spec).toEqual({ kind: 'explorer', directory: '/other' });
     other.close(id);

@@ -8,6 +8,7 @@ import {
   type FileOptions,
 } from '@pierre/diffs';
 import { codeStyles, codeTheme, useCodeTheme } from '../code-view';
+import { assignScroll } from '../reading';
 
 export function FileViewer(props: { text: string; path: string; line?: number; position?: { top: number } }) {
   let scroll!: HTMLDivElement;
@@ -39,7 +40,7 @@ export function FileViewer(props: { text: string; path: string; line?: number; p
       if (!line) return;
       const reveal = () => {
         if (scroll.clientHeight > 0) {
-          scroll.scrollTop = Math.max(0, (viewer.getLinePosition(line)?.top ?? 0) - 44);
+          assignScroll(scroll, Math.max(0, (viewer.getLinePosition(line)?.top ?? 0) - 44));
         }
       };
       const observer = new ResizeObserver(reveal);

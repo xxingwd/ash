@@ -28,12 +28,30 @@ pub struct MessageRef {
     pub part_id: Option<PartId>,
 }
 
+/// A reference to a specific Part; unlike MessageRef, its Part identity is mandatory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartRef {
+    pub session_id: SessionId,
+    pub message_id: MessageId,
+    pub part_id: PartId,
+}
+
+impl From<PartRef> for MessageRef {
+    fn from(value: PartRef) -> Self {
+        Self {
+            session_id: value.session_id,
+            message_id: value.message_id,
+            part_id: Some(value.part_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {
     Queued,
     Claimed { by: MessageId },
-    Consumed { by: MessageRef },
+    Consumed { by: PartRef },
     Withdrawn { at: String },
 }
 
@@ -43,6 +61,8 @@ pub enum MessageResult {
     Yielded,
     Stopped(StopReason),
     Cancelled,
+    /// Materialized history from editing an earlier input; not a model invocation.
+    Preserved,
     Interrupted,
     Truncated,
     Failed(String),
@@ -114,7 +134,6 @@ impl MessageState {
 /// Public DTOs deliberately have no equivalent field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderData {
-    #[serde(default)]
     pub tools_hash: Option<String>,
     pub route: String,
     pub protocol: String,
@@ -511,7 +530,7 @@ impl Message {
                 .collect(),
             state: MessageState::Input {
                 order,
-                mode: crate::InputMode::Active,
+                mode: crate::InputMode::Followup,
                 origin: crate::InputOrigin::User,
                 delivery: Delivery::Queued,
             },
@@ -595,6 +614,13 @@ impl Message {
             part_id,
         }
     }
+    pub fn part_reference(&self, part_id: PartId) -> PartRef {
+        PartRef {
+            session_id: self.session_id,
+            message_id: self.id,
+            part_id,
+        }
+    }
     pub fn confirm(&mut self, parts: Vec<Part>, usage: Usage) -> Result<(), AshError> {
         let Some(MessageExecution::Running { usage: current, .. }) = self.state.execution_mut()
         else {
@@ -658,14 +684,11 @@ impl Message {
         *delivery = Delivery::Withdrawn { at };
         Ok(())
     }
-    pub fn consume(&mut self, by: MessageRef) -> Result<(), AshError> {
+    pub fn consume(&mut self, by: PartRef) -> Result<(), AshError> {
         let MessageState::Input { delivery, .. } = &mut self.state else {
             return Err(AppError::Conflict.into());
         };
-        if !matches!(delivery, Delivery::Queued)
-            || by.session_id != self.session_id
-            || by.part_id.is_none()
-        {
+        if !matches!(delivery, Delivery::Queued) || by.session_id != self.session_id {
             return Err(AppError::Conflict.into());
         }
         *delivery = Delivery::Consumed { by };
@@ -684,7 +707,7 @@ impl Message {
                         origin,
                         crate::InputOrigin::AgentFinished { .. }
                             | crate::InputOrigin::RequestCancelled { .. }
-                    ) || *mode == crate::InputMode::Passive)
+                    ) || *mode == crate::InputMode::Inject)
                     && (matches!(delivery, Delivery::Claimed { .. }) || self.parent_id.is_none())
                     && self.parts.iter().all(|part| {
                         matches!(part.body, PartBody::Text { .. } | PartBody::Image { .. })
@@ -708,6 +731,54 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn input_modes_round_trip_and_default_to_followup() {
+        for (mode, expected) in [
+            (crate::InputMode::Followup, "followup"),
+            (crate::InputMode::Steer, "steer"),
+            (crate::InputMode::Inject, "inject"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), json!(expected));
+            assert_eq!(
+                serde_json::from_value::<crate::InputMode>(json!(expected)).unwrap(),
+                mode
+            );
+        }
+        assert_eq!(queued().input_mode(), Some(crate::InputMode::Followup));
+    }
+
+    #[test]
+    fn preserved_result_round_trips_as_its_own_execution_outcome() {
+        let encoded = serde_json::to_value(MessageResult::Preserved).unwrap();
+        assert_eq!(encoded, json!({"kind": "preserved"}));
+        assert_eq!(
+            serde_json::from_value::<MessageResult>(encoded).unwrap(),
+            MessageResult::Preserved
+        );
+    }
+
+    #[test]
+    fn consumed_delivery_requires_a_part_without_changing_valid_json() {
+        let by = PartRef {
+            session_id: SessionId::new(),
+            message_id: MessageId::new(),
+            part_id: PartId::new(),
+        };
+        let expected = serde_json::json!({"kind":"consumed", "by": MessageRef::from(by.clone())});
+        let delivery = Delivery::Consumed { by };
+        assert_eq!(serde_json::to_value(&delivery).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<Delivery>(expected.clone()).unwrap(),
+            delivery
+        );
+        let mut missing = expected.clone();
+        missing["by"].as_object_mut().unwrap().remove("part_id");
+        assert!(serde_json::from_value::<Delivery>(missing).is_err());
+        let mut null = expected;
+        null["by"]["part_id"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Delivery>(null).is_err());
+    }
 
     #[test]
     fn live_summaries_cannot_be_confirmed_and_require_explicit_progress() {
@@ -899,10 +970,10 @@ mod tests {
                 source: running().reference(Some(PartId::new())),
             };
         }
-        let consumer = MessageRef {
+        let consumer = PartRef {
             session_id: agent.session_id,
             message_id: MessageId::new(),
-            part_id: Some(PartId::new()),
+            part_id: PartId::new(),
         };
         assert!(agent.withdraw("later".into()).is_err());
         agent.consume(consumer.clone()).unwrap();
@@ -1008,10 +1079,19 @@ mod tests {
     }
 
     #[test]
+    fn provider_data_stored_without_a_tools_hash_still_deserializes() {
+        let stored = serde_json::json!({"route":"provider/model","protocol":"anthropic","model":"api-model","data":{}});
+        let provider: ProviderData = serde_json::from_value(stored).unwrap();
+        assert_eq!(provider.tools_hash, None);
+        assert_eq!(provider.route, "provider/model");
+    }
+
+    #[test]
     fn failures_pause_the_queue_while_cancellation_and_normal_completion_do_not() {
         assert!(MessageResult::Failed("model configuration".into()).pauses_queue());
         assert!(MessageResult::Interrupted.pauses_queue());
         assert!(!MessageResult::Cancelled.pauses_queue());
+        assert!(!MessageResult::Preserved.pauses_queue());
         assert!(!MessageResult::Truncated.pauses_queue());
         assert!(!MessageResult::Stopped(StopReason::EndTurn).pauses_queue());
         assert!(!MessageResult::Yielded.pauses_queue());

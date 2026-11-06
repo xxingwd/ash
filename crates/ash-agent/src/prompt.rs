@@ -14,10 +14,10 @@ pub struct PromptContext {
 impl PromptContext {
     pub fn load(working_dir: &Path) -> Result<Self, ash_core::AshError> {
         let working_dir = std::fs::canonicalize(working_dir).map_err(|error| {
-            ash_core::AshError::Config(format!(
-                "cannot resolve working directory {}: {error}",
-                working_dir.display()
-            ))
+            ash_core::AshError::config(
+                format!("cannot resolve working directory {}", working_dir.display()),
+                error,
+            )
         })?;
         Ok(Self {
             environment: environment_context(&working_dir),
@@ -195,7 +195,7 @@ mod tests {
             .unwrap();
         let prompt = format!(
             "{}\n{}\n{}",
-            agent.prompt_with_tools(capabilities.tools()).unwrap(),
+            agent.prompt_with_tools(capabilities.model_tools()).unwrap(),
             crate::extension::test_context(&agent).await.unwrap(),
             context
                 .iter()
@@ -227,22 +227,20 @@ mod tests {
         std::fs::write(root.path().join("AGENTS.md"), "root rules").unwrap();
         std::fs::write(nested.join("AGENTS.md"), "nested rules").unwrap();
         let tool = ash_core::define_tool("example", "example", |_, ()| async { Ok("ok") }).unwrap();
-        let agent = crate::Agent::new(ash_core::ModelId::new("model"), Vec::new())
-            .configure(&crate::AgentConfig::new(
-                ash_core::ModelId::new("model"),
-                Some(
-                    crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules")
-                        .unwrap(),
-                ),
-                Some("explicit rules".into()),
-            ))
-            .unwrap()
-            .with_prompt_context(PromptContext::load(&nested).unwrap())
-            .with_extensions(vec![std::sync::Arc::new(crate::Instructions::new(Some(
-                root.path().join("global"),
-            )))])
-            .installing_tools([ash_core::with_tool_instructions(tool, "tool rules")])
-            .unwrap();
+        let agent = crate::Agent::new(
+            ash_core::ModelId::new("model"),
+            vec![ash_core::with_tool_instructions(tool, "tool rules")],
+        )
+        .configure(&crate::AgentConfig::new(
+            ash_core::ModelId::new("model"),
+            Some(crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules").unwrap()),
+            Some("explicit rules".into()),
+        ))
+        .unwrap()
+        .with_prompt_context(PromptContext::load(&nested).unwrap())
+        .with_extensions(vec![std::sync::Arc::new(crate::Instructions::new(Some(
+            root.path().join("global"),
+        )))]);
         let prompt = format!(
             "{}\n{}",
             agent.system_prompt().unwrap(),

@@ -80,7 +80,7 @@ async fn main() -> anyhow::Result<()> {
         serde_json::json!({ "session_id": session.to_string(), "message_id": entry.to_string() })
     )?;
     output.flush()?;
-    app.send(
+    app.followup(
         app.session(session).await?.session.selected_branch_id,
         entry,
         "fault".into(),

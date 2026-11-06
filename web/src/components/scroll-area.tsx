@@ -1,4 +1,5 @@
 import { createSignal, onCleanup, onMount, splitProps, type JSX } from 'solid-js';
+import { assignScroll, isPlacedScroll, placedScroll } from '../reading';
 
 /** A native scrollport with a draggable vertical thumb that takes no layout space. */
 export function ScrollArea(
@@ -17,8 +18,9 @@ export function ScrollArea(
     'position',
   ]);
   let viewport!: HTMLDivElement;
-  let track!: HTMLDivElement;
+  let track!: HTMLSpanElement;
   const [metrics, setMetrics] = createSignal({ height: 0, top: 0, overflow: false });
+  const [geometry, setGeometry] = createSignal({ width: 0, height: 0, top: 0, right: 0, gap: 0 });
   const [active, setActive] = createSignal(false);
   const [dragging, setDragging] = createSignal(false);
   let drag: { pointer: number; y: number; pendingY?: number } | undefined;
@@ -26,6 +28,16 @@ export function ScrollArea(
   let frame = 0;
   const measure = () => {
     const height = viewport.clientHeight;
+    const style = getComputedStyle(viewport);
+    const left = parseFloat(style.paddingLeft) || 0;
+    const right = parseFloat(style.paddingRight) || 0;
+    setGeometry({
+      width: viewport.clientWidth - left - right,
+      height,
+      top: parseFloat(style.paddingTop) || 0,
+      right,
+      gap: style.display === 'flex' && style.flexDirection === 'column' ? parseFloat(style.rowGap) || 0 : 0,
+    });
     const contentHeight = viewport.scrollHeight;
     const range = contentHeight - height;
     const thumb = Math.min(height, Math.max(28, (height * height) / Math.max(contentHeight, 1)));
@@ -62,12 +74,18 @@ export function ScrollArea(
   const scroll = () => {
     if (local.position) local.position.top = viewport.scrollTop;
     schedule();
+    if (isPlacedScroll(viewport)) {
+      queueMicrotask(() => placedScroll(viewport));
+      clearTimeout(timer);
+      setActive(false);
+      return;
+    }
     setActive(true);
     clearTimeout(timer);
     timer = setTimeout(() => setActive(false), 900);
   };
   onMount(() => {
-    if (local.position) viewport.scrollTop = local.position.top;
+    if (local.position) assignScroll(viewport, local.position.top);
     const resize = new ResizeObserver(() => {
       schedule();
       local.onSizeChange?.();
@@ -86,27 +104,12 @@ export function ScrollArea(
     });
     mutations.observe(viewport, { childList: true, subtree: true, characterData: true });
     observeContent();
-    viewport.addEventListener('scroll', scroll, { passive: true });
-    // The overlay is a sibling of the native scrollport, so its wheel events
-    // cannot scroll the viewport through the browser's default action.
-    const wheel = (event: WheelEvent) => {
-      if (event.ctrlKey || !event.deltaY) return;
-      const unit =
-        event.deltaMode === 1
-          ? parseFloat(getComputedStyle(viewport).lineHeight) || 16
-          : event.deltaMode === 2
-            ? viewport.clientHeight
-            : 1;
-      const before = viewport.scrollTop;
-      viewport.scrollTop += event.deltaY * unit;
-      if (viewport.scrollTop !== before) event.preventDefault();
-    };
-    track.addEventListener('wheel', wheel, { passive: false });
+    viewport.addEventListener('scroll', scroll, { passive: true, capture: true });
+    if (local.position) queueMicrotask(() => placedScroll(viewport));
     onCleanup(() => {
       resize.disconnect();
       mutations.disconnect();
-      viewport.removeEventListener('scroll', scroll);
-      track.removeEventListener('wheel', wheel);
+      viewport.removeEventListener('scroll', scroll, true);
       clearTimeout(timer);
       cancelAnimationFrame(frame);
     });
@@ -121,45 +124,60 @@ export function ScrollArea(
           if (typeof local.ref === 'function') local.ref(element);
         }}
       >
+        {/* Being inside the scrollport lets wheel input on the thumb stay native.
+            The zero-height sticky anchor leaves the content width and height unchanged. */}
+        <span
+          class="scroll-overlay"
+          style={{
+            width: `${geometry().width}px`,
+            'margin-bottom': geometry().gap ? `${-geometry().gap}px` : undefined,
+          }}
+        >
+          <span
+            class="scroll-track"
+            style={{
+              top: `${-geometry().top}px`,
+              right: `${-geometry().right}px`,
+              height: `${geometry().height}px`,
+            }}
+            ref={track}
+            hidden={!metrics().overflow}
+            aria-hidden="true"
+            onPointerDown={(event) => {
+              if (event.button !== 0 || drag) return;
+              event.preventDefault();
+              measure();
+              local.onScrollDragChange?.(true);
+              const travel = viewport.clientHeight - metrics().height;
+              if (event.target === track && travel > 0) {
+                const y = event.clientY - track.getBoundingClientRect().top - metrics().height / 2;
+                viewport.scrollTop = (y / travel) * (viewport.scrollHeight - viewport.clientHeight);
+                measure();
+              }
+              drag = { pointer: event.pointerId, y: event.clientY };
+              setDragging(true);
+              track.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!drag || drag.pointer !== event.pointerId) return;
+              drag.pendingY = event.clientY;
+              schedule();
+            }}
+            onLostPointerCapture={finishDrag}
+            onPointerCancel={finishDrag}
+            onPointerUp={(event) => {
+              if (drag?.pointer !== event.pointerId) return;
+              finishDrag();
+              if (track.hasPointerCapture(event.pointerId)) track.releasePointerCapture(event.pointerId);
+            }}
+          >
+            <span
+              class="scroll-thumb"
+              style={{ height: `${metrics().height}px`, transform: `translateY(${metrics().top}px)` }}
+            />
+          </span>
+        </span>
         {local.children}
-      </div>
-      <div
-        class="scroll-track"
-        ref={track}
-        hidden={!metrics().overflow}
-        aria-hidden="true"
-        onPointerDown={(event) => {
-          if (event.button !== 0 || drag) return;
-          event.preventDefault();
-          measure();
-          local.onScrollDragChange?.(true);
-          const travel = viewport.clientHeight - metrics().height;
-          if (event.target === track && travel > 0) {
-            const y = event.clientY - track.getBoundingClientRect().top - metrics().height / 2;
-            viewport.scrollTop = (y / travel) * (viewport.scrollHeight - viewport.clientHeight);
-            measure();
-          }
-          drag = { pointer: event.pointerId, y: event.clientY };
-          setDragging(true);
-          track.setPointerCapture(event.pointerId);
-        }}
-        onPointerMove={(event) => {
-          if (!drag || drag.pointer !== event.pointerId) return;
-          drag.pendingY = event.clientY;
-          schedule();
-        }}
-        onLostPointerCapture={finishDrag}
-        onPointerCancel={finishDrag}
-        onPointerUp={(event) => {
-          if (drag?.pointer !== event.pointerId) return;
-          finishDrag();
-          if (track.hasPointerCapture(event.pointerId)) track.releasePointerCapture(event.pointerId);
-        }}
-      >
-        <div
-          class="scroll-thumb"
-          style={{ height: `${metrics().height}px`, transform: `translateY(${metrics().top}px)` }}
-        />
       </div>
     </div>
   );

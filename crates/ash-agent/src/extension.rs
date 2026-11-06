@@ -20,9 +20,7 @@ pub(crate) fn validate_catalogs(context: &EffectiveContext) -> Result<(), AshErr
         .filter(|update| {
             matches!(
                 update,
-                ContextUpdate::SkillCatalog { .. }
-                    | ContextUpdate::McpCatalog { .. }
-                    | ContextUpdate::Agents { .. }
+                ContextUpdate::SkillCatalog { .. } | ContextUpdate::McpCatalog { .. }
             )
         })
         .fold(0usize, |bytes, update| {
@@ -30,8 +28,8 @@ pub(crate) fn validate_catalogs(context: &EffectiveContext) -> Result<(), AshErr
         });
     if bytes > MAX_CATALOG_BYTES {
         return Err(AshError::Config(format!(
-            "context catalogs exceed the 64 KiB limit ({bytes} bytes); reduce enabled skills, MCP servers or Agent names"
-        )));
+            "context catalogs exceed the 64 KiB limit ({bytes} bytes); reduce enabled skills or MCP servers"
+        ).into()));
     }
     Ok(())
 }
@@ -169,7 +167,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(AshError::Config(error)) if error == "conflicting context contribution")
+            matches!(result, Err(AshError::Config(error)) if error.to_string() == "conflicting context contribution")
         );
     }
 
@@ -259,7 +257,7 @@ mod tests {
             }],
         };
         assert!(
-            matches!(validate_catalogs(&EffectiveContext::from_iter([&catalog])), Err(AshError::Config(error)) if error.contains("64 KiB"))
+            matches!(validate_catalogs(&EffectiveContext::from_iter([&catalog])), Err(AshError::Config(error)) if error.to_string().contains("64 KiB"))
         );
     }
 }

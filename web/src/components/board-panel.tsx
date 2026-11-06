@@ -2,8 +2,7 @@ import { Tabs } from '@kobalte/core/tabs';
 import { createEffect, createMemo, on, Show } from 'solid-js';
 import { actions } from '../actions';
 import { revealRight } from '../layout';
-import { boardPreview, facts, header, projectRegistry } from '../store';
-import { findSessionView } from '../session-view';
+import { boardPreview, facts, header, previewView, projectRegistry } from '../store';
 import { WorkspaceContext } from '../workspace-context';
 import { WorkspaceTabs, WorkspaceContents } from './workspace-panel';
 import { WorkspaceHeaderMenu } from './workspace-menu';
@@ -18,11 +17,12 @@ export function BoardPanel() {
     const state = boardPreview();
     if (state.kind === 'closed') return { kind: 'closed' as const };
     if (state.kind === 'missing') return { kind: 'missing' as const };
-    const session = facts.sessions.get(state.id);
-    if (!session) return { kind: 'loading' as const };
-    const project = projectRegistry.get(session.project_id);
-    if (!project || session.archived || project.archived) return { kind: 'missing' as const };
-    const view = findSessionView(session.id);
+    const view = previewView();
+    const session = state.kind === 'session' ? facts.sessions.get(state.id) : null;
+    if (state.kind === 'session' && !session && !view) return { kind: 'loading' as const };
+    const projectId = state.kind === 'project' ? state.id : (view?.projectId ?? session?.project_id);
+    const project = projectId ? projectRegistry.get(projectId) : null;
+    if (!project || project.archived || session?.archived) return { kind: 'missing' as const };
     return view ? { kind: 'open' as const, view } : { kind: 'loading' as const };
   });
   const view = () => {

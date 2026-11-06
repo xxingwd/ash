@@ -4,6 +4,44 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+#[derive(Clone, Serialize, TS)]
+pub struct DebugMessage {
+    pub id: String,
+    pub session_id: String,
+    pub branch_id: String,
+    pub parent_id: Option<String>,
+    pub state: MessageState,
+    pub reply_to: Option<MessageRef>,
+    pub created_at: String,
+    pub preview: String,
+}
+#[derive(Clone, Serialize, TS)]
+pub struct DebugPage {
+    pub messages: Vec<DebugMessage>,
+    pub before: Option<String>,
+}
+impl From<ash_app::DebugPage> for DebugPage {
+    fn from(page: ash_app::DebugPage) -> Self {
+        Self {
+            messages: page
+                .messages
+                .into_iter()
+                .map(|message| DebugMessage {
+                    id: message.id.to_string(),
+                    session_id: message.session_id.to_string(),
+                    branch_id: message.branch_id.to_string(),
+                    parent_id: message.parent_id.map(|id| id.to_string()),
+                    state: (&message.state).into(),
+                    reply_to: message.reply_to.as_ref().map(Into::into),
+                    created_at: message.created_at,
+                    preview: message.preview,
+                })
+                .collect(),
+            before: page.before.map(|id| id.to_string()),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Content {
@@ -44,7 +82,7 @@ impl TryFrom<Input> for core::Input {
                     Content::Image { media_type, data } => {
                         let data = base64::engine::general_purpose::STANDARD
                             .decode(data)
-                            .map_err(|e| core::AshError::Config(e.to_string()))?;
+                            .map_err(|e| core::AshError::Config(e.into()))?;
                         Ok(core::Content::Image {
                             media_type,
                             data: data.into(),
@@ -79,6 +117,7 @@ pub enum MessageResult {
     Yielded,
     Stopped { reason: String },
     Cancelled,
+    Preserved,
     Interrupted,
     Truncated,
     Failed { error: String },
@@ -95,6 +134,7 @@ impl From<&core::MessageResult> for MessageResult {
                 },
             },
             core::MessageResult::Cancelled => Self::Cancelled,
+            core::MessageResult::Preserved => Self::Preserved,
             core::MessageResult::Interrupted => Self::Interrupted,
             core::MessageResult::Truncated => Self::Truncated,
             core::MessageResult::Failed(error) => Self::Failed {
@@ -159,12 +199,12 @@ impl TryFrom<Scope> for ash_app::Scope {
             Scope::Project { project_id } => Self::Project {
                 project_id: project_id
                     .parse()
-                    .map_err(|e| core::AshError::Config(format!("invalid project id: {e}")))?,
+                    .map_err(|e| core::AshError::config("invalid project id", e))?,
             },
             Scope::Session { session_id } => Self::Session {
                 session_id: session_id
                     .parse()
-                    .map_err(|e| core::AshError::Config(format!("invalid session id: {e}")))?,
+                    .map_err(|e| core::AshError::config("invalid session id", e))?,
             },
         })
     }
@@ -261,6 +301,7 @@ pub struct Session {
     pub created_at: String,
     pub updated_at: String,
     pub active_message_id: Option<String>,
+    pub active_started_at: Option<String>,
     pub last_result: Option<MessageResult>,
     pub queued: usize,
     pub dispatch_enabled: bool,
@@ -289,6 +330,7 @@ impl From<&ash_app::SessionView> for Session {
             created_at: s.created_at.clone(),
             updated_at: s.updated_at.clone(),
             active_message_id: v.active_message_id.map(|id| id.to_string()),
+            active_started_at: v.active_started_at.clone(),
             last_result: v.last_result.as_ref().map(Into::into),
             queued: v.queued,
             dispatch_enabled: v.dispatch_enabled,
@@ -331,11 +373,26 @@ impl From<&core::MessageRef> for MessageRef {
     }
 }
 #[derive(Clone, Serialize, TS)]
+pub struct PartRef {
+    pub session_id: String,
+    pub message_id: String,
+    pub part_id: String,
+}
+impl From<&core::PartRef> for PartRef {
+    fn from(r: &core::PartRef) -> Self {
+        Self {
+            session_id: r.session_id.to_string(),
+            message_id: r.message_id.to_string(),
+            part_id: r.part_id.to_string(),
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Delivery {
     Queued,
     Claimed { by: String },
-    Consumed { by: MessageRef },
+    Consumed { by: PartRef },
     Withdrawn { at: String },
 }
 impl From<&core::Delivery> for Delivery {
@@ -660,22 +717,12 @@ pub struct McpServerListing {
 }
 
 #[derive(Clone, Serialize, TS)]
-pub struct AgentSummary {
-    pub session_id: String,
-    pub parent_id: Option<String>,
-    pub name: String,
-    pub running: bool,
-    pub queued: usize,
-}
-
-#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContextUpdate {
     Instructions { files: Vec<InstructionFile> },
     SkillCatalog { entries: Vec<SkillEntry> },
     ActiveSkill { skill: Option<ActiveSkill> },
     McpCatalog { servers: Vec<McpServerListing> },
-    Agents { agents: Vec<AgentSummary> },
 }
 
 impl From<&core::InstructionFile> for InstructionFile {
@@ -728,18 +775,6 @@ impl From<&core::McpServerListing> for McpServerListing {
     }
 }
 
-impl From<&core::AgentSummary> for AgentSummary {
-    fn from(value: &core::AgentSummary) -> Self {
-        Self {
-            session_id: value.session_id.to_string(),
-            parent_id: value.parent_id.map(|id| id.to_string()),
-            name: value.name.clone(),
-            running: value.running,
-            queued: value.queued,
-        }
-    }
-}
-
 impl From<&core::ContextUpdate> for ContextUpdate {
     fn from(value: &core::ContextUpdate) -> Self {
         match value {
@@ -754,9 +789,6 @@ impl From<&core::ContextUpdate> for ContextUpdate {
             },
             core::ContextUpdate::McpCatalog { servers } => Self::McpCatalog {
                 servers: servers.iter().map(Into::into).collect(),
-            },
-            core::ContextUpdate::Agents { agents } => Self::Agents {
-                agents: agents.iter().map(Into::into).collect(),
             },
         }
     }
@@ -883,14 +915,16 @@ pub enum MessageKind {
 #[derive(Clone, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
-    Active,
-    Passive,
+    Followup,
+    Steer,
+    Inject,
 }
 impl From<core::InputMode> for InputMode {
     fn from(value: core::InputMode) -> Self {
         match value {
-            core::InputMode::Active => Self::Active,
-            core::InputMode::Passive => Self::Passive,
+            core::InputMode::Followup => Self::Followup,
+            core::InputMode::Steer => Self::Steer,
+            core::InputMode::Inject => Self::Inject,
         }
     }
 }
@@ -934,7 +968,15 @@ pub enum MessagePhase {
     Compacting,
 }
 #[derive(Clone, Serialize, TS)]
+pub struct UserReceipt {
+    pub part_id: String,
+    #[ts(type = "number")]
+    pub position: u64,
+    pub input_ids: Vec<String>,
+}
+#[derive(Clone, Serialize, TS)]
 pub struct MessageOverview {
+    pub user_receipts: Vec<UserReceipt>,
     pub outside: Vec<String>,
     #[ts(type = "number")]
     pub process_count: u64,
@@ -947,6 +989,15 @@ pub struct MessageOverview {
 impl From<&ash_app::MessageOverview> for MessageOverview {
     fn from(value: &ash_app::MessageOverview) -> Self {
         Self {
+            user_receipts: value
+                .user_receipts
+                .iter()
+                .map(|receipt| UserReceipt {
+                    part_id: receipt.part_id.to_string(),
+                    position: receipt.position,
+                    input_ids: receipt.input_ids.iter().map(ToString::to_string).collect(),
+                })
+                .collect(),
             outside: value.outside.iter().map(ToString::to_string).collect(),
             process_count: value.process_count,
             tool_count: value.tool_count,
@@ -1516,6 +1567,7 @@ pub(crate) fn typescript() -> String {
         StepPhase::decl(&config),
         Branch::decl(&config),
         MessageRef::decl(&config),
+        PartRef::decl(&config),
         Delivery::decl(&config),
         Execution::decl(&config),
         ResultContent::decl(&config),
@@ -1544,13 +1596,13 @@ pub(crate) fn typescript() -> String {
         SkillEntry::decl(&config),
         ActiveSkill::decl(&config),
         McpServerListing::decl(&config),
-        AgentSummary::decl(&config),
         ContextUpdate::decl(&config),
         PartBody::decl(&config),
         Part::decl(&config),
         Role::decl(&config),
         MessageKind::decl(&config),
         Message::decl(&config),
+        UserReceipt::decl(&config),
         MessageOverview::decl(&config),
         MessagePhase::decl(&config),
         Snapshot::decl(&config),
@@ -1559,6 +1611,8 @@ pub(crate) fn typescript() -> String {
         InputMode::decl(&config),
         InputOrigin::decl(&config),
         MessageState::decl(&config),
+        DebugMessage::decl(&config),
+        DebugPage::decl(&config),
         MessageUpdate::decl(&config),
         PartOperation::decl(&config),
     ] {
@@ -1634,6 +1688,15 @@ mod tests {
     use ash_core::{
         Branch, BranchId, Message, MessageId, MessageResult, QueueOrder, SessionId, Usage,
     };
+
+    #[test]
+    fn preserved_history_is_exposed_without_execution_semantics() {
+        let dto = super::MessageResult::from(&MessageResult::Preserved);
+        assert_eq!(
+            serde_json::to_value(dto).unwrap(),
+            serde_json::json!({"kind":"preserved"})
+        );
+    }
 
     #[test]
     fn message_hides_context_baselines_but_keeps_context_updates() {

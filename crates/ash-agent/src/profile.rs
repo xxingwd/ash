@@ -32,16 +32,18 @@ impl Profile {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
             })
         {
-            return Err(AshError::Config(format!("invalid profile name: {name}")));
+            return Err(AshError::Config(
+                format!("invalid profile name: {name}").into(),
+            ));
         }
         let (frontmatter, instructions) = crate::frontmatter::parse(markdown)
-            .map_err(|error| AshError::Config(format!("profile {name}: {error}")))?;
+            .map_err(|error| AshError::Config(format!("profile {name}: {error}").into()))?;
         let metadata: Metadata = serde_yaml::from_str(frontmatter)
-            .map_err(|error| AshError::Config(format!("invalid profile {name}: {error}")))?;
+            .map_err(|error| AshError::config(format!("invalid profile {name}"), error))?;
         if metadata.description.trim().is_empty() || instructions.is_empty() {
-            return Err(AshError::Config(format!(
-                "profile {name} requires a description and instructions"
-            )));
+            return Err(AshError::Config(
+                format!("profile {name} requires a description and instructions").into(),
+            ));
         }
         let tools = metadata.tools.as_deref().map(parse_tools).transpose()?;
         Ok(Self {
@@ -57,14 +59,17 @@ impl Profile {
             .iter()
             .find(|(candidate, _)| *candidate == name)
             .ok_or_else(|| {
-                AshError::Config(format!(
-                    "unknown profile: {name}; available: {}",
-                    BUILTINS
-                        .iter()
-                        .map(|(name, _)| *name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
+                AshError::Config(
+                    format!(
+                        "unknown profile: {name}; available: {}",
+                        BUILTINS
+                            .iter()
+                            .map(|(name, _)| *name)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                    .into(),
+                )
             })?;
         Self::parse(name, markdown)
     }
@@ -89,10 +94,13 @@ impl Profile {
             .filter(|name| !available.iter().any(|tool| tool.name() == name.as_str()))
             .collect::<Vec<_>>();
         if !unknown.is_empty() {
-            return Err(AshError::Config(format!(
-                "profile {} references unavailable tools: {unknown:?}",
-                self.name
-            )));
+            return Err(AshError::Config(
+                format!(
+                    "profile {} references unavailable tools: {unknown:?}",
+                    self.name
+                )
+                .into(),
+            ));
         }
         Ok(self.available_tools(available))
     }
@@ -136,6 +144,19 @@ mod tests {
     use super::*;
     use crate::{Agent, AgentConfig};
     use ash_core::{define_tool, EffectiveContext, ModelId};
+
+    #[test]
+    fn invalid_metadata_preserves_the_yaml_error_and_profile_name() {
+        use std::error::Error;
+        let error = Profile::parse("test", "---\ndescription: [\n---\nbody").unwrap_err();
+        assert!(error.to_string().contains("invalid profile test"));
+        assert!(error
+            .source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .is::<serde_yaml::Error>());
+    }
 
     #[test]
     fn loads_embedded_profiles_without_a_source_directory() {
@@ -200,7 +221,9 @@ mod tests {
         let error = capabilities
             .refresh(&agent, vec![], &EffectiveContext::default())
             .unwrap_err();
-        assert!(matches!(error, AshError::Config(message) if message.contains("missing")));
+        assert!(
+            matches!(error, AshError::Config(message) if message.to_string().contains("missing"))
+        );
     }
 
     #[test]

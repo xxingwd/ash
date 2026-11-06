@@ -6,6 +6,7 @@ import { usePane } from '../session-context';
 import { sessionOf, viewOf } from '../pane-target';
 import type { ModelOption } from '../protocol';
 import { Icon } from './icon';
+import { ScrollArea } from './scroll-area';
 
 export function ModelSelect() {
   const pane = usePane();
@@ -84,7 +85,7 @@ export function ModelSelect() {
         </Select.Trigger>
         <Select.Portal>
           <Select.Content class="model-menu">
-            <Select.Listbox aria-label="可用模型" />
+            <Select.Listbox as={ScrollArea} class="model-options" aria-label="可用模型" />
           </Select.Content>
         </Select.Portal>
       </Select>

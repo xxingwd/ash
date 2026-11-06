@@ -320,8 +320,7 @@ where
         settings.inline_subschemas = true;
         settings.meta_schema = None;
     });
-    let mut schema = settings.into_generator().into_root_schema_for::<Args>();
-    normalize_tool_schema(&mut schema);
+    let schema = settings.into_generator().into_root_schema_for::<Args>();
     let schema_value = serde_json::to_value(schema).map_err(|error| {
         ToolError::Execution(format!(
             "cannot serialize schema for tool '{name}': {error}"
@@ -337,40 +336,6 @@ where
         execute: f,
         _phantom: std::marker::PhantomData,
     }))
-}
-
-/// Visit schema nodes only, preserving argument names and example/default data.
-fn normalize_tool_schema(schema: &mut schemars::Schema) {
-    schemars::transform::transform_subschemas(&mut normalize_tool_schema, schema);
-    schema.remove("$schema");
-    schema.remove("title");
-    let required = schema.get("required").cloned().unwrap_or_default();
-    let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    for (name, property) in properties {
-        if required
-            .as_array()
-            .is_some_and(|required| required.iter().any(|field| field == name))
-        {
-            continue;
-        }
-        let Some(types) = property.get("type").and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        // Omission expresses absence; some providers misparse nullable type arrays.
-        if types.len() == 2 && types.iter().any(|kind| kind == "null") {
-            if let Some(kind) = types
-                .iter()
-                .find(|kind| kind.as_str().is_some_and(|s| s != "null"))
-            {
-                property["type"] = kind.clone();
-            }
-        }
-    }
 }
 
 fn validate_definition(name: &str, description: &str) -> Result<(), ToolError> {
@@ -517,7 +482,10 @@ mod tests {
                   "limit": {
                     "format": "uint",
                     "minimum": 1,
-                    "type": "integer"
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
                   },
                   "name": {
                     "type": "string"
@@ -526,6 +494,7 @@ mod tests {
                 "required": [
                   "name"
                 ],
+                "title": "Entry",
                 "type": "object"
               },
               "type": "array"
@@ -538,6 +507,7 @@ mod tests {
             "title",
             "entries"
           ],
+          "title": "Args",
           "type": "object"
         }
         "#);
@@ -568,13 +538,12 @@ mod tests {
             .unwrap();
         assert_eq!(target["type"], "object");
         assert_eq!(target["properties"]["value"]["type"], "string");
-        assert!(target.get("title").is_none());
         assert!(schema.get("$schema").is_none());
-        assert!(schema.get("title").is_none());
+        assert_eq!(schema["title"], "Args");
     }
 
     #[tokio::test]
-    async fn optional_tool_parameters_use_plain_types_without_changing_execution() {
+    async fn optional_tool_parameters_preserve_nullable_types_and_execution() {
         #[derive(serde::Deserialize, schemars::JsonSchema)]
         struct Args {
             path: String,
@@ -589,7 +558,10 @@ mod tests {
         })
         .unwrap();
         let schema = tool.parameters_schema();
-        assert_eq!(schema["properties"]["limit"]["type"], "integer");
+        assert_eq!(
+            schema["properties"]["limit"]["type"],
+            serde_json::json!(["integer", "null"])
+        );
         assert_eq!(schema["properties"]["limit"]["minimum"], 1);
         assert_eq!(schema["required"], serde_json::json!(["path"]));
         let context = ToolContext {
@@ -613,62 +585,6 @@ mod tests {
             .execute(context, serde_json::json!({"path": "file", "limit": 0}))
             .await
             .is_err());
-    }
-
-    #[test]
-    fn normalizes_schema_nodes_but_preserves_nullable_unions_and_literal_data() {
-        let mut schema = schemars::json_schema!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "Args",
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "title": "Title argument"},
-                "optional": {"type": ["null", "string"], "description": "directory"},
-                "required_nullable": {"type": ["integer", "null"]},
-                "union": {"type": ["string", "number", "null"]},
-                "only_null": {"type": "null"},
-                "entries": {"type": "array", "items": {
-                    "type": "object", "title": "Entry",
-                    "properties": {"flag": {"type": ["boolean", "null"]}}
-                }}
-            },
-            "required": ["required_nullable"],
-            "$defs": {"Nested": {"type": "object", "title": "Nested", "properties": {
-                "count": {"type": ["integer", "null"]}
-            }}},
-            "default": {"title": "literal", "$schema": "literal", "properties": {
-                "literal": {"type": ["string", "null"]}
-            }},
-            "examples": [{"title": "literal", "$schema": "literal"}]
-        });
-        let original = schema.as_value().clone();
-        normalize_tool_schema(&mut schema);
-        let schema = schema.as_value();
-        assert!(schema.get("$schema").is_none());
-        assert!(schema.get("title").is_none());
-        assert_eq!(
-            schema["properties"]["title"],
-            serde_json::json!({"type": "string"})
-        );
-        assert!(schema["properties"]["entries"]["items"]
-            .get("title")
-            .is_none());
-        assert!(schema["$defs"]["Nested"].get("title").is_none());
-        assert_eq!(schema["properties"]["optional"]["type"], "string");
-        assert_eq!(schema["properties"]["optional"]["description"], "directory");
-        assert_eq!(
-            schema["properties"]["entries"]["items"]["properties"]["flag"]["type"],
-            "boolean"
-        );
-        assert_eq!(
-            schema["$defs"]["Nested"]["properties"]["count"]["type"],
-            "integer"
-        );
-        for name in ["required_nullable", "union", "only_null"] {
-            assert_eq!(schema["properties"][name], original["properties"][name]);
-        }
-        assert_eq!(schema["default"], original["default"]);
-        assert_eq!(schema["examples"], original["examples"]);
     }
 
     #[tokio::test]

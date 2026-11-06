@@ -28,7 +28,7 @@ await page.routeWebSocket('**/rpc', (route) => {
       blocked = request.id;
       identity = await page.evaluate(
         (session) => JSON.parse(localStorage.getItem(`ash.uncertain.${session}`)),
-        await page.locator('.session-row.selected').getAttribute('data-session'),
+        await page.locator('.session-row.selected').first().getAttribute('data-session'),
       );
       assert.equal(
         identity.id,
@@ -106,6 +106,10 @@ try {
   await current.goto(base);
   await waitForApp(current);
   await current.getByText('Fixture reply: lost response', { exact: true }).waitFor();
+  await current.waitForFunction(
+    (session) => localStorage.getItem(`ash.uncertain.${session}`) === null,
+    identity.session,
+  );
   assert.equal(
     await current.evaluate((session) => localStorage.getItem(`ash.uncertain.${session}`), identity.session),
     null,
@@ -114,6 +118,7 @@ try {
   assert.equal(original.messages.filter((e) => e.role === 'user').length, 1);
   assert.equal(original.messages.find((e) => e.role === 'user').id, identity.id);
   await rpcCall(base, 'session/send', {
+    mode: 'followup',
     branch_id: identity.branch,
     message_id: identity.id,
     input: { content: [{ kind: 'text', text: identity.text }] },
@@ -122,7 +127,7 @@ try {
     (await rpcCall(base, 'session/read', { session_id: identity.session })).messages.length,
     original.messages.length,
   );
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   assert.deepEqual(
     (await current.getByRole('menuitem').allTextContents()).map((text) => text.trim()),
     ['重命名', '复制会话', '归档会话', '删除会话'],
@@ -149,7 +154,7 @@ try {
     ).title,
     'lost response',
   );
-  await current.locator('.session-row.selected').focus();
+  await current.locator('.session-row.selected').first().focus();
   await current.keyboard.press('Shift+F10');
   await current.getByRole('menuitem', { name: '重命名', exact: true }).click();
   await name.waitFor();
@@ -181,33 +186,34 @@ try {
   await rename.waitFor({ state: 'hidden' });
   await renamePeer
     .locator(`.session-row[data-session="${identity.session}"]`)
+    .first()
     .getByText('重命名会话', { exact: true })
     .waitFor();
   await renamePeer.close();
   await current.reload();
   await waitForApp(current);
-  await current.locator('.session-row.selected').getByText('重命名会话', { exact: true }).waitFor();
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().getByText('重命名会话', { exact: true }).waitFor();
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.getByRole('menuitem', { name: '重命名', exact: true }).click();
   await name.waitFor();
   assert.equal(await name.inputValue(), '重命名会话');
   await current.keyboard.press('Escape');
   await rename.waitFor({ state: 'hidden' });
   await current.waitForFunction(() => document.activeElement?.classList.contains('session-row'));
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="copy-session"]').click();
   await current.waitForFunction(
     (source) => document.querySelector('.session-row.selected')?.dataset.session !== source,
     identity.session,
   );
-  const copy = await current.locator('.session-row.selected').getAttribute('data-session');
+  const copy = await current.locator('.session-row.selected').first().getAttribute('data-session');
   const snapshot = await rpcCall(base, 'session/read', { session_id: copy });
   assert.equal(snapshot.messages.length, original.messages.length);
   assert.ok(snapshot.messages.every((e) => !original.messages.some((o) => o.id === e.id)));
   assert.equal(snapshot.sessions.find((s) => s.id === copy).origin.session_id, identity.session);
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="archive"]').click();
-  await current.locator(`.session-row[data-session="${copy}"]`).waitFor({ state: 'detached' });
+  await current.locator(`.session-row[data-session="${copy}"]`).first().waitFor({ state: 'detached' });
   assert.equal(await current.getByLabel('会话视图', { exact: true }).count(), 0);
   await openSettings(current, '归档会话');
   const archived = current.locator(`.archived-session[data-session="${copy}"]`);
@@ -249,7 +255,7 @@ try {
   await archived.getByRole('button', { name: '取消归档', exact: true }).click();
   await archived.waitFor({ state: 'detached' });
   await current.locator('#close-settings').click();
-  await current.locator(`.session-row[data-session="${copy}"]`).waitFor();
+  await current.locator(`.session-row[data-session="${copy}"]`).first().waitFor();
   await current.locator('#message-input').fill('fail');
   await current.locator('#message-input').press('Enter');
   const retry = current.getByRole('button', { name: '重试输入', exact: true });
@@ -270,10 +276,10 @@ try {
   await current.locator('#message-input').fill('other agent view');
   await current.locator('#message-input').press('Enter');
   await current.getByText('Fixture reply: other agent view', { exact: true }).waitFor();
-  const other = await current.locator('.session-row.selected').getAttribute('data-session');
+  const other = await current.locator('.session-row.selected').first().getAttribute('data-session');
   assert.notEqual(other, copy);
   // Return to the workspace with the bound panel for the reconnect check.
-  await current.locator(`.session-row[data-session="${copy}"]`).click();
+  await current.locator(`.session-row[data-session="${copy}"]`).first().click();
   await current.getByRole('tab', { name: 'root', exact: true }).waitFor();
   const before = scopes.length;
   await current.keyboard.press('Control+k');
@@ -294,12 +300,12 @@ try {
     'The active conversation and pinned panel share one restored observation',
   );
   assert.ok(!restored.includes(other), 'Unmounted session observations are not restored');
-  await current.locator(`.session-row[data-session="${other}"]`).click();
+  await current.locator(`.session-row[data-session="${other}"]`).first().click();
   await current.getByText('Fixture reply: other agent view', { exact: true }).waitFor();
   // Deleting another conversation preserves the current rows, content, controls and reading position.
   const disposable = crypto.randomUUID();
   await rpcCall(base, 'session/copy', { source_session_id: identity.session, session_id: disposable });
-  const disposableRow = current.locator(`.session-row[data-session="${disposable}"]`);
+  const disposableRow = current.locator(`.session-row[data-session="${disposable}"]`).first();
   await disposableRow.waitFor();
   const subscriptionsBeforeDelete = scopes.length;
   await current.evaluate(() => {
@@ -370,7 +376,7 @@ try {
   for (const pending of [false, true]) {
     const remoteDeleted = crypto.randomUUID();
     await rpcCall(base, 'session/copy', { source_session_id: identity.session, session_id: remoteDeleted });
-    const remoteRow = current.locator(`.session-row[data-session="${remoteDeleted}"]`);
+    const remoteRow = current.locator(`.session-row[data-session="${remoteDeleted}"]`).first();
     await remoteRow.waitFor();
     await remoteRow.click({ button: 'right' });
     await current.locator('[data-menu-action="delete"]').click();
@@ -402,31 +408,34 @@ try {
   await peer.goto(base);
   await waitForApp(peer);
   const writesBeforeCancel = deletions.length;
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="delete"]').click();
   // Dismissing the confirmation preserves the current conversation without a write.
   await confirmation(current).waitFor();
   await current.keyboard.press('Escape');
   await confirmation(current).waitFor({ state: 'hidden' });
-  await current.locator(`.session-row[data-session="${other}"]`).waitFor();
+  await current.locator(`.session-row[data-session="${other}"]`).first().waitFor();
   assert.equal(deletions.length, writesBeforeCancel);
   await current.waitForFunction(
     () => document.activeElement === document.querySelector('.session-row.selected'),
   );
   assert.ok(
-    await current.locator('.session-row.selected').evaluate((node) => node === document.activeElement),
+    await current
+      .locator('.session-row.selected')
+      .first()
+      .evaluate((node) => node === document.activeElement),
     'Cancel restores the invoking row',
   );
   // A rejected deletion stays open and leaves the session available for retry.
   rejectDelete = true;
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="delete"]').click();
   await confirmation(current).getByRole('button', { name: '永久删除', exact: true }).click();
   await confirmation(current)
     .getByRole('alert')
     .getByText('fixture deletion denied', { exact: true })
     .waitFor();
-  assert.ok(await current.locator(`.session-row[data-session="${other}"]`).isVisible());
+  assert.ok(await current.locator(`.session-row[data-session="${other}"]`).first().isVisible());
   await confirmation(current).getByRole('button', { name: '取消', exact: true }).click();
   await confirmation(current).waitFor({ state: 'hidden' });
   await peer.evaluate(() => {
@@ -449,10 +458,10 @@ try {
     });
     window.currentDeletion = { states, observer };
   }, other);
-  await current.locator('.session-row.selected').click({ button: 'right' });
+  await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="delete"]').click();
   await confirmation(current).getByRole('button', { name: '永久删除', exact: true }).click();
-  await current.locator(`.session-row[data-session="${other}"]`).waitFor({ state: 'detached' });
+  await current.locator(`.session-row[data-session="${other}"]`).first().waitFor({ state: 'detached' });
   await current.getByRole('heading', { name: '从一个想法开始', exact: true }).waitFor();
   assert.ok(
     await current.evaluate(() => {
@@ -469,16 +478,15 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await peer.locator(`.session-row[data-session="${other}"]`).waitFor({ state: 'detached' });
+  await peer.locator(`.session-row[data-session="${other}"]`).first().waitFor({ state: 'detached' });
   await peer.waitForFunction(() => document.getElementById('notice').classList.contains('hidden'));
   await assert.rejects(rpcCall(base, 'session/read', { session_id: other }), /not found/);
   // Permanent deletion from Settings also removes history, including a currently bound Agent panel.
   const selected = await rpcCall(base, 'session/read', { session_id: copy });
   const view = selected.sessions.find((s) => s.id === copy);
-  await rpcCall(base, 'session/setMark', {
+  await rpcCall(base, 'session/setArchived', {
     session_id: copy,
-    mark: 'archived',
-    value: true,
+    archived: true,
     expected_revision: view.revision,
   });
   await openSettings(current, '归档会话');
@@ -571,7 +579,7 @@ try {
   await current.setViewportSize({ width: 375, height: 812 });
   await current.locator('#toggle-projects').click();
   const mobileDrawer = current.getByRole('dialog', { name: '项目与会话导航', exact: true });
-  const mobileRow = mobileDrawer.locator(`.session-row[data-session="${mobileDisposable}"]`);
+  const mobileRow = mobileDrawer.locator(`.session-row[data-session="${mobileDisposable}"]`).first();
   await mobileRow.waitFor();
   await mobileRow.click({ button: 'right' });
   await current.locator('[data-menu-action="delete"]').click();

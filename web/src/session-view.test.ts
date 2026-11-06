@@ -47,7 +47,7 @@ describe('visited session views', () => {
     vi.stubGlobal('localStorage', { getItem: (key: string) => saved.get(key) ?? null });
     const view = visitSession('a', project);
     expect(view.composer.message).toBe('Unconfirmed input');
-    expect(view.uncertain).toEqual(pending);
+    expect(view.uncertain).toEqual({ ...pending, mode: 'steer' });
     expect(view.pendingCopy).toEqual(copy);
     view.setComposer('message', 'Changed locally');
     expect(visitSession('a', project).composer.message).toBe('Changed locally');
@@ -68,49 +68,16 @@ describe('visited session views', () => {
       ],
     });
   });
-  it('migrates a legacy session draft to the current key once', () => {
-    const storage = new Map<string, string>([
-      ['ash.draft.a', JSON.stringify({ text: 'Legacy A', attachments: [] })],
-    ]);
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
-    });
-    const view = visitSession('a', project);
-    expect(view.composer.message).toBe('Legacy A');
-    expect(storage.get('ash.input.p/a')).toContain('Legacy A');
-    expect(storage.has('ash.draft.a')).toBe(false);
-    view.setComposer({ message: '', attachments: [] });
-    saveInput(view);
-    sessionViews.clear();
-    expect(visitSession('a', project).composer.message).toBe('');
-  });
-  it('prefers current input and removes stale legacy copies', () => {
-    const storage = new Map<string, string>([
+  it('restores only current input keys and leaves obsolete drafts untouched', () => {
+    const storage = new Map([
       ['ash.input.p/a', JSON.stringify({ text: 'Current', attachments: [] })],
       ['ash.draft.a', JSON.stringify({ text: 'Obsolete', attachments: [] })],
+      ['ash.draft.b', JSON.stringify({ text: 'Old session', attachments: [] })],
     ]);
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
-    });
+    vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null });
     expect(visitSession('a', project).composer.message).toBe('Current');
-    expect(storage.has('ash.draft.a')).toBe(false);
-  });
-  it('keeps a legacy draft if migration cannot save its replacement', () => {
-    const saved = JSON.stringify({ text: 'Keep me', attachments: [] });
-    const removeItem = vi.fn();
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => (key === 'ash.draft.a' ? saved : null),
-      setItem: () => {
-        throw new Error('Storage full');
-      },
-      removeItem,
-    });
-    expect(visitSession('a', project).composer.message).toBe('Keep me');
-    expect(removeItem).not.toHaveBeenCalled();
+    expect(visitSession('b', project).composer.message).toBe('');
+    expect(storage.has('ash.draft.a')).toBe(true);
   });
   it('restores uncertain submissions even without a regular draft', () => {
     const uncertain = { id: 'm', session: 'a', branch: 'b', text: 'Retry', input: messageInput('Retry', []) };
@@ -118,13 +85,30 @@ describe('visited session views', () => {
       getItem: (key: string) => (key === 'ash.uncertain.a' ? JSON.stringify(uncertain) : null),
     });
     const view = visitSession('a', project);
-    expect(view.uncertain).toEqual(uncertain);
+    expect(view.uncertain).toEqual({ ...uncertain, mode: 'steer' });
     expect(view.composer.message).toBe('Retry');
   });
+  it.each(['followup', 'steer', 'inject'])(
+    'preserves the original %s mode when restoring a submission',
+    (mode) => {
+      const uncertain = {
+        id: 'm',
+        session: 'a',
+        branch: 'b',
+        text: 'Retry',
+        input: messageInput('Retry', []),
+        mode,
+      };
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => (key === 'ash.uncertain.a' ? JSON.stringify(uncertain) : null),
+      });
+      expect(visitSession('a', project).uncertain).toEqual(uncertain);
+    },
+  );
   it('does not use a pending creation draft for another session', () => {
     const storage = new Map<string, string>([
       ['ash.create.p', JSON.stringify({ session_id: 'creating', project_id: 'p', model: 'fixture/coding' })],
-      ['ash.draft.creating', JSON.stringify({ text: 'Wrong session', attachments: [] })],
+      ['ash.input.p/', JSON.stringify({ text: 'Creating session', attachments: [] })],
     ]);
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => storage.get(key) ?? null,
@@ -132,8 +116,7 @@ describe('visited session views', () => {
       removeItem: (key: string) => storage.delete(key),
     });
     expect(visitSession('existing', project).composer.message).toBe('');
-    expect(visitProject(project).composer.message).toBe('Wrong session');
-    expect(storage.has('ash.draft.creating')).toBe(false);
+    expect(visitProject(project).composer.message).toBe('Creating session');
   });
   it('creates local state only on visit and restores the same workspace and input', () => {
     expect(sessionViews.size).toBe(0);
@@ -142,7 +125,7 @@ describe('visited session views', () => {
     a.workspace.open({ kind: 'web', url: 'https://example.invalid' });
     const b = visitSession('b', project);
     expect(b.composer.message).toBe('');
-    expect(b.workspace.panels()).toHaveLength(3);
+    expect(b.workspace.panels()).toHaveLength(4);
     expect(visitSession('a', project)).toBe(a);
     expect(visitSession('a', project).composer.message).toBe('Unsent A');
     expect(sessionViews.size).toBe(2);

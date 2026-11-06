@@ -1,18 +1,22 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { Collapsible } from '@kobalte/core/collapsible';
+import { Button } from '@kobalte/core/button';
 import type { Part, PartBody } from '../protocol';
+import { facts, messages } from '../store';
+import { readUserInputs } from '../user-inputs';
 import { formatDuration } from '../format';
 import { readGroups, toolOf } from '../tool-display';
 import { visiblePart } from '../message-parts';
 import { assignScroll, placedScroll, revealExpansion } from '../reading';
 import { thoughtChoice, thoughtVisible, type ThoughtReading } from '../thought';
 import { createClock } from '../clock';
-import { contextLabel, contextText } from '../context';
+import { contextLabel, contextPreview, contextTag, contextText } from '../context';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
-import { InputDetail, InputPart } from './input-detail';
+import { InputPart, UserMessageBody } from './input-detail';
 export { InputPart } from './input-detail';
 import { ScrollArea } from './scroll-area';
+import { Spinner } from './icon';
 
 type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary' | 'context' | 'received';
 
@@ -51,6 +55,7 @@ export function PartStep(props: {
   sessionId: string;
   messageId: string;
   part?: Part;
+  userInputIds?: readonly string[];
   live: boolean;
   directory?: string;
   expanded?: Set<string>;
@@ -72,6 +77,7 @@ export function PartStep(props: {
             sessionId={props.sessionId}
             messageId={props.messageId}
             part={visible()!}
+            userInputIds={props.userInputIds}
             live={live()}
             reads={props.reads}
             directory={props.directory}
@@ -87,6 +93,7 @@ function PartContent(props: {
   sessionId: string;
   messageId: string;
   part: Part;
+  userInputIds?: readonly string[];
   live: boolean;
   directory?: string;
   expanded: Set<string>;
@@ -142,7 +149,13 @@ function PartContent(props: {
       );
     }
     case 'received':
-      return <ReceivedBlock sessionId={props.sessionId} part={props.part} expanded={props.expanded} />;
+      return (
+        <ReceivedBlock
+          sessionId={props.sessionId}
+          part={props.part}
+          userInputIds={props.userInputIds ?? []}
+        />
+      );
     case 'context':
       return <ContextBlock part={props.part} expanded={props.expanded} />;
     case 'summary':
@@ -151,66 +164,134 @@ function PartContent(props: {
       return <InputPart part={props.part} />;
   }
 }
-function ReceivedBlock(props: { sessionId: string; part: Part; expanded: Set<string> }) {
+function ReceivedBlock(props: { sessionId: string; part: Part; userInputIds: readonly string[] }) {
   const body = () => props.part.body as Extract<PartBody, { kind: 'received' }>;
-  const [open, setOpen] = createSignal(props.expanded.has(props.part.id));
+  const demand = facts.reader();
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    demand.release();
+  });
+  const [error, setError] = createSignal('');
+  const load = () => {
+    setError('');
+    void readUserInputs(props.sessionId, props.userInputIds).catch((reason) => {
+      if (!disposed) setError(reason instanceof Error ? reason.message : String(reason));
+    });
+  };
+  createEffect(() => {
+    demand.use(props.sessionId, props.userInputIds);
+    load();
+  });
   return (
-    <Collapsible
-      class="summary-card"
-      data-part={props.part.id}
-      open={open()}
-      onOpenChange={(value) => {
-        setOpen(value);
-        if (value) props.expanded.add(props.part.id);
-        else props.expanded.delete(props.part.id);
-      }}
-    >
-      <Collapsible.Trigger class="disclosure-trigger">
-        <span class="process-label">接收了 {body().input_ids.length} 条输入</span>
-      </Collapsible.Trigger>
-      <Collapsible.Content>
-        <Show when={open()}>
-          <div class="disclosure-content">
-            <For each={body().input_ids}>
-              {(id) => <InputDetail observed={props.sessionId} sessionId={props.sessionId} messageId={id} />}
-            </For>
+    <div data-part={props.part.id}>
+      <Show when={error()}>
+        {(message) => (
+          <div class="read-error" role="alert">
+            {message()}{' '}
+            <Button class="text-button" onClick={load}>
+              重试
+            </Button>
           </div>
-        </Show>
-      </Collapsible.Content>
-    </Collapsible>
+        )}
+      </Show>
+      <For each={body().input_ids}>
+        {(id) => (
+          <Show
+            when={props.userInputIds.includes(id)}
+            fallback={<ReceivedForeign sessionId={props.sessionId} id={id} />}
+          >
+            <ReceivedBubble sessionId={props.sessionId} id={id} />
+          </Show>
+        )}
+      </For>
+    </div>
   );
 }
-
+function ReceivedBubble(props: { sessionId: string; id: string }) {
+  const message = () => {
+    messages.version();
+    return facts.messages.get(props.id);
+  };
+  return (
+    <Step kind="input" user>
+      <div data-input={props.id}>
+        <UserMessageBody
+          origin={message()?.origin ?? null}
+          mode={message()?.mode ?? null}
+          parts={message()?.parts ?? []}
+        />
+      </div>
+    </Step>
+  );
+}
+function ReceivedForeign(props: { sessionId: string; id: string }) {
+  const demand = facts.reader();
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    demand.release();
+  });
+  const [error, setError] = createSignal('');
+  const load = () => {
+    setError('');
+    void readUserInputs(props.sessionId, [props.id]).catch((reason) => {
+      if (!disposed) setError(reason instanceof Error ? reason.message : String(reason));
+    });
+  };
+  createEffect(() => {
+    demand.use(props.sessionId, [props.id]);
+    load();
+  });
+  const message = () => {
+    messages.version();
+    return facts.messages.get(props.id);
+  };
+  return (
+    <Show
+      when={message()}
+      fallback={
+        <Show when={error()} fallback={<Spinner />}>
+          {(reason) => (
+            <div class="read-error" role="alert">
+              {reason()}{' '}
+              <Button class="text-button" onClick={load}>
+                重试
+              </Button>
+            </div>
+          )}
+        </Show>
+      }
+    >
+      {(loaded) => <ReceivedBubble sessionId={props.sessionId} id={loaded().id} />}
+    </Show>
+  );
+}
 function ContextBlock(props: { part: Part; expanded: Set<string> }) {
   const update = () => (props.part.body as Extract<PartBody, { kind: 'context' }>).update;
   const [expanded, setExpanded] = createSignal(props.expanded.has(props.part.id));
-  let block!: HTMLDivElement;
-  const changeExpanded = (open: boolean) => {
-    setExpanded(open);
-    if (open) {
-      props.expanded.add(props.part.id);
-      revealExpansion(block);
-    } else props.expanded.delete(props.part.id);
+  const toggle = () => {
+    const next = !expanded();
+    setExpanded(next);
+    if (next) props.expanded.add(props.part.id);
+    else props.expanded.delete(props.part.id);
   };
   return (
-    <Collapsible
-      ref={block}
-      class="summary-card"
-      data-part={props.part.id}
-      open={expanded()}
-      onOpenChange={changeExpanded}
-    >
-      <Collapsible.Trigger class="disclosure-trigger">
-        <span class="process-label">{contextLabel(update())}</span>
-      </Collapsible.Trigger>
-      <Collapsible.Content hidden={!expanded()}>
-        <div class="disclosure-content">
-          <div class="prose" style={{ 'white-space': 'pre-wrap' }}>
-            {contextText(update())}
-          </div>
-        </div>
-      </Collapsible.Content>
-    </Collapsible>
+    <div class="context-update" data-part={props.part.id}>
+      <button
+        type="button"
+        class="context-update-row"
+        aria-expanded={expanded()}
+        aria-label={contextLabel(update())}
+        onClick={toggle}
+      >
+        <span class="context-kind">{contextTag(update())}</span>
+        <span class="context-preview">{contextPreview(update())}</span>
+      </button>
+      <div class="disclosure-content" hidden={!expanded()}>
+        <div class="prose">{contextText(update())}</div>
+      </div>
+    </div>
   );
 }
 function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean }) {
@@ -260,6 +341,7 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
     >
       <Collapsible.Trigger class="disclosure-trigger" aria-label={label()} disabled={!text()}>
         <span
+          class="process-label"
           classList={{ 'text-shimmer': running(), 'tool-error': failed() }}
           role={failed() ? 'alert' : 'status'}
         >
@@ -268,7 +350,9 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
         <span class="process-meta"> · {formatDuration(seconds() * 1000)}</span>
       </Collapsible.Trigger>
       <Collapsible.Content hidden={!expanded()}>
-        <Show when={text()}>{(content) => <Markdown text={content()} />}</Show>
+        <div class="disclosure-content">
+          <Show when={text()}>{(content) => <Markdown text={content()} />}</Show>
+        </div>
       </Collapsible.Content>
     </Collapsible>
   );
@@ -354,7 +438,8 @@ function ThoughtContent(props: { text: string; live: boolean; reading: ThoughtRe
   onMount(() => {
     const sizes = new ResizeObserver(follow);
     sizes.observe(scroller);
-    if (scroller.firstElementChild) sizes.observe(scroller.firstElementChild);
+    const content = scroller.querySelector(':scope > .markdown-host');
+    if (content) sizes.observe(content);
     onCleanup(() => sizes.disconnect());
   });
   return (

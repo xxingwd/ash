@@ -72,6 +72,28 @@ pub enum Content {
 }
 
 impl Content {
+    /// Validate image formats and payloads shared by inputs and tool results.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported image media types or empty image payloads.
+    pub fn validate(&self) -> Result<(), crate::AshError> {
+        if let Self::Image { media_type, data } = self {
+            if !matches!(
+                media_type.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                return Err(crate::AshError::Config(
+                    format!("unsupported image media type: {media_type}").into(),
+                ));
+            }
+            if data.is_empty() {
+                return Err(crate::AshError::Config("image must not be empty".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Owned content bytes and structure overhead, without JSON expansion.
     pub fn byte_len(&self) -> usize {
         let payload = match self {

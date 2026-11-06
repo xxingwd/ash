@@ -92,10 +92,10 @@ impl Skill {
         }
 
         let mut paths = Vec::new();
-        for entry in std::fs::read_dir(dir)
-            .map_err(|e| ash_core::AshError::Config(format!("cannot read skills dir: {e}")))?
-        {
-            let entry = entry.map_err(|e| ash_core::AshError::Config(e.to_string()))?;
+        for entry in std::fs::read_dir(dir).map_err(|e| {
+            ash_core::AshError::config(format!("cannot read skills dir {}", dir.display()), e)
+        })? {
+            let entry = entry.map_err(|e| ash_core::AshError::Config(e.into()))?;
             let path = entry.path();
             if path.is_dir() {
                 let skill_path = path.join("SKILL.md");
@@ -120,18 +120,17 @@ impl Skill {
 
     fn load_file(path: &Path) -> Result<Self, ash_core::AshError> {
         let content = std::fs::read_to_string(path).map_err(|e| {
-            ash_core::AshError::Config(format!("cannot read {}: {e}", path.display()))
+            ash_core::AshError::config(format!("cannot read {}", path.display()), e)
         })?;
 
         let path = std::fs::canonicalize(path).map_err(|error| {
-            ash_core::AshError::Config(format!("cannot resolve {}: {error}", path.display()))
+            ash_core::AshError::config(format!("cannot resolve {}", path.display()), error)
         })?;
         let skill = Self::from_markdown(&path, &content)?;
         if path.parent().and_then(Path::file_name) != Some(OsStr::new(&skill.name)) {
-            return Err(ash_core::AshError::Config(format!(
-                "skill name must match its directory: {}",
-                path.display()
-            )));
+            return Err(ash_core::AshError::Config(
+                format!("skill name must match its directory: {}", path.display()).into(),
+            ));
         }
         Ok(skill)
     }
@@ -144,7 +143,7 @@ impl Skill {
     fn parse(source: SkillSource, content: &str) -> Result<Self, ash_core::AshError> {
         let (frontmatter, body) = parse_frontmatter(content)?;
         let metadata: SkillFrontmatter = serde_yaml::from_str(&frontmatter)
-            .map_err(|e| ash_core::AshError::Config(format!("invalid skill frontmatter: {e}")))?;
+            .map_err(|e| ash_core::AshError::config("invalid skill frontmatter", e))?;
         if metadata.name.is_empty()
             || metadata.name.len() > 64
             || !metadata.name.split('-').all(|part| {
@@ -374,10 +373,13 @@ fn parse_frontmatter(content: &str) -> Result<(String, String), ash_core::AshErr
     crate::frontmatter::parse(content)
         .map(|(metadata, body)| (metadata.to_string(), body.to_string()))
         .map_err(|error| {
-            ash_core::AshError::Config(match error {
-                "file must start with ---" => "skill file must start with ---".into(),
-                error => error.into(),
-            })
+            ash_core::AshError::Config(
+                (match error {
+                    "file must start with ---" => "skill file must start with ---",
+                    error => error,
+                })
+                .into(),
+            )
         })
 }
 
@@ -509,7 +511,7 @@ mod tests {
         )
         .unwrap();
         assert!(!base
-            .prompt_with_tools(idle.tools())
+            .prompt_with_tools(idle.model_tools())
             .unwrap()
             .contains("specialized rules"));
         let (context, tools) = prepared_skills(vec![skill.clone()], Some(&skill.name));
@@ -528,11 +530,11 @@ mod tests {
             .unwrap();
         assert_eq!(prompt.matches("specialized rules").count(), 1);
         assert!(!base
-            .prompt_with_tools(capabilities.tools())
+            .prompt_with_tools(capabilities.model_tools())
             .unwrap()
             .contains("specialized rules"));
         let output = capabilities
-            .tools()
+            .model_tools()
             .next()
             .unwrap()
             .execute(
@@ -557,7 +559,7 @@ mod tests {
                 &EffectiveContext::default(),
             )
             .unwrap();
-        assert!(base.prompt_with_tools(capabilities.tools()).is_none());
+        assert!(base.prompt_with_tools(capabilities.model_tools()).is_none());
         assert!(base.system_prompt().is_none());
         let (context, tools) = prepared_skills(Vec::new(), None);
         assert!(tools.is_empty());

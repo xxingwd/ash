@@ -86,6 +86,7 @@ export function makeSession(id, projectId, values = {}) {
     updated_at: '2026-10-16T00:00:00.000000000Z',
     selected_branch_id: `${id}-branch`,
     active_message_id: null,
+    active_started_at: null,
     last_result: null,
     queued: 0,
     dispatch_enabled: false,
@@ -137,6 +138,7 @@ export async function mockRpc(page, handler) {
     const outside = parts.filter(
       (part) =>
         message.role === 'user' ||
+        message.user_receipts?.some((receipt) => receipt.part_id === part.id) ||
         (part.id === last?.id && part.body.kind === 'text') ||
         (part.body.kind === 'summary' &&
           ['running', 'failed', 'cancelled'].includes(part.body.progress.kind)) ||
@@ -161,6 +163,7 @@ export async function mockRpc(page, handler) {
         (!['text', 'reasoning'].includes(part.body.kind) || part.body.text),
     );
     const overview = {
+      user_receipts: message.user_receipts ?? [],
       outside: outside.map((part) => part.id),
       process_count: parts.length - outside.length,
       tool_count: tools,
@@ -518,7 +521,7 @@ export async function mockConversation(
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 8, instance_id: 'fixture-instance' };
+        return { protocol_version: 10, instance_id: 'fixture-instance' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -651,7 +654,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 8 });
+    await call('initialize', { protocol_version: 10 });
     return await call(method, params);
   } finally {
     socket.close();
@@ -691,7 +694,7 @@ export function makeMessage(id, sessionId, parts, values = {}) {
     parts,
     queue: null,
     queue_order: null,
-    mode: values.role === 'user' ? 'active' : null,
+    mode: values.role === 'user' ? 'followup' : null,
     origin: values.role === 'user' ? { kind: 'user' } : null,
     reply_to: null,
     created_at: '',

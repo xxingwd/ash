@@ -35,7 +35,7 @@ import {
   Square,
   X,
 } from 'lucide-solid';
-import type { Component } from 'solid-js';
+import { Dynamic } from 'solid-js/web';
 const icons = {
   archive: Archive,
   bell: Bell,
@@ -75,8 +75,7 @@ const icons = {
   close: X,
 };
 export function Icon(props: { name: keyof typeof icons; class?: string }) {
-  const Glyph: Component<{ class?: string; 'aria-hidden': true }> = icons[props.name];
-  return <Glyph class={props.class} aria-hidden={true} />;
+  return <Dynamic component={icons[props.name]} class={props.class} aria-hidden={true} />;
 }
 export function Spinner() {
   return <span class="loading-spinner" aria-hidden="true" />;

@@ -6,6 +6,7 @@ mod extension;
 mod frontmatter;
 mod instructions;
 mod mcp;
+mod mcp_discovery;
 mod profile;
 mod prompt;
 mod skill;

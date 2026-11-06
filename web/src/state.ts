@@ -346,13 +346,11 @@ export class Projection {
           break;
         }
         for (const [id, entry] of this.processRanges) {
-          if (
-            entry.range.message_id !== page.range.message_id ||
-            entry.range.start < page.range.start ||
-            entry.range.end > page.range.end ||
-            (entry.range.after === null && page.range.after !== null)
-          )
-            continue;
+          if (entry.range.message_id !== page.range.message_id) continue;
+          // A new page is authoritative about its endpoint, including a terminal empty page.
+          // Reconcile equal edges before sorting so old nulls cannot hide fresh continuations.
+          if (entry.range.end === page.range.end) entry.range = { ...entry.range, after: page.range.after };
+          if (entry.range.start < page.range.start || entry.range.end > page.range.end) continue;
           this.processRanges.delete(id);
           if (entry.watched) this.releaseRange(entry.sessionId, id);
         }
@@ -515,30 +513,6 @@ export function inputOf(message: Message): ResultInput {
   return { content };
 }
 
-/** Submission reconciliation reads image bytes only for the unresolved submission. */
-export async function matchesInput(message: Message, expected: Input) {
-  const actual = inputOf(message).content;
-  if (actual.length !== expected.content.length) return false;
-  for (let index = 0; index < actual.length; index++) {
-    const left = actual[index],
-      right = expected.content[index];
-    if (left.kind !== right.kind) return false;
-    if (left.kind === 'text' && right.kind === 'text' && left.text !== right.text) return false;
-    if (left.kind === 'image' && right.kind === 'image') {
-      if (left.media_type !== right.media_type) return false;
-      const response = await fetch(left.url);
-      if (!response.ok) throw new Error('无法核验已提交图片');
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      const submitted = atob(right.data);
-      if (
-        bytes.length !== submitted.length ||
-        bytes.some((byte, offset) => byte !== submitted.charCodeAt(offset))
-      )
-        return false;
-    }
-  }
-  return true;
-}
 export function messageText(message: Message) {
   const part = message.parts.find((part) => part.id === message.overview.copy?.part_id);
   return part?.body.kind === 'text' ? part.body.text : '';

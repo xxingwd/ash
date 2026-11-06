@@ -1,6 +1,6 @@
 //! The overview reads counts, cursor identities and directly visible parts, never hidden bodies.
 use super::*;
-use crate::{MessageOverview, MessagePhase, ProcessCursor};
+use crate::{MessageOverview, MessagePhase, ProcessCursor, UserReceipt};
 
 pub(super) struct PreparedOverview {
     pub overview: MessageOverview,
@@ -40,6 +40,7 @@ pub(super) fn prepare(
                 PreparedOverview {
                     bytes: 1024 + natural(row, "result_bytes")? as usize,
                     overview: MessageOverview {
+                        user_receipts: Vec::new(),
                         outside: Vec::new(),
                         process_count: natural(row, "parts")?,
                         tool_count: tools,
@@ -75,6 +76,29 @@ pub(super) fn prepare(
         prepared.overview.process_count -= 1;
         prepared.bytes = prepared.bytes.saturating_add(bytes);
     }
+    for (message, count, bytes) in query(
+        c,
+        r#"SELECT message_id,count(*) AS receipts,sum(bytes) AS bytes FROM (
+            SELECT p.message_id,p.id,length(CAST(p.payload AS BLOB))+288+48*count(*) AS bytes
+            FROM json_each(?1) ids JOIN message_parts p ON p.message_id=ids.value AND p.kind='received'
+            JOIN json_each(p.payload,'$.input_ids') received
+            JOIN messages i ON i.id=received.value
+            WHERE json_extract(i.input_origin,'$.kind')='user'
+            GROUP BY p.message_id,p.id
+        ) GROUP BY message_id"#,
+        [&ids],
+        |row| {
+            Ok((
+                id::<MessageId>(row, "message_id")?,
+                natural(row, "receipts")?,
+                natural(row, "bytes")? as usize,
+            ))
+        },
+    )? {
+        let prepared = prepared.get_mut(&message).ok_or(AppError::NotFound)?;
+        prepared.overview.process_count -= count;
+        prepared.bytes = prepared.bytes.saturating_add(bytes);
+    }
     for message in headers {
         if message.kind() == ash_core::MessageKind::Compaction {
             prepared
@@ -94,6 +118,47 @@ pub(super) fn finish(
     prepared: &mut HashMap<MessageId, PreparedOverview>,
 ) -> Result<()> {
     let ids = encode(&headers.iter().map(|message| message.id).collect::<Vec<_>>())?;
+    for (message, part, position, input) in query(
+        c,
+        r#"SELECT p.message_id,p.id,p.position,i.id AS input_id
+        FROM json_each(?1) ids JOIN message_parts p ON p.message_id=ids.value AND p.kind='received'
+        JOIN json_each(p.payload,'$.input_ids') received
+        JOIN messages i ON i.id=received.value
+        WHERE json_extract(i.input_origin,'$.kind')='user'
+        ORDER BY p.message_id,p.position,CAST(received.key AS INTEGER)"#,
+        [&ids],
+        |row| {
+            Ok((
+                id::<MessageId>(row, "message_id")?,
+                id::<PartId>(row, "id")?,
+                natural(row, "position")?,
+                id::<MessageId>(row, "input_id")?,
+            ))
+        },
+    )? {
+        let overview = &mut prepared
+            .get_mut(&message)
+            .ok_or(AppError::NotFound)?
+            .overview;
+        if overview
+            .user_receipts
+            .last()
+            .is_none_or(|receipt| receipt.part_id != part)
+        {
+            overview.outside.push(part);
+            overview.user_receipts.push(UserReceipt {
+                part_id: part,
+                position,
+                input_ids: Vec::new(),
+            });
+        }
+        overview
+            .user_receipts
+            .last_mut()
+            .ok_or(AppError::NotFound)?
+            .input_ids
+            .push(input);
+    }
     // Match Rust's Unicode whitespace semantics, without falling back past a blank final Text.
     let whitespace = "\u{9}\u{a}\u{b}\u{c}\u{d} \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
     for (message, copyable, last_kind) in query(

@@ -6,6 +6,25 @@ use ash_core::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Bounded index of persisted messages across a session’s branches.
+#[derive(Debug)]
+pub struct DebugMessage {
+    pub id: MessageId,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub parent_id: Option<MessageId>,
+    pub state: MessageState,
+    pub reply_to: Option<MessageRef>,
+    pub created_at: String,
+    pub preview: String,
+}
+
+#[derive(Debug)]
+pub struct DebugPage {
+    pub messages: Vec<DebugMessage>,
+    pub before: Option<MessageId>,
+}
+
 pub const HISTORY_LIMIT: usize = 20;
 /// A client may request fewer messages while the host retains its upper bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -170,7 +189,15 @@ impl PartContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserReceipt {
+    pub part_id: PartId,
+    pub position: u64,
+    pub input_ids: Vec<MessageId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageOverview {
+    pub user_receipts: Vec<UserReceipt>,
     pub outside: Vec<PartId>,
     pub process_count: u64,
     pub tool_count: u64,
@@ -254,6 +281,7 @@ impl MessageOverview {
                 .unwrap_or(MessagePhase::Working)
         };
         Self {
+            user_receipts: Vec::new(),
             process_count: (parts.len() - outside.len()) as u64,
             outside,
             tool_count,

@@ -841,22 +841,8 @@
   }
 }
 .commit-more {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
   width: calc(100% - 12px);
-  min-height: 28px;
   margin: 4px 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--control-radius);
-  background: transparent;
-  color: var(--muted);
-  font-size: 0.75rem;
-}
-.commit-more:hover:not(:disabled) {
-  background: var(--surface);
-  color: var(--text);
 }
 .commit-limit {
   margin: 4px 6px 8px;

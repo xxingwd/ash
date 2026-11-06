@@ -38,7 +38,7 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
                 "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.parameters_schema,
+                    "parameters": crate::tool_schema::parameters(&tool.parameters_schema),
                 }
             })
         })

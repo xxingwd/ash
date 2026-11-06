@@ -23,6 +23,7 @@ import { AshLogo } from './brand';
 import { SelectField } from './select-field';
 import { fontGroups, fonts, selectFonts } from '../fonts';
 import { createMediaQuery } from '../media';
+import { assignScroll } from '../reading';
 
 const sections = [
   { id: 'appearance', label: '外观', icon: 'appearance' },
@@ -44,7 +45,7 @@ export function SettingsDialog() {
   let returnFocus: HTMLElement | null = null;
   createEffect(() => {
     settingsTab();
-    if (panels) panels.scrollTop = 0;
+    if (panels) assignScroll(panels, 0);
   });
   createEffect(() => {
     if (settingsOpen()) returnFocus = document.activeElement as HTMLElement;
@@ -252,7 +253,7 @@ function FontSelect(props: { group: (typeof fontGroups)[number] }) {
               field.closest('#settings-dialog')?.querySelector<HTMLButtonElement>('#close-settings')?.focus();
           }}
         >
-          <Combobox.Listbox />
+          <Combobox.Listbox as={ScrollArea} class="font-options" />
           <Show
             when={
               !options.some((choice) =>

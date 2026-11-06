@@ -51,7 +51,7 @@ const handleRpc = (call, socket) => {
   calls.push(call);
   if (call.method === 'initialize') {
     observations.clear();
-    return { protocol_version: 8, instance_id: 'fixture-instance' };
+    return { protocol_version: 10, instance_id: 'fixture-instance' };
   }
   if (call.method === 'model/list') return { current: 'fixture/coding', choices: [] };
   if (call.method === 'subscription/unsubscribe') {
@@ -165,6 +165,8 @@ try {
   await run('b');
   await finish('b', { kind: 'yielded' });
   await run('b');
+  await finish('b', { kind: 'preserved' });
+  await run('b');
   await emit('b', {
     active_message_id: null,
     last_result: { kind: 'stopped', reason: 'end_turn' },
@@ -174,7 +176,7 @@ try {
   assert.deepEqual(
     await notifications(),
     [],
-    'Cancellation, child Agents, yielding and continuing queues stay quiet',
+    'Cancellation, preserved history, child Agents, yielding and continuing queues stay quiet',
   );
 
   const connections = calls.filter((call) => call.method === 'initialize').length;

@@ -1,5 +1,7 @@
+import { Collapsible } from '@kobalte/core/collapsible';
 import { Button } from '@kobalte/core/button';
 import { subscriptions } from '../subscriptions';
+import { InputLead } from './input-detail';
 import { IconButton } from './icon-button';
 import { TextField } from '@kobalte/core/text-field';
 import { FileField } from '@kobalte/core/file-field';
@@ -8,15 +10,21 @@ import { SelectField } from './select-field';
 import styles from './composer.module.css';
 import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from 'solid-js';
-import { conversation, facts, header, interactionLocked, projectName } from '../store';
+import { conversation, facts, header, interactionLocked, projectName, queue } from '../store';
 import { usePane } from '../session-context';
 import { projectOf, sessionIdOf, sessionOf, targetReady, viewOf, viewReady } from '../pane-target';
 import { readingFor } from '../pane-state';
-import { inputText, inputOf } from '../state';
+import { inputOf, inputText } from '../state';
 import { mutateSession } from '../controller';
 import { Icon, Spinner } from './icon';
 import { bindPrimaryInput, setNotice } from '../overlays';
 import { SidebarToggle } from './sidebar-toggle';
+import { ScrollArea } from './scroll-area';
+
+function paneOrigin(pane: ReturnType<typeof usePane>) {
+  const view = viewOf(pane.target());
+  return view ? { paneId: pane.paneId, view } : null;
+}
 
 export function ConversationHeader(props: { shell?: boolean }) {
   const pane = usePane();
@@ -84,13 +92,13 @@ export function ConversationHeader(props: { shell?: boolean }) {
 function PendingInputs() {
   const pane = usePane();
   const entries = createMemo(() => {
-    conversation.version();
+    queue.version();
     const session = sessionIdOf(pane.target());
     return session ? facts.queued(session).map((m) => m.id) : [];
   });
   const [loading, setLoading] = createSignal(false);
   const next = () => {
-    conversation.version();
+    queue.version();
     const session = sessionIdOf(pane.target());
     return session ? facts.queueNext.get(session) : null;
   };
@@ -107,72 +115,148 @@ function PendingInputs() {
       setLoading(false);
     }
   };
+  const [expanded, setExpanded] = createSignal(true);
   return (
     <Show when={entries().length}>
       <section class="pending-inputs" aria-label="待执行消息">
-        <div class="pending-heading" role="status">
-          <Icon name="queue" />
-          <span>待执行</span>
-          <span class="pending-count">{sessionOf(pane.target())?.queued ?? entries().length}</span>
-        </div>
-        <ol class="pending-list">
-          <For each={entries()}>
-            {(id, index) => {
-              const [cancelling, setCancelling] = createSignal(false);
-              const text = () => {
-                const message = facts.messages.get(id);
-                return message ? inputText(inputOf(message)) : '';
-              };
-              const disabled = () => {
-                header.version();
-                return (
-                  cancelling() ||
-                  !targetReady(pane.target()) ||
-                  facts.messages.get(id)?.origin?.kind !== 'user'
-                );
-              };
-              const cancel = async () => {
-                if (disabled()) return;
-                const session = sessionIdOf(pane.target());
-                if (!session) return;
-                setCancelling(true);
-                try {
-                  await mutateSession('session/withdraw', session, { message_id: id });
-                } finally {
-                  setCancelling(false);
-                }
-              };
-              return (
-                <li class="pending-input" data-pending-entry={id} aria-busy={cancelling()}>
-                  <span class="pending-order" aria-hidden="true">
-                    {index() + 1}
-                  </span>
-                  <div class="pending-text" title={text()}>
-                    {text()}
-                  </div>
-                  <IconButton
-                    type="button"
-                    class="icon-button"
-                    aria-label="取消待执行消息"
-                    tooltip={
-                      facts.messages.get(id)?.origin?.kind !== 'user'
-                        ? 'Agent 投递不能在这里取消'
-                        : '取消待执行消息'
-                    }
-                    disabled={disabled()}
-                    onClick={cancel}
-                  >
-                    <Show when={cancelling()} fallback={<Icon name="close" />}>
-                      <Spinner />
-                    </Show>
-                  </IconButton>
-                </li>
-              );
-            }}
-          </For>
-        </ol>
-        <Show when={next()}>
-          <Button class="secondary-button" disabled={loading()} onClick={more}>
+        <Collapsible class="pending-collapse" open={expanded()} onOpenChange={setExpanded} forceMount>
+          <Collapsible.Trigger
+            class="pending-heading"
+            aria-label={`${expanded() ? '收起' : '展开'}待执行消息`}
+          >
+            <Icon name="queue" />
+            <span>待执行</span>
+            <span class="pending-count">{sessionOf(pane.target())?.queued ?? entries().length}</span>
+            <Icon name="chevron" class="pending-chevron" />
+          </Collapsible.Trigger>
+          <Collapsible.Content class="pending-list-container" hidden={!expanded()}>
+            <ScrollArea class="pending-list" aria-label="待执行消息列表">
+              <ol class="pending-list-items">
+                <For each={entries()}>
+                  {(id, index) => {
+                    const [cancelling, setCancelling] = createSignal(false);
+                    const [promoting, setPromoting] = createSignal(false);
+                    const message = () => {
+                      queue.version();
+                      return facts.messages.get(id);
+                    };
+                    const text = () => {
+                      const value = message();
+                      return value ? inputText(inputOf(value)) : '';
+                    };
+                    const canPromote = () => {
+                      header.version();
+                      const value = message();
+                      const session = sessionOf(pane.target());
+                      return (
+                        !promoting() &&
+                        !cancelling() &&
+                        targetReady(pane.target()) &&
+                        value?.origin?.kind === 'user' &&
+                        value.mode === 'followup' &&
+                        value.queue?.kind === 'queued' &&
+                        value.branch_id === session?.selected_branch_id &&
+                        !!session.active_message_id &&
+                        !session.stopping
+                      );
+                    };
+                    const promote = async () => {
+                      if (!canPromote()) return;
+                      const value = message();
+                      const execution = sessionOf(pane.target())?.active_message_id;
+                      const origin = paneOrigin(pane);
+                      if (!value || !execution || !origin) return;
+                      setPromoting(true);
+                      try {
+                        await mutateSession(
+                          'session/promote',
+                          {
+                            branch_id: value.branch_id,
+                            message_id: id,
+                            execution_id: execution,
+                          },
+                          origin,
+                        );
+                      } finally {
+                        setPromoting(false);
+                      }
+                    };
+                    const disabled = () => {
+                      header.version();
+                      return (
+                        cancelling() ||
+                        promoting() ||
+                        !targetReady(pane.target()) ||
+                        facts.messages.get(id)?.origin?.kind !== 'user'
+                      );
+                    };
+                    const cancel = async () => {
+                      if (disabled()) return;
+                      const session = sessionIdOf(pane.target());
+                      const origin = paneOrigin(pane);
+                      if (!session || !origin) return;
+                      setCancelling(true);
+                      try {
+                        await mutateSession(
+                          'session/withdraw',
+                          { session_id: session, message_id: id },
+                          origin,
+                        );
+                      } finally {
+                        setCancelling(false);
+                      }
+                    };
+                    return (
+                      <li
+                        class="pending-input"
+                        data-pending-entry={id}
+                        aria-busy={cancelling() || promoting()}
+                      >
+                        <span class="pending-order" aria-hidden="true">
+                          {index() + 1}
+                        </span>
+                        <span class="pending-mode">
+                          <InputLead origin={message()?.origin ?? null} mode={message()?.mode ?? null} />
+                        </span>
+                        <div class="pending-text" title={text()}>
+                          {text()}
+                        </div>
+                        <Show when={canPromote() || promoting()}>
+                          <Button
+                            class="secondary-button pending-promote"
+                            disabled={promoting()}
+                            onClick={promote}
+                            title="在下一次接收输入时补充，不会中断当前生成或工具"
+                          >
+                            {promoting() ? '提交中…' : '补充当前任务'}
+                          </Button>
+                        </Show>
+                        <IconButton
+                          type="button"
+                          class="icon-button"
+                          aria-label="取消待执行消息"
+                          tooltip={
+                            facts.messages.get(id)?.origin?.kind !== 'user'
+                              ? 'Agent 投递不能在这里取消'
+                              : '取消待执行消息'
+                          }
+                          disabled={disabled()}
+                          onClick={cancel}
+                        >
+                          <Show when={cancelling()} fallback={<Icon name="close" />}>
+                            <Spinner />
+                          </Show>
+                        </IconButton>
+                      </li>
+                    );
+                  }}
+                </For>
+              </ol>
+            </ScrollArea>
+          </Collapsible.Content>
+        </Collapsible>
+        <Show when={next() && expanded()}>
+          <Button class="text-button" disabled={loading()} onClick={more}>
             {loading() ? '读取中…' : '更多待执行消息'}
           </Button>
         </Show>
@@ -221,10 +305,7 @@ function FilePickerControls() {
 }
 export function Composer() {
   const pane = usePane();
-  const origin = () => {
-    const view = viewOf(pane.target());
-    return view ? { paneId: pane.paneId, view } : null;
-  };
+  const origin = () => paneOrigin(pane);
   let fileReads = Promise.resolve();
   const imageType = (file: File) => {
     if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) return file.type;

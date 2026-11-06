@@ -171,7 +171,7 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
 }
 
 #[tokio::test]
-async fn one_execution_receives_multiple_inputs_and_routes_one_passive_completion() {
+async fn one_execution_receives_multiple_inputs_and_routes_one_injected_completion() {
     let (_dir, store, parent, child, source) = fixture().await;
     let first = MessageId::new();
     store
@@ -181,14 +181,14 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_passive_completio
             "first".into(),
             Some(source.clone()),
             None,
-            InputMode::Active,
+            InputMode::Followup,
         )
         .await
         .unwrap();
     let (_, execution) = store
         .claim_authorized(
             child.selected_branch_id,
-            crate::storage::StartPermission::Active,
+            crate::storage::StartPermission::Queued,
         )
         .await
         .unwrap()
@@ -201,7 +201,7 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_passive_completio
             "followup".into(),
             Some(source),
             None,
-            InputMode::Active,
+            InputMode::Steer,
         )
         .await
         .unwrap();
@@ -226,7 +226,7 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_passive_completio
         .await
         .unwrap();
     let notification = store.message(notification_id(execution.id)).await.unwrap();
-    assert_eq!(notification.input_mode(), Some(InputMode::Passive));
+    assert_eq!(notification.input_mode(), Some(InputMode::Inject));
     assert!(notification.input_content().text().contains("final"));
     assert_eq!(notification.source(), Some(&execution.reference(None)));
     assert_eq!(
@@ -240,13 +240,13 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_passive_completio
     assert_eq!(
         store.message(second).await.unwrap().delivery(),
         Some(&Delivery::Consumed {
-            by: execution.reference(Some(received.id))
+            by: execution.part_reference(received.id)
         })
     );
     assert!(store
         .claim_authorized(
             parent.selected_branch_id,
-            crate::storage::StartPermission::Active
+            crate::storage::StartPermission::Queued
         )
         .await
         .unwrap()
@@ -273,7 +273,7 @@ async fn finalization_and_result_enqueue_roll_back_together() {
         .unwrap()
         .unwrap();
     let notification = notification_id(execution.id);
-    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_result BEFORE INSERT ON messages WHEN NEW.id='{notification}' BEGIN SELECT RAISE(ABORT,'result failure'); END;")).map_err(|e| AshError::Storage(e.to_string()))).await.unwrap();
+    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_result BEFORE INSERT ON messages WHEN NEW.id='{notification}' BEGIN SELECT RAISE(ABORT,'result failure'); END;")).map_err(|e| AshError::Storage(e.into()))).await.unwrap();
     assert!(store
         .finish(execution.id, MessageResult::Cancelled, Usage::default())
         .await
@@ -282,7 +282,7 @@ async fn finalization_and_result_enqueue_roll_back_together() {
     store
         .call(|c| {
             c.execute_batch("DROP TRIGGER reject_result")
-                .map_err(|e| AshError::Storage(e.to_string()))
+                .map_err(|e| AshError::Storage(e.into()))
         })
         .await
         .unwrap();
@@ -292,38 +292,39 @@ async fn finalization_and_result_enqueue_roll_back_together() {
         .unwrap();
     assert_eq!(
         store.message(notification).await.unwrap().input_mode(),
-        Some(InputMode::Passive)
+        Some(InputMode::Inject)
     );
     store.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn passive_input_cannot_start_work_but_does_not_block_a_later_active_input() {
+async fn injected_input_cannot_start_work_but_does_not_block_a_later_followup() {
     let (_dir, store, parent, _, source) = fixture().await;
-    let passive = MessageId::new();
+    let injected = MessageId::new();
     store
         .send_mode(
             parent.selected_branch_id,
-            passive,
+            injected,
             "report".into(),
             Some(source),
             None,
-            InputMode::Passive,
+            InputMode::Inject,
         )
         .await
         .unwrap();
     assert!(store
         .claim_authorized(
             parent.selected_branch_id,
-            crate::storage::StartPermission::Active
+            crate::storage::StartPermission::Queued
         )
         .await
         .unwrap()
         .is_none());
+    let followup = MessageId::new();
     store
         .send(
             parent.selected_branch_id,
-            MessageId::new(),
+            followup,
             "new work".into(),
             None,
             None,
@@ -333,12 +334,13 @@ async fn passive_input_cannot_start_work_but_does_not_block_a_later_active_input
     let (anchor, _) = store
         .claim_authorized(
             parent.selected_branch_id,
-            crate::storage::StartPermission::Active,
+            crate::storage::StartPermission::Queued,
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(anchor.id, passive);
+    assert_eq!(anchor.id, followup);
+    assert!(store.message(injected).await.unwrap().is_pending());
     store.close().await.unwrap();
 }
 
@@ -362,12 +364,13 @@ async fn rejected_receipt_keeps_input_pending_and_usage_unchanged() {
         .unwrap();
     let input = MessageId::new();
     store
-        .send(
+        .send_mode(
             child.selected_branch_id,
             input,
             "later".into(),
             Some(source),
             None,
+            InputMode::Steer,
         )
         .await
         .unwrap();
@@ -407,7 +410,7 @@ async fn agent_creation_retries_keep_the_same_child_and_initial_input() {
         .await
         .unwrap();
     assert!(created);
-    assert_eq!(first.input_mode(), Some(InputMode::Active));
+    assert_eq!(first.input_mode(), Some(InputMode::Followup));
     let (_, retry, created) = store
         .create_agent(child.clone(), source.clone(), spec, initial)
         .await
@@ -447,7 +450,7 @@ async fn rejected_initial_input_rolls_back_agent_creation() {
     child.selected_branch_id = BranchId::new();
     let child_id = child.id;
     let input = MessageId::new();
-    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_initial BEFORE INSERT ON messages WHEN NEW.id='{input}' BEGIN SELECT RAISE(ABORT,'initial failure'); END;")).map_err(|e| AshError::Storage(e.to_string()))).await.unwrap();
+    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_initial BEFORE INSERT ON messages WHEN NEW.id='{input}' BEGIN SELECT RAISE(ABORT,'initial failure'); END;")).map_err(|e| AshError::Storage(e.into()))).await.unwrap();
     assert!(store
         .create_agent(
             child,

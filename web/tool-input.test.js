@@ -22,7 +22,15 @@ try {
       const fixture = await mockConversation(page, 'Earlier answer');
       await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
       await waitForApp(page);
-      const part = (id) => toolPart({ id, name: 'bash', phase: 'preparing', preview: toolPreview() });
+      const input = { command: 'printf preparing', cwd: 'web' };
+      const part = (id) =>
+        toolPart({
+          id,
+          name: 'bash',
+          phase: 'preparing',
+          input,
+          preview: toolPreview('printf preparing'),
+        });
       const message = makeMessage(
         'tool-input',
         'render-session',
@@ -38,15 +46,16 @@ try {
       const invalid = entry.locator('[data-part="invalid-input"] .tool-card');
       const scalar = entry.locator('[data-part="scalar-input"] .tool-card');
       await card.waitFor();
-      assert.equal(await card.locator('.tool-hint').count(), 0, 'Preparing has no parsed arguments');
       assert.equal(
-        await invalid.locator('.tool-hint').count(),
-        0,
-        'Malformed JSON does not invent a summary',
+        await card.locator('.tool-hint').innerText(),
+        'printf preparing',
+        'First Preparing preview already summarizes complete input',
       );
+      assert.equal(await invalid.locator('.tool-hint').innerText(), 'printf preparing');
       await card.locator('.tool-block').click();
       await invalid.locator('.tool-block').click();
       await scalar.locator('.tool-block').click();
+      assert.equal(await card.getByRole('status').innerText(), '等待执行…');
       assert.equal(await entry.locator('.tool-input').count(), 0, 'Preparing arguments are not downloaded');
       assert.equal(await entry.locator('.tool-output').count(), 0, 'Preparing has no output');
       assert.equal(
@@ -81,7 +90,6 @@ try {
         });
       });
       await card.locator('.tool-block').focus();
-      const input = { command: 'printf preparing', cwd: 'web' };
       message.parts[0] = toolPart({
         id: 'valid-input',
         name: 'bash',

@@ -57,7 +57,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 8, instance_id: 'fixture-instance' };
+      return { protocol_version: 10, instance_id: 'fixture-instance' };
     case 'model/list':
       await firstModels.promise;
       return {
@@ -152,7 +152,7 @@ try {
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null);
   firstModels.resolve();
   await page.locator('.model-trigger').waitFor();
-  await page.locator('.session-row[data-session="composer-session"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
   const branchMenu = page.locator('button[aria-label="会话分支"]');
   await branchMenu.click();
   const options = page.getByRole('listbox', { name: '会话分支', exact: true }).getByRole('option');
@@ -312,7 +312,7 @@ try {
     null,
     'Opening a new-session input does not allocate a session id',
   );
-  await page.locator('.session-row[data-session="composer-session"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
   finishSend();
   await page.waitForFunction(
     () =>
@@ -338,7 +338,7 @@ try {
   );
   await clickNewSession(page);
   assert.equal(await page.locator('#message-input').inputValue(), 'Next session draft');
-  await page.locator('.session-row[data-session="composer-session"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
   await page.locator('#message-input').fill('');
   const running = page.locator('#send[aria-label="停止执行"] .loading-spinner');
   await running.waitFor();
@@ -416,7 +416,7 @@ try {
     firstCreation,
     'A failed storage transfer preserves the creation request for retry',
   );
-  await page.locator(`.session-row[data-session="${firstCreation}"]`).click();
+  await page.locator(`[data-sidebar-projects] .session-row[data-session="${firstCreation}"]`).click();
   assert.deepEqual(
     errors,
     [],
@@ -480,7 +480,7 @@ try {
   );
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.create.composer-project')), null);
   assert.equal(await page.evaluate(() => localStorage.getItem('ash.input.composer-project/')), null);
-  await page.locator(`.session-row[data-session="${createdSession.id}"]`).click();
+  await page.locator(`[data-sidebar-projects] .session-row[data-session="${createdSession.id}"]`).click();
   assert.equal(await page.locator('#message-input').inputValue(), 'Edited while creating');
 
   createStarted = Promise.withResolvers();
@@ -491,7 +491,7 @@ try {
   await page.locator('#send').click();
   await createStarted.promise;
   const backgroundSession = createdSession.id;
-  await page.locator('.session-row[data-session="composer-session"]').click();
+  await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
   createReply.resolve();
   let sendDeadline;
   try {
@@ -508,7 +508,10 @@ try {
     clearTimeout(sendDeadline);
   }
   assert.equal(await page.locator('#message-input').inputValue(), 'Keep this draft');
-  assert.equal(await page.locator('.session-row.selected').getAttribute('data-session'), session.id);
+  assert.equal(
+    await page.locator('[data-sidebar-projects] .session-row.selected').getAttribute('data-session'),
+    session.id,
+  );
   assert.equal(
     await page.evaluate(
       (id) => JSON.parse(localStorage.getItem(`ash.input.composer-project/${id}`))?.text,
@@ -525,7 +528,7 @@ try {
   await page.locator('#send').click();
   await createStarted.promise;
   const earlySession = createdSession.id;
-  await page.locator(`.session-row[data-session="${earlySession}"]`).click();
+  await page.locator(`[data-sidebar-projects] .session-row[data-session="${earlySession}"]`).click();
   await page.waitForURL(`**/sessions/${earlySession}`);
   await clickNewSession(page);
   await page.locator('#message-input').fill('The next project input');
@@ -646,9 +649,11 @@ try {
   await page.locator('#message-input').fill('Delete during creation');
   await page.locator('#send').click();
   await createStarted.promise;
-  await page.locator(`.session-row[data-session="${createdSession.id}"]`).waitFor();
+  await page.locator(`[data-sidebar-projects] .session-row[data-session="${createdSession.id}"]`).waitFor();
   publish({ kind: 'session_deleted', session_id: createdSession.id });
-  await page.locator(`.session-row[data-session="${createdSession.id}"]`).waitFor({ state: 'detached' });
+  await page
+    .locator(`[data-sidebar-projects] .session-row[data-session="${createdSession.id}"]`)
+    .waitFor({ state: 'detached' });
   createReply.resolve();
   await page.locator('.project-name').filter({ hasText: 'Creation reply delivered' }).waitFor();
   assert.equal(

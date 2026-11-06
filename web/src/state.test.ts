@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Projection } from './state';
+import { processGaps } from './process-ranges';
 import type { Message, Session, Snapshot } from './protocol';
 const usage = { input_tokens: 0, output_tokens: 0, generation_ms: 0 };
 const input = (id: string, order = '1'): Message => ({
@@ -10,6 +11,7 @@ const input = (id: string, order = '1'): Message => ({
   role: 'user',
   kind: 'normal',
   overview: {
+    user_receipts: [],
     outside: [`part-${id}`],
     process_count: 0,
     tool_count: 0,
@@ -22,7 +24,7 @@ const input = (id: string, order = '1'): Message => ({
   queue: { kind: 'queued' },
   execution: null,
   reply_to: null,
-  mode: 'active',
+  mode: 'followup',
   origin: { kind: 'user' },
   created_at: '',
 });
@@ -395,6 +397,55 @@ describe('bounded process facts and readers', () => {
     expect(state.processPages('out')[0].ids).toEqual(new Set(['confirmed']));
     reader.release();
   });
+  it.each([20, 70])('clears a recovered continuation with a terminal page starting at %i', (start) => {
+    const state = new Projection();
+    const reader = state.reader();
+    state.put(message(true));
+    reader.process('s', 'out');
+    const parts = Array.from({ length: 70 }, (_, i) => part(`step-${i}`, i));
+    state.page('s', page('live', parts));
+    state.releaseObservation('s');
+    expect(processGaps(state.processPages('out'))).toHaveLength(1);
+    state.page('s', {
+      kind: 'process',
+      range: { ...state.processPages('out')[0].range, range_id: 'terminal', start, after: null },
+      parts: parts.slice(start),
+    });
+    expect(processGaps(state.processPages('out'))).toEqual([]);
+    expect(state.processPages('out').every((entry) => entry.range.after === null)).toBe(true);
+    reader.release();
+  });
+  it.each([
+    [20, 0],
+    [0, 20],
+  ])(
+    'replaces an old terminal edge starting at %i with a fresh continuation starting at %i',
+    (oldStart, newStart) => {
+      const state = new Projection();
+      const reader = state.reader();
+      state.put(message());
+      reader.process('s', 'out');
+      const parts = Array.from({ length: 70 }, (_, i) => part(`step-${i}`, i));
+      state.page('s', page('cached-terminal', parts.slice(oldStart)));
+      reader.use('s', ['out']);
+      reader.process('s', 'out');
+      const continuation = {
+        session_id: 's',
+        message_id: 'out',
+        part_id: 'step-69',
+        confirmed_through: null,
+      };
+      const fresh = page('fresh', parts.slice(newStart));
+      if (fresh.kind !== 'process') throw new Error('Expected a process page');
+      fresh.range.after = continuation;
+      state.page('s', fresh);
+      expect(processGaps(state.processPages('out'))).toEqual([{ position: 70, cursor: continuation }]);
+      expect(state.processPages('out').every((entry) => entry.range.after === continuation)).toBe(true);
+      if (newStart <= oldStart)
+        expect(state.processPages('out').map((entry) => entry.range.range_id)).toEqual(['fresh']);
+      reader.release();
+    },
+  );
   it('evicts unused process pages while a reader protects the overview', () => {
     const state = new Projection();
     state.put(message());

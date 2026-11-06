@@ -10,6 +10,10 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{fs::OpenOptions, path::Path, sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot};
+pub(crate) enum InputPromotion {
+    Changed(Box<Message>),
+    Replay,
+}
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 const SCHEMA: &str = r#"
 BEGIN IMMEDIATE;
@@ -26,8 +30,8 @@ CREATE TABLE sessions(
 CREATE INDEX sessions_project ON sessions(project_id,id);
 CREATE INDEX sessions_root ON sessions(root_id,id);
 "#;
-fn db(error: impl std::fmt::Display) -> AshError {
-    AshError::Storage(error.to_string())
+fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
+    AshError::Storage(error.into())
 }
 pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
@@ -117,7 +121,7 @@ enum Job {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum StartPermission {
-    Active,
+    Queued,
     Resume,
 }
 #[derive(Clone)]
@@ -152,9 +156,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=15; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 15 {
-                        return Err(db(format!("unsupported schema version {version}; expected 15 (use scripts/migrate-schema15.py for schema 14)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=18; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 18 {
+                        return Err(db(format!("unsupported schema version {version}; expected 18 (use scripts/migrate-schema18.py for schema 17; upgrade older schemas in order)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -372,6 +376,16 @@ fn query<T, P: rusqlite::Params>(
 }
 
 impl Store {
+    pub async fn debug_messages(
+        &self,
+        session: SessionId,
+        branch: Option<BranchId>,
+        before: Option<MessageId>,
+    ) -> Result<crate::DebugPage> {
+        self.call(move |c| messages::debug_messages(c, session, branch, before))
+            .await
+    }
+
     pub async fn message(&self, id: MessageId) -> Result<Arc<Message>> {
         self.call(move |c| messages::message(c, id).map(Arc::new))
             .await
@@ -449,11 +463,24 @@ impl Store {
         self.call(move |c| messages::attachment(c, session, message, part, position))
             .await
     }
-    pub async fn input_pending(&self, branch: BranchId) -> Result<bool> {
-        self.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued')", [branch.to_string()], |r| r.get(0)).map_err(db)).await
+    pub async fn startable_input_pending(&self, branch: BranchId) -> Result<bool> {
+        self.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND input_mode IN ('followup','steer'))", [branch.to_string()], |r| r.get(0)).map_err(db)).await
     }
-    pub async fn active_input_pending(&self, branch: BranchId) -> Result<bool> {
-        self.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND input_mode='active')", [branch.to_string()], |r| r.get(0)).map_err(db)).await
+    pub async fn message_exists(&self, id: MessageId) -> Result<bool> {
+        self.call(move |c| messages::message_exists(c, id)).await
+    }
+    pub async fn promote_input(
+        &self,
+        branch: BranchId,
+        input: MessageId,
+        execution: MessageId,
+    ) -> Result<InputPromotion> {
+        self.call(move |c| messages::promote_input(c, branch, input, execution))
+            .await
+    }
+    pub async fn input_receivable(&self, branch: BranchId, execution: MessageId) -> Result<bool> {
+        self.call(move |c| messages::input_receivable(c, branch, execution))
+            .await
     }
     pub async fn inbox(&self, branch: BranchId) -> Result<Vec<Arc<Message>>> {
         self.call(move |c| {
@@ -463,6 +490,14 @@ impl Store {
                 .collect())
         })
         .await
+    }
+    pub async fn public_inputs(
+        &self,
+        session: SessionId,
+        ids: Vec<MessageId>,
+    ) -> Result<Vec<Arc<crate::MessageView>>> {
+        self.call(move |c| messages::public_inputs(c, session, ids))
+            .await
     }
     pub async fn input_messages(&self, ids: Vec<MessageId>) -> Result<Vec<Message>> {
         self.call(move |c| messages::input_messages(c, ids)).await
@@ -499,6 +534,7 @@ impl Store {
     pub async fn communications(&self, root: SessionId) -> Result<Vec<Arc<Message>>> {
         self.call(move |c| messages::communications(c, root)).await
     }
+    #[cfg(test)]
     pub async fn send(
         &self,
         branch_id: BranchId,
@@ -513,7 +549,7 @@ impl Store {
             input,
             source,
             reply_to,
-            ash_core::InputMode::Active,
+            ash_core::InputMode::Followup,
         )
         .await
     }

@@ -256,7 +256,7 @@ export function GitHistory(props: {
           </Listbox>
           <Show when={props.hasMore}>
             <Button
-              class="commit-more"
+              class="text-button commit-more"
               disabled={props.loading}
               aria-busy={props.loading}
               onClick={props.onLoadMore}

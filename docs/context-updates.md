@@ -7,13 +7,13 @@ Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不�
 或连接 MCP；这些工作在执行任务及其阻塞工作线程中完成。
 
 来源按职责命名为 Instructions、Skills、Mcp、Collaboration。AGENTS 的读取与准备集中在
-`ash-agent/src/instructions.rs`，直接使用共享 InstructionFile；`ContextUpdate::Agents` 仍表示
-历史协作 Agent 概览，不表示 AGENTS.md；历史记录继续读取、重放与复制，当前状态通过 list_agents / wait_agent 查询。
+`ash-agent/src/instructions.rs`，直接使用共享 InstructionFile；AGENTS.md 与协作 Agent 状态无关。
+当前状态通过 list_agents / wait_agent 查询。旧 Agents Context 已退役，仅由离线迁移转为非实时历史 Text。
 
 App 在单一装配点显式提供完整来源列表。`with_prompt_context` 只设置 cwd 与环境文本，
 不安装或替换来源；全局规则目录只由 Instructions 持有。`Skill::prepare` 从同一份已发现目录
 生成 SkillCatalog、ActiveSkill 和加载器，不再提供提前安装能力的静态 install_skills 路径。
-`Agent` 只保存固定 AgentConfig、基础工具目录、选定基础工具、环境快照和来源列表。
+`Agent` 只保存固定 AgentConfig、基础工具目录、环境快照和来源列表。
 Runner 的 `State` 独占本轮 Capabilities、模型上下文、来源 revision 和压缩计划。Capabilities
 保存来源工具、有效执行器和本轮已加载技能；每次执行独立创建，不反向修改 Agent 定义。
 
@@ -57,11 +57,19 @@ PrepareOutput 是按来源封闭的枚举：Instructions 只能返回规则文�
 带工具的 PrepareOutput 变体中，tools 的 None 表示未刷新，Some 完整替换该来源候选集。
 Runner 在执行开始、完整目录到齐后统一校验 Profile；显式安装到 Agent 的基础工具不因来源刷新
 丢失。后续按固定选择、Profile、持续激活技能和本次执行已加载技能计算可用工具。候选工具不等于全部开放。完整 schema 保留在
-模型工具定义中，目录说明不代替参数定义。仅句柄变化也必须应用；仅模型可见工具定义变化才
+普通模型工具定义中；MCP 完整 schema 通过 `mcp_search` 按名称或关键词获取，再使用固定的
+`mcp_call { name, arguments }` 入口调用。MCP 执行器仍在 Capabilities 中按 Profile 和技能选择，
+不逐一加入模型的 tools 数组；目录说明不代替参数定义。两个入口的定义不包含动态目录或 schema，
+名称、描述与服务说明变化通过 McpCatalog 更新通知，保留已有模型工具前缀。
+仅 schema 改变不产生目录 diff；下一次搜索读取当前 schema，调用错误时应重新搜索。
+空查询仅返回名称和简述；非空查询返回完整定义。搜索结果使用带 kind 的 catalog/schemas
+枚举，超过 64 KiB 时明确报错，避免被通用工具输出截断破坏 JSON。
+搜索和调用仅访问本轮已选择的 MCP 能力，刷新后使用新执行器；搜索结果保留历史事实，
+不会重新启用已撤销的能力。仅句柄变化也必须应用；仅模型可见工具定义变化才
 失效对应 continuation，不按 Arc 地址比较。私有 provider 数据保存有效工具定义的 SHA-256，
 新执行和重启后用它校验 continuation，稳定工具集不会因 Agent 重新创建而误失效。候选状态在校验及必要的 Context 确认后生效。
 
-Runner 对完整有效值中的 SkillCatalog、McpCatalog 和 Agents 渲染文本设置合计 64 KiB 上限，
+Runner 对完整有效值中的 SkillCatalog 和 McpCatalog 渲染文本设置合计 64 KiB 上限，
 包含保留而未刷新类别及标签、转义后的实际字节。超限在 Context 提交和候选工具应用前返回配置错误；
 不静默截断目录或开放一份与目录不一致的工具集。可减少启用的 Skill/MCP 或缩短名称后重新执行。
 这是当前有效目录的文本字节限制，不是历史总量或模型 token 限制；正文及完整工具 schema 仍受
@@ -72,7 +80,7 @@ Runner 对完整有效值中的 SkillCatalog、McpCatalog 和 Agents 渲染文�
 宿主首次准备时将有效值保存为内部 `PartBody::ContextBaseline { values }`；后续变化以
 `PartBody::Context { update }` 按时间追加到当前执行的 Message，保留已有请求前缀。二者均经
 Committer 持久化，不增加 context Message、队列输入或独立上下文日志。Baseline 不进入公开 DTO；
-Context 通过完整 Message upsert 发布。模型不能流式生成这两种 Part。
+Context 通过类型化 MessageUpdate 发布。模型不能流式生成这两种 Part。
 动态规则、技能目录/持续正文和 MCP 目录从 system prompt 迁出，静态系统、Profile、环境及
 工具使用说明继续留在 system。正常 skill 加载依然返回真实 ToolOutput。
 
@@ -100,7 +108,8 @@ Skills，配置保存只失效发生变化的领域；重载不会无故重启 M
 成功压缩将完整最新有效 Context（包括保留尾部的变化）提升为新 baseline，与 Finished Summary
 原子确认；Summary 只保存摘要正文、覆盖位置和耗时，不再保存 context。旧窗口的 Context 更新从
 模型投影移除，但持久历史保持不变；摘要模型不改写 Context。失败、取消或提交失败保留原模型
-上下文及压缩计划。Fork 只取所选前缀；Copy 重映射 baseline 和更新中的结构化 Agents 身份，不复制资源或协作权限。
+上下文及压缩计划。Fork 只取所选前缀；Copy 保留已迁移的历史文本，不解析其中的 Agent 身份，
+也不复制资源或协作权限。
 恢复旧历史不读取今天的文件重写过去。下一次新执行才观察当前外部状态。
 
 SQLite 当前 schema（见 MIGRATING.md）、Web 当前协议（见 PROTOCOL.md） 同步切换，无旧 schema 或旧 Summary 格式兼容。前端 Context 默认折叠，通过原 Part 身份和展开状态
@@ -110,6 +119,8 @@ SQLite 当前 schema（见 MIGRATING.md）、Web 当前协议（见 PROTOCOL.md�
 ## 统一输入接收与等待
 
 轮中输入接收复用上述候选状态、来源准备和确认过程；Received 保存消息引用，Context 仍保存
-可覆盖的状态。wait_agent 只等待 Runtime 的临时唤醒条件，不消费输入、不替代 Extension，
+可覆盖的状态。当前执行只接收 steer 和 inject；followup 等待下一执行。已排队用户 followup
+可提升为当前执行的 steer，未消费时回退，原始提交模式不变。inject 不自动唤醒空闲会话；
+显式 Resume 可一次性授权仅有 inject 时启动。wait_agent 只等待 Runtime 的临时唤醒条件，不消费输入、不替代 Extension，
 也不改变 Skill/MCP 能力启用方式。版本与迁移以 [MIGRATING.md](../MIGRATING.md) 和
 [PROTOCOL.md](../PROTOCOL.md) 为准。

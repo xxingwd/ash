@@ -2,7 +2,7 @@ import { visitSession } from './session-view';
 import { afterEach, describe, expect, it } from 'vitest';
 import { forgetReadings, readingFor } from './pane-state';
 import { paneShows, ui } from './store';
-import { filterAgents } from './board';
+import { boardCardStatus, filterAgents } from './board';
 import { agentStatus } from './agent-status';
 import { boardStatus } from './pane-state';
 import type { Session } from './protocol';
@@ -24,6 +24,7 @@ function session(id: string, extra: Partial<Session> = {}): Session {
     created_at: '2026-10-16T00:00:00.000000000Z',
     updated_at: '2026-10-16T00:00:00.000000000Z',
     active_message_id: null,
+    active_started_at: null,
     last_result: null,
     queued: 0,
     dispatch_enabled: false,
@@ -59,6 +60,47 @@ describe('pane reading', () => {
     ui.surface = { kind: 'board', preview: { kind: 'missing', id: 'a' } };
     expect(paneShows('preview', visitSession('a', project))).toBe(false);
     ui.surface = { kind: 'session' };
+  });
+});
+
+describe('board card status', () => {
+  it.each([
+    [null, 'idle', '空闲', 'queue'],
+    [{ kind: 'stopped', reason: 'end_turn' }, 'completed', '已完成', 'check'],
+    [{ kind: 'stopped', reason: 'tool_use' }, 'completed', '已完成', 'check'],
+    [{ kind: 'stopped', reason: 'max_tokens' }, 'limited', '达到上限', 'alert'],
+    [{ kind: 'truncated' }, 'limited', '达到上限', 'alert'],
+    [{ kind: 'failed', error: 'error' }, 'failed', '执行失败', 'alert'],
+    [{ kind: 'cancelled' }, 'cancelled', '已取消', 'stop'],
+    [{ kind: 'interrupted' }, 'interrupted', '已中断', 'alert'],
+    [{ kind: 'yielded' }, 'yielded', '已让出', 'workflow'],
+    [{ kind: 'preserved' }, 'idle', '空闲', 'queue'],
+  ] as const)('maps inactive result %j', (last_result, kind, label, icon) => {
+    expect(boardCardStatus(session('s', { last_result }))).toEqual({ kind, label, icon });
+  });
+
+  it('prioritizes stopping and active execution over the last result', () => {
+    const active = session('s', {
+      active_message_id: 'run',
+      last_result: { kind: 'failed', error: 'previous' },
+      current_step: {
+        id: 'wait',
+        body: { kind: 'tool', name: 'wait_agent', phase: 'running', waiting_for_agent: true },
+      },
+    });
+    expect(boardCardStatus(active)).toEqual({ kind: 'waiting', label: '等待中', icon: 'workflow' });
+    expect(boardCardStatus({ ...active, stopping: true })).toEqual({
+      kind: 'stopping',
+      label: '正在停止',
+      icon: 'stop',
+    });
+    expect(boardCardStatus({ ...active, current_step: null })).toEqual({
+      kind: 'running',
+      label: '运行中',
+      icon: 'refresh',
+    });
+    expect(boardCardStatus({ ...active, active_message_id: null }).kind).toBe('failed');
+    expect(boardCardStatus({ ...active, active_message_id: null, stopping: true }).kind).toBe('stopping');
   });
 });
 

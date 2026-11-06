@@ -23,7 +23,7 @@ pub use inbox::{InboxInput, InputBatch};
 #[cfg(test)]
 use tokio::sync::mpsc;
 
-const MAX_AGENT_OUTPUT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_AGENT_OUTPUT_BYTES: usize = 64 * 1024;
 const AGENT_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const AGENT_OUTPUT_TRUNCATION_NOTICE: &str = "\n... tool output truncated ...\n";
 const MAX_RETRIES: u32 = 5;
@@ -470,7 +470,9 @@ impl<'a> Runner<'a> {
         ModelRequest {
             model: self.agent.model().clone(),
             session_id: Some(self.session_id),
-            system: self.agent.prompt_with_tools(state.capabilities.tools()),
+            system: self
+                .agent
+                .prompt_with_tools(state.capabilities.model_tools()),
             context,
             tools: state.capabilities.definitions(),
             max_tokens: None,
@@ -501,10 +503,13 @@ impl<'a> Runner<'a> {
                 self.compact().await?
             } else {
                 if tokens > self.agent.max_context_tokens() {
-                    return Err(AshError::Config(format!(
-                        "context {tokens} exceeds model limit {}",
-                        self.agent.max_context_tokens()
-                    )));
+                    return Err(AshError::Config(
+                        format!(
+                            "context {tokens} exceeds model limit {}",
+                            self.agent.max_context_tokens()
+                        )
+                        .into(),
+                    ));
                 }
                 prepared
             };
@@ -558,6 +563,7 @@ impl<'a> Runner<'a> {
                 Ok(mut stream) => {
                     collect_response(
                         &mut stream,
+                        &self.state.capabilities,
                         stream_tail.then_some(&events),
                         self.usage,
                         &self.cancellation,
@@ -665,13 +671,7 @@ impl<'a> Runner<'a> {
             .cloned()
             .unwrap_or_else(|_| serde_json::json!({}));
         let name = name.clone();
-        let tool = capabilities.tools().find(|tool| tool.name() == name);
-        **preview = tool
-            .map_or_else(
-                || ash_core::ToolPreview::generic(&input),
-                |tool| tool.preview(&input),
-            )
-            .bounded();
+        **preview = capabilities.preview(&name, &input);
         *progress = ToolProgress::Running {
             input: input.clone(),
         };
@@ -691,9 +691,7 @@ impl<'a> Runner<'a> {
             return;
         };
         if let Ok(output) = &result {
-            if let Some(tool) = tool {
-                tool.finish_preview(preview, output);
-            }
+            capabilities.finish_preview(&name, preview, output);
             **preview = std::mem::take(preview.as_mut()).bounded();
         }
         *progress = ToolProgress::Finished { input, result };
@@ -706,10 +704,7 @@ impl<'a> Runner<'a> {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        let tool = capabilities
-            .tools()
-            .find(|tool| tool.name() == name)
-            .ok_or_else(|| ToolError::Execution(format!("unknown tool: {name}")))?;
+        let (tool, arguments) = capabilities.execution_tool(name, arguments)?;
         let timeout = match tool.timeout() {
             ToolTimeout::Default => Some(DEFAULT_TOOL_TIMEOUT),
             ToolTimeout::Disabled => None,
@@ -810,17 +805,20 @@ impl<'a> Runner<'a> {
         next.validate()?;
         let (prepared, tokens) = prepare_request(self.model, self.request(next.context.clone()))?;
         if tokens > self.agent.max_context_tokens() {
-            return Err(AshError::Config(format!(
-                "context {tokens} exceeds model limit {} after compaction",
-                self.agent.max_context_tokens()
-            )));
+            return Err(AshError::Config(
+                format!(
+                    "context {tokens} exceeds model limit {} after compaction",
+                    self.agent.max_context_tokens()
+                )
+                .into(),
+            ));
         }
         Ok((next, prepared))
     }
     async fn compact_text(&mut self, prefix: &ModelContext) -> Result<String, AshError> {
         let prompt = prefix
             .compact_prompt()
-            .map_err(|e| AshError::Config(e.to_string()))?
+            .map_err(|e| AshError::Config(e.into()))?
             .ok_or_else(|| AshError::Config("no history to compact".into()))?;
         let (prepared, tokens) = prepare_request(
             self.model,
@@ -841,7 +839,7 @@ impl<'a> Runner<'a> {
 }
 fn tools_hash(tools: &[ash_core::ToolDefinition]) -> Result<String, AshError> {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(tools).map_err(|error| AshError::Config(error.to_string()))?;
+    let bytes = serde_json::to_vec(tools).map_err(|error| AshError::Config(error.into()))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 fn prepare_request(
@@ -913,11 +911,12 @@ impl ModelResponse {
 }
 async fn collect_response(
     stream: &mut ModelStream,
+    capabilities: &Capabilities,
     events: Option<&Events>,
     base_usage: Usage,
     cancellation: &CancellationToken,
 ) -> ModelResponse {
-    let mut accumulator = ResponseAccumulator::new();
+    let mut accumulator = ResponseAccumulator::new(capabilities);
     let mut bytes = 0usize;
     loop {
         let next = tokio::select! {biased; ()=cancellation.cancelled()=>return accumulator.finish(ResponseEnd::Cancelled),next=stream.next()=>next};
@@ -960,7 +959,8 @@ enum ResponseEnd {
     Cancelled,
     Failed(ProtocolError),
 }
-struct ResponseAccumulator {
+struct ResponseAccumulator<'a> {
+    capabilities: &'a Capabilities,
     content: Vec<Part>,
     thought_started_at: Option<Instant>,
     first_output_at: Option<Instant>,
@@ -973,9 +973,10 @@ enum StreamPart {
     Text,
     Reasoning,
 }
-impl ResponseAccumulator {
-    fn new() -> Self {
+impl<'a> ResponseAccumulator<'a> {
+    fn new(capabilities: &'a Capabilities) -> Self {
         Self {
+            capabilities,
             content: Vec::new(),
             thought_started_at: None,
             first_output_at: None,
@@ -1019,8 +1020,11 @@ impl ResponseAccumulator {
                 arguments,
             } => {
                 self.first_output_at.get_or_insert_with(Instant::now);
+                let preview = serde_json::from_str(&arguments)
+                    .map(|input| self.capabilities.preview(&name, &input))
+                    .unwrap_or_default();
                 let part = Part::new(PartBody::Tool {
-                    preview: Default::default(),
+                    preview: Box::new(preview),
                     call_id: id,
                     name,
                     progress: ToolProgress::Preparing {
@@ -1254,10 +1258,12 @@ fn retry_delay(attempt: u32) -> Duration {
     (RETRY_BASE * (1 << attempt)).min(RETRY_MAX)
 }
 
-fn limit_tool_result(result: Result<ToolOutput, ToolError>) -> Result<ToolOutput, ToolError> {
+pub(super) fn limit_tool_result(
+    result: Result<ToolOutput, ToolError>,
+) -> Result<ToolOutput, ToolError> {
     match result {
         Ok(mut output) => {
-            output.text = limit_tool_output(output.text);
+            limit_tool_text(&mut output);
             Ok(output)
         }
         Err(ToolError::Execution(output)) => Err(ToolError::Execution(limit_tool_output(output))),
@@ -1270,24 +1276,54 @@ fn limit_tool_result(result: Result<ToolOutput, ToolError>) -> Result<ToolOutput
 }
 
 fn limit_tool_output(output: String) -> String {
-    if output.len() <= MAX_AGENT_OUTPUT_BYTES {
-        return output;
+    let mut output = ToolOutput::from(output);
+    limit_tool_text(&mut output);
+    output.text
+}
+
+fn limit_tool_text(output: &mut ToolOutput) {
+    let total_bytes = output.text.len()
+        + output
+            .attachments
+            .iter()
+            .filter_map(|content| match content {
+                ash_core::Content::Text(text) => Some(text.len()),
+                ash_core::Content::Image { .. } => None,
+            })
+            .sum::<usize>();
+    if total_bytes <= MAX_AGENT_OUTPUT_BYTES {
+        return;
     }
-    let mut head_end =
+    let head_bytes =
         MAX_AGENT_OUTPUT_BYTES - AGENT_OUTPUT_TRUNCATION_NOTICE.len() - AGENT_OUTPUT_TAIL_BYTES;
-    while !output.is_char_boundary(head_end) {
-        head_end -= 1;
+    let tail_offset = total_bytes - AGENT_OUTPUT_TAIL_BYTES;
+    let mut notice = Some(AGENT_OUTPUT_TRUNCATION_NOTICE);
+    let mut offset = 0;
+    // Keep global text windows without moving images or concatenating the original blocks.
+    for text in std::iter::once(&mut output.text).chain(output.attachments.iter_mut().filter_map(
+        |content| match content {
+            ash_core::Content::Text(text) => Some(text),
+            ash_core::Content::Image { .. } => None,
+        },
+    )) {
+        let mut head_end = head_bytes.saturating_sub(offset).min(text.len());
+        let mut tail_start = tail_offset.saturating_sub(offset).min(text.len());
+        offset += text.len();
+        while !text.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        while !text.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        if head_end < tail_start {
+            *text = format!(
+                "{}{}{}",
+                &text[..head_end],
+                notice.take().unwrap_or_default(),
+                &text[tail_start..]
+            );
+        }
     }
-    let mut tail_start = output.len() - AGENT_OUTPUT_TAIL_BYTES;
-    while !output.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    format!(
-        "{}{}{}",
-        &output[..head_end],
-        AGENT_OUTPUT_TRUNCATION_NOTICE,
-        &output[tail_start..]
-    )
 }
 
 #[cfg(test)]
@@ -1426,11 +1462,147 @@ mod tests {
         },
     };
 
+    #[test]
+    fn retains_plain_text_and_error_head_tail_truncation() {
+        let text = format!("head{}tail", "x".repeat(100 * 1024));
+        let head_bytes =
+            MAX_AGENT_OUTPUT_BYTES - AGENT_OUTPUT_TRUNCATION_NOTICE.len() - AGENT_OUTPUT_TAIL_BYTES;
+        let expected = format!(
+            "head{}{AGENT_OUTPUT_TRUNCATION_NOTICE}{}tail",
+            "x".repeat(head_bytes - 4),
+            "x".repeat(AGENT_OUTPUT_TAIL_BYTES - 4)
+        );
+        assert_eq!(
+            limit_tool_result(Ok(ToolOutput::from(text.clone())))
+                .unwrap()
+                .text,
+            expected
+        );
+        let error = limit_tool_result(Err(ToolError::Execution(text.clone()))).unwrap_err();
+        assert!(matches!(error, ToolError::Execution(output) if output == expected));
+        let error = limit_tool_result(Err(ToolError::CommandFailed {
+            status: "7".into(),
+            output: text,
+        }))
+        .unwrap_err();
+        assert!(matches!(error, ToolError::CommandFailed { status, output }
+            if status == "7" && output == expected));
+    }
+
+    #[test]
+    fn limits_text_after_images_without_losing_the_image() {
+        for bytes in [100 * 1024, 9 * 1024 * 1024] {
+            let image = ash_core::Content::Image {
+                media_type: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            };
+            let text = format!("head{}tail", "x".repeat(bytes));
+            let expected = limit_tool_output(text.clone());
+            let output = limit_tool_result(Ok(ToolOutput::with_attachments(
+                "",
+                vec![image.clone(), ash_core::Content::Text(text)],
+            )))
+            .unwrap();
+            assert_eq!(
+                output.attachments,
+                vec![image, ash_core::Content::Text(expected)]
+            );
+        }
+    }
+
+    #[test]
+    fn shares_head_and_tail_budget_across_text_blocks_in_original_order() {
+        let image = ash_core::Content::Image {
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3].into(),
+        };
+        let head = "a".repeat(40 * 1024);
+        let output = limit_tool_result(Ok(ToolOutput::with_attachments(
+            head.clone(),
+            vec![
+                image.clone(),
+                ash_core::Content::Text("b".repeat(20 * 1024)),
+                image.clone(),
+                ash_core::Content::Text("c".repeat(30 * 1024)),
+                ash_core::Content::Text("d".repeat(30 * 1024)),
+            ],
+        )))
+        .unwrap();
+        let remaining_head = MAX_AGENT_OUTPUT_BYTES
+            - AGENT_OUTPUT_TRUNCATION_NOTICE.len()
+            - AGENT_OUTPUT_TAIL_BYTES
+            - head.len();
+        assert_eq!(output.text, head);
+        assert_eq!(
+            output.attachments,
+            vec![
+                image.clone(),
+                ash_core::Content::Text(format!(
+                    "{}{AGENT_OUTPUT_TRUNCATION_NOTICE}",
+                    "b".repeat(remaining_head)
+                )),
+                image,
+                ash_core::Content::Text(String::new()),
+                ash_core::Content::Text("d".repeat(AGENT_OUTPUT_TAIL_BYTES)),
+            ]
+        );
+        assert_eq!(
+            output
+                .model_input()
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ash_core::Content::Text(text) => Some(text.len()),
+                    ash_core::Content::Image { .. } => None,
+                })
+                .sum::<usize>(),
+            MAX_AGENT_OUTPUT_BYTES
+        );
+    }
+
+    #[test]
+    fn preserves_small_text_blocks_and_images() {
+        let output = ToolOutput::with_attachments(
+            "before",
+            vec![
+                ash_core::Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                },
+                ash_core::Content::Text("after".into()),
+            ],
+        );
+        assert_eq!(limit_tool_result(Ok(output.clone())).unwrap(), output);
+    }
+
+    #[test]
+    fn aligns_shared_head_and_tail_boundaries_to_utf8() {
+        let output = limit_tool_result(Ok(ToolOutput::with_attachments(
+            "🦀".repeat(15 * 1024),
+            vec![ash_core::Content::Text("尾".repeat(10 * 1024))],
+        )))
+        .unwrap();
+        let text = output.model_input().into_text();
+        // Input's separator is not part of the tool's text budget.
+        assert!(
+            output.text.len()
+                + match &output.attachments[0] {
+                    ash_core::Content::Text(text) => text.len(),
+                    _ => unreachable!(),
+                }
+                <= MAX_AGENT_OUTPUT_BYTES
+        );
+        assert_eq!(text.matches(AGENT_OUTPUT_TRUNCATION_NOTICE).count(), 1);
+        assert!(text.starts_with("🦀"));
+        assert!(text.ends_with("尾"));
+    }
+
     #[tokio::test]
     async fn publishes_thought_elapsed_before_completion() {
         let (sender, mut receiver) = test_channel(4);
         let events = Events::new(MessageId::new(), "test/model".into(), sender);
-        let mut response = ResponseAccumulator::new();
+        let capabilities = Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![]));
+        let mut response = ResponseAccumulator::new(&capabilities);
         response
             .update(
                 Some(&events),
@@ -1460,7 +1632,8 @@ mod tests {
 
     #[tokio::test]
     async fn freezes_thought_elapsed_when_text_starts() {
-        let mut response = ResponseAccumulator::new();
+        let capabilities = Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![]));
+        let mut response = ResponseAccumulator::new(&capabilities);
         response
             .update(
                 None,
@@ -1495,7 +1668,8 @@ mod tests {
 
     #[tokio::test]
     async fn starts_thought_timer_after_private_continuation() {
-        let mut response = ResponseAccumulator::new();
+        let capabilities = Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![]));
+        let mut response = ResponseAccumulator::new(&capabilities);
         response
             .update(
                 None,
@@ -1524,8 +1698,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publishes_tool_names_and_parameter_previews_together() {
+        let tool = ash_core::define_tool_with_options(
+            "read",
+            "read a file",
+            ash_core::ToolOptions {
+                preview: |input| ash_core::ToolPreview {
+                    description: input["path"].as_str().unwrap().into(),
+                    resource: Some(ash_core::ToolResource::File {
+                        path: input["path"].as_str().unwrap().into(),
+                        line: None,
+                        limit: None,
+                        read: true,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            |_, _: serde_json::Value| async { Ok::<_, ToolError>("unused") },
+        )
+        .unwrap();
+        let capabilities =
+            Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![tool]));
+        let (sender, mut receiver) = channel(8);
+        let events = Events::new(MessageId::new(), "test".into(), sender);
+        let mut response = ResponseAccumulator::new(&capabilities);
+        let long_path = "x".repeat(5000);
+        for (name, path) in [
+            ("read", "a.rs"),
+            ("read", "b.rs"),
+            ("remote", "c.rs"),
+            ("read", long_path.as_str()),
+        ] {
+            let input = serde_json::json!({"path": path});
+            let arguments = input.to_string();
+            response
+                .update(
+                    Some(&events),
+                    ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: name.into(),
+                        arguments: arguments.clone(),
+                    },
+                    Usage::default(),
+                )
+                .await
+                .unwrap();
+            let EngineEvent::Change { changes, .. } = receiver.try_recv().unwrap() else {
+                panic!("expected a tool publication before the response ends");
+            };
+            let [PartChange::Put(part)] = changes.as_slice() else {
+                panic!("the whole tool must be published in one change");
+            };
+            let PartBody::Tool {
+                name: published_name,
+                preview,
+                progress: ToolProgress::Preparing { input_text },
+                ..
+            } = &part.body
+            else {
+                panic!("expected a tool waiting for execution");
+            };
+            let expected = if name == "read" {
+                capabilities.model_tools().next().unwrap().preview(&input)
+            } else {
+                ash_core::ToolPreview::generic(&input)
+            };
+            assert_eq!(published_name, name);
+            assert_eq!(input_text, &arguments);
+            assert_eq!(preview.as_ref(), &expected.bounded());
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn applies_model_events_without_publication() {
-        let mut response = ResponseAccumulator::new();
+        let capabilities = Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![]));
+        let mut response = ResponseAccumulator::new(&capabilities);
         let call_id = ash_core::ToolCallId::new();
         for event in [
             ModelEvent::Reasoning("first".into()),
@@ -1564,8 +1813,8 @@ mod tests {
         assert!(matches!(&response.content[1].body,
             PartBody::Text { text } if text == "an answer"));
         assert!(matches!(&response.content[2].body,
-            PartBody::Tool { call_id: id, name, progress: ToolProgress::Preparing { input_text }, .. }
-            if id == &call_id && name == "effect" && input_text == "{\"value\":1}"));
+            PartBody::Tool { call_id: id, name, preview, progress: ToolProgress::Preparing { input_text } }
+            if id == &call_id && name == "effect" && input_text == "{\"value\":1}" && preview.description == "value: 1"));
         assert_eq!(
             response.content[3].provider,
             Some(ProviderData {
@@ -1763,7 +2012,7 @@ mod tests {
         let (result, ()) = tokio::join!(runner.confirm(transition), reject);
         assert!(result.is_err());
         assert_eq!(runner.state.context, original);
-        assert!(runner.state.capabilities.tools().next().is_none());
+        assert!(runner.state.capabilities.selected_tools().next().is_none());
         assert!(runner.state.revisions.is_empty());
     }
 
@@ -1800,7 +2049,7 @@ mod tests {
                 Err(mpsc::error::TryRecvError::Empty)
             ));
             assert_eq!(runner.state.context, context);
-            assert!(runner.state.capabilities.tools().next().is_none());
+            assert!(runner.state.capabilities.selected_tools().next().is_none());
         }
     }
 
@@ -1834,7 +2083,13 @@ mod tests {
         let (result, ()) = tokio::join!(runner.confirm(transition), accept);
         result.unwrap();
         assert_eq!(
-            runner.state.capabilities.tools().next().unwrap().name(),
+            runner
+                .state
+                .capabilities
+                .selected_tools()
+                .next()
+                .unwrap()
+                .name(),
             "edit"
         );
         let catalog = [ash_core::ContextUpdate::SkillCatalog {
@@ -1851,13 +2106,19 @@ mod tests {
             .refresh(&agent, vec![], &catalog)
             .unwrap();
         assert_eq!(
-            runner.state.capabilities.tools().next().unwrap().name(),
+            runner
+                .state
+                .capabilities
+                .selected_tools()
+                .next()
+                .unwrap()
+                .name(),
             "edit"
         );
         let mut another_execution = Capabilities::new(&agent);
         another_execution.refresh(&agent, vec![], &catalog).unwrap();
-        assert!(another_execution.tools().next().is_none());
-        assert!(agent.tools().next().is_none());
+        assert!(another_execution.selected_tools().next().is_none());
+        assert!(Capabilities::new(&agent).selected_tools().next().is_none());
     }
 
     #[test]
@@ -2203,7 +2464,8 @@ mod tests {
     async fn streaming_part_boundaries_bypass_the_content_throttle() {
         let (sender, mut receiver) = test_channel(8);
         let events = Events::new(MessageId::new(), "test".into(), sender);
-        let mut accumulator = ResponseAccumulator::new();
+        let capabilities = Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![]));
+        let mut accumulator = ResponseAccumulator::new(&capabilities);
         let mut previous = None;
         for event in [
             ModelEvent::Reasoning("thinking".into()),
@@ -2266,7 +2528,8 @@ mod tests {
             output_tokens: 2,
             generation_ms: 10,
         };
-        let mut accumulator = ResponseAccumulator::new();
+        let capabilities = Capabilities::new(&Agent::new(ash_core::ModelId::new("test"), vec![]));
+        let mut accumulator = ResponseAccumulator::new(&capabilities);
         accumulator
             .update(Some(&events), ModelEvent::Text("streaming".into()), base)
             .await
@@ -2933,6 +3196,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirms_bounded_text_after_images_before_the_next_model_request() {
+        for bytes in [100 * 1024, 9 * 1024 * 1024] {
+            let model = Arc::new(Scripted {
+                responses: Mutex::new(VecDeque::from([
+                    vec![tool_event()],
+                    vec![ModelEvent::Text("done".into())],
+                ])),
+                requests: Mutex::new(Vec::new()),
+                compact_after_output: false,
+            });
+            let output = ToolOutput::with_attachments(
+                "before image",
+                vec![
+                    ash_core::Content::Image {
+                        media_type: "image/png".into(),
+                        data: vec![1, 2, 3].into(),
+                    },
+                    ash_core::Content::Text("x".repeat(bytes)),
+                ],
+            );
+            let expected = limit_tool_result(Ok(output.clone())).unwrap();
+            let (outcome, parts) = recorded_execution(
+                model.clone(),
+                ExecutionContext {
+                    model: ModelContext::default()
+                        .with_baseline(vec![])
+                        .with_current(Input::user("input"), Vec::new()),
+                    compaction: None,
+                },
+                output,
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await;
+            assert_eq!(outcome.result, MessageResult::Stopped(StopReason::EndTurn));
+            let confirmed = parts.iter().find_map(Part::tool_call).unwrap();
+            assert_eq!(confirmed.result.as_ref().unwrap(), &expected);
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let resumed = requests[1]
+                .context
+                .current()
+                .unwrap()
+                .1
+                .iter()
+                .find_map(|item| item.tool_call())
+                .unwrap();
+            assert_eq!(resumed.result.as_ref().unwrap(), &expected);
+        }
+    }
+
+    #[tokio::test]
     async fn tool_images_use_content_bytes_and_reject_oversized_results_before_confirmation() {
         for (bytes, accepted) in [(3 * 1024 * 1024, true), (8 * 1024 * 1024, false)] {
             let model = Arc::new(Scripted {
@@ -3089,6 +3403,111 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    struct McpPolicyProbe {
+        timeout: ToolTimeout,
+        permit: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ash_core::Tool for McpPolicyProbe {
+        fn name(&self) -> &str {
+            "remote_policy"
+        }
+        fn description(&self) -> &str {
+            "Report the execution policy applied by Runner"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn timeout(&self) -> ToolTimeout {
+            self.timeout
+        }
+        fn acquires_tool_permit(&self) -> bool {
+            self.permit
+        }
+        async fn execute(
+            &self,
+            context: ToolContext,
+            arguments: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            assert_eq!(arguments, serde_json::json!({"value": 42}));
+            Ok(context.deadline.is_none().to_string().into())
+        }
+    }
+
+    fn mcp_policy_runner(
+        model: &dyn ModelClient,
+        timeout: ToolTimeout,
+        permit: bool,
+    ) -> (Runner<'_>, TestReceiver) {
+        let ordinary =
+            ash_core::define_tool("ordinary", "ordinary", |_, (): ()| async { Ok("ordinary") })
+                .unwrap();
+        let (mut runner, receiver) = batch_runner(model, ordinary, CancellationToken::new());
+        runner
+            .state
+            .capabilities
+            .refresh(
+                &runner.agent,
+                vec![(
+                    ash_core::ExtensionKind::Mcp,
+                    vec![Arc::new(McpPolicyProbe { timeout, permit })],
+                )],
+                &ash_core::EffectiveContext::default(),
+            )
+            .unwrap();
+        (runner, receiver)
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_apply_the_target_timeout_policy() {
+        let model = Fake {
+            calls: Arc::new(AtomicUsize::new(0)),
+            duplicate: false,
+        };
+        for (timeout, expected) in [
+            (ToolTimeout::Disabled, "true"),
+            (ToolTimeout::Default, "false"),
+        ] {
+            let (runner, _receiver) = mcp_policy_runner(&model, timeout, true);
+            let output = runner
+                .execute_tool(
+                    &runner.state.capabilities,
+                    PartId::new(),
+                    crate::mcp_discovery::CALL,
+                    serde_json::json!({"name": "remote_policy", "arguments": {"value": 42}}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.text, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_apply_the_target_permit_policy() {
+        let model = Fake {
+            calls: Arc::new(AtomicUsize::new(0)),
+            duplicate: false,
+        };
+        for permit in [false, true] {
+            let (runner, _receiver) = mcp_policy_runner(&model, ToolTimeout::Default, permit);
+            runner.limits.tools.close();
+            let result = runner
+                .execute_tool(
+                    &runner.state.capabilities,
+                    PartId::new(),
+                    crate::mcp_discovery::CALL,
+                    serde_json::json!({"name": "remote_policy", "arguments": {"value": 42}}),
+                )
+                .await;
+            if permit {
+                assert!(matches!(result, Err(ToolError::Cancelled)));
+            } else {
+                assert_eq!(result.unwrap().text, "false");
+            }
+        }
     }
 
     #[tokio::test]
@@ -3303,10 +3722,11 @@ mod tests {
             } else {
                 "stable remote tool"
             };
-            let tool = ash_core::define_tool("remote", description, move |_, (): ()| {
-                effect.store(version + 1, Ordering::SeqCst);
-                async { Ok::<_, ToolError>("remote result") }
-            })?;
+            let tool =
+                ash_core::define_tool("remote", description, move |_, _: serde_json::Value| {
+                    effect.store(version + 1, Ordering::SeqCst);
+                    async { Ok::<_, ToolError>("remote result") }
+                })?;
             Ok(ash_core::PrepareOutput::Mcp {
                 servers: vec![ash_core::McpServerListing {
                     name: "server".into(),
@@ -3375,8 +3795,7 @@ mod tests {
         (task.await.unwrap(), message.parts)
     }
     #[tokio::test]
-    async fn refresh_applies_new_executor_without_context_diff_and_invalidates_only_changed_definitions(
-    ) {
+    async fn mcp_refresh_replaces_executor_without_changing_tool_prefix_or_continuations() {
         for change_definition in [false, true] {
             let revision = Arc::new(AtomicUsize::new(0));
             let effect = Arc::new(AtomicUsize::new(0));
@@ -3410,7 +3829,11 @@ mod tests {
                         }),
                         call("swap"),
                     ],
-                    vec![call("remote")],
+                    vec![ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: "mcp_call".into(),
+                        arguments: serde_json::json!({"name":"remote","arguments":{}}).to_string(),
+                    }],
                     vec![ModelEvent::Text("done".into())],
                 ])),
                 requests: Mutex::new(Vec::new()),
@@ -3441,7 +3864,10 @@ mod tests {
                 .1
                 .iter()
                 .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(_)));
-            assert_eq!(has_continuation, !change_definition);
+            assert!(has_continuation);
+            assert_eq!(requests[0].tools, requests[1].tools);
+            assert_eq!(requests[1].tools, requests[2].tools);
+            assert!(!requests[0].tools.iter().any(|tool| tool.name == "remote"));
         }
     }
     #[tokio::test]

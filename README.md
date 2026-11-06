@@ -57,6 +57,7 @@ providers:
     models:
       your-model-id:
         protocol: openai-responses
+        endpoint: https://api.example.com/v1/responses
         name: Coding Model
         context_window: 200000
         options:
@@ -67,7 +68,9 @@ providers:
 
 模型 key 是 API 的真实模型 ID，引用格式为 provider/model。name 仅用于显示；protocol 必填，
 支持 anthropic、openai 和 openai-responses。base_url 是服务根地址，适配器追加 /v1/messages、
-/v1/chat/completions 或 /v1/responses，不要重复填写 /v1。API 密钥可使用完整的 {env:VARIABLE}
+/v1/chat/completions 或 /v1/responses，不要重复填写 /v1。模型可选的 endpoint 是完整请求地址；
+配置后覆盖供应商地址和协议默认路径，适用于自定义网关。请求格式与鉴权仍由 protocol 决定。
+地址仅接受不含用户名、密码和 fragment 的 HTTP(S) URL。API 密钥可使用完整的 {env:VARIABLE}
 引用；只要求实际选择的模型凭据有效。未知配置字段和无效参数明确报错。
 
 启动选择依次为 --model、数据库中的有效默认模型、排序后的第一个模型。配置在启动时加载，

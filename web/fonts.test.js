@@ -22,6 +22,11 @@ async function addFont(page, name) {
   await page.locator('.settings-heading').click();
   await page.locator('.font-menu').waitFor({ state: 'hidden' });
 }
+async function openTypographySample() {
+  await expandProcesses(page);
+  await page.locator('.tool-block').click();
+  await page.locator('.tool-output pre').waitFor();
+}
 async function assertTypography() {
   const prose = await page
     .locator('.markdown p, .markdown h2, .markdown li, .markdown td, .tool-card-header .tool-name')
@@ -55,9 +60,7 @@ try {
   const origin = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178';
   await page.goto(origin);
   await waitForApp(page);
-  await expandProcesses(page);
-  await page.locator('.tool-block').click();
-  await page.locator('.tool-output pre').waitFor();
+  await openTypographySample();
   await page
     .locator('.markdown p')
     .first()
@@ -103,6 +106,7 @@ try {
   await removeFont(page, 'Cascadia Code');
   await page.reload();
   await waitForApp(page);
+  await openTypographySample();
   await openSettings(page);
   assert.deepEqual((await preferences()).english, []);
   await assertTypography();

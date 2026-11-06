@@ -1,6 +1,7 @@
 import { agentStatuses } from './agent-status';
 import { writePreference } from './preferences';
 import type { ThoughtReading } from './thought';
+import type { PaneId } from './pane-target';
 import type { ProcessCursor } from './protocol';
 
 export const historyPageSize = 40;
@@ -9,7 +10,10 @@ export const historyBatchSize = 5;
 export type ProcessReading = { top: number; following: boolean; anchor?: ProcessCursor; offset?: number };
 export type MessageReading = {
   disclosure?: { running: boolean; open: boolean };
-  process?: ProcessReading;
+  /** The turn uses one process window; '' is its reading key. */
+  processSegments?: Map<string, ProcessReading>;
+  /** Selected only by reader activity, never by saving or disposing hosts. */
+  activeProcessSegment?: string;
   scrolls: Map<string, { top: number; left: number }>;
 };
 
@@ -31,11 +35,11 @@ export type PaneReading = {
 
 const readings = new Map<string, PaneReading>();
 
-function key(paneId: string, targetKey: string) {
+function key(paneId: PaneId, targetKey: string) {
   return `${paneId}\0${targetKey}`;
 }
 
-export function readingFor(paneId: string, targetKey: string): PaneReading {
+export function readingFor(paneId: PaneId, targetKey: string): PaneReading {
   const id = key(paneId, targetKey);
   let reading = readings.get(id);
   if (!reading) {
@@ -60,15 +64,15 @@ export function forgetReadings(targetKey: string) {
   for (const [id, reading] of readings) if (reading.targetKey === targetKey) readings.delete(id);
 }
 
-export function requestPaneFocus(paneId: string, targetKey: string, selectEnd = false) {
+export function requestPaneFocus(paneId: PaneId, targetKey: string, selectEnd = false) {
   readingFor(paneId, targetKey).focus = selectEnd ? 'end' : 'caret';
 }
 
-export function paneDomId(paneId: string, name: string) {
+export function paneDomId(paneId: PaneId, name: string) {
   return paneId === 'primary' ? name : `${name}-${paneId}`;
 }
 
-export function messageDomId(paneId: string, messageId: string) {
+export function messageDomId(paneId: PaneId, messageId: string) {
   return paneId === 'primary' ? `message-${messageId}` : `message-${paneId}-${messageId}`;
 }
 

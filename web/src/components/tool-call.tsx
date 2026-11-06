@@ -235,7 +235,9 @@ export function ToolDetail(props: {
         </span>
       </div>
       <Show when={error()}>
-        <p role="alert">{error()}</p>
+        <div class="read-error" role="alert">
+          {error()}
+        </div>
       </Show>
       <Collapsible.Content class="tool-card-body">
         <For each={callIds()}>
@@ -257,7 +259,7 @@ export function ToolDetail(props: {
 function ToolText(props: { text: string }) {
   return (
     <ScrollArea class="tool-scroll">
-      <pre>{props.text}</pre>
+      <pre class="tool-text">{props.text}</pre>
     </ScrollArea>
   );
 }
@@ -292,7 +294,7 @@ function ToolResult(props: {
   grouped: boolean;
 }) {
   const identity = createMemo(() => `${props.sessionId}/${props.messageId}/${props.call.partId}`);
-  const ready = createMemo(() => !!props.call.ready);
+  const inputReadable = createMemo(() => props.call.inputReadable);
   const finished = createMemo(() => !!props.call.summary);
   const [inputLease, setInputLease] = createSignal<ReturnType<typeof toolDetails.retainInput>>();
   const [near, setNear] = createSignal(false);
@@ -311,7 +313,7 @@ function ToolResult(props: {
   });
   createEffect(() => {
     toolDetails.version();
-    if (!near() || !ready()) return;
+    if (!near() || !inputReadable()) return;
     identity();
     const retained = untrack(() =>
       toolDetails.retainInput({
@@ -365,8 +367,8 @@ function ToolResult(props: {
       <Show when={props.grouped}>
         <ToolArguments tool={props.call} directory={props.directory} />
       </Show>
-      <Show when={!ready()}>
-        <span role="status">正在生成参数…</span>
+      <Show when={!inputReadable()}>
+        <span role="status">等待执行…</span>
       </Show>
       <Show when={inputState()?.kind === 'loaded'}>
         <ToolSection kind="input" text={inputText()} />
@@ -375,19 +377,23 @@ function ToolResult(props: {
         <span role="status">正在读取参数…</span>
       </Show>
       <Show when={inputState()?.kind === 'failed'}>
-        <p role="alert">
+        <div class="read-error" role="alert">
           {(inputState() as Extract<DetailState, { kind: 'failed' }>).error}{' '}
-          <Button onClick={() => inputLease()?.retry()}>重试</Button>
-        </p>
+          <Button class="text-button" onClick={() => inputLease()?.retry()}>
+            重试
+          </Button>
+        </div>
       </Show>
       <Show when={state().kind === 'loading'}>
         <span role="status">正在读取结果…</span>
       </Show>
       <Show when={state().kind === 'failed'}>
-        <p role="alert">
+        <div class="read-error" role="alert">
           {(state() as Extract<DetailState, { kind: 'failed' }>).error}{' '}
-          <Button onClick={() => lease()?.retry()}>重试</Button>
-        </p>
+          <Button class="text-button" onClick={() => lease()?.retry()}>
+            重试
+          </Button>
+        </div>
       </Show>
       <Show when={result()}>
         {(result) => {

@@ -1,9 +1,343 @@
 use super::*;
+mod edit;
 use ash_core::{AshError, Content, ProviderData, ToolCallId, ToolOutput, ToolProgress};
 use serde_json::json;
 use std::time::Instant;
 
 const TIME: &str = "2026-10-19T00:00:00.000000000Z";
+
+#[test]
+fn debug_messages_include_inactive_branches_and_withdrawn_inputs() {
+    let (mut c, root) = fixture();
+    let (_, shared) = complete(&mut c, root.id, "shared answer");
+    let (_, old) = complete(&mut c, root.id, "old branch");
+    let withdrawn = submit(&mut c, root.id, "withdrawn");
+    withdraw(&mut c, withdrawn.id, TIME.into()).unwrap();
+    let fork = fork_at(&mut c, root.session_id, Some(shared.id));
+    let (_, new) = complete(&mut c, fork.id, "new branch");
+    let all = debug_messages(&c, root.session_id, None, None).unwrap();
+    assert_eq!(all.messages.len(), 7);
+    assert!(all.messages.iter().any(|message| message.id == old.id));
+    assert!(all.messages.iter().any(|message| message.id == withdrawn.id
+        && matches!(
+            message.state,
+            MessageState::Input {
+                delivery: Delivery::Withdrawn { .. },
+                ..
+            }
+        )));
+    let filtered = debug_messages(&c, root.session_id, Some(fork.id), None).unwrap();
+    let ids: Vec<_> = filtered.messages.iter().map(|message| message.id).collect();
+    assert!(ids.contains(&shared.id) && ids.contains(&new.id));
+    assert!(!ids.contains(&old.id) && !ids.contains(&withdrawn.id));
+    assert_eq!(all.messages[0].preview, "new branch");
+}
+
+#[test]
+fn debug_messages_paginate_by_insertion_order_without_loading_payloads() {
+    let (mut c, root) = fixture();
+    let ids: Vec<_> = (0..45)
+        .map(|index| submit(&mut c, root.id, &format!("input {index}")).id)
+        .collect();
+    let first = debug_messages(&c, root.session_id, None, None).unwrap();
+    assert_eq!(first.messages.len(), 20);
+    assert_eq!(first.messages[0].id, ids[44]);
+    let second = debug_messages(&c, root.session_id, None, first.before).unwrap();
+    let third = debug_messages(&c, root.session_id, None, second.before).unwrap();
+    let actual: Vec<_> = first
+        .messages
+        .iter()
+        .chain(&second.messages)
+        .chain(&third.messages)
+        .map(|message| message.id)
+        .collect();
+    assert_eq!(actual, ids.into_iter().rev().collect::<Vec<_>>());
+    assert!(third.before.is_none());
+}
+
+#[test]
+fn debug_messages_seek_the_session_index_without_sorting_headers() {
+    let (c, root) = fixture();
+    let plan = plan(
+        &c,
+        DEBUG_MESSAGES,
+        params![
+            root.session_id.to_string(),
+            i64::MAX,
+            Option::<String>::None,
+            Option::<String>::None,
+            (crate::HISTORY_LIMIT + 1) as i64
+        ],
+    );
+    assert!(
+        plan.contains("SEARCH m USING INDEX messages_session (session_id=? AND rowid<?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
+}
+
+#[test]
+fn debug_messages_page_work_does_not_grow_with_session_history() {
+    let (mut c, root) = fixture();
+    for _ in 0..30 {
+        submit(&mut c, root.id, "initial input");
+    }
+    let (_, _, baseline) = measure(&mut c, |c| {
+        debug_messages(c, root.session_id, None, None).unwrap()
+    });
+    for _ in 0..400 {
+        submit(&mut c, root.id, "additional input");
+    }
+    let (page, _, after) = measure(&mut c, |c| {
+        debug_messages(c, root.session_id, None, None).unwrap()
+    });
+    assert_eq!(page.messages.len(), crate::HISTORY_LIMIT);
+    assert_eq!(after.fullscan_steps, 0, "{after:?}");
+    assert!(
+        after.vm_steps <= baseline.vm_steps * 2,
+        "page work grew with session history: {baseline:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn debug_branch_page_work_does_not_grow_with_unrelated_messages() {
+    let (mut c, root) = fixture();
+    let (input, shared) = complete(&mut c, root.id, "shared answer");
+    let target = fork_at(&mut c, root.session_id, Some(shared.id));
+    let detached: Vec<_> = (0..45)
+        .map(|index| submit(&mut c, target.id, &format!("detached {index}")).id)
+        .collect();
+    withdraw(&mut c, detached[10], TIME.into()).unwrap();
+    let read = |c: &mut Connection| {
+        let mut ids = Vec::new();
+        let mut before = None;
+        loop {
+            let page = debug_messages(c, root.session_id, Some(target.id), before).unwrap();
+            ids.extend(page.messages.iter().map(|message| message.id));
+            before = page.before;
+            if before.is_none() {
+                return ids;
+            }
+        }
+    };
+    let (before, _, baseline) = measure(&mut c, read);
+    let mut expected: Vec<_> = detached.into_iter().rev().collect();
+    expected.extend([shared.id, input.id]);
+    assert_eq!(before, expected);
+    let sibling = fork_at(&mut c, root.session_id, Some(shared.id));
+    for _ in 0..400 {
+        submit(&mut c, sibling.id, "unrelated input");
+    }
+    let (after, _, stats) = measure(&mut c, read);
+    assert_eq!(after, expected);
+    eprintln!("branch pages: {baseline:?} -> {stats:?}");
+    assert!(
+        stats.vm_steps <= baseline.vm_steps * 2,
+        "branch page work grew with unrelated messages: {baseline:?} -> {stats:?}"
+    );
+}
+
+#[test]
+fn debug_branch_pages_do_not_scan_many_sibling_branches() {
+    let (mut c, root) = fixture();
+    let (input, shared) = complete(&mut c, root.id, "shared answer");
+    let target = fork_at(&mut c, root.session_id, Some(shared.id));
+    let (target_input, target_head) = complete(&mut c, target.id, "target answer");
+    let detached: Vec<_> = (0..45)
+        .map(|index| submit(&mut c, target.id, &format!("detached {index}")).id)
+        .collect();
+    withdraw(&mut c, detached[10], TIME.into()).unwrap();
+    let read = |c: &mut Connection| {
+        let mut ids = Vec::new();
+        let mut before = None;
+        loop {
+            let page = debug_messages(c, root.session_id, Some(target.id), before).unwrap();
+            ids.extend(page.messages.iter().map(|message| message.id));
+            before = page.before;
+            if before.is_none() {
+                return ids;
+            }
+        }
+    };
+    let (initial, _, baseline) = measure(&mut c, read);
+    let mut expected: Vec<_> = detached.into_iter().rev().collect();
+    expected.extend([target_head.id, target_input.id, shared.id, input.id]);
+    assert_eq!(initial, expected);
+    for _ in 0..300 {
+        let sibling = fork_at(&mut c, root.session_id, Some(shared.id));
+        complete(&mut c, sibling.id, "unrelated answer");
+        submit(&mut c, sibling.id, "unrelated detached input");
+    }
+    // Check both the default estimates and the planner's persisted statistics.
+    for analyzed in [false, true] {
+        if analyzed {
+            c.execute_batch("ANALYZE").unwrap();
+        }
+        let (actual, _, stats) = measure(&mut c, read);
+        assert_eq!(actual, expected);
+        assert!(
+            stats.vm_steps <= baseline.vm_steps * 2,
+            "branch page work grew with siblings (analyzed={analyzed}): {baseline:?} -> {stats:?}\n{}",
+            plan(
+                &c,
+                DEBUG_BRANCH_MESSAGES,
+                params![
+                    target.id.to_string(),
+                    i64::MAX,
+                    i64::MAX,
+                    (crate::HISTORY_LIMIT + 1) as i64,
+                    true
+                ]
+            )
+        );
+    }
+}
+
+#[test]
+fn debug_branch_pages_skip_deep_own_and_inherited_prefixes() {
+    let (mut c, root) = fixture();
+    for _ in 0..30 {
+        complete(&mut c, root.id, "initial history");
+    }
+    let (_, _, baseline) = measure(&mut c, |c| {
+        debug_messages(c, root.session_id, Some(root.id), None).unwrap()
+    });
+    for _ in 0..400 {
+        complete(&mut c, root.id, "additional history");
+    }
+    let head = branch(&c, root.id).unwrap().head_message_id;
+    let fork = fork_at(&mut c, root.session_id, head);
+    for analyzed in [false, true] {
+        if analyzed {
+            c.execute_batch("ANALYZE").unwrap();
+        }
+        for target in [root.id, fork.id] {
+            let (page, _, stats) = measure(&mut c, |c| {
+                debug_messages(c, root.session_id, Some(target), None).unwrap()
+            });
+            assert_eq!(page.messages.len(), crate::HISTORY_LIMIT);
+            assert!(
+                stats.vm_steps <= baseline.vm_steps * 2,
+                "deep branch page grew (analyzed={analyzed}): {baseline:?} -> {stats:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn debug_branch_pages_preserve_insertion_order_for_old_queued_inputs_and_nested_forks() {
+    let (mut c, root) = fixture();
+    let queued: Vec<_> = (0..35)
+        .map(|index| submit(&mut c, root.id, &format!("queued {index}")))
+        .collect();
+    for _ in 0..34 {
+        let (_, assistant) = claim(&mut c, root.id);
+        finish(
+            &mut c,
+            assistant.id,
+            MessageResult::Yielded,
+            TIME.into(),
+            Usage::default(),
+        )
+        .unwrap();
+    }
+    // The fork input was inserted before every assistant, including its parent.
+    let fork = fork_at(&mut c, root.session_id, Some(queued[30].id));
+    let (fork_input, _) = complete(&mut c, fork.id, "fork suffix");
+    submit(&mut c, fork.id, "fork queue");
+    let nested = fork_at(&mut c, root.session_id, Some(fork_input.id));
+    complete(&mut c, nested.id, "nested suffix");
+    let earlier = fork_at(&mut c, root.session_id, Some(queued[20].id));
+    for target in [root.id, fork.id, nested.id, earlier.id] {
+        assert_debug_branch_pages_match_parent_path(&c, root.session_id, target);
+    }
+}
+
+fn assert_debug_branch_pages_match_parent_path(
+    c: &Connection,
+    session: SessionId,
+    target: BranchId,
+) {
+    let head = branch(c, target).unwrap().head_message_id;
+    let expected = query(
+        c,
+        "WITH RECURSIVE path(id,parent_id) AS (
+                SELECT id,parent_id FROM messages WHERE id=?1
+                UNION ALL SELECT m.id,m.parent_id FROM messages m JOIN path p ON m.id=p.parent_id
+            ) SELECT m.id FROM messages m WHERE m.id IN (SELECT id FROM path)
+                OR (m.branch_id=?2 AND m.depth IS NULL) ORDER BY m.rowid DESC",
+        params![head.map(|id| id.to_string()), target.to_string()],
+        |row| id::<MessageId>(row, "id"),
+    )
+    .unwrap();
+    let mut actual = Vec::new();
+    let mut before = None;
+    loop {
+        let page = debug_messages(c, session, Some(target), before).unwrap();
+        actual.extend(page.messages.into_iter().map(|message| message.id));
+        before = page.before;
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn debug_messages_reject_foreign_cursors_and_branches() {
+    let (mut c, root) = fixture();
+    let input = submit(&mut c, root.id, "input");
+    let foreign = Branch::root(BranchId::new(), SessionId::new());
+    let tx = c.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO sessions(id,selected_branch_id) VALUES(?1,?2)",
+        params![foreign.session_id.to_string(), foreign.id.to_string()],
+    )
+    .unwrap();
+    create_root(&tx, &foreign).unwrap();
+    tx.commit().unwrap();
+    let foreign_input = submit(&mut c, foreign.id, "foreign input");
+    for result in [
+        debug_messages(&c, root.session_id, Some(foreign.id), None),
+        debug_messages(&c, root.session_id, None, Some(foreign_input.id)),
+    ] {
+        assert!(matches!(result, Err(AshError::App(AppError::NotFound))));
+    }
+    assert!(debug_messages(&c, SessionId::new(), None, Some(input.id)).is_err());
+    assert!(debug_messages(&c, root.session_id, Some(BranchId::new()), None).is_err());
+    assert!(debug_messages(&c, root.session_id, None, Some(MessageId::new())).is_err());
+}
+
+#[test]
+fn debug_messages_bound_unicode_previews_and_do_not_deserialize_private_payloads() {
+    let (mut c, root) = fixture();
+    let text = "调试🙂".repeat(100);
+    let input = submit(&mut c, root.id, &text);
+    let (_, assistant) = claim(&mut c, root.id);
+    let part = tool();
+    confirm(
+        &mut c,
+        assistant.id,
+        vec![part.clone()],
+        Usage::default(),
+        &[],
+    )
+    .unwrap();
+    c.execute_batch("DROP TRIGGER message_part_update").unwrap();
+    c.execute(
+        "UPDATE message_parts SET result_payload='broken',input_payload='broken',provider='broken' WHERE id=?1",
+        [part.id.to_string()],
+    )
+    .unwrap();
+    let page = debug_messages(&c, root.session_id, None, None).unwrap();
+    assert_eq!(page.messages[0].id, assistant.id);
+    assert!(page.messages[0].preview.is_empty());
+    assert_eq!(page.messages[1].id, input.id);
+    assert_eq!(
+        page.messages[1].preview,
+        text.chars().take(160).collect::<String>()
+    );
+}
 fn history_page(
     c: &Connection,
     session: SessionId,
@@ -12,6 +346,76 @@ fn history_page(
 ) -> Result<crate::HistoryPage> {
     super::history_page(c, session, branch, position, crate::HistoryLimit::default())
 }
+#[test]
+fn communications_derive_provenance_from_all_typed_input_origins() {
+    use ash_core::{InputMode, InputOrigin};
+
+    let (mut c, root) = fixture();
+    c.execute_batch("ALTER TABLE sessions ADD COLUMN root_id TEXT")
+        .unwrap();
+    c.execute("UPDATE sessions SET root_id=id", []).unwrap();
+    let user = submit(&mut c, root.id, "not a communication");
+    let sources: Vec<_> = (0..23)
+        .map(|index| {
+            let source = MessageRef {
+                session_id: SessionId::new(),
+                message_id: MessageId::new(),
+                part_id: (index % 3 == 0).then(PartId::new),
+            };
+            let origin = match index % 3 {
+                0 => InputOrigin::Agent {
+                    source: source.clone(),
+                },
+                1 => InputOrigin::AgentFinished {
+                    execution: source.clone(),
+                    result: MessageResult::Yielded,
+                },
+                _ => InputOrigin::RequestCancelled {
+                    request: source.clone(),
+                },
+            };
+            let message = enqueue(
+                &mut c,
+                Submission {
+                    id: MessageId::new(),
+                    branch_id: root.id,
+                    mode: InputMode::Inject,
+                    input: Input::user(format!("communication {index}")),
+                    reply_to: None,
+                    origin,
+                    created_at: TIME.into(),
+                },
+            )
+            .unwrap()
+            .message;
+            (message.id, source)
+        })
+        .collect();
+    let latest = communication_page(&c, root.session_id, None).unwrap();
+    assert_eq!(latest.entries.len(), crate::HISTORY_LIMIT);
+    assert_eq!(latest.entries[0].text, "communication 3");
+    let previous = communication_page(&c, root.session_id, latest.before).unwrap();
+    assert!(previous.before.is_none());
+    let actual: Vec<_> = previous
+        .entries
+        .into_iter()
+        .chain(latest.entries)
+        .map(|entry| (entry.id, entry.source))
+        .collect();
+    assert_eq!(actual, sources);
+    let full = communications(&c, root.session_id).unwrap();
+    assert_eq!(
+        full.iter()
+            .map(|message| (message.id, message.source().unwrap().clone()))
+            .collect::<Vec<_>>(),
+        sources
+    );
+    assert!(matches!(
+        communication_page(&c, root.session_id, Some(user.id)),
+        Err(AshError::App(AppError::Conflict))
+    ));
+}
+
 fn fixture() -> (Connection, Branch) {
     let c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;
@@ -37,7 +441,7 @@ fn submit(c: &mut Connection, branch: BranchId, text: &str) -> Message {
     let result = enqueue(
         c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: MessageId::new(),
             branch_id: branch,
             input: Input::user(text),
@@ -459,36 +863,55 @@ fn persisted_result_budget_matches_active_metadata_without_counting_image_bytes(
 }
 
 #[test]
-fn enqueue_records_activity_only_for_a_new_submission() {
-    let (mut c, root) = fixture();
-    c.execute(
-        "UPDATE sessions SET updated_at='2026-10-18T00:00:00.000000000Z'",
-        [],
-    )
-    .unwrap();
-    let input = submit(&mut c, root.id, "question");
-    let updated_at = |c: &Connection| {
-        c.query_row("SELECT updated_at FROM sessions", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap()
+fn enqueue_updates_activity_only_for_new_followup_or_steer_inputs() {
+    use ash_core::{InputMode, InputOrigin};
+
+    let previous = "2026-10-18T00:00:00.000000000Z";
+    let source = MessageRef {
+        session_id: SessionId::new(),
+        message_id: MessageId::new(),
+        part_id: None,
     };
-    assert_eq!(updated_at(&c), input.created_at);
-    let replay = enqueue(
-        &mut c,
-        Submission {
-            mode: ash_core::InputMode::Active,
-            id: input.id,
-            branch_id: root.id,
-            input: Input::user("question"),
-            origin: ash_core::InputOrigin::User,
-            reply_to: None,
-            created_at: "2026-10-20T00:00:00.000000000Z".into(),
-        },
-    )
-    .unwrap();
-    assert!(!replay.inserted);
-    assert_eq!(updated_at(&c), input.created_at);
+    for mode in [InputMode::Followup, InputMode::Steer, InputMode::Inject] {
+        for origin in [
+            InputOrigin::User,
+            InputOrigin::Agent {
+                source: source.clone(),
+            },
+        ] {
+            let (mut c, root) = fixture();
+            c.execute("UPDATE sessions SET updated_at=?1", [previous])
+                .unwrap();
+            let id = MessageId::new();
+            for (created_at, inserted) in [(TIME, true), ("2026-10-20T00:00:00.000000000Z", false)]
+            {
+                let result = enqueue(
+                    &mut c,
+                    Submission {
+                        mode,
+                        id,
+                        branch_id: root.id,
+                        input: Input::user("question"),
+                        origin: origin.clone(),
+                        reply_to: None,
+                        created_at: created_at.into(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(result.inserted, inserted);
+                let updated_at: String = c
+                    .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
+                    .unwrap();
+                let expected = if mode == InputMode::Inject {
+                    previous
+                } else {
+                    TIME
+                };
+                assert_eq!(updated_at, expected, "mode={mode:?}, origin={origin:?}");
+                assert_eq!(revision(&c, root.session_id), 1);
+            }
+        }
+    }
 }
 
 #[test]
@@ -502,7 +925,7 @@ fn enqueue_rolls_back_the_message_when_recording_activity_fails() {
     assert!(enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input::user("question"),
@@ -517,9 +940,9 @@ fn enqueue_rolls_back_the_message_when_recording_activity_fails() {
 }
 
 #[test]
-fn finish_clamps_activity_to_the_execution_start_when_the_clock_moves_back() {
+fn finish_clamps_the_execution_time_without_changing_session_activity() {
     let (mut c, root) = fixture();
-    submit(&mut c, root.id, "question");
+    let input = submit(&mut c, root.id, "question");
     let started_at = "2026-10-20T00:00:00.000000000Z";
     let (_, assistant) = claim_head(&mut c, root.id, MessageId::new(), started_at.into())
         .unwrap()
@@ -539,14 +962,14 @@ fn finish_clamps_activity_to_the_execution_start_when_the_clock_moves_back() {
     let updated_at: String = c
         .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(updated_at, finished_at.as_str());
+    assert_eq!(updated_at, input.created_at);
 }
 
 #[test]
 fn activity_does_not_move_back_when_new_input_is_older_than_recorded_activity() {
     let (mut c, root) = fixture();
     let at = "2026-10-21T00:00:00.000000000Z";
-    record_activity(&c, root.session_id, at).unwrap();
+    record_submission(&c, root.session_id, at).unwrap();
     let before = revision(&c, root.session_id);
     submit(&mut c, root.id, "question after clock rollback");
     let updated_at: String = c
@@ -566,7 +989,7 @@ fn completion_preserves_activity_from_a_later_queued_input_after_clock_rollback(
         enqueue(
             &mut c,
             Submission {
-                mode: ash_core::InputMode::Active,
+                mode: ash_core::InputMode::Followup,
                 id: MessageId::new(),
                 branch_id: root.id,
                 input: Input::user("next"),
@@ -596,9 +1019,9 @@ fn completion_preserves_activity_from_a_later_queued_input_after_clock_rollback(
 }
 
 #[test]
-fn recovery_clamps_activity_and_finish_to_the_execution_start() {
+fn recovery_clamps_the_execution_time_without_changing_session_activity() {
     let (mut c, root) = fixture();
-    submit(&mut c, root.id, "question");
+    let input = submit(&mut c, root.id, "question");
     let started_at = "2026-10-20T00:00:00.000000000Z";
     let (_, assistant) = claim_head(&mut c, root.id, MessageId::new(), started_at.into())
         .unwrap()
@@ -629,7 +1052,7 @@ fn recovery_clamps_activity_and_finish_to_the_execution_start() {
     let updated_at: String = c
         .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(updated_at, started_at);
+    assert_eq!(updated_at, input.created_at);
     assert_eq!(revision(&c, root.session_id), before + 1);
     assert_eq!(
         recover(&mut c, "2026-10-22T00:00:00.000000000Z").unwrap(),
@@ -669,8 +1092,8 @@ fn recovery_updates_each_running_session_once_and_leaves_idle_sessions_unchanged
     let at = "2026-10-21T00:00:00.000000000Z";
     assert_eq!(recover(&mut c, at).unwrap(), 2);
     for (root, updated_at, revision) in [
-        (&first, at, before[0] + 1),
-        (&second, "2026-10-22T00:00:00.000000000Z", before[1] + 1),
+        (&first, TIME, before[0] + 1),
+        (&second, TIME, before[1] + 1),
         (&idle, TIME, 0),
     ] {
         let actual: (String, u64) = c
@@ -685,14 +1108,14 @@ fn recovery_updates_each_running_session_once_and_leaves_idle_sessions_unchanged
 }
 
 #[test]
-fn finish_records_activity_atomically_with_the_execution_result() {
+fn finish_revises_the_session_atomically_without_changing_activity() {
     let (mut c, root) = fixture();
-    submit(&mut c, root.id, "question");
+    let input = submit(&mut c, root.id, "question");
     let (_, assistant) = claim(&mut c, root.id);
     let before = revision(&c, root.session_id);
     c.execute_batch(
-        "CREATE TRIGGER reject_activity BEFORE UPDATE OF updated_at ON sessions
-         BEGIN SELECT RAISE(ABORT,'reject activity'); END;",
+        "CREATE TRIGGER reject_revision BEFORE UPDATE OF revision ON sessions
+         BEGIN SELECT RAISE(ABORT,'reject revision'); END;",
     )
     .unwrap();
     let at = "2026-10-20T00:00:00.000000000Z";
@@ -706,7 +1129,12 @@ fn finish_records_activity_atomically_with_the_execution_result() {
     .is_err());
     assert!(message(&c, assistant.id).unwrap().result().is_none());
     assert_eq!(revision(&c, root.session_id), before);
-    c.execute_batch("DROP TRIGGER reject_activity").unwrap();
+    c.execute_batch(
+        "DROP TRIGGER reject_revision;
+         CREATE TRIGGER reject_activity BEFORE UPDATE OF updated_at ON sessions
+         BEGIN SELECT RAISE(ABORT,'reject activity'); END;",
+    )
+    .unwrap();
     finish(
         &mut c,
         assistant.id,
@@ -718,7 +1146,12 @@ fn finish_records_activity_atomically_with_the_execution_result() {
     let updated_at: String = c
         .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(updated_at, at);
+    assert_eq!(updated_at, input.created_at);
+    assert_eq!(revision(&c, root.session_id), before + 1);
+    assert_eq!(
+        message(&c, assistant.id).unwrap().result(),
+        Some(&MessageResult::Yielded)
+    );
 }
 
 #[test]
@@ -949,7 +1382,7 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
     let replay = enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: input.id,
             branch_id: new.id,
             input: input.input_content(),
@@ -968,7 +1401,7 @@ fn repeated_fork_and_send_do_not_reset_heads_or_move_the_selection() {
     assert!(enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: input.id,
             branch_id: new.id,
             input: Input::user("changed"),
@@ -1028,7 +1461,7 @@ fn consumption_cannot_take_agent_input_from_another_branch() {
     let received = enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input::user("old delivery"),
@@ -1387,7 +1820,7 @@ fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_
     let received = enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Steer,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input::user("agent input"),
@@ -1436,7 +1869,7 @@ fn confirmation_and_consumption_roll_back_together_and_terminal_messages_reject_
     assert_eq!(
         consumed.delivery(),
         Some(&Delivery::Consumed {
-            by: active.reference(Some(part.id))
+            by: active.part_reference(part.id)
         })
     );
     assert_eq!(consumed.queue_order(), received.queue_order());
@@ -1470,7 +1903,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
     let input = enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input {
@@ -1514,7 +1947,7 @@ fn confirmed_provider_data_and_binary_images_survive_restart_without_replaying_w
     let updated_at: String = c
         .query_row("SELECT updated_at FROM sessions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(updated_at, recovered_at);
+    assert_eq!(updated_at, queued.created_at);
     let restored = message(&c, active.id).unwrap();
     assert_eq!(restored.parts, vec![reasoning]);
     assert_eq!(restored.usage(), usage);
@@ -1660,7 +2093,7 @@ fn model_context_stops_before_covered_images_and_invalidates_only_old_continuati
     enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input {
@@ -1774,12 +2207,20 @@ fn history_queue_and_parts_queries_use_indexes() {
     );
     let queue_plan = plan(&c, QUEUE, [root.id.to_string()]);
     assert!(queue_plan.contains("messages_queue"), "{queue_plan}");
-    let parts_plan = plan(&c, PARTS, [encode(&vec![head.id]).unwrap()]);
+    let parts_plan = plan(
+        &c,
+        PARTS,
+        params![encode(&vec![head.id]).unwrap(), Option::<i64>::None],
+    );
     assert!(
         parts_plan.contains("SEARCH p USING INDEX sqlite_autoindex_message_parts_"),
         "{parts_plan}"
     );
-    let images_plan = plan(&c, IMAGES, [encode(&vec![head.id]).unwrap()]);
+    let images_plan = plan(
+        &c,
+        IMAGES,
+        params![encode(&vec![head.id]).unwrap(), Option::<i64>::None],
+    );
     assert!(
         images_plan.contains("SEARCH p USING INDEX sqlite_autoindex_message_parts_"),
         "{images_plan}"
@@ -1876,7 +2317,7 @@ fn unrelated_branches_do_not_increase_path_reads_or_copy_large_images() {
     enqueue(
         &mut c,
         Submission {
-            mode: ash_core::InputMode::Active,
+            mode: ash_core::InputMode::Followup,
             id: MessageId::new(),
             branch_id: root.id,
             input: Input {
@@ -2186,7 +2627,22 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
     let (mut c, root) = fixture();
     let input = submit(&mut c, root.id, "mixed execution");
     let (_, assistant) = claim(&mut c, root.id);
-    let report = submit(&mut c, root.id, "received report");
+    let report = enqueue(
+        &mut c,
+        Submission {
+            mode: ash_core::InputMode::Steer,
+            id: MessageId::new(),
+            branch_id: root.id,
+            input: Input::user("received report"),
+            reply_to: None,
+            origin: ash_core::InputOrigin::Agent {
+                source: assistant.reference(None),
+            },
+            created_at: TIME.into(),
+        },
+    )
+    .unwrap()
+    .message;
     let received = Part::new(PartBody::Received {
         input_ids: vec![report.id],
     });
@@ -2245,6 +2701,7 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
         public_message(c, root.session_id, assistant.id).unwrap()
     });
     assert_eq!(overview.overview.tool_count, 4);
+    assert!(overview.overview.user_receipts.is_empty());
     assert_eq!(overview.overview.process_count, 998);
     assert!(
         overview.overview.copy.is_none(),
@@ -2295,4 +2752,574 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
         seen = previous;
     }
     assert_eq!(seen, expected);
+}
+
+#[test]
+fn automatic_start_skips_inject_but_resume_can_start_it() {
+    let (mut c, root) = fixture();
+    let inject = enqueue(
+        &mut c,
+        Submission {
+            mode: ash_core::InputMode::Inject,
+            id: MessageId::new(),
+            branch_id: root.id,
+            input: Input::user("inject"),
+            reply_to: None,
+            origin: ash_core::InputOrigin::User,
+            created_at: TIME.into(),
+        },
+    )
+    .unwrap()
+    .message;
+    assert!(claim_authorized(
+        &mut c,
+        root.id,
+        MessageId::new(),
+        TIME.into(),
+        super::super::StartPermission::Queued
+    )
+    .unwrap()
+    .is_none());
+    let followup = submit(&mut c, root.id, "followup");
+    let (claimed, execution) = claim_authorized(
+        &mut c,
+        root.id,
+        MessageId::new(),
+        TIME.into(),
+        super::super::StartPermission::Resume,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(claimed.id, followup.id);
+    assert_eq!(inbox(&c, root.id).unwrap()[0].id, inject.id);
+    finish(
+        &mut c,
+        execution.id,
+        MessageResult::Yielded,
+        TIME.into(),
+        Usage::default(),
+    )
+    .unwrap();
+    let (claimed, _) = claim_authorized(
+        &mut c,
+        root.id,
+        MessageId::new(),
+        TIME.into(),
+        super::super::StartPermission::Resume,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(claimed.id, inject.id);
+}
+
+#[test]
+fn receivable_input_work_does_not_grow_with_execution_history() {
+    let stats: Vec<_> = [30, 430]
+        .into_iter()
+        .map(|history| {
+            let (mut c, root) = fixture();
+            for _ in 0..history {
+                complete(&mut c, root.id, "past execution");
+            }
+            submit(&mut c, root.id, "start");
+            let (_, execution) = claim(&mut c, root.id);
+            for _ in 0..25 {
+                submit(&mut c, root.id, "ordinary followup");
+            }
+            let (available, _, stats) = measure(&mut c, |c| {
+                input_receivable(c, root.id, execution.id).unwrap()
+            });
+            assert!(!available);
+            stats
+        })
+        .collect();
+    eprintln!("receivable probes: {stats:?}");
+    assert!(
+        stats[1].vm_steps <= stats[0].vm_steps * 2,
+        "receivable probe grew with execution history: {stats:?}"
+    );
+}
+
+#[test]
+fn receivable_input_requires_the_supplied_running_execution() {
+    for mode in [ash_core::InputMode::Steer, ash_core::InputMode::Inject] {
+        let (mut c, root) = fixture();
+        submit(&mut c, root.id, "start");
+        let (_, execution) = claim(&mut c, root.id);
+        enqueue(
+            &mut c,
+            Submission {
+                mode,
+                id: MessageId::new(),
+                branch_id: root.id,
+                input: Input::user("receivable input"),
+                reply_to: None,
+                origin: ash_core::InputOrigin::User,
+                created_at: TIME.into(),
+            },
+        )
+        .unwrap();
+        assert!(!input_receivable(&c, root.id, MessageId::new()).unwrap());
+        assert!(!input_receivable(&c, BranchId::new(), execution.id).unwrap());
+        assert!(input_receivable(&c, root.id, execution.id).unwrap());
+        finish(
+            &mut c,
+            execution.id,
+            MessageResult::Yielded,
+            TIME.into(),
+            Usage::default(),
+        )
+        .unwrap();
+        assert!(!input_receivable(&c, root.id, execution.id).unwrap());
+    }
+}
+
+#[test]
+fn promoted_followup_keeps_original_identity_for_replay_and_reverts_on_finish() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let input = submit(&mut c, root.id, "queued");
+    assert!(!input_receivable(&c, root.id, execution.id).unwrap());
+    assert!(promote_input(&mut c, root.id, input.id, MessageId::new()).is_err());
+    let super::super::InputPromotion::Changed(promoted) =
+        promote_input(&mut c, root.id, input.id, execution.id).unwrap()
+    else {
+        panic!("first promotion must change the input");
+    };
+    assert_eq!(promoted.input_mode(), Some(ash_core::InputMode::Steer));
+    assert_eq!(promoted.id, input.id);
+    assert!(input_receivable(&c, root.id, execution.id).unwrap());
+    assert_eq!(inbox(&c, root.id).unwrap()[0].id, input.id);
+    let retry = enqueue(
+        &mut c,
+        Submission {
+            mode: ash_core::InputMode::Followup,
+            id: input.id,
+            branch_id: root.id,
+            input: input.input_content(),
+            reply_to: None,
+            origin: ash_core::InputOrigin::User,
+            created_at: TIME.into(),
+        },
+    )
+    .unwrap();
+    assert!(!retry.inserted);
+    assert_eq!(retry.message.input_mode(), Some(ash_core::InputMode::Steer));
+    finish(
+        &mut c,
+        execution.id,
+        MessageResult::Yielded,
+        TIME.into(),
+        Usage::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        message(&c, input.id).unwrap().input_mode(),
+        Some(ash_core::InputMode::Followup)
+    );
+    assert!(!input_receivable(&c, root.id, execution.id).unwrap());
+}
+
+#[test]
+fn repeated_promotion_is_a_replay_without_a_revision_or_payload_read() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let input = submit(&mut c, root.id, "queued");
+    let revision = selected(&c, root.session_id).unwrap().1;
+    assert!(matches!(
+        promote_input(&mut c, root.id, input.id, execution.id).unwrap(),
+        super::super::InputPromotion::Changed(_)
+    ));
+    assert_eq!(selected(&c, root.session_id).unwrap().1, revision + 1);
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+        [input.id.to_string()],
+    )
+    .unwrap();
+    assert!(message_exists(&c, input.id).unwrap());
+    assert!(!message_exists(&c, MessageId::new()).unwrap());
+    assert!(matches!(
+        promote_input(&mut c, root.id, input.id, execution.id).unwrap(),
+        super::super::InputPromotion::Replay
+    ));
+    assert_eq!(selected(&c, root.session_id).unwrap().1, revision + 1);
+}
+
+#[test]
+fn submission_header_conflicts_are_rejected_before_loading_parts() {
+    let (mut c, root) = fixture();
+    let input = submit(&mut c, root.id, "queued");
+    c.execute_batch("DROP TRIGGER message_part_update;")
+        .unwrap();
+    c.execute(
+        "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+        [input.id.to_string()],
+    )
+    .unwrap();
+    for (mode, reply_to, origin) in [
+        (
+            ash_core::InputMode::Steer,
+            None,
+            ash_core::InputOrigin::User,
+        ),
+        (
+            ash_core::InputMode::Followup,
+            Some(input.reference(None)),
+            ash_core::InputOrigin::User,
+        ),
+        (
+            ash_core::InputMode::Followup,
+            None,
+            ash_core::InputOrigin::Agent {
+                source: input.reference(None),
+            },
+        ),
+    ] {
+        let result = enqueue(
+            &mut c,
+            Submission {
+                mode,
+                id: input.id,
+                branch_id: root.id,
+                input: input.input_content(),
+                reply_to,
+                origin,
+                created_at: TIME.into(),
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ash_core::AshError::App(AppError::Conflict))
+        ));
+    }
+}
+
+#[test]
+fn recovery_reverts_unconsumed_promotions() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let input = submit(&mut c, root.id, "queued");
+    promote_input(&mut c, root.id, input.id, execution.id).unwrap();
+    recover(&mut c, TIME).unwrap();
+    assert_eq!(
+        message(&c, input.id).unwrap().input_mode(),
+        Some(ash_core::InputMode::Followup)
+    );
+}
+
+#[test]
+fn confirmation_rejects_followup_until_promoted_and_preserves_its_effective_mode() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let input = submit(&mut c, root.id, "followup");
+    let part = Part::new(PartBody::Received {
+        input_ids: vec![input.id],
+    });
+    let consumption = [Consumption {
+        input: input.id,
+        part: part.id,
+    }];
+    assert!(confirm(
+        &mut c,
+        execution.id,
+        vec![part.clone()],
+        Usage::default(),
+        &consumption
+    )
+    .is_err());
+    assert!(message(&c, execution.id).unwrap().parts.is_empty());
+    promote_input(&mut c, root.id, input.id, execution.id).unwrap();
+    confirm(
+        &mut c,
+        execution.id,
+        vec![part],
+        Usage::default(),
+        &consumption,
+    )
+    .unwrap();
+    finish(
+        &mut c,
+        execution.id,
+        MessageResult::Yielded,
+        TIME.into(),
+        Usage::default(),
+    )
+    .unwrap();
+    let consumed = message(&c, input.id).unwrap();
+    assert_eq!(consumed.input_mode(), Some(ash_core::InputMode::Steer));
+    assert!(matches!(
+        consumed.delivery(),
+        Some(Delivery::Consumed { .. })
+    ));
+}
+
+#[test]
+fn public_inputs_validate_scope_type_and_order() {
+    let (mut c, root) = fixture();
+    let first = submit(&mut c, root.id, "one");
+    let second = submit(&mut c, root.id, "two");
+    let values = public_inputs(&c, root.session_id, vec![second.id, first.id]).unwrap();
+    assert_eq!(
+        values.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![second.id, first.id]
+    );
+    assert!(public_inputs(&c, SessionId::new(), vec![first.id]).is_err());
+    assert!(public_inputs(&c, root.session_id, vec![first.id, first.id]).is_err());
+    assert!(public_inputs(&c, root.session_id, vec![MessageId::new()]).is_err());
+    assert!(public_inputs(&c, root.session_id, vec![first.id; 33]).is_err());
+    let (_, execution) = claim(&mut c, root.id);
+    assert!(public_inputs(&c, root.session_id, vec![execution.id]).is_err());
+}
+
+#[tokio::test]
+async fn copying_consumed_promotion_preserves_original_mode_and_maps_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = super::super::Store::open(dir.path()).await.unwrap();
+    let project = store
+        .register_project(dir.path().into(), None)
+        .await
+        .unwrap();
+    let session = SessionId::new();
+    let branch = BranchId::new();
+    let at = super::super::now();
+    store
+        .create_session(crate::Session {
+            id: session,
+            project_id: project.id,
+            parent_id: None,
+            root_id: session,
+            selected_branch_id: branch,
+            name: "root".into(),
+            title: None,
+            config: ash_agent::AgentConfig::new(ash_core::ModelId::new("p/m"), None, None),
+            archived: false,
+            revision: 0,
+            origin: None,
+            created_at: at.clone(),
+            updated_at: at,
+        })
+        .await
+        .unwrap();
+    store
+        .send(branch, MessageId::new(), Input::user("start"), None, None)
+        .await
+        .unwrap();
+    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    let (input, _) = store
+        .send(
+            branch,
+            MessageId::new(),
+            Input::user("followup"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .promote_input(branch, input.id, execution.id)
+        .await
+        .unwrap();
+    let part = Part::new(PartBody::Received {
+        input_ids: vec![input.id],
+    });
+    store
+        .confirm(
+            execution.id,
+            vec![part.clone()],
+            Usage::default(),
+            vec![(input.id, part.id)],
+        )
+        .await
+        .unwrap();
+    store
+        .finish(execution.id, MessageResult::Yielded, Usage::default())
+        .await
+        .unwrap();
+    let destination = SessionId::new();
+    store.copy_session(session, destination).await.unwrap();
+    let (raw_mode, promotion, delivery): (String, String, String) = store.call(move |c| {
+        c.query_row("SELECT input_mode,steer_by,delivery_by FROM messages WHERE session_id=?1 AND steer_by IS NOT NULL", [destination.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db)
+    }).await.unwrap();
+    assert_eq!(raw_mode, "followup");
+    assert_eq!(promotion, delivery);
+    assert_ne!(promotion, execution.id.to_string());
+    store
+        .call(move |c| {
+            assert_debug_branch_pages_match_parent_path(c, session, branch);
+            let copied_branch = selected(c, destination)?.0;
+            assert_debug_branch_pages_match_parent_path(c, destination, copied_branch);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[test]
+fn persisted_receipts_include_only_users_in_original_queue_order() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let first = submit(&mut c, root.id, "first user");
+    let agent = enqueue(
+        &mut c,
+        Submission {
+            mode: ash_core::InputMode::Steer,
+            id: MessageId::new(),
+            branch_id: root.id,
+            input: Input::user("agent report"),
+            reply_to: None,
+            origin: ash_core::InputOrigin::Agent {
+                source: execution.reference(None),
+            },
+            created_at: TIME.into(),
+        },
+    )
+    .unwrap()
+    .message;
+    let second = submit(&mut c, root.id, "second user");
+    promote_input(&mut c, root.id, first.id, execution.id).unwrap();
+    promote_input(&mut c, root.id, second.id, execution.id).unwrap();
+    let receipt = Part::new(PartBody::Received {
+        input_ids: vec![first.id, agent.id, second.id],
+    });
+    confirm(
+        &mut c,
+        execution.id,
+        vec![Part::text("before"), receipt.clone()],
+        Usage::default(),
+        &[
+            Consumption {
+                input: first.id,
+                part: receipt.id,
+            },
+            Consumption {
+                input: agent.id,
+                part: receipt.id,
+            },
+            Consumption {
+                input: second.id,
+                part: receipt.id,
+            },
+        ],
+    )
+    .unwrap();
+    let view = public_message(&c, root.session_id, execution.id).unwrap();
+    assert_eq!(
+        view.overview.user_receipts,
+        vec![crate::UserReceipt {
+            part_id: receipt.id,
+            position: 1,
+            input_ids: vec![first.id, second.id],
+        }]
+    );
+    let stored = message(&c, execution.id).unwrap();
+    assert_eq!(stored.parts[1].body, receipt.body);
+    assert_eq!(message(&c, agent.id).unwrap().origin(), agent.origin());
+}
+
+#[test]
+fn public_inputs_return_image_metadata_without_loading_image_blobs() {
+    let (mut c, root) = fixture();
+    let input = enqueue(
+        &mut c,
+        Submission {
+            mode: ash_core::InputMode::Followup,
+            id: MessageId::new(),
+            branch_id: root.id,
+            input: Input {
+                content: vec![Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![42; 4096].into(),
+                }],
+            },
+            reply_to: None,
+            origin: ash_core::InputOrigin::User,
+            created_at: TIME.into(),
+        },
+    )
+    .unwrap()
+    .message;
+    c.execute_batch("DROP TABLE part_images").unwrap();
+    let public = public_inputs(&c, root.session_id, vec![input.id]).unwrap();
+    let json = serde_json::to_string(&public).unwrap();
+    assert!(json.contains("image/png"));
+    assert!(!json.contains("42,42,42"));
+}
+
+#[test]
+fn public_inputs_reject_oversized_headers_before_reading_payloads() {
+    let (mut c, root) = fixture();
+    let input = submit(&mut c, root.id, "placeholder");
+    c.execute_batch("DROP TRIGGER message_part_update").unwrap();
+    // Invalid JSON proves the oversized body was not parsed before the budget check.
+    c.execute(
+        "UPDATE message_parts SET payload=?1 WHERE message_id=?2",
+        params!["x".repeat(crate::MESSAGE_BYTES + 1), input.id.to_string()],
+    )
+    .unwrap();
+    assert!(matches!(public_inputs(&c, root.session_id, vec![input.id]),
+        Err(AshError::App(AppError::MessageTooLarge { message_id })) if message_id == input.id));
+}
+
+#[test]
+fn public_overview_orders_multiple_receipts_before_final_text() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "start");
+    let (_, execution) = claim(&mut c, root.id);
+    let first = submit(&mut c, root.id, "first");
+    let second = submit(&mut c, root.id, "second");
+    promote_input(&mut c, root.id, first.id, execution.id).unwrap();
+    promote_input(&mut c, root.id, second.id, execution.id).unwrap();
+    let one = Part::new(PartBody::Received {
+        input_ids: vec![first.id],
+    });
+    let two = Part::new(PartBody::Received {
+        input_ids: vec![second.id],
+    });
+    let final_text = Part::text("answer");
+    confirm(
+        &mut c,
+        execution.id,
+        vec![
+            one.clone(),
+            Part::text("intermediate"),
+            two.clone(),
+            final_text.clone(),
+        ],
+        Usage::default(),
+        &[
+            Consumption {
+                input: first.id,
+                part: one.id,
+            },
+            Consumption {
+                input: second.id,
+                part: two.id,
+            },
+        ],
+    )
+    .unwrap();
+    let view = public_message(&c, root.session_id, execution.id).unwrap();
+    assert_eq!(view.overview.outside, vec![one.id, two.id, final_text.id]);
+    assert_eq!(
+        view.parts
+            .iter()
+            .map(|part| part.position)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 3]
+    );
+    assert_eq!(
+        view.overview
+            .user_receipts
+            .iter()
+            .map(|receipt| receipt.position)
+            .collect::<Vec<_>>(),
+        vec![0, 2]
+    );
 }

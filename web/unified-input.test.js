@@ -43,7 +43,7 @@ try {
       [textPart('report-text', '**Raw report**\nSecond line')],
       {
         role: 'user',
-        mode: 'passive',
+        mode: 'inject',
         execution: null,
         queue_order: '2',
         origin: {
@@ -58,7 +58,7 @@ try {
       },
     );
     if (width === 375) {
-      anchor.mode = 'passive';
+      anchor.mode = 'inject';
       anchor.origin = report.origin;
       output.execution.result = { kind: 'failed', error: 'fixture failure' };
     }
@@ -71,7 +71,7 @@ try {
     const sockets = await mockRpc(page, (call, socket) => {
       switch (call.method) {
         case 'initialize':
-          return { protocol_version: 8, instance_id: 'unified-input' };
+          return { protocol_version: 10, instance_id: 'unified-input' };
         case 'model/list':
           return { current: '', choices: [] };
         case 'subscription/unsubscribe':
@@ -88,6 +88,9 @@ try {
               branches: call.params.scope.kind === 'session' ? [makeBranch(session.id, output.id)] : [],
             },
           };
+        case 'session/inputs':
+          assert.deepEqual(call.params.input_ids, [report.id]);
+          return [sockets.messageView(report)];
         case 'session/detail':
           assert.equal(call.params.message_id, report.id);
           socket.send(
@@ -115,30 +118,22 @@ try {
     );
     assert.equal(await page.getByRole('button', { name: '重试输入', exact: true }).count(), 0);
     if (width === 375) {
-      assert.equal(await page.locator('#message-anchor .user-step').count(), 0);
-      await page.locator('#message-anchor').getByText('Agent 完成通知', { exact: true }).waitFor();
+      const anchor = page.locator('#message-anchor .user-step');
+      await anchor.waitFor();
+      assert.equal(await anchor.locator('a.input-source').getAttribute('href'), '/sessions/child');
+      assert.match(await anchor.innerText(), /start/);
     }
-    const toggle = page.getByRole('button', { name: '接收了 1 条输入', exact: true });
-    await toggle.waitFor();
+    const reportBubble = page.locator('.user-step').filter({ has: page.locator('[data-input="report"]') });
+    await reportBubble.waitFor();
     assert.equal(
       sockets.calls.filter((call) => call.method === 'session/detail').length,
       0,
-      'Collapsed receipts do not fetch bodies',
+      'A role input renders from session/inputs, not a collapsed detail fetch',
     );
     const answer = await page.locator('[data-step="text"] .markdown').first().elementHandle();
-    await toggle.click();
-    await page.locator('[data-input="report"]').waitFor();
-    await page.locator('[data-input="report"]').getByText('Agent 完成通知', { exact: true }).waitFor();
-    assert.equal(
-      await page.locator('[data-input="report"] .prose').textContent(),
-      '**Raw report**\nSecond line',
-    );
-    assert.equal(await page.locator('[data-input="report"] strong').count(), 0);
-    assert.equal(sockets.calls.filter((call) => call.method === 'session/detail').length, 1);
-    assert.ok(await answer.evaluate((node) => node.isConnected), 'Unrelated answer survives detail loading');
-    await toggle.click();
-    await page.locator('[data-input="report"]').waitFor({ state: 'detached' });
-    assert.ok(await answer.evaluate((node) => node.isConnected));
+    assert.equal(await reportBubble.locator('.prose').textContent(), '**Raw report**\nSecond line');
+    assert.equal(await reportBubble.locator('strong').count(), 0);
+    assert.ok(await answer.evaluate((node) => node.isConnected), 'Unrelated answer survives input rendering');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(errors, []);
     await page.close();

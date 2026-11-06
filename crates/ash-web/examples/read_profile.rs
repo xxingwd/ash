@@ -155,23 +155,17 @@ async fn main() -> anyhow::Result<()> {
         for depth in 0..if index == 0 { count } else { 1 } {
             let message = MessageId::new();
             tx.execute("INSERT INTO messages(id,session_id,branch_id,parent_id,depth,role,kind,execution_kind,started_at,created_at) VALUES(?1,?2,?3,?4,?5,'assistant','normal','running',?6,?6)", rusqlite::params![message.to_string(),session.to_string(),branch.to_string(),parent,depth as i64,at])?;
-            let mut public_bytes = 1024;
             for position in 0..parts_per_message {
                 let part = ash_core::PartId::new();
                 let output = json!({"Ok":{"text":"output中🙂".repeat(512),"attachments":[]}});
                 let body = json!({"kind":"tool","call_id":format!("call-{depth}-{position}"),"name":"bash","progress":{"kind":"finished","preview":{"description":"printf fixture","resource":null,"changes":null,"waiting_for_agent":false},"result":{"success":true}}});
                 let input =
                     json!({"command":"printf fixture","argument":"x".repeat(argument_bytes)});
-                public_bytes += body.to_string().len() + 160;
                 tx.execute("INSERT INTO message_parts(id,message_id,position,kind,payload,result_payload,input_payload) VALUES(?1,?2,?3,'tool',?4,?5,?6)",rusqlite::params![part.to_string(),message.to_string(),position as i64,body.to_string(),output.to_string(),input.to_string()])?;
                 if index == 0 {
                     result_identity = Some((message, part));
                 }
             }
-            tx.execute(
-                "UPDATE messages SET public_bytes=?1 WHERE id=?2",
-                rusqlite::params![public_bytes as i64, message.to_string()],
-            )?;
             tx.execute("UPDATE messages SET execution_kind='finished',finished_at=?1,result=?2 WHERE id=?3",rusqlite::params![at,json!({"kind":"yielded"}).to_string(),message.to_string()])?;
             parent = Some(message.to_string());
         }
@@ -190,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
     let serving = app.clone();
     let server = tokio::spawn(async move { ash_web::serve(serving, listener).await });
     let (mut socket, _) = connect_async(format!("ws://{address}/rpc")).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":8})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":10})).await?;
     let (initialized, _) = receive(&mut socket).await?;
     anyhow::ensure!(initialized.get("error").is_none(), "{initialized}");
     let (_, project_bytes) = snapshot(
@@ -242,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     let started = Instant::now();
-    app.send(stream_branch, MessageId::new(), "stream".into(), None)
+    app.followup(stream_branch, MessageId::new(), "stream".into(), None)
         .await?;
     let mut stream_bytes = 0;
     let mut publications = 0;
@@ -306,7 +300,7 @@ async fn profile_copy(path: &std::path::Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let (mut socket, _) = connect_async(format!("ws://{address}/rpc")).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":8})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":10})).await?;
     let (initialized, _) = receive(&mut socket).await?;
     anyhow::ensure!(initialized.get("error").is_none(), "initialize failed");
     let mut samples = Vec::new();

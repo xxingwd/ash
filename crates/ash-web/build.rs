@@ -11,6 +11,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let web = Path::new(&env::var("CARGO_MANIFEST_DIR")?)
         .join("../../web")
         .canonicalize()?;
+    let output = env::var("OUT_DIR")?;
+    // Cargo builds must not reinstall dependencies used by a running Vite server.
+    let frontend = Path::new(&output).join("frontend");
+    fs::create_dir_all(&frontend)?;
     for source in [
         "src",
         "public",
@@ -21,16 +25,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         "vite.config.ts",
     ] {
         println!("cargo:rerun-if-changed={}", web.join(source).display());
+        copy(&web.join(source), &frontend.join(source))?;
     }
-    let output = env::var("OUT_DIR")?;
     // Development/build tools are only needed at compile time. Every resulting chunk,
     // font and license is embedded, including assets loaded through dynamic imports.
-    if !web.join("node_modules").is_dir() {
-        npm(&web, &["ci", "--no-audit", "--no-fund"], &output)?;
+    let installed = frontend.join("node_modules/.ash-dependencies");
+    let expected = [
+        fs::read(frontend.join("package.json"))?,
+        fs::read(frontend.join("package-lock.json"))?,
+    ]
+    .concat();
+    if fs::read(&installed).ok().as_deref() != Some(expected.as_slice()) {
+        npm(&frontend, &["ci", "--no-audit", "--no-fund"], &output)?;
+        fs::write(installed, expected)?;
     }
     let dist = Path::new(&output).join("web");
     npm(
-        &web,
+        &frontend,
         &[
             "run",
             "build",
@@ -68,6 +79,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     source.push_str("];\n");
     fs::write(Path::new(&output).join("web_assets.rs"), source)?;
+    Ok(())
+}
+
+fn copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if source.is_dir() {
+        if destination.exists() {
+            fs::remove_dir_all(destination)?;
+        }
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(source, destination)?;
+    }
     Ok(())
 }
 

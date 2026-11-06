@@ -49,6 +49,8 @@ pub struct Provider {
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub protocol: Protocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     pub name: Option<String>,
     pub context_window: Option<usize>,
     #[serde(default)]
@@ -103,6 +105,13 @@ impl Models {
             for (id, model) in provider.models {
                 anyhow::ensure!(!id.trim().is_empty(), "model names cannot be empty");
                 let reference = format!("{provider_id}/{id}");
+                let base_url = validate_url(
+                    provider.base_url.as_deref(),
+                    &reference,
+                    "provider base_url",
+                )?;
+                let endpoint =
+                    validate_url(model.endpoint.as_deref(), &reference, "model endpoint")?;
                 entries.insert(
                     reference.clone(),
                     Entry {
@@ -112,7 +121,8 @@ impl Models {
                             .with_context(|| format!("{reference}: invalid context_window"))?,
                         provider: ProviderConfig {
                             protocol: model.protocol,
-                            base_url: provider.base_url.clone(),
+                            base_url: base_url.clone(),
+                            endpoint,
                             api_key: SecretString::from(
                                 provider.api_key.clone().unwrap_or_default(),
                             ),
@@ -258,6 +268,15 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+fn validate_url(value: Option<&str>, reference: &str, field: &str) -> Result<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    ash_protocol::validate_http_endpoint(value)
+        .map_err(|error| anyhow::anyhow!("{reference}: invalid {field}: {error}"))?;
+    Ok(Some(value.to_owned()))
+}
+
 fn resolve_context_window(configured: Option<usize>) -> Result<usize> {
     let value = configured.unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS);
     if value == 0 {
@@ -278,6 +297,7 @@ mod tests {
             provider: ProviderConfig {
                 protocol: Protocol::Responses,
                 base_url: None,
+                endpoint: None,
                 api_key: SecretString::from(key),
                 model_config: ModelConfig::default(),
             },
@@ -369,6 +389,58 @@ providers:
     }
 
     #[test]
+    fn rejects_invalid_configured_urls_before_building_models() {
+        for (field, value) in [
+            ("endpoint", "not-a-url"),
+            ("endpoint", "ftp://example.test"),
+            ("base_url", "https://user:pass@example.test"),
+        ] {
+            let yaml = if field == "endpoint" {
+                format!(
+                    "providers:\n  p:\n    base_url: https://example.test\n    models:\n      m:\n        protocol: openai\n        endpoint: {value}\n"
+                )
+            } else {
+                format!(
+                    "providers:\n  p:\n    base_url: {value}\n    models:\n      m:\n        protocol: openai\n"
+                )
+            };
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert!(Models::from_config(config).is_err(), "{field}: {value}");
+        }
+    }
+
+    #[test]
+    fn models_without_endpoint_keep_using_provider_base_url() {
+        let config: Config = serde_yaml::from_str(
+            "providers:\n  p:\n    base_url: https://example.test/root\n    models:\n      m:\n        protocol: openai\n",
+        )
+        .unwrap();
+        let models = Models::from_config(config).unwrap();
+        let entry = models.entry("p/m").unwrap();
+        assert_eq!(entry.provider.endpoint, None);
+        assert_eq!(
+            entry.provider.base_url.as_deref(),
+            Some("https://example.test/root")
+        );
+    }
+
+    #[test]
+    fn models_without_provider_url_use_protocol_default() {
+        let config: Config = serde_yaml::from_str(
+            "providers:\n  p:\n    models:\n      m:\n        protocol: openai\n",
+        )
+        .unwrap();
+        let models = Models::from_config(config).unwrap();
+        let entry = models.entry("p/m").unwrap();
+        assert_eq!(entry.provider.base_url, None);
+        assert_eq!(entry.provider.endpoint, None);
+        assert_eq!(
+            entry.provider.protocol.default_base_url(),
+            "https://api.openai.com"
+        );
+    }
+
+    #[test]
     fn configuration_is_complete_without_cli_or_implicit_environment_overrides() {
         let config: Config = serde_yaml::from_str(
             r#"
@@ -378,6 +450,7 @@ providers:
     api_key: "{env:EXPLICIT_KEY}"
     models:
       coding:
+        endpoint: https://example.test/custom
         protocol: openai-responses
         name: Coding Display
         context_window: 32000
@@ -399,6 +472,10 @@ providers:
         assert_eq!(
             entry.provider.base_url.as_deref(),
             Some("https://example.test")
+        );
+        assert_eq!(
+            entry.provider.endpoint.as_deref(),
+            Some("https://example.test/custom")
         );
         assert_eq!(entry.provider.api_key.expose_secret(), "{env:EXPLICIT_KEY}");
         assert!(entry.client.get().is_none());

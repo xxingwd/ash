@@ -16,6 +16,150 @@ const browser = await chromium.launch({
 });
 const frames = (page) =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+async function checkThinkingCode(width, colorScheme) {
+  const page = await browser.newPage({
+    viewport: { width, height: width < 600 ? 812 : 960 },
+    colorScheme,
+  });
+  try {
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const fixture = await mockConversation(page, 'Earlier answer');
+    await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
+    await waitForApp(page);
+    const line = (index) => `Thinking code line ${index}: ${'wide content '.repeat(24)}`;
+    const thought = {
+      id: 'code-thought',
+      body: {
+        kind: 'reasoning',
+        elapsed_seconds: 0,
+        text: `\`\`\`text\n${Array.from({ length: 60 }, (_, index) => line(index)).join('\n')}`,
+        finished: false,
+      },
+    };
+    const message = makeMessage('thinking-code', 'render-session', [thought], {
+      parent_id: 'output-entry',
+      execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
+    });
+    fixture.emit(message);
+    const scroll = page.locator('#message-thinking-code .thought-scroll');
+    const code = scroll.locator('.code-block');
+    const conversation = page.locator('#conversation');
+    await code.waitFor({ state: 'attached' });
+    await scroll.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+    await frames(page);
+    assert.ok(
+      await scroll.evaluate((node) => {
+        const style = getComputedStyle(node);
+        return (
+          Math.abs(parseFloat(style.maxHeight) - 6 * parseFloat(style.lineHeight)) < 1 &&
+          node.scrollHeight > node.clientHeight &&
+          node.scrollHeight - node.clientHeight - node.scrollTop <= 2
+        );
+      }),
+      'Long fenced Thinking follows inside the six-line thought scrollport',
+    );
+    assert.ok(
+      await code.evaluate((node) => {
+        const style = getComputedStyle(node);
+        return (
+          style.maxHeight === 'none' &&
+          node.scrollHeight - node.clientHeight <= 1 &&
+          node.scrollTop === 0 &&
+          node.scrollWidth > node.clientWidth
+        );
+      }),
+      'Thinking code expands vertically without losing its horizontal scrollport',
+    );
+    const original = await code.elementHandle();
+    const outerTop = await conversation.evaluate((node) => node.scrollTop);
+    const bottom = await scroll.evaluate((node) => node.scrollTop);
+    const point = await scroll.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return { x: rect.left + 30, y: rect.top + rect.height / 2 };
+    });
+    assert.ok(
+      await code.evaluate((node, point) => node.contains(document.elementFromPoint(point.x, point.y)), point),
+      'The native wheel target is the visible fenced code',
+    );
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.wheel(0, -80);
+    await page.waitForFunction(
+      ({ bottom }) =>
+        document.querySelector('#message-thinking-code .thought-scroll').scrollTop < bottom - 20,
+      { bottom },
+    );
+    await frames(page);
+    assert.equal(
+      await code.evaluate((node) => node.scrollTop),
+      0,
+      'Wheel over code scrolls the thought, not code',
+    );
+    assert.equal(await conversation.evaluate((node) => node.scrollTop), outerTop);
+    const pausedTop = await scroll.evaluate((node) => node.scrollTop);
+    await page.mouse.wheel(80, 0);
+    await page.waitForFunction(
+      () => document.querySelector('#message-thinking-code .code-block').scrollLeft > 20,
+    );
+    await frames(page);
+    assert.equal(
+      await scroll.evaluate((node) => node.scrollTop),
+      pausedTop,
+      'Horizontal wheel does not move Thinking vertically',
+    );
+    const anchor = await code.evaluateHandle((node) => {
+      const text = node.querySelector('code').firstChild;
+      const viewport = node.closest('.thought-scroll').getBoundingClientRect();
+      let offset = 0;
+      for (const line of text.textContent.split('\n')) {
+        const range = document.createRange();
+        range.setStart(text, offset);
+        range.setEnd(text, offset + Math.min(25, line.length));
+        const rect = range.getBoundingClientRect();
+        if (rect.top > viewport.top && rect.bottom < viewport.bottom)
+          return { range, node: text, top: rect.top, text: range.toString(), left: node.scrollLeft };
+        offset += line.length + 1;
+      }
+      throw new Error('A complete code line must remain visible while reading');
+    });
+    thought.body.text += `\n${line(60)}\n${line(61)}`;
+    fixture.emit(message);
+    await page.waitForFunction(() =>
+      document
+        .querySelector('#message-thinking-code .code-block')
+        .textContent.includes('Thinking code line 61:'),
+    );
+    await frames(page);
+    assert.equal(
+      await scroll.evaluate((node) => node.scrollTop),
+      pausedTop,
+      'Streaming code preserves paused thought position',
+    );
+    assert.ok(
+      await original.evaluate(
+        (node) => node.isConnected && node === document.querySelector('#message-thinking-code .code-block'),
+      ),
+      'Streaming retains the original code scrollport',
+    );
+    assert.ok(
+      await page.evaluate(
+        ({ range, node, top, text, left }) =>
+          node.isConnected &&
+          range.toString() === text &&
+          Math.abs(range.getBoundingClientRect().top - top) <= 1 &&
+          document.querySelector('#message-thinking-code .code-block').scrollLeft === left,
+        anchor,
+      ),
+      'Streaming retains the visible code reading anchor and horizontal offset',
+    );
+    await anchor.dispose();
+    await original.dispose();
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
 try {
   for (const width of [1440, 375]) {
     for (const colorScheme of ['light', 'dark']) {
@@ -268,10 +412,11 @@ try {
       assert.equal(await finalDetails.locator('.thought-time').textContent(), '· 1s');
       assert.deepEqual(errors, []);
       await page.close();
+      await checkThinkingCode(width, colorScheme);
     }
   }
   console.log(
-    'Thinking cap, following, pause, timer, manual state and completion pass on desktop/mobile, light/dark',
+    'Thinking cap, fenced-code wheel/streaming continuity, following, pause, timer, manual state and completion pass on desktop/mobile, light/dark',
   );
 } finally {
   await browser.close();

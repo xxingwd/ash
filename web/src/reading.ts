@@ -10,6 +10,11 @@ export function assignScroll(host: HTMLElement, top: number) {
   host.scrollTop = next;
 }
 
+export function isPlacedScroll(host: HTMLElement) {
+  const placed = placedTops.get(host);
+  return placed !== undefined && Math.abs(host.scrollTop - placed) <= 1;
+}
+
 export function placedScroll(host: HTMLElement) {
   const placed = placedTops.get(host);
   if (placed === undefined) return false;

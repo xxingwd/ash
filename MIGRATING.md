@@ -3,11 +3,131 @@
 生产路径已统一到 Message/Part/Branch；不保留旧 Turn/Entry Store、DTO、客户端投影或双读双写。
 这是源码与数据库的同步替换，不表示远程发布或实际用户数据重置。
 
+## 存储派生状态清理：schema 18 / 协议 v10
+
+本次只升级数据库结构，不改变公开消息、通信分页或 Web 协议。停止使用目标 data-dir 的全部
+Ash 进程，先预览，再显式应用：
+
+```sh
+python3 scripts/migrate-schema18.py --data-dir /path/to/data-dir
+python3 scripts/migrate-schema18.py --data-dir /path/to/data-dir --apply
+```
+
+脚本仅接受 schema 17；更早版本必须按历史迁移链依次升级。应用时取得 `ash.lock`，先创建权限
+0600 的完整 SQLite 备份，再在单事务中删除 `messages.public_bytes`、`messages.source` 和
+`messages_source` 索引，并新增 `messages_branch(branch_id)` 索引以支持调试列表按分支和
+插入顺序取页，检查外键与完整性后提交。失败回滚，重复执行 schema 18 无操作；schema
+17 结构冻结在 `scripts/fixtures/messages-schema17.sql`。消息 rowid、身份、顺序、回执、Parts、
+图片和 provider 数据不变，也不因这次存储清理失效 continuation。公开预算继续按实际投影计算；
+通信来源统一从 `InputOrigin` 派生，不再维护第二份来源事实。
+
+需要回退时，停止使用该 data-dir 的全部进程，保留 schema 18 目录供排查；将脚本打印的
+`ash.sqlite3.before-schema18-*.bak` 复制到独立恢复目录并命名为 `ash.sqlite3`，保留权限 0600，
+复制必要配置，再用 schema 17 / 协议 v10 的匹配版本显式指定恢复目录启动。不要覆盖使用中的
+数据库或复制 `-wal` / `-shm` 文件。备份后的新写入不会合并回旧库。本轮未迁移真实用户目录。
+
+### MCP 工具身份
+
+MCP 精确搜索与调用均区分大小写，关键词搜索仍忽略大小写。远端工具名接受 1–128 个 ASCII
+字母、数字、`_`、`-`、`.`；本地名称不再套用 provider 工具声明的 64 字节限制。服务配置名仍只
+接受 ASCII 字母、数字、`_`、`-`。本地名称为 `mcp_<服务名编码>__<远端名编码>`，两个分量均将
+`_` 编为 `_u`、`.` 编为 `_d`，避免命名空间碰撞。例如远端 `admin.tools_list` 在服务 `my_api`
+下成为 `mcp_my_uapi__admin_dtools_ulist`。旧的不含下划线或点号的分量名称不变。
+
+Profile / Skill 中显式列出的 MCP 工具名需同步采用新目录中的名称；不增加旧名别名或调用降级。
+历史工具 Part 保留原名称和结果，不重写历史事实；新的搜索与调用只使用当前目录名称。
+
+## 历史：输入调度：schema 17 / 协议 v10
+
+停止使用目标 data-dir 的全部 Ash 进程，先预览，再显式应用：
+
+```sh
+python3 scripts/migrate-schema17.py --data-dir /path/to/data-dir
+python3 scripts/migrate-schema17.py --data-dir /path/to/data-dir --apply
+```
+
+仅接受 schema 16；更早版本先依次执行历史迁移。应用时取得目录锁，创建权限 0600 的完整
+SQLite 备份，在单事务中转换并检查完整性；失败回滚，重复执行 schema 17 无操作。schema 16
+结构冻结在 `scripts/fixtures/messages-schema16.sql`。旧 active 映射为 steer、passive 映射为
+inject，非输入消息原有默认值也按相同规则映射；保留消息身份、插入顺序和 Received 关联。
+未对真实用户目录执行迁移或切换服务。
+
+模式映射不代表旧调度算法完全兼容：旧队列存在主动输入授权时可能先 claim passive 队首；
+新调度优先以最早非 inject 为独立任务起点，仅显式 Resume 可在没有其他任务时以 inject 启动。
+本次不改变历史 Part、Received 顺序或模型正文投影，provider continuation 及其失效边界保持不变，
+不重写或无差别失效历史 continuation；新输入仍按既有来源规则投影为 user-role。
+
+新提交使用 followup、steer、inject；原始模式不可变，已排队用户 followup 可针对当前执行
+提升，未消费时回退。协议 v10 要求 send 显式提供 mode，增加 session/promote，前后端必须
+同步更新。调度与 Resume 语义见 [COLLABORATION.md](COLLABORATION.md)。
+浏览器仅在恢复持久化待确认提交时，将 v10 之前缺少 mode 的记录归一为 steer；运行中的提交
+始终带明确模式，并由服务端核验原始身份，不根据提升后的有效模式猜测提交结果。
+新建及离线迁移库的可启动队列索引命名为 `messages_startable_queue`；已存在的 schema 17 库
+可以保留同一谓词的旧索引名，无需为名称升级数据库。
+
+需要回退时，停止使用该 data-dir 的全部新旧进程，保留当前 schema 17 目录供排查；将脚本输出的
+`ash.sqlite3.before-schema17-*.bak` 复制到一个独立恢复目录并命名为 `ash.sqlite3`，保留权限 0600，
+复制所需配置，再用 schema 16 / 协议 v9 的匹配二进制与前端显式指定该恢复目录启动。
+不要把备份覆盖到仍在使用的数据库上，也不要从新目录复制 `-wal` / `-shm` 文件。
+这不是逆向迁移：备份之后写入的新消息不会合并到旧库，须先确认可接受该数据边界。
+
+## 历史：2026-11-03 审查修复：schema 16 / 协议 v9
+
+本轮需要前后端同步更新，正常启动不自动迁移旧数据库。未对真实用户目录执行迁移或切换服务。
+停止使用目标 data-dir 的全部 Ash 进程，先预览，再显式应用：
+
+```sh
+python3 scripts/migrate-schema16.py --data-dir /path/to/data-dir
+python3 scripts/migrate-schema16.py --data-dir /path/to/data-dir --apply
+```
+
+脚本仅接受 schema 15，取得目录锁并创建权限 0600 的完整 SQLite 备份后，在单事务中迁移。
+已到 schema 16 时重复执行不改动；失败全部回滚。schema 15 的结构冻结在
+`scripts/fixtures/messages-schema15.sql`；更早版本先按原迁移链到 15。
+
+历史 `ContextUpdate::Agents` / `ContextKind::Agents` / `AgentSummary` 及其 Runtime、Copy、DTO、
+Web 展示和目录预算分支删除，不再保留兼容解析。旧 Agents Context 以原 PartId 转为明确标注
+“历史快照，非实时状态”的 Text，保留原始 JSON。Baseline 移除该类别，将其信息保留为紧邻
+baseline 之前的历史 Text；baseline 身份、其余 Part 的相对顺序和摘要覆盖引用不变。
+这是有意的模型投影变化：旧概览不再替换有效 Context 类别，而是普通历史文本，可随正常摘要覆盖。
+迁移重算受影响消息公开预算，并失效相关分支的旧 provider continuation；保留原 provider 数据、
+完整工具输入/结果和图片。不解析历史文本中的身份，也不在 Copy 时赋予控制权或重映射文本。
+
+schema 16 新增会话消息索引，支持调试列表按会话内插入顺序分页，避免对完整会话排序。
+协议 v9 拒绝 v8 和更早客户端；归档 RPC 改为
+`session/setArchived { session_id, archived, expected_revision }`，删除 `setMark` 和 mark/value 参数。
+
+其他修复不改变执行时机：Preparing 已有完整调用及有界预览，仍等待执行且详情返回 NotReady；
+前端不再显示“正在生成参数”。扩展配置保存计入命令共享字节预算；工具正文与文本附件共享
+64 KiB 的头尾截断预算，图片和文本顺序不变。过程范围恢复采用新页面的末端事实，清理假补齐入口。
+
+## 历史：2026-11-03 接口与兼容代码清理（schema 15 / 协议 v8）
+
+该阶段不改变 SQLite schema 15 或 Web 协议 v8，不需要迁移当时的合法数据。
+消费关联改为 `PartRef`，JSON 字段保持不变；缺少 `part_id` 的非法消费关联不再可反序列化。
+
+Rust API 收窄：Agent 删除 `installing_tools`、`pushing_tools`、`restrict_tools`、`tools` 和
+`system_prompt`；基础工具通过 `Agent::new` 提供，Profile 和扩展能力由执行期 Capabilities 统一选择。
+重复工具名在准备阶段报错，不再静默替换。`ash-protocol` 不再重导出 core 模型类型，调用方直接从
+`ash_core` 导入。App 的归档方法为 `set_archived`；Web `session/setMark` 的 `archived` 参数不变。
+App 配置 API 统一返回 `AshError`，其 Config/Storage 负载由字符串变为保留 source 的 boxed error。
+
+共享工具定义保留标准 JSON Schema；提供商所需的元数据裁剪只在协议请求边界进行，
+保留可选字段的 nullable 语义，属性缺失与显式 null 不互相替代。
+MCP 图片复用普通输入的非空及 PNG/JPEG/GIF/WebP 格式校验，不附加普通输入的大小限制。
+上游工具调用必须提供 call id，缺失时报 InvalidResponse，不再随机生成无法关联的 id。
+MCP 图片及结构化结果进入现有工具内容链路；音频及不支持的二进制资源明确报错。
+
+浏览器只读取 `ash.input.<project>/<session>` 草稿，停止迁移 `ash.draft.*`；旧键不自动删除，
+仅存于旧键且未迁移的草稿不会恢复。当前格式草稿和待确认请求身份继续保留。
+
 ## 数据边界
 
-当前 SQLite schema 为 15。正常启动仅支持新建库或同版本库；旧版本（包括 schema 14）和未知版本
+当前 SQLite schema 为 18。正常启动仅支持新建库或同版本库；旧版本（包括 schema 17）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
+编辑已消费输入的保留前缀与 `preserved` 终态只改变运行时物化和公开结果，不需要 schema 迁移，
+也不迁移、重写或回填旧 Delivery、Execution 时间或 usage 记录；旧记录按原事实读取。
 
 schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes` 及其触发器，重算公开消息预算。
 工具自身的准确增删行统计、实际文件修改和工作区手动 Git 功能保留。
@@ -15,12 +135,17 @@ schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes`
 预览，再加 `--apply` 显式执行。脚本取得目录锁并创建完整 SQLite 备份，再在事务中迁移；
 退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
 `scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
-2026-11-03 已按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见 todo14.md；本地新版后端已恢复。过程分页使用 Web 协议 v8；v7 客户端拒绝连接，部署须同时更新前后端。
+2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见 todo14.md；
+这是历史操作，不表示已升级到当前 schema 18。本轮没有迁移用户目录或重启服务；部署新版前仍须依次执行
+15 → 16 → 17 → 18，并同步更新 v10 前后端。
 
-schema 6 为会话增加 `updated_at`：创建时初始化，新消息入队和执行结束时与消息同事务更新，
-保留创建、入队和有效结束时间的最大值，不因时钟回拨而倒退；结束时间不早于执行开始时间。
+schema 6 为会话增加 `updated_at`。当前规则：创建或复制时初始化，仅新的 Followup / Steer
+入队时与消息同事务更新，不区分输入来源，取现有时间与入队时间的最大值，不因时钟回拨而倒退。
+Inject、执行结束和启动恢复不更新会话时间；执行结束时间仍不早于执行开始时间。
 服务端时间统一为固定 9 位纳秒精度的 UTC ISO-8601 字符串。读取、流式输出和元数据修改不更新。
-根会话与归档列表按最近活动降序，子 Agent 按创建时间升序，活动不提升父会话。
+Web 侧栏（含项目分组与子 Agent 子树）与看板使用 `sessionOrder`：运行或停止中的会话优先，同层按
+`updated_at` 降序、ID 稳定排序；看板内信息面板的 Agent 树使用 `creationOrder`：按 `created_at`
+升序、ID 稳定排序，执行活动不改变其位置。活动不提升父会话。
 旧库需要显式新 data-dir；启动和正常读写不保留历史时间聚合或兼容回填路径。
 
 schema 5 将所有类型化图片统一保存到 `part_images` 的 BLOB，包括工具附件和结构化 Agent
@@ -87,7 +212,7 @@ python3 scripts/migrate-schema13.py --data-dir ~/.ash --apply
 Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_payload 中保存的真实 changes；
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
-旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 15 / v8，前后端同步更新。
+旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 18 / v10，前后端同步更新。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 
@@ -169,7 +294,8 @@ selected_branch_id，再预分配 MessageId 调 send。读取、订阅、重连�
 CLI 观察相同 Message，只输出已持久确认的文本 Part，不把临时重试文本写到标准输出。
 
 Copy 创建独立 Session，重映射 Branch/Message/Part 的内部引用，清除 continuation。Fork 不复制
-历史、不改变原分支队列；重新生成在触发输入前分支并重新发送；撤回编辑在输入前分支返回草稿。
+历史、不改变原分支队列；重新生成在触发输入前分支并重新发送；编辑 Claimed 输入在其之前分支，
+编辑 Consumed 输入在执行父节点后精确保留接收前缀并返回草稿。
 这些操作不撤销外部工具效果。活动分支切换先校验再取消/收尾，其他客户端接收所选路径的有界 Snapshot。
 
 启动时 Running 消息恢复为 Interrupted，所有调度默认关闭，不恢复临时尾部或重放工具。仍使用
@@ -181,7 +307,8 @@ Copy 创建独立 Session，重映射 Branch/Message/Part 的内部引用，清�
 Change 只保留实际发布的事件，删除未使用的 `message_delete`；单条用户输入撤回更新其投递
 状态，会话删除使用 `session_deleted`。前端直接导入生成的 `protocol.ts`，不保留旧类型别名、
 未使用的预览转换器和 `shell` 工具名展示分支；当前命令工具为 `bash`。
-浏览器草稿仅恢复当前 `{text,attachments}` JSON 格式；旧纯文本草稿不再恢复。
+浏览器草稿仅从 `ash.input.<project>/<session>` 恢复当前 `{text,attachments}` JSON 格式；
+旧 `ash.draft.*` 键及旧纯文本草稿不再恢复。
 
 Skill 名称统一为 1–64 字符的小写 ASCII 字母、数字及单连字符，不允许首尾或连续连字符，
 磁盘 Skill 必须与目录同名。旧名称不再特殊放行；发现无效 Skill 时记录错误并跳过。

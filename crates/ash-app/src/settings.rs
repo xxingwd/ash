@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, path::Path};
 
-use anyhow::{Context, Result};
+use crate::storage::Result;
+use anyhow::Context;
 use ash_agent::McpServerConfig;
 use ash_core::AshError;
 use secrecy::ExposeSecret;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{models, persistence::replace_file, App, ModelConfiguration, Models};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpExtension {
     #[serde(default = "enabled")]
     pub enabled: bool,
@@ -33,20 +34,10 @@ impl ExtensionConfiguration {
     fn validate(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for server in &self.mcp_servers {
-            anyhow::ensure!(
-                !server.config.name.is_empty()
-                    && server
-                        .config
-                        .name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
-                "MCP 名称只能包含字母、数字、下划线和连字符"
-            );
-            anyhow::ensure!(names.insert(&server.config.name), "MCP 名称不能重复");
-            anyhow::ensure!(
-                !server.config.command.trim().is_empty(),
-                "MCP 启动命令不能为空"
-            );
+            server.config.validate()?;
+            if !names.insert(&server.config.name) {
+                return Err(AshError::Config("MCP 名称不能重复".into()));
+            }
         }
         Ok(())
     }
@@ -55,12 +46,15 @@ impl ExtensionConfiguration {
 impl App {
     pub async fn model_configuration(&self) -> Result<ModelConfiguration> {
         let path = self.data_directory().join("model.yaml");
-        tokio::task::spawn_blocking(move || models::read_config(&path)).await?
+        tokio::task::spawn_blocking(move || models::read_config(&path))
+            .await
+            .map_err(|error| AshError::Config(error.into()))?
+            .map_err(|error| AshError::Config(error.into()))
     }
 
     /// Preserve unchanged credentials; validate before atomically replacing model.yaml.
     pub async fn save_model_configuration(&self, config: ModelConfiguration) -> Result<()> {
-        self.replace_models(config).await.map_err(Into::into)
+        self.replace_models(config).await
     }
 
     /// Resolve an explicitly supplied key or the saved provider key, including env references.
@@ -73,38 +67,48 @@ impl App {
                     .get(provider)
                     .and_then(|provider| provider.api_key.as_deref())
             })
-            .context("请填写 API 密钥")?;
-        Ok(models::resolve_key(value)?.expose_secret().to_owned())
+            .context("请填写 API 密钥")
+            .map_err(|error| AshError::Config(error.into()))?;
+        Ok(models::resolve_key(value)
+            .map_err(|error| AshError::Config(error.into()))?
+            .expose_secret()
+            .to_owned())
     }
 
     pub async fn extension_configuration(&self) -> Result<ExtensionConfiguration> {
         let path = self.data_directory().join("extensions.json");
         tokio::task::spawn_blocking(move || read_extensions(&path))
-            .await?
-            .map_err(Into::into)
+            .await
+            .map_err(|error| AshError::Config(error.into()))?
     }
 
     pub async fn save_extension_configuration(&self, config: ExtensionConfiguration) -> Result<()> {
-        let path = self.data_directory().join("extensions.json");
-        let (skills, mcp) = tokio::task::spawn_blocking(move || {
-            config.validate()?;
-            let previous = read_extensions(&path)?;
-            let skills = previous.disabled_skills != config.disabled_skills;
-            let mcp = serde_json::to_value(&previous.mcp_servers)?
-                != serde_json::to_value(&config.mcp_servers)?;
-            replace_file(&path, &serde_json::to_vec_pretty(&config)?)?;
-            Ok::<_, anyhow::Error>((skills, mcp))
-        })
-        .await??;
-        self.call(false, 0, |reply| {
-            crate::runtime::Command::RefreshExtensions { skills, mcp, reply }
+        let weight = serde_json::to_vec(&config)
+            .map_err(|error| AshError::Config(error.into()))?
+            .len();
+        self.call(false, weight, |reply| {
+            crate::runtime::Command::SaveExtensions { config, reply }
         })
         .await?;
         Ok(())
     }
 }
 
-pub(crate) fn write_models(path: &Path, mut config: ModelConfiguration) -> Result<Models> {
+pub(crate) fn write_extensions(
+    path: &Path,
+    config: ExtensionConfiguration,
+) -> Result<(bool, bool)> {
+    config.validate()?;
+    let previous = read_extensions(path)?;
+    let skills = previous.disabled_skills != config.disabled_skills;
+    let mcp = previous.mcp_servers != config.mcp_servers;
+    let bytes =
+        serde_json::to_vec_pretty(&config).map_err(|error| AshError::Config(error.into()))?;
+    replace_file(path, &bytes).map_err(|error| AshError::Config(error.into()))?;
+    Ok((skills, mcp))
+}
+
+pub(crate) fn write_models(path: &Path, mut config: ModelConfiguration) -> anyhow::Result<Models> {
     let previous = models::read_config(path)?;
     for (id, provider) in &mut config.providers {
         if provider.api_key.is_none() {
@@ -116,14 +120,12 @@ pub(crate) fn write_models(path: &Path, mut config: ModelConfiguration) -> Resul
     Ok(models)
 }
 
-pub(crate) fn read_extensions(path: &Path) -> Result<ExtensionConfiguration, AshError> {
+pub(crate) fn read_extensions(path: &Path) -> Result<ExtensionConfiguration> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            let config: ExtensionConfiguration = serde_json::from_slice(&bytes)
-                .map_err(|error| AshError::Config(error.to_string()))?;
-            config
-                .validate()
-                .map_err(|error| AshError::Config(error.to_string()))?;
+            let config: ExtensionConfiguration =
+                serde_json::from_slice(&bytes).map_err(|error| AshError::Config(error.into()))?;
+            config.validate()?;
             Ok(config)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
@@ -134,6 +136,16 @@ pub(crate) fn read_extensions(path: &Path) -> Result<ExtensionConfiguration, Ash
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_parse_errors_preserve_their_typed_source() {
+        use std::error::Error;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extensions.json");
+        std::fs::write(&path, "{").unwrap();
+        let error = read_extensions(&path).err().unwrap();
+        assert!(error.source().unwrap().is::<serde_json::Error>());
+    }
 
     #[test]
     fn extension_configuration_preserves_the_common_mcp_server_shape() {

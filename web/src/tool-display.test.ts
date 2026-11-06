@@ -14,7 +14,7 @@ const read = (id: string, path = `${id}.rs`): ToolCall => ({
   id,
   partId: id,
   name: 'read',
-  ready: true,
+  inputReadable: true,
   preview: {
     description: path,
     resource: { kind: 'file', path, line: null, limit: null, read: true },
@@ -41,6 +41,7 @@ const message = (id: string, parts: Part[]): Message => ({
   role: 'assistant',
   kind: 'normal',
   overview: {
+    user_receipts: [],
     outside: [],
     process_count: parts.length,
     tool_count: parts.length,
@@ -52,12 +53,23 @@ const message = (id: string, parts: Part[]): Message => ({
   queue: null,
   queue_order: null,
   execution: null,
-  mode: 'active',
+  mode: 'followup',
   origin: { kind: 'user' },
   reply_to: null,
   created_at: '',
 });
 describe('public tool preview', () => {
+  it('keeps the complete preview while Preparing input remains unreadable', () => {
+    const preview = { description: 'cargo test', resource: null, changes: null };
+    const part: Part = {
+      id: 'p',
+      position: 0,
+      durability: 'temporary',
+      body: { kind: 'tool', call_id: 'c', name: 'bash', progress: { kind: 'preparing', preview } },
+    };
+    expect(toolOf(part)).toMatchObject({ preview, inputReadable: false });
+  });
+
   it('uses bounded metadata without carrying private arguments', () => {
     const preview = { description: 'cargo test', resource: null, changes: null };
     const part: Part = {
@@ -68,6 +80,7 @@ describe('public tool preview', () => {
     };
     const call = toolOf(part)!;
     expect(call.preview).toEqual(preview);
+    expect(call.inputReadable).toBe(true);
     expect(call).not.toHaveProperty('arguments');
     expect(call).not.toHaveProperty('inputText');
     expect(toolOf(part)).toBe(call);

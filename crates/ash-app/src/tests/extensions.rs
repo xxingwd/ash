@@ -3,17 +3,16 @@ use ash_core::{ContextUpdate, InstructionFile, Item, ModelContext, SummaryProgre
 use std::path::PathBuf;
 
 #[tokio::test]
-async fn historical_agent_context_is_replayed_without_rebuilding_it_from_live_state() {
-    struct HistoricalModel(ContextUpdate);
+async fn historical_agent_snapshots_are_plain_text_not_effective_context() {
+    struct HistoricalModel(String);
     impl ModelClient for HistoricalModel {
         fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-            let agents = request
+            assert!(request
                 .context
-                .effective_context()
-                .into_updates()
-                .into_iter()
-                .find(|update| matches!(update, ContextUpdate::Agents { .. }));
-            assert_eq!(agents.as_ref(), Some(&self.0));
+                .history()
+                .iter()
+                .flat_map(|(_, items)| items)
+                .any(|item| matches!(item.as_ref(), Item::Text(text) if text == &self.0)));
             assert!(request.tools.iter().any(|tool| tool.name == "list_agents"));
             Fake::new(false).stream(request)
         }
@@ -22,23 +21,14 @@ async fn historical_agent_context_is_replayed_without_rebuilding_it_from_live_st
     let store = Store::open(dir.path()).await.unwrap();
     let session = store_root(&store, dir.path()).await;
     let branch = store.session(session).await.unwrap().selected_branch_id;
-    let historical = ContextUpdate::Agents {
-        agents: vec![ash_core::AgentSummary {
-            session_id: session,
-            parent_id: None,
-            name: "historical name".into(),
-            running: true,
-            queued: 7,
-        }],
-    };
+    let historical =
+        "Historical Agent snapshot (not live): historical name, running=true, queued=7".to_owned();
     store
         .send(branch, MessageId::new(), "old task".into(), None, None)
         .await
         .unwrap();
     let (_, execution) = store.claim(branch).await.unwrap().unwrap();
-    let part = Part::new(PartBody::Context {
-        update: historical.clone(),
-    });
+    let part = Part::text(historical.clone());
     store
         .confirm(
             execution.id,
@@ -73,9 +63,7 @@ async fn historical_agent_context_is_replayed_without_rebuilding_it_from_live_st
         .iter()
         .flat_map(|message| &message.parts)
         .filter_map(|part| match &part.body {
-            PartBody::Context {
-                update: update @ ContextUpdate::Agents { .. },
-            } => Some(update),
+            PartBody::Text { text } if text == &historical => Some(text),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -85,6 +73,88 @@ async fn historical_agent_context_is_replayed_without_rebuilding_it_from_live_st
         "New executions do not append live Agent overviews"
     );
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let session = store_root(&store, dir.path()).await;
+    let branch = store.session(session).await.unwrap().selected_branch_id;
+    let rule = ContextUpdate::Instructions {
+        files: vec![InstructionFile {
+            path: "/past/AGENTS.md".into(),
+            body: "historical rule".into(),
+        }],
+    };
+    let historical = Part::text("Historical Agent context snapshot (not live)");
+    let baseline = Part::new(PartBody::ContextBaseline {
+        values: vec![rule.clone()],
+    });
+    store
+        .send(branch, MessageId::new(), "task".into(), None, None)
+        .await
+        .unwrap();
+    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    store
+        .confirm(
+            execution.id,
+            vec![
+                historical.clone(),
+                baseline.clone(),
+                Part::text("retained tail"),
+            ],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    store
+        .confirm(
+            execution.id,
+            vec![Part::new(PartBody::Summary {
+                progress: SummaryProgress::Finished {
+                    text: "summary".into(),
+                    covered_through: execution.id,
+                    covered_part: Some(baseline.id),
+                    elapsed_seconds: 0,
+                },
+            })],
+            Usage::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    store
+        .finish(
+            execution.id,
+            MessageResult::Stopped(StopReason::EndTurn),
+            Usage::default(),
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let model = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+        .await
+        .unwrap()
+        .model;
+    let text = model
+        .history()
+        .iter()
+        .flat_map(|(_, items)| items)
+        .filter_map(|item| match item.as_ref() {
+            Item::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(text, ["retained tail"]);
+    assert_eq!(model.effective_context().into_updates(), [rule]);
+    assert_eq!(
+        store.message(execution.id).await.unwrap().parts[0],
+        historical
+    );
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -630,4 +700,45 @@ async fn stable_tools_preserve_continuations_across_executions_and_restart_but_r
     app.drain(id).await.unwrap();
     assert_eq!(*model.0.lock().unwrap(), vec![false, true, true, false]);
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_extension_configuration_is_rejected_without_replacing_the_saved_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    app.save_extension_configuration(crate::ExtensionConfiguration::default())
+        .await
+        .unwrap();
+    let path = dir.path().join("extensions.json");
+    let saved = std::fs::read(&path).unwrap();
+    let oversized = crate::ExtensionConfiguration {
+        disabled_skills: ["x".repeat(16 * 1024 * 1024)].into(),
+        ..Default::default()
+    };
+
+    let result = app.save_extension_configuration(oversized).await;
+
+    assert!(matches!(result, Err(AshError::App(AppError::Overloaded))));
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn saving_extensions_after_shutdown_preserves_the_last_accepted_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let original = crate::ExtensionConfiguration::default();
+    app.save_extension_configuration(original).await.unwrap();
+    let path = dir.path().join("extensions.json");
+    let saved = std::fs::read(&path).unwrap();
+    app.shutdown().await.unwrap();
+    let changed = crate::ExtensionConfiguration {
+        disabled_skills: ["review".to_owned()].into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        app.save_extension_configuration(changed).await,
+        Err(AshError::App(AppError::StorageUnavailable))
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), saved);
 }

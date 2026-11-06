@@ -9,6 +9,7 @@ export const protocols: { id: Protocol; label: string }[] = [
 ];
 export type ModelDefinition = {
   protocol: Protocol;
+  endpoint: string | null;
   name: string | null;
   context_window: number | null;
   options: Record<string, unknown>;

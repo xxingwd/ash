@@ -16,15 +16,16 @@ import {
   openedSessionId,
   phaseLabel,
   projectName,
+  projectRegistry,
   projects,
   sessionsFor,
   ui,
   unread,
-  compareSessions,
   recentSessions,
   visibleSessionIds,
   previewSessionId,
 } from '../store';
+import { sessionOrder } from '../session-order';
 import type { Project, Session } from '../protocol';
 import { SessionGroup } from './session-group';
 import { Icon, Spinner } from './icon';
@@ -208,7 +209,7 @@ function RecentSessions() {
   });
   const project = (id: string) => {
     projects.version();
-    return ui.projects.find((project) => project.id === facts.sessions.get(id)!.project_id)!;
+    return projectRegistry.get(facts.sessions.get(id)!.project_id)!;
   };
   const visible = createMemo(() => {
     projects.version();
@@ -246,7 +247,7 @@ function focusBeforeCollapse(content: HTMLElement | undefined, trigger: HTMLElem
 function ProjectGroup(props: { directory: string; rangeVersion: number }) {
   const project = createMemo(() => {
     projects.version();
-    return ui.projects.find((project) => project.directory === props.directory)!;
+    return [...projectRegistry.values()].find((project) => project.directory === props.directory)!;
   });
   const name = () => projectName(project());
   let projectTrigger: HTMLButtonElement | undefined;
@@ -350,7 +351,7 @@ function SessionNode(props: { project: Project; id: string; instance?: string })
         (session) =>
           session.project_id === props.project.id && session.parent_id === props.id && !session.archived,
       )
-      .sort(compareSessions)
+      .sort(sessionOrder)
       .map((session) => session.id);
   });
   const selected = () => {

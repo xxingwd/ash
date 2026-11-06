@@ -3,6 +3,7 @@ type Route =
   | { kind: 'project'; projectId: string }
   | { kind: 'session'; sessionId: string }
   | { kind: 'board'; previewId?: string }
+  | { kind: 'board-project'; projectId: string }
   | { kind: 'unknown' };
 
 function decodeSegment(value: string) {
@@ -27,6 +28,10 @@ export function parseRoute(pathname: string): Route {
       const previewId = decodeSegment(segments[2]);
       if (previewId) return { kind: 'board', previewId };
     }
+    if (segments.length === 3 && segments[1] === 'projects') {
+      const projectId = decodeSegment(segments[2]);
+      if (projectId) return { kind: 'board-project', projectId };
+    }
     return { kind: 'unknown' };
   }
   if (segments.length === 2 && segments[0] === 'sessions') {
@@ -48,7 +53,6 @@ export function boardPath(previewId?: string) {
   return previewId ? `/board/sessions/${encodeURIComponent(previewId)}` : '/board';
 }
 
-/** Board routes never retarget the formal session. */
-export function routeChangesFormalSession(route: ReturnType<typeof parseRoute>) {
-  return route.kind === 'home' || route.kind === 'project' || route.kind === 'session';
+export function boardProjectPath(projectId: string) {
+  return `/board/projects/${encodeURIComponent(projectId)}`;
 }

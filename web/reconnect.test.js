@@ -46,6 +46,7 @@ try {
   const snapshot = await rpcCall(base, 'session/read', { session_id: session });
   const branch = snapshot.sessions.find((view) => view.id === session).selected_branch_id;
   await rpcCall(base, 'session/send', {
+    mode: 'followup',
     branch_id: branch,
     message_id: crypto.randomUUID(),
     input: { content: [{ kind: 'text', text: 'hold' }] },
@@ -53,6 +54,7 @@ try {
   await page.locator('#composer[data-phase="running"]').waitFor();
   const queued = crypto.randomUUID();
   await rpcCall(base, 'session/send', {
+    mode: 'followup',
     branch_id: branch,
     message_id: queued,
     input: { content: [{ kind: 'text', text: 'withdraw while offline' }] },

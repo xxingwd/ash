@@ -3,6 +3,13 @@
 The production client uses Message/Part with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
+The session sidebar's Debug tab keeps its branch filter, disclosures and scroll position with the
+owning workspace. Its read-only `session/debugMessages` index covers all branches and detached
+inputs, in bounded pages. Expanding a record reads public message/Part facts through the shared
+observation; tool inputs and results load on disclosure. Provider continuation, context baselines
+and image bytes remain outside these public facts. New messages offer an explicit refresh without
+moving the current reader. Run `npm --prefix web run test:debug` against an isolated browser fixture.
+
 `web/` is a SolidJS + strict TypeScript client built with Vite. Kobalte supplies unstyled
 accessible buttons, text and number fields, file pickers, menus, dialogs/drawers, collapsibles, tabs,
 toggles, alerts, toasts and the context meter; Lucide icons are compiled as inline SVG. Component CSS
@@ -32,6 +39,9 @@ as a fallback, and distribute the unused cell space evenly through dynamic paddi
 There are no CDN imports, remote icon/font requests or WASM downloads. Rust's build
 script builds the frontend and embeds every generated asset (including lazy chunks) in the
 binary. Running the binary needs neither Node nor a checkout/resource directory.
+Cargo stages frontend sources and installs dependencies under its own `OUT_DIR/frontend`, leaving
+the development server's `web/node_modules` untouched. An installation stamp contains both package
+manifests; missing or changed contents trigger `npm ci`, including after a lockfile switch.
 
 Frontend development requires Node 22.12+ (or another version supported by the pinned tooling)
 and npm. `npm ci` installs the exact lockfile; all direct dependencies were pinned to the latest
@@ -88,6 +98,7 @@ at connection/preferences boundaries, independently of navigation.
 Submissions keep their originating session when the user navigates away; navigation only controls
 which pane receives route and feedback updates.
 The first visit restores its local draft and pending request identities in either layout.
+Drafts use only `ash.input.<project>/<session>`; legacy `ash.draft.*` keys are neither restored nor deleted.
 `preferences.ts` owns browser storage access; creating a view does not import application state.
 Navigation prepares session views before publishing pane targets; rendering only reads prepared views.
 If transferring an input to its server session fails, the original input and creation request remain
@@ -98,22 +109,55 @@ resizes with its pane without JavaScript measurements.
 The session and Agent board surfaces have separate layouts under the shared project navigation.
 The sidebar has two collapsible sections: “最近” lists sessions globally, while “项目” groups
 sessions by project. Sidebar rows have no project-name subtitles or status counts.
-The board shows recent cards above project groups.
+The board shows recent cards above project groups. Project headings retain a new-session `+` entry
+(including empty projects) and share the sidebar's project context menu. New sessions open the same
+per-project draft and `SessionPane` in the board's right sidebar at `/board/projects/:id`, without
+leaving the board. First send promotes that view in place to `/board/sessions/:id`; switching to the
+session list or reloading retains the shared draft. Recent and project cards share
+the sidebar's rename, copy, archive and delete context menu, including keyboard access via Shift+F10.
+Run `npm run test:board-actions` against an isolated browser fixture with `ASH_WEB_TEST_PROJECT` set
+to verify these persistent operations. `npm run test:board` also covers narrow-screen draft drawers,
+creation across layout switches, stale copy completions and live menu availability using controlled RPC.
 Recent sections initially show eight sessions with a more button, as do project lists.
 Each group resets its displayed range to eight when
-collapsed; the selected session remains included. Extra rows are not restored after remount. Sessions sort by
-unread results, then running without unread results, then other sessions; every tier uses descending
-`updated_at` with stable ID ties. Projects sort by their latest non-archived session activity.
+collapsed; the selected session remains included. Extra rows are not restored after remount. The
+sidebar (including project groups and child-Agent subtrees) and the board use the same ordering:
+running or stopping sessions first, then descending `updated_at` with stable ID ties. The board
+information panel's Agent tree instead uses ascending `created_at` with stable ID ties, so execution
+activity never moves a node. Unread notifications do not affect ordering. Project lists preserve
+registry insertion order: initial and reconnected snapshots follow the backend's directory order,
+newly received projects append, and updates to existing projects keep their positions. Session
+activity and the selected project do not reorder projects.
 Collapse preferences are local and independent per surface. The board shows unarchived root Agents. “显示子 Agent” includes child Agents
 and is off by default; the choice is saved with the other board filters. Filters never add implicit
-parent matches. Selecting a card opens its conversation in the board's right sidebar.
-Cards have a fixed 16rem height, fill their grid columns and prefer at least 20rem of width. Current-step
-text is a clipped plain-text preview without nested scrolling or expandable controls; the footer
-stays aligned as output changes. The board itself scrolls when more cards need to be shown.
+parent matches. Board totals and recent/project unread and running counts use only the filtered Agents,
+before the display limit; hidden children are excluded. Card footers separately summarize descendants.
+Selecting a card opens its conversation in the board's right sidebar.
+Cards have a fixed 13.5rem height, fill their grid columns and prefer at least 20rem of width.
+The title and status badge share one row; the badge combines a visual indicator, explicit label and semantic color.
+Running uses a small CSS opacity-only breathing dot (2.4s cycle); other states keep static icons.
+Reduced-motion users see a static dot. The animation has no JavaScript timer or layout changes.
+Status badges reuse theme colors: violet for running, green for completion, amber for waiting,
+limits and interruptions, red for failure, and neutral gray for idle, stopping and cancellation.
+Card backgrounds and borders do not breathe; the selected card retains its accent border.
+An active run takes precedence over its previous result, while inactive cards distinguish completion,
+failure, cancellation, interruption and output limits. The footer shows the model, current execution
+elapsed time, child Agent totals/running counts, queued inputs and cumulative output tokens, without
+repeating the project name. Elapsed time uses the server's `active_started_at`, includes tool execution
+and waiting, ticks locally once per second and disappears when execution ends; metadata updates and
+reconnects do not restart it. Child counts include all unarchived descendants, even when child cards
+are hidden by board filters. Long model names are ellipsized and available on hover; statistics wrap
+within the footer.
+Current-step text is a clipped, five-line plain-text preview without nested scrolling or expandable
+controls; the footer stays aligned as output changes. Tool previews intentionally contain only a name
+and execution phase, not their arguments or results; select the card to read those in its conversation.
+The board itself scrolls when more cards need to be shown.
 Unread results are browser-memory state: execution starts do not mark unread, completed results do.
 Internal compaction and branch switches do not generate unread results. A foreground, focused page
 clears unread only when the conversation pane is visible, including the board preview. Hidden tabs
 and collapsed rails retain unread; refreshing resets it. Reading does not change `updated_at`.
+`updated_at` changes only when a new Followup or Steer is enqueued, regardless of its origin (human or
+Agent); Inject, execution completion, recovery and reads keep the existing value.
 Descendant counts do not change a parent Agent's own execution state or stored activity time.
 The board reuses the session workspace's information, file, Git and opened resource tabs, adding
 only a conversation tab; links open resources as tabs instead of an embedded conversation preview.
@@ -218,14 +262,19 @@ provider's reporting cadence. Zero or unavailable metrics stay hidden. A live Th
 tail-following viewport, ticks its own duration each second, and collapses when text or a tool starts. Manual collapse
 during thinking stays closed; opening it after thinking stays open. Successful completion shows
 Worked with the final elapsed time from the execution timestamps, including tool and retry time.
+A `preserved` prefix is not a completed run: it shows no Worked label, elapsed time or
+usage-derived metrics.
 Worked keeps the running label's size and uses the statistics' quiet color without animation.
 Running tool names share the same three-second text sweep; completed tools return to their normal style.
 Reduced motion disables the animation, and forced colors keeps
 the animated text visible. Cancellation retains the execution's usage and shows Cancel.
 
 Current text/thinking, every unfinished tool call, and running compaction remain outside the process
-fold. Completed steps enter one process that defaults to open during execution and shows its latest
-content. The whole process collapses when the Message finishes; the final answer stays outside.
+fold. Completed steps enter process segments separated by user receipts, which remain visible outside
+those segments. The process defaults to open during execution and shows its latest content.
+The whole process collapses when the Message finishes; the final answer stays outside.
+Each segment retains its own reading position; collapsing or disposing segments does not change which
+segment the user last read. Paging earlier steps pauses only the first segment's tail following.
 Manual open/closed choices survive updates and remounts within the same execution state.
 Moving parts reuses their DOM and highlighted code; Text
 stops streaming Markdown repair as soon as its own block completes, even while later work is running. It
@@ -246,7 +295,12 @@ action bars remain in normal layout flow and reveal buttons on hover or keyboard
 Copy physically duplicates all durable branches and messages into an independent new Session,
 remaps internal references and clears provider continuation. Fork adds a Branch cursor in the same
 Session without copying history. Regenerate forks before the triggering input and sends a new
-input; editing a sent user message forks before it and restores its text/image draft without sending.
+input. Editing a claimed input forks before it; editing a consumed input forks after its
+execution's parent and materializes exactly the confirmed prefix through that input's receipt,
+with fresh IDs, no provider, zero usage and a `preserved` result that is not a run (start and
+finish times are equal, so no duration is inferred). The receipt keeps only inputs preceding the
+edited one, and an empty prefix materializes no assistant message. The original input and its
+Delivery stay unchanged; editing restores only the text/image draft without sending.
 Original branch queues stay on their branch. Switching an active branch validates before cancelling,
 waits for execution to finish, then publishes a complete path snapshot to every observing client.
 Saved destination SessionId/BranchId/MessageId identities make uncertain results retryable without
@@ -364,7 +418,7 @@ deferred draft persistence with page-exit saving, direct board-entry draft resto
 it verifies delivery, quiet cases, duplicate scopes, click routing, snapshot recovery and settings.
 Chromium Headless Shell always denies notifications and cannot run this test.
 `test:reconnect` withdraws queued input through another client while offline and verifies snapshot recovery preserves the transcript, selection and draft.
-`test:tool-input` checks preparing argument summaries, raw malformed input and copying, plus
+`test:tool-input` checks complete preparing previews with a waiting-for-execution detail state, raw malformed input and copying, plus
 retained tool cards, input nodes, copy-button focus, selection and expansion through running/completion
 in both themes and viewport sizes.
 It mocks RPC and can run against Vite without a backend fixture.
@@ -408,7 +462,7 @@ pointing at the isolated fixture; an embedded production server does not serve `
 The other browser suites can use the embedded fixture URL directly. Run `test:settings` after suites
 that depend on the fixture model catalog, because it intentionally edits that isolated catalog.
 
-The Web handshake is protocol v8 with a service instance UUID. Subscribe returns only its ID;
+The Web handshake is protocol v10 with a service instance UUID. Subscribe returns only its ID;
 initial snapshots, read pages and updates share the observation stream. Session history and queue
 pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
 with additional five-message pages, and prefetches near the top while preserving the reading anchor.
@@ -436,19 +490,30 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an
 installed Chromium. `test:history`, `test:composer` and `test:scroll` use a Vite development URL for their
 internal action/reading-state checks; pagination, progressive-history and large-message suites use production assets.
 
-工具详情使用协议 v8：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
+工具详情使用协议 v10：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
+Preparing 已有完整调用和有界预览；展开显示等待执行，尚不读取完整输入。执行阶段不等于参数生成阶段。
+归档使用 `session/setArchived { session_id, archived, expected_revision }`，旧 `setMark` 不再接受。
+Context 仅支持 instructions、skill_catalog、active_skill、mcp_catalog；旧 Agents 概览由 schema 16 离线迁移保留为历史 Text。
 
-### Unified input (protocol v8)
+### Unified input (protocol v10)
 
 Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
-`Received` process records reference canonical local messages. Expanding one uses `session/detail`
-and releases its reader on collapse; tool results contain only tool output and metadata.
+`send` requires an explicit `mode` (followup, steer or inject); `session/promote` promotes a queued
+followup within the current execution. `updated_at` follows only new Followup and Steer inputs
+(any origin): it is set to the later of the stored and enqueue times, never recalculated from history.
+Inject, execution completion, recovery and reads leave it unchanged.
+Every input with an `origin` renders as a user bubble. The prefix comes only from `origin` and `mode`:
+a human followup has none, a human steer is labeled 补充, and agent, finished, or cancelled origins are
+a clickable source session. Placement in a process receipt or the queue does not add another label.
+`Received` process records reference canonical local messages and load them with `session/inputs`.
+The collaboration panel loads an expanded input with `session/detail`. Tool results contain only tool
+output and metadata. Context updates are one-line summaries in the process, not user bubbles.
 The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATION.md).
 Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
-browser tests to check lazy report loading, origin labels and answer DOM continuity.
+browser tests to check input loading, source links and answer DOM continuity.
 
-### Conversation process pagination (protocol v8)
+### Conversation process pagination (protocol v10)
 
 Initial messages contain explicit overview facts and directly visible Parts. Expanding a process reads at most
 50 Parts with a 256 KiB target; one larger Part occupies its own page up to the 8 MiB hard limit.

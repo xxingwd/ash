@@ -1,3 +1,4 @@
+import { ScrollArea } from './scroll-area';
 import { IconButton } from './icon-button';
 import { FormField } from './form-field';
 import { SettingsAdvanced } from './settings-advanced';
@@ -33,6 +34,7 @@ const modelDraft = (id = '', protocol: Protocol = 'openai'): ModelDraft => ({
   key: newId(),
   id,
   protocol,
+  endpoint: null,
   name: null,
   context_window: null,
   options: {},
@@ -93,6 +95,7 @@ export function ModelsSettings() {
             m.id.trim(),
             {
               protocol: m.protocol,
+              endpoint: m.endpoint?.trim() || null,
               name: m.name?.trim() || null,
               context_window: m.context_window,
               options: m.optionsText === undefined ? m.options : readModelOptions(m.optionsText),
@@ -352,7 +355,7 @@ function ProviderEditor(props: {
                 <TextField.Input />
               </FormField>
             </div>
-            <div class="remote-model-list">
+            <ScrollArea class="remote-model-list" aria-label="发现的模型" tabIndex={0}>
               <For each={remote().filter((m) => m.id.toLowerCase().includes(query().toLowerCase()))}>
                 {(m) => (
                   <div>
@@ -375,7 +378,7 @@ function ProviderEditor(props: {
                   </div>
                 )}
               </For>
-            </div>
+            </ScrollArea>
           </div>
         </Show>
       </Collapsible.Content>
@@ -443,6 +446,15 @@ function ModelEditor(props: {
               options={protocolOptions}
             />
           </label>
+          <FormField
+            label="请求地址（可选）"
+            accessibleLabel="模型请求地址"
+            value={props.model.endpoint ?? ''}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ endpoint: value })}
+          >
+            <TextField.Input placeholder="留空使用供应商地址和协议默认路径" />
+          </FormField>
           <NumberField
             class="form-field"
             value={props.model.context_window?.toString() ?? ''}

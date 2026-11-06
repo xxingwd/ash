@@ -137,7 +137,7 @@ impl ActiveParts {
             .map(|public| {
                 let mut count = Count(0);
                 serde_json::to_writer(&mut count, public)
-                    .map_err(|error| AshError::Storage(error.to_string()))?;
+                    .map_err(|error| AshError::Storage(error.into()))?;
                 Ok::<_, AshError>(count.0)
             })
             .transpose()?;
@@ -265,7 +265,7 @@ impl ActiveParts {
         {
             let mut count = Count(0);
             serde_json::to_writer(&mut count, &text)
-                .map_err(|error| AshError::Storage(error.to_string()))?;
+                .map_err(|error| AshError::Storage(error.into()))?;
             let growth = count.0.saturating_sub(2);
             state.bytes += growth;
             self.bytes += growth;

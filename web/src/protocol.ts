@@ -7,6 +7,7 @@ export type MessageResult =
   | { kind: 'yielded' }
   | { kind: 'stopped'; reason: string }
   | { kind: 'cancelled' }
+  | { kind: 'preserved' }
   | { kind: 'interrupted' }
   | { kind: 'truncated' }
   | { kind: 'failed'; error: string };
@@ -32,6 +33,7 @@ export type Session = {
   created_at: string;
   updated_at: string;
   active_message_id: string | null;
+  active_started_at: string | null;
   last_result: MessageResult | null;
   queued: number;
   dispatch_enabled: boolean;
@@ -54,10 +56,11 @@ export type Branch = {
   head_message_id: string | null;
 };
 export type MessageRef = { session_id: string; message_id: string; part_id: string | null };
+export type PartRef = { session_id: string; message_id: string; part_id: string };
 export type Delivery =
   | { kind: 'queued' }
   | { kind: 'claimed'; by: string }
-  | { kind: 'consumed'; by: MessageRef }
+  | { kind: 'consumed'; by: PartRef }
   | { kind: 'withdrawn'; at: string };
 export type Execution =
   | { kind: 'running'; started_at: string; usage: Usage }
@@ -164,19 +167,11 @@ export type McpServerListing = {
   instructions: string;
   tools: Array<CatalogEntry>;
 };
-export type AgentSummary = {
-  session_id: string;
-  parent_id: string | null;
-  name: string;
-  running: boolean;
-  queued: number;
-};
 export type ContextUpdate =
   | { kind: 'instructions'; files: Array<InstructionFile> }
   | { kind: 'skill_catalog'; entries: Array<SkillEntry> }
   | { kind: 'active_skill'; skill: ActiveSkill | null }
-  | { kind: 'mcp_catalog'; servers: Array<McpServerListing> }
-  | { kind: 'agents'; agents: Array<AgentSummary> };
+  | { kind: 'mcp_catalog'; servers: Array<McpServerListing> };
 export type PartBody =
   | { kind: 'received'; input_ids: Array<string> }
   | { kind: 'context'; update: ContextUpdate }
@@ -205,7 +200,9 @@ export type Message = {
   origin: InputOrigin | null;
   created_at: string;
 };
+export type UserReceipt = { part_id: string; position: number; input_ids: Array<string> };
 export type MessageOverview = {
+  user_receipts: Array<UserReceipt>;
   outside: Array<string>;
   process_count: number;
   tool_count: number;
@@ -236,7 +233,7 @@ export type Change =
   | { kind: 'communication'; preview: CommunicationPreview }
   | { kind: 'queue_changed'; session_id: string }
   | { kind: 'message_update'; update: MessageUpdate };
-export type InputMode = 'active' | 'passive';
+export type InputMode = 'followup' | 'steer' | 'inject';
 export type InputOrigin =
   | { kind: 'user' }
   | { kind: 'agent'; source: MessageRef }
@@ -246,6 +243,17 @@ export type MessageState =
   | { role: 'user'; mode: InputMode; origin: InputOrigin; queue_order: string; queue: Delivery }
   | { role: 'assistant'; execution: Execution }
   | { role: 'system'; execution: Execution };
+export type DebugMessage = {
+  id: string;
+  session_id: string;
+  branch_id: string;
+  parent_id: string | null;
+  state: MessageState;
+  reply_to: MessageRef | null;
+  created_at: string;
+  preview: string;
+};
+export type DebugPage = { messages: Array<DebugMessage>; before: string | null };
 export type MessageUpdate = {
   session_id: string;
   message_id: string;

@@ -48,15 +48,18 @@ impl Extension for Skills {
                 .as_ref()
                 .filter(|name| skills.iter().any(|skill| &skill.name == *name));
             if starting && config.skill.is_some() && selected.is_none() {
-                return Err(AshError::Config(format!(
-                    "skill not found: {}",
-                    config.skill.as_deref().unwrap_or_default()
-                )));
+                return Err(AshError::Config(
+                    format!(
+                        "skill not found: {}",
+                        config.skill.as_deref().unwrap_or_default()
+                    )
+                    .into(),
+                ));
             }
             Skill::prepare(skills, selected.map(String::as_str)).map_err(Into::into)
         })
         .await
-        .map_err(|error| AshError::Config(error.to_string()))?
+        .map_err(|error| AshError::Config(error.into()))?
     }
 }
 
@@ -92,7 +95,7 @@ impl Extension for Mcp {
         let path = self.config.data_dir.join("extensions.json");
         let settings = tokio::task::spawn_blocking(move || crate::settings::read_extensions(&path))
             .await
-            .map_err(|error| AshError::Config(error.to_string()))??;
+            .map_err(|error| AshError::Config(error.into()))??;
         let servers = settings
             .mcp_servers
             .into_iter()
@@ -103,7 +106,7 @@ impl Extension for Mcp {
             .resources
             .get(context.working_directory, servers)
             .await?;
-        let tools = manager.discover_tools().await;
+        let tools = manager.discover_tools();
         Ok(PrepareOutput::Mcp {
             servers: manager.catalog(),
             tools: Some(tools),

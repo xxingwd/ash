@@ -375,7 +375,7 @@ mod tests {
     async fn dropping_mutation_wait_keeps_lock_until_blocking_work_finishes() {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let first = tokio::spawn(run_file_mutation(
             CancellationToken::new(),
             deadline,

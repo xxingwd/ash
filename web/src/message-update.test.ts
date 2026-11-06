@@ -10,6 +10,7 @@ const message = (): Message => ({
   role: 'assistant',
   kind: 'normal',
   overview: {
+    user_receipts: [],
     outside: ['p'],
     process_count: 0,
     tool_count: 0,
@@ -20,7 +21,7 @@ const message = (): Message => ({
   queue_order: null,
   queue: null,
   reply_to: null,
-  mode: 'active',
+  mode: 'followup',
   origin: { kind: 'user' },
   created_at: '',
   execution: {

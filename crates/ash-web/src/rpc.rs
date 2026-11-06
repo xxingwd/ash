@@ -114,48 +114,58 @@ async fn serve(socket: WebSocket, state: WebState) {
     let (mut writer, mut reader) = socket.split();
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {
-        loop {
+        let reason = loop {
             let item = tokio::select! {
                 biased;
-                reason=terminal_receiver.recv()=> {
-                    if let Some(reason)=reason {
-                        let text=json!({"jsonrpc":"2.0","method":"observation/closed","params":{"kind":app_error_kind(reason),"message":reason.to_string()}}).to_string();
-                        let _=tokio::time::timeout(Duration::from_secs(10),writer.send(Message::Text(text.into()))).await;
-                    }
-                    break;
-                },
-                _ = writer_closed.cancelled() => break,
+                reason = terminal_receiver.recv() => break reason,
+                _ = writer_closed.cancelled() => break None,
                 item = outgoing.recv() => match item {
                     Some(item) => item,
-                    None => break,
+                    None => break None,
                 },
             };
             let (text, _budget) = match item {
                 Outbound::Text { text, _budget } => (text, _budget),
                 Outbound::Barrier(receiver) => {
                     let value = tokio::select! {
-                        _ = writer_closed.cancelled() => break,
+                        biased;
+                        reason = terminal_receiver.recv() => break reason,
+                        _ = writer_closed.cancelled() => break None,
                         value = receiver => match value {
                             Ok(value) => value,
-                            Err(_) => break,
+                            Err(_) => break None,
                         },
                     };
-                    let Ok((text, budget)) = encode(&value, &bytes) else {
-                        break;
+                    let (text, budget) = match encode(&value, &bytes) {
+                        Ok(encoded) => encoded,
+                        Err(reason) => break Some(reason),
                     };
                     (text, budget)
                 }
             };
             let result = tokio::select! {
-                _ = writer_closed.cancelled() => break,
+                _ = writer_closed.cancelled() => break None,
                 result = tokio::time::timeout(
                     Duration::from_secs(10),
                     writer.send(Message::Text(text.into())),
                 ) => result,
             };
             if !matches!(result, Ok(Ok(()))) {
-                break;
+                break None;
             }
+        };
+        if let Some(reason) = reason {
+            let mut params = json!({"kind":app_error_kind(reason),"message":reason.to_string()});
+            if let AppError::MessageTooLarge { message_id } = reason {
+                params["message_id"] = json!(message_id);
+            }
+            let text =
+                json!({"jsonrpc":"2.0","method":"observation/closed","params":params}).to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                writer.send(Message::Text(text.into())),
+            )
+            .await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(10), writer.close()).await;
         writer_closed.cancel();
@@ -319,6 +329,14 @@ async fn serve(socket: WebSocket, state: WebState) {
 fn value(v: impl Serialize) -> RpcResult {
     serde_json::to_value(v).map_err(|_| Error::internal_error())
 }
+fn bounded_value(response: impl Serialize, limit: usize) -> RpcResult {
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, &response).map_err(|_| Error::internal_error())?;
+    if count.0 > limit {
+        return Err(business(AppError::PayloadTooLarge.into()));
+    }
+    value(response)
+}
 fn business(error: AshError) -> Error {
     let kind = match &error {
         AshError::App(kind) => app_error_kind(*kind),
@@ -375,8 +393,11 @@ parameters! {
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
     ReadMessage {session_id:SessionId,message_id:MessageId}
+    ReadInputs {session_id:SessionId,input_ids:Vec<MessageId>}
+    PromoteInput {branch_id:BranchId,message_id:MessageId,execution_id:MessageId}
+    DebugMessages {session_id:SessionId,branch_id:Option<BranchId>,before:Option<MessageId>}
     ReadToolResult {session_id:SessionId,message_id:MessageId,part_id:ash_core::PartId}
-    Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>}
+    Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>,mode:ash_core::InputMode}
     MessageTarget {session_id:SessionId,message_id:MessageId}
 
     Root {root_id:SessionId}
@@ -384,7 +405,7 @@ parameters! {
     Model {session_id:Option<SessionId>,model:String,expected_revision:Option<String>}
     ModelList {current:Option<String>}
     RenameSession {session_id:SessionId,title:String,expected_revision:String}
-    Mark {session_id:SessionId,mark:String,value:bool,expected_revision:String}
+    Archive {session_id:SessionId,archived:bool,expected_revision:String}
     Subscribe {scope:dto::Scope,history_limit:Option<ash_app::HistoryLimit>}
     Unsubscribe {subscription_id:String}
     History {subscription_id:String,request_id:String,branch_id:BranchId,position:dto::HistoryPosition,limit:Option<ash_app::HistoryLimit>}
@@ -403,11 +424,11 @@ parameters! {
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 8 {
+        if p.protocol_version != 10 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":8,"instance_id":c.app.instance_id().to_string()}));
+        return Ok(json!({"protocol_version":10,"instance_id":c.app.instance_id().to_string()}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
@@ -501,6 +522,15 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                     .as_ref(),
             ))
         }
+        "session/debugMessages" => {
+            let p: DebugMessages = parse(params)?;
+            let response = dto::DebugPage::from(
+                app.debug_messages(p.session_id, p.branch_id, p.before)
+                    .await
+                    .map_err(business)?,
+            );
+            bounded_value(response, ash_app::PAGE_BYTES)
+        }
         "session/toolInput" => {
             let p: ReadToolResult = parse(params)?;
             let response = dto::ToolInputResponse::from(
@@ -508,12 +538,7 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                     .await
                     .map_err(business)?,
             );
-            let mut count = Count(0);
-            serde_json::to_writer(&mut count, &response).map_err(|_| Error::internal_error())?;
-            if count.0 > ash_app::MESSAGE_BYTES {
-                return Err(business(AppError::PayloadTooLarge.into()));
-            }
-            value(response)
+            bounded_value(response, ash_app::MESSAGE_BYTES)
         }
         "session/toolResult" => {
             let p: ReadToolResult = parse(params)?;
@@ -524,24 +549,48 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 p.session_id,
                 p.message_id,
             );
-            let mut count = Count(0);
-            serde_json::to_writer(&mut count, &response).map_err(|_| Error::internal_error())?;
-            if count.0 > ash_app::MESSAGE_BYTES {
-                return Err(business(AppError::PayloadTooLarge.into()));
-            }
-            value(response)
+            bounded_value(response, ash_app::MESSAGE_BYTES)
         }
         "session/send" => {
             let p: Send = parse(params)?;
-            app.send(
-                p.branch_id,
-                p.message_id,
-                p.input.try_into().map_err(business)?,
-                p.in_reply_to,
-            )
-            .await
+            let input = p.input.try_into().map_err(business)?;
+            match p.mode {
+                ash_core::InputMode::Followup => {
+                    app.followup(p.branch_id, p.message_id, input, p.in_reply_to)
+                        .await
+                }
+                ash_core::InputMode::Steer => {
+                    app.steer(p.branch_id, p.message_id, input, p.in_reply_to)
+                        .await
+                }
+                ash_core::InputMode::Inject => {
+                    app.inject(p.branch_id, p.message_id, input, p.in_reply_to)
+                        .await
+                }
+            }
             .map_err(business)?;
             Ok(Value::Null)
+        }
+        "session/promote" => {
+            let p: PromoteInput = parse(params)?;
+            app.promote_input(p.branch_id, p.message_id, p.execution_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/inputs" => {
+            let p: ReadInputs = parse(params)?;
+            let messages = app
+                .inputs(p.session_id, p.input_ids)
+                .await
+                .map_err(business)?;
+            bounded_value(
+                messages
+                    .iter()
+                    .map(|message| dto::Message::from(message.as_ref()))
+                    .collect::<Vec<_>>(),
+                ash_app::PAGE_BYTES,
+            )
         }
         "session/withdraw" => {
             let p: MessageTarget = parse(params)?;
@@ -659,16 +708,11 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 .map_err(business)?;
             Ok(Value::Null)
         }
-        "session/setMark" => {
-            let p: Mark = parse(params)?;
-            app.set_mark(
-                p.session_id,
-                p.mark,
-                p.value,
-                revision(&p.expected_revision)?,
-            )
-            .await
-            .map_err(business)?;
+        "session/setArchived" => {
+            let p: Archive = parse(params)?;
+            app.set_archived(p.session_id, p.archived, revision(&p.expected_revision)?)
+                .await
+                .map_err(business)?;
             Ok(Value::Null)
         }
         "subscription/subscribe" => {

@@ -1,6 +1,6 @@
 import type { Message, Part, ToolResult, ToolSummary, ToolPreview } from './protocol';
 export type Tool = { name: string; preview: ToolPreview };
-export type ToolCall = Tool & { id: string; partId: string; ready: boolean; summary?: ToolSummary };
+export type ToolCall = Tool & { id: string; partId: string; inputReadable: boolean; summary?: ToolSummary };
 const calls = new WeakMap<Part, ToolCall>();
 export function toolOf(part: Part): ToolCall | undefined {
   const b = part.body;
@@ -12,7 +12,7 @@ export function toolOf(part: Part): ToolCall | undefined {
     id: b.call_id,
     partId: part.id,
     name: b.name,
-    ready: progress.kind !== 'preparing',
+    inputReadable: progress.kind !== 'preparing',
     preview: progress.preview,
     summary: progress.kind === 'finished' ? progress.result : undefined,
   };

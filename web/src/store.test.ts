@@ -1,4 +1,4 @@
-import { afterEach, describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   facts,
   openedProject,
@@ -9,12 +9,16 @@ import {
   ui,
   unread,
   observeView,
-  compareSessions,
+  outcomeLabel,
   sessionCounts,
   sessionFamily,
   visibleSessionIds,
+  paneShows,
+  previewView,
+  previewSessionId,
+  sessionWatched,
 } from './store';
-import { visitSession, sessionViews } from './session-view';
+import { visitProject, visitSession, completeSession, projectViews, sessionViews } from './session-view';
 import type { Session } from './protocol';
 describe('session activity ordering', () => {
   const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
@@ -34,6 +38,7 @@ describe('session activity ordering', () => {
     created_at: '2026-10-01T00:00:00.000000000Z',
     updated_at,
     active_message_id: null,
+    active_started_at: null,
     last_result: null,
     queued: 0,
     dispatch_enabled: false,
@@ -48,7 +53,7 @@ describe('session activity ordering', () => {
     unread.clear();
   });
 
-  it('prioritizes unread, then running, then other sessions and orders each tier by activity', () => {
+  it('prioritizes running sessions and orders each tier by activity regardless of unread results', () => {
     const rows = [
       session('idle', '9'),
       session('running-old', '1', { active_message_id: 'r1' }),
@@ -58,13 +63,11 @@ describe('session activity ordering', () => {
     ];
     unread.add('unread-old');
     unread.add('unread-running');
-    expect(rows.sort(compareSessions).map((s) => s.id)).toEqual([
-      'unread-running',
-      'unread-old',
-      'running-new',
-      'running-old',
-      'idle',
-    ]);
+    for (const row of rows) facts.sessions.set(row.id, row);
+    const expected = ['running-new', 'unread-running', 'running-old', 'idle', 'unread-old'];
+    expect(order()).toEqual(expected);
+    unread.clear();
+    expect(order()).toEqual(expected);
   });
 
   it('marks only new execution results unread and keeps unread when the next execution starts', () => {
@@ -83,6 +86,10 @@ describe('session activity ordering', () => {
     unread.clear();
     observeView(finished);
     expect(unread.size).toBe(0);
+  });
+
+  it('labels preserved history without treating it as a completed execution', () => {
+    expect(outcomeLabel(session('s', '1', { last_result: { kind: 'preserved' } }))).toBe('已保留历史前缀');
   });
 
   it('does not mark a branch switch or internal compaction as a new unread result', () => {
@@ -118,22 +125,44 @@ describe('session activity ordering', () => {
     expect(root.updated_at).toBe('1');
   });
 
-  it('orders projects by their latest unarchived session activity with directory ties', () => {
+  it('preserves project registry order regardless of session activity or the opened project', () => {
     const other = { id: 'q', directory: '/a/project', name: null, archived: false };
     projectRegistry.set(project.id, project);
     projectRegistry.set(other.id, other);
+    const expected = ['p', 'q'];
     try {
+      expect(ui.projects.map((p) => p.id)).toEqual(expected);
       const root = session('root', '1');
       facts.sessions.set(root.id, root);
       const q = session('qroot', '2', { project_id: 'q' });
       facts.sessions.set(q.id, q);
-      expect(ui.projects.map((p) => p.id)).toEqual(['q', 'p']);
+      expect(ui.projects.map((p) => p.id)).toEqual(expected);
       const child = session('child', '3', { parent_id: 'root', root_id: 'root' });
       facts.sessions.set(child.id, child);
-      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'q']);
+      expect(ui.projects.map((p) => p.id)).toEqual(expected);
       facts.sessions.set(child.id, { ...child, archived: true });
-      expect(ui.projects.map((p) => p.id)).toEqual(['q', 'p']);
-      expect(root.updated_at).toBe('1');
+      ui.opened = visitSession(q.id, other);
+      expect(ui.projects.map((p) => p.id)).toEqual(expected);
+    } finally {
+      ui.opened = null;
+      sessionViews.delete('qroot');
+      projectRegistry.delete(project.id);
+      projectRegistry.delete(other.id);
+    }
+  });
+
+  it('keeps existing project positions on updates and appends newly received projects', () => {
+    const other = { id: 'q', directory: '/a/project', name: null, archived: false };
+    projectRegistry.set(project.id, project);
+    try {
+      projectRegistry.set(other.id, other);
+      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'q']);
+      projectRegistry.set(project.id, { ...project, name: 'Renamed' });
+      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'q']);
+      projectRegistry.set(project.id, { ...project, archived: true });
+      expect(ui.projects.map((p) => p.id)).toEqual(['q']);
+      projectRegistry.set(project.id, project);
+      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'q']);
     } finally {
       projectRegistry.delete(project.id);
       projectRegistry.delete(other.id);
@@ -205,6 +234,40 @@ describe('session activity ordering', () => {
 });
 
 describe('single canonical session state', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('shares the project draft across layouts and keeps the same view on creation', () => {
+    const saved = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    });
+    const project = { id: 'preview-project', directory: '/tmp/preview', name: null, archived: false };
+    const draft = visitProject(project);
+    ui.opened = draft;
+    ui.surface = { kind: 'board', preview: { kind: 'project', id: project.id } };
+    draft.setComposer('message', 'shared draft');
+    const workspace = draft.workspace;
+    expect(previewView()).toBe(visitProject(project));
+    expect(previewView()?.composer.message).toBe('shared draft');
+    expect(paneShows('preview', draft)).toBe(true);
+    expect(paneShows('primary', draft)).toBe(true);
+    expect(previewSessionId()).toBeNull();
+    expect(sessionWatched(project.id)).toBe(false);
+    completeSession(draft, 'preview-session');
+    ui.surface = { kind: 'board', preview: { kind: 'session', id: 'preview-session' } };
+    expect(previewView()).toBe(draft);
+    expect(previewView()?.workspace).toBe(workspace);
+    expect(paneShows('preview', draft)).toBe(true);
+    expect(sessionWatched('preview-session')).toBe(true);
+    ui.surface = { kind: 'board', preview: { kind: 'closed' } };
+    expect(paneShows('preview', draft)).toBe(false);
+    ui.opened = null;
+    ui.surface = { kind: 'session' };
+    projectViews.delete(project.id);
+    sessionViews.delete('preview-session');
+  });
+
   it('projects navigation and selected view from the same session facts', () => {
     const session: Session = {
       id: 's',
@@ -222,6 +285,7 @@ describe('single canonical session state', () => {
       created_at: '',
       updated_at: '',
       active_message_id: null,
+      active_started_at: null,
       last_result: null,
       queued: 0,
       dispatch_enabled: false,

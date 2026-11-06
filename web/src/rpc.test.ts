@@ -32,7 +32,7 @@ async function connect(client: RpcClient) {
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 8, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 10, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -44,6 +44,19 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RPC connection boundaries', () => {
+  it('requires protocol v10 and rejects obsolete versions', async () => {
+    const client = new RpcClient();
+    const pending = client.connect();
+    const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
+    const socket = Socket.instances.at(-1)!;
+    socket.onopen?.();
+    await Promise.resolve();
+    expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 10 } });
+    socket.respond({ protocol_version: 8, instance_id: 'old-instance' });
+    await rejected;
+    expect(socket.readyState).toBe(3);
+  });
+
   it('requests five messages in the initial session subscription', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
@@ -129,10 +142,39 @@ describe('RPC connection boundaries', () => {
     client.disconnect();
   });
 
+  it('preserves observation termination diagnostics when the socket closes', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const pending = client.call('model/list');
+    // Observation termination does not determine whether an in-flight business write committed.
+    const rejected = expect(pending).rejects.toMatchObject({ kind: 'OutcomeUnknown' });
+    socket.receive({
+      jsonrpc: '2.0',
+      method: 'observation/closed',
+      params: {
+        kind: 'MessageTooLarge',
+        message: 'public message message-42 exceeds the byte limit',
+        message_id: 'message-42',
+      },
+    });
+    socket.onclose?.();
+    await rejected;
+    expect(client.terminalError).toMatchObject({
+      kind: 'MessageTooLarge',
+      message: '观察已终止：MessageTooLarge — public message message-42 exceeds the byte limit',
+    });
+    expect(socket.sent.map((call) => call.method)).toEqual(['initialize', 'model/list']);
+    client.disconnect();
+  });
+
   it('reports an unknown outcome on disconnect and ignores the replaced socket without retrying work', async () => {
     const client = new RpcClient();
     const old = await connect(client);
-    const request = client.call('session/send', { entry_id: 'fixed-input' });
+    const request = client.call('session/send', {
+      branch_id: 'branch',
+      message_id: 'fixed-input',
+      input: { content: [{ kind: 'text', text: 'hello' }] },
+    });
     const rejected = expect(request).rejects.toMatchObject({ kind: 'OutcomeUnknown' });
     client.disconnect();
     await rejected;

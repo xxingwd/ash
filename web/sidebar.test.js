@@ -12,6 +12,7 @@ const page = await context.newPage(),
   errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'agent-project', directory: '/fixture/agents', name: 'Ash', archived: false };
+const snapshotProjects = [project];
 const sessions = [
   makeSession('root', project.id, { title: '实现侧栏', updated_at: '2026-10-20T00:00:00.000000000Z' }),
   makeSession('child', project.id, {
@@ -50,7 +51,7 @@ let registration = 0,
   navigations = 0,
   projectSubscription;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 10, instance_id: 'fixture-instance' };
   if (call.method === 'model/list')
     return {
       current: 'fixture/coding',
@@ -60,19 +61,19 @@ const sockets = await mockRpc(page, (call) => {
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope,
       id = String(++registration);
-    if (scope.kind === 'project') projectSubscription = id;
+    if (scope.kind === 'project' && scope.project_id === project.id) projectSubscription = id;
     if (scope.kind === 'session') navigations++;
     return {
       subscription_id: id,
       snapshot: {
         scope,
-        projects: scope.kind === 'projects' ? [project] : [],
+        projects: scope.kind === 'projects' ? snapshotProjects : [],
         sessions:
           scope.kind === 'projects'
             ? []
             : scope.kind === 'session'
               ? sessions.filter((s) => s.id === scope.session_id)
-              : sessions,
+              : sessions.filter((s) => s.project_id === scope.project_id),
         messages: [],
         branches: [],
       },
@@ -465,6 +466,63 @@ async function checkLongCommandList() {
     }
   }
 }
+async function checkProjectOrder() {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const other = { id: 'order-project', directory: '/fixture/zulu', name: 'Zulu', archived: false };
+  const newer = makeSession('order-session', other.id, {
+    title: '项目顺序回归',
+    updated_at: '2027-01-01T00:00:00.000000000Z',
+  });
+  snapshotProjects.push(other);
+  sessions.push(newer);
+  await page.goto(new URL('/sessions/root', page.url()).href);
+  await waitForApp(page);
+  await selected('root');
+  const groups = page.locator('[data-sidebar-projects] .project-group');
+  const order = () => groups.evaluateAll((nodes) => nodes.map((node) => node.dataset.projectDirectory));
+  const expected = [project.directory, other.directory];
+  assert.deepEqual(await order(), expected, 'Project order follows the snapshot, not session activity');
+  const label = page.locator(`[data-project-label="${project.directory}"]`);
+  const original = await groups.first().elementHandle();
+  await label.focus();
+  const root = sessions.find((session) => session.id === 'root');
+  root.revision = String(BigInt(root.revision) + 1n);
+  root.updated_at = '2028-01-01T00:00:00.000000000Z';
+  for (const socket of sockets)
+    socket.send(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'event',
+        params: { subscription_id: projectSubscription, event: { kind: 'session', view: root } },
+      }),
+    );
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-sidebar-projects] .project-group .session-row')?.dataset.session ===
+      'root',
+  );
+  assert.deepEqual(await order(), expected, 'Session activity never moves project groups');
+  assert.ok(
+    await original.evaluate((node) => node.isConnected && node.contains(document.activeElement)),
+    'Activity preserves the project group node and its focused heading',
+  );
+  await row(newer.id).click();
+  await selected(newer.id);
+  assert.deepEqual(await order(), expected, 'Opening another project does not move it');
+  await page.reload();
+  await waitForApp(page);
+  await selected(newer.id);
+  assert.deepEqual(await order(), expected, 'Reload restores snapshot order independent of selection');
+  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.locator('[data-board-project]').first().waitFor();
+  assert.deepEqual(
+    await page
+      .locator('[data-board-project]')
+      .evaluateAll((nodes) => nodes.map((node) => node.dataset.boardProject)),
+    [project.id, other.id],
+    'Board project groups share snapshot order',
+  );
+}
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');
   await waitForApp(page);
@@ -819,6 +877,7 @@ try {
   await row('root').click();
   await selected('root');
   await checkLongCommandList();
+  await checkProjectOrder();
   assert.deepEqual(errors, []);
   console.log(
     'Compact borderless sidebar, consistent plus buttons, explicit nested Agent expansion, selection/reload/live updates, keyboard, long command-list visibility and mobile targets pass',

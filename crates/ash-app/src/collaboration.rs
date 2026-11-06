@@ -98,7 +98,7 @@ impl DeliveryReceipt {
     fn output(self) -> Result<ToolOutput> {
         serde_json::to_string(&self)
             .map(Into::into)
-            .map_err(|error| AshError::Config(error.to_string()))
+            .map_err(|error| AshError::Config(error.into()))
     }
 }
 struct AgentTool {
@@ -146,7 +146,7 @@ fn schema<T: schemars::JsonSchema>() -> Value {
     schemars::schema_for!(T).to_value()
 }
 fn args<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| AshError::Config(e.to_string()))
+    serde_json::from_value(value).map_err(|e| AshError::Config(e.into()))
 }
 fn source(context: &ToolContext) -> MessageRef {
     MessageRef {
@@ -163,8 +163,8 @@ impl Tool for AgentTool {
     fn description(&self) -> &str {
         match self.kind {
         ToolKind::Spawn => "Create a persistent direct child with its first task. Returns immediately. The host forwards the child's final output automatically; use send_message for progress and questions. Only roots can spawn.",
-        ToolKind::Send => "Deliver a durable passive message to your parent or direct child. An idle recipient stays idle; a running recipient receives it before its next model request. Messages arriving during a final response wait for the next turn. Does not wait or interrupt.",
-        ToolKind::Followup => "Send an active task to a direct child. Starts an idle child or supplies input at its next safe boundary. Does not interrupt current work.",
+        ToolKind::Send => "Deliver a durable injected message to your parent or direct child. An idle recipient stays idle; a running recipient receives it before its next model request. Messages arriving during a final response wait for the next turn. Does not wait or interrupt.",
+        ToolKind::Followup => "Queue an independent task for a direct child. Starts an idle child; a busy child begins it after its current execution ends. Does not interrupt current work.",
         ToolKind::Wait => "Wait for child state or incoming input, without cancelling children. Returns metadata; incoming reports follow through the inbox. Omit agent_ids to wait for current working children. After a partial result, wait only for remaining targets. timeout is seconds, default 30, maximum 300.",
         ToolKind::List => "Read current state of yourself, your parent and direct children. Does not start or consume work.",
         ToolKind::Interrupt => "Stop a direct child and wait for its active execution to end. Preserves queued input and history; use followup_task to restart deliberately.",
@@ -178,7 +178,7 @@ impl Tool for AgentTool {
              children. Do not repeatedly follow up merely to collect a result. The host forwards \
              each child execution's final output automatically; use send_message for progress or \
              questions, and avoid sending the complete final report twice. If you finish before \
-             a child, its passive report waits for your next active input.",
+             a child, its report waits for your next task or explicit Resume.",
         )
     }
     fn timeout(&self) -> ToolTimeout {
@@ -305,11 +305,11 @@ impl Runtime {
         let result = match kind {
             ToolKind::Spawn => self.spawn_agent(&context, value).await,
             ToolKind::Send => {
-                self.deliver_agent_input(&context, value, InputMode::Passive)
+                self.deliver_agent_input(&context, value, InputMode::Inject)
                     .await
             }
             ToolKind::Followup => {
-                self.deliver_agent_input(&context, value, InputMode::Active)
+                self.deliver_agent_input(&context, value, InputMode::Followup)
                     .await
             }
             ToolKind::List => self.list_agents(&context, value).await,
@@ -345,7 +345,7 @@ impl Runtime {
             )
             .await?;
         let input_id = MessageId::from(uuid::Uuid::from(context.part_id));
-        let spec = serde_json::to_value(&args).map_err(|e| AshError::Config(e.to_string()))?;
+        let spec = serde_json::to_value(&args).map_err(|e| AshError::Config(e.into()))?;
         let (session, input, fresh) = self
             .store
             .create_agent(session, source(context), spec, (input_id, input))
@@ -368,7 +368,7 @@ impl Runtime {
         input.validate()?;
         let session = self.store.session(args.agent_id).await?;
         self.authorize_message(context, &session).await?;
-        if mode == InputMode::Active && session.parent_id != Some(context.session_id) {
+        if mode == InputMode::Followup && session.parent_id != Some(context.session_id) {
             return Err(AppError::Forbidden.into());
         }
         if self.is_stopping(&session) {
@@ -400,7 +400,7 @@ impl Runtime {
         fresh: bool,
     ) -> Result<()> {
         if fresh {
-            if input.input_mode() == Some(InputMode::Active) {
+            if input.input_mode() == Some(InputMode::Followup) {
                 self.scheduler.enable(session.id);
             }
             self.publish(
@@ -427,7 +427,7 @@ impl Runtime {
             }
         }
         Ok(serde_json::to_string(&views)
-            .map_err(|e| AshError::Config(e.to_string()))?
+            .map_err(|e| AshError::Config(e.into()))?
             .into())
     }
 }

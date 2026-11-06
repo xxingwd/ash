@@ -60,7 +60,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     let mut observer = app.observer().await?;
     app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
         .await?;
-    app.send(
+    app.followup(
         app.session(id).await?.session.selected_branch_id,
         MessageId::new(),
         input,

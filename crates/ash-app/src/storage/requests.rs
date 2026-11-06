@@ -36,7 +36,7 @@ pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<Opt
     let notice = messages::enqueue_in(
         tx,
         messages::Submission {
-            mode: InputMode::Passive,
+            mode: InputMode::Inject,
             id,
             branch_id: parent.selected_branch_id,
             input: Input { content },
@@ -197,7 +197,7 @@ impl Store {
                 messages::enqueue_in(
                     &tx,
                     messages::Submission {
-                        mode: InputMode::Active,
+                        mode: InputMode::Followup,
                         id: initial.0,
                         branch_id: value.selected_branch_id,
                         input: initial.1,

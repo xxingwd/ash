@@ -8,22 +8,12 @@
   position: relative;
   margin-bottom: 0;
 }
+.root :global(.session-group + .session-group) {
+  margin-top: 8px;
+}
 .root :global(.session-group-heading) {
   padding-right: 38px;
-  color: var(--quiet);
-  font-size: 0.75rem;
 }
-.root :global(.session-group-heading:hover) {
-  background: transparent;
-  color: var(--text);
-}
-.root :global(.session-group-heading > .group-chevron) {
-  order: 1;
-  margin-left: auto;
-  flex-shrink: 0;
-  opacity: 0;
-}
-.root :global(.session-group-heading:is(:hover, :focus-visible) > .group-chevron),
 .root
   :global(
     .session-group:has(> .sidebar-add:is(:hover, :focus-visible)) > .session-group-heading > .group-chevron
@@ -40,9 +30,6 @@
   align-items: center;
   min-height: 30px;
   border-radius: 6px;
-}
-:where(.root) :global(.project-heading:hover) {
-  background: var(--surface-2);
 }
 :where(.root) :global(.project-label) {
   display: flex;
@@ -68,13 +55,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
+  font-weight: 600;
 }
 :where(.root) :global(.session-list) {
   display: flex;
   flex-direction: column;
   gap: 2px;
   padding-left: 6px;
+}
+:where(.root) :global(.recent-sessions) {
+  padding-left: 0;
 }
 :where(.root) :global(.session-heading) {
   display: flex;
@@ -114,6 +104,7 @@
 }
 :where(.root) :global(.session-row.selected) {
   color: var(--text);
+  font-weight: 500;
 }
 :where(.root) :global(.session-title) {
   flex: 1;
@@ -215,9 +206,6 @@
   }
 }
 @media (max-width: 1050px), (pointer: coarse), (hover: none) {
-  .root :global(.session-group-heading > .group-chevron) {
-    opacity: 1;
-  }
   :where(.root) :global(.sidebar-add) {
     opacity: 1;
     pointer-events: auto;

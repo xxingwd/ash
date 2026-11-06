@@ -14,7 +14,7 @@ pub const fn usage_event(input_tokens: u64, output_tokens: u64) -> ModelEvent {
 /// carry the id and name, and the arguments arrive as concatenated JSON
 /// fragments. This type stores the raw fragments and `finish` closes the
 /// call into a provider-neutral `ModelEvent` (empty arguments fall back to
-/// `{}` and a missing id falls back to a fresh `ToolCallId`). Arguments stay
+/// `{}`; a missing id is rejected). Arguments stay
 /// raw until tool execution so malformed JSON can become a tool error.
 #[derive(Default)]
 pub struct PendingCall {
@@ -93,7 +93,9 @@ impl PendingCall {
         let name = self.name.ok_or_else(|| {
             ProtocolError::InvalidResponse(format!("{protocol} tool call is missing a name"))
         })?;
-        let id = self.id.map(ToolCallId::from_provider).unwrap_or_default();
+        let id = self.id.map(ToolCallId::from_provider).ok_or_else(|| {
+            ProtocolError::InvalidResponse(format!("{protocol} tool call is missing an id"))
+        })?;
         let arguments = if self.arguments.trim().is_empty() {
             "{}".to_string()
         } else {
@@ -122,8 +124,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn finish_falls_back_to_empty_object_and_fresh_id() {
-        let event = PendingCall::new("", "read").finish("Anthropic").unwrap();
+    fn finish_rejects_missing_ids_and_uses_empty_arguments_for_argumentless_tools() {
+        assert!(PendingCall::new("", "read").finish("Anthropic").is_err());
+        let event = PendingCall::new("call", "read")
+            .finish("Anthropic")
+            .unwrap();
 
         match event {
             ModelEvent::ToolCall {

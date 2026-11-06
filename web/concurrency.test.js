@@ -40,7 +40,7 @@ async function connect() {
       pending.set(id, { resolve, reject });
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
-  await call('initialize', { protocol_version: 8 });
+  await call('initialize', { protocol_version: 10 });
   return {
     call,
     end: (id) =>
@@ -85,6 +85,7 @@ try {
           const ended = peer.end(session_id);
           const snapshot = await peer.call('session/read', { session_id });
           await peer.call('session/send', {
+            mode: 'followup',
             branch_id: snapshot.sessions.find((s) => s.id === session_id).selected_branch_id,
             message_id: randomUUID(),
             input: { content: [{ kind: 'text', text: 'concurrency' }] },

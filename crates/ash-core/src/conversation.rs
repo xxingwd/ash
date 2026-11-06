@@ -20,22 +20,7 @@ impl Input {
         if self.byte_len() > MAX_INPUT_BYTES {
             return Err(crate::AppError::PayloadTooLarge.into());
         }
-        for content in &self.content {
-            if let Content::Image { media_type, data } = content {
-                if !matches!(
-                    media_type.as_str(),
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                ) {
-                    return Err(crate::AshError::Config(format!(
-                        "unsupported image media type: {media_type}"
-                    )));
-                }
-                if data.is_empty() {
-                    return Err(crate::AshError::Config("image must not be empty".into()));
-                }
-            }
-        }
-        Ok(())
+        self.content.iter().try_for_each(Content::validate)
     }
 
     #[must_use]
@@ -133,7 +118,6 @@ pub struct ToolCall {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Continuation {
-    #[serde(default)]
     pub tools_hash: Option<String>,
     pub protocol: String,
     pub model: String,
@@ -440,6 +424,47 @@ mod tests {
             context.current().unwrap().1,
             [Arc::new(Item::Text("current answer".into()))]
         );
+    }
+
+    #[test]
+    fn inputs_reject_unsupported_image_formats_even_with_valid_text() {
+        let input = Input {
+            content: vec![
+                Content::Text("inspect this image".into()),
+                Content::Image {
+                    media_type: "image/svg+xml".into(),
+                    data: vec![1].into(),
+                },
+            ],
+        };
+        assert!(matches!(
+            input.validate(),
+            Err(crate::AshError::Config(message)) if message.to_string().contains("unsupported image media type")
+        ));
+    }
+
+    #[test]
+    fn inputs_reject_empty_images_even_with_valid_text() {
+        let input = Input {
+            content: vec![
+                Content::Text("inspect this image".into()),
+                Content::Image {
+                    media_type: "image/png".into(),
+                    data: Vec::new().into(),
+                },
+            ],
+        };
+        assert!(matches!(
+            input.validate(),
+            Err(crate::AshError::Config(message)) if message.to_string().contains("image must not be empty")
+        ));
+    }
+
+    #[test]
+    fn continuations_stored_without_a_tools_hash_still_deserialize() {
+        let stored = serde_json::json!({"protocol":"anthropic","model":"api-model","data":{}});
+        let continuation: Continuation = serde_json::from_value(stored).unwrap();
+        assert_eq!(continuation.tools_hash, None);
     }
 
     #[test]

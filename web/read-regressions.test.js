@@ -54,7 +54,7 @@ async function historyErrors(browser) {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 8, instance_id: 'read-errors' };
+        return { protocol_version: 10, instance_id: 'read-errors' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
@@ -171,7 +171,7 @@ async function latestEdit(browser) {
   await mockRpc(page, async (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 8, instance_id: 'read-race' };
+        return { protocol_version: 10, instance_id: 'read-race' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
@@ -243,29 +243,31 @@ async function wheelAndGrammar(browser) {
   await waitForApp(page);
   await expandProcesses(page);
   await page.locator('button.tool-name').click();
-  const viewport = page.locator('.tool-output .tool-scroll');
+  await page.locator('.tool-output pre').waitFor({ state: 'attached' });
+  const viewport = page.locator('.process-window');
   await viewport.waitFor();
-  const distances = await viewport.evaluate((node) => {
-    const track = node.parentElement.querySelector('.scroll-track');
-    return [
-      [50, 0, false],
-      [2, 1, false],
-      [1, 2, false],
-      [50, 0, true],
-    ]
-      .map(([deltaY, deltaMode, ctrlKey]) => {
-        node.scrollTop = 0;
-        track.dispatchEvent(
-          new WheelEvent('wheel', { deltaY, deltaMode, ctrlKey, bubbles: true, cancelable: true }),
-        );
-        return node.scrollTop;
-      })
-      .concat(node.clientHeight, parseFloat(getComputedStyle(node).lineHeight));
+  await frames(page);
+  const track = viewport.locator(':scope > .scroll-overlay > .scroll-track');
+  const synthetic = await track.evaluate(async (node) => {
+    const viewport = node.closest('.scroll-viewport');
+    viewport.scrollTop = 0;
+    const events = [
+      { deltaY: 50 },
+      { deltaY: 2, deltaMode: 1 },
+      { deltaY: 1, deltaMode: 2 },
+      { deltaY: 50, ctrlKey: true },
+    ].map((delta) => new WheelEvent('wheel', { ...delta, bubbles: true, cancelable: true }));
+    for (const event of events) node.dispatchEvent(event);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    return { canceled: events.some((event) => event.defaultPrevented), top: viewport.scrollTop };
   });
-  assert.equal(distances[0], 50);
-  assert.ok(Math.abs(distances[1] - 2 * distances[5]) <= 1);
-  assert.equal(distances[2], distances[4]);
-  assert.equal(distances[3], 0, 'Ctrl gestures do not scroll the overlay');
+  assert.deepEqual(synthetic, { canceled: false, top: 0 }, 'Overlay wheel input is not handled by script');
+  await viewport.evaluate((node) => (node.scrollTop = 100));
+  await frames(page);
+  const box = await track.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 50);
+  await page.waitForFunction(() => document.querySelector('.process-window').scrollTop > 120);
   const patterns = await page.evaluate(
     async () => (await import('/node_modules/@shikijs/langs/dist/emacs-lisp.mjs')).default[0].patterns.length,
   );
@@ -282,7 +284,7 @@ try {
   await latestEdit(browser);
   await wheelAndGrammar(browser);
   console.log(
-    'Read regressions passed: scoped history errors/busy state, latest Edit selection, overlay wheel units, real Lisp grammar',
+    'Read regressions passed: scoped history errors/busy state, latest Edit selection, native overlay wheel, real Lisp grammar',
   );
 } finally {
   await browser.close();

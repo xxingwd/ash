@@ -1,4 +1,4 @@
-# Ash Web 协议 v8
+# Ash Web 协议 v10
 
 Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端同时更新，不兼容旧 Turn/Entry
 客户端。具体字段以 ash-web/src/dto.rs 和生成的 web/src/protocol.ts 为准。架构见
@@ -22,12 +22,14 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| initialize | `{protocol_version:8}` → `{protocol_version:8,instance_id}` |
+| initialize | `{protocol_version:10}` → `{protocol_version:10,instance_id}` |
 | project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
 | model/list、model/setDefault | 模型目录/默认模型，不返回凭据 |
 | session/create | session_id、project_id、model? → null |
 | session/read | session_id → Snapshot |
 | session/message | session_id、message_id → 有界公开 Message；独立核验未知提交，不安装投影 |
+| session/inputs | session_id、input_ids（1–32 个、不重复）→ 按请求顺序返回同会话输入 Message[]；不安装投影 |
+| session/debugMessages | session_id、branch_id?、before? → DebugPage；会话消息索引，包含非当前分支与撤回／消费记录 |
 | session/history | subscription_id、request_id、branch_id、position、limit? → null；页面经观察流交付 |
 | session/queue | subscription_id、request_id、branch_id、after? → null；队首或后继页 |
 | session/communications | subscription_id、request_id、before? → null；通信预览页 |
@@ -37,7 +39,8 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 | session/toolResult | session_id、message_id、part_id → NotReady / Available |
 | subscription/cancelRead | subscription_id、request_id → null；取消仍在等待读取的请求 |
 | subscription/releaseRange | subscription_id、range_id → null；幂等释放基线 |
-| session/send | branch_id、message_id、input、in_reply_to? → null |
+| session/send | branch_id、message_id、input、mode、in_reply_to? → null |
+| session/promote | branch_id、message_id、execution_id → null；将排队用户 Followup 提升给确切当前执行 |
 | session/withdraw | session_id、message_id → null，仅未认领且未预留的用户输入 |
 | session/cancel | session_id、message_id → null，取消确切活动 assistant Message |
 | session/stop | root_id → null，停止根范围调度并等待执行收尾，保留队列 |
@@ -49,17 +52,27 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 | session/edit | session_id、user_message_id、branch_id、expected_revision → BranchChange |
 | branch/select | session_id、branch_id、expected_revision → BranchChange |
 | session/rename | session_id、title、expected_revision → null |
-| session/setModel、session/setMark | session_id、精确字段、expected_revision → null；mark 仅 archived |
+| session/setModel | session_id、model、expected_revision → null |
+| session/setArchived | session_id、archived、expected_revision → null；不再接受 setMark |
 | session/delete | session_id、expected_revision → null，取消并永久删除会话及子 Agent |
 | subscription/subscribe | scope、history_limit? → `{subscription_id}`；初始 snapshot notification 经同一观察流安装 |
 | subscription/unsubscribe | subscription_id → null，不取消执行 |
 
 send 结果只证明持久入队，模型尚可未运行。客户端发送前保存 MessageId、BranchId 和确切 Input；
-同身份同请求返回成功，不重复入队。改内容冲突，主动再发相同正文需要新 ID。异分支请求也冲突。
+同身份同请求返回成功，不重复入队。改内容或原始 mode 冲突，主动再发相同正文需要新 ID。异分支请求也冲突。
+mode 为 followup、steer 或 inject；普通用户默认选择 followup，但 wire 参数必须显式提供。
+Followup 留待下次执行，Steer 与 Inject 在当前执行的安全边界接收；Inject 不自动唤醒空闲会话。
+Resume 一次性允许仅有 Inject 时启动，优先以最早非 Inject 为首输入，否则以最早 Inject 启动。
+Promote 只针对排队用户 Followup 和当前 execution_id；提升绑定该执行，未消费时在结束或恢复时
+回退为 Followup，不改变原始提交模式或其重试语义。
 传输结果未知时保留并确认原身份，读取未查到不能证明原请求以后不会提交。
 
 Fork 在当前 Session 的祖先 Message 后创建 Branch，不复制记录。after_message_id=null 表示空
-前缀。Regenerate 在触发用户输入前分支并重新入队；Edit 在用户输入前分支并返回草稿。
+前缀。Regenerate 在触发用户输入前分支并重新入队；Edit 对 Claimed 输入在其之前分支，对
+Consumed 输入在执行父节点后分支，按所选路径的接收 Part 精确物化该输入之前的已确认前缀
+（同一 receipt 只保留位于其前的输入），返回草稿而不重新入队。前缀是全新身份的 Finished
+assistant Message，不携 provider、usage 为零、result 为 `preserved`，开始与结束时间相同，
+不表示一次执行。
 BranchChange 为 `{snapshot,draft:Input|null}`。客户端预先保存新 BranchId；Regenerate 还保存新
 MessageId。重试使用同一身份，不能重复入队或重新选择旧分支。Select/Fork/Edit 本身不启动执行。
 已执行历史保留在原分支；队列不跨分支移动。活动执行先取消、收尾，再原子切换。旧 revision 或
@@ -71,10 +84,13 @@ Copy 全量复制所有分支、消息和 Part，生成独立新 Session、新�
 
 ## Message 和状态
 
-用户消息携带不可变 queue_order，以及 Queued/Claimed/Consumed/Withdrawn 的 Delivery。机器人
-或压缩消息携带 Running/Finished Execution，含用量和终态。没有公开 Turn 或临时预览实体。
-模型准备、工具等待、重试都属于同一 Message。取消后可继续队列，Failed/Interrupted 暂停。
-Stop 保留队列；读取、订阅、重连、取消归档和副本创建均不启用执行；重启默认关闭调度。
+用户消息携带不可变 queue_order，以及 Queued/Claimed/Consumed/Withdrawn 的 Delivery。Consumed
+的 `by` 指向原接收 Part；编辑产生的保留前缀可再次引用同一 canonical 输入，但不改变该输入
+原有的 Delivery。机器人或压缩消息携带 Running/Finished Execution，含用量和终态。终态包括
+`yielded`、正常停止、取消、中断、截断、失败和 `preserved`；`preserved` 只标记编辑物化的历史
+前缀，不是一次执行，usage 为零且开始与结束时间相同，客户端不得据此虚构耗时。没有公开 Turn 或临时
+预览实体。模型准备、工具等待、重试都属于同一 Message。取消后可继续队列，Failed/Interrupted
+暂停。Stop 保留队列；读取、订阅、重连、取消归档和副本创建均不启用执行；重启默认关闭调度。
 
 Usage 的 input_tokens / output_tokens 来自 Provider；generation_ms 是本地从首次输出到响应结束的
 累计毫秒数，包含重试与压缩调用。0 表示没有计时输出或不足 1 ms，字段不表示 Provider 报告值。
@@ -84,9 +100,10 @@ Running Message 的推送和快照包含当前已收到的累计用量，更新�
 Part 是 Text/Image/Reasoning/Tool/Summary/Context。Tool 持有 provider call_id、名称及 Preparing、Running
 或 Finished progress。三个阶段都只带有界 preview；Finished 另带 `{success}` 概要。
 preview 包含纯文本 description、可选 resource（file/edit/url/session）和可选 changes（additions/deletions）。
+工具调用聚合完整名称与参数后才首次发布，同时生成有界 preview；Preparing 表示等待执行，而非等待参数生成。
 工具定义预览语义并在完成时补充事实；泛化工具仅提供有界摘要，不依靠前端工具名判断。
-Preparing 不推送生成中的原始参数；Running/Finished 的完整 JSON 参数通过 session/toolInput 读取，
-Preparing 返回 NotReady。输入和输出都按 SessionId/MessageId/PartId 核验；输入 JSON、无图片字节的
+Preparing 不推送原始参数；Running/Finished 的完整 JSON 参数通过 session/toolInput 读取，
+Preparing 返回 NotReady，展开显示“等待执行”而非“正在生成参数”。输入和输出都按 SessionId/MessageId/PartId 核验；输入 JSON、无图片字节的
 结果元数据 JSON 分别最多 8 MiB，响应封装另受 WebSocket 单帧预算约束。
 输出、完整错误、图片附件和结构化 Agent 输入通过 session/toolResult 读取，不重复返回参数。
 Available 携 part_id、durability 和 content；content.kind 为 ok（text、attachments）或 error（error）。
@@ -98,13 +115,14 @@ Summary 只有必需的 progress，为 Running（started_at）、Finished（text
 通过 MessageUpdate 的临时 Parts 发布，结束后以同一 PartId 确认。摘要正文仅在成功后出现，
 不提供百分比进度。Failed/Cancelled 不截断上下文或替换之前的成功摘要。
 Context 是 `{kind:"context",update:ContextUpdate}`，由宿主确认，默认折叠展示。update.kind 为
-instructions、skill_catalog、active_skill、mcp_catalog、agents，分别携带 files、entries、skill、
-servers、agents；每次完整替换该类别，空值撤销，历史内容保持不变。初始有效上下文和成功压缩后的
+instructions、skill_catalog、active_skill、mcp_catalog，分别携带 files、entries、skill、
+servers；每次完整替换该类别，空值撤销，历史内容保持不变。旧 agents 类别仅由离线迁移转为历史 Text，
+不再作为实时 Context 读取。初始有效上下文和成功压缩后的
 完整最新有效上下文保存在内部 ContextBaseline Part，不暴露为公开 Part 或 Summary DTO。
 后续变化追加 Context Part，不重写已有前缀。成功压缩将包括保留尾部变化的最新有效上下文作为
 baseline 与 Finished Summary 原子确认；旧窗口更新仅从模型投影移除，持久历史保留。失败或取消
 保留原上下文。模型请求中的 baseline 使用 `<context kind="...">`，后续更新使用
-`<context_update kind="...">`；Summary 不保存 context。服务端和客户端须统一使用协议 v8，v1/v2/v3/v4/v5/v6/v7
+`<context_update kind="...">`；Summary 不保存 context。服务端和客户端须统一使用协议 v10，旧版本
 初始化会拒绝。协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
@@ -115,7 +133,13 @@ scope 是 projects、project(project_id) 或 session(session_id)。Snapshot 携
 `{scope,projects,sessions,branches,messages,history,queue_range_id,queue_next,communications}`。
 ### 消息概览与过程范围
 
-Message.overview 明确 outside、process_count、tool_count、copy、has_output 和 phase；parts 只携直接可见正文。
+Message.overview 明确 outside、process_count、tool_count、copy、has_output、phase 和 user_receipts；parts 只携直接可见正文。
+user_receipts 是 `{part_id,position,input_ids}` 数组，仅列出实际用户输入的接收位置和身份；每项对应
+一个 Received Part，不把 Agent 来源当作用户。活动执行由预留输入的来源维护同一投影；历史读取
+直接投影所选路径的 Received Part 及其 `input_ids`，不以 canonical 输入仍指向原执行的 Delivery
+为准，因此编辑保留前缀中的早先输入也能按新 receipt 身份出现。原始 Received 仍保存完整输入身份。含用户输入的 Received 在 outside，
+Web 按会话分批通过 session/inputs 读取用户输入并复用既有消息事实缓存；纯 Agent 的 Received
+仍按需置于过程内。界面以接收 Part 的稳定身份划分过程区段，后续接收不应重建先前区段。
 用户输入完整可读，最终 Text 和失败/取消摘要保留在 outside；其他中间正文仅展开过程后读取。
 copy 是最后一个非空白末条 Text 的 ProcessCursor；末条空白不回退到前一段。未加载复制目标时读取锚点页。
 
@@ -144,6 +168,15 @@ HistoryPosition 为互斥的 latest / before / anchor / after；后三者携 mes
 HistoryRange 携 range_id、branch_id、path_head、start_depth、message_ids、before、after。
 范围身份仅在观察内有效，不是业务 ID 或永久事件版本。前后游标表达相邻边界；没有更多为 null。
 字节不足时返回连续较短页；单条超过 8 MiB 时返回 MessageTooLarge 并携 message_id，不截断或跳过。
+活动消息或完成发布超限只终止覆盖该消息的读取／观察，不停止执行或关闭宿主；
+已确认的终态、队列调度和协作通知仍正常完成。
+
+调试索引直接返回 `{messages,before}`，每页最多 20 条，按数据库插入顺序从新到旧；before 是
+同一会话的 MessageId，不按 UUID 或时间排序。条目包含 id、session_id、branch_id、parent_id、state、
+reply_to、created_at 和最多 160 Unicode 字符的文本 preview，不加载 Parts、Provider、工具参数或图片字节。
+省略 branch_id 时覆盖会话全部记录；指定时覆盖该分支继承的父链和归属该分支的未挂接输入。
+调试索引不安装消息投影或订阅范围；展开详情复用 detail、process、toolInput 和 toolResult，
+沿既有观察流更新。新消息提示显式刷新索引，保留正在阅读的历史和位置。
 
 读请求先登记 request_id，再发送 RPC；RPC null 只表示受理。Runtime 在读取前 flush 已接受的增量，
 在同一串行边界捕获页面、加入该观察 FIFO 并登记范围。page notification 为
@@ -172,11 +205,16 @@ finish_reasoning、confirm、remove。append.offset 以 UTF-16 code units 计数
 confirmed Part 不能再修改。重试、取消和失败撤掉未确认 Parts，保留已经确认的工具效果。
 Runtime 只有一个约 50 ms 的发布缓冲，生命周期、读取屏障和确认前会提前 flush。
 
+Session.active_started_at 是 active_message_id 对应执行的真实 started_at；无活动执行时两者均为 null。
+入队、重命名和进度更新不重置该值；客户端可据此计算活动执行的墙钟耗时，而不是使用 updated_at。
+
 Session.current_step 是有界 StepPreview：最多 160 Unicode 字符的纯文本、图片 alt、工具名/phase/
 waiting_for_agent 或摘要 phase。没有参数、输出、图片字节或完整错误，不根据静默时长猜测等待状态。
 卡片仅显示纯文本；会话面板才显示 Markdown 和工具详情。概览在步骤、阶段、确认及生命周期变化时发布，
-不逐 token 更新，也没有另一个概览刷新定时器。updated_at 仍仅随创建、入队和有效执行结束持久更新，
-时钟回拨不倒退，子 Agent 活动不提高父会话时间；服务端时间固定为 9 位纳秒 UTC ISO-8601。
+不逐 token 更新，也没有另一个概览刷新定时器。updated_at 在创建或复制时初始化，之后仅在新的
+Followup / Steer 入队时持久更新，不区分输入来源且时钟回拨不倒退。Inject（含通信和完成通知）、
+执行结束与启动恢复均不更新；子 Agent 活动不提高父会话时间。
+服务端时间固定为 9 位纳秒 UTC ISO-8601。
 
 结果只在展开时请求；缓存以 instance_id / SessionId / MessageId / PartId 共享。确认沿用已读的临时结果，
 撤销使迟到结果失效；重连保留确认结果，但先验证当前基线，实例变化清空。图片通过
@@ -185,7 +223,8 @@ waiting_for_agent 或摘要 phase。没有参数、输出、图片字节或完�
 
 观察队列为 128 项 / 64 MiB，WebSocket 出站为 128 项 / 64 MiB，编码前计数，单帧最多 32 MiB；
 入站帧 16 MiB、并发 RPC 16、batch 32。工具结果 JSON 最大 8 MiB，单附件 16 MiB、资源并发 4。
-慢观察者以 observation/closed（明确 kind）终止；客户端展示错误，不无限重连，不影响执行或其他观察者。
+慢观察者以 observation/closed（明确 kind 和 message）终止；MessageTooLarge 另带 message_id 定位超限 Message。
+响应 batch 屏障不延迟终止通知。客户端展示错误，不无限重连，不影响执行或其他观察者。
 每注册最多 128 个范围，在途页面最多 64；释放范围和观察不改变执行事实。
 
 业务错误 data.kind 使用明确枚举。断线为未知结果，不等价于事务失败。永久删除发出 session_deleted，
@@ -197,22 +236,21 @@ waiting_for_agent 或摘要 phase。没有参数、输出、图片字节或完�
 契约测试同时校验生成结果、真实 JSON、附件资源和私有数据隔离。验证大快照、长 RPC 控制、
 幂等提交、跨客户端分支同步、停止/继续、重启不执行、DOM/选区/展开状态和历史阅读位置。
 
-## 实施中：执行文件变更退役
+## 执行文件变更退役
 
-当前工作区已删除 Message.changes、MessageUpdate.changes 和 session/fileChange。
-工具自身的 ToolPreview.changes 与工作区 Git 接口保留。过程分页仍在实施中，整体完成后统一升级为 v8；
-当前代码检查点不能作为完整 v8 部署。
+Message.changes、MessageUpdate.changes 和 session/fileChange 已删除。
+工具自身的 ToolPreview.changes 与工作区 Git 接口保留；过程按需分页已纳入下述版本契约。
 
 ## v8 统一输入与按需过程
 
-输入的 wire role 仍为 user，领域来源由必需的 mode（active/passive）与 origin 表达；
+输入的 wire role 仍为 user，领域来源由必需的 mode（现为 followup/steer/inject）与 origin 表达；
 origin 为 user、agent { source }、agent_finished { execution, result } 或历史 request_cancelled
 { request }。非输入消息的这两个字段为 null。删除 Message.source 和 ToolResult.messages，
 来源引用不等于作者是用户，也不赋予工具权限。
 
-PartBody.received { input_ids } 仅保存同会话本地输入身份；正文通过 session/detail 按需读取。
+PartBody.received { input_ids } 仅保存同会话本地输入身份；用户正文通过 session/inputs 按需批量读取，Agent 正文继续按需读取。
 消费进度继续由 queue.kind=consumed 及其 by 引用表达。Received 不夹带正文或图片 URL。
 Summary.finished 增加 covered_part：null 表示完整历史覆盖；非 null 与 covered_through 一起
 指向当前执行已确认前缀，之后的 Parts 仍按顺序重放。
 
-初始化严格要求 v8，不提供缺字段默认或 v7 兼容解释；前端与服务端必须同时更新。
+该历史版本初始化要求 v8；当前使用 v10，不提供旧版本兼容解释，前端与服务端必须同时更新。

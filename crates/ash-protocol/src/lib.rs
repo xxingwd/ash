@@ -4,6 +4,7 @@ mod model_config;
 mod pending_calls;
 mod responses;
 mod sse;
+mod tool_schema;
 
 use std::sync::Arc;
 
@@ -81,6 +82,8 @@ pub struct ProviderConfig {
     pub protocol: Protocol,
     pub api_key: secrecy::SecretString,
     pub base_url: Option<String>,
+    /// Optional complete request URL. When set, it replaces the protocol default path.
+    pub endpoint: Option<String>,
     pub model_config: ModelConfig,
 }
 
@@ -112,6 +115,27 @@ pub(crate) fn join_text_contents(contents: &[Content]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Validate a configured HTTP(S) endpoint before it reaches the request client.
+///
+/// Credentials in URLs are rejected so API keys remain in the configured auth
+/// mechanism rather than being exposed through request logging or errors.
+pub fn validate_http_endpoint(value: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(value).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("URL scheme must be http or https".into());
+    }
+    if url.host_str().is_none() {
+        return Err("URL must include a host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must not include credentials".into());
+    }
+    if url.fragment().is_some() {
+        return Err("URL must not include a fragment".into());
+    }
+    Ok(())
 }
 
 /// Build a provider content value for a user-shaped message body. `text_type`
@@ -179,14 +203,22 @@ impl HttpAdapter {
             Protocol::Completions => "/v1/chat/completions",
             Protocol::Responses => "/v1/responses",
         };
-        let request = self.config.protocol.apply_auth(
-            self.client.post(format!(
-                "{}{path}",
-                self.config
-                    .base_url(self.config.protocol.default_base_url())
-            )),
-            self.config.api_key.expose_secret(),
-        );
+        let url = self
+            .config
+            .endpoint
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}{path}",
+                    self.config
+                        .base_url(self.config.protocol.default_base_url())
+                )
+            });
+        let request = self
+            .config
+            .protocol
+            .apply_auth(self.client.post(url), self.config.api_key.expose_secret());
         Ok((
             request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -382,6 +414,121 @@ mod tests {
                 "{serialized}"
             );
         }
+    }
+
+    #[test]
+    fn every_protocol_adapts_canonical_tool_schema_without_mutating_shared_definitions() {
+        let definition = ash_core::ToolDefinition {
+            name: "mcp__server__tool".into(),
+            description: "canonical tool schema".into(),
+            parameters_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "CanonicalArguments",
+                "type": "object",
+                "properties": {
+                    "optional": {
+                        "title": "Optional directory",
+                        "description": "Directory to inspect",
+                        "type": ["string", "null"]
+                    },
+                    "required_nullable": {
+                        "title": "Required nullable limit",
+                        "type": ["integer", "null"]
+                    }
+                },
+                "required": ["required_nullable"],
+                "additionalProperties": false
+            }),
+        };
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "optional": {
+                    "description": "Directory to inspect",
+                    "type": ["string", "null"]
+                },
+                "required_nullable": {"type": ["integer", "null"]}
+            },
+            "required": ["required_nullable"],
+            "additionalProperties": false
+        });
+        let mut request = test_support::request(Vec::new());
+        request.tools.push(definition.clone());
+        for (protocol, body, schema_path) in [
+            (
+                "completions",
+                completions::build_request(request.view()),
+                "/tools/0/function/parameters",
+            ),
+            (
+                "anthropic",
+                anthropic::build_request(request.view()),
+                "/tools/0/input_schema",
+            ),
+            (
+                "responses",
+                responses::build_request(request.view()),
+                "/tools/0/parameters",
+            ),
+        ] {
+            assert_eq!(body.pointer(schema_path), Some(&expected), "{protocol}");
+            assert_eq!(
+                request.tools.as_slice(),
+                std::slice::from_ref(&definition),
+                "{protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_protocol_preserves_optional_nullable_parameters_generated_by_define_tool() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Args {
+            limit: Option<u32>,
+        }
+
+        let tool = ash_core::define_tool(
+            "optional_limit",
+            "Inspect an optional limit",
+            |_, args: Args| async move {
+                Ok(args
+                    .limit
+                    .map_or_else(|| "none".into(), |limit| limit.to_string()))
+            },
+        )
+        .unwrap();
+        let definition = tool.definition();
+        let schema = &definition.parameters_schema;
+        assert_eq!(
+            schema["properties"]["limit"]["type"],
+            json!(["integer", "null"])
+        );
+        assert!(schema.get("required").is_none());
+
+        let mut expected = schema.clone();
+        expected.as_object_mut().unwrap().remove("title");
+        let mut request = test_support::request(Vec::new());
+        request.tools.push(definition.clone());
+        for (protocol, body, schema_path) in [
+            (
+                "completions",
+                completions::build_request(request.view()),
+                "/tools/0/function/parameters",
+            ),
+            (
+                "anthropic",
+                anthropic::build_request(request.view()),
+                "/tools/0/input_schema",
+            ),
+            (
+                "responses",
+                responses::build_request(request.view()),
+                "/tools/0/parameters",
+            ),
+        ] {
+            assert_eq!(body.pointer(schema_path), Some(&expected), "{protocol}");
+        }
+        assert_eq!(request.tools, vec![definition]);
     }
 
     #[test]
@@ -630,6 +777,7 @@ mod tests {
             protocol: Protocol::Completions,
             api_key: secrecy::SecretString::new("key".into()),
             base_url: None,
+            endpoint: None,
             model_config: ModelConfig::default(),
         };
         assert_eq!(
@@ -641,12 +789,33 @@ mod tests {
             protocol: Protocol::Completions,
             api_key: secrecy::SecretString::new("key".into()),
             base_url: Some("https://example.com/v1/".to_string()),
+            endpoint: None,
             model_config: ModelConfig::default(),
         };
         assert_eq!(
             configured.base_url("https://api.openai.com"),
             "https://example.com/v1"
         );
+    }
+
+    #[test]
+    fn validates_http_endpoints_without_allowing_embedded_credentials() {
+        for value in [
+            "https://example.test",
+            "http://127.0.0.1:8080/v1",
+            "https://example.test/custom/chat/completions?version=1",
+        ] {
+            assert!(validate_http_endpoint(value).is_ok(), "{value}");
+        }
+        for value in [
+            "example.test",
+            "ftp://example.test",
+            "https://",
+            "https://user:pass@example.test",
+            "https://example.test/#fragment",
+        ] {
+            assert!(validate_http_endpoint(value).is_err(), "{value}");
+        }
     }
 
     #[test]
@@ -681,6 +850,7 @@ mod http_tests {
                 protocol,
                 api_key: secrecy::SecretString::from("test-key"),
                 base_url: None,
+                endpoint: None,
                 model_config: ModelConfig::default(),
             },
             client: reqwest::Client::new(),
@@ -845,6 +1015,34 @@ mod http_tests {
     }
 
     #[test]
+    fn complete_endpoint_overrides_provider_base_url_and_protocol_path() {
+        for protocol in [
+            Protocol::AnthropicMessages,
+            Protocol::Completions,
+            Protocol::Responses,
+        ] {
+            let mut adapter = adapter(protocol);
+            adapter.config.base_url = Some("https://provider.example".into());
+            adapter.config.endpoint = Some("https://gateway.example/custom?version=1".into());
+            let request = adapter
+                .request(test_support::request(Vec::new()).view())
+                .unwrap()
+                .0
+                .build()
+                .unwrap();
+            assert_eq!(
+                request.url().as_str(),
+                "https://gateway.example/custom?version=1"
+            );
+            if protocol == Protocol::AnthropicMessages {
+                assert_eq!(request.headers()["x-api-key"], "test-key");
+            } else {
+                assert_eq!(request.headers()["authorization"], "Bearer test-key");
+            }
+        }
+    }
+
+    #[test]
     fn provider_requests_preserve_urls_auth_and_body_overrides() {
         for (protocol, host, path) in [
             (
@@ -874,6 +1072,7 @@ mod http_tests {
                         protocol,
                         api_key: secrecy::SecretString::from("test-key"),
                         base_url,
+                        endpoint: None,
                         model_config: ModelConfig::from_options(serde_json::Map::from_iter([(
                             String::from("temperature"),
                             json!(0.25),

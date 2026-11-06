@@ -58,7 +58,7 @@ await page.addInitScript(
 );
 const sockets = await mockRpc(page, (call) => {
   calls.push(call.method);
-  if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 10, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -240,7 +240,7 @@ try {
   await count(40);
   await frames();
   const viewport = page.locator('#conversation');
-  const thumb = page.locator('#conversation + .scroll-track .scroll-thumb');
+  const thumb = page.locator('#conversation > .scroll-overlay > .scroll-track .scroll-thumb');
   const thumbBox = await thumb.boundingBox();
   const viewportBox = await viewport.boundingBox();
   const pointerX = thumbBox.x + thumbBox.width / 2;

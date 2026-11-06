@@ -118,6 +118,10 @@ export function completionText(previous: Session | undefined, next: Session) {
     case 'interrupted':
     case 'truncated':
       return '任务已中断，请查看会话';
+    case 'cancelled':
+    case 'yielded':
+    case 'preserved':
+      return;
   }
 }
 function shouldNotify(session: Session) {

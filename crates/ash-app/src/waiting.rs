@@ -96,7 +96,7 @@ impl Runtime {
                             && (self.active.contains_key(&session.id)
                                 || self
                                     .store
-                                    .active_input_pending(session.selected_branch_id)
+                                    .startable_input_pending(session.selected_branch_id)
                                     .await?)
                         {
                             ids.push(session.id);
@@ -150,7 +150,10 @@ impl Runtime {
             .active
             .get(&wait.context.session_id)
             .ok_or(AppError::Conflict)?;
-        let input_available = self.store.input_pending(active.message.branch_id).await?;
+        let input_available = self
+            .store
+            .input_receivable(active.message.branch_id, active.message.id)
+            .await?;
         let mut targets = Vec::new();
         let mut ready = false;
         for id in &wait.targets {
@@ -161,7 +164,7 @@ impl Runtime {
                 Ok(target)
                     if self
                         .store
-                        .active_input_pending(target.selected_branch_id)
+                        .startable_input_pending(target.selected_branch_id)
                         .await? =>
                 {
                     if self.scheduler.is_enabled(id) {
@@ -198,7 +201,7 @@ impl Runtime {
                 reason,
                 agents: targets,
             })
-            .map_err(|e| AshError::Config(e.to_string()))?
+            .map_err(|e| AshError::Config(e.into()))?
             .into(),
         ))
     }

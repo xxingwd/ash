@@ -4,12 +4,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct QueueOrder(pub u64);
 
-/// Whether a pending input can authorize a new execution.
+/// Controls whether an input starts or joins an execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
-    Active,
-    Passive,
+    Followup,
+    Steer,
+    Inject,
 }
 
 /// Trusted authorship. References describe provenance, never control permissions.
@@ -46,17 +47,15 @@ impl InputOrigin {
         }
     }
     pub fn model_content(&self, content: Vec<Content>) -> Vec<Content> {
-        let Some(source) = self.source() else {
-            return content;
-        };
-        let (tag, detail) = match self {
+        let (tag, source, detail) = match self {
             Self::User => return content,
-            Self::Agent { .. } => ("agent_message", String::new()),
-            Self::AgentFinished { result, .. } => (
+            Self::Agent { source } => ("agent_message", source, String::new()),
+            Self::AgentFinished { execution, result } => (
                 "agent_finished",
+                execution,
                 format!(" status='{}'", crate::escape_xml(&format!("{result:?}"))),
             ),
-            Self::RequestCancelled { .. } => ("request_cancelled", String::new()),
+            Self::RequestCancelled { request } => ("request_cancelled", request, String::new()),
         };
         std::iter::once(Content::Text(format!(
             "<{tag} session_id=\"{}\" message_id=\"{}\"{detail}>",

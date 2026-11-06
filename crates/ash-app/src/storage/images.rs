@@ -94,12 +94,13 @@ mod tests {
             content: vec![Content::Text("agent image".into()), image(4096, 8)],
         };
         let (received, _) = store
-            .send(
+            .send_mode(
                 branch,
                 MessageId::new(),
                 received_input.clone(),
                 Some(assistant.reference(None)),
                 None,
+                ash_core::InputMode::Inject,
             )
             .await
             .unwrap();

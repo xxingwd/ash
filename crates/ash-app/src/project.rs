@@ -19,7 +19,7 @@ impl McpResources {
         // Value canonicalizes object keys, including the server environment.
         let key = serde_json::to_value((directory, &servers))
             .and_then(|value| serde_json::to_string(&value))
-            .map_err(|error| AshError::Config(error.to_string()))?;
+            .map_err(|error| AshError::Config(error.into()))?;
         let cell = {
             let mut connections = self.connections.lock().await;
             let entry = connections

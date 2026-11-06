@@ -64,7 +64,7 @@ impl Receiver {
 fn event_bytes(event: &EngineEvent) -> Result<usize, AshError> {
     let mut size = Count(256);
     let mut part = |part: &ash_core::Part| {
-        serde_json::to_writer(&mut size, part).map_err(|error| AshError::Storage(error.to_string()))
+        serde_json::to_writer(&mut size, part).map_err(|error| AshError::Storage(error.into()))
     };
     match event {
         EngineEvent::Stage { parts, .. } => {
@@ -77,7 +77,7 @@ fn event_bytes(event: &EngineEvent) -> Result<usize, AshError> {
             for change in changes {
                 match change {
                     PartChange::Put(value) => serde_json::to_writer(&mut size, value)
-                        .map_err(|error| AshError::Storage(error.to_string()))?,
+                        .map_err(|error| AshError::Storage(error.into()))?,
                     PartChange::Append { text, .. } => size.0 = size.0.saturating_add(text.len()),
                     PartChange::Clear | PartChange::FinishReasoning { .. } => {
                         size.0 = size.0.saturating_add(64)

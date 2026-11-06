@@ -31,6 +31,7 @@ export function MessageList(props: {
   const [retained, setRetained] = createSignal<Set<string>>(new Set());
   const [held, setHeld] = createSignal<Set<string>>(new Set());
   let anchor: { node: HTMLElement; top: number; scrollTop: number } | undefined;
+  let anchorShift = 0;
   const updateVisibility = (elements: readonly HTMLElement[]) => {
     const host = pane.refs.host!;
     const bounds = host.getBoundingClientRect();
@@ -60,7 +61,9 @@ export function MessageList(props: {
     if (!anchor?.node.isConnected || pane.reading().following || anchor.scrollTop !== host.scrollTop) return;
     const delta = anchor.node.getBoundingClientRect().top - anchor.top;
     if (Math.abs(delta) > 0.5) {
+      const before = host.scrollTop;
       assignScroll(host, host.scrollTop + delta);
+      anchorShift += host.scrollTop - before;
       anchor.scrollTop = host.scrollTop;
     }
   };
@@ -96,13 +99,16 @@ export function MessageList(props: {
     },
     hold: (node) => {
       const saved = node
-        ? { node, top: node.getBoundingClientRect().top, scrollTop: pane.refs.host!.scrollTop }
+        ? { node, top: node.getBoundingClientRect().top, scrollTop: pane.refs.host!.scrollTop, anchorShift }
         : undefined;
       setHeld(new Set([...slots].filter(([, slot]) => slot.element.firstElementChild).map(([id]) => id)));
       return () => {
         if (!list.isConnected) return;
         if (saved?.node.isConnected) {
-          anchor = saved;
+          const scrollTop = pane.refs.host!.scrollTop;
+          // Preserve reader movement, excluding corrections already applied by the virtual list.
+          const moved = scrollTop - saved.scrollTop - (anchorShift - saved.anchorShift);
+          anchor = { node: saved.node, top: saved.top - moved, scrollTop };
           restoreAnchor();
         }
         updateVisibility([...held()].flatMap((id) => slots.get(id)?.element ?? []));

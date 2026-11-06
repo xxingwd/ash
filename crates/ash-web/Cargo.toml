@@ -29,6 +29,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 rusqlite.workspace = true
 tower = "0.5.2"
 tempfile.workspace = true

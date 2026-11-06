@@ -5,7 +5,7 @@ use std::{
 
 use ash_core::{
     AshError, EffectiveContext, ExtensionKind, Item, Tool, ToolDefinition, ToolEffect, ToolError,
-    ToolOutput,
+    ToolOutput, ToolPreview,
 };
 
 use crate::Agent;
@@ -15,16 +15,63 @@ use crate::Agent;
 pub(crate) struct Capabilities {
     source_tools: BTreeMap<ExtensionKind, Vec<Arc<dyn Tool>>>,
     loaded_skills: BTreeSet<String>,
-    tools: Vec<Arc<dyn Tool>>,
+    selected_tools: Vec<Arc<dyn Tool>>,
+    // Derived from selected_tools at capability transitions, before candidate confirmation.
+    model_entries: Vec<ModelTool>,
+}
+
+/// A model-facing entry. `mcp_call` carries only its definition because calls
+/// resolve to a selected target before Runner applies that target's policies.
+#[derive(Clone)]
+enum ModelTool {
+    Direct(Arc<dyn Tool>),
+    McpCall(ToolDefinition),
+}
+
+impl ModelTool {
+    fn name(&self) -> &str {
+        match self {
+            Self::Direct(tool) => tool.name(),
+            Self::McpCall(definition) => &definition.name,
+        }
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        match self {
+            Self::Direct(tool) => tool.definition(),
+            Self::McpCall(definition) => definition.clone(),
+        }
+    }
+
+    fn tool(&self) -> Option<&Arc<dyn Tool>> {
+        match self {
+            Self::Direct(tool) => Some(tool),
+            Self::McpCall(_) => None,
+        }
+    }
 }
 
 impl Capabilities {
     pub(crate) fn new(agent: &Agent) -> Self {
+        let selected_tools = Self::base_tools(agent);
+        let model_entries = selected_tools
+            .iter()
+            .cloned()
+            .map(ModelTool::Direct)
+            .collect();
         Self {
             source_tools: BTreeMap::new(),
             loaded_skills: BTreeSet::new(),
-            tools: agent.tools().cloned().collect(),
+            selected_tools,
+            model_entries,
         }
+    }
+
+    fn base_tools(agent: &Agent) -> Vec<Arc<dyn Tool>> {
+        agent.config.profile.as_ref().map_or_else(
+            || agent.catalog.clone(),
+            |profile| profile.available_tools(&agent.catalog),
+        )
     }
 
     fn available<'a>(&'a self, agent: &'a Agent) -> impl Iterator<Item = &'a Arc<dyn Tool>> {
@@ -46,23 +93,27 @@ impl Capabilities {
         let available = self.available(agent).cloned().collect::<Vec<_>>();
         let mut names = BTreeSet::new();
         for tool in &available {
+            if self.source_tools.contains_key(&ExtensionKind::Mcp)
+                && matches!(
+                    tool.name(),
+                    crate::mcp_discovery::SEARCH | crate::mcp_discovery::CALL
+                )
+            {
+                return Err(AshError::Config(
+                    format!("reserved MCP entry point: {}", tool.name()).into(),
+                ));
+            }
             if !names.insert(tool.name()) {
-                return Err(AshError::Config(format!(
-                    "conflicting tool name: {}",
-                    tool.name()
-                )));
+                return Err(AshError::Config(
+                    format!("conflicting tool name: {}", tool.name()).into(),
+                ));
             }
         }
-        let selected = crate::agent::select_tool_names(agent.config.profile.as_ref(), &available)?;
-        let previous = std::mem::replace(&mut self.tools, agent.tools().cloned().collect());
-        let source_selection = self
-            .source_tools
-            .values()
-            .flatten()
-            .filter(|tool| selected.iter().any(|name| name == tool.name()))
-            .cloned()
-            .collect::<Vec<_>>();
-        self.enable(source_selection);
+        let selected = match &agent.config.profile {
+            Some(profile) => profile.select_tools(&available)?,
+            None => available,
+        };
+        let previous = std::mem::replace(&mut self.selected_tools, selected);
         // These adapters remain available across Profiles.
         let adapters = self
             .source_tools
@@ -89,13 +140,14 @@ impl Capabilities {
             .collect::<Vec<_>>();
         self.enable_names(agent, &loaded_tools)?;
         // Retain surviving definitions in their previous order, using current executors.
-        let selected = std::mem::take(&mut self.tools);
-        self.tools = previous
+        let selected = std::mem::take(&mut self.selected_tools);
+        self.selected_tools = previous
             .iter()
             .filter_map(|previous| selected.iter().find(|tool| tool.name() == previous.name()))
             .cloned()
             .collect();
         self.enable(selected);
+        self.refresh_model_entries()?;
         Ok(())
     }
 
@@ -138,7 +190,10 @@ impl Capabilities {
         output: &ToolOutput,
     ) -> Result<(), ToolError> {
         let tools = self.requested_tools(agent, output)?;
-        self.enable(tools);
+        if !tools.is_empty() {
+            self.enable(tools);
+            self.refresh_model_entries()?;
+        }
         for effect in &output.effects {
             match effect {
                 ToolEffect::SkillLoaded { name, .. } => {
@@ -161,11 +216,11 @@ impl Capabilities {
     fn enable(&mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
         for tool in tools {
             if !self
-                .tools
+                .selected_tools
                 .iter()
                 .any(|enabled| enabled.name() == tool.name())
             {
-                self.tools.push(tool);
+                self.selected_tools.push(tool);
             }
         }
     }
@@ -179,12 +234,95 @@ impl Capabilities {
         Ok(())
     }
 
-    pub(crate) fn tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
-        self.tools.iter()
+    pub(crate) fn selected_tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
+        self.selected_tools.iter()
+    }
+
+    fn refresh_model_entries(&mut self) -> Result<(), ToolError> {
+        let Some(mcp) = self.source_tools.get(&ExtensionKind::Mcp) else {
+            self.model_entries = self
+                .selected_tools
+                .iter()
+                .cloned()
+                .map(ModelTool::Direct)
+                .collect();
+            return Ok(());
+        };
+        let names = mcp.iter().map(|tool| tool.name()).collect::<BTreeSet<_>>();
+        let (mcp, direct): (Vec<_>, Vec<_>) = self
+            .selected_tools()
+            .cloned()
+            .partition(|tool| names.contains(tool.name()));
+        let mut entries = direct
+            .into_iter()
+            .map(ModelTool::Direct)
+            .collect::<Vec<_>>();
+        entries.push(ModelTool::Direct(crate::mcp_discovery::search_tool(
+            mcp.into(),
+        )?));
+        entries.push(ModelTool::McpCall(crate::mcp_discovery::call_definition()?));
+        self.model_entries = entries;
+        Ok(())
+    }
+
+    /// Executable model entries; the definition-only `mcp_call` envelope is excluded.
+    pub(crate) fn model_tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
+        self.model_entries.iter().filter_map(ModelTool::tool)
+    }
+
+    pub(crate) fn finish_preview(
+        &self,
+        name: &str,
+        preview: &mut ToolPreview,
+        output: &ToolOutput,
+    ) {
+        match self.model_entries.iter().find(|tool| tool.name() == name) {
+            Some(ModelTool::Direct(tool)) => tool.finish_preview(preview, output),
+            Some(ModelTool::McpCall(_)) => preview.changes = output.changes,
+            None => {}
+        }
+    }
+
+    /// Resolve the selected executor before Runner applies timeout and permit policies.
+    pub(crate) fn execution_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<(&dyn Tool, serde_json::Value), ToolError> {
+        let entry = self
+            .model_entries
+            .iter()
+            .find(|tool| tool.name() == name)
+            .ok_or_else(|| ToolError::Execution(format!("unknown tool: {name}")))?;
+        match entry {
+            ModelTool::Direct(tool) => Ok((tool.as_ref(), arguments)),
+            ModelTool::McpCall(_) => {
+                let mcp = self.source_tools.get(&ExtensionKind::Mcp);
+                crate::mcp_discovery::resolve_call(
+                    self.selected_tools().filter(|tool| {
+                        mcp.is_some_and(|mcp| {
+                            mcp.iter().any(|candidate| candidate.name() == tool.name())
+                        })
+                    }),
+                    arguments,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn preview(&self, name: &str, input: &serde_json::Value) -> ToolPreview {
+        match self.model_entries.iter().find(|tool| tool.name() == name) {
+            Some(ModelTool::Direct(tool)) => tool.preview(input),
+            Some(ModelTool::McpCall(_)) | None => ToolPreview::generic(input),
+        }
+        .bounded()
     }
 
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.iter().map(|tool| tool.definition()).collect()
+        self.model_entries
+            .iter()
+            .map(ModelTool::definition)
+            .collect()
     }
 }
 
@@ -212,6 +350,275 @@ mod tests {
 
     fn tool(name: &str, description: &str) -> Arc<dyn Tool> {
         ash_core::define_tool(name, description, |_, (): ()| async { Ok("ok") }).unwrap()
+    }
+
+    fn search_tools(output: &ToolOutput) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&output.text).unwrap()["tools"].clone()
+    }
+
+    async fn invoke_mcp(
+        capabilities: &Capabilities,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let (tool, arguments) = capabilities.execution_tool(name, arguments)?;
+        tool.execute(
+            ash_core::ToolContext {
+                session_id: ash_core::SessionId::new(),
+                message_id: ash_core::MessageId::new(),
+                part_id: ash_core::PartId::new(),
+                cancellation: ash_core::CancellationToken::new(),
+                deadline: None,
+            },
+            arguments,
+        )
+        .await
+    }
+
+    #[test]
+    fn mcp_call_finishes_the_generic_preview_without_an_executor() {
+        let agent = Agent::new(ModelId::new("test"), vec![]);
+        let mut capabilities = Capabilities::new(&agent);
+        capabilities
+            .refresh(
+                &agent,
+                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        let input = serde_json::json!({"name":"remote","arguments":{}});
+        let mut preview = capabilities.preview(crate::mcp_discovery::CALL, &input);
+        let output = ToolOutput {
+            changes: Some(ash_core::LineChanges {
+                additions: 3,
+                deletions: 1,
+            }),
+            ..ToolOutput::default()
+        };
+        capabilities.finish_preview(crate::mcp_discovery::CALL, &mut preview, &output);
+        assert_eq!(preview.changes, output.changes);
+    }
+
+    #[tokio::test]
+    async fn mcp_search_discovers_schemas_and_supports_exact_names_and_empty_queries() {
+        let agent = Agent::new(ModelId::new("test"), vec![]);
+        let mut capabilities = Capabilities::new(&agent);
+        capabilities
+            .refresh(
+                &agent,
+                vec![(
+                    ExtensionKind::Mcp,
+                    vec![
+                        tool("mcp__github__issues", "List repository issues"),
+                        tool("mcp__slack__send", "Send a message"),
+                    ],
+                )],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        for query in ["mcp__github__issues", "github issues", "repository"] {
+            let result = invoke_mcp(
+                &capabilities,
+                "mcp_search",
+                serde_json::json!({"query":query}),
+            )
+            .await
+            .unwrap();
+            let definitions: Vec<ToolDefinition> =
+                serde_json::from_value(search_tools(&result)).unwrap();
+            assert_eq!(definitions.len(), 1);
+            assert_eq!(definitions[0].name, "mcp__github__issues");
+            assert_eq!(
+                definitions[0].parameters_schema,
+                tool("unused", "unused").parameters_schema()
+            );
+        }
+        let result = invoke_mcp(
+            &capabilities,
+            "mcp_search",
+            serde_json::json!({"query":"missing"}),
+        )
+        .await
+        .unwrap();
+        assert!(search_tools(&result).as_array().unwrap().is_empty());
+        let result = invoke_mcp(&capabilities, "mcp_search", serde_json::json!({"query":""}))
+            .await
+            .unwrap();
+        assert_eq!(search_tools(&result).as_array().unwrap().len(), 2);
+        let definitions = capabilities.definitions();
+        capabilities
+            .refresh(
+                &agent,
+                vec![(ExtensionKind::Mcp, vec![])],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        assert_eq!(capabilities.definitions(), definitions);
+        let result = invoke_mcp(&capabilities, "mcp_search", serde_json::json!({"query":""}))
+            .await
+            .unwrap();
+        assert!(search_tools(&result).as_array().unwrap().is_empty());
+        assert!(invoke_mcp(
+            &capabilities,
+            "mcp_call",
+            serde_json::json!({"name":"mcp__github__issues","arguments":{}})
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_entry_points_follow_profile_selection_and_refresh_revocation() {
+        let agent = Agent::new(ModelId::new("test"), vec![])
+            .configure(&AgentConfig::new(
+                ModelId::new("test"),
+                Some(
+                    Profile::parse(
+                        "limited",
+                        "---\ndescription: limited\ntools: allowed\n---\nbody",
+                    )
+                    .unwrap(),
+                ),
+                None,
+            ))
+            .unwrap();
+        let mut capabilities = Capabilities::new(&agent);
+        let remote = |description: &str, text: &'static str| {
+            ash_core::define_tool(
+                "allowed",
+                description,
+                move |_, _: serde_json::Value| async move { Ok(text) },
+            )
+            .unwrap()
+        };
+        capabilities
+            .refresh(
+                &agent,
+                vec![(
+                    ExtensionKind::Mcp,
+                    vec![remote("old", "old"), tool("hidden", "hidden")],
+                )],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        let definitions = capabilities.definitions();
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mcp_search", "mcp_call"]
+        );
+        let result = invoke_mcp(
+            &capabilities,
+            "mcp_search",
+            serde_json::json!({"query":"hidden"}),
+        )
+        .await
+        .unwrap();
+        assert!(search_tools(&result).as_array().unwrap().is_empty());
+        assert!(invoke_mcp(
+            &capabilities,
+            "mcp_call",
+            serde_json::json!({"name":"hidden","arguments":{}})
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            invoke_mcp(
+                &capabilities,
+                "mcp_call",
+                serde_json::json!({"name":"allowed","arguments":{}})
+            )
+            .await
+            .unwrap()
+            .text,
+            "old"
+        );
+        capabilities
+            .refresh(
+                &agent,
+                vec![(
+                    ExtensionKind::Mcp,
+                    vec![remote("new", "new"), tool("hidden", "hidden")],
+                )],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        assert_eq!(capabilities.definitions(), definitions);
+        assert_eq!(
+            invoke_mcp(
+                &capabilities,
+                "mcp_call",
+                serde_json::json!({"name":"allowed","arguments":{}})
+            )
+            .await
+            .unwrap()
+            .text,
+            "new"
+        );
+        let result = invoke_mcp(
+            &capabilities,
+            "mcp_search",
+            serde_json::json!({"query":"allowed"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_value::<Vec<ToolDefinition>>(search_tools(&result)).unwrap()[0]
+                .description,
+            "new"
+        );
+    }
+
+    #[test]
+    fn mcp_execution_resolves_only_selected_remote_targets_and_validates_the_envelope() {
+        let agent = Agent::new(ModelId::new("test"), vec![tool("ordinary", "ordinary")]);
+        let mut capabilities = Capabilities::new(&agent);
+        capabilities
+            .refresh(
+                &agent,
+                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        for arguments in [
+            serde_json::json!({"name": "ordinary", "arguments": {}}),
+            serde_json::json!({"name": "missing", "arguments": {}}),
+            serde_json::json!({"name": "remote", "arguments": []}),
+            serde_json::json!({"name": "remote", "arguments": {}, "extra": true}),
+        ] {
+            assert!(capabilities.execution_tool("mcp_call", arguments).is_err());
+        }
+        assert!(capabilities
+            .execution_tool("remote", serde_json::json!({}))
+            .is_err());
+        capabilities
+            .refresh(
+                &agent,
+                vec![(ExtensionKind::Mcp, vec![])],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        assert!(capabilities
+            .execution_tool(
+                "mcp_call",
+                serde_json::json!({"name": "remote", "arguments": {}})
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn mcp_entry_points_reject_name_collisions() {
+        let agent = Agent::new(ModelId::new("test"), vec![tool("mcp_call", "custom")]);
+        let mut capabilities = Capabilities::new(&agent);
+        assert!(capabilities
+            .refresh(
+                &agent,
+                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                &EffectiveContext::default()
+            )
+            .is_err());
     }
 
     struct Source(Option<Vec<Arc<dyn Tool>>>);
@@ -256,22 +663,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_op_extensions_preserve_explicit_installations_and_replacements() {
-        let base = agent();
-        let read = base.catalog[0].clone();
-        let write = tool("write", "latest write");
-        let agent = base
-            .installing_tools([read.clone()])
-            .unwrap()
-            .pushing_tools([write.clone()])
+    async fn unchanged_sources_preserve_base_definitions_and_executors() {
+        let read = tool("read", "read");
+        let write = tool("write", "write");
+        let agent = Agent::new(ModelId::new("test"), vec![read.clone(), write.clone()])
             .with_extensions(vec![Arc::new(Source(None))]);
         let mut capabilities = Capabilities::new(&agent);
         let before = capabilities.definitions();
         prepare(&agent, &mut capabilities).await.unwrap();
         assert_eq!(capabilities.definitions(), before);
-        let tools = capabilities.tools().collect::<Vec<_>>();
-        assert!(Arc::ptr_eq(tools[0], &read));
-        assert!(Arc::ptr_eq(tools[1], &write));
+        assert!(Arc::ptr_eq(
+            capabilities.selected_tools().next().unwrap(),
+            &read
+        ));
+        assert!(Arc::ptr_eq(
+            capabilities.selected_tools().nth(1).unwrap(),
+            &write
+        ));
+    }
+
+    #[tokio::test]
+    async fn duplicate_base_names_are_rejected_during_preparation() {
+        let agent = Agent::new(
+            ModelId::new("test"),
+            vec![tool("read", "one"), tool("read", "two")],
+        );
+        let mut capabilities = Capabilities::new(&agent);
+        assert!(prepare(&agent, &mut capabilities).await.is_err());
     }
 
     #[tokio::test]
@@ -301,8 +719,11 @@ mod tests {
         ] {
             let mut capabilities = Capabilities::new(&agent);
             prepare(&agent, &mut capabilities).await.unwrap();
-            assert_eq!(capabilities.tools().count(), 1);
-            assert!(Arc::ptr_eq(capabilities.tools().next().unwrap(), &remote));
+            assert_eq!(capabilities.selected_tools().count(), 1);
+            assert!(Arc::ptr_eq(
+                capabilities.selected_tools().next().unwrap(),
+                &remote
+            ));
         }
     }
 
@@ -325,13 +746,13 @@ mod tests {
         let mut capabilities = Capabilities::new(&agent);
         let error = prepare(&agent, &mut capabilities).await.unwrap_err();
         assert!(
-            matches!(error, AshError::Config(message) if message.contains("missing") && !message.contains("\"remote\""))
+            matches!(error, AshError::Config(message) if message.to_string().contains("missing") && !message.to_string().contains("\"remote\""))
         );
     }
 
     #[test]
     fn profile_filtering_does_not_reenable_unselected_base_or_source_tools() {
-        let agent = agent().pushing_tools([tool("explicit", "explicit")]);
+        let agent = agent();
         let mut capabilities = Capabilities::new(&agent);
         capabilities
             .refresh(
@@ -342,10 +763,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             capabilities
-                .tools()
+                .selected_tools()
                 .map(|tool| tool.name())
                 .collect::<Vec<_>>(),
-            ["explicit"]
+            [] as [&str; 0]
         );
     }
 
@@ -380,13 +801,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             capabilities
-                .tools()
+                .selected_tools()
                 .map(|tool| tool.name())
                 .collect::<Vec<_>>(),
             ["read", "first", "second", "third"]
         );
         assert!(Arc::ptr_eq(
-            capabilities.tools().nth(1).unwrap(),
+            capabilities.selected_tools().nth(1).unwrap(),
             &replacement
         ));
         capabilities
@@ -398,7 +819,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             capabilities
-                .tools()
+                .selected_tools()
                 .map(|tool| tool.name())
                 .collect::<Vec<_>>(),
             ["read", "third"]
@@ -445,13 +866,13 @@ mod tests {
             )
             .unwrap();
         assert!(Arc::ptr_eq(
-            capabilities.tools().next().unwrap(),
+            capabilities.selected_tools().next().unwrap(),
             &replacement
         ));
         capabilities
             .refresh(&agent, vec![(ExtensionKind::Mcp, vec![])], &context)
             .unwrap();
-        assert!(capabilities.tools().next().is_none());
+        assert!(capabilities.selected_tools().next().is_none());
         capabilities
             .refresh(
                 &agent,
@@ -460,7 +881,7 @@ mod tests {
             )
             .unwrap();
         assert!(Arc::ptr_eq(
-            capabilities.tools().next().unwrap(),
+            capabilities.selected_tools().next().unwrap(),
             &replacement
         ));
     }
@@ -532,13 +953,13 @@ mod tests {
         capabilities.refresh(&agent, vec![], &context).unwrap();
         assert_eq!(
             capabilities
-                .tools()
+                .selected_tools()
                 .map(|tool| tool.name())
                 .collect::<Vec<_>>(),
             ["read"]
         );
         let mut fresh = Capabilities::new(&agent);
         fresh.refresh(&agent, vec![], &context).unwrap();
-        assert!(fresh.tools().next().is_none());
+        assert!(fresh.selected_tools().next().is_none());
     }
 }

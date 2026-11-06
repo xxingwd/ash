@@ -1,6 +1,6 @@
 import { Tabs } from '@kobalte/core/tabs';
 import { createEffect, For, Show } from 'solid-js';
-import { Globe } from 'lucide-solid';
+import { Bug, Globe } from 'lucide-solid';
 import { PanelSidebar } from './panel-sidebar';
 import { panelTitle, panelDescription, type Workspace, type PanelInstance } from '../panels';
 import { collapsed } from '../layout';
@@ -13,6 +13,7 @@ import { WorkspaceHeaderMenu } from './workspace-menu';
 
 function PanelIcon(props: { panel: PanelInstance }) {
   const kind = props.panel.spec.kind;
+  if (kind === 'debug') return <Bug aria-hidden="true" />;
   return kind === 'web' ? (
     <Globe aria-hidden="true" />
   ) : (

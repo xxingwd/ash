@@ -5,10 +5,6 @@
   overflow: hidden;
 }
 
-.root :global(.scroll-area:not(.scroll-active, .scroll-dragging) > .scroll-track) {
-  opacity: 0;
-}
-
 @media (max-width: 600px) {
   .root :global(.command-search input) {
     font-size: 1rem;

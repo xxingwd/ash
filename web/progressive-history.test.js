@@ -64,7 +64,7 @@ async function fixture(compact) {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 8, instance_id: `progressive-${compact}` };
+        return { protocol_version: 10, instance_id: `progressive-${compact}` };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
@@ -218,6 +218,13 @@ try {
     () => document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'true',
   );
   assert.equal(tall.pending.length, 1);
+  // The reader can continue scrolling while the older page is in flight.
+  await tall.page.locator('#conversation').hover();
+  await tall.page.mouse.wheel(0, -100);
+  await tall.page.waitForFunction(() => document.querySelector('#conversation').scrollTop < 250);
+  await tall.page.evaluate(() => {
+    window.progressiveAnchor.top = window.progressiveAnchor.node.getBoundingClientRect().top;
+  });
   assert.ok(
     await tall.page.locator('#conversation').evaluate((host) => host.scrollTop > 0),
     'Prefetch before reaching the top',

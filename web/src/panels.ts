@@ -2,8 +2,10 @@ import { batch, createSignal, type Signal } from 'solid-js';
 import type { PreviewTarget } from './inspector';
 import type { BrowserState } from './panel-state';
 import type { ResourceView } from './detail-state';
+import type { DebugState } from './debug-state';
 
 export type PanelSpec =
+  | { kind: 'debug'; sessionId: string | null }
   | { kind: 'agent'; sessionId: string | null; name: string }
   | { kind: 'explorer'; directory: string; path?: string; line?: number }
   | { kind: 'git'; directory: string; path?: string }
@@ -16,6 +18,7 @@ export type PanelInstance = {
   opened: Signal<boolean>;
   browser?: BrowserState;
   view?: ResourceView;
+  debug?: DebugState;
 };
 export type Workspace = ReturnType<typeof createWorkspace>;
 
@@ -36,6 +39,17 @@ export function createWorkspace(sessionId: () => string | null, directory: strin
     },
     { id: 'files', fixed: true, opened: createSignal(false), spec: { kind: 'explorer', directory } },
     { id: 'git', fixed: true, opened: createSignal(false), spec: { kind: 'git', directory } },
+    {
+      id: 'debug',
+      fixed: true,
+      opened: createSignal(false),
+      spec: {
+        kind: 'debug',
+        get sessionId() {
+          return sessionId();
+        },
+      },
+    },
   ];
   const [panels, setPanels] = createSignal(fixed);
   const [active, setActive] = createSignal('info');
@@ -93,6 +107,8 @@ function identity(spec: PanelSpec) {
   switch (spec.kind) {
     case 'agent':
       return ['agent', spec.sessionId];
+    case 'debug':
+      return ['debug', spec.sessionId];
     case 'explorer':
     case 'git': {
       const path = !spec.path
@@ -113,6 +129,8 @@ export function panelDescription(panel: PanelInstance): string {
   switch (spec.kind) {
     case 'agent':
       return spec.sessionId ? `${spec.name} · ${spec.sessionId}` : spec.name;
+    case 'debug':
+      return spec.sessionId ? `调试 · ${spec.sessionId}` : '调试';
     case 'explorer':
     case 'git':
       return spec.path || spec.directory;
@@ -125,6 +143,7 @@ export function panelDescription(panel: PanelInstance): string {
   }
 }
 export function panelTitle(panel: PanelInstance): string {
+  if (panel.spec.kind === 'debug') return '调试';
   if (panel.fixed) return panel.id === 'info' ? '信息' : panel.id === 'files' ? '文件' : 'Git';
   const spec = panel.spec;
   if (spec.kind === 'agent') return spec.name;

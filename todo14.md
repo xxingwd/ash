@@ -292,8 +292,13 @@ message_file_changes/FileChangeCard/FileChangeReading 不得残留在当前运�
 - [x] `wait_agent`、主动任务唤醒、失败和恢复路径分别验证；消息不重复，状态面板与 `list_agents` 返回当前状态。
 - [x] Collaboration 不再自动写入概览，协作工具仍可用；Skills/MCP 等插件更新、历史概览读取与模型重放按明确契约回归。
 
+### 历史 Agent Context 退役（schema 16 源码与离线工具已完成）
 
-## 9. 最终验收依据与边界
+- [x] 核对 `ContextUpdate::Agents` 无实时生产者，但仍参与历史重放及压缩 baseline；以显式 schema 切换退役，不直接删除旧数据。
+- [x] 新增 `migrate-schema16.py`，将历史 Context 保留为原 PartId 的非实时 Text，将 baseline 中的 Agents 保存为紧邻前置 Text；验证摘要覆盖点、重放、复制、预算、备份与事务回滚。未操作真实用户数据库。
+- [x] 统一删除 `ContextUpdate::Agents` / `ContextKind::Agents`、投影与预算分支、Copy 身份映射、Web DTO/生成协议及展示分支，运行时拒绝旧类别；保留 `list_agents`、`wait_agent` 和 Web 会话概览。旧类别仅在离线迁移及拒绝测试中识别。
+
+## 9. 历史验收依据与边界（schema 15 / 协议 v8）
 
 | 覆盖范围 | 当前源码与验证依据 |
 | --- | --- |
@@ -321,3 +326,19 @@ message_file_changes/FileChangeCard/FileChangeReading 不得残留在当前运�
 所有 8 张保留表的逐行摘要迁移前后一致，仅 public_bytes 按新契约重算。完整性、外键和预算检查通过，
 备份保留 schema 14 及 1924 条旧执行 diff。新版后端恢复在 127.0.0.1:8081，协议 v8 握手、
 11 个项目列表及最近根会话读取成功；既有前端 5178 返回 HTTP 200。
+
+## 10. 审查修复验收（schema 16 / 协议 v9，未部署）
+
+- [x] MCP 工具正文与所有文本附件共用 64 KiB 全局头尾预算，保留图片/文本顺序、UTF-8 边界及唯一截断提示；真实 MCP structuredContent 和图后 9 MiB 文本的确认/下一模型请求回归通过。
+- [x] 扩展配置保存按序列化大小计入 Runtime 命令共享预算；单条超额、并发合计超额、拒绝不写盘及完成后预算释放均有回归。
+- [x] Preparing 首次发布已有名称与有界预览，前端等待提示与 inputReadable 命名正确，仍按协议返回 NotReady；桌面/窄屏、亮/暗浏览器验证保留节点、焦点及选区。
+- [x] 过程范围合并同末端的新鲜终止/续页事实；恢复范围、窄终止页、空终止页和反向续页单测及完整过程分页浏览器矩阵通过，不再保留假 gap。
+- [x] schema 16 加入 messages_session 索引；Debug 原 SQL 查询计划无临时排序，随历史增长的分页 VM 工作量保持有界，真实后端 Debug 全浏览器场景通过。
+- [x] 借用式 model_tool 查找收口；三个 provider 使用同一 canonical JSON Schema fixture，验证真实请求规范化且共享定义不变。未扩大参数持久化模型或引入 registry/actor。
+- [x] 历史 Agents Context 离线退役工具与保真回归完成；归档 wire 统一为 session/setArchived，不保留 setMark 别名；旧 v8 客户端与 schema 15 正常启动明确拒绝。
+
+验证：Rust workspace 595 passed、1 项原有 ignored；严格 Clippy、fmt、diff 检查通过。
+Web 205 项 Vitest、2 项 helper、类型/格式/生产构建通过；Python 迁移整链 29 项通过。
+全量测试后将并发预算夹具改为小数据，定向回归再次通过；没有改变生产预算。
+真实会话浏览器脚本已通过归档/取消归档，后续旧重连订阅断言未通过；看板动作脚本在归档菜单点击前节点移除超时，未计为全通过。
+上述两条完整脚本仍需独立排查，不以 Mock 或单元检查替代；本轮所有写入使用临时 fixture，未迁移真实用户目录或重启原服务。

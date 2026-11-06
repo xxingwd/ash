@@ -12,7 +12,7 @@ use ash_agent::{
 };
 use ash_core::{
     AppError, AshError, BranchId, CancellationToken, Input, Message, MessageExecution, MessageId,
-    MessageKind, MessageResult, MessageState, Part, PartBody, PartId, ProjectId, Role, SessionId,
+    MessageKind, MessageResult, MessageState, Part, PartBody, PartId, ProjectId, SessionId,
     ToolContext, ToolOutput, Usage,
 };
 use std::{
@@ -67,6 +67,12 @@ pub(crate) enum Command {
         id: MessageId,
         reply: Reply<Arc<Message>>,
     },
+    DebugMessages {
+        session_id: SessionId,
+        branch_id: Option<BranchId>,
+        before: Option<MessageId>,
+        reply: Reply<crate::DebugPage>,
+    },
     ConfirmedText {
         id: MessageId,
         part_ids: Vec<PartId>,
@@ -96,11 +102,23 @@ pub(crate) enum Command {
         position: u32,
         reply: Reply<crate::Attachment>,
     },
+    Inputs {
+        session_id: SessionId,
+        input_ids: Vec<MessageId>,
+        reply: Reply<Vec<Arc<crate::MessageView>>>,
+    },
     Send {
         branch_id: BranchId,
         message_id: MessageId,
         input: Input,
         in_reply_to: Option<MessageId>,
+        mode: ash_core::InputMode,
+        reply: Reply<()>,
+    },
+    PromoteInput {
+        branch_id: BranchId,
+        message_id: MessageId,
+        execution_id: MessageId,
         reply: Reply<()>,
     },
     ReadSession {
@@ -162,9 +180,8 @@ pub(crate) enum Command {
         expected_revision: u64,
         reply: Reply<()>,
     },
-    SetMark {
+    SetArchived {
         session_id: SessionId,
-        mark: String,
         value: bool,
         expected_revision: u64,
         reply: Reply<()>,
@@ -173,9 +190,8 @@ pub(crate) enum Command {
         config: crate::ModelConfiguration,
         reply: Reply<()>,
     },
-    RefreshExtensions {
-        skills: bool,
-        mcp: bool,
+    SaveExtensions {
+        config: crate::ExtensionConfiguration,
         reply: Reply<()>,
     },
     RefreshSkills {
@@ -269,6 +285,9 @@ impl Command {
             Self::Message { reply, .. } => {
                 reject!(reply)
             }
+            Self::DebugMessages { reply, .. } => {
+                reject!(reply)
+            }
             Self::ConfirmedText { reply, .. } => {
                 reject!(reply)
             }
@@ -302,8 +321,12 @@ impl Command {
             Self::Tool { reply, .. } => {
                 reject!(reply)
             }
+            Self::Inputs { reply, .. } => {
+                reject!(reply)
+            }
             Self::CreateSession { reply, .. }
             | Self::Send { reply, .. }
+            | Self::PromoteInput { reply, .. }
             | Self::Withdraw { reply, .. }
             | Self::CopySession { reply, .. }
             | Self::Cancel { reply, .. }
@@ -314,10 +337,10 @@ impl Command {
             | Self::SetModel { reply, .. }
             | Self::DeleteSession { reply, .. }
             | Self::RenameSession { reply, .. }
-            | Self::SetMark { reply, .. }
+            | Self::SetArchived { reply, .. }
             | Self::DefaultModel { reply, .. }
             | Self::SaveModels { reply, .. }
-            | Self::RefreshExtensions { reply, .. }
+            | Self::SaveExtensions { reply, .. }
             | Self::RefreshSkills { reply }
             | Self::Subscribe { reply, .. }
             | Self::Read { reply, .. }
@@ -364,10 +387,10 @@ impl Resources {
     async fn agent(&self, session: Session, project: Project, models: &Models) -> Result<Agent> {
         models
             .prepare(session.config.model.as_str())
-            .map_err(|error| AshError::Config(error.to_string()))?;
+            .map_err(|error| AshError::Config(error.into()))?;
         let limit = models
             .context_window(session.config.model.as_str())
-            .map_err(|error| AshError::Config(error.to_string()))?;
+            .map_err(|error| AshError::Config(error.into()))?;
         let extensions: Vec<Arc<dyn ash_core::Extension>> = vec![
             self.instructions.clone(),
             self.skills.clone(),
@@ -390,7 +413,7 @@ impl Resources {
                 .with_extensions(extensions))
         })
         .await
-        .map_err(|error| AshError::Config(error.to_string()))?
+        .map_err(|error| AshError::Config(error.into()))?
     }
     async fn prepare_execution(
         &self,
@@ -404,10 +427,10 @@ impl Resources {
         let agent = self.agent(session, project, models).await?;
         let protocol = models
             .continuation_protocol(&route)
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?;
         let model = models
             .api_model(&route)
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?;
         let context = context::load(
             store,
             message.branch_id,
@@ -435,6 +458,7 @@ pub(crate) struct ActiveExecution {
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
     pub reservations: HashMap<MessageId, Reservation>,
+    user_inputs: HashSet<MessageId>,
     receiving: Receiving,
     staged: Option<Arc<[Part]>>,
 }
@@ -531,7 +555,7 @@ impl Scheduler {
     pub(crate) fn enable(&mut self, id: SessionId) {
         let permission = match self.states.get(&id) {
             Some(ScheduleState::Ready(permission)) => *permission,
-            _ => storage::StartPermission::Active,
+            _ => storage::StartPermission::Queued,
         };
         self.authorize(id, permission);
     }
@@ -550,7 +574,7 @@ impl Scheduler {
     }
     fn started(&mut self, id: SessionId) {
         if let Some(ScheduleState::Ready(permission)) = self.states.get_mut(&id) {
-            *permission = storage::StartPermission::Active;
+            *permission = storage::StartPermission::Queued;
         }
     }
     fn pause(&mut self, id: SessionId) {
@@ -816,6 +840,18 @@ impl Runtime {
             Command::Message { id, reply } => {
                 let _ = reply.send(self.store.message(id).await);
             }
+            Command::DebugMessages {
+                session_id,
+                branch_id,
+                before,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.store
+                        .debug_messages(session_id, branch_id, before)
+                        .await,
+                );
+            }
             Command::ConfirmedText {
                 id,
                 part_ids,
@@ -979,15 +1015,35 @@ impl Runtime {
                 self.begin_branch(session_id, expected_revision, action, reply)
                     .await
             }
+            Command::Inputs {
+                session_id,
+                input_ids,
+                reply,
+            } => {
+                let result = self.store.public_inputs(session_id, input_ids).await;
+                let _ = reply.send(result);
+            }
             Command::Send {
                 branch_id,
                 message_id,
                 input,
                 in_reply_to,
+                mode,
                 reply,
             } => {
                 let result = self
-                    .send_user_input(branch_id, message_id, input, in_reply_to)
+                    .send_user_input(branch_id, message_id, input, in_reply_to, mode)
+                    .await;
+                let _ = reply.send(result);
+            }
+            Command::PromoteInput {
+                branch_id,
+                message_id,
+                execution_id,
+                reply,
+            } => {
+                let result = self
+                    .promote_input(branch_id, message_id, execution_id)
                     .await;
                 let _ = reply.send(result);
             }
@@ -1056,15 +1112,14 @@ impl Runtime {
                     .await;
                 let _ = reply.send(result);
             }
-            Command::SetMark {
+            Command::SetArchived {
                 session_id,
-                mark,
                 value,
                 expected_revision,
                 reply,
             } => {
                 let result = self
-                    .set_mark(session_id, mark, value, expected_revision)
+                    .set_archived(session_id, value, expected_revision)
                     .await;
                 let _ = reply.send(result);
             }
@@ -1073,14 +1128,9 @@ impl Runtime {
                 let _ = reply.send(result);
             }
 
-            Command::RefreshExtensions { skills, mcp, reply } => {
-                if skills {
-                    self.resources.skills.refresh();
-                }
-                if mcp {
-                    self.resources.mcp.refresh();
-                }
-                let _ = reply.send(Ok(()));
+            Command::SaveExtensions { config, reply } => {
+                let result = self.save_extensions(config).await;
+                let _ = reply.send(result);
             }
             Command::RefreshSkills { reply } => {
                 self.resources.skills.refresh();
@@ -1247,15 +1297,24 @@ impl Runtime {
     }
     pub async fn view(&self, id: SessionId) -> Result<SessionView> {
         let session = self.store.session(id).await?;
-        let active_message_id = self.active.get(&id).map(|v| v.message.id);
+        let active = self.active.get(&id);
+        let active_message_id = active.map(|v| v.message.id);
+        let active_started_at =
+            active
+                .and_then(|v| v.message.execution())
+                .map(|execution| match execution {
+                    ash_core::MessageExecution::Running { started_at, .. }
+                    | ash_core::MessageExecution::Finished { started_at, .. } => started_at.clone(),
+                });
         let stopping = self.is_stopping(&session);
-        let current_step = match self.active.get(&id) {
+        let current_step = match active {
             Some(active) => active.current_step(),
             None => self.store.head_preview(id).await?,
         };
         Ok(SessionView {
             session,
             active_message_id,
+            active_started_at,
             last_result: self.store.last_result(id).await?,
             queued: self.store.queued_count(id).await?,
             dispatch_enabled: self.scheduler.is_enabled(&id),
@@ -1313,7 +1372,7 @@ impl Runtime {
         );
         self.models
             .context_window(config.model.as_str())
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?;
         let root = if let Some(parent) = parent {
             let value = self.store.session(parent).await?;
             if self.is_stopping(&value) {
@@ -1350,6 +1409,7 @@ impl Runtime {
         message_id: MessageId,
         input: Input,
         in_reply_to: Option<MessageId>,
+        mode: ash_core::InputMode,
     ) -> Result<()> {
         input.validate()?;
         let branch = self.store.branch(branch_id).await?;
@@ -1359,41 +1419,17 @@ impl Runtime {
         } else {
             None
         };
-        if let Some(existing) = match self.store.message(message_id).await {
-            Ok(m) => Some(m),
-            Err(AshError::App(AppError::NotFound)) => None,
-            Err(error) => return Err(error),
-        } {
-            return if existing.session_id == session.id
-                && existing.branch_id == branch_id
-                && existing.role() == Role::User
-                && existing.input_content() == input
-                && existing.origin() == Some(&ash_core::InputOrigin::User)
-                && existing.reply_to == reply_to
-            {
-                Ok(())
-            } else {
-                Err(AppError::Conflict.into())
-            };
-        }
-        if branch_id != session.selected_branch_id {
-            return Err(AppError::Conflict.into());
-        }
-        if self.is_stopping(&session) {
+        if self.is_stopping(&session) && !self.store.message_exists(message_id).await? {
             return Err(AppError::Busy.into());
         }
         let (message, fresh) = self
             .store
-            .send(
-                session.selected_branch_id,
-                message_id,
-                input,
-                None,
-                reply_to,
-            )
+            .send_mode(branch_id, message_id, input, None, reply_to, mode)
             .await?;
         if fresh {
-            self.scheduler.enable(session.id);
+            if mode != ash_core::InputMode::Inject {
+                self.scheduler.enable(session.id);
+            }
             self.publish(
                 Change::MessageBaseline {
                     range_id: uuid::Uuid::new_v4().to_string(),
@@ -1404,6 +1440,42 @@ impl Runtime {
             self.publish_session(session.id).await?;
         }
         Ok(())
+    }
+    async fn promote_input(
+        &mut self,
+        branch_id: BranchId,
+        message_id: MessageId,
+        execution_id: MessageId,
+    ) -> Result<()> {
+        let branch = self.store.branch(branch_id).await?;
+        let active = self
+            .active
+            .get(&branch.session_id)
+            .ok_or(AppError::Conflict)?;
+        if active.message.id != execution_id
+            || active.receiving != Receiving::Open
+            || active.cancellation.is_cancelled()
+            || self.is_stopping(&active.session)
+            || active.reservations.contains_key(&message_id)
+        {
+            return Err(AppError::Conflict.into());
+        }
+        let session = active.session.clone();
+        let storage::InputPromotion::Changed(message) = self
+            .store
+            .promote_input(branch_id, message_id, execution_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.publish(
+            Change::MessageBaseline {
+                range_id: uuid::Uuid::new_v4().to_string(),
+                message: Arc::new(crate::MessageView::new(&message)),
+            },
+            Some(&session),
+        );
+        self.publish_session(session.id).await
     }
     async fn pause_after_claim() {
         if std::env::var("ASH_FAULT_AT").ok().as_deref() != Some("after_claim") {
@@ -1470,11 +1542,10 @@ impl Runtime {
                 )
                 .await?
             else {
-                if !self.store.input_pending(session.selected_branch_id).await?
-                    || !self
-                        .store
-                        .active_input_pending(session.selected_branch_id)
-                        .await?
+                if !self
+                    .store
+                    .startable_input_pending(session.selected_branch_id)
+                    .await?
                 {
                     self.scheduler.disable(id);
                     self.publish_session(id).await?;
@@ -1570,6 +1641,7 @@ impl Runtime {
                 task_id: handle.id(),
                 compact_reply,
                 reservations: HashMap::new(),
+                user_inputs: HashSet::new(),
                 receiving: Receiving::Open,
                 staged: None,
             },
@@ -1603,6 +1675,12 @@ impl Runtime {
         let session_id = active.session.id;
         let messages = self.store.inbox(active.message.branch_id).await?;
         let active = self.active.get_mut(&session_id).ok_or(AppError::Conflict)?;
+        active.user_inputs.extend(
+            messages
+                .iter()
+                .filter(|message| message.origin() == Some(&ash_core::InputOrigin::User))
+                .map(|message| message.id),
+        );
         if messages.is_empty() {
             return Ok(None);
         }
@@ -1800,7 +1878,7 @@ impl Runtime {
                 .input
                 .as_ref()
                 .clone();
-            if let Err(error) = input.consume(candidate.reference(Some(*part))) {
+            if let Err(error) = input.consume(candidate.part_reference(*part)) {
                 let _ = request.reply.send(Err(error));
                 return Ok(());
             }
@@ -1905,18 +1983,47 @@ impl Runtime {
         self.dirty_messages.remove(&message.id);
         active.temporary_parts.clear(true);
         active.message.state = message.state.clone();
-        let visible = crate::MessageView::new(&active.message);
-        self.publish(
-            Change::MessageUpdate {
-                update: crate::MessageUpdate {
-                    session_id: id,
-                    message_id: message.id,
-                    state: Some(message.state.clone()),
-                    overview: Some(visible.overview),
-                    parts: visible.parts,
-                    operations: active.temporary_parts.drain(),
+        let update = crate::MessageUpdate {
+            session_id: id,
+            message_id: message.id,
+            state: Some(message.state.clone()),
+            overview: None,
+            parts: Vec::new(),
+            operations: active.temporary_parts.drain(),
+        };
+        match Self::active_view(&active) {
+            Ok(visible) => self.publish(
+                Change::MessageUpdate {
+                    update: crate::MessageUpdate {
+                        overview: Some(visible.overview.clone()),
+                        parts: visible.parts.clone(),
+                        ..update
+                    },
                 },
-            },
+                Some(&active.session),
+            ),
+            Err(AshError::App(reason @ AppError::MessageTooLarge { .. })) => {
+                // A public read limit must not interrupt committed execution cleanup.
+                let change = Change::MessageUpdate { update };
+                self.watchers.retain(|_, watcher| {
+                    let matches = !watcher
+                        .matching(
+                            &change,
+                            Some(active.session.project_id),
+                            Some(id),
+                            Some(active.session.root_id),
+                        )
+                        .is_empty();
+                    if matches {
+                        watcher.close(reason);
+                    }
+                    !matches
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        self.publish(
+            Change::QueueChanged { session_id: id },
             Some(&active.session),
         );
         self.publish_session(id).await?;
@@ -1926,7 +2033,7 @@ impl Runtime {
         }
         if let Some(reply) = active.compact_reply {
             let result = match message.result() {
-                Some(MessageResult::Failed(error)) => Err(AshError::Config(error.clone())),
+                Some(MessageResult::Failed(error)) => Err(AshError::Config(error.clone().into())),
                 Some(MessageResult::Cancelled) => Err(AshError::Cancelled),
                 _ => Ok(()),
             };
@@ -1972,7 +2079,7 @@ impl Runtime {
         }
         let mut bytes = ash_core::ByteCount(0);
         serde_json::to_writer(&mut bytes, &message)
-            .map_err(|error| AshError::Storage(error.to_string()))?;
+            .map_err(|error| AshError::Storage(error.into()))?;
         if bytes.0 > crate::MESSAGE_BYTES {
             return Err(AppError::MessageTooLarge {
                 message_id: active.message.id,
@@ -1982,7 +2089,7 @@ impl Runtime {
         Ok(Arc::new(message))
     }
     fn active_overview(active: &ActiveExecution) -> crate::MessageOverview {
-        crate::MessageOverview::from_parts(
+        let mut overview = crate::MessageOverview::from_parts(
             &active.message,
             active.message.parts.iter().map(|part| (part, false)).chain(
                 active
@@ -1998,7 +2105,54 @@ impl Runtime {
                 .rev()
                 .find(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
                 .map(|part| part.id),
-        )
+        );
+        overview.user_receipts = active
+            .message
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(position, part)| (position as u64, part))
+            .chain(
+                active
+                    .temporary_parts
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, part)| {
+                        (active.temporary_parts.start_position + offset as u64, part)
+                    }),
+            )
+            .filter_map(|(position, part)| {
+                let PartBody::Received { input_ids } = &part.body else {
+                    return None;
+                };
+                let input_ids: Vec<_> = input_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| active.user_inputs.contains(id))
+                    .collect();
+                (!input_ids.is_empty()).then_some(crate::UserReceipt {
+                    part_id: part.id,
+                    position,
+                    input_ids,
+                })
+            })
+            .collect();
+        let mut outside: HashSet<_> = overview.outside.iter().copied().collect();
+        for receipt in &overview.user_receipts {
+            if outside.insert(receipt.part_id) {
+                overview.process_count -= 1;
+            }
+        }
+        overview.outside = active
+            .message
+            .parts
+            .iter()
+            .chain(&active.temporary_parts.parts)
+            .filter(|part| outside.contains(&part.id))
+            .map(|part| part.id)
+            .collect();
+        overview
     }
     fn flush_messages(&mut self) {
         self.next_message_update = None;
@@ -2880,7 +3034,7 @@ impl Runtime {
         }
         self.models
             .context_window(&model)
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?;
         let mut session = self.store.session(session_id).await?;
         session.config.model = ash_core::ModelId::new(model);
         self.store.update_session(session, expected).await?;
@@ -2931,10 +3085,9 @@ impl Runtime {
         self.store.update_session(session, expected).await?;
         self.publish_session(id).await
     }
-    async fn set_mark(
+    async fn set_archived(
         &mut self,
         session_id: SessionId,
-        mark: String,
         value: bool,
         expected: u64,
     ) -> Result<()> {
@@ -2942,30 +3095,41 @@ impl Runtime {
             return Err(AppError::Busy.into());
         }
         let mut session = self.store.session(session_id).await?;
-        match mark.as_str() {
-            "archived" => session.archived = value,
-            _ => return Err(AshError::Config("unknown mark".into())),
-        };
+        session.archived = value;
         self.store.update_session(session, expected).await?;
         self.publish_session(session_id).await
+    }
+    async fn save_extensions(&mut self, config: crate::ExtensionConfiguration) -> Result<()> {
+        let path = self.resources.config.data_dir.join("extensions.json");
+        let (skills, mcp) =
+            tokio::task::spawn_blocking(move || crate::settings::write_extensions(&path, config))
+                .await
+                .map_err(|error| AshError::Config(error.into()))??;
+        if skills {
+            self.resources.skills.refresh();
+        }
+        if mcp {
+            self.resources.mcp.refresh();
+        }
+        Ok(())
     }
     async fn save_models(&mut self, config: crate::ModelConfiguration) -> Result<()> {
         let path = self.resources.config.data_dir.join("model.yaml");
         let models =
             tokio::task::spawn_blocking(move || crate::settings::write_models(&path, config))
                 .await
-                .map_err(|error| AshError::Config(error.to_string()))?
-                .map_err(|error| AshError::Config(error.to_string()))?;
+                .map_err(|error| AshError::Config(error.into()))?
+                .map_err(|error| AshError::Config(error.into()))?;
         let selected = models
             .select(None, Some(&self.selected))
-            .map_err(|error| AshError::Config(error.to_string()))?;
+            .map_err(|error| AshError::Config(error.into()))?;
         self.models = Arc::new(models);
         self.set_default(selected).await
     }
     async fn set_default(&mut self, model: String) -> Result<()> {
         self.models
             .context_window(&model)
-            .map_err(|e| AshError::Config(e.to_string()))?;
+            .map_err(|e| AshError::Config(e.into()))?;
         self.store
             .set_preference("model".into(), model.clone())
             .await?;
@@ -3303,7 +3467,7 @@ mod step_tests {
     }
 
     #[tokio::test]
-    async fn resume_authorizes_one_passive_execution_and_preserves_future_active_tasks() {
+    async fn resume_authorizes_one_injected_execution_and_preserves_future_followups() {
         let (_dir, mut runtime, context, _) = inbox_fixture().await;
         let active = runtime.active.remove(&context.session_id).unwrap();
         active.cancellation.cancel();
@@ -3325,7 +3489,7 @@ mod step_tests {
                 "report to resume".into(),
                 None,
                 None,
-                ash_core::InputMode::Passive,
+                ash_core::InputMode::Inject,
             )
             .await
             .unwrap();
@@ -3347,7 +3511,7 @@ mod step_tests {
                 "report during final response".into(),
                 None,
                 None,
-                ash_core::InputMode::Passive,
+                ash_core::InputMode::Inject,
             )
             .await
             .unwrap();
@@ -3390,8 +3554,8 @@ mod step_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claimed.id, later.id);
-        assert!(runtime.store.message(task.id).await.unwrap().is_pending());
+        assert_eq!(claimed.id, task.id);
+        assert!(runtime.store.message(later.id).await.unwrap().is_pending());
         runtime.tasks.abort_all();
         runtime.store.close().await.unwrap();
     }
@@ -3462,6 +3626,7 @@ mod step_tests {
                 task_id: task.id(),
                 compact_reply: None,
                 reservations: Default::default(),
+                user_inputs: Default::default(),
                 receiving: Receiving::Open,
                 staged: None,
             },
@@ -3470,6 +3635,32 @@ mod step_tests {
         runtime.scheduler.enable(child.id);
         (dir, runtime, context, child)
     }
+    #[tokio::test]
+    async fn extension_save_invalidates_sources_even_when_the_caller_drops_its_reply() {
+        use ash_core::Extension;
+        let (dir, mut runtime, _, _) = inbox_fixture().await;
+        let previous = runtime.resources.skills.revision();
+        let config = crate::ExtensionConfiguration {
+            disabled_skills: ["review".to_owned()].into(),
+            ..Default::default()
+        };
+        let (reply, response) = oneshot::channel();
+        drop(response);
+        runtime
+            .handle(Command::SaveExtensions { config, reply })
+            .await
+            .unwrap();
+        assert_eq!(runtime.resources.skills.revision(), previous + 1);
+        assert!(
+            crate::settings::read_extensions(&dir.path().join("extensions.json"))
+                .unwrap()
+                .disabled_skills
+                .contains("review")
+        );
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
     async fn register_wait(
         runtime: &mut Runtime,
         context: ToolContext,
@@ -3522,6 +3713,333 @@ mod step_tests {
         assert_eq!(active.current_step().unwrap().id, text.id);
     }
     #[tokio::test]
+    async fn followup_waits_while_steer_and_inject_are_received_in_queue_order() {
+        let (_dir, mut runtime, context, child) = inbox_fixture().await;
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let mut waiting = register_wait(&mut runtime, context.clone(), child.id).await;
+        let followup = MessageId::new();
+        runtime
+            .send_user_input(
+                branch,
+                followup,
+                "next task".into(),
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        runtime.settle_agent_waits().await;
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(runtime
+            .receive_inputs(context.message_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let steer = MessageId::new();
+        let inject = MessageId::new();
+        for (id, mode) in [
+            (steer, ash_core::InputMode::Steer),
+            (inject, ash_core::InputMode::Inject),
+        ] {
+            runtime
+                .send_user_input(branch, id, "current context".into(), None, mode)
+                .await
+                .unwrap();
+        }
+        runtime.settle_agent_waits().await;
+        assert_eq!(
+            wait_reason(waiting.await.unwrap().unwrap()),
+            "input_available"
+        );
+        let batch = runtime
+            .receive_inputs(context.message_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batch
+                .inputs
+                .iter()
+                .map(|input| input.id)
+                .collect::<Vec<_>>(),
+            [steer, inject]
+        );
+        assert!(runtime.store.message(followup).await.unwrap().is_pending());
+        let receipt = batch.part();
+        let active = runtime.active.get_mut(&context.session_id).unwrap();
+        active
+            .temporary_parts
+            .stage(std::slice::from_ref(&receipt), false)
+            .unwrap();
+        let overview = Runtime::active_overview(active);
+        assert_eq!(
+            overview.user_receipts,
+            [crate::UserReceipt {
+                part_id: receipt.id,
+                position: 0,
+                input_ids: vec![steer, inject]
+            }]
+        );
+        assert!(overview.outside.contains(&receipt.id));
+        assert_eq!(overview.process_count, 0);
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn stopping_accepts_original_promoted_submission_retry_but_rejects_conflicts_and_new_inputs(
+    ) {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let input = MessageId::new();
+        runtime
+            .send_user_input(
+                branch,
+                input,
+                "next task".into(),
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        runtime
+            .promote_input(branch, input, context.message_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.store.message(input).await.unwrap().input_mode(),
+            Some(ash_core::InputMode::Steer)
+        );
+
+        runtime.stop_scope(context.session_id, None);
+        assert!(runtime.is_stopping(&runtime.active[&context.session_id].session));
+        runtime
+            .send_user_input(
+                branch,
+                input,
+                "next task".into(),
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            runtime
+                .send_user_input(
+                    branch,
+                    input,
+                    "next task".into(),
+                    None,
+                    ash_core::InputMode::Steer
+                )
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert!(matches!(
+            runtime
+                .send_user_input(
+                    branch,
+                    input,
+                    "changed".into(),
+                    None,
+                    ash_core::InputMode::Followup
+                )
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        let new_input = MessageId::new();
+        assert!(matches!(
+            runtime
+                .send_user_input(
+                    branch,
+                    new_input,
+                    "new task".into(),
+                    None,
+                    ash_core::InputMode::Followup
+                )
+                .await,
+            Err(AshError::App(AppError::Busy))
+        ));
+        assert!(matches!(
+            runtime.store.message(new_input).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        assert!(runtime.store.message(input).await.unwrap().is_pending());
+        assert!(!runtime.scheduler.is_enabled(&context.session_id));
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_promotion_does_not_publish_or_advance_revision() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let input = MessageId::new();
+        runtime
+            .send_user_input(
+                branch,
+                input,
+                "next task".into(),
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        let (watcher, mut receiver, _) = Watcher::new();
+        runtime.watchers.insert(1, watcher);
+        runtime
+            .subscribe(
+                1,
+                1,
+                Scope::Session {
+                    session_id: context.session_id,
+                },
+                crate::HistoryLimit::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Observed::Snapshot { .. })
+        ));
+        // Model a client that has loaded this queued input.
+        runtime
+            .watchers
+            .get_mut(&1)
+            .unwrap()
+            .ranges
+            .entry(1)
+            .or_default()
+            .insert("queue".into(), ReadRange::Messages(HashSet::from([input])));
+        let before = runtime
+            .store
+            .session(context.session_id)
+            .await
+            .unwrap()
+            .revision;
+        runtime
+            .promote_input(branch, input, context.message_id)
+            .await
+            .unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Observed::Change { change, .. })
+                if matches!(change.as_ref(), Change::QueueChanged { session_id } if *session_id == context.session_id)
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Observed::Change { change, .. })
+                if matches!(change.as_ref(), Change::MessageBaseline { message, .. } if message.id == input)
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Observed::Change { change, .. })
+                if matches!(change.as_ref(), Change::Session { view } if view.session.revision == before + 1)
+        ));
+        runtime
+            .promote_input(branch, input, context.message_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .store
+                .session(context.session_id)
+                .await
+                .unwrap()
+                .revision,
+            before + 1
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_rejects_submission_header_conflicts_without_loading_parts() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let input = MessageId::new();
+        runtime
+            .send_user_input(
+                branch,
+                input,
+                "next task".into(),
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        runtime
+            .store
+            .call(move |c| {
+                c.execute_batch("DROP TRIGGER message_part_update;")
+                    .map_err(|error| AshError::Storage(error.into()))?;
+                c.execute(
+                    "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
+                    [input.to_string()],
+                )
+                .map_err(|error| AshError::Storage(error.into()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        runtime.stop_scope(context.session_id, None);
+        assert!(matches!(
+            runtime
+                .send_user_input(
+                    branch,
+                    input,
+                    "next task".into(),
+                    None,
+                    ash_core::InputMode::Steer
+                )
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn promotion_rejects_a_closed_or_different_execution_without_changing_the_input() {
+        let (_dir, mut runtime, context, _) = inbox_fixture().await;
+        let branch = runtime.active[&context.session_id].message.branch_id;
+        let input = MessageId::new();
+        runtime
+            .send_user_input(
+                branch,
+                input,
+                "next task".into(),
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            runtime.promote_input(branch, input, MessageId::new()).await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        runtime.close_inbox(context.message_id).unwrap();
+        assert!(matches!(
+            runtime
+                .promote_input(branch, input, context.message_id)
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert_eq!(
+            runtime.store.message(input).await.unwrap().input_mode(),
+            Some(ash_core::InputMode::Followup)
+        );
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+    #[tokio::test]
     async fn one_local_input_releases_all_waits_and_late_waits_without_consuming_it() {
         let (_dir, mut runtime, context, child) = inbox_fixture().await;
         let first = register_wait(&mut runtime, context.clone(), child.id).await;
@@ -3564,7 +4082,7 @@ mod step_tests {
                     part_id: Some(PartId::new()),
                 }),
                 None,
-                ash_core::InputMode::Passive,
+                ash_core::InputMode::Inject,
             )
             .await
             .unwrap();
@@ -3612,7 +4130,7 @@ mod step_tests {
         runtime.store.close().await.unwrap();
     }
     #[tokio::test]
-    async fn closing_receiving_preserves_reports_and_active_tasks_on_both_sides_of_the_boundary() {
+    async fn closing_receiving_preserves_reports_and_followups_on_both_sides_of_the_boundary() {
         for task_before_close in [true, false] {
             let (_dir, mut runtime, context, _) = inbox_fixture().await;
             let branch = runtime.active[&context.session_id].message.branch_id;
@@ -3624,21 +4142,33 @@ mod step_tests {
                     "report during final response".into(),
                     None,
                     None,
-                    ash_core::InputMode::Passive,
+                    ash_core::InputMode::Inject,
                 )
                 .await
                 .unwrap();
             let task_id = MessageId::new();
             if task_before_close {
                 runtime
-                    .send_user_input(branch, task_id, "next task".into(), None)
+                    .send_user_input(
+                        branch,
+                        task_id,
+                        "next task".into(),
+                        None,
+                        ash_core::InputMode::Followup,
+                    )
                     .await
                     .unwrap();
             }
             runtime.close_inbox(context.message_id).unwrap();
             if !task_before_close {
                 runtime
-                    .send_user_input(branch, task_id, "next task".into(), None)
+                    .send_user_input(
+                        branch,
+                        task_id,
+                        "next task".into(),
+                        None,
+                        ash_core::InputMode::Followup,
+                    )
                     .await
                     .unwrap();
             }
@@ -3657,13 +4187,27 @@ mod step_tests {
         let id = MessageId::new();
         runtime
             .store
-            .send(branch, id, "later input".into(), None, None)
+            .send_mode(
+                branch,
+                id,
+                "later input".into(),
+                None,
+                None,
+                ash_core::InputMode::Steer,
+            )
             .await
             .unwrap();
         let second = MessageId::new();
         runtime
             .store
-            .send(branch, second, "another input".into(), None, None)
+            .send_mode(
+                branch,
+                second,
+                "another input".into(),
+                None,
+                None,
+                ash_core::InputMode::Steer,
+            )
             .await
             .unwrap();
         let batch = runtime
@@ -3713,7 +4257,7 @@ mod step_tests {
         response.await.unwrap().unwrap();
         assert!(runtime.active[&context.session_id].reservations.is_empty());
         assert!(
-            matches!(runtime.store.message(id).await.unwrap().delivery(), Some(ash_core::Delivery::Consumed { by }) if by.part_id == Some(receipt.id))
+            matches!(runtime.store.message(id).await.unwrap().delivery(), Some(ash_core::Delivery::Consumed { by }) if by.part_id == receipt.id)
         );
         runtime.store.close().await.unwrap();
     }

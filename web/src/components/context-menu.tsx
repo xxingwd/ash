@@ -2,7 +2,7 @@ import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { facts, header, interactionLocked } from '../store';
+import { facts, header, interactionLocked, projects } from '../store';
 import type { Project } from '../protocol';
 import { modalOpen, setDeleteSessionTarget, setRenameSessionTarget } from '../overlays';
 
@@ -78,6 +78,10 @@ export function RowMenu(props: { project: Project; session?: string; children: J
     header.version();
     return interactionLocked();
   };
+  const copyDisabled = () => {
+    projects.version();
+    return busy() || !!facts.sessions.get(props.session!)?.active_message_id;
+  };
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>
       <div ref={trigger} class="row-menu-anchor">
@@ -142,7 +146,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="copy-session"
-              disabled={busy() || !!facts.sessions.get(props.session!)?.active_message_id}
+              disabled={copyDisabled()}
               onSelect={() => actions.duplicateSession(props.session!)}
             >
               复制会话
@@ -150,7 +154,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             <ContextMenu.Item
               as="button"
               data-menu-action="archive"
-              onSelect={() => actions.setSessionMark(props.session!, 'archived', true)}
+              onSelect={() => actions.setSessionArchived(props.session!, true)}
             >
               归档会话
             </ContextMenu.Item>

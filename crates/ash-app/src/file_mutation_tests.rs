@@ -45,7 +45,7 @@ async fn session(app: &App, project: &std::path::Path) -> SessionId {
 
 async fn send(app: &App, id: SessionId, text: &str) {
     let branch = app.session(id).await.unwrap().session.selected_branch_id;
-    app.send(branch, MessageId::new(), text.into(), None)
+    app.followup(branch, MessageId::new(), text.into(), None)
         .await
         .unwrap();
 }

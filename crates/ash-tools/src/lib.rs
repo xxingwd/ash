@@ -130,7 +130,7 @@ mod tests {
         let edit_schema = &definitions["edit"].parameters_schema;
         assert!(edit_schema.get("$defs").is_none());
         assert!(edit_schema.get("$schema").is_none());
-        assert!(edit_schema.get("title").is_none());
+        assert_eq!(edit_schema["title"], "EditArgs");
         assert_eq!(edit_schema["properties"]["edits"]["type"], "array");
         let edit_items = &edit_schema["properties"]["edits"]["items"];
         assert!(edit_items.get("$ref").is_none());

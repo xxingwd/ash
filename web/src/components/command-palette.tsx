@@ -26,6 +26,7 @@ import { toggleTerminal, newTerminal } from '../terminal-state';
 import { shortcutLabel } from '../shortcuts';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
+import { assignScroll } from '../reading';
 import styles from './command-palette.module.css';
 
 type Command = {
@@ -228,7 +229,7 @@ export function CommandPalette() {
           box.top < top || box.height > results.clientHeight
             ? box.top - top
             : Math.max(0, box.bottom - bottom);
-        results.scrollTop += shift;
+        assignScroll(results, results.scrollTop + shift);
         scrollTop = results.scrollTop;
       });
     };

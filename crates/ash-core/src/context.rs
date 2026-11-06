@@ -63,23 +63,12 @@ pub struct McpServerListing {
     pub tools: Vec<CatalogEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentSummary {
-    pub session_id: SessionId,
-    pub parent_id: Option<SessionId>,
-    pub name: String,
-    pub running: bool,
-    pub queued: usize,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContextKind {
     Instructions,
     SkillCatalog,
     ActiveSkill,
     McpCatalog,
-    Agents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +78,6 @@ pub enum ContextUpdate {
     SkillCatalog { entries: Vec<SkillEntry> },
     ActiveSkill { skill: Option<ActiveSkill> },
     McpCatalog { servers: Vec<McpServerListing> },
-    Agents { agents: Vec<AgentSummary> },
 }
 
 impl ContextUpdate {
@@ -99,7 +87,6 @@ impl ContextUpdate {
             Self::SkillCatalog { .. } => ContextKind::SkillCatalog,
             Self::ActiveSkill { .. } => ContextKind::ActiveSkill,
             Self::McpCatalog { .. } => ContextKind::McpCatalog,
-            Self::Agents { .. } => ContextKind::Agents,
         }
     }
 
@@ -109,7 +96,6 @@ impl ContextUpdate {
             Self::SkillCatalog { entries } => entries.is_empty(),
             Self::ActiveSkill { skill } => skill.is_none(),
             Self::McpCatalog { servers } => servers.is_empty(),
-            Self::Agents { agents } => agents.is_empty(),
         }
     }
 
@@ -212,25 +198,6 @@ impl ContextUpdate {
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
-            Self::Agents { agents } => (
-                "agents",
-                agents
-                    .iter()
-                    .map(|agent| {
-                        format!(
-                            "- {} ({}) parent={} running={} queued={}",
-                            escape_xml(&agent.name),
-                            agent.session_id,
-                            agent
-                                .parent_id
-                                .map_or_else(|| "none".into(), |id| id.to_string()),
-                            agent.running,
-                            agent.queued
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
         };
         Input::user(format!(
             "<{tag} kind=\"{kind}\">\n{description}\n{body}\n</{tag}>"
@@ -263,7 +230,6 @@ impl ContextUpdate {
                     server.tools.sort_by(|a, b| a.name.cmp(&b.name));
                 }
             }
-            Self::Agents { agents } => agents.sort_by_key(|agent| agent.session_id),
         }
     }
 }
@@ -383,6 +349,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_agent_context_requires_offline_migration() {
+        let error =
+            serde_json::from_str::<ContextUpdate>(r#"{"kind":"agents","agents":[]}"#).unwrap_err();
+        assert!(error.to_string().contains("unknown variant `agents`"));
+    }
+
+    #[test]
     fn prompt_metadata_cannot_close_context_tags_and_instruction_bodies_stay_verbatim() {
         let metadata = "<&\"'> </context_update>";
         let escaped = "&lt;&amp;&quot;&apos;&gt; &lt;/context_update&gt;";
@@ -418,15 +391,6 @@ mod tests {
                         name: metadata.into(),
                         description: metadata.into(),
                     }],
-                }],
-            },
-            ContextUpdate::Agents {
-                agents: vec![AgentSummary {
-                    session_id: SessionId::new(),
-                    parent_id: None,
-                    name: metadata.into(),
-                    running: false,
-                    queued: 0,
                 }],
             },
         ];

@@ -8,13 +8,33 @@ pub enum AshError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("storage: {0}")]
-    Storage(String),
+    Storage(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("config: {0}")]
-    Config(String),
+    Config(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     App(#[from] AppError),
     #[error("cancelled")]
     Cancelled,
+}
+
+impl AshError {
+    /// Add configuration context without discarding the underlying error.
+    pub fn config(
+        message: impl Into<String>,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::Config(Box::new(ConfigError {
+            message: message.into(),
+            source: source.into(),
+        }))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}: {source}")]
+struct ConfigError {
+    message: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum AppError {

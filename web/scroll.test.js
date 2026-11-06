@@ -124,7 +124,7 @@ await page.addInitScript(
   { project, session },
 );
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 8, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 10, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -179,6 +179,22 @@ const pauseFrames = () =>
       pending.clear();
     };
   });
+const processAnchor = (node) => {
+  const rect = node.getBoundingClientRect();
+  const part = [...node.querySelectorAll('[data-part]')].find((part) => {
+    const bounds = part.getBoundingClientRect();
+    return bounds.top < rect.bottom && bounds.bottom > rect.top;
+  });
+  return { id: part.dataset.part, offset: part.getBoundingClientRect().top - rect.top };
+};
+async function assertProcessAnchor(scroller, expected, message) {
+  const actual = await scroller.evaluate(processAnchor);
+  assert.equal(actual.id, expected.id, message);
+  assert.ok(
+    Math.abs(actual.offset - expected.offset) < 1,
+    `${message}: ${JSON.stringify({ actual, expected })}`,
+  );
+}
 const slot = (id) => page.locator(`.conversation-slot[data-message-key="row-${id}"]`);
 async function reveal(id) {
   await slot(id).evaluate((node) => {
@@ -499,16 +515,15 @@ try {
   await processWindow.evaluate((node) => {
     node.scrollTop = 120;
   });
-  const pre = row.locator('[data-call="tool-0"] .tool-output-content .tool-scroll');
-  await pre.evaluate((node) => {
-    node.scrollTop = 135;
-  });
+  const output = row.locator('[data-call="tool-0"] .tool-output-content .tool-scroll');
   await frames();
-  const scrolls = {
-    process: await processWindow.evaluate((node) => node.scrollTop),
-    output: await pre.evaluate((node) => node.scrollTop),
-  };
-  assert.ok(scrolls.output > 0 && scrolls.process > 0);
+  const processTop = await processWindow.evaluate((node) => node.scrollTop);
+  assert.ok(processTop > 0);
+  assert.equal(
+    await output.evaluate((node) => node.scrollHeight - node.clientHeight),
+    0,
+    'Expanded output uses the process scrollport rather than a nested one',
+  );
   const before = await slot(60).evaluate((node) => node.getBoundingClientRect().height);
   await page.locator('#message-input').focus();
   await reveal(79);
@@ -520,20 +535,21 @@ try {
   assert.equal(await row.locator('button.tool-block[aria-expanded="true"]').count(), 30);
   await frames();
   assert.ok(
-    Math.abs((await processWindow.evaluate((node) => node.scrollTop)) - scrolls.process) < 1,
+    Math.abs((await processWindow.evaluate((node) => node.scrollTop)) - processTop) < 1,
     'Process scroll position survives message remount',
   );
   // Offscreen details load only when their call becomes visible again.
   await row.locator('[data-call="tool-0"]').scrollIntoViewIfNeeded();
-  await pre.waitFor({ state: 'attached' });
+  await output.waitFor({ state: 'attached' });
   await frames();
-  assert.ok(
-    Math.abs((await pre.evaluate((node) => node.scrollTop)) - scrolls.output) < 1,
-    'Tool output scroll position survives message remount',
+  assert.equal(
+    await output.evaluate((node) => node.scrollHeight - node.clientHeight),
+    0,
+    'Remounting keeps tool output in the shared process scrollport',
   );
   await processWindow.evaluate((node, top) => {
     node.scrollTop = top;
-  }, scrolls.process);
+  }, processTop);
   await frames();
 
   await page.locator('.session-row[data-session="scroll-short"]').first().click();
@@ -545,16 +561,16 @@ try {
   assert.equal(await row.locator('button.tool-block[aria-expanded="true"]').count(), 30);
   assert.equal(
     await processWindow.evaluate((node) => node.scrollTop),
-    scrolls.process,
+    processTop,
     'Session switching preserves process reading',
   );
   await row.locator('[data-call="tool-0"]').scrollIntoViewIfNeeded();
-  await pre.waitFor({ state: 'attached' });
+  await output.waitFor({ state: 'attached' });
   await frames();
   assert.equal(
-    await pre.evaluate((node) => node.scrollTop),
-    scrolls.output,
-    'Session switching preserves nested output reading',
+    await output.evaluate((node) => node.scrollHeight - node.clientHeight),
+    0,
+    'Session switching does not introduce nested output scrolling',
   );
   // A focused control must keep its exact DOM identity even when scrolled far away.
   const button = row.locator('button.tool-block').first();
@@ -677,7 +693,9 @@ try {
     const node = frame.querySelector('.process-window');
     return {
       actual: parseFloat(
-        frame.querySelector(':scope > .scroll-area > .scroll-track > .scroll-thumb').style.height,
+        frame.querySelector(
+          ':scope > .scroll-area > .scroll-viewport > .scroll-overlay > .scroll-track > .scroll-thumb',
+        ).style.height,
       ),
       expected: Math.max(28, node.clientHeight ** 2 / node.scrollHeight),
     };
@@ -691,7 +709,9 @@ try {
     node.scrollTop = 100;
   });
   await frames();
-  const processThumb = sizing.locator('.process-frame > .scroll-area > .scroll-track > .scroll-thumb');
+  const processThumb = sizing.locator(
+    '.process-frame > .scroll-area > .scroll-viewport > .scroll-overlay > .scroll-track > .scroll-thumb',
+  );
   const thumbBox = await processThumb.boundingBox();
   await page.mouse.move(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2);
   await page.mouse.down();
@@ -782,6 +802,7 @@ try {
     node.scrollTop = 120;
   });
   await frames();
+  const streamingAnchor = await streaming.evaluate(processAnchor);
   await page.locator('#message-input').focus();
   await reveal(79);
   await page.locator('#message-row-63').waitFor({ state: 'detached' });
@@ -819,6 +840,11 @@ try {
     120,
     'A stream update before the first restored frame preserves the process reading position',
   );
+  await assertProcessAnchor(
+    streaming,
+    streamingAnchor,
+    'A stream update before the first restored frame preserves the visible Part and offset',
+  );
   await reveal(79);
   await page.locator('#message-row-63').waitFor({ state: 'detached' });
   await pauseFrames();
@@ -833,6 +859,11 @@ try {
     await streaming.evaluate((node) => node.scrollTop),
     120,
     'Unmounting before restoration paints keeps the pending reading position',
+  );
+  await assertProcessAnchor(
+    streaming,
+    streamingAnchor,
+    'Unmounting before restoration paints preserves the visible Part and offset',
   );
   await page.locator('#message-row-63 .thought-block > .disclosure-trigger').evaluate((node) => node.click());
   await frames();
@@ -885,7 +916,7 @@ try {
     'Restoring an expanded disclosure preserves a resumed tail-following state',
   );
   const liveThumb = page.locator(
-    '#message-row-63 .process-frame > .scroll-area > .scroll-track > .scroll-thumb',
+    '#message-row-63 .process-frame > .scroll-area > .scroll-viewport > .scroll-overlay > .scroll-track > .scroll-thumb',
   );
   const liveBox = await liveThumb.boundingBox();
   await page.mouse.move(liveBox.x + liveBox.width / 2, liveBox.y + liveBox.height / 2);
@@ -1047,7 +1078,7 @@ try {
     'Layout observers do not trigger browser errors',
   );
   console.log(
-    `Message virtualization (${mounted}/80 mounted), measured process heights, disclosures, nested scroll restoration, focus and selection retention pass.`,
+    `Message virtualization (${mounted}/80 mounted), measured process heights, disclosures, process scroll restoration, focus and selection retention pass.`,
   );
 } finally {
   await browser.close();
