@@ -47,6 +47,11 @@ pub(crate) enum Command {
         archived: bool,
         reply: Reply<Project>,
     },
+    ReorderProject {
+        id: ProjectId,
+        before_project_id: Option<ProjectId>,
+        reply: Reply<()>,
+    },
     Sessions {
         project_id: Option<ProjectId>,
         root_id: Option<SessionId>,
@@ -274,6 +279,9 @@ impl Command {
                 reject!(reply)
             }
             Self::RegisterProject { reply, .. } | Self::UpdateProject { reply, .. } => {
+                reject!(reply)
+            }
+            Self::ReorderProject { reply, .. } => {
                 reject!(reply)
             }
             Self::Sessions { reply, .. } => {
@@ -813,6 +821,13 @@ impl Runtime {
                     );
                 }
                 let _ = reply.send(result);
+            }
+            Command::ReorderProject {
+                id,
+                before_project_id,
+                reply,
+            } => {
+                let _ = reply.send(self.store.reorder_project(id, before_project_id).await);
             }
             Command::Sessions {
                 project_id,
@@ -3133,8 +3148,7 @@ impl Runtime {
         self.store
             .set_preference("model".into(), model.clone())
             .await?;
-        self.selected = model.clone();
-        self.publish(Change::Preferences { model }, None);
+        self.selected = model;
         Ok(())
     }
     async fn settle(&mut self) -> Result<()> {

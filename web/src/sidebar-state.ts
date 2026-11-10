@@ -2,7 +2,7 @@ import { createSignal } from 'solid-js';
 import { readPreference, writePreference } from './preferences';
 
 const PREFIX = 'ash.sidebar.';
-export const DEFAULT_SESSION_LIMIT = 8;
+export const DEFAULT_SESSION_LIMIT = 6;
 
 const projectKey = (directory: string) => `${PREFIX}project.${encodeURIComponent(directory)}`;
 const agentKey = (projectId: string, id: string) =>

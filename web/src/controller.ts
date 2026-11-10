@@ -34,6 +34,9 @@ import {
   facts,
   ui,
   projectRegistry,
+  projectOrderBusy,
+  setProjectOrderBusy,
+  orderProjects,
   projects,
   header,
   conversation,
@@ -76,6 +79,7 @@ export function initialize(navigation: NavigationPort): Controller {
     reconnect: ReturnType<typeof setTimeout> | null = null,
     attempts = 0;
   let hydrated = false;
+  let projectSnapshot = 0;
   const checking = new WeakMap<SessionView, object>();
   const projectSubscriptions = new Map<string, ReturnType<typeof subscriptions.retain>>();
   const dirtyDrafts = new Set<SessionView>();
@@ -135,13 +139,11 @@ export function initialize(navigation: NavigationPort): Controller {
       case 'project':
         publish(projects, header);
         break;
-      case 'preferences':
-        publish(header);
-        break;
     }
   }
   function install(snapshot: Snapshot) {
     if (snapshot.scope.kind === 'projects') {
+      projectSnapshot++;
       projectRegistry.clear();
       for (const project of snapshot.projects) projectRegistry.set(project.id, project);
     }
@@ -198,7 +200,6 @@ export function initialize(navigation: NavigationPort): Controller {
       projectRegistry.set(event.project.id, event.project);
       if (!projectSubscriptions.has(event.project.id)) void watchProject(event.project.id).catch(report);
     }
-    if (event.kind === 'preferences') void loadModels().catch(report);
     if (event.kind === 'session') {
       observeView(event.view);
       void notifyCompletion(facts.sessions.get(event.view.id), event.view);
@@ -528,6 +529,36 @@ export function initialize(navigation: NavigationPort): Controller {
     ui.models = models;
     publish(header);
   }
+  async function reorderProject(id: string, beforeProjectId: string | null) {
+    if (projectOrderBusy() || id === beforeProjectId) return;
+    if (!subscriptions.isReady({ kind: 'projects' })) {
+      setNotice('项目列表尚未就绪，请连接后重试排序。');
+      return;
+    }
+    const project = projectRegistry.get(id);
+    const before = beforeProjectId === null ? null : projectRegistry.get(beforeProjectId);
+    if (!project || project.archived || (beforeProjectId !== null && (!before || before.archived))) return;
+    const previous = [...projectRegistry.keys()];
+    const next = previous.filter((key) => key !== id);
+    next.splice(beforeProjectId === null ? next.length : next.indexOf(beforeProjectId), 0, id);
+    if (next.every((key, index) => key === previous[index])) return;
+    const snapshot = projectSnapshot;
+    setProjectOrderBusy(true);
+    orderProjects(next);
+    publish(projects);
+    try {
+      await rpc.call('project/reorder', { project_id: id, before_project_id: beforeProjectId });
+    } catch (error) {
+      if (!disposed && snapshot === projectSnapshot) {
+        orderProjects(previous);
+        publish(projects);
+      }
+      if (!disposed) report(error);
+    } finally {
+      setProjectOrderBusy(false);
+    }
+  }
+
   function beginNavigation(busy: NonNullable<typeof ui.busy>) {
     if (interactionLocked()) return false;
     ui.busy = busy;
@@ -943,6 +974,11 @@ export function initialize(navigation: NavigationPort): Controller {
     navigate,
     openProject: newSession,
     selectModel,
+    refreshModels: () =>
+      loadModels().catch((error) => {
+        report(error);
+      }),
+    reorderProject,
     submit,
     sessionAction,
     copyText,

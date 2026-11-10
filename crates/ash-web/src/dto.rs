@@ -1488,9 +1488,6 @@ pub enum Change {
     Project {
         project: Project,
     },
-    Preferences {
-        model: String,
-    },
     Session {
         view: Box<Session>,
     },
@@ -1522,9 +1519,6 @@ impl From<&ash_app::Change> for Change {
             },
             ash_app::Change::Project { project } => Self::Project {
                 project: project.into(),
-            },
-            ash_app::Change::Preferences { model } => Self::Preferences {
-                model: model.clone(),
             },
             ash_app::Change::Session { view } => Self::Session {
                 view: Box::new(view.as_ref().into()),

@@ -225,7 +225,6 @@ export type Snapshot = {
 export type BranchChange = { snapshot: Snapshot; draft: Input | null };
 export type Change =
   | { kind: 'project'; project: Project }
-  | { kind: 'preferences'; model: string }
   | { kind: 'session'; view: Session }
   | { kind: 'session_deleted'; session_id: string }
   | { kind: 'branch'; branch: Branch }

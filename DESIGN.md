@@ -68,7 +68,9 @@ Message overviews identify user-origin Received boundaries by PartId, position a
 they derive from execution reservations while live and from confirmed Received Parts on the selected
 path in history reads. A canonical input keeps its original Delivery owner even when another
 preserved receipt references it. Web batches those user inputs into the existing shared fact cache
-and segments process display by stable receipt identity. Agent-only receipts remain lazy process
+and places them chronologically in the Message's single process window using stable receipt identity.
+Receipts fold with a collapsible process; without process content they remain visible. Reading and
+follow state belong to the pane, not to individual receipts. Agent-only receipts remain lazy process
 content; Received itself retains all input identities and never duplicates their bodies.
 Summary progress is Running, Finished, Failed or Cancelled. Manual and automatic triggers use the
 same engine operation and stable PartId from live preview to durable result. Running summaries are

@@ -2,7 +2,7 @@ import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { facts, header, interactionLocked, projects } from '../store';
+import { facts, header, interactionLocked, projectOrderBusy, projects, ui } from '../store';
 import type { Project } from '../protocol';
 import { modalOpen, setDeleteSessionTarget, setRenameSessionTarget } from '../overlays';
 
@@ -59,7 +59,7 @@ export function MenuTrigger(props: {
         props.onTarget?.(event.target);
         held = event.pointerType === 'touch' || event.pointerType === 'pen';
       }}
-      onClickCapture={(event: MouseEvent) => {
+      oncapture:click={(event: MouseEvent) => {
         if (held && menu.isOpen()) {
           event.preventDefault();
           event.stopPropagation();
@@ -77,6 +77,15 @@ export function RowMenu(props: { project: Project; session?: string; children: J
   const busy = () => {
     header.version();
     return interactionLocked();
+  };
+  const projectIndex = () => {
+    projects.version();
+    return ui.projects.findIndex((project) => project.id === props.project.id);
+  };
+  const moveProject = (direction: -1 | 1) => {
+    const index = projectIndex();
+    const before = direction < 0 ? ui.projects[index - 1] : ui.projects[index + 2];
+    void actions.reorderProject(props.project.id, before?.id ?? null);
   };
   const copyDisabled = () => {
     projects.version();
@@ -109,6 +118,26 @@ export function RowMenu(props: { project: Project; session?: string; children: J
                   onSelect={() => actions.openProject(props.project)}
                 >
                   新建会话
+                </ContextMenu.Item>
+                <ContextMenu.Item
+                  as="button"
+                  type="button"
+                  data-menu-action="move-up"
+                  disabled={projectOrderBusy() || projectIndex() <= 0}
+                  onSelect={() => moveProject(-1)}
+                >
+                  上移项目
+                </ContextMenu.Item>
+                <ContextMenu.Item
+                  as="button"
+                  type="button"
+                  data-menu-action="move-down"
+                  disabled={
+                    projectOrderBusy() || projectIndex() < 0 || projectIndex() >= ui.projects.length - 1
+                  }
+                  onSelect={() => moveProject(1)}
+                >
+                  下移项目
                 </ContextMenu.Item>
                 <ContextMenu.Item
                   as="button"

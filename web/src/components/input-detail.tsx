@@ -5,6 +5,7 @@ import { facts, agents, messages } from '../store';
 import { subscriptions } from '../subscriptions';
 import { sessionPath } from '../navigation';
 import { Spinner } from './icon';
+import { ScrollArea } from './scroll-area';
 import type { InputMode, InputOrigin, Part, PartBody } from '../protocol';
 import { sourceFallback, sourceSessionId } from '../message-parts';
 
@@ -119,14 +120,16 @@ export function UserMessageBody(props: {
   parts: readonly Part[];
 }) {
   return (
-    <For each={props.parts}>
-      {(part, index) => (
-        <InputPart
-          part={part}
-          lead={index() === 0 ? <InputLead origin={props.origin} mode={props.mode} /> : undefined}
-        />
-      )}
-    </For>
+    <ScrollArea class="input-body" tabIndex={0} aria-label="输入消息">
+      <For each={props.parts}>
+        {(part, index) => (
+          <InputPart
+            part={part}
+            lead={index() === 0 ? <InputLead origin={props.origin} mode={props.mode} /> : undefined}
+          />
+        )}
+      </For>
+    </ScrollArea>
   );
 }
 export function InputPart(props: { part: Part; lead?: JSX.Element }) {

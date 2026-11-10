@@ -2,6 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import { join } from 'node:path';
 import { waitForApp, openSettings, rpcCall, clickNewSession, setChecked } from './test-helpers.js';
 
@@ -16,6 +17,37 @@ await context.addInitScript(() => {
   Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
 });
 const page = await context.newPage();
+function observeModelRequests(target) {
+  const catalogs = new EventEmitter();
+  const observed = {
+    count: 0,
+    catalog: null,
+    nextCatalog: async () => {
+      const [catalog] = await once(catalogs, 'catalog', { signal: AbortSignal.timeout(30_000) });
+      return catalog;
+    },
+  };
+  target.on('websocket', (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith('/rpc')) return;
+    const pending = new Set();
+    socket.on('framesent', ({ payload }) => {
+      const request = JSON.parse(String(payload));
+      if (request.method === 'model/list') {
+        observed.count++;
+        pending.add(request.id);
+      }
+    });
+    socket.on('framereceived', ({ payload }) => {
+      const response = JSON.parse(String(payload));
+      if (pending.delete(response.id) && response.result) {
+        observed.catalog = response.result;
+        catalogs.emit('catalog', response.result);
+      }
+    });
+  });
+  return observed;
+}
+const modelRequests = observeModelRequests(page);
 async function chooseOption(field, label) {
   await field.click();
   await page.getByRole('option', { name: label, exact: true }).click();
@@ -270,10 +302,21 @@ try {
   assert.equal(await options.inputValue(), '{"reasoning":{"effort":"high"}}');
   assert.equal(await endpoint.inputValue(), customEndpoint, 'Changing settings tabs preserves the endpoint');
   const peer = await page.context().newPage();
+  const peerModelRequests = observeModelRequests(peer);
   await peer.goto(url);
   await waitForApp(peer);
+  await peer.locator('.model-trigger').waitFor();
+  const peerRequestsBeforeSave = peerModelRequests.count;
+  const requestsBeforeSave = modelRequests.count;
+  const refreshedCatalog = modelRequests.nextCatalog();
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.getByText('模型配置已保存并生效。', { exact: true }).waitFor();
+  assert.ok((await refreshedCatalog).choices.some((model) => model.id === 'gateway/renamed-model'));
+  assert.equal(
+    modelRequests.count,
+    requestsBeforeSave + 1,
+    'Saving model configuration explicitly refreshes this page’s model catalog without a broadcast',
+  );
   const saved = await (await page.request.get(`${url}/api/settings/models`)).json();
   assert.equal(saved.fixture.models.coding.context_window, null);
   assert.equal(saved.gateway.has_api_key, true);
@@ -295,8 +338,15 @@ try {
   );
   await id.fill('edited-model');
   await model.getByRole('textbox', { name: '模型显示名称', exact: true }).fill('编码模型更新');
+  const editedCatalog = modelRequests.nextCatalog();
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.getByText('模型配置已保存并生效。', { exact: true }).waitFor();
+  assert.ok((await editedCatalog).choices.some((model) => model.id === 'gateway/edited-model'));
+  assert.equal(
+    modelRequests.count,
+    requestsBeforeSave + 2,
+    'Each successful save refreshes the local catalog',
+  );
   const renamed = await (await page.request.get(`${url}/api/settings/models`)).json();
   assert.equal(renamed.gateway.models['renamed-model'], undefined);
   assert.equal(renamed.gateway.models['edited-model'].endpoint, customEndpoint);
@@ -305,8 +355,26 @@ try {
     '编码模型更新',
     'Saved model IDs and names remain editable',
   );
+  await peer.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  assert.equal(
+    peerModelRequests.count,
+    peerRequestsBeforeSave,
+    'Saving configuration does not proactively refresh another page’s model catalog',
+  );
+  assert.equal(
+    peerModelRequests.catalog.choices.some((model) => model.id.startsWith('gateway/')),
+    false,
+    'The peer retains its catalog until it opens the model selector',
+  );
   await peer.locator('.model-trigger').click();
   await peer.getByRole('option').filter({ hasText: '编码模型更新' }).waitFor();
+  assert.equal(
+    peerModelRequests.count,
+    peerRequestsBeforeSave + 1,
+    'Opening the peer selector reloads models',
+  );
   await peer.close();
   await model.locator('.settings-item-trigger').click();
   await second.locator('.settings-item-trigger').click();

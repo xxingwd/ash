@@ -5,6 +5,7 @@ import {
   openedSession,
   phaseLabel,
   projectRegistry,
+  orderProjects,
   sessionsFor,
   ui,
   unread,
@@ -166,6 +167,29 @@ describe('session activity ordering', () => {
     } finally {
       projectRegistry.delete(project.id);
       projectRegistry.delete(other.id);
+    }
+  });
+
+  it('restores project order without undoing metadata updates or losing newly received projects', () => {
+    const other = { ...project, id: 'q', directory: '/a/project' };
+    const added = { ...project, id: 'r', directory: '/new/project' };
+    projectRegistry.set(project.id, project);
+    projectRegistry.set(other.id, other);
+    const previous = [...projectRegistry.keys()];
+    try {
+      orderProjects(['q', 'p']);
+      expect(ui.projects.map((p) => p.id)).toEqual(['q', 'p']);
+      const renamed = { ...project, name: 'Renamed while saving' };
+      projectRegistry.set(project.id, renamed);
+      projectRegistry.set(added.id, added);
+      orderProjects(previous);
+      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'q', 'r']);
+      expect(projectRegistry.get(project.id)).toBe(renamed);
+      projectRegistry.delete(other.id);
+      orderProjects(previous);
+      expect(ui.projects.map((p) => p.id)).toEqual(['p', 'r']);
+    } finally {
+      projectRegistry.clear();
     }
   });
 

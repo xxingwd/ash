@@ -1564,9 +1564,17 @@ pub(super) fn claim_authorized(
     tx.commit().map_err(db)?;
     Ok(Some((input, assistant)))
 }
-pub(super) fn withdraw(c: &mut Connection, id: MessageId, at: String) -> Result<Message> {
+pub(super) fn withdraw(
+    c: &mut Connection,
+    session: SessionId,
+    id: MessageId,
+    at: String,
+) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
     let original = stored_message_header(&tx, id)?.message;
+    if original.session_id != session {
+        return Err(AppError::NotFound.into());
+    }
     let mut input = load_parts(&tx, vec![original])?
         .pop()
         .ok_or(AppError::NotFound)?;
@@ -2071,7 +2079,7 @@ fn mode_name(mode: ash_core::InputMode) -> &'static str {
 
 fn clear_promotions(c: &Connection, execution: MessageId) -> Result<()> {
     c.execute(
-        "UPDATE messages SET steer_by=NULL WHERE steer_by=?1 AND delivery_kind IN ('queued','withdrawn')",
+        "UPDATE messages SET steer_by=NULL WHERE steer_by=?1 AND delivery_kind='queued'",
         [execution.to_string()],
     )
     .map_err(db)?;

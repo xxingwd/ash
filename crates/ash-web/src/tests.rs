@@ -679,6 +679,116 @@ async fn subscription_snapshot(socket: &mut Socket, subscription: &Value) -> Val
     }
 }
 #[tokio::test]
+async fn project_order_and_model_preferences_persist_without_broadcasting() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let first = app.projects().await.unwrap()[0].id;
+    let second_dir = dir.path().join("aaa-second");
+    std::fs::create_dir(&second_dir).unwrap();
+    let second = app.create_project(second_dir, None).await.unwrap().id;
+    let (mut writer, writer_server) = rpc_server(app.clone()).await;
+    let (mut observer, observer_server) = rpc_server(app.clone()).await;
+    for socket in [&mut writer, &mut observer] {
+        send_rpc(
+            socket,
+            "init",
+            "initialize",
+            object!({"protocol_version":10}),
+        )
+        .await;
+        assert!(response(socket, "init").await.get("error").is_none());
+    }
+    send_rpc(
+        &mut observer,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"projects"}}),
+    )
+    .await;
+    let subscribed = response(&mut observer, "sub").await;
+    let snapshot =
+        subscription_snapshot(&mut observer, &subscribed["result"]["subscription_id"]).await;
+    assert_eq!(snapshot["projects"][0]["id"], first.to_string());
+    assert_eq!(snapshot["projects"][1]["id"], second.to_string());
+
+    send_rpc(
+        &mut writer,
+        "move",
+        "project/reorder",
+        object!({"project_id":second,"before_project_id":first}),
+    )
+    .await;
+    assert_eq!(
+        next_json(&mut writer).await,
+        object!({"jsonrpc":"2.0","id":"move","result":null})
+    );
+    send_rpc(&mut observer, "list", "project/list", object!({})).await;
+    let listed = next_json(&mut observer).await;
+    assert_eq!(
+        listed["id"], "list",
+        "No reorder event precedes the next response"
+    );
+    assert_eq!(listed["result"][0]["id"], second.to_string());
+
+    send_rpc(
+        &mut writer,
+        "default",
+        "model/setDefault",
+        object!({"model":"test/model"}),
+    )
+    .await;
+    assert_eq!(next_json(&mut writer).await["id"], "default");
+    let web = router(app.clone());
+    let saved = request(
+        &web,
+        "PUT",
+        "/api/settings/models",
+        object!({
+            "providers":{"test":{"api_key":"fixture","models":{
+                "model":{"protocol":"openai"},"added":{"protocol":"openai"}
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    send_rpc(
+        &mut observer,
+        "models",
+        "model/list",
+        object!({"current":null}),
+    )
+    .await;
+    let models = next_json(&mut observer).await;
+    assert_eq!(
+        models["id"], "models",
+        "Default and catalog changes do not broadcast"
+    );
+    assert_eq!(models["result"]["current"], "test/model");
+    assert!(models["result"]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|choice| choice["id"] == "test/added"));
+
+    send_rpc(
+        &mut observer,
+        "reload",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"projects"}}),
+    )
+    .await;
+    let subscribed = response(&mut observer, "reload").await;
+    let snapshot =
+        subscription_snapshot(&mut observer, &subscribed["result"]["subscription_id"]).await;
+    assert_eq!(snapshot["projects"][0]["id"], second.to_string());
+    writer.close(None).await.unwrap();
+    observer.close(None).await.unwrap();
+    writer_server.abort();
+    observer_server.abort();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     let dir = tempfile::tempdir().unwrap();
     let app = embedded(dir.path()).await;

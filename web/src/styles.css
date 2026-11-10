@@ -551,12 +551,12 @@ html[data-keyboard] .app-shell {
   width: 15px;
   height: 15px;
 }
-.board-project-heading:is(:hover, :focus-within) > .board-new-session,
+.board-project-heading:is(:hover, :has(:focus-visible)) > .board-new-session,
 [data-menu-open] > .board-project-heading > .board-new-session {
   opacity: 1;
   pointer-events: auto;
 }
-.board-project-heading:is(:hover, :focus-within) .group-chevron {
+.board-project-heading:is(:hover, :has(:focus-visible)) .group-chevron {
   opacity: 1;
 }
 .agent-cards {
@@ -1063,7 +1063,7 @@ html[data-keyboard] .app-shell {
 .user-step > .step-content {
   flex: 0 1 auto;
   max-width: 90%;
-  padding: 8px 12px;
+  padding: 8px 0 8px 12px;
   border-radius: 8px;
   background: var(--surface);
 }
@@ -1081,6 +1081,11 @@ html[data-keyboard] .app-shell {
   max-width: var(--conversation-width);
   margin: 0 auto 12px;
 }
+.input-body {
+  max-height: 6lh;
+  padding-right: 12px;
+}
+.input-body,
 .prose,
 .markdown {
   color: var(--text);
@@ -1525,7 +1530,7 @@ a.input-source:is(:hover, :focus-visible) {
 }
 .process-window {
   line-height: 1.6;
-  max-height: min(12lh, 36dvh);
+  max-height: min(18lh, 54dvh);
   padding-right: 0.5rem;
   overflow-y: auto;
   overflow-anchor: none;
@@ -1672,7 +1677,6 @@ a.input-source:is(:hover, :focus-visible) {
 }
 .pending-list {
   max-height: min(200px, 24dvh);
-  overscroll-behavior: contain;
 }
 .pending-list-items {
   margin: 0;
@@ -2104,6 +2108,9 @@ kbd {
   min-height: 0;
   overflow: hidden;
 }
+:where(.scroll-viewport) {
+  overflow: auto;
+}
 .scroll-area > .scroll-viewport {
   flex: 1;
   min-width: 0;
@@ -2177,7 +2184,7 @@ kbd {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .user-step .prose {
+  .user-step :is(.input-body, .prose) {
     font-size: 1rem;
     line-height: 1.5;
   }
@@ -2544,7 +2551,7 @@ html[data-keyboard] .composer {
 .session-group-heading > .group-chevron {
   opacity: 0;
 }
-.session-group-heading:is(:hover, :focus-visible) > .group-chevron {
+.session-group-heading:is(:hover, :focus-visible, [aria-expanded='false']) > .group-chevron {
   opacity: 1;
 }
 .group-chevron {

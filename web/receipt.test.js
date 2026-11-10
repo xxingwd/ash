@@ -111,8 +111,8 @@ try {
       const { readingFor } = await import('/src/pane-state.ts');
       const message = readingFor('primary', 'p/s').messages.get('out');
       return {
-        active: message?.activeProcessSegment,
-        segments: [...(message?.processSegments ?? [])],
+        interacted: message?.processInteracted,
+        process: message?.process,
       };
     });
   const bubble = page.locator('.user-step').filter({ has: page.locator('[data-input="user"]') });
@@ -122,10 +122,12 @@ try {
   const watchReceipt = async () => {
     const node = await bubble.elementHandle();
     await node.evaluate((node) => {
+      const text = node.querySelector('[data-input="user"] .prose').lastChild;
       const range = document.createRange();
-      range.selectNodeContents(node.querySelector('[data-input="user"]'));
+      range.selectNodeContents(text);
       getSelection().removeAllRanges();
       getSelection().addRange(range);
+      window.receiptSelection = { text, start: 0, end: text.textContent.length };
       window.receiptRemovals = 0;
       new MutationObserver((records) => {
         for (const record of records)
@@ -145,14 +147,20 @@ try {
   assert.equal(await agentLink.getAttribute('href'), '/sessions/child');
   assert.equal(await page.getByRole('button', { name: 'Agent 消息' }).count(), 0);
   assert.ok(await saved.evaluate((node) => node.isConnected), 'opening process preserves the user bubble');
+  await navigate('/projects/p');
+  await page.locator('#message-out').waitFor({ state: 'detached' });
+  const untouched = await savedReading();
+  assert.ok(untouched.process, 'disposing an open window saves its position');
+  assert.equal(untouched.interacted, undefined, 'saving alone does not count as reader activity');
+  await navigate('/sessions/s');
+  await page.locator('[data-part="third-59"]').waitFor();
   await page.getByRole('button', { name: '更早的步骤' }).evaluate((button) => button.click());
   await page.locator('[data-part="second-59"]').waitFor();
   await navigate('/projects/p');
   await page.locator('#message-out').waitFor({ state: 'detached' });
   const paged = await savedReading();
-  assert.equal(paged.active, '', 'earlier steps belong to the single process window');
-  assert.equal(new Map(paged.segments).get('')?.following, false, 'pagination pauses that window');
-  assert.equal(new Map(paged.segments).size, 1, 'a steer does not create another process window');
+  assert.equal(paged.interacted, true, 'earlier paging marks the process as reader-selected');
+  assert.equal(paged.process?.following, false, 'pagination pauses that window');
   await navigate('/sessions/s');
   await page.locator('[data-part="second-59"]').waitFor();
   // The navigation intentionally remounts this message; observe the replacement receipt below.
@@ -193,6 +201,20 @@ try {
     'pagination never detaches the user bubble',
   );
   assert.equal(await page.evaluate(() => getSelection().toString()), '用户补充\n第二行');
+  assert.ok(
+    await page.evaluate(() => {
+      const { text, start, end } = window.receiptSelection;
+      const selection = getSelection();
+      return (
+        text.isConnected &&
+        selection.anchorNode === text &&
+        selection.focusNode === text &&
+        selection.anchorOffset === start &&
+        selection.focusOffset === end
+      );
+    }),
+    'pagination retains the original text node and selection boundaries',
+  );
   const ids = await page
     .locator('#message-out [data-part]')
     .evaluateAll((nodes) => nodes.map((node) => node.dataset.part));
@@ -230,18 +252,10 @@ try {
   await navigate('/projects/p');
   await page.locator('#message-out').waitFor({ state: 'detached' });
   const collapsed = await savedReading();
-  assert.equal(
-    collapsed.active,
-    '',
-    'saving later hosts on collapse never changes the reader-selected segment',
-  );
-  assert.equal(
-    new Map(collapsed.segments).get('')?.top,
-    savedPositions[0],
-    'collapse saves before removing the scrollport',
-  );
-  assert.equal(new Map(collapsed.segments).get('')?.anchor?.part_id, anchor.id);
-  assert.equal(new Map(collapsed.segments).get('')?.offset, anchor.offset);
+  assert.equal(collapsed.interacted, true, 'saving on collapse retains the reader activity marker');
+  assert.equal(collapsed.process?.top, savedPositions[0], 'collapse saves before removing the scrollport');
+  assert.equal(collapsed.process?.anchor?.part_id, anchor.id);
+  assert.equal(collapsed.process?.offset, anchor.offset);
   await navigate('/sessions/s');
   await page.getByRole('button', { name: '展开过程' }).evaluate((button) => button.click());
   await page.waitForFunction((expected) => {
@@ -258,7 +272,7 @@ try {
     );
   assert.ok(Math.abs(restoredOffset - anchor.offset) < 2, 'reopening restores the visible part and offset');
   assert.deepEqual(errors, []);
-  console.log('Receipt process pagination, active segment and collapse/reopen reading passed');
+  console.log('Receipt process pagination, reader activity and collapse/reopen reading passed');
 } finally {
   await browser.close();
 }

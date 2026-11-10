@@ -237,13 +237,16 @@ try {
       await page.setViewportSize(viewport);
       const geometry = await queue.evaluate((node) => {
         const list = node.querySelector('ol'),
+          scrollport = node.querySelector('.pending-list'),
           button = node.querySelector('button'),
           composer = document.getElementById('composer');
         return {
           queue: node.getBoundingClientRect().bottom,
           composer: composer.getBoundingClientRect().top,
           bottom: composer.getBoundingClientRect().bottom,
-          scrollable: list.scrollHeight > list.clientHeight,
+          scrollable:
+            scrollport.scrollHeight > scrollport.clientHeight &&
+            getComputedStyle(scrollport).overflowY === 'auto',
           width: button.getBoundingClientRect().width,
           height: button.getBoundingClientRect().height,
           rows: [...list.children].map((row) => {

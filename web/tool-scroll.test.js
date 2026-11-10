@@ -311,8 +311,6 @@ try {
           [textPart('after-thought-text', 'Later content.\n\n'.repeat(40))],
           {
             parent_id: 'thought-scroll',
-            role: 'user',
-            execution: null,
           },
         ),
       );

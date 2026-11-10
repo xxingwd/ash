@@ -1,5 +1,5 @@
 import { fileReference } from './resource-target';
-import { Marked, Renderer, Tokenizer } from 'marked';
+import { Marked, Renderer, Tokenizer, type Token } from 'marked';
 import remend from 'remend';
 import DOMPurify from 'dompurify';
 
@@ -90,9 +90,10 @@ const parser = new Marked({
       const level = Math.min(depth + 1, 6);
       return `<h${level}>${this.parser.parseInline(tokens)}</h${level}>`;
     },
-    code({ text, lang }) {
+    code({ text, lang, raw }) {
       const language = lang?.trim().split(/\s/)[0] || 'text';
-      return `<div class="code-card"><div class="code-heading"><span>${escapeHtml(language)}</span><span class="code-actions" data-code-actions></span></div><pre class="code-block" tabindex="0" aria-label="${escapeHtml(language)} 代码"><code data-language="${escapeHtml(language)}">${escapeHtml(text)}</code></pre></div>`;
+      const preview = language.toLowerCase() === 'mermaid' ? '<div data-mermaid-preview></div>' : '';
+      return `<div class="code-card"><div class="code-heading"><span>${escapeHtml(language)}</span><span class="code-actions" data-code-actions></span></div><pre class="code-block" tabindex="0" aria-label="${escapeHtml(language)} 代码"><code data-language="${escapeHtml(preview ? 'mermaid' : language)}" data-code-complete="${codeFenceComplete(raw)}">${escapeHtml(text)}</code></pre>${preview}</div>`;
     },
     table(token) {
       const header = token.header.map((cell) => this.tablecell(cell)).join('');
@@ -103,15 +104,33 @@ const parser = new Marked({
     },
   },
 });
-export function markdown(text: unknown, streaming = false): string {
-  const source = String(text ?? '');
-  const html = parser.parse(
-    streaming ? remend(source, { linkMode: 'text-only', inlineKatex: false }) : source,
-  ) as string;
+export function codeFenceComplete(raw: string): boolean {
+  const fence = raw.match(/^ {0,3}(`{3,}|~{3,})/);
+  if (!fence) return true; // Indented code has no closing delimiter.
+  const end = raw.trimEnd();
+  if (!end.includes('\n')) return false;
+  const closing = end.split('\n').at(-1) ?? '';
+  return new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \\t]*$`).test(closing);
+}
+
+export function repairMarkdown(source: string) {
+  return remend(source, { linkMode: 'text-only', inlineKatex: false });
+}
+
+export function markdownTokens(source: string, streaming = false) {
+  return parser.lexer(streaming ? repairMarkdown(source) : source);
+}
+
+export function markdownHtml(tokens: Token[]): string {
+  const html = parser.parser(tokens);
   // Node characterization tests use the escaped renderer; browsers additionally sanitize output.
-  const safe =
-    typeof window === 'undefined' ? html : DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'tabindex'] });
-  return `<div class="prose markdown">${safe}</div>`;
+  return typeof window === 'undefined'
+    ? html
+    : DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'tabindex'] });
+}
+
+export function markdown(text: unknown, streaming = false): string {
+  return `<div class="prose markdown">${markdownHtml(markdownTokens(String(text ?? ''), streaming))}</div>`;
 }
 const numberFormatter = new Intl.NumberFormat('en', {
   notation: 'compact',

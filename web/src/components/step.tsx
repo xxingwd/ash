@@ -299,7 +299,7 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
   const running = () => props.live && progress().kind === 'running';
   const text = () => {
     const state = progress();
-    return state.kind === 'finished' ? state.text : '';
+    return state.kind === 'finished' && state.text.trim() ? state.text : '';
   };
   const now = createClock(running);
   const seconds = () => {
@@ -322,13 +322,14 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
   };
   const failed = () => progress().kind === 'failed';
   const [expanded, setExpanded] = createSignal(props.expanded.has(props.part.id));
+  const open = () => expanded() && !!text();
   let block!: HTMLDivElement;
   return (
     <Collapsible
       ref={block}
       class="summary-card"
       data-part={props.part.id}
-      open={expanded()}
+      open={open()}
       onOpenChange={(open) => {
         if (!text()) return;
         if (open) {
@@ -348,7 +349,7 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
         </span>
         <span class="process-meta"> · {formatDuration(seconds() * 1000)}</span>
       </Collapsible.Trigger>
-      <Collapsible.Content hidden={!expanded()}>
+      <Collapsible.Content hidden={!open()}>
         <div class="disclosure-content">
           <Show when={text()}>{(content) => <Markdown text={content()} />}</Show>
         </div>
@@ -457,13 +458,6 @@ function ThoughtContent(props: { text: string; live: boolean; reading: ThoughtRe
         if (top !== scrollTop && !placedScroll(scroller))
           props.reading.following = scroller.scrollHeight - scroller.clientHeight - top <= 24;
         scrollTop = top;
-      }}
-      onWheel={(event) => {
-        if (!props.live) return;
-        const upward = event.deltaY < 0;
-        const atTop = scroller.scrollTop <= 0;
-        const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
-        if ((upward && !atTop) || (!upward && !atBottom)) event.stopPropagation();
       }}
     >
       <Markdown text={props.text} streaming={props.live} />

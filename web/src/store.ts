@@ -35,6 +35,21 @@ export const header = channel(),
   messages = channel();
 export const facts = new Projection();
 export const projectRegistry = new Map<string, Project>();
+export const [projectOrderBusy, setProjectOrderBusy] = createSignal(false);
+
+/** Only reorder identities: keep concurrent metadata updates and append newly received projects. */
+export function orderProjects(ids: readonly string[]) {
+  const remaining = new Map(projectRegistry);
+  projectRegistry.clear();
+  for (const id of ids) {
+    const project = remaining.get(id);
+    if (project) {
+      projectRegistry.set(id, project);
+      remaining.delete(id);
+    }
+  }
+  for (const [id, project] of remaining) projectRegistry.set(id, project);
+}
 
 export const ui = {
   get projects() {

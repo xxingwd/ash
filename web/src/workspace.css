@@ -524,8 +524,6 @@
 }
 .agent-sent-messages {
   padding-left: 26px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 .agent-sent-messages .agent-preview {
   padding-left: 4px;

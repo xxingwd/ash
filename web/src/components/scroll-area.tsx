@@ -72,7 +72,8 @@ export function ScrollArea(
     setDragging(false);
     local.onScrollDragChange?.(false);
   };
-  const scroll = () => {
+  const scroll = (event: Event) => {
+    if (event.target !== viewport) return;
     if (local.position) local.position.top = viewport.scrollTop;
     schedule();
     cancelAnimationFrame(placementFrame);
@@ -85,6 +86,14 @@ export function ScrollArea(
     setActive(true);
     clearTimeout(timer);
     timer = setTimeout(() => setActive(false), 900);
+  };
+  const wheel = (event: WheelEvent) => {
+    if (event.ctrlKey || event.shiftKey) return;
+    const top = viewport.scrollTop;
+    const end = viewport.scrollHeight - viewport.clientHeight;
+    // Keep reading intent local while this viewport can scroll. At its boundary,
+    // let the browser chain to the next scrollport without canceling native input.
+    if ((event.deltaY < 0 && top > 0) || (event.deltaY > 0 && top < end - 1)) event.stopPropagation();
   };
   onMount(() => {
     if (local.position) assignScroll(viewport, local.position.top);
@@ -107,10 +116,12 @@ export function ScrollArea(
     mutations.observe(viewport, { childList: true, subtree: true, characterData: true });
     observeContent();
     viewport.addEventListener('scroll', scroll, { passive: true, capture: true });
+    viewport.addEventListener('wheel', wheel, { passive: true });
     onCleanup(() => {
       resize.disconnect();
       mutations.disconnect();
       viewport.removeEventListener('scroll', scroll, true);
+      viewport.removeEventListener('wheel', wheel);
       clearTimeout(timer);
       cancelAnimationFrame(frame);
       cancelAnimationFrame(placementFrame);

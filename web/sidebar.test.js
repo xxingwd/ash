@@ -13,6 +13,9 @@ const page = await context.newPage(),
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'agent-project', directory: '/fixture/agents', name: 'Ash', archived: false };
 const snapshotProjects = [project];
+const reorderCalls = [];
+let holdReorder = false,
+  releaseReorder;
 const sessions = [
   makeSession('root', project.id, { title: '实现侧栏', updated_at: '2026-10-20T00:00:00.000000000Z' }),
   makeSession('child', project.id, {
@@ -57,6 +60,21 @@ const sockets = await mockRpc(page, (call) => {
       current: 'fixture/coding',
       choices: [{ id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true }],
     };
+  if (call.method === 'project/reorder') {
+    reorderCalls.push(call.params);
+    const save = () => {
+      const index = snapshotProjects.findIndex((item) => item.id === call.params.project_id);
+      const [moved] = snapshotProjects.splice(index, 1);
+      const before = snapshotProjects.findIndex((item) => item.id === call.params.before_project_id);
+      snapshotProjects.splice(before < 0 ? snapshotProjects.length : before, 0, moved);
+      return null;
+    };
+    return holdReorder
+      ? new Promise((resolve) => {
+          releaseReorder = () => resolve(save());
+        })
+      : save();
+  }
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope,
@@ -145,6 +163,7 @@ async function checkPlusButtons() {
       { opacity: '1', events: 'auto' },
     ]);
     await page.mouse.move(0, 0);
+    await page.keyboard.press('Tab');
     await page.locator('[data-sidebar-projects] .new-session').first().focus();
     assert.equal((await visibility())[1].opacity, '1', 'Keyboard focus keeps the new-session action visible');
     await page.evaluate(() => document.activeElement?.blur());
@@ -513,6 +532,294 @@ async function checkProjectOrder() {
   await waitForApp(page);
   await selected(newer.id);
   assert.deepEqual(await order(), expected, 'Reload restores snapshot order independent of selection');
+  const handle = page.locator(`[data-project-drag="${project.id}"]`);
+  assert.equal(await handle.getAttribute('aria-expanded'), 'true', 'A desktop click still expands projects');
+  await handle.click({ button: 'right' });
+  await page.getByRole('menu', { name: '项目操作', exact: true }).waitFor();
+  assert.equal(await handle.getAttribute('aria-expanded'), 'true', 'Right-click does not collapse projects');
+  await page.keyboard.press('Escape');
+  await page.locator('#context-menu').waitFor({ state: 'hidden' });
+  const otherLabel = page.locator(`[data-project-label="${other.directory}"]`);
+  // A collapsed group must remain collapsed when it moves with the expanded group's subtree.
+  await otherLabel.click();
+  const originalGroup = await groups.first().elementHandle();
+  const originalSession = await row('root').elementHandle();
+  const originalHandle = await handle.elementHandle();
+  const expanded = await toggle('root').getAttribute('aria-expanded');
+  const subscriptionsBefore = navigations;
+  const startDrag = async () => {
+    await handle.scrollIntoViewIfNeeded();
+    const box = await handle.boundingBox();
+    await handle.focus();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 12, box.y + box.height / 2);
+    await page.locator('[class*="dragOverlay"]').waitFor();
+  };
+  await startDrag();
+  assert.deepEqual(await order(), expected, 'Dragging does not move or remount the real project groups');
+  assert.equal(
+    await page.locator('[class*="dragOverlay"] .session-row').count(),
+    0,
+    'The drag ghost contains only a heading',
+  );
+  await page.keyboard.press('Escape');
+  await page.locator('[class*="dragOverlay"]').waitFor({ state: 'hidden' });
+  await page.mouse.up();
+  assert.equal(reorderCalls.length, 0, 'Escape cancels without saving');
+  assert.deepEqual(await order(), expected);
+
+  await startDrag();
+  await page.mouse.move(800, 400);
+  await page.mouse.up();
+  assert.equal(reorderCalls.length, 0, 'Dropping outside the sidebar does not save');
+
+  await startDrag();
+  await page.evaluate(() => document.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1 })));
+  await page.locator('[class*="dragOverlay"]').waitFor({ state: 'hidden' });
+  await page.mouse.up();
+  assert.equal(reorderCalls.length, 0, 'Pointer cancellation detaches without saving');
+
+  await page.setViewportSize({ width: 1440, height: 400 });
+  await startDrag();
+  const scrollport = page.locator('#project-list');
+  const scrollBefore = await scrollport.evaluate((node) => node.scrollTop);
+  const edge = await scrollport.boundingBox();
+  await page.mouse.move(edge.x + 80, edge.y + edge.height - 3);
+  await page.waitForFunction(
+    (top) => document.querySelector('#project-list').scrollTop > top + 10,
+    scrollBefore,
+  );
+  assert.equal(reorderCalls.length, 0, 'Auto-scrolling near the edge does not prematurely save');
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await page.setViewportSize({ width: 1440, height: 960 });
+
+  holdReorder = true;
+  await startDrag();
+  const destination = await groups.last().boundingBox();
+  await page.mouse.move(destination.x + 80, destination.y + destination.height - 2, { steps: 8 });
+  await page.screenshot({
+    path: new URL('../tmp/ui-review/sidebar-project-drag-desktop.png', import.meta.url).pathname,
+  });
+  await page.mouse.up();
+  await page.waitForFunction(
+    () => document.querySelector('[data-project-drag]')?.getAttribute('data-project-order-busy') === 'true',
+  );
+  assert.deepEqual(
+    reorderCalls,
+    [{ project_id: project.id, before_project_id: null }],
+    'Drop saves exactly once with the insertion anchor',
+  );
+  await page.waitForFunction(
+    (directory) =>
+      document.querySelector('[data-sidebar-projects] .project-group')?.dataset.projectDirectory ===
+      directory,
+    other.directory,
+  );
+  assert.deepEqual(
+    await order(),
+    [other.directory, project.directory],
+    'The whole project group moves optimistically',
+  );
+  assert.ok(await originalGroup.evaluate((node) => node.isConnected));
+  assert.ok(
+    await originalSession.evaluate((node) => node.isConnected),
+    'Reordering retains the original session node',
+  );
+  assert.ok(
+    await originalHandle.evaluate((node) => node === document.activeElement),
+    'The project title keeps focus while saving',
+  );
+  assert.equal(
+    await toggle('root').getAttribute('aria-expanded'),
+    expanded,
+    'Agent expansion survives project reordering',
+  );
+  assert.equal(
+    await otherLabel.getAttribute('aria-expanded'),
+    'false',
+    'Collapsed projects remain collapsed',
+  );
+  await handle.press('Shift+F10');
+  assert.equal(
+    await page.locator('[data-menu-action="move-up"]').getAttribute('aria-disabled'),
+    'true',
+    'Saving disables menu reordering',
+  );
+  assert.equal(await page.locator('[data-menu-action="move-down"]').getAttribute('aria-disabled'), 'true');
+  await page.keyboard.press('Escape');
+  await page.locator('#context-menu').waitFor({ state: 'hidden' });
+  const blocked = await handle.boundingBox();
+  await page.mouse.move(blocked.x + blocked.width / 2, blocked.y + blocked.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(blocked.x + blocked.width / 2 + 12, blocked.y + blocked.height / 2);
+  assert.equal(
+    await page.locator('[class*="dragOverlay"]').count(),
+    0,
+    'Saving disables new drag gestures without removing the title',
+  );
+  await page.mouse.move(800, blocked.y + blocked.height / 2);
+  await page.mouse.up();
+  assert.equal(reorderCalls.length, 1, 'Saving prevents duplicate reorders');
+  releaseReorder();
+  holdReorder = false;
+  await page.waitForFunction(
+    () => document.querySelector('[data-project-drag]')?.getAttribute('data-project-order-busy') === 'false',
+  );
+  assert.equal(navigations, subscriptionsBefore, 'Reordering does not resubscribe the active session');
+
+  await handle.press('Shift+F10');
+  assert.equal(
+    await page.locator('[data-menu-action="move-down"]').getAttribute('aria-disabled'),
+    'true',
+    'The last project cannot move down',
+  );
+  await page.locator('[data-menu-action="move-up"]').click();
+  await page.waitForFunction(
+    (directory) =>
+      document.querySelector('[data-sidebar-projects] .project-group')?.dataset.projectDirectory ===
+      directory,
+    project.directory,
+  );
+  assert.deepEqual(
+    reorderCalls.at(-1),
+    { project_id: project.id, before_project_id: other.id },
+    'Keyboard-accessible menu uses the same reorder contract',
+  );
+  await page.waitForFunction(
+    (id) => document.activeElement?.getAttribute('data-project-drag') === id,
+    project.id,
+  );
+  assert.ok(
+    await originalHandle.evaluate((node) => node.isConnected && node === document.activeElement),
+    'The menu restores focus to the retained project title',
+  );
+  await page.reload();
+  await waitForApp(page);
+  assert.deepEqual(await order(), expected, 'Reload restores the saved order');
+
+  // Use Chromium's real touch input pipeline rather than dispatching only DOM pointer events.
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.locator('#toggle-projects').click();
+  await page.locator('.drawer-projects').waitFor();
+  const touch = (type, x, y) =>
+    cdp.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: type === 'touchEnd' || type === 'touchCancel' ? [] : [{ x, y, id: 1 }],
+    });
+  if ((await handle.getAttribute('aria-expanded')) === 'false') await handle.click();
+  await row('root').scrollIntoViewIfNeeded();
+  const sessionTouch = await row('root').boundingBox();
+  const shortX = sessionTouch.x + sessionTouch.width / 2,
+    shortY = sessionTouch.y + sessionTouch.height / 2;
+  const nativeScrollBefore = await scrollport.evaluate((node) => node.scrollTop);
+  await touch('touchStart', shortX, shortY);
+  await touch('touchMove', shortX, shortY - 50);
+  await touch('touchMove', shortX, shortY - 90);
+  await touch('touchEnd');
+  await page.waitForFunction(
+    (top) => document.querySelector('#project-list').scrollTop > top,
+    nativeScrollBefore,
+  );
+  assert.equal(
+    await page.locator('[class*="dragOverlay"]').count(),
+    0,
+    'A session-row swipe scrolls rather than starting a project reorder',
+  );
+  await handle.scrollIntoViewIfNeeded();
+  await handle.click();
+  const touchStart = await handle.boundingBox();
+  assert.ok(touchStart.height >= 44, 'Touch project titles retain a 44px target');
+  assert.equal(
+    await handle.locator('svg').count(),
+    1,
+    'Only the original folder icon remains; no grip icon is inserted',
+  );
+  const tx = touchStart.x + touchStart.width / 2,
+    ty = touchStart.y + touchStart.height / 2;
+  await touch('touchStart', tx, ty);
+  await page.locator('#context-menu').waitFor({ timeout: 3000 });
+  assert.equal(
+    await page.locator('[class*="dragOverlay"]').count(),
+    0,
+    'A stationary title long-press opens the menu without starting a drag',
+  );
+  await touch('touchEnd');
+  assert.equal(
+    await handle.getAttribute('aria-expanded'),
+    'false',
+    'Releasing a long-press does not synthesize a collapsing/expanding click',
+  );
+  await page.keyboard.press('Escape');
+  await page.locator('#context-menu').waitFor({ state: 'hidden' });
+  // A fresh tap after closing the menu must still use the normal collapse action.
+  await touch('touchStart', tx, ty);
+  await touch('touchEnd');
+  assert.equal(await handle.getAttribute('aria-expanded'), 'true', 'A short touch still expands the group');
+  await touch('touchStart', tx, ty);
+  await touch('touchEnd');
+  assert.equal(await handle.getAttribute('aria-expanded'), 'false', 'A second short touch collapses it');
+  await touch('touchStart', tx, ty);
+  await touch('touchMove', tx + 12, ty);
+  await page.locator('[class*="dragOverlay"]').waitFor();
+  // Wait beyond Kobalte's 700ms long-press window to catch a timer competing with dragging.
+  await page.waitForTimeout(800);
+  assert.equal(await page.locator('#context-menu').count(), 0, 'Moving beyond 10px cancels the long-press');
+  assert.equal(await handle.getAttribute('aria-expanded'), 'false', 'Dragging does not expand the group');
+  await touch('touchCancel');
+  await page.locator('[class*="dragOverlay"]').waitFor({ state: 'hidden' });
+  const callsBeforeTouch = reorderCalls.length;
+  await touch('touchStart', tx, ty);
+  await touch('touchMove', tx + 12, ty);
+  await page.locator('[class*="dragOverlay"]').waitFor();
+  const touchDestination = await groups.last().boundingBox();
+  await touch('touchMove', touchDestination.x + 80, touchDestination.y + touchDestination.height - 2);
+  await page.screenshot({
+    path: new URL('../tmp/ui-review/sidebar-project-drag-mobile.png', import.meta.url).pathname,
+  });
+  await touch('touchEnd');
+  await page.waitForFunction(
+    (directory) =>
+      document.querySelector('[data-sidebar-projects] .project-group')?.dataset.projectDirectory ===
+      directory,
+    other.directory,
+  );
+  assert.equal(
+    reorderCalls.length,
+    callsBeforeTouch + 1,
+    'A cancelled touch can immediately be followed by one successful drag',
+  );
+  assert.equal(
+    await handle.getAttribute('aria-expanded'),
+    'false',
+    'The synthesized touch click does not toggle the dragged project',
+  );
+  assert.equal(
+    await page.locator('#context-menu').count(),
+    0,
+    'Dragging the title does not open a competing context menu',
+  );
+  await handle.press('Shift+F10');
+  await page.locator('[data-menu-action="move-up"]').click();
+  await page.waitForFunction(
+    (directory) =>
+      document.querySelector('[data-sidebar-projects] .project-group')?.dataset.projectDirectory ===
+      directory,
+    project.directory,
+  );
+  assert.equal(
+    reorderCalls.length,
+    callsBeforeTouch + 2,
+    'Keyboard menu reordering remains available in the narrow drawer',
+  );
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await page.getByRole('button', { name: '关闭项目侧栏', exact: true }).click();
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await cdp.detach();
+  await page.setViewportSize({ width: 1440, height: 960 });
   await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
   await page.locator('[data-board-project]').first().waitFor();
   assert.deepEqual(
@@ -880,7 +1187,7 @@ try {
   await checkProjectOrder();
   assert.deepEqual(errors, []);
   console.log(
-    'Compact borderless sidebar, consistent plus buttons, explicit nested Agent expansion, selection/reload/live updates, keyboard, long command-list visibility and mobile targets pass',
+    'Compact sidebar, nested Agent continuity, immediate mouse/touch project dragging, cancellation, busy gating, keyboard menus, native touch scrolling and edge scrolling pass',
   );
 } finally {
   await browser.close();

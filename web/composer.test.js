@@ -593,7 +593,10 @@ try {
     retryId,
   );
   currentModel = 'fixture/changed';
-  publish({ kind: 'preferences', model: currentModel });
+  await page.evaluate(async () => {
+    const { actions } = await import('/src/actions.ts');
+    await actions.refreshModels();
+  });
   await page.waitForFunction(
     async () => (await import('/src/store.ts')).ui.models?.current === 'fixture/changed',
   );

@@ -483,9 +483,14 @@ export class Projection {
     for (const { sessionId: owner, range } of this.ranges.values())
       if (owner === sessionId && range.branch_id === session?.selected_branch_id)
         range.message_ids.forEach((id, index) => ordered.set(id, range.start_depth + index));
-    const known = [...ordered.values()];
-    let depth = (known.length ? Math.max(...known) : -1) + 1;
-    for (const message of result.reverse()) if (!ordered.has(message.id)) ordered.set(message.id, depth++);
+    const path = result.reverse();
+    const anchor = path.findIndex((message) => ordered.has(message.id));
+    // A cached ancestor belongs before its paged child, not after the newest page.
+    // One known depth locates this entire continuous path, including live successors.
+    const start = anchor < 0 ? Math.max(-1, ...ordered.values()) + 1 : ordered.get(path[anchor].id)! - anchor;
+    path.forEach((message, index) => {
+      if (!ordered.has(message.id)) ordered.set(message.id, start + index);
+    });
     return [...ordered]
       .sort((a, b) => a[1] - b[1])
       .flatMap(([id]) => {

@@ -1,9 +1,10 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
 mod edit;
+mod storage_reads;
 use ash_core::{
     AppError, AshError, BranchId, Delivery, Input, Message, MessageId, MessageResult, ModelClient,
-    ModelEvent, ModelRequest, ModelStream, Part, PartBody, ProtocolError, SessionId, StopReason,
-    ToolProgress, Usage,
+    ModelEvent, ModelRequest, ModelStream, Part, PartBody, ProjectId, ProtocolError, SessionId,
+    StopReason, ToolProgress, Usage,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -617,8 +618,215 @@ async fn registering_a_project_requires_an_existing_directory_and_creates_nothin
 }
 
 #[tokio::test]
+async fn project_order_survives_restart_without_broadcasting_reorders() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let mut ids = Vec::new();
+    for name in ["z", "a", "m"] {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        ids.push(app.create_project(path, None).await.unwrap().id);
+    }
+    assert_eq!(
+        app.projects()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        ids
+    );
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Projects)
+        .await
+        .unwrap();
+    assert!(matches!(
+        observer.recv().await,
+        Some(Observed::Snapshot { .. })
+    ));
+    app.reorder_project(ids[2], Some(ids[0])).await.unwrap();
+    app.reorder_project(ids[0], None).await.unwrap();
+    app.reorder_project(ids[1], Some(ids[1])).await.unwrap();
+    assert!(observer.receiver.try_recv().is_err());
+    app.shutdown().await.unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    assert_eq!(
+        app.projects()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [ids[2], ids[1], ids[0]]
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_registration_and_archive_restore_preserve_existing_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let first = store.register_project("z".into(), None).await.unwrap();
+    let second = store.register_project("a".into(), None).await.unwrap();
+    let third = store.register_project("m".into(), None).await.unwrap();
+    store
+        .reorder_project(third.id, Some(first.id))
+        .await
+        .unwrap();
+    store.update_project(first.id, None, true).await.unwrap();
+    store
+        .update_project(first.id, Some("renamed".into()), false)
+        .await
+        .unwrap();
+    store.update_project(second.id, None, true).await.unwrap();
+    assert_eq!(
+        store.register_project("a".into(), None).await.unwrap().id,
+        second.id
+    );
+    store
+        .register_project("m".into(), Some("existing".into()))
+        .await
+        .unwrap();
+    let fourth = store.register_project("0".into(), None).await.unwrap();
+    assert_eq!(
+        store
+            .projects()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [third.id, first.id, second.id, fourth.id]
+    );
+    let positions = store
+        .call(|c| {
+            let mut statement = c
+                .prepare("SELECT sort_order FROM projects ORDER BY sort_order")
+                .unwrap();
+            let values = statement.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+            Ok(values.collect::<rusqlite::Result<Vec<_>>>().unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(positions, [0, 1, 2, 3]);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn archived_projects_keep_their_place_while_other_projects_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let first = store.register_project("first".into(), None).await.unwrap();
+    let archived = store
+        .register_project("archived".into(), None)
+        .await
+        .unwrap();
+    let last = store.register_project("last".into(), None).await.unwrap();
+    store.update_project(archived.id, None, true).await.unwrap();
+    store
+        .reorder_project(last.id, Some(first.id))
+        .await
+        .unwrap();
+    store
+        .update_project(archived.id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .projects()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [last.id, first.id, archived.id]
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_reordering_rejects_missing_and_archived_endpoints_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let first = store.register_project("first".into(), None).await.unwrap();
+    let second = store.register_project("second".into(), None).await.unwrap();
+    let archived = store
+        .register_project("archived".into(), None)
+        .await
+        .unwrap();
+    store.update_project(archived.id, None, true).await.unwrap();
+    assert!(matches!(
+        store
+            .reorder_project(first.id, Some(ProjectId::new()))
+            .await,
+        Err(AshError::App(AppError::NotFound))
+    ));
+    assert!(matches!(
+        store.reorder_project(ProjectId::new(), None).await,
+        Err(AshError::App(AppError::NotFound))
+    ));
+    assert!(matches!(
+        store.reorder_project(first.id, Some(archived.id)).await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    assert!(matches!(
+        store.reorder_project(archived.id, None).await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    assert!(matches!(
+        store.reorder_project(archived.id, Some(archived.id)).await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    assert_eq!(
+        store
+            .projects()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [first.id, second.id, archived.id]
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_model_changes_persist_without_project_broadcasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = Arc::new(
+        Models::from_config(
+            serde_json::from_value(serde_json::json!({
+                "providers": { "p": { "api_key": "test", "models": {
+                    "a": { "protocol": "openai", "context_window": 200000 },
+                    "b": { "protocol": "openai", "context_window": 200000 }
+                } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let config = AppConfig {
+        data_dir: dir.path().into(),
+        ..Default::default()
+    };
+    let app = App::open(config.clone(), models.clone()).await.unwrap();
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Projects)
+        .await
+        .unwrap();
+    observer.recv().await.unwrap();
+    app.set_default_model("p/b".into()).await.unwrap();
+    assert_eq!(app.models(None).await.unwrap().current, "p/b");
+    assert!(observer.receiver.try_recv().is_err());
+    app.shutdown().await.unwrap();
+    let app = App::open(config, models).await.unwrap();
+    assert_eq!(app.models(None).await.unwrap().current, "p/b");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn obsolete_and_unknown_schemas_are_rejected_without_modifying_the_database() {
-    for version in [6, 7, 8, 9, 10, 11, 12, 99] {
+    for version in [6, 7, 8, 9, 10, 11, 12, 18, 99] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ash.sqlite3");
         let database = rusqlite::Connection::open(&path).unwrap();
@@ -1448,8 +1656,8 @@ async fn schema_seventeen_is_rejected_without_rewriting_history() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("schema 17 was accepted"),
     };
-    assert!(error.contains("expected 18"), "{error}");
-    assert!(error.contains("migrate-schema18.py"), "{error}");
+    assert!(error.contains("expected 19"), "{error}");
+    assert!(error.contains("migrate-schema19.py"), "{error}");
     assert_eq!(
         database
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -2359,8 +2567,14 @@ async fn saving_models_updates_the_live_catalog_and_preserves_an_active_executio
         .unwrap()
         .active_message_id
         .unwrap();
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Projects)
+        .await
+        .unwrap();
+    observer.recv().await.unwrap();
     let config = serde_json::from_value(serde_json::json!({"providers":{"new":{"api_key":"test","models":{"model":{"protocol":"openai","name":"New model","context_window":32000}}}}})).unwrap();
     app.save_model_configuration(config).await.unwrap();
+    assert!(observer.receiver.try_recv().is_err());
     let catalog = app.models(None).await.unwrap();
     assert_eq!(catalog.current, "new/model");
     assert_eq!(catalog.choices.len(), 1);

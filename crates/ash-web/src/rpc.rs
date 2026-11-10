@@ -390,6 +390,7 @@ parameters! {
     ProjectParam {project_id:ProjectId}
     ProjectCreate {directory:std::path::PathBuf,name:Option<String>}
     ProjectRename {project_id:ProjectId,name:Option<String>}
+    ProjectReorder {project_id:ProjectId,before_project_id:Option<ProjectId>}
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
     ReadMessage {session_id:SessionId,message_id:MessageId}
@@ -472,6 +473,13 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                     .await
                     .map_err(business)?,
             ))
+        }
+        "project/reorder" => {
+            let p: ProjectReorder = parse(params)?;
+            app.reorder_project(p.project_id, p.before_project_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
         }
         "project/remove" => {
             let p: ProjectParam = parse(params)?;

@@ -13,7 +13,8 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def migrate(directory, write=False, *, source_version, target_version, apply_migration, rebuild=False):
+@contextlib.contextmanager
+def open_database(directory, write):
     directory = Path(directory).expanduser().resolve()
     database = directory / "ash.sqlite3"
     with contextlib.ExitStack() as stack:
@@ -28,6 +29,35 @@ def migrate(directory, write=False, *, source_version, target_version, apply_mig
         )
         stack.callback(connection.close)
         connection.execute("PRAGMA foreign_keys=ON")
+        yield database, connection
+
+
+def backup_database(connection, database, label):
+    backup = database.with_name(f"ash.sqlite3.before-{label}-{uuid.uuid4().hex}.bak")
+    backup.touch(mode=0o600, exist_ok=False)
+    with contextlib.closing(sqlite3.connect(backup)) as destination:
+        connection.backup(destination)
+    print(f"Backup: {backup}")
+    return backup
+
+
+@contextlib.contextmanager
+def checked_transaction(connection):
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        if connection.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("foreign key check failed")
+        if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("database integrity check failed")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def migrate(directory, write=False, *, source_version, target_version, apply_migration, rebuild=False):
+    with open_database(directory, write) as (database, connection):
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version == target_version:
             print(f"Already schema {target_version}.")
@@ -40,27 +70,12 @@ def migrate(directory, write=False, *, source_version, target_version, apply_mig
         )
         if not write:
             return None
-        backup = database.with_name(
-            f"ash.sqlite3.before-schema{target_version}-{uuid.uuid4().hex}.bak"
-        )
-        backup.touch(mode=0o600, exist_ok=False)
-        with contextlib.closing(sqlite3.connect(backup)) as destination:
-            connection.backup(destination)
-        print(f"Backup: {backup}")
+        backup = backup_database(connection, database, f"schema{target_version}")
         if rebuild:
             connection.execute("PRAGMA foreign_keys=OFF")
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with checked_transaction(connection):
             apply_migration(connection)
-            if connection.execute("PRAGMA foreign_key_check").fetchone():
-                raise ValueError("foreign key check failed")
-            if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise ValueError("database integrity check failed")
             connection.execute(f"PRAGMA user_version={target_version}")
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
         print("Migrated successfully.")
         return backup
 

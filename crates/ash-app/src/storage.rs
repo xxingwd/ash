@@ -17,7 +17,7 @@ pub(crate) enum InputPromotion {
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 const SCHEMA: &str = r#"
 BEGIN IMMEDIATE;
-CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT,archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1)));
+CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT,archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1)),sort_order INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE sessions(
  id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),
@@ -156,9 +156,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=18; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 18 {
-                        return Err(db(format!("unsupported schema version {version}; expected 18 (use scripts/migrate-schema18.py for schema 17; upgrade older schemas in order)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=19; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 19 {
+                        return Err(db(format!("unsupported schema version {version}; expected 19 (use scripts/migrate-schema19.py for schema 18; upgrade older schemas in order)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -218,7 +218,7 @@ impl Store {
         self.call(move |c| get_project(c, id)).await
     }
     pub async fn projects(&self) -> Result<Vec<Project>> {
-        self.call(|c| query(c, "SELECT * FROM projects ORDER BY directory", [], project))
+        self.call(|c| query(c, "SELECT * FROM projects ORDER BY sort_order", [], project))
             .await
     }
     pub async fn register_project(
@@ -228,7 +228,7 @@ impl Store {
     ) -> Result<Project> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
-            tx.execute("INSERT INTO projects(id,directory,name) VALUES(?1,?2,?3) ON CONFLICT(directory) DO UPDATE SET archived=0,name=coalesce(excluded.name,projects.name)", params![ProjectId::new().to_string(), directory.to_string_lossy(), name]).map_err(db)?;
+            tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects)) ON CONFLICT(directory) DO UPDATE SET archived=0,name=coalesce(excluded.name,projects.name)", params![ProjectId::new().to_string(), directory.to_string_lossy(), name]).map_err(db)?;
             let result = tx.query_row("SELECT * FROM projects WHERE directory=?1", [directory.to_string_lossy()], project).map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(result)
@@ -320,6 +320,50 @@ impl Store {
             .map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(deleted)
+        })
+        .await
+    }
+    pub async fn reorder_project(
+        &self,
+        id: ProjectId,
+        before_project_id: Option<ProjectId>,
+    ) -> Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let source = get_project(&tx, id)?;
+            if source.archived {
+                return Err(AppError::Conflict.into());
+            }
+            if let Some(anchor) = before_project_id {
+                if get_project(&tx, anchor)?.archived {
+                    return Err(AppError::Conflict.into());
+                }
+                if anchor == id {
+                    return Ok(());
+                }
+            }
+            let mut projects: Vec<ProjectId> = query(
+                &tx,
+                "SELECT id FROM projects WHERE id!=?1 ORDER BY sort_order",
+                [id.to_string()],
+                |row| self::id(row, "id"),
+            )?;
+            let position = match before_project_id {
+                Some(anchor) => projects
+                    .iter()
+                    .position(|project| *project == anchor)
+                    .ok_or(AppError::NotFound)?,
+                None => projects.len(),
+            };
+            projects.insert(position, id);
+            for (position, project) in projects.iter().enumerate() {
+                tx.execute(
+                    "UPDATE projects SET sort_order=?2 WHERE id=?1",
+                    params![project.to_string(), position as i64],
+                )
+                .map_err(db)?;
+            }
+            tx.commit().map_err(db)
         })
         .await
     }
@@ -670,13 +714,8 @@ impl Store {
         .await
     }
     pub async fn withdraw(&self, session: SessionId, id: MessageId) -> Result<Arc<Message>> {
-        self.call(move |c| {
-            if messages::message(c, id)?.session_id != session {
-                return Err(AppError::NotFound.into());
-            }
-            messages::withdraw(c, id, now()).map(Arc::new)
-        })
-        .await
+        self.call(move |c| messages::withdraw(c, session, id, now()).map(Arc::new))
+            .await
     }
     pub async fn fork(
         &self,

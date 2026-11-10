@@ -135,7 +135,7 @@ describe('RPC connection boundaries', () => {
     socket.receive({
       jsonrpc: '2.0',
       method: 'event',
-      params: { subscription_id: '1', event: { kind: 'preferences', model: 'model' } },
+      params: { subscription_id: '1', event: { kind: 'session_deleted', session_id: 'removed' } },
     });
     expect(seen).toEqual(['snapshot', 'change']);
     expect(await subscription).toBe('1');

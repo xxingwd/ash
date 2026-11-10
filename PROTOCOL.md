@@ -27,6 +27,7 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 | --- | --- |
 | initialize | `{protocol_version:10}` → `{protocol_version:10,instance_id}` |
 | project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
+| project/reorder | project_id、before_project_id（null 表示末尾）→ null；保存项目顺序，不广播 |
 | model/list、model/setDefault | 模型目录/默认模型，不返回凭据 |
 | session/create | session_id、project_id、model? → null |
 | session/read | session_id → Snapshot |
@@ -60,6 +61,16 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 | session/delete | session_id、expected_revision → null，取消并永久删除会话及子 Agent |
 | subscription/subscribe | scope、history_limit? → `{subscription_id}`；初始 snapshot notification 经同一观察流安装 |
 | subscription/unsubscribe | subscription_id → null，不取消执行 |
+
+项目列表与 projects 快照数组按持久的 `sort_order` 升序返回；新项目按首次添加顺序追加，
+同目录重新添加、重命名和移出列表不改变位置。`project/reorder` 在当前顺序上将一个未归档
+项目放到另一个未归档项目前，null 表示移至末尾，自身为锚点时无操作；不存在返回 NotFound，
+已归档返回 Conflict。保存成功后不发布排序事件；当前页面本地更新，其余客户端下次刷新或
+重连读取新顺序。多个移动按后端实际处理顺序依次生效，不上传整份过时项目列表。
+
+默认模型与模型配置同样不广播偏好事件。操作页面保存成功后显式读取 `model/list`；
+其他客户端在连接初始化或打开模型选择器时读取。服务器默认模型仍为共享持久配置，
+不将已有会话的模型改成本地偏好。
 
 send 结果只证明持久入队，模型尚可未运行。客户端发送前保存 MessageId、BranchId 和确切 Input；
 同身份同请求返回成功，不重复入队。改内容或原始 mode 冲突，主动再发相同正文需要新 ID。异分支请求也冲突。
@@ -194,7 +205,7 @@ reply_to、created_at 和最多 160 Unicode 字符的文本 preview，不加载 
 重连先校验协议和服务实例 instance_id，再重新建立仍在使用的 scopes；旧连接/注册/代次回调不能写入投影。
 重访使用 anchor 页验证阅读位置；断开处显示补齐入口，避免把不连续的历史当作连续历史。
 
-Change 为 project、preferences、session、session_deleted、branch、message_baseline、message_update、
+Change 为 project、session、session_deleted、branch、message_baseline、message_update、
 queue_changed、communication。message_baseline 携显式 range_id，仅用于新激活等基线边界；
 普通流式输出、确认、用量与执行完成使用 message_update，不反复发送整条 Message。
 只有已持有相应范围或当前活动基线的会话观察收到消息增量；项目观察只收概览。

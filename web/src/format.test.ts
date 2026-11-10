@@ -48,6 +48,15 @@ test('open streaming code fences preserve literal code and expose a toolbar moun
   assert.ok(html.includes('**literal**'));
   assert.ok(!html.includes('<strong>'));
 });
+test('marks Mermaid previews while keeping escaped source and normal code toolbars', () => {
+  const html = markdown('```MeRmAiD\nflowchart LR\nA["<script>"] --> B\n```\n\n```rust\nfn main() {}\n```');
+  assert.equal((html.match(/data-mermaid-preview/g) ?? []).length, 1);
+  assert.ok(html.includes('data-language="mermaid"'));
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('data-language="rust"'));
+  assert.equal((html.match(/data-code-actions/g) ?? []).length, 2);
+});
+
 test('preserves soft line breaks in streamed replies', () => {
   assert.match(markdown('first line\nsecond line'), /first line<br>second line/);
 });

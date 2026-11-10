@@ -3,7 +3,57 @@
 生产路径已统一到 Message/Part/Branch；不保留旧 Turn/Entry Store、DTO、客户端投影或双读双写。
 这是源码与数据库的同步替换，不表示远程发布或实际用户数据重置。
 
-## 存储派生状态清理：schema 18 / 协议 v10
+## 项目顺序：schema 19
+
+项目顺序现由服务端持久化，`projects.sort_order INTEGER` 只用于存储；公开 Project 结构不增加
+字段，`projects` 返回的有序数组是权威顺序。新目录首次登记追加到末尾，重复登记、重命名、归档
+及恢复不重置位置。重排将未归档项目移到另一个未归档项目前，空锚点表示末尾；事务中按现顺序
+重写连续整数。不存在的源或锚点报 NotFound，归档项报 Conflict，自身锚点在验证后无操作。
+重排不广播事件，发起页面立即调整本地顺序并保存，失败时恢复；其他已连接客户端在下次刷新或
+重连时获得新顺序。默认模型修改仍持久化，但不再广播 Preferences；操作页面保存成功后主动
+刷新模型列表，其他页面在连接初始化或打开模型选择器时按需读取。服务器默认模型仍为共享配置。
+
+正常启动不会自动迁移 schema 18。停止使用目标 data-dir 的全部 Ash 进程后，先预览再应用：
+
+```sh
+python3 scripts/migrate-schema19.py --data-dir /path/to/data-dir
+python3 scripts/migrate-schema19.py --data-dir /path/to/data-dir --apply
+```
+
+脚本仅接受 schema 18，更早版本按历史链升级；重复运行 schema 19 无操作。应用时取得 `ash.lock`，
+先创建权限 0600 的完整 SQLite 备份，再在单事务中增加排序列，按旧 `projects.rowid` 升序初始化
+连续整数（包括归档项目），并清除旧宿主在已撤回 Followup 上遗留的 `steer_by`，检查外键和完整性
+后提交，失败回滚。清理不依赖关联执行是否已结束；原始输入模式、投递状态、身份、回执与正文不变，
+只移除已无效的临时提升。旧 rowid 只能近似首次登记顺序，不能还原从未持久化的历史用户排序，
+且不代表旧版按目录名排序的显示顺序。旧应用结构冻结于 `scripts/fixtures/app-schema18.sql`；
+除该无效提升外，消息、会话、图片、配置和 provider 数据不变。
+
+需要回退迁移时停止全部使用该目录的进程，将脚本打印的 `ash.sqlite3.before-schema19-*.bak`
+复制到独立恢复目录并命名为 `ash.sqlite3`，保留 0600 权限和必要配置，使用 schema 18 的匹配版本
+显式指定该目录启动。不要覆盖使用中的数据库，不复制 `-wal` / `-shm`；备份后的新写入不合并回旧库。
+
+### 已是 schema 19：修复撤回输入的旧提升
+
+如果此前已升级至 schema 19，重新执行迁移不会清理旧提升。停止使用目标 data-dir 的全部 Ash
+进程后，使用显式离线修复（包括从旧记录复制出的副本）：
+
+```sh
+python3 scripts/repair-withdrawn-promotions.py --data-dir /path/to/data-dir
+python3 scripts/repair-withdrawn-promotions.py --data-dir /path/to/data-dir --apply
+```
+
+脚本仅支持 schema 19，预览打印待修复数量。`--apply` 取得 `ash.lock`，有匹配记录时先创建权限
+0600 的 `ash.sqlite3.before-withdrawn-promotions-repair-*.bak`，再于单事务清空已撤回 Followup 的
+`steer_by`，检查外键和完整性后提交；失败全部回滚。没有匹配记录时不创建备份、不修改数据库，
+重复运行无操作。排队、已认领、已消费输入与显式 Steer/Inject 不变，不更改 schema 或 provider
+continuation，也不授权执行。正常启动与读取不自动修复旧记录。
+
+需要回退修复时，同样停止全部进程，将本次 `before-withdrawn-promotions-repair` 备份复制到
+独立恢复目录并命名为 `ash.sqlite3`，保留 0600 权限和必要配置，用 schema 19 匹配版本显式
+指定该目录启动；不要覆盖使用中的数据库或复制 `-wal` / `-shm`，备份后新写入不会合并。
+本轮没有迁移或修复真实用户目录，也未切换运行服务。
+
+## 历史：存储派生状态清理：schema 18 / 协议 v10
 
 本次只升级数据库结构，不改变公开消息、通信分页或 Web 协议。停止使用目标 data-dir 的全部
 Ash 进程，先预览，再显式应用：
@@ -123,7 +173,7 @@ MCP 图片及结构化结果进入现有工具内容链路；音频及不支持�
 
 ## 数据边界
 
-当前 SQLite schema 为 18。正常启动仅支持新建库或同版本库；旧版本（包括 schema 17）和未知版本
+当前 SQLite schema 为 19。正常启动仅支持新建库或同版本库；旧版本（包括 schema 18）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
 编辑已消费输入的保留前缀与 `preserved` 终态只改变运行时物化和公开结果，不需要 schema 迁移，
@@ -135,9 +185,9 @@ schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes`
 预览，再加 `--apply` 显式执行。脚本取得目录锁并创建完整 SQLite 备份，再在事务中迁移；
 退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
 `scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
-2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见 todo14.md；
-这是历史操作，不表示已升级到当前 schema 18。本轮没有迁移用户目录或重启服务；部署新版前仍须依次执行
-15 → 16 → 17 → 18，并同步更新 v10 前后端。
+2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见该次迁移的历史提交；
+这是历史操作，不表示已升级到当前 schema 19。本轮没有迁移用户目录或重启服务；部署新版前仍须依次执行
+15 → 16 → 17 → 18 → 19，并同步更新匹配的前后端。
 
 schema 6 为会话增加 `updated_at`。当前规则：创建或复制时初始化，仅新的 Followup / Steer
 入队时与消息同事务更新，不区分输入来源，取现有时间与入队时间的最大值，不因时钟回拨而倒退。
@@ -212,7 +262,7 @@ python3 scripts/migrate-schema13.py --data-dir ~/.ash --apply
 Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_payload 中保存的真实 changes；
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
-旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 18 / v10，前后端同步更新。
+旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 19，并同步更新匹配的前后端。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 
@@ -244,7 +294,7 @@ session/toolResult 保持输出入口。前后端需要一起更新。工具名�
 
 2026-11-02 经用户授权，真实 `~/.ash` 已完成 11 → 12；迁移前生成 0600 SQLite 完整备份。
 335 个会话、3,187 条消息、66,233 个 Part 及全部关联表与备份的还原摘要一致，
-完整性与外键检查通过；16 条待处理输入保留，后端保持关闭。具体备份路径见 todo12.md 文末。
+完整性与外键检查通过；16 条待处理输入保留，后端保持关闭。具体备份路径见该次迁移的历史提交。
 
 ## 历史：schema 11 与协议 v4
 

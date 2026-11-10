@@ -938,9 +938,7 @@ try {
   assert.equal(
     await page.evaluate(async () => {
       const { readingFor } = await import('/src/pane-state.ts');
-      return readingFor('primary', 'scroll-project/scroll-session')
-        .messages.get('row-63')
-        .processSegments.get('').following;
+      return readingFor('primary', 'scroll-project/scroll-session').messages.get('row-63').process.following;
     }),
     true,
     'Returning to the live tail resumes process following before the drag',

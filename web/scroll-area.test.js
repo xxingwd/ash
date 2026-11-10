@@ -41,17 +41,20 @@ async function mount(page) {
       document.getElementById('app'),
     );
     window.fixtureWheels = [];
-    document.addEventListener('wheel', (event) => {
-      window.fixtureWheels.push({
-        trusted: event.isTrusted,
-        canceled: event.defaultPrevented,
-        target: event.target.closest('.scroll-thumb')
-          ? 'thumb'
-          : event.target.closest('.scroll-track')
-            ? 'track'
-            : 'content',
-      });
-    });
+    document.addEventListener(
+      'wheel',
+      (event) => {
+        window.fixtureWheels.push({
+          event,
+          target: event.target.closest('.scroll-thumb')
+            ? 'thumb'
+            : event.target.closest('.scroll-track')
+              ? 'track'
+              : 'content',
+        });
+      },
+      { capture: true, passive: true },
+    );
   });
   await frames(page);
 }
@@ -106,12 +109,159 @@ async function checkFractionalWheel(page, target, delta) {
     true,
     'User scrolling shows the scrollbar',
   );
-  const events = await page.evaluate(() => window.fixtureWheels);
+  const events = await page.evaluate(() =>
+    window.fixtureWheels.map(({ event, target }) => ({
+      trusted: event.isTrusted,
+      canceled: event.defaultPrevented,
+      target,
+    })),
+  );
   assert.equal(events.length, 10);
   assert.ok(
     events.every((event) => event.trusted && !event.canceled && event.target === target),
     `${target} receives trusted native wheel input without cancellation`,
   );
+}
+
+async function mountNested(page) {
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5173'}/scroll-area-fixture`);
+  await page.evaluate(async () => {
+    const { render } = await import('/node_modules/.vite/deps/solid-js_web.js');
+    const { ScrollArea } = await import('/src/components/scroll-area.tsx');
+    await import('/src/styles.css');
+    const style = document.createElement('style');
+    // No fixture overflow rule: every viewport must use ScrollArea's native default.
+    style.textContent = `
+      #app { width: min(500px, calc(100vw - 40px)); height: 360px; margin: 20px; }
+      #app > .scroll-area { height: 100%; }
+      #nested-inner { height: 120px; }
+      #nested-short { height: 40px; }
+    `;
+    document.head.append(style);
+    const content = (height) => {
+      const node = document.createElement('div');
+      node.style.height = `${height}px`;
+      node.textContent = 'Nested native scroll content';
+      return node;
+    };
+    window.nestedWheelState = { parent: 0, events: [] };
+    document.addEventListener('wheel', (event) => window.nestedWheelState.events.push(event), {
+      capture: true,
+      passive: true,
+    });
+    render(
+      () =>
+        ScrollArea({
+          id: 'nested-outer',
+          onWheel: () => window.nestedWheelState.parent++,
+          get children() {
+            return [
+              content(200),
+              ScrollArea({ id: 'nested-inner', children: content(600) }),
+              content(120),
+              ScrollArea({ id: 'nested-short', children: content(20) }),
+              content(500),
+            ];
+          },
+        }),
+      document.getElementById('app'),
+    );
+  });
+  await frames(page);
+}
+
+async function checkNestedWheel(page, { target, direction, edge, outerMoves }) {
+  await page.evaluate(
+    async ({ target, edge }) => {
+      const { assignScroll } = await import('/src/reading.ts');
+      const outer = document.getElementById('nested-outer');
+      const inner = document.getElementById(target);
+      assignScroll(outer, target === 'nested-short' ? 360 : 100);
+      assignScroll(inner, edge === 'top' ? 0 : edge === 'bottom' ? inner.scrollHeight : 200);
+      window.nestedWheelState = { parent: 0, events: [] };
+    },
+    { target, edge },
+  );
+  await frames(page);
+  const before = await page.evaluate((target) => {
+    const inner = document.getElementById(target);
+    return { outer: document.getElementById('nested-outer').scrollTop, inner: inner.scrollTop };
+  }, target);
+  const viewport = page.locator(`#${target}`);
+  const box = await viewport.boundingBox();
+  // Each wheel call starts a new native gesture at the already-established boundary;
+  // mid-gesture latching and leftover deltas are intentionally browser-owned.
+  await page.mouse.move(box.x + 40, box.y + box.height / 2);
+  await page.mouse.wheel(0, direction * 60);
+  await page.waitForFunction(
+    ({ target, before, direction, outerMoves }) => {
+      const node = document.getElementById(outerMoves ? 'nested-outer' : target);
+      return (node.scrollTop - (outerMoves ? before.outer : before.inner)) * direction > 20;
+    },
+    { target, before, direction, outerMoves },
+    { timeout: 3000 },
+  );
+  await frames(page);
+  const after = await page.evaluate(
+    (target) => ({
+      outer: document.getElementById('nested-outer').scrollTop,
+      inner: document.getElementById(target).scrollTop,
+      parentWheels: window.nestedWheelState.parent,
+      parentActive: document.getElementById('nested-outer').parentElement.classList.contains('scroll-active'),
+      innerActive: document.getElementById(target).parentElement.classList.contains('scroll-active'),
+      events: window.nestedWheelState.events.map((event) => ({
+        trusted: event.isTrusted,
+        canceled: event.defaultPrevented,
+      })),
+    }),
+    target,
+  );
+  const label = `${target}, ${edge ?? 'middle'}, ${direction < 0 ? 'up' : 'down'}`;
+  assert.equal(
+    outerMoves ? after.inner : after.outer,
+    outerMoves ? before.inner : before.outer,
+    `${label}: only the scrollport with room moves`,
+  );
+  assert.equal(
+    after.parentWheels,
+    outerMoves ? 1 : 0,
+    `${label}: parent reading intent receives wheel only at the inner boundary`,
+  );
+  assert.equal(after.parentActive, outerMoves, `${label}: only outer scrolling wakes the parent thumb`);
+  if (!outerMoves) assert.equal(after.innerActive, true, `${label}: inner scrolling wakes its own thumb`);
+  assert.deepEqual(
+    after.events,
+    [{ trusted: true, canceled: false }],
+    `${label}: native wheel input is never canceled`,
+  );
+}
+
+async function checkNested(page) {
+  await mountNested(page);
+  assert.deepEqual(
+    await page.evaluate(() =>
+      ['nested-outer', 'nested-inner', 'nested-short'].map((id) => {
+        const node = document.getElementById(id);
+        return [getComputedStyle(node).overflowY, node.scrollHeight > node.clientHeight];
+      }),
+    ),
+    [
+      ['auto', true],
+      ['auto', true],
+      ['auto', false],
+    ],
+    'Real nested ScrollAreas share native overflow defaults, including short content',
+  );
+  for (const direction of [-1, 1]) {
+    await checkNestedWheel(page, { target: 'nested-inner', direction, outerMoves: false });
+    await checkNestedWheel(page, {
+      target: 'nested-inner',
+      direction,
+      edge: direction < 0 ? 'top' : 'bottom',
+      outerMoves: true,
+    });
+    await checkNestedWheel(page, { target: 'nested-short', direction, outerMoves: true });
+  }
 }
 
 try {
@@ -237,13 +387,17 @@ try {
         'Short content has no overlay-induced overflow despite padding and flex gap',
       );
       assert.equal(await page.locator('.scroll-track').isHidden(), true);
+      for (const width of [900, 375]) {
+        await page.setViewportSize({ width, height: 812 });
+        await checkNested(page);
+      }
       assert.deepEqual(errors, []);
     } finally {
       await page.close();
     }
   }
   console.log(
-    'ScrollArea native fractional wheel, padded overlay geometry, resize, mouse/touch drag and short content pass in light/dark',
+    'ScrollArea native fractional wheel, geometry, drag, short content and nested boundary chaining pass in light/dark',
   );
 } finally {
   await browser.close();

@@ -162,23 +162,19 @@ impl Tool for AgentTool {
     }
     fn description(&self) -> &str {
         match self.kind {
-        ToolKind::Spawn => "Create a persistent direct child with its first task. Returns immediately. The host forwards the child's final output automatically; use send_message for progress and questions. Only roots can spawn.",
-        ToolKind::Send => "Deliver a durable injected message to your parent or direct child. An idle recipient stays idle; a running recipient receives it before its next model request. Messages arriving during a final response wait for the next turn. Does not wait or interrupt.",
-        ToolKind::Followup => "Queue an independent task for a direct child. Starts an idle child; a busy child begins it after its current execution ends. Does not interrupt current work.",
-        ToolKind::Wait => "Wait for child state or incoming input, without cancelling children. Returns metadata; incoming reports follow through the inbox. Omit agent_ids to wait for current working children. After a partial result, wait only for remaining targets. timeout is seconds, default 30, maximum 300.",
+        ToolKind::Spawn => "Create a persistent direct child with its first task. Returns immediately. The host forwards the child's final output automatically. Only roots can spawn.",
+        ToolKind::Send => "Deliver a durable injected message to your parent or direct child. Use for progress, questions and coordination; do not duplicate the automatically forwarded final report. An idle recipient stays idle; a running recipient receives it before its next model request. Messages arriving during a final response wait for the next turn. Does not wait or interrupt.",
+        ToolKind::Followup => "Queue an independent task for a direct child. Starts an idle child; a busy child begins it after its current execution ends. Does not interrupt current work. Do not use merely to collect a result; final reports are forwarded automatically.",
+        ToolKind::Wait => "Wait until incoming input is available, any target is idle, paused or deleted, or the timeout expires. Returns only the reason and target states; report content arrives separately through the inbox before the next model request. Already-ready targets return immediately; after a partial result, wait only for remaining running or queued targets, or omit agent_ids to reselect working children. No targets returns immediately. Waiting never cancels children.",
         ToolKind::List => "Read current state of yourself, your parent and direct children. Does not start or consume work.",
         ToolKind::Interrupt => "Stop a direct child and wait for its active execution to end. Preserves queued input and history; use followup_task to restart deliberately.",
     }
     }
     fn instructions(&self) -> Option<&str> {
         matches!(self.kind, ToolKind::Wait).then_some(
-            "Collaboration inputs arrive before model requests, separately from tool results. Final responses close the turn; unread reports remain in the inbox. Query list_agents for current state. \
-             When spawn_agent is available, spawn independent tasks, continue useful work, then \
-             wait_agent for results. After a partial result, wait only for the remaining working \
-             children. Do not repeatedly follow up merely to collect a result. The host forwards \
-             each child execution's final output automatically; use send_message for progress or \
-             questions, and avoid sending the complete final report twice. If you finish before \
-             a child, its report waits for your next task or explicit Resume.",
+            "When spawn_agent is available, delegate independent work and continue useful work while children run; wait when their results are needed. \
+             Child final reports are forwarded automatically. Final responses close the turn; \
+             reports arriving afterward remain queued until a new task or explicit Resume.",
         )
     }
     fn timeout(&self) -> ToolTimeout {
@@ -449,6 +445,35 @@ mod tests {
         assert!(
             args::<SendArgs>(json!({"session_id":SessionId::new(), "message":"task"})).is_err()
         );
+    }
+
+    #[test]
+    fn wait_schema_documents_target_selection_and_timeout() {
+        let schema = schema::<crate::waiting::WaitArgs>();
+        insta::assert_json_snapshot!(schema["properties"], @r#"
+        {
+          "agent_ids": {
+            "description": "Direct child IDs to wait for (at most 200 distinct IDs). Omit to select children currently running or with pending startable input; the selection is fixed for this call.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "timeout": {
+            "description": "Timeout in seconds. Defaults to 30; allowed range is 1–300.",
+            "format": "uint64",
+            "maximum": 300,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+        "#);
     }
 
     #[test]

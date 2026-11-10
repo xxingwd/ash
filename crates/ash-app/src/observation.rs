@@ -297,9 +297,7 @@ impl Watcher {
             .filter_map(|(id, (scope, observed_root, _))| {
                 let related = observed_root.is_some() && *observed_root == root;
                 let matches = match scope {
-                    Scope::Projects => {
-                        matches!(change, Change::Project { .. } | Change::Preferences { .. })
-                    }
+                    Scope::Projects => matches!(change, Change::Project { .. }),
                     Scope::Project { project_id } => {
                         Some(*project_id) == project
                             && matches!(

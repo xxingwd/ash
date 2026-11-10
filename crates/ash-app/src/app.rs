@@ -128,6 +128,19 @@ impl App {
         })
         .await
     }
+    /// Move an active project before another active project, or to the end.
+    pub async fn reorder_project(
+        &self,
+        id: ProjectId,
+        before_project_id: Option<ProjectId>,
+    ) -> Result<()> {
+        self.call(false, 0, |reply| Command::ReorderProject {
+            id,
+            before_project_id,
+            reply,
+        })
+        .await
+    }
     pub async fn sessions(
         &self,
         project_id: Option<ProjectId>,
