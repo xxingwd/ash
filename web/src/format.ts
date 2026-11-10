@@ -92,7 +92,8 @@ const parser = new Marked({
     },
     code({ text, lang }) {
       const language = lang?.trim().split(/\s/)[0] || 'text';
-      return `<div class="code-card"><div class="code-heading"><span>${escapeHtml(language)}</span><span class="code-actions" data-code-actions></span></div><pre class="code-block" tabindex="0" aria-label="${escapeHtml(language)} 代码"><code data-language="${escapeHtml(language)}">${escapeHtml(text)}</code></pre></div>`;
+      const preview = language.toLowerCase() === 'mermaid' ? '<div data-mermaid-preview></div>' : '';
+      return `<div class="code-card"><div class="code-heading"><span>${escapeHtml(language)}</span><span class="code-actions" data-code-actions></span></div><pre class="code-block" tabindex="0" aria-label="${escapeHtml(language)} 代码"><code data-language="${escapeHtml(preview ? 'mermaid' : language)}">${escapeHtml(text)}</code></pre>${preview}</div>`;
     },
     table(token) {
       const header = token.header.map((cell) => this.tablecell(cell)).join('');

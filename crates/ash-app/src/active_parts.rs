@@ -73,7 +73,7 @@ impl ActiveParts {
             .parts
             .iter()
             .filter(|part| !ids.contains(&part.id))
-            .filter(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+            .filter(|part| !part.body.is_internal())
             .map(|part| part.id)
             .collect::<Vec<_>>();
         if observed && !removed.is_empty() {
@@ -305,7 +305,7 @@ impl ActiveParts {
             let part_ids = self
                 .parts
                 .iter()
-                .filter(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                .filter(|part| !part.body.is_internal())
                 .map(|part| part.id)
                 .collect::<Vec<_>>();
             if !part_ids.is_empty() {

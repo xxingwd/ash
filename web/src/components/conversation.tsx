@@ -31,7 +31,7 @@ import { MessageList, type MessageListControls } from './message-list';
 import { AshLogo } from './brand';
 import { PartStep, Step } from './step';
 import { UserMessageBody } from './input-detail';
-import { partitionParts, partIsActive } from '../message-parts';
+import { hasProcessContent, partitionParts, partIsActive } from '../message-parts';
 import { processGaps } from '../process-ranges';
 import { assignScroll, bindTailPause, placedScroll, preserveSelection, revealExpansion } from '../reading';
 import { createClock } from '../clock';
@@ -528,7 +528,7 @@ function CopyStep(props: { text: string | (() => Promise<string>) }) {
     </Show>
   );
 }
-const nestedScroll = 'pre:not(.tool-scroll pre), .table-scroll, .tool-scroll';
+const nestedScroll = '.input-body, pre:not(.tool-scroll pre), .table-scroll, .tool-scroll';
 function resultLabel(result?: MessageResult): string {
   switch (result?.kind) {
     case 'failed':
@@ -610,7 +610,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
   const groups = createMemo(() =>
     partitionParts(props.message.parts, props.message.overview.outside, props.reads),
   );
-  const canToggle = () => props.message.overview.process_count > 0;
+  const canToggle = createMemo(() => hasProcessContent(props.message, props.reads));
   const reading = pane.reading();
   const remembered = reading.messages.get(props.message.id);
   const messageReading: MessageReading = remembered ?? {
@@ -627,6 +627,8 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
     reading.messages.set(props.message.id, messageReading);
   });
   const scrollKey = (element: HTMLElement) => {
+    if (element.classList.contains('input-body'))
+      return `input:${element.closest<HTMLElement>('[data-input]')?.dataset.input ?? props.message.id}`;
     const part = element.closest<HTMLElement>('[data-part]');
     if (!part) return;
     const section = element.closest<HTMLElement>('.tool-section');
@@ -658,7 +660,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
         const key = scrollKey(element);
         const saved = key ? messageReading.scrolls.get(key) : undefined;
         if (saved) {
-          if (element.classList.contains('tool-scroll')) assignScroll(element, saved.top);
+          if (element.classList.contains('scroll-viewport')) assignScroll(element, saved.top);
           else element.scrollTop = saved.top;
           element.scrollLeft = saved.left;
         }
@@ -724,6 +726,7 @@ function MessageRow(props: { message: Message; reads: ReturnType<typeof readGrou
               streaming={running()}
               reads={props.reads}
               open={open()}
+              collapsible={canToggle()}
               reading={messageReading}
               groups={groups()}
             />
@@ -862,6 +865,7 @@ function Transcript(props: {
   streaming: boolean;
   reads: ReturnType<typeof readGroups>;
   open: boolean;
+  collapsible: boolean;
   reading: MessageReading;
   groups: ReturnType<typeof partitionParts>;
 }) {
@@ -871,6 +875,8 @@ function Transcript(props: {
   createEffect(() => {
     const session = sessionIdOf(pane.target());
     if (!session) return;
+    // Keep the requested range even if its loaded parts are all invisible: temporary
+    // parts can gain text later, and releasing them would discard the empty-content evidence.
     if (props.open) demand.process(session, props.message.id);
     else demand.use(session, []);
   });
@@ -917,8 +923,7 @@ function Transcript(props: {
     }
   };
   const restorePosition = (): ProcessPosition => {
-    const id = props.reading.activeProcessSegment;
-    const reading = id === undefined ? undefined : props.reading.processSegments?.get(id);
+    const reading = props.reading.processInteracted ? props.reading.process : undefined;
     return reading?.anchor && !reading.following
       ? { kind: 'anchor', cursor: reading.anchor }
       : { kind: 'latest' };
@@ -960,7 +965,7 @@ function Transcript(props: {
   const earlier = () => {
     const cursor = before();
     if (cursor) {
-      processHosts.get('')?.pause();
+      processHost?.pause();
       void load({ kind: 'before', cursor });
     }
   };
@@ -1030,14 +1035,12 @@ function Transcript(props: {
     },
   );
   const content = createMemo(() => new Map(parts().map((part) => [part.id, part.content])));
-  const processHosts = new Map<string, ProcessHost>();
+  let processHost: ProcessHost | undefined;
   let previousPages: ReturnType<typeof pages> = [];
   let host!: HTMLDivElement;
   onCleanup(() => {
-    for (const item of processHosts.values()) {
-      item.save();
-      item.dispose();
-    }
+    processHost?.save();
+    processHost?.dispose();
   });
   // A steer stays inside this process window and folds with it. Hiding it on collapse
   // is acceptable; a second window would split the turn around the user message.
@@ -1047,7 +1050,7 @@ function Transcript(props: {
       const receipts = [...props.message.overview.user_receipts].sort((a, b) => a.position - b.position);
       const receiptIds = new Set(receipts.map((receipt) => receipt.part_id));
       const gapContent = new Map(gapControls().map((gap) => [gap.id, gap.content]));
-      const collapsible = props.message.overview.process_count > 0;
+      const collapsible = props.collapsible;
       const showProcess = props.open && collapsible;
       const timeline = [
         ...(showProcess
@@ -1073,13 +1076,13 @@ function Transcript(props: {
         currentPages.some((page, index) => page !== previousPages[index]);
       previousPages = currentPages;
       const ordered: Node[] = [];
-      const used = new Set<string>();
-      if (showProcess || timeline.some((entry) => entry.nodes.length)) {
-        let item = processHosts.get('');
+      const needsProcessHost = showProcess || timeline.some((entry) => entry.nodes.length);
+      if (needsProcessHost) {
+        let item = processHost;
         if (!item) {
           let current: ProcessHost;
           current = createProcessHost(
-            props.reading.processSegments?.get(''),
+            props.reading.process,
             (position) => {
               const element = current.element;
               const rect = element.getBoundingClientRect();
@@ -1088,7 +1091,7 @@ function Transcript(props: {
                   entry.getBoundingClientRect().top < rect.bottom &&
                   entry.getBoundingClientRect().bottom > rect.top,
               );
-              const previous = props.reading.processSegments?.get('');
+              const previous = props.reading.process;
               const reading = {
                 ...previous,
                 ...position,
@@ -1104,19 +1107,18 @@ function Transcript(props: {
                     }
                   : {}),
               };
-              (props.reading.processSegments ??= new Map()).set('', reading);
+              props.reading.process = reading;
             },
             () => {
-              props.reading.activeProcessSegment = '';
+              props.reading.processInteracted = true;
             },
             () => {
               if (before() && loading().state[0]().kind === 'ready') earlier();
             },
           );
           item = current;
-          processHosts.set('', item);
+          processHost = item;
         }
-        used.add('');
         // Connect a new host before moving focused steps so place() can preserve their state.
         if (!item.root.isConnected) host.append(item.root);
         const opening = showProcess && !item.opened();
@@ -1133,7 +1135,7 @@ function Transcript(props: {
           ...(showProcess ? stepElements(paging) : []),
           ...timeline.flatMap((entry) => entry.nodes),
         ]);
-        const saved = props.reading.processSegments?.get('');
+        const saved = props.reading.process;
         if (showProcess && !item.following()) {
           const retained =
             (opening || pageChanged) &&
@@ -1164,16 +1166,14 @@ function Transcript(props: {
           .sort((a, b) => a.position - b.position)
           .flatMap((entry) => entry.nodes),
       );
-      // Save disappearing hosts before placement detaches their measurable scrollports.
-      for (const [key, item] of processHosts) if (!used.has(key)) item.save();
+      // Save the disappearing host before placement detaches its measurable scrollport.
+      if (!needsProcessHost) processHost?.save();
       place(host, ordered);
-      for (const [key, item] of processHosts) {
-        if (!used.has(key)) {
-          item.dispose();
-          processHosts.delete(key);
-        }
+      if (!needsProcessHost) {
+        processHost?.dispose();
+        processHost = undefined;
       }
-      if (used.size && pages().length) for (const item of processHosts.values()) item.settle();
+      if (needsProcessHost && pages().length) processHost?.settle();
     }),
   );
   return <div class="transcript" ref={host} />;
@@ -1357,14 +1357,7 @@ function createProcessHost(
     if (!placed) return;
     anchor = undefined;
   };
-  const onWheel = (event: WheelEvent) => {
-    const upward = event.deltaY < 0;
-    const atTop = element.scrollTop <= 0;
-    const atBottom = element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
-    if (following && ((upward && !atTop) || (!upward && !atBottom))) event.stopPropagation();
-  };
   element.addEventListener('scroll', onScroll);
-  element.addEventListener('wheel', onWheel, { passive: true });
   return {
     root,
     element,
@@ -1411,7 +1404,6 @@ function createProcessHost(
       pendingSizes.clear();
       cancelAnimationFrame(frame);
       element.removeEventListener('scroll', onScroll);
-      element.removeEventListener('wheel', onWheel);
       releasePause();
       disposeScroll();
       root.remove();

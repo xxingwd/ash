@@ -60,6 +60,10 @@ describe('sidebar preferences', () => {
     expect(agentExpanded('project', 'agent')).toBe(false);
   });
 
+  it('initially displays six sessions', () => {
+    expect(createSessionLimit().limit()).toBe(6);
+  });
+
   it('resets temporary ranges independently and does not restore old stored limits', () => {
     values.set('ash.sidebar.limit.%2Fworkspace%2Fapp', '10028');
     const recent = createSessionLimit(),

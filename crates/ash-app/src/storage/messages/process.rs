@@ -25,7 +25,7 @@ pub(in crate::storage) fn process_page(
         return Err(AppError::Forbidden.into());
     }
     let confirmed = c.query_row(
-        "SELECT id,position FROM message_parts WHERE message_id=?1 AND kind!='context_baseline' ORDER BY position DESC LIMIT 1",
+        "SELECT id,position FROM message_parts WHERE message_id=?1 AND kind NOT IN ('context_baseline','response_end','continuation_reset') ORDER BY position DESC LIMIT 1",
         [message.to_string()],
         |row| Ok((id::<PartId>(row, "id")?, natural(row, "position")?)),
     ).optional().map_err(db)?;
@@ -59,7 +59,7 @@ pub(in crate::storage) fn process_page(
     let boundary = cursor_position.unwrap_or(i64::MAX as u64);
     let sql = format!(
         "SELECT id,position,length(CAST(payload AS BLOB))+160 AS bytes FROM message_parts
-         WHERE message_id=?1 AND kind!='context_baseline' AND position {comparison} ?2
+         WHERE message_id=?1 AND kind NOT IN ('context_baseline','response_end','continuation_reset') AND position {comparison} ?2
          ORDER BY position {direction} LIMIT ?3"
     );
     let mut candidates = query(
@@ -121,8 +121,8 @@ pub(in crate::storage) fn process_page(
 
     let (first, last) = c.query_row(
         "SELECT
-          (SELECT position FROM message_parts WHERE message_id=?1 AND kind!='context_baseline' ORDER BY position LIMIT 1),
-          (SELECT position FROM message_parts WHERE message_id=?1 AND kind!='context_baseline' ORDER BY position DESC LIMIT 1)",
+          (SELECT position FROM message_parts WHERE message_id=?1 AND kind NOT IN ('context_baseline','response_end','continuation_reset') ORDER BY position LIMIT 1),
+          (SELECT position FROM message_parts WHERE message_id=?1 AND kind NOT IN ('context_baseline','response_end','continuation_reset') ORDER BY position DESC LIMIT 1)",
         [message.to_string()],
         |row| Ok((row.get::<_, Option<i64>>(0)?.map(|value| value as u64), row.get::<_, Option<i64>>(1)?.map(|value| value as u64))),
     ).map_err(db)?;
@@ -164,7 +164,7 @@ pub(in crate::storage) fn process_page(
     let ids = encode(&candidates.iter().map(|part| part.id).collect::<Vec<_>>())?;
     let parts = query(
         c,
-        "SELECT id,position,payload FROM message_parts WHERE message_id=?1
+        "SELECT id,position,kind,payload FROM message_parts WHERE message_id=?1
          AND id IN (SELECT value FROM json_each(?2)) ORDER BY position",
         params![message.to_string(), ids],
         |row| {
@@ -172,7 +172,7 @@ pub(in crate::storage) fn process_page(
                 id: id(row, "id")?,
                 position: natural(row, "position")?,
                 durability: PartDurability::Confirmed,
-                body: decode(row.get("payload")?)?,
+                body: public_content_row(row)?,
             })
         },
     )?;
@@ -186,7 +186,7 @@ fn part_position(
     public: bool,
 ) -> Result<Option<u64>> {
     c.query_row(
-        "SELECT position FROM message_parts WHERE message_id=?1 AND id=?2 AND (?3=0 OR kind!='context_baseline')",
+        "SELECT position FROM message_parts WHERE message_id=?1 AND id=?2 AND (?3=0 OR kind NOT IN ('context_baseline','response_end','continuation_reset'))",
         params![message.to_string(), part.to_string(), public],
         |row| natural(row, "position"),
     ).optional().map_err(db)

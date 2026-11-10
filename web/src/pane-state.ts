@@ -10,10 +10,9 @@ export const historyBatchSize = 5;
 export type ProcessReading = { top: number; following: boolean; anchor?: ProcessCursor; offset?: number };
 export type MessageReading = {
   disclosure?: { running: boolean; open: boolean };
-  /** The turn uses one process window; '' is its reading key. */
-  processSegments?: Map<string, ProcessReading>;
-  /** Selected only by reader activity, never by saving or disposing hosts. */
-  activeProcessSegment?: string;
+  process?: ProcessReading;
+  /** Set only by reader activity, never by saving or disposing the process host. */
+  processInteracted?: boolean;
   scrolls: Map<string, { top: number; left: number }>;
 };
 

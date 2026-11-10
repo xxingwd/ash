@@ -10,7 +10,9 @@ use tokio::time::{Duration, Instant};
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WaitArgs {
+    /// Direct child IDs to wait for (at most 200 distinct IDs). Omit to select children currently running or with pending startable input; the selection is fixed for this call.
     pub agent_ids: Option<Vec<SessionId>>,
+    /// Timeout in seconds. Defaults to 30; allowed range is 1–300.
     #[schemars(range(min = 1, max = 300))]
     pub timeout: Option<u64>,
 }

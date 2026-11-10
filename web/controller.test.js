@@ -23,6 +23,12 @@ const project = {
   name: 'Controller',
   archived: false,
 };
+const otherProject = {
+  id: 'other-controller-project',
+  directory: '/fixture/other-controller',
+  name: 'Other controller',
+  archived: false,
+};
 const sessions = [
   makeSession('session-a', project.id, { model: 'fixture/a', title: 'Session A' }),
   makeSession('session-b', project.id, { model: 'fixture/b', title: 'Session B' }),
@@ -37,6 +43,9 @@ let registration = 0,
 let copyStarted;
 const modelStarted = Promise.withResolvers();
 const branchStarted = Promise.withResolvers();
+let defaultModel = 'fixture/default';
+let modelRequests = 0;
+let reorderRequests = 0;
 function emit(event) {
   for (const [subscription_id, { socket, scope }] of subscriptions)
     if (scope.kind === 'projects' || scope.kind === 'session')
@@ -60,7 +69,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 10, instance_id: 'fixture-instance' };
+      return { protocol_version: 11, instance_id: 'fixture-instance' };
     case 'subscription/subscribe': {
       const scope = call.params.scope,
         subscription_id = String(++registration);
@@ -69,8 +78,11 @@ await mockRpc(page, async (call, socket) => {
         subscription_id,
         snapshot: {
           scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : sessions,
+          projects: scope.kind === 'projects' ? [project, otherProject] : [],
+          sessions:
+            scope.kind === 'projects' || (scope.kind === 'project' && scope.project_id === otherProject.id)
+              ? []
+              : sessions,
           messages: [],
           branches: [],
         },
@@ -80,7 +92,8 @@ await mockRpc(page, async (call, socket) => {
       subscriptions.delete(call.params.subscription_id);
       return null;
     case 'model/list': {
-      const current = call.params.current || 'fixture/default';
+      modelRequests++;
+      const current = call.params.current || defaultModel;
       if (delayModels) {
         delayModels = false;
         await new Promise((resolve) => {
@@ -90,7 +103,7 @@ await mockRpc(page, async (call, socket) => {
       }
       return {
         current,
-        choices: ['fixture/a', 'fixture/b', 'fixture/default'].map((id) => ({
+        choices: ['fixture/a', 'fixture/b', 'fixture/default', 'fixture/remote'].map((id) => ({
           id,
           name: `${current}:${id}`,
           provider: 'fixture',
@@ -99,6 +112,9 @@ await mockRpc(page, async (call, socket) => {
         })),
       };
     }
+    case 'project/reorder':
+      reorderRequests++;
+      return null;
     case 'branch/select':
       await new Promise((resolve) => {
         finishBranch = resolve;
@@ -144,7 +160,7 @@ async function checkLateConfirmationFeedback() {
       await mockRpc(recovery, async (call, socket) => {
         switch (call.method) {
           case 'initialize':
-            return { protocol_version: 10, instance_id: 'confirmation-fixture' };
+            return { protocol_version: 11, instance_id: 'confirmation-fixture' };
           case 'model/list':
             return { current: 'fixture/a', choices: [] };
           case 'subscription/subscribe': {
@@ -269,24 +285,81 @@ try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
   await page.locator('.model-trigger').filter({ hasText: 'fixture/default:fixture/a' }).waitFor();
+  const reconnectOrder = await page.evaluate(
+    async ({ id, beforeId }) => {
+      const { actions } = await import('/src/actions.ts');
+      const { subscriptions } = await import('/src/subscriptions.ts');
+      const { projectRegistry } = await import('/src/store.ts');
+      const before = [...projectRegistry.keys()];
+      subscriptions.reset();
+      await actions.reorderProject(id, beforeId);
+      return {
+        before,
+        after: [...projectRegistry.keys()],
+        ready: subscriptions.isReady({ kind: 'projects' }),
+      };
+    },
+    { id: otherProject.id, beforeId: project.id },
+  );
+  assert.equal(
+    reconnectOrder.ready,
+    false,
+    'The reconnected projects observation has not installed its snapshot',
+  );
+  assert.deepEqual(reconnectOrder.before, [project.id, otherProject.id]);
+  assert.deepEqual(
+    reconnectOrder.after,
+    reconnectOrder.before,
+    'Sorting before readiness preserves the cached order',
+  );
+  assert.equal(reorderRequests, 0, 'Sorting before the reconnected projects snapshot sends no RPC');
+  await page.getByText('项目列表尚未就绪，请连接后重试排序。', { exact: true }).waitFor();
+  await page.locator('#dismiss-notice').click();
+  await page.evaluate(async () => {
+    const { subscriptions } = await import('/src/subscriptions.ts');
+    await subscriptions.restore();
+  });
+  const initialModelRequests = modelRequests;
+  defaultModel = 'fixture/remote';
+  emit({ kind: 'session', view: { ...sessions[0], title: 'Remote default changed' } });
+  await page.locator('#session-title').getByText('Remote default changed', { exact: true }).waitFor();
+  assert.equal(
+    modelRequests,
+    initialModelRequests,
+    'Another client’s default change does not refetch models',
+  );
+  assert.equal(
+    await page.evaluate(async () => (await import('/src/store.ts')).ui.models.current),
+    'fixture/default',
+    'The cached default stays unchanged until an explicit refresh',
+  );
+  await page.locator('.model-trigger').click();
+  await page.getByRole('option').filter({ hasText: 'fixture/remote:fixture/a' }).waitFor();
+  assert.equal(modelRequests, initialModelRequests + 1, 'Opening the model selector refreshes the catalog');
+  await page.keyboard.press('Escape');
+  await page.getByRole('listbox', { name: '可用模型', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(modelRequests, initialModelRequests + 1, 'Closing the model selector does not refresh it');
   await page.getByRole('button', { name: '确认上次分支结果', exact: true }).click();
   await branchStarted.promise;
   delayModels = true;
-  emit({ kind: 'preferences', model: 'fixture/default' });
+  await page.evaluate(async () => {
+    const { actions } = await import('/src/actions.ts');
+    void actions.refreshModels();
+  });
   await modelStarted.promise;
   await page.locator('[data-sidebar-projects] .session-row[data-session="session-b"]').click();
   const model = page.locator('.model-trigger');
-  await model.filter({ hasText: 'fixture/default:fixture/b' }).waitFor();
+  await model.filter({ hasText: 'fixture/remote:fixture/b' }).waitFor();
   finishModels();
   await page.waitForTimeout(100);
   assert.ok(
-    (await model.textContent()).includes('fixture/default:fixture/b'),
+    (await model.textContent()).includes('fixture/remote:fixture/b'),
     'A global model catalog update preserves the current session model selection',
   );
   emit({ kind: 'session', view: { ...sessions[1], model: 'fixture/a', revision: '2' } });
-  await model.filter({ hasText: 'fixture/default:fixture/a' }).waitFor();
+  await model.filter({ hasText: 'fixture/remote:fixture/a' }).waitFor();
   emit({ kind: 'session', view: { ...sessions[1], revision: '3' } });
-  await model.filter({ hasText: 'fixture/default:fixture/b' }).waitFor();
+  await model.filter({ hasText: 'fixture/remote:fixture/b' }).waitFor();
   finishBranch();
   await page.waitForFunction(() => localStorage.getItem('ash.branch.session-a') === null);
   assert.equal(

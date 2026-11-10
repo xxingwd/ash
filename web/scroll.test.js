@@ -124,7 +124,7 @@ await page.addInitScript(
   { project, session },
 );
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 10, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 11, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -938,9 +938,7 @@ try {
   assert.equal(
     await page.evaluate(async () => {
       const { readingFor } = await import('/src/pane-state.ts');
-      return readingFor('primary', 'scroll-project/scroll-session')
-        .messages.get('row-63')
-        .processSegments.get('').following;
+      return readingFor('primary', 'scroll-project/scroll-session').messages.get('row-63').process.following;
     }),
     true,
     'Returning to the live tail resumes process following before the drag',

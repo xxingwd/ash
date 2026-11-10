@@ -7,7 +7,14 @@ import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from
 import { Button } from '@kobalte/core/button';
 import { Link } from '@kobalte/core/link';
 import { actions } from '../actions';
-import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
+import {
+  DragDropProvider,
+  DragOverlay,
+  createDraggable,
+  createDroppable,
+  useDragDropContext,
+} from '@thisbeyond/solid-dnd';
 import {
   facts,
   header,
@@ -17,6 +24,7 @@ import {
   phaseLabel,
   projectName,
   projectRegistry,
+  projectOrderBusy,
   projects,
   sessionsFor,
   ui,
@@ -75,10 +83,7 @@ function SessionStatus(props: { view: Session | undefined; unread: boolean }) {
 
 export function Sidebar() {
   const [rangeVersion, setRangeVersion] = createSignal(0);
-  const directories = createMemo(() => {
-    projects.version();
-    return ui.projects.map((project) => project.directory);
-  });
+  let viewport!: HTMLDivElement;
   return (
     <Drawer name="projects" class={`left-rail ${styles.root}`} label="项目与会话导航">
       <header class="sidebar-header">
@@ -148,7 +153,10 @@ export function Sidebar() {
       <ScrollArea
         role="navigation"
         onScroll={() => closeContextMenu(false)}
-        ref={preserveListMoves}
+        ref={(element) => {
+          viewport = element;
+          preserveListMoves(element);
+        }}
         id="project-list"
         aria-label="项目列表"
       >
@@ -170,20 +178,9 @@ export function Sidebar() {
             </IconButton>
           }
         >
-          <div data-sidebar-projects ref={preserveListMoves}>
-            <For
-              each={directories()}
-              fallback={
-                <p class="empty-copy">
-                  还没有打开的项目。
-                  <br />
-                  点击 + 添加一个项目目录。
-                </p>
-              }
-            >
-              {(directory) => <ProjectGroup directory={directory} rangeVersion={rangeVersion()} />}
-            </For>
-          </div>
+          <DragDropProvider>
+            <ProjectList viewport={() => viewport} rangeVersion={rangeVersion()} />
+          </DragDropProvider>
         </SessionGroup>
       </ScrollArea>
       <div class="left-rail-footer">
@@ -244,12 +241,197 @@ function focusBeforeCollapse(content: HTMLElement | undefined, trigger: HTMLElem
   if (content?.contains(document.activeElement)) trigger?.focus();
 }
 
-function ProjectGroup(props: { directory: string; rangeVersion: number }) {
+// Keep pointer cancellation cleanup explicit; moving the title starts dragging without a hold delay.
+function createProjectDragSensor(onCancel: () => void) {
+  const [, dnd] = useDragDropContext()!;
+  const sensor = 'project-pointer';
+  let pending: { id: string | number; pointer: number; x: number; y: number; started: boolean } | undefined;
+  const finish = (commit: boolean) => {
+    if (!pending) return;
+    const started = pending.started;
+    pending = undefined;
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointercancel', cancel);
+    document.removeEventListener('keydown', keydown, true);
+    window.removeEventListener('blur', cancel);
+    if (started) {
+      if (!commit) onCancel();
+      dnd.dragEnd();
+      dnd.sensorEnd();
+    }
+  };
+  const move = (event: PointerEvent) => {
+    if (!pending || event.pointerId !== pending.pointer) return;
+    if (!pending.started) {
+      if (Math.hypot(event.clientX - pending.x, event.clientY - pending.y) < 10) return;
+      if (projectOrderBusy()) {
+        finish(false);
+        return;
+      }
+      pending.started = true;
+      dnd.sensorStart(sensor, { x: pending.x, y: pending.y });
+      dnd.dragStart(pending.id);
+    }
+    event.preventDefault();
+    dnd.sensorMove({ x: event.clientX, y: event.clientY });
+  };
+  const up = (event: PointerEvent) => {
+    if (event.pointerId === pending?.pointer) finish(true);
+  };
+  const cancel = () => finish(false);
+  const keydown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    cancel();
+  };
+  onMount(() =>
+    dnd.addSensor({
+      id: sensor,
+      activators: {
+        pointerdown: (event, id) => {
+          if (event.button !== 0 || pending || projectOrderBusy()) return;
+          pending = { id, pointer: event.pointerId, x: event.clientX, y: event.clientY, started: false };
+          document.addEventListener('pointermove', move, { passive: false });
+          document.addEventListener('pointerup', up);
+          document.addEventListener('pointercancel', cancel);
+          document.addEventListener('keydown', keydown, true);
+          window.addEventListener('blur', cancel);
+        },
+      },
+    }),
+  );
+  onCleanup(() => {
+    cancel();
+    dnd.removeSensor(sensor);
+  });
+}
+
+function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: number }) {
+  const [state, dnd] = useDragDropContext()!;
+  const [before, setBefore] = createSignal<string | null | undefined>();
+  const directories = createMemo(() => {
+    projects.version();
+    return ui.projects.map((project) => project.directory);
+  });
+  let cancelled = false;
+  createProjectDragSensor(() => {
+    cancelled = true;
+  });
+  const insertion = () => {
+    const point = state.active.sensor?.coordinates.current;
+    const viewport = props.viewport();
+    const bounds = viewport.getBoundingClientRect();
+    if (
+      !point ||
+      point.x < bounds.left ||
+      point.x > bounds.right ||
+      point.y < bounds.top ||
+      point.y > bounds.bottom
+    ) {
+      setBefore(undefined);
+      return;
+    }
+    const candidates = ui.projects.filter((project) => project.id !== state.active.draggableId);
+    const target = candidates.find((project) => {
+      const node = state.droppables[project.id]?.node;
+      if (!node) return false;
+      const rect = node.getBoundingClientRect();
+      return point.y < rect.top + rect.height / 2;
+    });
+    setBefore(target?.id ?? null);
+  };
+  dnd.onDragStart(() => {
+    cancelled = projectOrderBusy();
+    closeContextMenu(false);
+  });
+  dnd.onDragMove(insertion);
+  dnd.onDragEnd(({ draggable }) => {
+    const target = before();
+    const index = ui.projects.findIndex((project) => project.id === draggable.id);
+    const next = ui.projects[index + 1]?.id ?? null;
+    if (!cancelled && !projectOrderBusy() && target !== undefined && target !== next)
+      void actions.reorderProject(String(draggable.id), target);
+    setBefore(undefined);
+  });
+  createEffect(() => {
+    if (!state.active.draggable) return;
+    let frame = 0;
+    const scroll = () => {
+      const viewport = props.viewport();
+      const point = state.active.sensor?.coordinates.current;
+      if (point) {
+        const bounds = viewport.getBoundingClientRect();
+        if (
+          point.x >= bounds.left &&
+          point.x <= bounds.right &&
+          point.y >= bounds.top &&
+          point.y <= bounds.bottom
+        ) {
+          const edge = 40;
+          const speed =
+            point.y < bounds.top + edge
+              ? -Math.min(12, (bounds.top + edge - point.y) / 3)
+              : point.y > bounds.bottom - edge
+                ? Math.min(12, (point.y - bounds.bottom + edge) / 3)
+                : 0;
+          if (speed) {
+            viewport.scrollTop += speed;
+            dnd.recomputeLayouts();
+            insertion();
+          }
+        }
+      }
+      frame = requestAnimationFrame(scroll);
+    };
+    frame = requestAnimationFrame(scroll);
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+    });
+  });
+  return (
+    <>
+      <div data-sidebar-projects ref={preserveListMoves} classList={{ [styles.dropEnd]: before() === null }}>
+        <For
+          each={directories()}
+          fallback={
+            <p class="empty-copy">
+              还没有打开的项目。
+              <br />
+              点击 + 添加一个项目目录。
+            </p>
+          }
+        >
+          {(directory) => (
+            <ProjectGroup directory={directory} rangeVersion={props.rangeVersion} before={before()} />
+          )}
+        </For>
+      </div>
+      <DragOverlay
+        class={styles.dragOverlay}
+        style={{ transform: `translateY(${state.active.sensor?.coordinates.delta.y ?? 0}px)` }}
+      >
+        {(draggable) => (
+          <span>{draggable ? projectName(projectRegistry.get(String(draggable.id))!) : ''}</span>
+        )}
+      </DragOverlay>
+    </>
+  );
+}
+
+function ProjectGroup(props: { directory: string; rangeVersion: number; before?: string | null }) {
   const project = createMemo(() => {
     projects.version();
     return [...projectRegistry.values()].find((project) => project.directory === props.directory)!;
   });
+  const draggable = createDraggable(project().id);
+  const droppable = createDroppable(project().id);
   const name = () => projectName(project());
+  let suppressClick = false;
+  createEffect(() => {
+    if (draggable.isActiveDraggable) suppressClick = true;
+  });
   let projectTrigger: HTMLButtonElement | undefined;
   let projectContent: HTMLDivElement | undefined;
   const [expanded, setExpanded] = createSignal(!projectCollapsed(props.directory));
@@ -283,15 +465,41 @@ function ProjectGroup(props: { directory: string; rangeVersion: number }) {
     <Collapsible
       as="section"
       class="project-group"
+      classList={{
+        [styles.dragging]: draggable.isActiveDraggable,
+        [styles.dropBefore]: props.before === project().id,
+      }}
+      ref={droppable.ref}
       data-project-directory={props.directory}
       open={expanded()}
       onOpenChange={changeExpanded}
       forceMount
     >
       <RowMenu project={project()}>
-        <div class="project-heading" data-project-menu={props.directory}>
+        <div class="project-heading" data-project-menu={props.directory} ref={draggable.ref}>
           <Collapsible.Trigger
             ref={projectTrigger}
+            data-project-drag={project().id}
+            data-project-order-busy={projectOrderBusy()}
+            onPointerDown={(event: PointerEvent) => {
+              if (event.button !== 0) return;
+              // Let Kobalte's parent trigger handle long-press and cancel it on movement.
+              suppressClick = false;
+              if (!projectOrderBusy()) draggable.dragActivators.onpointerdown?.(event);
+            }}
+            oncapture:click={(event: MouseEvent) => {
+              if (suppressClick && event.detail !== 0) {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+              suppressClick = false;
+            }}
+            onContextMenu={(event: MouseEvent) => {
+              if (draggable.isActiveDraggable) {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            }}
             onKeyDown={(event: KeyboardEvent) => {
               if (['ArrowLeft', 'ArrowRight'].includes(event.key)) {
                 event.preventDefault();
@@ -302,6 +510,7 @@ function ProjectGroup(props: { directory: string; rangeVersion: number }) {
             type="button"
             data-project-label={props.directory}
             aria-label={`${expanded() ? '折叠' : '展开'} ${name()}`}
+            aria-description="拖动项目排序，或按 Shift+F10 打开菜单上移／下移"
             title={props.directory}
           >
             <FileIcon directory expanded={expanded()} />

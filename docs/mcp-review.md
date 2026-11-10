@@ -54,7 +54,7 @@ Catalog/Schemas。两个入口使用固定长度数组，不引入可变入口�
 - `ash-app/src/copy.rs`：复制历史 Context/baseline 时重映射 Agent 身份；
 - `ash-app/src/tests/extensions.rs`：验证历史重放且不产生新的实时概览；
 - `ash-web/src/dto.rs`、生成的 `web/src/protocol.ts`：公开历史 Context 的类型；
-- `COLLABORATION.md`、`docs/context-updates.md`、`todo14.md`：保留及退役契约。
+- `COLLABORATION.md`、`docs/context-updates.md`：保留及退役契约。
 
 当时不能直接删枚举，否则已有序列化 Context 无法反序列化；需要同步处理持久 Context/baseline、压缩投影、Copy、DTO 与迁移版本。MCP 重构本身未包含这次迁移，后续已通过 schema 16 完成退役，而非保留运行时兼容解析。
 

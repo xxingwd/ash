@@ -345,24 +345,30 @@ mod tests {
     #[test]
     fn every_protocol_projects_context_in_order_and_keeps_full_tool_schema() {
         use ash_core::{ContextUpdate, InstructionFile, ToolDefinition};
-        let rule = |body: &str| ContextUpdate::Instructions {
-            files: vec![InstructionFile {
-                path: "AGENTS.md".into(),
-                body: body.into(),
-            }],
+        let rule = |body: &str| {
+            ash_core::ContextRecord::new(ContextUpdate::Instructions {
+                files: vec![InstructionFile {
+                    path: "AGENTS.md".into(),
+                    body: body.into(),
+                }],
+            })
         };
         let mut request = test_support::request(Vec::new());
+        let baseline = vec![ContextUpdate::McpCatalog {
+            servers: vec![ash_core::McpServerListing {
+                name: "BASELINE_CATALOG".into(),
+                description: "service".into(),
+                instructions: String::new(),
+                tools: vec![],
+            }],
+        }
+        .into()];
+        let system = ash_core::render_system(&baseline);
         request.context = request
             .context
             .with_summary("SUMMARY".into())
-            .with_baseline(vec![ContextUpdate::McpCatalog {
-                servers: vec![ash_core::McpServerListing {
-                    name: "BASELINE_CATALOG".into(),
-                    description: "service".into(),
-                    instructions: String::new(),
-                    tools: vec![],
-                }],
-            }]);
+            .with_baseline(baseline, system.clone());
+        request.system = Some(system);
         request
             .context
             .append_current(
@@ -399,9 +405,23 @@ mod tests {
             },
         ] {
             assert_eq!(tool_schema, schema);
-            let serialized = body.to_string();
+            let system = body
+                .get("system")
+                .or_else(|| body.get("instructions"))
+                .unwrap_or(&body["messages"][0]["content"]);
+            assert_eq!(system.as_str(), request.system.as_deref());
+            assert!(system.as_str().unwrap().contains("BASELINE_CATALOG"));
+            let messages = body
+                .get("messages")
+                .unwrap_or(&body["input"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] != "system")
+                .collect::<Vec<_>>();
+            let serialized = serde_json::to_string(&messages).unwrap();
+            assert!(!serialized.contains("BASELINE_CATALOG"));
             let positions = [
-                "BASELINE_CATALOG",
                 "SUMMARY",
                 "question",
                 "BEFORE_UPDATE",
@@ -534,14 +554,19 @@ mod tests {
     #[test]
     fn every_protocol_appends_updates_without_changing_the_existing_message_prefix() {
         use ash_core::{ContextUpdate, InstructionFile};
-        let rule = |body: &str| ContextUpdate::Instructions {
-            files: vec![InstructionFile {
-                path: "AGENTS.md".into(),
-                body: body.into(),
-            }],
+        let rule = |body: &str| {
+            ash_core::ContextRecord::new(ContextUpdate::Instructions {
+                files: vec![InstructionFile {
+                    path: "AGENTS.md".into(),
+                    body: body.into(),
+                }],
+            })
         };
         let mut request = test_support::request(Vec::new());
-        request.context = request.context.with_baseline(vec![rule("initial")]);
+        let baseline = vec![rule("initial")];
+        let system = ash_core::render_system(&baseline);
+        request.context = request.context.with_baseline(baseline, system.clone());
+        request.system = Some(system);
         request
             .context
             .append_current([Arc::new(Item::Text("answer".into()))])
@@ -554,20 +579,135 @@ mod tests {
             ]
         };
         let before = project(&request);
+        let mut changed = rule("typed metadata must not be rendered again");
+        changed.model_text =
+            "<context_update kind=\"instructions\">\nFROZEN_UPDATE\n</context_update>".into();
         request
             .context
-            .append_current([Arc::new(Item::Context(rule("changed")))])
+            .append_current([Arc::new(Item::Context(changed))])
             .unwrap();
         for (before, after) in before.into_iter().zip(project(&request)) {
             let before = before.as_array().unwrap();
             let after = after.as_array().unwrap();
             assert_eq!(before, &after[..before.len()]);
-            assert!(after[0].to_string().contains("<context kind="));
-            assert!(after
-                .last()
-                .unwrap()
-                .to_string()
-                .contains("<context_update kind="));
+            let update = after.last().unwrap();
+            assert_eq!(update["role"], "user");
+            let encoded = update.to_string();
+            assert!(encoded.contains("<context_update kind="));
+            assert!(encoded.contains("FROZEN_UPDATE"));
+            assert!(!encoded.contains("typed metadata must not be rendered again"));
+        }
+    }
+
+    #[test]
+    fn completed_responses_keep_their_encoded_prefix_when_another_response_arrives() {
+        let mut request = test_support::request(vec![
+            Item::Thought {
+                text: "first thought".into(),
+                elapsed_seconds: 1,
+            },
+            Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
+                protocol: "anthropic".into(),
+                model: "test".into(),
+                data: json!({"type": "thinking", "thinking": "first thought", "signature": "signed"}),
+            }),
+            Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
+                protocol: "responses".into(),
+                model: "test".into(),
+                data: json!({"type": "reasoning", "id": "first", "encrypted_content": "signed"}),
+            }),
+            Item::Text("first answer".into()),
+            Item::ResponseEnd,
+        ]);
+        let project = |request: &ModelRequest| {
+            [
+                completions::build_request(request.view())["messages"].clone(),
+                anthropic::build_request(request.view())["messages"].clone(),
+                responses::build_request(request.view())["input"].clone(),
+            ]
+        };
+        let before = project(&request);
+        request
+            .context
+            .append_current(
+                [
+                    Item::Thought {
+                        text: "second thought".into(),
+                        elapsed_seconds: 1,
+                    },
+                    Item::Text("second answer".into()),
+                    Item::ResponseEnd,
+                ]
+                .into_iter()
+                .map(Arc::new),
+            )
+            .unwrap();
+        for (before, after) in before.into_iter().zip(project(&request)) {
+            let before = before.as_array().unwrap();
+            let after = after.as_array().unwrap();
+            assert_eq!(after.len(), before.len() + 1);
+            assert_eq!(before, &after[..before.len()]);
+            assert!(after.last().unwrap().to_string().contains("second answer"));
+        }
+    }
+
+    #[test]
+    fn invalidating_continuations_does_not_merge_completed_responses() {
+        let mut request = test_support::request(vec![
+            Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
+                protocol: "anthropic".into(),
+                model: "test".into(),
+                data: json!({"type": "thinking", "thinking": "private", "signature": "signed"}),
+            }),
+            Item::Text("first answer".into()),
+            Item::ResponseEnd,
+            Item::Continuation(ash_core::Continuation {
+                tools_hash: None,
+                protocol: "responses".into(),
+                model: "test".into(),
+                data: json!({"type": "reasoning", "id": "private", "encrypted_content": "signed"}),
+            }),
+            Item::Text("second answer".into()),
+            Item::ResponseEnd,
+        ]);
+        request.context.invalidate_continuations();
+        for messages in [
+            completions::build_request(request.view())["messages"].clone(),
+            anthropic::build_request(request.view())["messages"].clone(),
+            responses::build_request(request.view())["input"].clone(),
+        ] {
+            let messages = messages.as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            assert!(messages[1].to_string().contains("first answer"));
+            assert!(!messages[1].to_string().contains("second answer"));
+            assert!(messages[2].to_string().contains("second answer"));
+            assert!(!messages
+                .iter()
+                .any(|message| message.to_string().contains("signed")));
+        }
+    }
+
+    #[test]
+    fn response_markers_do_not_encode_empty_assistant_messages() {
+        let request = test_support::request(vec![
+            Item::ResponseEnd,
+            Item::ContinuationReset,
+            Item::Text("answer".into()),
+            Item::ResponseEnd,
+            Item::ContinuationReset,
+        ]);
+        for messages in [
+            completions::build_request(request.view())["messages"].clone(),
+            anthropic::build_request(request.view())["messages"].clone(),
+            responses::build_request(request.view())["input"].clone(),
+        ] {
+            let messages = messages.as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[1]["role"], "assistant");
+            assert!(messages[1].to_string().contains("answer"));
         }
     }
 

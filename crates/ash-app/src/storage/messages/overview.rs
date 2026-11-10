@@ -15,10 +15,10 @@ pub(super) fn prepare(
     let rows = query(
         c,
         r#"SELECT m.id,m.session_id,coalesce(length(CAST(m.result AS BLOB)),0) AS result_bytes,
-        (SELECT count(*) FROM message_parts WHERE message_id=m.id AND kind!='context_baseline') AS parts,
+        (SELECT count(*) FROM message_parts WHERE message_id=m.id AND kind NOT IN ('context_baseline','response_end','continuation_reset')) AS parts,
         (SELECT count(*) FROM message_parts WHERE message_id=m.id AND kind='tool') AS tools,
         EXISTS(SELECT 1 FROM message_parts WHERE message_id=m.id AND kind='image') AS has_image,
-        (SELECT id FROM message_parts WHERE message_id=m.id AND kind!='context_baseline' ORDER BY position DESC LIMIT 1) AS confirmed_through,
+        (SELECT id FROM message_parts WHERE message_id=m.id AND kind NOT IN ('context_baseline','response_end','continuation_reset') ORDER BY position DESC LIMIT 1) AS confirmed_through,
         (SELECT id FROM message_parts WHERE message_id=m.id AND kind='text' ORDER BY position DESC LIMIT 1) AS copy_id
         FROM json_each(?1) ids JOIN messages m ON m.id=ids.value"#,
         [&ids],
@@ -57,9 +57,9 @@ pub(super) fn prepare(
         c,
         r#"SELECT p.message_id,p.id,length(CAST(p.payload AS BLOB))+160 AS bytes
         FROM json_each(?1) ids JOIN messages m ON m.id=ids.value JOIN message_parts p ON p.message_id=m.id
-        WHERE p.kind!='context_baseline' AND (m.role='user'
+        WHERE p.kind NOT IN ('context_baseline','response_end','continuation_reset') AND (m.role='user'
             OR (p.kind='text' AND p.position=(SELECT position FROM message_parts
-                WHERE message_id=m.id AND kind!='context_baseline' ORDER BY position DESC LIMIT 1))
+                WHERE message_id=m.id AND kind NOT IN ('context_baseline','response_end','continuation_reset') ORDER BY position DESC LIMIT 1))
             OR (p.kind='summary' AND p.covered_through IS NULL))
         ORDER BY p.message_id,p.position"#,
         [&ids],
@@ -166,7 +166,7 @@ pub(super) fn finish(
         r#"SELECT m.id,
         (SELECT length(trim(json_extract(payload,'$.text'),?2))>0 FROM message_parts
             WHERE message_id=m.id AND kind='text' ORDER BY position DESC LIMIT 1) AS copyable,
-        (SELECT kind FROM message_parts WHERE message_id=m.id AND kind NOT IN ('context_baseline','context','received')
+        (SELECT kind FROM message_parts WHERE message_id=m.id AND kind NOT IN ('context_baseline','response_end','continuation_reset','context','received')
             AND CASE WHEN kind IN ('text','reasoning') THEN length(json_extract(payload,'$.text'))>0 ELSE 1 END
             ORDER BY position DESC LIMIT 1) AS last_kind
         FROM json_each(?1) ids JOIN messages m ON m.id=ids.value"#,

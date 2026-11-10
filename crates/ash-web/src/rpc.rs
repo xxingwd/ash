@@ -390,6 +390,7 @@ parameters! {
     ProjectParam {project_id:ProjectId}
     ProjectCreate {directory:std::path::PathBuf,name:Option<String>}
     ProjectRename {project_id:ProjectId,name:Option<String>}
+    ProjectReorder {project_id:ProjectId,before_project_id:Option<ProjectId>}
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
     ReadMessage {session_id:SessionId,message_id:MessageId}
@@ -424,11 +425,11 @@ parameters! {
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 10 {
+        if p.protocol_version != 11 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":10,"instance_id":c.app.instance_id().to_string()}));
+        return Ok(json!({"protocol_version":11,"instance_id":c.app.instance_id().to_string()}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
@@ -472,6 +473,13 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                     .await
                     .map_err(business)?,
             ))
+        }
+        "project/reorder" => {
+            let p: ProjectReorder = parse(params)?;
+            app.reorder_project(p.project_id, p.before_project_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
         }
         "project/remove" => {
             let p: ProjectParam = parse(params)?;

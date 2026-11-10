@@ -17,7 +17,7 @@ pub(crate) enum InputPromotion {
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 const SCHEMA: &str = r#"
 BEGIN IMMEDIATE;
-CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT,archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1)));
+CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT,archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1)),sort_order INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE sessions(
  id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),
@@ -156,9 +156,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=18; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 18 {
-                        return Err(db(format!("unsupported schema version {version}; expected 18 (use scripts/migrate-schema18.py for schema 17; upgrade older schemas in order)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=20; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 20 {
+                        return Err(db(format!("unsupported schema version {version}; expected 20 (no lossless migration to schema 20 is available; use the matching older Ash version or a new data directory; see MIGRATING.md)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -218,7 +218,7 @@ impl Store {
         self.call(move |c| get_project(c, id)).await
     }
     pub async fn projects(&self) -> Result<Vec<Project>> {
-        self.call(|c| query(c, "SELECT * FROM projects ORDER BY directory", [], project))
+        self.call(|c| query(c, "SELECT * FROM projects ORDER BY sort_order", [], project))
             .await
     }
     pub async fn register_project(
@@ -228,7 +228,7 @@ impl Store {
     ) -> Result<Project> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
-            tx.execute("INSERT INTO projects(id,directory,name) VALUES(?1,?2,?3) ON CONFLICT(directory) DO UPDATE SET archived=0,name=coalesce(excluded.name,projects.name)", params![ProjectId::new().to_string(), directory.to_string_lossy(), name]).map_err(db)?;
+            tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects)) ON CONFLICT(directory) DO UPDATE SET archived=0,name=coalesce(excluded.name,projects.name)", params![ProjectId::new().to_string(), directory.to_string_lossy(), name]).map_err(db)?;
             let result = tx.query_row("SELECT * FROM projects WHERE directory=?1", [directory.to_string_lossy()], project).map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(result)
@@ -320,6 +320,50 @@ impl Store {
             .map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(deleted)
+        })
+        .await
+    }
+    pub async fn reorder_project(
+        &self,
+        id: ProjectId,
+        before_project_id: Option<ProjectId>,
+    ) -> Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let source = get_project(&tx, id)?;
+            if source.archived {
+                return Err(AppError::Conflict.into());
+            }
+            if let Some(anchor) = before_project_id {
+                if get_project(&tx, anchor)?.archived {
+                    return Err(AppError::Conflict.into());
+                }
+                if anchor == id {
+                    return Ok(());
+                }
+            }
+            let mut projects: Vec<ProjectId> = query(
+                &tx,
+                "SELECT id FROM projects WHERE id!=?1 ORDER BY sort_order",
+                [id.to_string()],
+                |row| self::id(row, "id"),
+            )?;
+            let position = match before_project_id {
+                Some(anchor) => projects
+                    .iter()
+                    .position(|project| *project == anchor)
+                    .ok_or(AppError::NotFound)?,
+                None => projects.len(),
+            };
+            projects.insert(position, id);
+            for (position, project) in projects.iter().enumerate() {
+                tx.execute(
+                    "UPDATE projects SET sort_order=?2 WHERE id=?1",
+                    params![project.to_string(), position as i64],
+                )
+                .map_err(db)?;
+            }
+            tx.commit().map_err(db)
         })
         .await
     }
@@ -670,13 +714,8 @@ impl Store {
         .await
     }
     pub async fn withdraw(&self, session: SessionId, id: MessageId) -> Result<Arc<Message>> {
-        self.call(move |c| {
-            if messages::message(c, id)?.session_id != session {
-                return Err(AppError::NotFound.into());
-            }
-            messages::withdraw(c, id, now()).map(Arc::new)
-        })
-        .await
+        self.call(move |c| messages::withdraw(c, session, id, now()).map(Arc::new))
+            .await
     }
     pub async fn fork(
         &self,
@@ -764,4 +803,54 @@ fn create_session_in(tx: &rusqlite::Transaction<'_>, value: &Session) -> Result<
     tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
     messages::create_root(tx, &Branch::root(value.selected_branch_id, value.id))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_databases_use_schema_twenty_and_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        store.close().await.unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        let version: i64 = database
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+        drop(database);
+        Store::open(directory.path())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_nineteen_is_rejected_before_recovery_without_rewriting_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE original(payload TEXT);\n                 INSERT INTO original VALUES('{\"kind\":\"context_baseline\",\"values\":[]}');\n                 PRAGMA user_version=19;",
+            )
+            .unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("schema 19 was accepted"),
+        };
+        assert!(error.contains("expected 20"), "{error}");
+        assert!(error.contains("no lossless migration"), "{error}");
+        assert!(!error.contains("migrate-schema19.py"), "{error}");
+        let version: i64 = database
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 19);
+        let payload: String = database
+            .query_row("SELECT payload FROM original", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(payload, r#"{"kind":"context_baseline","values":[]}"#);
+    }
 }

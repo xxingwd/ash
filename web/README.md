@@ -28,7 +28,7 @@ application shell for these page paths while keeping API and asset errors as 404
 Startup resolves the current browser location after project snapshots load. The selected project
 is derived from the current `SessionView`; it has no separate selection state.
 Sidebar preferences are browser-local: project collapse and manually expanded Agent trees use
-separate per-entity keys. The displayed session count is temporary and resets to eight on collapse. Each sidebar owns its interaction state and
+separate per-entity keys. The displayed session count is temporary and resets to six on collapse. Each sidebar owns its interaction state and
 restores saved preferences when mounted; changes are not synchronized between tabs. Confirmed
 session deletions remove their preferences, while archived projects and sessions retain theirs.
 The selected Agent's ancestry can be revealed without changing the saved expansion preference.
@@ -94,7 +94,8 @@ server session, then clears the creation request and frees the project's new-ses
 Each view owns its input and pending operations; reading position belongs to its pane, and
 server facts remain solely in `state.ts`. Returning to a cached session displays its transcript immediately; sending
 waits for its current subscription, while drafting remains available offline. Model catalogs load
-at connection/preferences boundaries, independently of navigation.
+on connection, after local model changes, and when opening the model selector. Default-model and
+model-configuration changes do not broadcast to other clients; they read on their next load or selector open.
 Submissions keep their originating session when the user navigates away; navigation only controls
 which pane receives route and feedback updates.
 The first visit restores its local draft and pending request identities in either layout.
@@ -123,16 +124,26 @@ the sidebar's rename, copy, archive and delete context menu, including keyboard 
 Run `npm run test:board-actions` against an isolated browser fixture with `ASH_WEB_TEST_PROJECT` set
 to verify these persistent operations. `npm run test:board` also covers narrow-screen draft drawers,
 creation across layout switches, stale copy completions and live menu availability using controlled RPC.
-Recent sections initially show eight sessions with a more button, as do project lists.
-Each group resets its displayed range to eight when
+Recent sections initially show six sessions with a more button, as do project lists.
+Each group resets its displayed range to six when
 collapsed; the selected session remains included. Extra rows are not restored after remount. The
 sidebar (including project groups and child-Agent subtrees) and the board use the same ordering:
 running or stopping sessions first, then descending `updated_at` with stable ID ties. The board
 information panel's Agent tree instead uses ascending `created_at` with stable ID ties, so execution
-activity never moves a node. Unread notifications do not affect ordering. Project lists preserve
-registry insertion order: initial and reconnected snapshots follow the backend's directory order,
-newly received projects append, and updates to existing projects keep their positions. Session
-activity and the selected project do not reorder projects.
+activity never moves a node. Unread notifications do not affect ordering. Project lists follow the
+backend's saved order: initially oldest-added first, with new projects appended. Drag a sidebar
+project title directly, or use the project menu's move-up/down actions; `project/reorder` saves after
+updating the local order. A 10px movement threshold distinguishes dragging from ordinary clicks,
+which still toggle the group. On touch screens, swipe session rows or sidebar whitespace to scroll;
+swiping a project title reorders it without a hold delay. Holding the title still opens its context
+menu; dragging cancels that long press without toggling the group.
+Only sorting is disabled while saving; failure restores the prior order without reverting concurrent
+metadata changes or dropping newly received projects. Reordering is not broadcast: other clients
+keep their current order until refresh/reconnect. Reopening an archived project retains its saved
+position. Session activity and the selected project do not reorder projects. Dragging uses
+`@thisbeyond/solid-dnd` for drag/drop registration and overlays, with a movement-threshold sensor
+and explicit cancellation cleanup. `npm run test:project-order` verifies persistence and
+refresh-only updates across two clients against an isolated browser fixture (use a Vite URL).
 Collapse preferences are local and independent per surface. The board shows unarchived root Agents. “显示子 Agent” includes child Agents
 and is off by default; the choice is saved with the other board filters. Filters never add implicit
 parent matches. Board totals and recent/project unread and running counts use only the filtered Agents,
@@ -206,7 +217,14 @@ so delayed scroll events do not change reading intent. Hidden viewports defer pl
 do not overwrite saved reading state. Button visibility is reactive measured state, not a shared DOM
 class. Message updates reach scrolling through layout measurement rather than a separate global
 conversation subscription. `ScrollArea` owns only native scrolling, size observation and its overlay
-thumb; it has no session or tail-following policy.
+thumb; it has no session or tail-following policy. Nested viewports use native scroll chaining:
+while the inner viewport can scroll, wheel intent stays local; at its boundary, a new wheel gesture
+can scroll the enclosing viewport. Wheel input is never canceled or manually forwarded. Only panel
+and modal boundaries contain overscroll. `test:scroll-area` checks this shared behavior.
+
+User and Agent inputs share a six-line `ScrollArea`, preserving plain text, full-copy content and
+pane-local reading positions. Short inputs retain their natural height; final assistant answers are
+not capped. Run `node input-scroll.test.js` against Vite to check input scrolling and restoration.
 
 Application keybindings live in `src/shortcuts.ts`; matching, tooltips, command hints and
 shortcut help share that table. Components register command callbacks with a scope and an
@@ -287,17 +305,20 @@ Reduced motion disables the animation, and forced colors keeps
 the animated text visible. Cancellation retains the execution's usage and shows Cancel.
 
 Current text/thinking, every unfinished tool call, and running compaction remain outside the process
-fold. Completed steps enter process segments separated by user receipts, which remain visible outside
-those segments. The process defaults to open during execution and shows its latest content.
-The whole process collapses when the Message finishes; the final answer stays outside.
-Each segment retains its own reading position; collapsing or disposing segments does not change which
-segment the user last read. Paging earlier steps pauses only the first segment's tail following.
+fold. Completed steps and user receipts share one chronological process window per assistant Message;
+receipts fold with that window, rather than splitting it into separate segments. If there is no
+collapsible process content, receipts remain visible. The process defaults to open during execution
+and shows its latest content. It collapses when the Message finishes; the final answer stays outside.
+Each pane retains the window's reading position and anchor. Only reader activity selects a restoration
+anchor; saving or disposing the window does not count as reader activity. Paging earlier steps pauses
+that window's tail following.
 Manual open/closed choices survive updates and remounts within the same execution state.
 Moving parts reuses their DOM and highlighted code; Text
 stops streaming Markdown repair as soon as its own block completes, even while later work is running. It
 uses normal body styling outside and compact process styling inside. Native `Element.moveBefore`
 preserves focus; selection boundary nodes, offsets and direction are restored around moves. Process scrolling stays capped
-at twelve lines with an overlay scrollbar. Opening a process reveals its tail without flashing the top.
+at eighteen lines or 54% of the dynamic viewport height, whichever is smaller, with an overlay scrollbar.
+Opening a process reveals its tail without flashing the top.
 Both manual and automatic compaction show the same live summary block and elapsed timer. Success
 folds the summary; its Markdown content is indented like internal Thinking content while keeping
 summary-specific status styling. Failure and cancellation keep a visible result. Summary progress is not a percentage,
@@ -360,7 +381,15 @@ on one line; paths clip beneath the statistics and actions when space is limited
 label stays vertically aligned with the action buttons.
 
 Kobalte handles menus, dialogs and focus. Markdown uses DOMPurify, local syntax-highlighting chunks
-and a small prefix-preserving DOM patcher. Themes and ordered system-font preferences apply live,
+and a small prefix-preserving DOM patcher. Fenced `mermaid` blocks render diagrams with a locally
+bundled, lazy-loaded Mermaid renderer once their Text finishes streaming. The code toolbar switches
+between diagram and source; copying always keeps the original source. Invalid diagrams keep readable
+code and show an inline error. Themes update diagrams live. Host-controlled strict security settings
+cannot be overridden by diagram directives/frontmatter. Rendering runs in a hidden local document
+whose CSP blocks network resources; sanitized SVG is displayed in image context, not inlined into
+the page, so diagram CSS cannot fetch resources or affect the application. HTML labels, images,
+links and click handlers are not installed. The source remains available as the textual alternative.
+Themes and ordered system-font preferences apply live,
 persist locally and synchronize across tabs. Navigation, forms and prose share a sans-serif stack;
 code, diffs and terminals use a separate monospace stack. Inputs indicate focus through their
 surface color without adding borders; keyboard navigation keeps visible control focus. No remote font download is needed. Settings edit
@@ -408,6 +437,7 @@ npm --prefix web run test:ui
 npm --prefix web run test:commands
 npm --prefix web run test:tooltip
 npm --prefix web run test:render
+npm --prefix web run test:mermaid
 npm --prefix web run test:tools
 npm --prefix web run test:tool-input
 npm --prefix web run test:panels
@@ -485,7 +515,7 @@ starting Vite. Mock-only suites need no backend. Other browser suites can use th
 URL directly. Run `test:settings` after suites that depend on the fixture model catalog, because it
 intentionally edits that isolated catalog.
 
-The Web handshake is protocol v10 with a service instance UUID. Subscribe returns only its ID;
+The Web handshake is protocol v11 with a service instance UUID. Subscribe returns only its ID;
 initial snapshots, read pages and updates share the observation stream. Session history and queue
 pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
 with additional five-message pages, and prefetches near the top while preserving the reading anchor.
@@ -513,13 +543,20 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. 
 suite list above for source-module checks; pagination, progressive-history and large-message suites
 can use production assets.
 
-工具详情使用协议 v10：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
+工具详情使用协议 v11：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
 Preparing 已有完整调用和有界预览；展开显示等待执行，尚不读取完整输入。执行阶段不等于参数生成阶段。
 归档使用 `session/setArchived { session_id, archived, expected_revision }`，旧 `setMark` 不再接受。
-Context 仅支持 instructions、skill_catalog、active_skill、mcp_catalog；旧 Agents 概览由 schema 16 离线迁移保留为历史 Text。
+Context 支持 instructions、skill_catalog、active_skill、mcp_catalog、section 与 environment。
+Section 以 source/key 标识，null 撤销、空字符串保留为空正文；Environment 展示宿主记录的历史环境。
+内部 frozen ContextRecord、baseline system 和 ResponseEnd/ContinuationReset 不进入公开 DTO。
+当前 SQLite schema 20 不提供旧库无损迁移；schema 19 库继续使用匹配旧版本，或显式指定新的 data-dir。
+旧 Agents 概览仅由历史 schema 16 离线迁移保留为 Text。
 
-### Unified input (protocol v10)
+Run `node web/prompt-context.test.js` against an isolated Vite URL (`ASH_WEB_TEST_URL`) to check
+Section/Environment disclosures, historical environment values and retained context DOM/focus after later replies.
+
+### Unified input (protocol v11)
 
 Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
 `send` requires an explicit `mode` (followup, steer or inject); `session/promote` promotes a queued
@@ -536,7 +573,7 @@ The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATIO
 Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
 browser tests to check input loading, source links and answer DOM continuity.
 
-### Conversation process pagination (protocol v10)
+### Conversation process pagination (protocol v11)
 
 Initial messages contain explicit overview facts and directly visible Parts. Expanding a process reads at most
 50 Parts with a 256 KiB target; one larger Part occupies its own page up to the 8 MiB hard limit.

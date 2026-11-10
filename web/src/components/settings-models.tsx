@@ -9,6 +9,7 @@ import { Collapsible } from '@kobalte/core/collapsible';
 import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
+import { actions } from '../actions';
 import {
   loadProviders,
   protocols,
@@ -132,6 +133,7 @@ export function ModelsSettings() {
         })),
       );
       request.setMessage('模型配置已保存并生效。');
+      void actions.refreshModels();
     }
   }
   return (

@@ -76,7 +76,7 @@ CREATE TABLE message_parts (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
-    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary','context','context_baseline','received')),
+    kind TEXT NOT NULL CHECK(kind IN ('text','image','reasoning','tool','summary','context','context_baseline','received','response_end','continuation_reset')),
     payload TEXT NOT NULL,
     result_payload TEXT,
     input_payload TEXT,

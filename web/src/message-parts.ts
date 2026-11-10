@@ -1,4 +1,4 @@
-import type { InputOrigin, Part } from './protocol';
+import type { InputOrigin, Message, Part } from './protocol';
 import type { readGroups } from './tool-display';
 
 export function sourceSessionId(origin: InputOrigin | null) {
@@ -37,6 +37,16 @@ export function visiblePart(part: Part, reads?: ReturnType<typeof readGroups>) {
     default:
       return true;
   }
+}
+
+export function hasProcessContent(
+  message: Pick<Message, 'parts' | 'overview'>,
+  reads?: ReturnType<typeof readGroups>,
+) {
+  const outside = new Set(message.overview.outside);
+  const hidden = message.parts.filter((part) => !outside.has(part.id) && !visiblePart(part, reads)).length;
+  // Unloaded parts remain candidates; only known invisible parts can rule out a process.
+  return message.overview.process_count > hidden;
 }
 
 export function isCompacting(part?: Part) {

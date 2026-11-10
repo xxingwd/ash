@@ -46,7 +46,11 @@ export function ModelSelect() {
         value={selected()}
         optionValue="id"
         optionTextValue="name"
+        allowDuplicateSelectionEvents={false}
         disabled={state().disabled}
+        onOpenChange={(open) => {
+          if (open) void actions.refreshModels();
+        }}
         onChange={(choice) => {
           const view = viewOf(pane.target());
           if (choice && view && choice.id !== state().current)

@@ -155,11 +155,14 @@ pub enum PartBody {
         input_ids: Vec<MessageId>,
     },
     ContextBaseline {
-        values: Vec<crate::ContextUpdate>,
+        values: Vec<crate::ContextRecord>,
+        system: String,
     },
     Context {
-        update: crate::ContextUpdate,
+        update: crate::ContextRecord,
     },
+    ResponseEnd,
+    ContinuationReset,
     Text {
         text: String,
     },
@@ -181,6 +184,16 @@ pub enum PartBody {
     Summary {
         progress: SummaryProgress,
     },
+}
+
+impl PartBody {
+    /// Prompt-window and provider replay state, excluded from public process views.
+    pub fn is_internal(&self) -> bool {
+        matches!(
+            self,
+            Self::ContextBaseline { .. } | Self::ResponseEnd | Self::ContinuationReset
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,10 +252,12 @@ impl Part {
     /// Owned payload bytes, counting image content without JSON integer arrays.
     pub fn byte_len(&self) -> usize {
         let payload = match &self.body {
-            PartBody::ContextBaseline { values } => {
-                values.iter().map(crate::ContextUpdate::byte_len).sum()
-            }
+            PartBody::ContextBaseline { values, system } => values
+                .iter()
+                .map(crate::ContextRecord::byte_len)
+                .fold(system.len(), usize::saturating_add),
             PartBody::Context { update } => update.byte_len(),
+            PartBody::ResponseEnd | PartBody::ContinuationReset => 0,
             PartBody::Received { input_ids } => input_ids.len() * std::mem::size_of::<MessageId>(),
             PartBody::Text { text } | PartBody::Reasoning { text, .. } => text.len(),
             PartBody::Summary { progress } => match progress {
@@ -371,6 +386,8 @@ impl Part {
     pub fn model_items(&self, route: &str, protocol: &str, model: &str) -> Vec<Item> {
         let mut items = match &self.body {
             PartBody::Context { update } => vec![Item::Context(update.clone())],
+            PartBody::ResponseEnd => vec![Item::ResponseEnd],
+            PartBody::ContinuationReset => vec![Item::ContinuationReset],
             PartBody::Text { text } => vec![Item::Text(text.clone())],
             PartBody::Reasoning {
                 text,
@@ -731,6 +748,130 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_parts_preserve_the_frozen_system_body_and_update_message() {
+        let record = crate::ContextRecord {
+            update: crate::ContextUpdate::Section {
+                source: "module".into(),
+                key: "guidance".into(),
+                text: Some("typed source".into()),
+            },
+            text: "frozen section body".into(),
+            model_text: "frozen update message".into(),
+        };
+        let baseline = PartBody::ContextBaseline {
+            values: vec![record.clone()],
+            system: "frozen complete system".into(),
+        };
+        let update = PartBody::Context {
+            update: record.clone(),
+        };
+        insta::assert_json_snapshot!([&baseline, &update], @r#"
+        [
+          {
+            "kind": "context_baseline",
+            "values": [
+              {
+                "update": {
+                  "kind": "section",
+                  "source": "module",
+                  "key": "guidance",
+                  "text": "typed source"
+                },
+                "text": "frozen section body",
+                "model_text": "frozen update message"
+              }
+            ],
+            "system": "frozen complete system"
+          },
+          {
+            "kind": "context",
+            "update": {
+              "update": {
+                "kind": "section",
+                "source": "module",
+                "key": "guidance",
+                "text": "typed source"
+              },
+              "text": "frozen section body",
+              "model_text": "frozen update message"
+            }
+          }
+        ]
+        "#);
+        for body in [&baseline, &update] {
+            let stored = serde_json::to_value(body).unwrap();
+            assert_eq!(serde_json::from_value::<PartBody>(stored).unwrap(), *body);
+        }
+        assert!(Part::new(baseline)
+            .model_items("route", "protocol", "model")
+            .is_empty());
+        assert_eq!(
+            Part::new(update).model_items("route", "protocol", "model"),
+            [Item::Context(record)]
+        );
+    }
+
+    #[test]
+    fn context_baselines_require_a_frozen_system_and_records_require_both_text_fields() {
+        let record: crate::ContextRecord =
+            crate::ContextUpdate::Instructions { files: vec![] }.into();
+        let baseline = serde_json::json!({
+            "kind": "context_baseline", "values": [record], "system": "frozen system"
+        });
+        let mut missing_system = baseline.clone();
+        missing_system.as_object_mut().unwrap().remove("system");
+        assert!(serde_json::from_value::<PartBody>(missing_system).is_err());
+        for field in ["text", "model_text"] {
+            let mut missing_text = baseline.clone();
+            missing_text["values"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(serde_json::from_value::<PartBody>(missing_text).is_err());
+        }
+    }
+
+    #[test]
+    fn response_boundaries_and_continuation_resets_are_durable_model_items() {
+        let markers = [PartBody::ResponseEnd, PartBody::ContinuationReset];
+        insta::assert_json_snapshot!(markers, @r#"
+        [
+          {
+            "kind": "response_end"
+          },
+          {
+            "kind": "continuation_reset"
+          }
+        ]
+        "#);
+        for (body, item) in markers
+            .into_iter()
+            .zip([Item::ResponseEnd, Item::ContinuationReset])
+        {
+            let restored: PartBody =
+                serde_json::from_value(serde_json::to_value(&body).unwrap()).unwrap();
+            assert_eq!(restored, body);
+            let part = Part::new(restored);
+            assert!(part.is_confirmable());
+            assert_eq!(part.byte_len(), std::mem::size_of::<Part>());
+            assert_eq!(part.model_items("route", "protocol", "model"), [item]);
+        }
+    }
+
+    #[test]
+    fn baseline_byte_lengths_include_the_complete_frozen_system() {
+        let empty = Part::new(PartBody::ContextBaseline {
+            values: vec![],
+            system: String::new(),
+        });
+        let full = Part::new(PartBody::ContextBaseline {
+            values: vec![],
+            system: "x".repeat(10_000),
+        });
+        assert_eq!(full.byte_len(), empty.byte_len() + 10_000);
+    }
 
     #[test]
     fn input_modes_round_trip_and_default_to_followup() {

@@ -123,9 +123,9 @@ export class RpcClient {
     });
     if (generation !== this.generation) throw new RpcError('连接已替换');
     const initialized = await this.call<{ instance_id: string; protocol_version: number }>('initialize', {
-      protocol_version: 10,
+      protocol_version: 11,
     });
-    if (initialized.protocol_version !== 10 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 11 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }

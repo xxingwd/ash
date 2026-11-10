@@ -7,6 +7,7 @@ import { markdown } from '../format';
 import type { CodeHighlighter } from '../highlight';
 import { inspect } from '../inspector';
 import { Icon } from './icon';
+import { Mermaid } from './mermaid';
 
 // Only rich-text HTML needs a DOM patcher. Solid owns the shell, messages and controls.
 // Appending text suffixes preserves a selection in an already rendered prefix.
@@ -31,7 +32,7 @@ function patch(node: Node, desired: Node): Node {
   for (const attribute of desired.attributes)
     if (node.getAttribute(attribute.name) !== attribute.value)
       node.setAttribute(attribute.name, attribute.value);
-  if (node.hasAttribute('data-code-actions')) return node;
+  if (node.hasAttribute('data-code-actions') || node.hasAttribute('data-mermaid-preview')) return node;
   const children = [...desired.childNodes];
   children.forEach((child, index) => {
     if (node.childNodes[index]) patch(node.childNodes[index], child);
@@ -65,6 +66,7 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
   const workspace = useWorkspace();
   let host!: HTMLDivElement;
   const [toolbars, setToolbars] = createSignal<HTMLElement[]>([]);
+  const [diagrams, setDiagrams] = createSignal<HTMLElement[]>([]);
   const view = (
     <div
       class="markdown-host"
@@ -104,8 +106,9 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
     template.innerHTML = html;
     const next = template.content.firstElementChild!;
     splitTextRuns(next);
-    const previous = [...host.querySelectorAll<HTMLElement>('code[data-language]')];
-    [...next.querySelectorAll<HTMLElement>('code[data-language]')].forEach((code, index) => {
+    const highlightedCode = 'code[data-language]:not([data-language="mermaid"])';
+    const previous = [...host.querySelectorAll<HTMLElement>(highlightedCode)];
+    [...next.querySelectorAll<HTMLElement>(highlightedCode)].forEach((code, index) => {
       const cached = highlighted.get(previous[index]);
       if (cached?.source === code.textContent && code.dataset.language === previous[index]?.dataset.language)
         code.innerHTML = cached.html;
@@ -113,12 +116,13 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
     if (host.firstElementChild) patch(host.firstElementChild, next);
     else host.append(next);
     setToolbars([...host.querySelectorAll<HTMLElement>('[data-code-actions]')]);
-    if (!host.querySelector('code[data-language]')) return;
+    setDiagrams([...host.querySelectorAll<HTMLElement>('[data-mermaid-preview]')]);
+    if (!host.querySelector(highlightedCode)) return;
     // A local Vite chunk contains the highlighter, selected grammars and both themes.
     import('../highlight')
       .then(async ({ createCodeHighlighter }) => {
         if (disposed || generation !== current) return;
-        for (const code of host.querySelectorAll<HTMLElement>('code[data-language]')) {
+        for (const code of host.querySelectorAll<HTMLElement>(highlightedCode)) {
           const source = code.textContent ?? '';
           if (highlighted.get(code)?.source === source) continue;
           if (!highlighters.has(code))
@@ -160,6 +164,16 @@ export function Markdown(props: { text: string; streaming?: boolean; directory?:
               <Icon name="copy" />
             </IconButton>
           </Portal>
+        )}
+      </For>
+      <For each={diagrams()}>
+        {(mount) => (
+          <Mermaid
+            mount={mount}
+            toolbar={mount.closest('.code-card')!.querySelector<HTMLElement>('[data-code-actions]')!}
+            source={(diagrams(), mount.closest('.code-card')?.querySelector('code')?.textContent ?? '')}
+            streaming={props.streaming}
+          />
         )}
       </For>
     </>

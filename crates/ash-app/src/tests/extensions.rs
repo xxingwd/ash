@@ -1,5 +1,7 @@
 use super::*;
-use ash_core::{ContextUpdate, InstructionFile, Item, ModelContext, SummaryProgress};
+use ash_core::{
+    ContextRecord, ContextUpdate, InstructionFile, Item, ModelContext, SummaryProgress,
+};
 use std::path::PathBuf;
 
 #[tokio::test]
@@ -81,15 +83,16 @@ async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not
     let store = Store::open(dir.path()).await.unwrap();
     let session = store_root(&store, dir.path()).await;
     let branch = store.session(session).await.unwrap().selected_branch_id;
-    let rule = ContextUpdate::Instructions {
+    let rule = ContextRecord::new(ContextUpdate::Instructions {
         files: vec![InstructionFile {
             path: "/past/AGENTS.md".into(),
             body: "historical rule".into(),
         }],
-    };
+    });
     let historical = Part::text("Historical Agent context snapshot (not live)");
     let baseline = Part::new(PartBody::ContextBaseline {
         values: vec![rule.clone()],
+        system: ash_core::render_system(std::slice::from_ref(&rule)),
     });
     store
         .send(branch, MessageId::new(), "task".into(), None, None)
@@ -215,6 +218,16 @@ impl ModelClient for NestedRules {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let count = self.0.fetch_add(1, Ordering::SeqCst);
         let (_, items) = request.context.current().unwrap();
+        if count == 0 {
+            assert!(request
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains("Root rule")));
+            assert!(items.iter().all(|item| !matches!(
+                item.as_ref(),
+                Item::Context(record) if matches!(&record.update, ContextUpdate::Instructions { .. })
+            )));
+        }
         let calls = items
             .iter()
             .filter_map(|item| item.tool_call())
@@ -235,7 +248,7 @@ impl ModelClient for NestedRules {
             1 => {
                 assert_eq!(calls.len(), 2);
                 assert!(calls.iter().all(|call| call.result.is_ok()));
-                assert!(!request.context.context_updates().iter().any(|update|matches!(update,ContextUpdate::Instructions {files} if files.iter().any(|file|file.body=="Nested rule"))));
+                assert!(!request.context.context_updates().iter().any(|record|matches!(&record.update,ContextUpdate::Instructions {files} if files.iter().any(|file|file.body=="Nested rule"))));
                 vec![ModelEvent::Text("done".into())]
             }
             _ => panic!("nested instructions must not require another model decision"),
@@ -273,7 +286,11 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
         .flat_map(|message| &message.parts)
         .filter_map(|part| match &part.body {
             PartBody::Context {
-                update: ContextUpdate::Instructions { files },
+                update:
+                    ContextRecord {
+                        update: ContextUpdate::Instructions { files },
+                        ..
+                    },
             } => Some(files),
             _ => None,
         })
@@ -324,7 +341,7 @@ impl ModelClient for ChangedRules {
                     .is_err_and(|error| error.contains("Not executed"))));
                 assert!(!self.directory.join("created.txt").exists());
                 assert!(!self.directory.join("blocked-effect").exists());
-                assert!(request.context.context_updates().iter().any(|update| matches!(update, ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Changed cwd rule"))));
+                assert!(request.context.context_updates().iter().any(|record| matches!(&record.update, ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Changed cwd rule"))));
                 vec![write()]
             }
             2 => {
@@ -370,7 +387,10 @@ async fn changed_cwd_rules_require_a_new_decision_before_any_batch_effect() {
             matches!(
                 part.body,
                 PartBody::Context {
-                    update: ContextUpdate::Instructions { .. }
+                    update: ContextRecord {
+                        update: ContextUpdate::Instructions { .. },
+                        ..
+                    }
                 }
             )
         })
@@ -385,14 +405,14 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
     let store = Store::open(dir.path()).await.unwrap();
     let id = store_root(&store, dir.path()).await;
     let branch = store.session(id).await.unwrap().selected_branch_id;
-    let rule = ContextUpdate::Instructions {
+    let rule = ContextRecord::new(ContextUpdate::Instructions {
         files: vec![InstructionFile {
             path: "/past/AGENTS.md".into(),
             body: "historical rule".into(),
         }],
-    };
-    let revoke = ContextUpdate::Instructions { files: vec![] };
-    async fn response(store: &Store, branch: BranchId, update: ContextUpdate) -> Arc<Message> {
+    });
+    let revoke = ContextRecord::new(ContextUpdate::Instructions { files: vec![] });
+    async fn response(store: &Store, branch: BranchId, update: ContextRecord) -> Arc<Message> {
         store
             .send(branch, MessageId::new(), "input".into(), None, None)
             .await
@@ -435,6 +455,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
                 }),
                 Part::new(PartBody::ContextBaseline {
                     values: vec![rule.clone()],
+                    system: ash_core::render_system(std::slice::from_ref(&rule)),
                 }),
             ],
             Usage::default(),
@@ -455,6 +476,10 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
         .unwrap()
         .model;
     assert_eq!(restored.baseline(), Some(std::slice::from_ref(&rule)));
+    assert_eq!(
+        restored.system(),
+        Some(ash_core::render_system(std::slice::from_ref(&rule)).as_str())
+    );
     response(&store, branch, revoke.clone()).await;
     let loaded = crate::context::load(&store, branch, None, "p/m", "openai", "m")
         .await
@@ -501,13 +526,13 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
 
 #[test]
 fn live_compaction_matches_restored_projection_with_later_updates() {
-    let rule = ContextUpdate::Instructions {
+    let rule = ContextRecord::new(ContextUpdate::Instructions {
         files: vec![InstructionFile {
             path: "past".into(),
             body: "old".into(),
         }],
-    };
-    let revoke = ContextUpdate::Instructions { files: vec![] };
+    });
+    let revoke = ContextRecord::new(ContextUpdate::Instructions { files: vec![] });
     let mut live = ModelContext::default();
     live.push("old".into(), vec![Arc::new(Item::Context(rule.clone()))]);
     live.push(
@@ -515,9 +540,10 @@ fn live_compaction_matches_restored_projection_with_later_updates() {
         vec![Arc::new(Item::Context(revoke.clone()))],
     );
     live.compact(1, "summary".into()).unwrap();
+    let system = ash_core::render_system(std::slice::from_ref(&revoke));
     let mut restored = ModelContext::default()
         .with_summary("summary".into())
-        .with_baseline(vec![revoke]);
+        .with_baseline(vec![revoke], system);
     restored.push("retained".into(), Vec::new());
     assert_eq!(live, restored);
 }
@@ -548,7 +574,11 @@ async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_
         .flat_map(|message| &message.parts)
         .filter_map(|part| match &part.body {
             PartBody::Context {
-                update: ContextUpdate::Instructions { files },
+                update:
+                    ContextRecord {
+                        update: ContextUpdate::Instructions { files },
+                        ..
+                    },
             } => Some(files),
             _ => None,
         })
@@ -558,7 +588,7 @@ async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_
         .iter()
         .any(|file| file.path == path.to_string_lossy()));
     assert!(assistants[0].parts.iter().any(|part| matches!(&part.body,
-        PartBody::ContextBaseline { values } if values.iter().any(|value| matches!(value,
+        PartBody::ContextBaseline { values, .. } if values.iter().any(|record| matches!(&record.update,
             ContextUpdate::Instructions { files } if files.iter().any(|file| file.path == path.to_string_lossy())
         ))
     )));
@@ -584,7 +614,7 @@ impl ModelClient for SkillTools {
             !request.tools.iter().any(|tool| tool.name == "edit"),
             "unselected capabilities stay restricted"
         );
-        assert!(request.context.context_updates().iter().any(|update|matches!(update,ContextUpdate::ActiveSkill {skill:Some(skill)} if skill.name=="demo")));
+        assert!(request.context.context_updates().iter().any(|record|matches!(&record.update,ContextUpdate::ActiveSkill {skill:Some(skill)} if skill.name=="demo")));
         let wrote = request.context.current().unwrap().1.iter().any(|item| {
             item.tool_call().is_some_and(|call| {
                 assert!(call.result.is_ok());

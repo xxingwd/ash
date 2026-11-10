@@ -226,6 +226,115 @@ describe('canonical message projection', () => {
   });
 });
 
+describe('history ordering across observations', () => {
+  const path = (length: number): Message[] =>
+    Array.from({ length }, (_, index) => ({
+      ...input(`m${index}`),
+      parent_id: index ? `m${index - 1}` : null,
+      role: index % 2 ? 'assistant' : 'user',
+      queue: index % 2 ? null : { kind: 'claimed', by: `m${index + 1}` },
+      queue_order: index % 2 ? null : String(index),
+      execution: null,
+    }));
+  const select = (state: Projection, head: Message) => {
+    state.sessions.set('s', { id: 's', selected_branch_id: 'b' } as Session);
+    state.branches.set('b', { id: 'b', session_id: 's', fork_message_id: null, head_message_id: head.id });
+  };
+  const page = (state: Projection, messages: Message[], start: number, end: number) => {
+    const slice = messages.slice(start, end);
+    state.page('s', {
+      kind: 'history',
+      messages: slice,
+      range: {
+        range_id: `page-${start}-${end}`,
+        branch_id: 'b',
+        path_head: messages.at(-1)!.id,
+        start_depth: start,
+        message_ids: slice.map((message) => message.id),
+        before: start ? slice[0].id : null,
+        after: end < messages.length ? slice.at(-1)!.id : null,
+      },
+    });
+  };
+  const live = (state: Projection, messages: Message[]) => {
+    for (const message of messages)
+      state.apply({ kind: 'message_baseline', range_id: `live-${message.id}`, message });
+  };
+
+  it.each([21, 22])('keeps cached ancestors before a recent 20-message snapshot (%i total)', (length) => {
+    const state = new Projection(),
+      messages = path(length);
+    select(state, messages.at(-1)!);
+    live(state, messages);
+    expect(state.history('s').map((message) => message.id)).toEqual(messages.map((message) => message.id));
+    state.releaseObservation('s');
+    const recent = messages.slice(-20);
+    state.install({
+      ...snapshot(recent),
+      history: {
+        range_id: 'return-page',
+        branch_id: 'b',
+        path_head: messages.at(-1)!.id,
+        start_depth: length - recent.length,
+        message_ids: recent.map((message) => message.id),
+        before: recent[0].id,
+        after: null,
+      },
+    });
+    expect(state.history('s').map((message) => message.id)).toEqual(messages.map((message) => message.id));
+  });
+
+  it('anchors cached ancestors and live successors while preserving separate history pages', () => {
+    const state = new Projection(),
+      messages = path(12);
+    select(state, messages.at(-1)!);
+    page(state, messages, 0, 2);
+    page(state, messages, 8, 10);
+    live(state, [...messages.slice(6, 8), ...messages.slice(10)]);
+    const expected = [...messages.slice(0, 2), ...messages.slice(6)];
+    expect(state.history('s').map((message) => message.id)).toEqual(expected.map((message) => message.id));
+    expect(state.gapBefore('s', 'm6')).toBe('m6');
+    expect(state.gapBefore('s', 'm8')).toBeNull();
+    const retained = state.history('s');
+    page(state, messages, 2, 6);
+    expect(state.history('s').map((message) => message.id)).toEqual(messages.map((message) => message.id));
+    expect(state.gapBefore('s', 'm6')).toBeNull();
+    for (const message of retained) expect(state.messages.get(message.id)).toBe(message);
+  });
+
+  it('keeps an unanchored live tail after older pages without filling a missing link', () => {
+    const state = new Projection(),
+      messages = path(12);
+    select(state, messages.at(-1)!);
+    page(state, messages, 0, 2);
+    live(state, messages.slice(8));
+    const ids = () => state.history('s').map((message) => message.id);
+    const expected = [...messages.slice(0, 2), ...messages.slice(8)].map((message) => message.id);
+    expect(ids()).toEqual(expected);
+    expect(state.gapBefore('s', 'm8')).toBe('m8');
+    page(state, messages, 9, 12);
+    expect(ids()).toEqual(expected);
+    page(state, messages, 2, 8);
+    expect(ids()).toEqual(messages.map((message) => message.id));
+  });
+
+  it('ignores the previous branch pages but retains shared ancestors on a new branch', () => {
+    const state = new Projection(),
+      messages = path(6);
+    select(state, messages.at(-1)!);
+    page(state, messages, 0, messages.length);
+    const fork = { ...input('fork'), branch_id: 'fork-branch', parent_id: 'm1', queue: null };
+    live(state, [fork]);
+    state.apply({
+      kind: 'branch',
+      branch: { id: 'fork-branch', session_id: 's', fork_message_id: 'm1', head_message_id: fork.id },
+    });
+    state.apply({ kind: 'session', view: { id: 's', selected_branch_id: 'fork-branch' } as Session });
+    expect(state.history('s').map((message) => message.id)).toEqual(['m0', 'm1', 'fork']);
+    expect(state.messages.has('m5')).toBe(true);
+  });
+});
+
 describe('bounded process facts and readers', () => {
   const part = (id: string, position: number, durability: 'temporary' | 'confirmed' = 'confirmed') => ({
     id,

@@ -57,7 +57,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 10, instance_id: 'fixture-instance' };
+      return { protocol_version: 11, instance_id: 'fixture-instance' };
     case 'model/list':
       await firstModels.promise;
       return {
@@ -593,7 +593,10 @@ try {
     retryId,
   );
   currentModel = 'fixture/changed';
-  publish({ kind: 'preferences', model: currentModel });
+  await page.evaluate(async () => {
+    const { actions } = await import('/src/actions.ts');
+    await actions.refreshModels();
+  });
   await page.waitForFunction(
     async () => (await import('/src/store.ts')).ui.models?.current === 'fixture/changed',
   );

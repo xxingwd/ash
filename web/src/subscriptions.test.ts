@@ -220,10 +220,10 @@ describe('shared observation ownership', () => {
     await owner.restore();
     expect(client.calls).toHaveLength(2);
     client.calls[0].install(snapshot);
-    client.calls[0].change({ kind: 'preferences', model: 'old' });
+    client.calls[0].change({ kind: 'session_deleted', session_id: 'old' });
     expect(seen).toEqual([]);
     client.calls[1].install(snapshot);
-    client.calls[1].change({ kind: 'preferences', model: 'new' });
+    client.calls[1].change({ kind: 'session_deleted', session_id: 'new' });
     expect(seen).toEqual(['snapshot', 'change']);
     panel.release();
     expect(client.released).toEqual(['2']);

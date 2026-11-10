@@ -57,10 +57,14 @@ result. Preserved is a terminal result for materialized edit history, not an exe
 zero usage and a zero-length time span. These are facts; transient preparation and model calls do
 not add message phases.
 
-Parts contain Text, Image, Reasoning, Tool, Summary, host-generated Context, or an internal
-ContextBaseline. The initial baseline records effective context and is hidden from public DTOs;
-later Context updates append chronologically without rewriting the existing prefix. Baselines render
-as `<context kind="...">` and updates as `<context_update kind="...">` in model input. Tool progress distinguishes complete raw arguments awaiting execution,
+Parts contain Text, Image, Reasoning, Tool, Summary, host-generated Context, or internal
+ContextBaseline, ResponseEnd and ContinuationReset markers. A ContextRecord stores the typed update
+and the model-facing paragraph body frozen at confirmation. ContextBaseline stores the complete
+ordered records and the exact rendered system string for a window; replay uses that stored string,
+never today's environment, source files or renderer. Initial context enters the system prefix once;
+later Context updates append chronologically as `<context_update kind="...">` without rewriting it.
+The internal baseline and response/continuation markers are hidden from public DTOs, process counts
+and final-answer selection. Tool progress distinguishes complete raw arguments awaiting execution,
 parsed running input and a finished result. Tool call IDs belong to provider exchanges; PartId is
 the durable application identity. Tool results preserve ordered text and images; host-generated
 Received Parts reference original input Messages without copying their bodies.
@@ -68,14 +72,18 @@ Message overviews identify user-origin Received boundaries by PartId, position a
 they derive from execution reservations while live and from confirmed Received Parts on the selected
 path in history reads. A canonical input keeps its original Delivery owner even when another
 preserved receipt references it. Web batches those user inputs into the existing shared fact cache
-and segments process display by stable receipt identity. Agent-only receipts remain lazy process
+and places them chronologically in the Message's single process window using stable receipt identity.
+Receipts fold with a collapsible process; without process content they remain visible. Reading and
+follow state belong to the pane, not to individual receipts. Agent-only receipts remain lazy process
 content; Received itself retains all input identities and never duplicates their bodies.
 Summary progress is Running, Finished, Failed or Cancelled. Manual and automatic triggers use the
 same engine operation and stable PartId from live preview to durable result. Running summaries are
 temporary; terminal summaries are confirmed. Only Finished summaries replace model context and
 invalidate covered provider continuations; only that variant carries text, covered_through and elapsed time.
 Summary never stores context. Successful compaction atomically confirms the Summary and a baseline
-of the full latest effective context, including retained tail updates. Previous-window updates are
+of the full latest effective context, including retained tail updates, with a newly assembled system
+string built from frozen paragraph bodies. Replay then restores those exact saved system bytes.
+Previous-window updates are
 removed from model projection, not persisted history. Summary coverage references an ancestor Message, not insertion
 time or a numeric public sequence. Failed and cancelled summaries preserve the original context.
 
@@ -95,10 +103,12 @@ model. WAL, FULL synchronization and a canonical-directory OS lock protect local
 ## Execution preparation
 
 App owns the Instructions, Skills and Mcp resources; collaboration reads Runtime facts. A small
-Extension contract returns typed Context observations and optional replacement tool candidates.
-Runner observes at Start, before model requests for invalidated sources,
-and before tool batches for the fixed global/cwd instruction sources. It validates ownership, duplicate names,
-Profile and skill capabilities, folds/diffs against confirmed Context, commits through the existing
+Extension contract returns a complete typed section snapshot and optional replacement tool candidates.
+Runner observes all sources at Start and before each model request; source modules own any resource
+caches and invalidation. Optional before-tools consistency checks preserve the narrower instruction
+check without treating a date change as a reason to reject a tool batch. Runner validates source
+ownership, duplicate names, Profile and skill capabilities, folds/diffs against confirmed Context,
+commits through the existing
 Committer, then replaces the validated execution state. No polling, plugin loader or general lifecycle registry
 is needed. A handle refresh without a content diff still replaces executors; model-visible tool
 changes invalidate private continuations.
@@ -121,8 +131,12 @@ App explicitly assembles the complete source list; setting PromptContext only se
 Skill::prepare builds catalogs, selected body and loader together without installing capabilities.
 Candidate tool selection replaces source catalogs, validates names and Profile, then enables Skill
 capabilities. Agent holds only its fixed configuration, base catalog, environment and source list.
-Runner owns Capabilities (source tools, enabled executors and loaded skills) and ModelContext, source
-revisions and the compaction plan in one execution State. A candidate State remains separate until
+Runner owns Capabilities (source tools, enabled executors and loaded skills), ModelContext and the
+compaction plan in one execution State. Source identifiers are stable strings; PrepareOutput contains
+sections and an optional ToolContribution with an explicit capability-selection policy, rather than
+one framework enum variant per module. Missing sections in a complete source snapshot explicitly
+revoke previously observed revocable sections; omitted chronological updates preserve other sources.
+A candidate State remains separate until
 confirmation succeeds; no fallible local state transition happens after the durable commit.
 Skill loaders return ToolEffect::SkillLoaded with explicit skill and tool names. Runner applies these
 typed effects to the candidate before confirmation, without interpreting tool names or raw arguments.
@@ -131,11 +145,20 @@ Runner caps the combined effective Skill/MCP catalog text at 64 KiB after render
 retained categories. Oversized catalogs fail before context commit or tool application; entries and
 tool schemas are never silently discarded. This is separate from history/request token budgeting.
 
-Context is a Part on the current execution, never a separate queued Message. Its four categories
-replace complete values; omission preserves state and an explicit empty value revokes it. Providers
-share one model-text projection and preserve Item order. Dynamic rules/catalogs move out of system
-prompts. Instructions use only the global configuration and current working directory; tool targets
-never change that scope or trigger another rule read.
+Context is a Part on the current execution, never a separate queued Message. Typed categories are
+Instructions, SkillCatalog, ActiveSkill, McpCatalog and Environment; extensible Section values use
+(source, key) identity. Environment records cwd, date, UTC offset, OS and architecture as observed
+facts, not a live browser/host lookup during replay. Categories replace complete values; omission
+preserves state and an explicit empty value revokes it (Section uses None, while Some("") is an
+explicit empty body). Core/Profile sections stay fixed inside a window; source ownership is validated
+before confirmation. Providers share one model-text projection and preserve Item order. One renderer
+assembles initial and post-compaction system prefixes in Core, Profile, Environment, Instructions,
+Collaboration, Skills, MCP and then custom-source order. Dynamic changes append frozen Context records;
+provider adapters do not separately assemble prompts. Instructions use only the global configuration
+and current working directory; tool targets never change that scope or trigger another rule read.
+ResponseEnd preserves model-response boundaries without introducing model text. ContinuationReset
+clears earlier private continuations across history and current output during replay, while retaining
+the reset boundary; neither marker has a public Part or model-text representation.
 Prompt metadata shares XML escaping across Context, environment and Skill results; Markdown bodies
 remain verbatim. These tags are presentation, while Rust enums and host Parts carry identity.
 

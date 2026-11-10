@@ -195,7 +195,10 @@ fn execution_row(row: &Row<'_>) -> rusqlite::Result<MessageExecution> {
 }
 fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
     let payload: String = row.get("payload")?;
-    let body = if row.get::<_, String>("kind")? == "context_baseline" {
+    let body = if matches!(
+        row.get::<_, String>("kind")?.as_str(),
+        "context" | "context_baseline" | "response_end" | "continuation_reset"
+    ) {
         decode(payload)?
     } else {
         restore_body(row, decode(payload)?)?
@@ -212,11 +215,25 @@ fn part_row(row: &Row<'_>) -> rusqlite::Result<(MessageId, Part)> {
         },
     ))
 }
+fn public_content_row(row: &Row<'_>) -> rusqlite::Result<crate::PartContent> {
+    let payload: String = row.get("payload")?;
+    if row.get::<_, String>("kind")? == "context" {
+        let PartBody::Context { update } = decode(payload)? else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        Ok(crate::PartContent::Context {
+            update: update.update,
+        })
+    } else {
+        decode(payload)
+    }
+}
+
 fn restore_body(row: &Row<'_>, content: crate::PartContent) -> rusqlite::Result<PartBody> {
     use crate::{PartContent, ToolProgressView};
     use ash_core::ToolProgress;
     Ok(match content {
-        PartContent::Context { update } => PartBody::Context { update },
+        PartContent::Context { .. } => return Err(rusqlite::Error::InvalidQuery),
         PartContent::Received { input_ids } => PartBody::Received { input_ids },
         PartContent::Text { text } => PartBody::Text { text },
         PartContent::Image { media_type, alt } => PartBody::Image {
@@ -290,7 +307,7 @@ pub(super) fn head_preview(
           END AS preview
         FROM message_parts WHERE message_id=(SELECT head_message_id FROM branches
           WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1))
-        AND kind NOT IN ('context','context_baseline','received') ORDER BY position DESC LIMIT 1"#,
+        AND kind NOT IN ('context','context_baseline','received','response_end','continuation_reset') ORDER BY position DESC LIMIT 1"#,
         params![session.to_string(), crate::preview::PREVIEW_CHARS as u32],
         |row| Ok(crate::StepPreview { id: id(row, "id")?, body: decode(row.get("preview")?)? }),
     ).optional().map_err(db)
@@ -530,10 +547,10 @@ fn public_messages(
     )?;
     let mut parts: HashMap<MessageId, Vec<crate::PartView>> = HashMap::new();
     for (message_id, part) in query(c,
-        "SELECT p.id,p.message_id,p.position,p.payload FROM json_each(?1) ids JOIN message_parts p ON p.id=ids.value ORDER BY p.message_id,p.position",
+        "SELECT p.id,p.message_id,p.position,p.kind,p.payload FROM json_each(?1) ids JOIN message_parts p ON p.id=ids.value ORDER BY p.message_id,p.position",
         [&ids], |row| Ok((id::<MessageId>(row,"message_id")?, crate::PartView {
             id: id(row,"id")?, position: natural(row,"position")?, durability: crate::PartDurability::Confirmed,
-            body: decode(row.get("payload")?)?,
+            body: public_content_row(row)?,
         })))? {
         parts.entry(message_id).or_default().push(part);
     }
@@ -1436,9 +1453,15 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
         .map_err(db)?;
     for (i, part) in parts.iter().enumerate() {
         let body = &part.body;
-        let payload = match crate::PartContent::new(body, crate::PartDurability::Confirmed) {
-            Some(content) => encode(&content)?,
-            None => encode(body)?,
+        let payload = match body {
+            PartBody::Context { .. }
+            | PartBody::ContextBaseline { .. }
+            | PartBody::ResponseEnd
+            | PartBody::ContinuationReset => encode(body)?,
+            _ => match crate::PartContent::new(body, crate::PartDurability::Confirmed) {
+                Some(content) => encode(&content)?,
+                None => return Err(AppError::Conflict.into()),
+            },
         };
         let (input, result) = match body {
             PartBody::Tool { progress, .. } => match progress {
@@ -1457,6 +1480,8 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
             PartBody::Context { .. } => ("context", None),
             PartBody::Received { .. } => ("received", None),
             PartBody::ContextBaseline { .. } => ("context_baseline", None),
+            PartBody::ResponseEnd => ("response_end", None),
+            PartBody::ContinuationReset => ("continuation_reset", None),
             PartBody::Text { .. } => ("text", None),
             PartBody::Reasoning { .. } => ("reasoning", None),
             PartBody::Tool { .. } => ("tool", None),
@@ -1564,9 +1589,17 @@ pub(super) fn claim_authorized(
     tx.commit().map_err(db)?;
     Ok(Some((input, assistant)))
 }
-pub(super) fn withdraw(c: &mut Connection, id: MessageId, at: String) -> Result<Message> {
+pub(super) fn withdraw(
+    c: &mut Connection,
+    session: SessionId,
+    id: MessageId,
+    at: String,
+) -> Result<Message> {
     let tx = c.transaction().map_err(db)?;
     let original = stored_message_header(&tx, id)?.message;
+    if original.session_id != session {
+        return Err(AppError::NotFound.into());
+    }
     let mut input = load_parts(&tx, vec![original])?
         .pop()
         .ok_or(AppError::NotFound)?;
@@ -2071,7 +2104,7 @@ fn mode_name(mode: ash_core::InputMode) -> &'static str {
 
 fn clear_promotions(c: &Connection, execution: MessageId) -> Result<()> {
     c.execute(
-        "UPDATE messages SET steer_by=NULL WHERE steer_by=?1 AND delivery_kind IN ('queued','withdrawn')",
+        "UPDATE messages SET steer_by=NULL WHERE steer_by=?1 AND delivery_kind='queued'",
         [execution.to_string()],
     )
     .map_err(db)?;

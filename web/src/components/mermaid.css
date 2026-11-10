@@ -1,0 +1,39 @@
+.code-card:has([data-mermaid-preview]) .code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.code-card:has([data-mermaid-view='diagram']) > .code-block {
+  display: none;
+}
+.mermaid-diagram {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: auto;
+  padding: 14px;
+}
+.mermaid-error {
+  padding: 8px 14px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.mermaid-toggle {
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: inherit;
+}
+.mermaid-toggle:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .mermaid-toggle {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

@@ -167,7 +167,10 @@ export type McpServerListing = {
   instructions: string;
   tools: Array<CatalogEntry>;
 };
+export type EnvironmentContext = { cwd: string; date: string; utc_offset: string; os: string; arch: string };
 export type ContextUpdate =
+  | { kind: 'section'; source: string; key: string; text: string | null }
+  | { kind: 'environment'; environment: EnvironmentContext }
   | { kind: 'instructions'; files: Array<InstructionFile> }
   | { kind: 'skill_catalog'; entries: Array<SkillEntry> }
   | { kind: 'active_skill'; skill: ActiveSkill | null }
@@ -225,7 +228,6 @@ export type Snapshot = {
 export type BranchChange = { snapshot: Snapshot; draft: Input | null };
 export type Change =
   | { kind: 'project'; project: Project }
-  | { kind: 'preferences'; model: string }
   | { kind: 'session'; view: Session }
   | { kind: 'session_deleted'; session_id: string }
   | { kind: 'branch'; branch: Branch }

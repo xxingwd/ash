@@ -1,4 +1,5 @@
 use super::*;
+mod context;
 mod edit;
 use ash_core::{AshError, Content, ProviderData, ToolCallId, ToolOutput, ToolProgress};
 use serde_json::json;
@@ -12,7 +13,7 @@ fn debug_messages_include_inactive_branches_and_withdrawn_inputs() {
     let (_, shared) = complete(&mut c, root.id, "shared answer");
     let (_, old) = complete(&mut c, root.id, "old branch");
     let withdrawn = submit(&mut c, root.id, "withdrawn");
-    withdraw(&mut c, withdrawn.id, TIME.into()).unwrap();
+    withdraw(&mut c, root.session_id, withdrawn.id, TIME.into()).unwrap();
     let fork = fork_at(&mut c, root.session_id, Some(shared.id));
     let (_, new) = complete(&mut c, fork.id, "new branch");
     let all = debug_messages(&c, root.session_id, None, None).unwrap();
@@ -107,7 +108,7 @@ fn debug_branch_page_work_does_not_grow_with_unrelated_messages() {
     let detached: Vec<_> = (0..45)
         .map(|index| submit(&mut c, target.id, &format!("detached {index}")).id)
         .collect();
-    withdraw(&mut c, detached[10], TIME.into()).unwrap();
+    withdraw(&mut c, root.session_id, detached[10], TIME.into()).unwrap();
     let read = |c: &mut Connection| {
         let mut ids = Vec::new();
         let mut before = None;
@@ -146,7 +147,7 @@ fn debug_branch_pages_do_not_scan_many_sibling_branches() {
     let detached: Vec<_> = (0..45)
         .map(|index| submit(&mut c, target.id, &format!("detached {index}")).id)
         .collect();
-    withdraw(&mut c, detached[10], TIME.into()).unwrap();
+    withdraw(&mut c, root.session_id, detached[10], TIME.into()).unwrap();
     let read = |c: &mut Connection| {
         let mut ids = Vec::new();
         let mut before = None;
@@ -1547,7 +1548,7 @@ fn withdrawing_the_queue_head_preserves_later_input_order() {
             .collect::<Vec<_>>(),
         vec![first.id, second.id]
     );
-    withdraw(&mut c, first.id, TIME.into()).unwrap();
+    withdraw(&mut c, root.session_id, first.id, TIME.into()).unwrap();
     assert_eq!(
         message(&c, first.id).unwrap().queue_order(),
         first.queue_order()
@@ -1601,7 +1602,10 @@ fn process_pages_bound_payload_reads_and_keep_every_part_in_execution_order() {
     let (mut c, root) = fixture();
     submit(&mut c, root.id, "large execution");
     let (_, assistant) = claim(&mut c, root.id);
-    let mut parts = vec![Part::new(PartBody::ContextBaseline { values: vec![] })];
+    let mut parts = vec![Part::new(PartBody::ContextBaseline {
+        values: vec![],
+        system: String::new(),
+    })];
     parts.extend((0..999).map(|index| {
         Part::new(PartBody::Reasoning {
             text: format!("step {index}: {}", "hidden body ".repeat(300)),
@@ -2614,7 +2618,10 @@ fn overview_projects_bounded_content_without_loading_images_or_provider_data() {
         &c,
         assistant.id,
         99,
-        &[Part::new(PartBody::ContextBaseline { values: vec![] })],
+        &[Part::new(PartBody::ContextBaseline {
+            values: vec![],
+            system: String::new(),
+        })],
     )
     .unwrap();
     assert_eq!(head_preview(&c, root.session_id).unwrap(), before);
@@ -2646,7 +2653,10 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
     let received = Part::new(PartBody::Received {
         input_ids: vec![report.id],
     });
-    let mut parts = vec![Part::new(PartBody::ContextBaseline { values: vec![] })];
+    let mut parts = vec![Part::new(PartBody::ContextBaseline {
+        values: vec![],
+        system: String::new(),
+    })];
     parts.extend((0..990).map(|_| {
         Part::new(PartBody::Reasoning {
             text: "large thought ".repeat(200),
@@ -2661,7 +2671,8 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
                     path: "AGENTS.md".into(),
                     body: "large context ".repeat(40_000),
                 }],
-            },
+            }
+            .into(),
         }),
         Part::new(PartBody::Summary {
             progress: SummaryProgress::Finished {
@@ -2929,7 +2940,7 @@ fn withdrawing_promoted_followup_restores_original_mode() {
     let input = submit(&mut c, root.id, "queued");
     promote_input(&mut c, root.id, input.id, execution.id).unwrap();
 
-    let withdrawn = withdraw(&mut c, input.id, TIME.into()).unwrap();
+    let withdrawn = withdraw(&mut c, root.session_id, input.id, TIME.into()).unwrap();
     assert_eq!(withdrawn.input_mode(), Some(ash_core::InputMode::Followup));
     assert!(matches!(
         withdrawn.delivery(),
@@ -2960,19 +2971,14 @@ fn withdrawing_promoted_followup_restores_original_mode() {
 }
 
 #[test]
-fn finish_and_recovery_clear_legacy_withdrawn_promotions() {
+fn finish_and_recovery_preserve_withdrawn_original_modes() {
     for recovering in [false, true] {
         let (mut c, root) = fixture();
         submit(&mut c, root.id, "start");
         let (_, execution) = claim(&mut c, root.id);
         let input = submit(&mut c, root.id, "queued");
         promote_input(&mut c, root.id, input.id, execution.id).unwrap();
-        // Earlier hosts withdrew pending inputs without removing their promotion.
-        c.execute(
-            "UPDATE messages SET delivery_kind='withdrawn',delivery_at=?1 WHERE id=?2",
-            params![TIME, input.id.to_string()],
-        )
-        .unwrap();
+        withdraw(&mut c, root.session_id, input.id, TIME.into()).unwrap();
 
         if recovering {
             recover(&mut c, TIME).unwrap();

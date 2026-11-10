@@ -679,6 +679,116 @@ async fn subscription_snapshot(socket: &mut Socket, subscription: &Value) -> Val
     }
 }
 #[tokio::test]
+async fn project_order_and_model_preferences_persist_without_broadcasting() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let first = app.projects().await.unwrap()[0].id;
+    let second_dir = dir.path().join("aaa-second");
+    std::fs::create_dir(&second_dir).unwrap();
+    let second = app.create_project(second_dir, None).await.unwrap().id;
+    let (mut writer, writer_server) = rpc_server(app.clone()).await;
+    let (mut observer, observer_server) = rpc_server(app.clone()).await;
+    for socket in [&mut writer, &mut observer] {
+        send_rpc(
+            socket,
+            "init",
+            "initialize",
+            object!({"protocol_version":11}),
+        )
+        .await;
+        assert!(response(socket, "init").await.get("error").is_none());
+    }
+    send_rpc(
+        &mut observer,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"projects"}}),
+    )
+    .await;
+    let subscribed = response(&mut observer, "sub").await;
+    let snapshot =
+        subscription_snapshot(&mut observer, &subscribed["result"]["subscription_id"]).await;
+    assert_eq!(snapshot["projects"][0]["id"], first.to_string());
+    assert_eq!(snapshot["projects"][1]["id"], second.to_string());
+
+    send_rpc(
+        &mut writer,
+        "move",
+        "project/reorder",
+        object!({"project_id":second,"before_project_id":first}),
+    )
+    .await;
+    assert_eq!(
+        next_json(&mut writer).await,
+        object!({"jsonrpc":"2.0","id":"move","result":null})
+    );
+    send_rpc(&mut observer, "list", "project/list", object!({})).await;
+    let listed = next_json(&mut observer).await;
+    assert_eq!(
+        listed["id"], "list",
+        "No reorder event precedes the next response"
+    );
+    assert_eq!(listed["result"][0]["id"], second.to_string());
+
+    send_rpc(
+        &mut writer,
+        "default",
+        "model/setDefault",
+        object!({"model":"test/model"}),
+    )
+    .await;
+    assert_eq!(next_json(&mut writer).await["id"], "default");
+    let web = router(app.clone());
+    let saved = request(
+        &web,
+        "PUT",
+        "/api/settings/models",
+        object!({
+            "providers":{"test":{"api_key":"fixture","models":{
+                "model":{"protocol":"openai"},"added":{"protocol":"openai"}
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    send_rpc(
+        &mut observer,
+        "models",
+        "model/list",
+        object!({"current":null}),
+    )
+    .await;
+    let models = next_json(&mut observer).await;
+    assert_eq!(
+        models["id"], "models",
+        "Default and catalog changes do not broadcast"
+    );
+    assert_eq!(models["result"]["current"], "test/model");
+    assert!(models["result"]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|choice| choice["id"] == "test/added"));
+
+    send_rpc(
+        &mut observer,
+        "reload",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"projects"}}),
+    )
+    .await;
+    let subscribed = response(&mut observer, "reload").await;
+    let snapshot =
+        subscription_snapshot(&mut observer, &subscribed["result"]["subscription_id"]).await;
+    assert_eq!(snapshot["projects"][0]["id"], second.to_string());
+    writer.close(None).await.unwrap();
+    observer.close(None).await.unwrap();
+    writer_server.abort();
+    observer_server.abort();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     let dir = tempfile::tempdir().unwrap();
     let app = embedded(dir.path()).await;
@@ -690,7 +800,7 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "old-init",
         "initialize",
-        object!({"protocol_version":9}),
+        object!({"protocol_version":10}),
     )
     .await;
     assert_eq!(
@@ -701,12 +811,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":10}),
+        object!({ "protocol_version":11}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        10
+        11
     );
     send_rpc(
         &mut socket,
@@ -764,7 +874,7 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -845,7 +955,7 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     assert!(response(&mut socket, "init").await["error"].is_null());
@@ -922,7 +1032,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1037,7 +1147,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":10}),
+        object!({ "protocol_version":11}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1230,12 +1340,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 10}),
+        object!({"protocol_version": 11}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        10
+        11
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1285,7 +1395,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":10}),
+        object!({ "protocol_version":11}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1406,7 +1516,7 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1536,7 +1646,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1567,7 +1677,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         .await
         .unwrap();
     assert!(stored.parts.iter().any(|part| matches!(&part.body,
-        ash_core::PartBody::ContextBaseline { values } if values.iter().any(|value| matches!(value,
+        ash_core::PartBody::ContextBaseline { values, .. } if values.iter().any(|value| matches!(&value.update,
             ash_core::ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Local instructions")
         ))
     )));
@@ -1682,12 +1792,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        10
+        11
     );
     send_rpc(
         &mut socket,

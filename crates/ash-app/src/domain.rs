@@ -72,9 +72,6 @@ pub enum Change {
     Project {
         project: Project,
     },
-    Preferences {
-        model: String,
-    },
     Session {
         view: Box<SessionView>,
     },

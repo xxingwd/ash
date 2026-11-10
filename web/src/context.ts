@@ -2,6 +2,10 @@ import type { ContextUpdate } from './protocol';
 
 export function contextLabel(update: ContextUpdate): string {
   switch (update.kind) {
+    case 'section':
+      return '提示词已更新';
+    case 'environment':
+      return '环境已更新';
     case 'instructions':
       return '指令已更新';
     case 'skill_catalog':
@@ -15,6 +19,10 @@ export function contextLabel(update: ContextUpdate): string {
 
 export function contextTag(update: ContextUpdate): string {
   switch (update.kind) {
+    case 'section':
+      return '提示词';
+    case 'environment':
+      return '环境';
     case 'instructions':
       return '指令';
     case 'skill_catalog':
@@ -27,6 +35,10 @@ export function contextTag(update: ContextUpdate): string {
 
 export function contextPreview(update: ContextUpdate): string {
   switch (update.kind) {
+    case 'section':
+      return `${update.source}/${update.key}${update.text === null ? ' · 已撤销' : ''}`;
+    case 'environment':
+      return update.environment.cwd;
     case 'instructions':
       return update.files[0]?.path || '已撤销';
     case 'skill_catalog':
@@ -40,6 +52,12 @@ export function contextPreview(update: ContextUpdate): string {
 
 export function contextText(update: ContextUpdate): string {
   switch (update.kind) {
+    case 'section':
+      return update.text === null ? '之前的提示词段落已撤销' : update.text;
+    case 'environment': {
+      const environment = update.environment;
+      return `工作目录：${environment.cwd}\n日期：${environment.date}\nUTC 偏移：${environment.utc_offset}\n系统：${environment.os}\n架构：${environment.arch}`;
+    }
     case 'instructions':
       return update.files.map((file) => `${file.path}\n${file.body}`).join('\n\n') || '之前的指令已撤销';
     case 'skill_catalog':

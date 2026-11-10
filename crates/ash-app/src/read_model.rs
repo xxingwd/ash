@@ -138,12 +138,14 @@ impl PartView {
 impl PartContent {
     pub(crate) fn new(body: &PartBody, durability: PartDurability) -> Option<Self> {
         Some(match body {
-            PartBody::ContextBaseline { .. } => return None,
+            PartBody::ContextBaseline { .. }
+            | PartBody::ResponseEnd
+            | PartBody::ContinuationReset => return None,
             PartBody::Received { input_ids } => PartContent::Received {
                 input_ids: input_ids.clone(),
             },
             PartBody::Context { update } => PartContent::Context {
-                update: update.clone(),
+                update: update.update.clone(),
             },
             PartBody::Text { text } => PartContent::Text { text: text.clone() },
             PartBody::Image {
@@ -221,7 +223,14 @@ impl MessageOverview {
         confirmed_through: Option<PartId>,
     ) -> Self {
         let parts = parts
-            .filter(|(part, _)| !matches!(part.body, PartBody::ContextBaseline { .. }))
+            .filter(|(part, _)| {
+                !matches!(
+                    part.body,
+                    PartBody::ContextBaseline { .. }
+                        | PartBody::ResponseEnd
+                        | PartBody::ContinuationReset
+                )
+            })
             .collect::<Vec<_>>();
         let input = matches!(message.state, MessageState::Input { .. });
         let last = parts.last().map(|(part, _)| part.id);
@@ -364,7 +373,14 @@ impl MessageView {
                 .parts
                 .iter()
                 .rev()
-                .find(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                .find(|part| {
+                    !matches!(
+                        part.body,
+                        PartBody::ContextBaseline { .. }
+                            | PartBody::ResponseEnd
+                            | PartBody::ContinuationReset
+                    )
+                })
                 .map(|part| part.id),
         );
         Self::with_parts(

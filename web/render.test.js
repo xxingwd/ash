@@ -544,12 +544,15 @@ try {
     const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
     return {
       max: parseFloat(style.maxHeight),
-      expected: Math.min(12 * line, innerHeight * 0.36),
+      expected: Math.min(18 * line, innerHeight * 0.54),
       overflow: style.overflowY,
     };
   });
   assert.equal(cap.overflow, 'auto');
-  assert.ok(cap.max <= cap.expected + 1, 'Concise never exceeds twelve text lines');
+  assert.ok(
+    Math.abs(cap.max - cap.expected) <= 1,
+    'Process cap matches eighteen lines or 54% of the viewport',
+  );
   assert.equal(
     await running.locator('.process-window [data-step="text"]').count(),
     1,

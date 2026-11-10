@@ -70,7 +70,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 10, instance_id: 'fixture-instance' };
+      return { protocol_version: 11, instance_id: 'fixture-instance' };
     case 'model/list':
       return {
         current: 'fixture/coding',
@@ -237,13 +237,16 @@ try {
       await page.setViewportSize(viewport);
       const geometry = await queue.evaluate((node) => {
         const list = node.querySelector('ol'),
+          scrollport = node.querySelector('.pending-list'),
           button = node.querySelector('button'),
           composer = document.getElementById('composer');
         return {
           queue: node.getBoundingClientRect().bottom,
           composer: composer.getBoundingClientRect().top,
           bottom: composer.getBoundingClientRect().bottom,
-          scrollable: list.scrollHeight > list.clientHeight,
+          scrollable:
+            scrollport.scrollHeight > scrollport.clientHeight &&
+            getComputedStyle(scrollport).overflowY === 'auto',
           width: button.getBoundingClientRect().width,
           height: button.getBoundingClientRect().height,
           rows: [...list.children].map((row) => {
