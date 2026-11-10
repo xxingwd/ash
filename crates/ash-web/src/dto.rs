@@ -717,12 +717,37 @@ pub struct McpServerListing {
 }
 
 #[derive(Clone, Serialize, TS)]
+pub struct EnvironmentContext {
+    pub cwd: String,
+    pub date: String,
+    pub utc_offset: String,
+    pub os: String,
+    pub arch: String,
+}
+
+#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContextUpdate {
-    Instructions { files: Vec<InstructionFile> },
-    SkillCatalog { entries: Vec<SkillEntry> },
-    ActiveSkill { skill: Option<ActiveSkill> },
-    McpCatalog { servers: Vec<McpServerListing> },
+    Section {
+        source: String,
+        key: String,
+        text: Option<String>,
+    },
+    Environment {
+        environment: EnvironmentContext,
+    },
+    Instructions {
+        files: Vec<InstructionFile>,
+    },
+    SkillCatalog {
+        entries: Vec<SkillEntry>,
+    },
+    ActiveSkill {
+        skill: Option<ActiveSkill>,
+    },
+    McpCatalog {
+        servers: Vec<McpServerListing>,
+    },
 }
 
 impl From<&core::InstructionFile> for InstructionFile {
@@ -778,6 +803,20 @@ impl From<&core::McpServerListing> for McpServerListing {
 impl From<&core::ContextUpdate> for ContextUpdate {
     fn from(value: &core::ContextUpdate) -> Self {
         match value {
+            core::ContextUpdate::Section { source, key, text } => Self::Section {
+                source: source.clone(),
+                key: key.clone(),
+                text: text.clone(),
+            },
+            core::ContextUpdate::Environment { environment } => Self::Environment {
+                environment: EnvironmentContext {
+                    cwd: environment.cwd.clone(),
+                    date: environment.date.clone(),
+                    utc_offset: environment.utc_offset.clone(),
+                    os: environment.os.clone(),
+                    arch: environment.arch.clone(),
+                },
+            },
             core::ContextUpdate::Instructions { files } => Self::Instructions {
                 files: files.iter().map(Into::into).collect(),
             },
@@ -1590,6 +1629,7 @@ pub(crate) fn typescript() -> String {
         SkillEntry::decl(&config),
         ActiveSkill::decl(&config),
         McpServerListing::decl(&config),
+        EnvironmentContext::decl(&config),
         ContextUpdate::decl(&config),
         PartBody::decl(&config),
         Part::decl(&config),
@@ -1693,6 +1733,47 @@ mod tests {
     }
 
     #[test]
+    fn prompt_context_updates_expose_typed_sections_and_recorded_environment() {
+        let updates = [
+            ash_core::ContextUpdate::Section {
+                source: "profile".into(),
+                key: "rules".into(),
+                text: None,
+            },
+            ash_core::ContextUpdate::Environment {
+                environment: ash_core::EnvironmentContext {
+                    cwd: "/historical/workspace".into(),
+                    date: "2025-01-02".into(),
+                    utc_offset: "-05:00".into(),
+                    os: "linux".into(),
+                    arch: "aarch64".into(),
+                },
+            },
+        ];
+        let dto: Vec<_> = updates.iter().map(super::ContextUpdate::from).collect();
+        insta::assert_json_snapshot!(dto, @r#"
+        [
+          {
+            "kind": "section",
+            "source": "profile",
+            "key": "rules",
+            "text": null
+          },
+          {
+            "kind": "environment",
+            "environment": {
+              "cwd": "/historical/workspace",
+              "date": "2025-01-02",
+              "utc_offset": "-05:00",
+              "os": "linux",
+              "arch": "aarch64"
+            }
+          }
+        ]
+        "#);
+    }
+
+    #[test]
     fn message_hides_context_baselines_but_keeps_context_updates() {
         let update = ash_core::ContextUpdate::Instructions { files: Vec::new() };
         let mut message = Message::input(
@@ -1705,15 +1786,62 @@ mod tests {
         );
         message.parts = vec![
             ash_core::Part::new(ash_core::PartBody::ContextBaseline {
-                values: vec![update.clone()],
+                values: vec![update.clone().into()],
+                system: "frozen system".into(),
             }),
-            ash_core::Part::new(ash_core::PartBody::Context { update }),
+            ash_core::Part::new(ash_core::PartBody::ResponseEnd),
+            ash_core::Part::new(ash_core::PartBody::ContinuationReset),
+            ash_core::Part::new(ash_core::PartBody::Context {
+                update: update.into(),
+            }),
         ];
         let json = serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&message)))
             .unwrap();
         assert_eq!(json["parts"].as_array().unwrap().len(), 1);
         assert_eq!(json["parts"][0]["body"]["kind"], "context");
         assert_eq!(json["parts"][0]["body"]["update"]["kind"], "instructions");
+    }
+
+    #[test]
+    fn internal_response_markers_do_not_hide_the_final_answer_or_count_as_process() {
+        let session = SessionId::new();
+        let branch_id = BranchId::new();
+        let mut branch = Branch::root(branch_id, session);
+        let mut input = Message::input(
+            MessageId::new(),
+            session,
+            branch_id,
+            "question".into(),
+            QueueOrder(1),
+            String::new(),
+        );
+        let mut assistant = branch
+            .claim(&mut input, MessageId::new(), String::new())
+            .unwrap();
+        let answer = ash_core::Part::text("final answer");
+        assistant
+            .confirm(
+                vec![
+                    answer.clone(),
+                    ash_core::Part::new(ash_core::PartBody::ResponseEnd),
+                    ash_core::Part::new(ash_core::PartBody::ContinuationReset),
+                ],
+                Usage::default(),
+            )
+            .unwrap();
+        assistant
+            .finish(MessageResult::Yielded, "later".into(), Usage::default())
+            .unwrap();
+        let view = ash_app::MessageView::new(&assistant);
+        assert_eq!(view.overview.process_count, 0);
+        assert_eq!(view.overview.outside, vec![answer.id]);
+        assert_eq!(view.overview.copy.as_ref().unwrap().part_id, answer.id);
+        let dto = serde_json::to_value(super::Message::from(&view)).unwrap();
+        assert_eq!(dto["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            dto["parts"][0]["body"],
+            serde_json::json!({"kind": "text", "text": "final answer"})
+        );
     }
 
     #[test]

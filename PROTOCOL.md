@@ -1,4 +1,4 @@
-# Ash Web 协议 v10
+# Ash Web 协议 v11
 
 Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端同时更新，不兼容旧 Turn/Entry
 客户端。具体字段以 ash-web/src/dto.rs 和生成的 web/src/protocol.ts 为准。架构见
@@ -25,7 +25,7 @@ Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务�
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| initialize | `{protocol_version:10}` → `{protocol_version:10,instance_id}` |
+| initialize | `{protocol_version:11}` → `{protocol_version:11,instance_id}` |
 | project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
 | project/reorder | project_id、before_project_id（null 表示末尾）→ null；保存项目顺序，不广播 |
 | model/list、model/setDefault | 模型目录/默认模型，不返回凭据 |
@@ -129,15 +129,23 @@ Summary 只有必需的 progress，为 Running（started_at）、Finished（text
 通过 MessageUpdate 的临时 Parts 发布，结束后以同一 PartId 确认。摘要正文仅在成功后出现，
 不提供百分比进度。Failed/Cancelled 不截断上下文或替换之前的成功摘要。
 Context 是 `{kind:"context",update:ContextUpdate}`，由宿主确认，默认折叠展示。update.kind 为
-instructions、skill_catalog、active_skill、mcp_catalog，分别携带 files、entries、skill、
-servers；每次完整替换该类别，空值撤销，历史内容保持不变。旧 agents 类别仅由离线迁移转为历史 Text，
-不再作为实时 Context 读取。初始有效上下文和成功压缩后的
-完整最新有效上下文保存在内部 ContextBaseline Part，不暴露为公开 Part 或 Summary DTO。
-后续变化追加 Context Part，不重写已有前缀。成功压缩将包括保留尾部变化的最新有效上下文作为
-baseline 与 Finished Summary 原子确认；旧窗口更新仅从模型投影移除，持久历史保留。失败或取消
-保留原上下文。模型请求中的 baseline 使用 `<context kind="...">`，后续更新使用
-`<context_update kind="...">`；Summary 不保存 context。服务端和客户端须统一使用协议 v10，旧版本
-初始化会拒绝。协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
+instructions、skill_catalog、active_skill、mcp_catalog，分别携带 files、entries、skill、servers；
+另有 `section {source,key,text:string|null}` 与
+`environment {environment:{cwd,date,utc_offset,os,arch}}`。每次完整替换该类别，Section 按
+(source,key) 区分；null 撤销 Section，空字符串是显式空正文，其他可撤销类别仍使用原有空值。
+Environment 展示记录中的历史环境，不从浏览器或当前宿主推断。旧 agents 类别仅由历史离线迁移
+转为 Text，不再作为实时 Context 读取。公开 update 只含类型化语义，不暴露内部冻结正文或 system。
+初始和成功压缩后的完整有效上下文保存为内部 ContextBaseline Part，包含 ContextRecord 数组
+（类型化 update 与确认时冻结的段落 text）及完整冻结 system 字符串。它不暴露为公开 Part 或
+Summary DTO。初始段落按统一顺序进入 system，后续变化追加 Context Part，不重写已有前缀。
+成功压缩将包括保留尾部变化的最新有效上下文作为 baseline，与 Finished Summary 原子确认；
+新 system 由冻结段落组装，恢复直接使用保存的 system 字节，不以新版 renderer 重写历史。
+旧窗口更新仅从模型投影移除，持久历史保留。失败或取消保留原上下文。system 段落使用
+`<context kind="...">`，后续更新使用 `<context_update kind="...">`；Summary 不保存 context。
+内部 ResponseEnd/ContinuationReset 不发送公开 Part，不计入过程数量，也不影响最终 Text 的选择。
+前者保留模型回复边界，后者使恢复投影丢弃其前的私有 continuation，并保留 reset 边界；均不产生模型正文。
+服务端和客户端须统一使用协议 v11，v10 及更旧版本初始化会拒绝。
+协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
 
@@ -267,4 +275,4 @@ PartBody.received { input_ids } 仅保存同会话本地输入身份；用户正
 Summary.finished 增加 covered_part：null 表示完整历史覆盖；非 null 与 covered_through 一起
 指向当前执行已确认前缀，之后的 Parts 仍按顺序重放。
 
-该历史版本初始化要求 v8；当前使用 v10，不提供旧版本兼容解释，前端与服务端必须同时更新。
+该历史版本初始化要求 v8；当前使用 v11，不提供旧版本兼容解释，前端与服务端必须同时更新。

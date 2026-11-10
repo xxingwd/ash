@@ -11,7 +11,7 @@ from migration_fixture import load_migration
 
 migration = load_migration(18)
 SCHEMA17 = (Path(__file__).parent / 'fixtures/messages-schema17.sql').read_text()
-RUNTIME = Path(__file__).parent.parent / 'crates/ash-app/src/storage/messages.sql'
+RUNTIME = Path(__file__).parent / 'fixtures/messages-schema19.sql'
 
 
 class DerivedMessageColumnsRetirementTests(unittest.TestCase):

@@ -3,7 +3,48 @@
 生产路径已统一到 Message/Part/Branch；不保留旧 Turn/Entry Store、DTO、客户端投影或双读双写。
 这是源码与数据库的同步替换，不表示远程发布或实际用户数据重置。
 
-## 项目顺序：schema 19
+## 当前：统一 Prompt 窗口：schema 20 / 协议 v11
+
+Context Part 的 update 现在是内部 `ContextRecord {update,text,model_text}`：类型化语义与确认时冻结的模型
+段落正文同时持久化。ContextBaseline 保存 records 和该窗口完整冻结的 system 字符串；
+恢复不重新读取当前文件、当前日期或新版 renderer。新增 Section（source/key 身份）与类型化
+Environment（cwd/date/utc_offset/os/arch），以及不公开的 ResponseEnd/ContinuationReset 边界。
+公开 Context DTO 仍只暴露类型化 update，新增 section/environment 类别；Web 握手升至 v11，
+v10 客户端明确拒绝，前后端必须同步更新。
+
+正常启动只接受新库或 schema 20；旧库通过显式离线脚本迁移，不在运行时保留兼容解码。
+
+```sh
+python3 scripts/migrate-schema19.py --data-dir ~/.ash --apply # schema 18 → 19
+python3 scripts/migrate-schema20.py --data-dir ~/.ash         # 预览 19 → 20
+python3 scripts/migrate-schema20.py --data-dir ~/.ash --apply
+```
+
+停止使用目标目录的全部 Ash 进程后执行。脚本取得 ash.lock，创建 0600 SQLite 完整备份，
+在单事务内转换并校验完整性和外键；失败回滚，重复执行不改动。20 的脚本使用 Rust 工具链
+构建离线上下文转换器，需要在当前仓库中执行；不读取当前 AGENTS、技能或系统环境充当历史值。
+
+这是数据兼容转换，并非原始提示词逐字重放。旧库没有冻结 system、历史 Environment 和完整的
+内部回复/continuation reset 边界；旧类型化上下文转换为 ContextRecord 并冻结重建正文，baseline
+增加 migration/schema19 Section 明确标记这些缺失事实。system 由这些记录重建；当前环境与
+Core/Profile 在下一次执行时作为新观察记录。每个旧执行末尾追加 ContinuationReset，使旧模型
+续传状态失效；原 provider 数据保留。未知内部回复边界不伪造为 ResponseEnd。
+Message/Part/Branch 身份、旧 Part 位置及 rowid、输入队列、工具参数/结果、图片和配置保留。
+部署需要同时更新协议 v11 的前后端。
+
+2026-11-10 已按用户指令将本机 `~/.ash/ash.sqlite3` 从 18 经 19 升级至 20。
+备份（权限均为 0600）：
+
+- `~/.ash/ash.sqlite3.before-schema19-023155541ddc490ba67cebe865409a04.bak`
+- `~/.ash/ash.sqlite3.before-schema20-11c3f661179b4a34a6aadcdfc6769f73.bak`
+
+先在完整副本演练，并使用新版 App 读取 815 个会话视图和全部 8,273 条消息的完整及公开投影。
+正式升级后对照 schema19 备份逐表核对：12 个项目、815 个会话、977 条分支、8,273 条消息、
+289 条图片数据、376 条 Agent 创建记录及偏好完全一致；所有旧 Part 的 ID、rowid、位置、
+私有参数/结果、provider 数据及非 Context 正文保留。128 条 Context 和 607 条 baseline 转换，
+2,855 个旧执行追加 reset。完整性和外键检查通过；8081 后端已恢复并验证协议 v11 握手。
+
+## 历史：项目顺序：schema 19
 
 项目顺序现由服务端持久化，`projects.sort_order INTEGER` 只用于存储；公开 Project 结构不增加
 字段，`projects` 返回的有序数组是权威顺序。新目录首次登记追加到末尾，重复登记、重命名、归档
@@ -173,7 +214,7 @@ MCP 图片及结构化结果进入现有工具内容链路；音频及不支持�
 
 ## 数据边界
 
-当前 SQLite schema 为 19。正常启动仅支持新建库或同版本库；旧版本（包括 schema 18）和未知版本
+当前 SQLite schema 为 20。正常启动仅支持新建库或同版本库；旧版本（包括 schema 19）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
 编辑已消费输入的保留前缀与 `preserved` 终态只改变运行时物化和公开结果，不需要 schema 迁移，
@@ -186,8 +227,8 @@ schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes`
 退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
 `scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
 2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见该次迁移的历史提交；
-这是历史操作，不表示已升级到当前 schema 19。本轮没有迁移用户目录或重启服务；部署新版前仍须依次执行
-15 → 16 → 17 → 18 → 19，并同步更新匹配的前后端。
+这是历史操作，不表示已升级到当前 schema 20。本轮没有迁移用户目录或重启服务；离线升级链为
+15 → 16 → 17 → 18 → 19 → 20，最后一步的历史信息边界见本文顶部。
 
 schema 6 为会话增加 `updated_at`。当前规则：创建或复制时初始化，仅新的 Followup / Steer
 入队时与消息同事务更新，不区分输入来源，取现有时间与入队时间的最大值，不因时钟回拨而倒退。
@@ -262,7 +303,8 @@ python3 scripts/migrate-schema13.py --data-dir ~/.ash --apply
 Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_payload 中保存的真实 changes；
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
-旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6；当前需继续升级至 schema 19，并同步更新匹配的前后端。
+旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6。
+后续需依次升级至 schema 20；重建历史上下文的限制见本文顶部。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 

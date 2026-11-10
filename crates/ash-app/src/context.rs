@@ -111,14 +111,23 @@ fn projection_resolved(
                         ash_core::PartBody::Received { input_ids } => {
                             output.extend(input_ids.iter().map(|id| (position, inputs[id].clone())))
                         }
-                        ash_core::PartBody::ContextBaseline { values } => {
-                            result.reset_baseline(values.clone());
+                        ash_core::PartBody::ContextBaseline { values, system } => {
+                            result.reset_baseline(values.clone(), system.clone());
                             output.retain(|(_, item): &(usize, Arc<ash_core::Item>)| {
                                 !matches!(
                                     item.as_ref(),
-                                    ash_core::Item::Context(_) | ash_core::Item::Continuation(_)
+                                    ash_core::Item::Context(_)
+                                        | ash_core::Item::Continuation(_)
+                                        | ash_core::Item::ContinuationReset
                                 )
                             });
+                        }
+                        ash_core::PartBody::ContinuationReset => {
+                            result.invalidate_continuations();
+                            output.retain(|(_, item): &(usize, Arc<ash_core::Item>)| {
+                                !matches!(item.as_ref(), ash_core::Item::Continuation(_))
+                            });
+                            output.push((position, Arc::new(ash_core::Item::ContinuationReset)));
                         }
                         ash_core::PartBody::Summary {
                             progress:
@@ -135,7 +144,8 @@ fn projection_resolved(
                                     )
                                     .effective_context()
                                     .into_updates();
-                                result = ModelContext::default().with_baseline(baseline);
+                                let system = ash_core::render_system(&baseline);
+                                result = ModelContext::default().with_baseline(baseline, system);
                                 input = Some(ModelContext::continuation_input());
                                 let covered = positions[covered_part];
                                 output.retain(|(position, item)| {
@@ -144,6 +154,7 @@ fn projection_resolved(
                                             item.as_ref(),
                                             ash_core::Item::Context(_)
                                                 | ash_core::Item::Continuation(_)
+                                                | ash_core::Item::ContinuationReset
                                         )
                                 });
                             }
@@ -198,7 +209,10 @@ mod tests {
         use ash_core::{Part, PartBody, SummaryProgress};
         for covered in [
             Part::text("covered"),
-            Part::new(PartBody::ContextBaseline { values: vec![] }),
+            Part::new(PartBody::ContextBaseline {
+                values: vec![],
+                system: String::new(),
+            }),
         ] {
             let session = SessionId::new();
             let branch_id = BranchId::new();
@@ -268,6 +282,98 @@ mod tests {
     }
 
     #[test]
+    fn continuation_resets_clear_history_and_current_data_but_preserve_boundaries() {
+        use ash_core::{Item, Part, PartBody, ProviderData};
+        let session = SessionId::new();
+        let branch_id = BranchId::new();
+        let mut branch = Branch::root(branch_id, session);
+        let continuation = |text: &str| {
+            let mut part = Part::text(text);
+            part.provider = Some(ProviderData {
+                tools_hash: None,
+                route: "p/m".into(),
+                protocol: "openai".into(),
+                model: "m".into(),
+                data: serde_json::json!({"id": text}),
+            });
+            part
+        };
+        let mut first_input = Message::input(
+            MessageId::new(),
+            session,
+            branch_id,
+            "first".into(),
+            QueueOrder(1),
+            String::new(),
+        );
+        let mut first = branch
+            .claim(&mut first_input, MessageId::new(), String::new())
+            .unwrap();
+        first
+            .confirm(
+                vec![
+                    continuation("old history"),
+                    Part::new(PartBody::ResponseEnd),
+                ],
+                Usage::default(),
+            )
+            .unwrap();
+        first
+            .finish(MessageResult::Yielded, "later".into(), Usage::default())
+            .unwrap();
+        let mut next_input = Message::input(
+            MessageId::new(),
+            session,
+            branch_id,
+            "next".into(),
+            QueueOrder(2),
+            String::new(),
+        );
+        let mut next = branch
+            .claim(&mut next_input, MessageId::new(), String::new())
+            .unwrap();
+        next.confirm(
+            vec![
+                continuation("old current"),
+                Part::new(PartBody::ContinuationReset),
+                continuation("new current"),
+                Part::new(PartBody::ResponseEnd),
+            ],
+            Usage::default(),
+        )
+        .unwrap();
+        let context = projection(
+            &[first_input, first, next_input, next.clone()],
+            Some(next.id),
+            "p/m",
+            "openai",
+            "m",
+        );
+        assert!(!context.history()[0]
+            .1
+            .iter()
+            .any(|item| matches!(item.as_ref(), Item::Continuation(_))));
+        assert!(matches!(
+            context.history()[0].1.last().unwrap().as_ref(),
+            Item::ResponseEnd
+        ));
+        let items = context.current().unwrap().1;
+        assert!(matches!(items[1].as_ref(), Item::ContinuationReset));
+        let continuations: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item.as_ref() {
+                Item::Continuation(data) => Some(data.data.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            continuations,
+            vec![serde_json::json!({"id": "new current"})]
+        );
+        assert!(matches!(items.last().unwrap().as_ref(), Item::ResponseEnd));
+    }
+
+    #[test]
     fn a_later_baseline_removes_old_updates_from_the_retained_exchange() {
         use ash_core::{ContextUpdate, InstructionFile, Item, Part, PartBody, SummaryProgress};
         let value = ContextUpdate::Instructions {
@@ -294,7 +400,7 @@ mod tests {
             .confirm(
                 vec![
                     Part::new(PartBody::Context {
-                        update: value.clone(),
+                        update: value.clone().into(),
                     }),
                     Part::text("answer"),
                 ],
@@ -317,7 +423,8 @@ mod tests {
                         },
                     }),
                     Part::new(PartBody::ContextBaseline {
-                        values: vec![value.clone()],
+                        values: vec![value.clone().into()],
+                        system: "frozen baseline".into(),
                     }),
                 ],
                 Usage::default(),
@@ -325,7 +432,7 @@ mod tests {
             .unwrap();
         let loaded = projection(&[input, assistant, compaction], None, "p/m", "openai", "m");
         let mut expected = ModelContext::default()
-            .with_baseline(vec![value])
+            .with_baseline(vec![value.into()], "frozen baseline".into())
             .with_summary("summary".into());
         expected.push(
             "retained".into(),

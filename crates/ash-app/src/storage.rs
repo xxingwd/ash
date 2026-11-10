@@ -156,9 +156,9 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=19; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 19 {
-                        return Err(db(format!("unsupported schema version {version}; expected 19 (use scripts/migrate-schema19.py for schema 18; upgrade older schemas in order)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=20; COMMIT;"].concat()).map_err(db)?;
+                    } else if version != 20 {
+                        return Err(db(format!("unsupported schema version {version}; expected 20 (use scripts/migrate-schema20.py for schema 19; upgrade older schemas in order; see MIGRATING.md for reconstruction limits)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -803,4 +803,54 @@ fn create_session_in(tx: &rusqlite::Transaction<'_>, value: &Session) -> Result<
     tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
     messages::create_root(tx, &Branch::root(value.selected_branch_id, value.id))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_databases_use_schema_twenty_and_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        store.close().await.unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        let version: i64 = database
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+        drop(database);
+        Store::open(directory.path())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_nineteen_is_rejected_before_recovery_without_rewriting_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE original(payload TEXT);\n                 INSERT INTO original VALUES('{\"kind\":\"context_baseline\",\"values\":[]}');\n                 PRAGMA user_version=19;",
+            )
+            .unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("schema 19 was accepted"),
+        };
+        assert!(error.contains("expected 20"), "{error}");
+        assert!(error.contains("migrate-schema20.py"), "{error}");
+        assert!(!error.contains("migrate-schema19.py"), "{error}");
+        let version: i64 = database
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 19);
+        let payload: String = database
+            .query_row("SELECT payload FROM original", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(payload, r#"{"kind":"context_baseline","values":[]}"#);
+    }
 }

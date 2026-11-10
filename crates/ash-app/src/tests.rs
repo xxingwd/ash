@@ -1,5 +1,6 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
 mod edit;
+mod prompt;
 mod storage_reads;
 use ash_core::{
     AppError, AshError, BranchId, Delivery, Input, Message, MessageId, MessageResult, ModelClient,
@@ -826,7 +827,7 @@ async fn default_model_changes_persist_without_project_broadcasts() {
 
 #[tokio::test]
 async fn obsolete_and_unknown_schemas_are_rejected_without_modifying_the_database() {
-    for version in [6, 7, 8, 9, 10, 11, 12, 18, 99] {
+    for version in [6, 7, 8, 9, 10, 11, 12, 18, 19, 99] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ash.sqlite3");
         let database = rusqlite::Connection::open(&path).unwrap();
@@ -1656,8 +1657,8 @@ async fn schema_seventeen_is_rejected_without_rewriting_history() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("schema 17 was accepted"),
     };
-    assert!(error.contains("expected 19"), "{error}");
-    assert!(error.contains("migrate-schema19.py"), "{error}");
+    assert!(error.contains("expected 20"), "{error}");
+    assert!(error.contains("migrate-schema20.py"), "{error}");
     assert_eq!(
         database
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -2963,7 +2964,10 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
             .iter()
             .filter(|part| !matches!(
                 part.body,
-                PartBody::Context { .. } | PartBody::ContextBaseline { .. }
+                PartBody::Context { .. }
+                    | PartBody::ContextBaseline { .. }
+                    | PartBody::ResponseEnd
+                    | PartBody::ContinuationReset
             ))
             .count(),
         1
@@ -3321,12 +3325,12 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
     let receipt = Part::new(PartBody::Received {
         input_ids: vec![first],
     });
-    let update = ash_core::ContextUpdate::Instructions {
+    let update = ash_core::ContextRecord::new(ash_core::ContextUpdate::Instructions {
         files: vec![ash_core::InstructionFile {
             path: "AGENTS.md".into(),
             body: "latest instructions".into(),
         }],
-    };
+    });
     let tail = Part::text("answer before compaction");
     store
         .confirm(
@@ -3401,6 +3405,7 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
                     },
                 }),
                 Part::new(PartBody::ContextBaseline {
+                    system: ash_core::render_system(std::slice::from_ref(&update)),
                     values: vec![update],
                 }),
             ],

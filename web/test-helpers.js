@@ -521,7 +521,7 @@ export async function mockConversation(
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 10, instance_id: 'fixture-instance' };
+        return { protocol_version: 11, instance_id: 'fixture-instance' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -654,7 +654,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 10 });
+    await call('initialize', { protocol_version: 11 });
     return await call(method, params);
   } finally {
     socket.close();

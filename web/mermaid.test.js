@@ -117,7 +117,7 @@ try {
     }
   }
 
-  // A closed fence renders without waiting for its containing Text to finish.
+  // Render only after the Text finishes; a subsequent Text can still be streaming.
   const message = makeMessage('stream-entry', 'render-session', [textPart('stream-text', fence(flow))], {
     parent_id: 'output-entry',
     execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
@@ -125,7 +125,7 @@ try {
   fixture.emit(message);
   const streaming = page.locator('#message-stream-entry');
   await streaming.locator('code[data-language="mermaid"]').waitFor();
-  await streaming.locator('.mermaid-diagram').waitFor();
+  assert.equal(await streaming.locator('.mermaid-diagram').count(), 0);
   message.parts.push(textPart('later-text', 'Streaming next block'));
   fixture.emit(message);
   await streaming.locator('.mermaid-diagram').waitFor();

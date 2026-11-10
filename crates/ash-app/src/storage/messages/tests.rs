@@ -1,4 +1,5 @@
 use super::*;
+mod context;
 mod edit;
 use ash_core::{AshError, Content, ProviderData, ToolCallId, ToolOutput, ToolProgress};
 use serde_json::json;
@@ -1601,7 +1602,10 @@ fn process_pages_bound_payload_reads_and_keep_every_part_in_execution_order() {
     let (mut c, root) = fixture();
     submit(&mut c, root.id, "large execution");
     let (_, assistant) = claim(&mut c, root.id);
-    let mut parts = vec![Part::new(PartBody::ContextBaseline { values: vec![] })];
+    let mut parts = vec![Part::new(PartBody::ContextBaseline {
+        values: vec![],
+        system: String::new(),
+    })];
     parts.extend((0..999).map(|index| {
         Part::new(PartBody::Reasoning {
             text: format!("step {index}: {}", "hidden body ".repeat(300)),
@@ -2614,7 +2618,10 @@ fn overview_projects_bounded_content_without_loading_images_or_provider_data() {
         &c,
         assistant.id,
         99,
-        &[Part::new(PartBody::ContextBaseline { values: vec![] })],
+        &[Part::new(PartBody::ContextBaseline {
+            values: vec![],
+            system: String::new(),
+        })],
     )
     .unwrap();
     assert_eq!(head_preview(&c, root.session_id).unwrap(), before);
@@ -2646,7 +2653,10 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
     let received = Part::new(PartBody::Received {
         input_ids: vec![report.id],
     });
-    let mut parts = vec![Part::new(PartBody::ContextBaseline { values: vec![] })];
+    let mut parts = vec![Part::new(PartBody::ContextBaseline {
+        values: vec![],
+        system: String::new(),
+    })];
     parts.extend((0..990).map(|_| {
         Part::new(PartBody::Reasoning {
             text: "large thought ".repeat(200),
@@ -2661,7 +2671,8 @@ fn mixed_large_process_preserves_overview_capabilities_and_every_public_fact() {
                     path: "AGENTS.md".into(),
                     body: "large context ".repeat(40_000),
                 }],
-            },
+            }
+            .into(),
         }),
         Part::new(PartBody::Summary {
             progress: SummaryProgress::Finished {

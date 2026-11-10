@@ -15,11 +15,6 @@ pub(crate) const CONTINUATION_PROTOCOL: &str = "responses";
 
 pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut input = Vec::new();
-    for value in req.context.baseline().into_iter().flatten() {
-        input.push(
-            json!({"role": "user", "content": responses_content(&value.baseline_input().content)}),
-        );
-    }
     if let Some(summary) = req.context.summary() {
         input.push(json!({"role": "assistant", "content": summary}));
     }
@@ -98,7 +93,11 @@ fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
                     input.push(json!({"role": "user", "content": responses_content(&attachments)}));
                 }
             }
-            Item::Text(_) | Item::Thought { .. } | Item::Continuation(_) => {}
+            Item::Text(_)
+            | Item::Thought { .. }
+            | Item::Continuation(_)
+            | Item::ResponseEnd
+            | Item::ContinuationReset => {}
         }
     }
     if !text.is_empty() {

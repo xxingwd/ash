@@ -12,7 +12,7 @@ from migration_fixture import load_migration, seed_withdrawn_promotions
 migration = load_migration(19)
 ROOT = Path(__file__).parent.parent
 SCHEMA18 = (ROOT / 'scripts/fixtures/app-schema18.sql').read_text()
-MESSAGES = (ROOT / 'crates/ash-app/src/storage/messages.sql').read_text()
+MESSAGES = (ROOT / 'scripts/fixtures/messages-schema19.sql').read_text()
 
 
 class ProjectOrderMigrationTests(unittest.TestCase):

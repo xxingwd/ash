@@ -1,7 +1,6 @@
 //! Global and cwd instructions, with bounded ordinary-file reads.
 use ash_core::{
-    AshError, Extension, ExtensionKind, InstructionFile, PrepareBoundary, PrepareContext,
-    PrepareOutput,
+    AshError, ContextUpdate, Extension, InstructionFile, PrepareContext, PrepareOutput,
 };
 use std::{
     io::Read,
@@ -19,13 +18,17 @@ impl Instructions {
 
 #[async_trait::async_trait]
 impl Extension for Instructions {
-    fn kind(&self) -> ExtensionKind {
-        ExtensionKind::Instructions
+    fn id(&self) -> &str {
+        "instructions"
     }
+    async fn before_tools(
+        &self,
+        context: &PrepareContext<'_>,
+    ) -> Result<Option<PrepareOutput>, AshError> {
+        self.prepare(context).await.map(Some)
+    }
+
     async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
-        if matches!(context.boundary, PrepareBoundary::ModelRequest) {
-            return Ok(PrepareOutput::default());
-        }
         let cwd = context.working_directory.to_path_buf();
         let global = self.global_directory.clone();
         let files = tokio::task::spawn_blocking(move || {
@@ -44,7 +47,10 @@ impl Extension for Instructions {
         })
         .await
         .map_err(|error| AshError::Config(error.into()))??;
-        Ok(PrepareOutput::Instructions { files })
+        Ok(PrepareOutput {
+            sections: vec![ContextUpdate::Instructions { files }],
+            tools: None,
+        })
     }
 }
 
@@ -122,6 +128,48 @@ fn read(directory: &Path) -> std::io::Result<Option<InstructionFile>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_requests_observe_external_edits_and_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("AGENTS.md");
+        std::fs::write(&path, "original").unwrap();
+        let instructions = Instructions::new(None);
+        let cancellation = ash_core::CancellationToken::new();
+        let context = |boundary| PrepareContext {
+            session_id: ash_core::SessionId::new(),
+            message_id: ash_core::MessageId::new(),
+            working_directory: directory.path(),
+            cancellation: &cancellation,
+            boundary,
+        };
+        let initial = instructions
+            .prepare(&context(ash_core::PrepareBoundary::Start))
+            .await
+            .unwrap();
+        assert!(matches!(
+            initial.sections.as_slice(),
+            [ContextUpdate::Instructions { files }] if files[0].body == "original"
+        ));
+        std::fs::write(&path, "edited externally").unwrap();
+        let edited = instructions
+            .prepare(&context(ash_core::PrepareBoundary::ModelRequest))
+            .await
+            .unwrap();
+        assert!(matches!(
+            edited.sections.as_slice(),
+            [ContextUpdate::Instructions { files }] if files[0].body == "edited externally"
+        ));
+        std::fs::remove_file(path).unwrap();
+        let removed = instructions
+            .prepare(&context(ash_core::PrepareBoundary::ModelRequest))
+            .await
+            .unwrap();
+        assert!(matches!(
+            removed.sections.as_slice(),
+            [ContextUpdate::Instructions { files }] if files.is_empty()
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

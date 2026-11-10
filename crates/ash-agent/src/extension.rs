@@ -1,14 +1,13 @@
 //! Execution preparation. Sources own resources; only Runner confirms changes.
 use ash_core::{
-    AshError, ContextUpdate, EffectiveContext, Extension, ExtensionKind, PrepareBoundary,
-    PrepareContext, PrepareOutput,
+    AshError, ContextRecord, ContextUpdate, EffectiveContext, Extension, PrepareBoundary,
+    PrepareContext, ToolContribution,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) struct Prepared {
-    pub updates: Vec<ContextUpdate>,
-    pub revisions: std::collections::BTreeMap<ExtensionKind, u64>,
-    pub tools: Vec<(ExtensionKind, Vec<Arc<dyn ash_core::Tool>>)>,
+    pub updates: Vec<ContextRecord>,
+    pub tools: Vec<(String, ToolContribution)>,
 }
 
 // Bound the effective catalog text, including unchanged categories from history.
@@ -17,14 +16,14 @@ const MAX_CATALOG_BYTES: usize = 64 * 1024;
 pub(crate) fn validate_catalogs(context: &EffectiveContext) -> Result<(), AshError> {
     let bytes = context
         .iter()
-        .filter(|update| {
+        .filter(|record| {
             matches!(
-                update,
+                record.update,
                 ContextUpdate::SkillCatalog { .. } | ContextUpdate::McpCatalog { .. }
             )
         })
-        .fold(0usize, |bytes, update| {
-            bytes.saturating_add(update.byte_len())
+        .fold(0usize, |bytes, record| {
+            bytes.saturating_add(record.model_input().byte_len())
         });
     if bytes > MAX_CATALOG_BYTES {
         return Err(AshError::Config(format!(
@@ -36,77 +35,61 @@ pub(crate) fn validate_catalogs(context: &EffectiveContext) -> Result<(), AshErr
 
 pub(crate) async fn observe(
     extensions: &[Arc<dyn Extension>],
-    revisions: &std::collections::BTreeMap<ExtensionKind, u64>,
+    confirmed: &EffectiveContext,
     context: &PrepareContext<'_>,
 ) -> Result<Prepared, AshError> {
-    let mut observed_revisions = std::collections::BTreeMap::new();
     let mut updates = Vec::new();
     let mut tools = Vec::new();
-    let mut kinds = BTreeSet::new();
+    let mut sources = BTreeSet::new();
     for extension in extensions {
-        let kind = extension.kind();
-        let revision = extension.revision();
-        if !kinds.insert(kind) {
-            return Err(AshError::Config("duplicate preparation source".into()));
+        let source = extension.id();
+        if source.is_empty() || !sources.insert(source) {
+            return Err(AshError::Config(
+                "duplicate or empty preparation source".into(),
+            ));
         }
-        let observe = match context.boundary {
-            PrepareBoundary::Start => true,
-            PrepareBoundary::ModelRequest => revisions.get(&kind) != Some(&revision),
-            PrepareBoundary::ToolBatch => kind == ExtensionKind::Instructions,
+        let observation = async {
+            if matches!(context.boundary, PrepareBoundary::ToolBatch) {
+                extension.before_tools(context).await
+            } else {
+                extension.prepare(context).await.map(Some)
+            }
         };
-        if !observe {
-            continue;
-        }
         let output = tokio::select! {
             biased;
             () = context.cancellation.cancelled() => return Err(AshError::Cancelled),
-            result = tokio::time::timeout(std::time::Duration::from_secs(30), extension.prepare(context)) => result.map_err(|_| AshError::Config("extension preparation timed out".into()))??,
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), observation) => result.map_err(|_| AshError::Config("extension preparation timed out".into()))??,
         };
-        observed_revisions.insert(kind, revision);
-        let (output_kind, contributions, refreshed) = match output {
-            PrepareOutput::Unchanged => continue,
-            PrepareOutput::Instructions { files } => (
-                ExtensionKind::Instructions,
-                vec![ContextUpdate::Instructions { files }],
-                None,
-            ),
-            PrepareOutput::Skills {
-                catalog,
-                active,
-                tools,
-            } => (
-                ExtensionKind::Skills,
-                vec![
-                    ContextUpdate::SkillCatalog { entries: catalog },
-                    ContextUpdate::ActiveSkill { skill: active },
-                ],
-                tools,
-            ),
-            PrepareOutput::Mcp { servers, tools } => (
-                ExtensionKind::Mcp,
-                vec![ContextUpdate::McpCatalog { servers }],
-                tools,
-            ),
-            PrepareOutput::Collaboration { tools } => {
-                (ExtensionKind::Collaboration, Vec::new(), Some(tools))
+        let Some(output) = output else { continue };
+        let mut identities = BTreeSet::new();
+        let mut records = Vec::new();
+        for mut update in output.sections {
+            if update.source() != source || !identities.insert(update.kind()) {
+                return Err(AshError::Config("conflicting context contribution".into()));
             }
-        };
-        if output_kind != kind {
-            return Err(AshError::Config("conflicting context contribution".into()));
-        }
-        for mut update in contributions {
             update.normalize();
-            updates.push(update);
+            records.push(ContextRecord::new(update));
         }
-        if let Some(refreshed) = refreshed {
-            tools.push((kind, refreshed));
+        records.extend(confirmed.missing_sections(source, &records));
+        // Core and Profile are frozen session choices, not mutable extensions.
+        if matches!(source, "core" | "profile") {
+            for record in &records {
+                if confirmed
+                    .iter()
+                    .any(|old| old.kind() == record.kind() && old.update != record.update)
+                {
+                    return Err(AshError::Config(
+                        "fixed session prompt cannot change".into(),
+                    ));
+                }
+            }
+        }
+        updates.extend(records);
+        if let Some(contribution) = output.tools {
+            tools.push((source.to_owned(), contribution));
         }
     }
-    Ok(Prepared {
-        updates,
-        tools,
-        revisions: observed_revisions,
-    })
+    Ok(Prepared { updates, tools })
 }
 
 #[cfg(test)]
@@ -114,7 +97,7 @@ pub(crate) async fn test_context(agent: &crate::Agent) -> Result<String, AshErro
     let directory = agent.working_directory();
     let cancellation = ash_core::CancellationToken::new();
     let observed = observe(
-        &agent.extensions,
+        &agent.sources(),
         &Default::default(),
         &PrepareContext {
             session_id: ash_core::SessionId::new(),
@@ -125,31 +108,26 @@ pub(crate) async fn test_context(agent: &crate::Agent) -> Result<String, AshErro
         },
     )
     .await?;
-    Ok(observed
-        .updates
-        .iter()
-        .map(|update| update.model_input().text())
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(ash_core::render_system(&observed.updates))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{CatalogEntry, McpServerListing, SkillEntry};
+    use ash_core::{CatalogEntry, McpServerListing, PrepareOutput, SkillEntry};
 
     #[tokio::test]
-    async fn source_kind_must_match_its_typed_output() {
+    async fn sources_cannot_contribute_another_sources_sections() {
         struct WrongSource;
         #[async_trait::async_trait]
         impl Extension for WrongSource {
-            fn kind(&self) -> ExtensionKind {
-                ExtensionKind::Instructions
+            fn id(&self) -> &str {
+                "instructions"
             }
             async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
-                Ok(PrepareOutput::Mcp {
-                    servers: vec![],
-                    tools: Some(vec![]),
+                Ok(PrepareOutput {
+                    sections: vec![ContextUpdate::McpCatalog { servers: vec![] }],
+                    tools: None,
                 })
             }
         }
@@ -172,27 +150,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidation_during_observation_is_not_acknowledged_and_skipped_sources_keep_their_versions(
-    ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        struct Changing(AtomicU64);
+    async fn every_request_observes_current_state_without_consuming_the_difference() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Source(AtomicUsize);
         #[async_trait::async_trait]
-        impl Extension for Changing {
-            fn kind(&self) -> ExtensionKind {
-                ExtensionKind::Skills
+        impl Extension for Source {
+            fn id(&self) -> &str {
+                "example"
             }
-            fn revision(&self) -> u64 {
-                self.0.load(Ordering::SeqCst)
-            }
-            async fn prepare(
-                &self,
-                _: &PrepareContext<'_>,
-            ) -> Result<ash_core::PrepareOutput, AshError> {
+            async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(ash_core::PrepareOutput::default())
+                Ok(PrepareOutput {
+                    sections: vec![ContextUpdate::Section {
+                        source: "example".into(),
+                        key: "guidance".into(),
+                        text: Some("current".into()),
+                    }],
+                    tools: None,
+                })
             }
         }
-        let source = Arc::new(Changing(AtomicU64::new(0)));
+        let source = Arc::new(Source(AtomicUsize::new(0)));
         let sources: Vec<Arc<dyn Extension>> = vec![source.clone()];
         let cancellation = ash_core::CancellationToken::new();
         let mut context = PrepareContext {
@@ -200,34 +178,85 @@ mod tests {
             message_id: ash_core::MessageId::new(),
             working_directory: std::path::Path::new("."),
             cancellation: &cancellation,
-            boundary: PrepareBoundary::Start,
+            boundary: PrepareBoundary::ModelRequest,
         };
-        let first = observe(&sources, &Default::default(), &context)
-            .await
-            .unwrap();
-        assert_eq!(first.revisions.get(&ExtensionKind::Skills), Some(&0));
-        context.boundary = PrepareBoundary::ModelRequest;
-        let second = observe(&sources, &first.revisions, &context).await.unwrap();
-        assert_eq!(source.revision(), 2);
-        assert_eq!(second.revisions.get(&ExtensionKind::Skills), Some(&1));
+        let confirmed = EffectiveContext::default();
+        let first = observe(&sources, &confirmed, &context).await.unwrap();
+        let retried = observe(&sources, &confirmed, &context).await.unwrap();
+        assert_eq!(first.updates, retried.updates);
+        assert!(!confirmed.pending(&retried.updates).is_empty());
+        assert!(confirmed
+            .updated(&first.updates)
+            .pending(&retried.updates)
+            .is_empty());
         context.boundary = PrepareBoundary::ToolBatch;
-        let skipped = observe(&sources, &second.revisions, &context)
+        assert!(observe(&sources, &confirmed, &context)
+            .await
+            .unwrap()
+            .updates
+            .is_empty());
+        assert_eq!(source.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fixed_prompt_observations_preserve_frozen_rendering_when_typed_values_are_unchanged() {
+        let sources: Vec<Arc<dyn Extension>> = ["core", "profile"]
+            .into_iter()
+            .map(|source| {
+                Arc::new(crate::prompt::PromptInstructions {
+                    source,
+                    text: Some(format!("{source} guidance")),
+                }) as Arc<dyn Extension>
+            })
+            .collect();
+        let records = ["core", "profile"].map(|source| {
+            let mut record = ContextRecord::new(ContextUpdate::Section {
+                source: source.into(),
+                key: "guidance".into(),
+                text: Some(format!("{source} guidance")),
+            });
+            record.text = format!("legacy {source} body");
+            record.model_text = format!("legacy {source} update wrapper");
+            record
+        });
+        let confirmed = EffectiveContext::from_iter(&records);
+        let cancellation = ash_core::CancellationToken::new();
+        for boundary in [PrepareBoundary::Start, PrepareBoundary::ModelRequest] {
+            let prepared = observe(
+                &sources,
+                &confirmed,
+                &PrepareContext {
+                    session_id: ash_core::SessionId::new(),
+                    message_id: ash_core::MessageId::new(),
+                    working_directory: std::path::Path::new("."),
+                    cancellation: &cancellation,
+                    boundary,
+                },
+            )
             .await
             .unwrap();
-        assert!(skipped.revisions.is_empty());
-        assert_eq!(source.revision(), 2);
+            assert_eq!(prepared.updates.len(), 2);
+            for (old, observed) in records.iter().zip(&prepared.updates) {
+                assert_eq!(observed.update, old.update);
+                assert_ne!(observed.text, old.text);
+                assert_ne!(observed.model_text, old.model_text);
+            }
+            let pending = confirmed.pending(&prepared.updates);
+            assert!(pending.is_empty());
+            assert_eq!(confirmed.updated(&pending), confirmed);
+        }
     }
 
     #[test]
     fn catalog_budget_includes_retained_categories_and_revocation_releases_it() {
-        let skills = ContextUpdate::SkillCatalog {
+        let skills = ContextRecord::new(ContextUpdate::SkillCatalog {
             entries: vec![SkillEntry {
                 name: "review".into(),
                 description: "s".repeat(MAX_CATALOG_BYTES / 2),
                 tools: vec![],
             }],
-        };
-        let mcp = ContextUpdate::McpCatalog {
+        });
+        let mcp = ContextRecord::new(ContextUpdate::McpCatalog {
             servers: vec![McpServerListing {
                 name: "server".into(),
                 description: String::new(),
@@ -237,25 +266,24 @@ mod tests {
                     description: "m".repeat(MAX_CATALOG_BYTES / 2),
                 }],
             }],
-        };
+        });
         validate_catalogs(&EffectiveContext::from_iter([&skills])).unwrap();
         validate_catalogs(&EffectiveContext::from_iter([&mcp])).unwrap();
         let combined = EffectiveContext::from_iter([&skills, &mcp]);
         assert!(validate_catalogs(&combined).is_err());
-        let revoke = ContextUpdate::SkillCatalog { entries: vec![] };
-        let updated = combined.updated(&[revoke]);
-        validate_catalogs(&updated).unwrap();
+        let revoke = ContextRecord::new(ContextUpdate::SkillCatalog { entries: vec![] });
+        validate_catalogs(&combined.updated(&[revoke])).unwrap();
     }
 
     #[test]
     fn catalog_budget_counts_rendered_bytes_after_metadata_escaping() {
-        let catalog = ContextUpdate::SkillCatalog {
+        let catalog = ContextRecord::new(ContextUpdate::SkillCatalog {
             entries: vec![SkillEntry {
                 name: "review".into(),
                 description: "&".repeat(MAX_CATALOG_BYTES / 4),
                 tools: vec![],
             }],
-        };
+        });
         assert!(
             matches!(validate_catalogs(&EffectiveContext::from_iter([&catalog])), Err(AshError::Config(error)) if error.to_string().contains("64 KiB"))
         );

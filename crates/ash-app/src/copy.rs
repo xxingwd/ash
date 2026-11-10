@@ -115,7 +115,7 @@ pub(crate) fn history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{ContextUpdate, InstructionFile, Part, QueueOrder};
+    use ash_core::{ContextRecord, ContextUpdate, InstructionFile, Part, QueueOrder};
 
     #[test]
     fn copy_preserves_context_baseline_and_historical_text() {
@@ -130,16 +130,18 @@ mod tests {
             QueueOrder(1),
             String::new(),
         );
-        let values = vec![ContextUpdate::Instructions {
+        let values = vec![ContextRecord::new(ContextUpdate::Instructions {
             files: vec![InstructionFile {
                 path: "/past/AGENTS.md".into(),
                 body: "historical instructions".into(),
             }],
-        }];
+        })];
+        let system = ash_core::render_system(&values);
         let historical = format!("Historical snapshot of {source}");
         message.parts.push(Part::text(historical.clone()));
         message.parts.push(Part::new(PartBody::ContextBaseline {
             values: values.clone(),
+            system: system.clone(),
         }));
         let original_id = message.id;
         let copied = history(
@@ -156,7 +158,7 @@ mod tests {
         );
         assert_eq!(
             copied.messages[0].parts.last().unwrap().body,
-            PartBody::ContextBaseline { values }
+            PartBody::ContextBaseline { values, system }
         );
     }
 }

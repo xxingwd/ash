@@ -13,6 +13,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 
+const COLLABORATION_INSTRUCTIONS: &str =
+    "When spawn_agent is available, delegate independent work and continue useful work while children run; wait when their results are needed. \
+     Child final reports are forwarded automatically. Final responses close the turn; \
+     reports arriving afterward remain queued until a new task or explicit Resume.";
+
 pub(crate) struct Collaboration {
     tools: Vec<Arc<dyn Tool>>,
 }
@@ -25,18 +30,23 @@ impl Collaboration {
 }
 #[async_trait::async_trait]
 impl ash_core::Extension for Collaboration {
-    fn kind(&self) -> ash_core::ExtensionKind {
-        ash_core::ExtensionKind::Collaboration
+    fn id(&self) -> &str {
+        "collaboration"
     }
     async fn prepare(
         &self,
-        context: &ash_core::PrepareContext<'_>,
+        _context: &ash_core::PrepareContext<'_>,
     ) -> Result<ash_core::PrepareOutput> {
-        Ok(match context.boundary {
-            ash_core::PrepareBoundary::Start => ash_core::PrepareOutput::Collaboration {
+        Ok(ash_core::PrepareOutput {
+            sections: vec![ash_core::ContextUpdate::Section {
+                source: "collaboration".into(),
+                key: "guidance".into(),
+                text: Some(COLLABORATION_INSTRUCTIONS.into()),
+            }],
+            tools: Some(ash_core::ToolContribution {
                 tools: self.tools.clone(),
-            },
-            _ => ash_core::PrepareOutput::Unchanged,
+                policy: ash_core::ToolPolicy::Always,
+            }),
         })
     }
 }
@@ -169,13 +179,6 @@ impl Tool for AgentTool {
         ToolKind::List => "Read current state of yourself, your parent and direct children. Does not start or consume work.",
         ToolKind::Interrupt => "Stop a direct child and wait for its active execution to end. Preserves queued input and history; use followup_task to restart deliberately.",
     }
-    }
-    fn instructions(&self) -> Option<&str> {
-        matches!(self.kind, ToolKind::Wait).then_some(
-            "When spawn_agent is available, delegate independent work and continue useful work while children run; wait when their results are needed. \
-             Child final reports are forwarded automatically. Final responses close the turn; \
-             reports arriving afterward remain queued until a new task or explicit Resume.",
-        )
     }
     fn timeout(&self) -> ToolTimeout {
         ToolTimeout::Disabled
@@ -431,6 +434,47 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn every_boundary_returns_collaboration_guidance_and_tools() {
+        use ash_core::Extension;
+
+        let (sender, _) = mpsc::channel(1);
+        let tool: Arc<dyn Tool> = Arc::new(AgentTool {
+            kind: ToolKind::Wait,
+            sender: sender.downgrade(),
+            bytes: Arc::new(Semaphore::new(1024)),
+        });
+        let collaboration = Collaboration {
+            tools: vec![tool.clone()],
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let cancellation = ash_core::CancellationToken::new();
+        for boundary in [
+            ash_core::PrepareBoundary::Start,
+            ash_core::PrepareBoundary::ModelRequest,
+            ash_core::PrepareBoundary::ToolBatch,
+        ] {
+            let output = collaboration
+                .prepare(&ash_core::PrepareContext {
+                    session_id: SessionId::new(),
+                    message_id: MessageId::new(),
+                    working_directory: directory.path(),
+                    cancellation: &cancellation,
+                    boundary,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                output.sections.as_slice(),
+                [ash_core::ContextUpdate::Section { source, key, text: Some(text) }]
+                    if source == "collaboration" && key == "guidance" && text == COLLABORATION_INSTRUCTIONS
+            ));
+            let contribution = output.tools.unwrap();
+            assert_eq!(contribution.policy, ash_core::ToolPolicy::Always);
+            assert!(Arc::ptr_eq(&contribution.tools[0], &tool));
+        }
+    }
 
     #[test]
     fn collaboration_arguments_reject_old_modes_empty_profiles_and_missing_tasks() {

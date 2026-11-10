@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "src",
         "public",
         "index.html",
+        "mermaid-frame.html",
         "package.json",
         "package-lock.json",
         "tsconfig.json",

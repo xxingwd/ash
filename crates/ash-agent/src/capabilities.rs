@@ -4,8 +4,8 @@ use std::{
 };
 
 use ash_core::{
-    AshError, EffectiveContext, ExtensionKind, Item, Tool, ToolDefinition, ToolEffect, ToolError,
-    ToolOutput, ToolPreview,
+    AshError, EffectiveContext, Item, Tool, ToolContribution, ToolDefinition, ToolEffect,
+    ToolError, ToolOutput, ToolPolicy, ToolPreview,
 };
 
 use crate::Agent;
@@ -13,7 +13,7 @@ use crate::Agent;
 /// Tools and skill activations owned by one execution, never shared with Agent definitions.
 #[derive(Clone)]
 pub(crate) struct Capabilities {
-    source_tools: BTreeMap<ExtensionKind, Vec<Arc<dyn Tool>>>,
+    source_tools: BTreeMap<String, ToolContribution>,
     loaded_skills: BTreeSet<String>,
     selected_tools: Vec<Arc<dyn Tool>>,
     // Derived from selected_tools at capability transitions, before candidate confirmation.
@@ -42,13 +42,6 @@ impl ModelTool {
             Self::McpCall(definition) => definition.clone(),
         }
     }
-
-    fn tool(&self) -> Option<&Arc<dyn Tool>> {
-        match self {
-            Self::Direct(tool) => Some(tool),
-            Self::McpCall(_) => None,
-        }
-    }
 }
 
 impl Capabilities {
@@ -75,16 +68,17 @@ impl Capabilities {
     }
 
     fn available<'a>(&'a self, agent: &'a Agent) -> impl Iterator<Item = &'a Arc<dyn Tool>> {
-        agent
-            .catalog
-            .iter()
-            .chain(self.source_tools.values().flatten())
+        agent.catalog.iter().chain(
+            self.source_tools
+                .values()
+                .flat_map(|contribution| &contribution.tools),
+        )
     }
 
     pub(crate) fn refresh(
         &mut self,
         agent: &Agent,
-        refreshed: Vec<(ExtensionKind, Vec<Arc<dyn Tool>>)>,
+        refreshed: Vec<(String, ToolContribution)>,
         context: &EffectiveContext,
     ) -> Result<(), AshError> {
         for (kind, tools) in refreshed {
@@ -93,7 +87,10 @@ impl Capabilities {
         let available = self.available(agent).cloned().collect::<Vec<_>>();
         let mut names = BTreeSet::new();
         for tool in &available {
-            if self.source_tools.contains_key(&ExtensionKind::Mcp)
+            if self
+                .source_tools
+                .values()
+                .any(|source| source.policy == ToolPolicy::Mcp)
                 && matches!(
                     tool.name(),
                     crate::mcp_discovery::SEARCH | crate::mcp_discovery::CALL
@@ -117,11 +114,9 @@ impl Capabilities {
         // These adapters remain available across Profiles.
         let adapters = self
             .source_tools
-            .iter()
-            .filter(|(kind, _)| {
-                matches!(kind, ExtensionKind::Skills | ExtensionKind::Collaboration)
-            })
-            .flat_map(|(_, tools)| tools.iter().cloned())
+            .values()
+            .filter(|contribution| contribution.policy == ToolPolicy::Always)
+            .flat_map(|contribution| contribution.tools.iter().cloned())
             .collect::<Vec<_>>();
         self.enable(adapters);
         if let Some(skill) = context.active_skill() {
@@ -239,7 +234,17 @@ impl Capabilities {
     }
 
     fn refresh_model_entries(&mut self) -> Result<(), ToolError> {
-        let Some(mcp) = self.source_tools.get(&ExtensionKind::Mcp) else {
+        let mcp = self
+            .source_tools
+            .values()
+            .filter(|contribution| contribution.policy == ToolPolicy::Mcp)
+            .flat_map(|contribution| &contribution.tools)
+            .collect::<Vec<_>>();
+        if !self
+            .source_tools
+            .values()
+            .any(|source| source.policy == ToolPolicy::Mcp)
+        {
             self.model_entries = self
                 .selected_tools
                 .iter()
@@ -247,7 +252,7 @@ impl Capabilities {
                 .map(ModelTool::Direct)
                 .collect();
             return Ok(());
-        };
+        }
         let names = mcp.iter().map(|tool| tool.name()).collect::<BTreeSet<_>>();
         let (mcp, direct): (Vec<_>, Vec<_>) = self
             .selected_tools()
@@ -263,11 +268,6 @@ impl Capabilities {
         entries.push(ModelTool::McpCall(crate::mcp_discovery::call_definition()?));
         self.model_entries = entries;
         Ok(())
-    }
-
-    /// Executable model entries; the definition-only `mcp_call` envelope is excluded.
-    pub(crate) fn model_tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
-        self.model_entries.iter().filter_map(ModelTool::tool)
     }
 
     pub(crate) fn finish_preview(
@@ -296,17 +296,16 @@ impl Capabilities {
             .ok_or_else(|| ToolError::Execution(format!("unknown tool: {name}")))?;
         match entry {
             ModelTool::Direct(tool) => Ok((tool.as_ref(), arguments)),
-            ModelTool::McpCall(_) => {
-                let mcp = self.source_tools.get(&ExtensionKind::Mcp);
-                crate::mcp_discovery::resolve_call(
-                    self.selected_tools().filter(|tool| {
-                        mcp.is_some_and(|mcp| {
-                            mcp.iter().any(|candidate| candidate.name() == tool.name())
-                        })
-                    }),
-                    arguments,
-                )
-            }
+            ModelTool::McpCall(_) => crate::mcp_discovery::resolve_call(
+                self.selected_tools().filter(|tool| {
+                    self.source_tools
+                        .values()
+                        .filter(|source| source.policy == ToolPolicy::Mcp)
+                        .flat_map(|source| &source.tools)
+                        .any(|candidate| candidate.name() == tool.name())
+                }),
+                arguments,
+            ),
         }
     }
 
@@ -382,7 +381,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("remote", "remote")],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &EffectiveContext::default(),
             )
             .unwrap();
@@ -407,11 +412,14 @@ mod tests {
             .refresh(
                 &agent,
                 vec![(
-                    ExtensionKind::Mcp,
-                    vec![
-                        tool("mcp__github__issues", "List repository issues"),
-                        tool("mcp__slack__send", "Send a message"),
-                    ],
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![
+                            tool("mcp__github__issues", "List repository issues"),
+                            tool("mcp__slack__send", "Send a message"),
+                        ],
+                        policy: ToolPolicy::Mcp,
+                    },
                 )],
                 &EffectiveContext::default(),
             )
@@ -449,7 +457,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &EffectiveContext::default(),
             )
             .unwrap();
@@ -495,8 +509,11 @@ mod tests {
             .refresh(
                 &agent,
                 vec![(
-                    ExtensionKind::Mcp,
-                    vec![remote("old", "old"), tool("hidden", "hidden")],
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![remote("old", "old"), tool("hidden", "hidden")],
+                        policy: ToolPolicy::Mcp,
+                    },
                 )],
                 &EffectiveContext::default(),
             )
@@ -539,8 +556,11 @@ mod tests {
             .refresh(
                 &agent,
                 vec![(
-                    ExtensionKind::Mcp,
-                    vec![remote("new", "new"), tool("hidden", "hidden")],
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![remote("new", "new"), tool("hidden", "hidden")],
+                        policy: ToolPolicy::Mcp,
+                    },
                 )],
                 &EffectiveContext::default(),
             )
@@ -578,7 +598,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("remote", "remote")],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &EffectiveContext::default(),
             )
             .unwrap();
@@ -596,7 +622,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &EffectiveContext::default(),
             )
             .unwrap();
@@ -615,7 +647,13 @@ mod tests {
         assert!(capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("remote", "remote")],
+                        policy: ToolPolicy::Mcp
+                    }
+                )],
                 &EffectiveContext::default()
             )
             .is_err());
@@ -625,18 +663,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ash_core::Extension for Source {
-        fn kind(&self) -> ExtensionKind {
-            ExtensionKind::Skills
+        fn id(&self) -> &str {
+            "test-source"
         }
 
         async fn prepare(
             &self,
             _: &ash_core::PrepareContext<'_>,
         ) -> Result<ash_core::PrepareOutput, AshError> {
-            Ok(ash_core::PrepareOutput::Skills {
-                catalog: Vec::new(),
-                active: None,
-                tools: self.0.clone(),
+            Ok(ash_core::PrepareOutput {
+                sections: Vec::new(),
+                tools: self.0.clone().map(|tools| ToolContribution {
+                    tools,
+                    policy: ToolPolicy::Selected,
+                }),
             })
         }
     }
@@ -757,7 +797,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![tool("remote", "remote")])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("remote", "remote")],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &EffectiveContext::default(),
             )
             .unwrap();
@@ -778,8 +824,11 @@ mod tests {
             .refresh(
                 &agent,
                 vec![(
-                    ExtensionKind::Mcp,
-                    vec![tool("first", "old"), tool("second", "second")],
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("first", "old"), tool("second", "second")],
+                        policy: ToolPolicy::Mcp,
+                    },
                 )],
                 &EffectiveContext::default(),
             )
@@ -789,12 +838,15 @@ mod tests {
             .refresh(
                 &agent,
                 vec![(
-                    ExtensionKind::Mcp,
-                    vec![
-                        tool("second", "second"),
-                        replacement.clone(),
-                        tool("third", "third"),
-                    ],
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![
+                            tool("second", "second"),
+                            replacement.clone(),
+                            tool("third", "third"),
+                        ],
+                        policy: ToolPolicy::Mcp,
+                    },
                 )],
                 &EffectiveContext::default(),
             )
@@ -813,7 +865,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![tool("third", "third")])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("third", "third")],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &EffectiveContext::default(),
             )
             .unwrap();
@@ -837,11 +895,18 @@ mod tests {
                 tools: vec!["remote".into()],
             }],
         }];
-        let context = EffectiveContext::from_iter(updates.iter());
+        let records = updates.map(ash_core::ContextRecord::new);
+        let context = EffectiveContext::from_iter(&records);
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![tool("remote", "old")])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![tool("remote", "old")],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &context,
             )
             .unwrap();
@@ -861,7 +926,13 @@ mod tests {
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![replacement.clone()])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![replacement.clone()],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &context,
             )
             .unwrap();
@@ -870,13 +941,29 @@ mod tests {
             &replacement
         ));
         capabilities
-            .refresh(&agent, vec![(ExtensionKind::Mcp, vec![])], &context)
+            .refresh(
+                &agent,
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
+                &context,
+            )
             .unwrap();
         assert!(capabilities.selected_tools().next().is_none());
         capabilities
             .refresh(
                 &agent,
-                vec![(ExtensionKind::Mcp, vec![replacement.clone()])],
+                vec![(
+                    "mcp".into(),
+                    ToolContribution {
+                        tools: vec![replacement.clone()],
+                        policy: ToolPolicy::Mcp,
+                    },
+                )],
                 &context,
             )
             .unwrap();
@@ -907,7 +994,8 @@ mod tests {
                 }),
             },
         ];
-        let context = EffectiveContext::from_iter(updates.iter());
+        let records = updates.map(ash_core::ContextRecord::new);
+        let context = EffectiveContext::from_iter(&records);
         capabilities.refresh(&agent, vec![], &context).unwrap();
         capabilities
             .apply_output(
@@ -949,7 +1037,8 @@ mod tests {
                 tools: vec!["read".into()],
             }],
         }];
-        let context = EffectiveContext::from_iter(updates.iter());
+        let records = updates.map(ash_core::ContextRecord::new);
+        let context = EffectiveContext::from_iter(&records);
         capabilities.refresh(&agent, vec![], &context).unwrap();
         assert_eq!(
             capabilities

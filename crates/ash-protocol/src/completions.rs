@@ -16,11 +16,6 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     if let Some(system) = &req.system {
         messages.push(json!({"role": "system", "content": system}));
     }
-    for value in req.context.baseline().into_iter().flatten() {
-        messages.push(
-            json!({"role": "user", "content": chat_content(&value.baseline_input().content)}),
-        );
-    }
     if let Some(summary) = req.context.summary() {
         messages.push(json!({"role": "assistant", "content": summary}));
     }
@@ -77,6 +72,9 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>]) {
             Item::Text(value) => text.push_str(value),
             Item::Thought { text: value, .. } => reasoning.push_str(value),
             Item::Continuation(_) => {}
+            Item::ResponseEnd | Item::ContinuationReset => {
+                push_assistant(messages, &mut text, &mut reasoning, None);
+            }
             Item::ToolCall(call) => {
                 push_assistant(messages, &mut text, &mut reasoning, Some(call));
                 let (output, attachments) = crate::split_tool_output(call);

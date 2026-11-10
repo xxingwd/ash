@@ -168,9 +168,6 @@ pub trait Tool: Send + Sync {
 
     fn name(&self) -> &str;
     fn description(&self) -> &str;
-    fn instructions(&self) -> Option<&str> {
-        None
-    }
     fn timeout(&self) -> ToolTimeout {
         ToolTimeout::Default
     }
@@ -191,66 +188,6 @@ pub trait Tool: Send + Sync {
         ctx: ToolContext,
         args: serde_json::Value,
     ) -> std::result::Result<ToolOutput, ToolError>;
-}
-
-pub fn with_tool_instructions(
-    tool: Arc<dyn Tool>,
-    instructions: impl Into<String>,
-) -> Arc<dyn Tool> {
-    Arc::new(InstructedTool {
-        tool,
-        instructions: instructions.into(),
-    })
-}
-
-struct InstructedTool {
-    tool: Arc<dyn Tool>,
-    instructions: String,
-}
-
-#[async_trait::async_trait]
-impl Tool for InstructedTool {
-    fn preview(&self, arguments: &serde_json::Value) -> crate::ToolPreview {
-        self.tool.preview(arguments)
-    }
-    fn finish_preview(&self, preview: &mut crate::ToolPreview, output: &ToolOutput) {
-        self.tool.finish_preview(preview, output);
-    }
-    fn name(&self) -> &str {
-        self.tool.name()
-    }
-
-    fn description(&self) -> &str {
-        self.tool.description()
-    }
-
-    fn instructions(&self) -> Option<&str> {
-        Some(&self.instructions)
-    }
-
-    fn timeout(&self) -> ToolTimeout {
-        self.tool.timeout()
-    }
-
-    fn acquires_tool_permit(&self) -> bool {
-        self.tool.acquires_tool_permit()
-    }
-
-    fn definition(&self) -> ToolDefinition {
-        self.tool.definition()
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        self.tool.parameters_schema()
-    }
-
-    async fn execute(
-        &self,
-        ctx: ToolContext,
-        args: serde_json::Value,
-    ) -> Result<ToolOutput, ToolError> {
-        self.tool.execute(ctx, args).await
-    }
 }
 
 struct FnTool<Args, F, Fut, Output> {
@@ -585,50 +522,5 @@ mod tests {
             .execute(context, serde_json::json!({"path": "file", "limit": 0}))
             .await
             .is_err());
-    }
-
-    #[tokio::test]
-    async fn instructions_wrapper_preserves_tool_contract_and_execution() {
-        let tool = define_tool_with_options(
-            "sample",
-            "sample tool",
-            ToolOptions {
-                timeout: ToolTimeout::Disabled,
-                ..Default::default()
-            },
-            |_, fail: bool| async move {
-                if fail {
-                    Err(ToolError::Execution("failure".into()))
-                } else {
-                    Ok("output")
-                }
-            },
-        )
-        .unwrap();
-        let definition = serde_json::to_value(tool.definition()).unwrap();
-        let wrapped = with_tool_instructions(tool, "module rules");
-        assert_eq!(wrapped.instructions(), Some("module rules"));
-        assert_eq!(wrapped.timeout(), ToolTimeout::Disabled);
-        assert_eq!(
-            serde_json::to_value(wrapped.definition()).unwrap(),
-            definition
-        );
-        let context = ToolContext {
-            session_id: crate::SessionId::new(),
-            message_id: crate::MessageId::new(),
-            part_id: crate::PartId::new(),
-            cancellation: CancellationToken::new(),
-            deadline: None,
-        };
-        assert_eq!(
-            wrapped
-                .execute(context.clone(), false.into())
-                .await
-                .unwrap()
-                .text,
-            "output"
-        );
-        assert!(matches!(wrapped.execute(context, true.into()).await,
-            Err(ToolError::Execution(message)) if message == "failure"));
     }
 }

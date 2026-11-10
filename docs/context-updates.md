@@ -6,15 +6,17 @@ App 持有 Instructions、Skills、Mcp 领域模块；协作适配器读取 Runt
 Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不读取规则文件、发现技能
 或连接 MCP；这些工作在执行任务及其阻塞工作线程中完成。
 
-来源按职责命名为 Instructions、Skills、Mcp、Collaboration。AGENTS 的读取与准备集中在
+来源使用稳定字符串标识：core、profile、environment、instructions、skills、mcp、collaboration，
+自定义来源不需要扩展中央枚举。AGENTS 的读取与准备集中在
 `ash-agent/src/instructions.rs`，直接使用共享 InstructionFile；AGENTS.md 与协作 Agent 状态无关。
 当前状态通过 list_agents / wait_agent 查询。旧 Agents Context 已退役，仅由离线迁移转为非实时历史 Text。
 
-App 在单一装配点显式提供完整来源列表。`with_prompt_context` 只设置 cwd 与环境文本，
-不安装或替换来源；全局规则目录只由 Instructions 持有。`Skill::prepare` 从同一份已发现目录
+App 在单一装配点显式提供扩展来源列表。`with_prompt_context` 只设置 cwd；Agent 将环境、固定
+Core/Profile 配置也适配为相同的 section contribution，不通过另一条 system 拼接路径注入。
+全局规则目录只由 Instructions 持有。`Skill::prepare` 从同一份已发现目录
 生成 SkillCatalog、ActiveSkill 和加载器，不再提供提前安装能力的静态 install_skills 路径。
 `Agent` 只保存固定 AgentConfig、基础工具目录、环境快照和来源列表。
-Runner 的 `State` 独占本轮 Capabilities、模型上下文、来源 revision 和压缩计划。Capabilities
+Runner 的 `State` 独占本轮 Capabilities、模型上下文和压缩计划。Capabilities
 保存来源工具、有效执行器和本轮已加载技能；每次执行独立创建，不反向修改 Agent 定义。
 
 ```text
@@ -27,9 +29,9 @@ Runner 的 `State` 独占本轮 Capabilities、模型上下文、来源 revision
   → 下一模型请求
 ```
 
-来源工具、实际观察的 revision 与投影共同进入候选状态；没有 Context diff 的句柄刷新也走
-相同的校验和替换流程。revision 在对应来源开始观察前读取，观察期间的失效留给下次准备，
-未观察的来源不推进版本。
+来源工具与投影共同进入候选状态；没有 Context diff 的句柄刷新也走相同的校验和替换流程。
+每次请求准备观察来源的完整当前快照，资源缓存与失效由来源自己持有；观察、校验或提交失败
+不会消费待确认差异，下次准备仍与已确认 Context 比较。
 
 工具通过 `ToolOutput.effects` 返回 `ToolEffect::SkillLoaded { name, tools }`。Runner 只处理
 明确的效果，不按工具名或 JSON 参数识别技能。成功结果的全部工具引用在确认前校验，候选
@@ -43,18 +45,22 @@ Parts 的字节限制、append_current、有效目录 64 KiB、完整投影 8 Mi
 
 ## 观察与替换
 
-PrepareBoundary 只有 Start、ModelRequest、ToolBatch。执行开始观察全部来源；后续模型请求前
-只观察 revision 已失效的领域；工具批次前重新观察全局和当前 cwd 规则。没有
-轮询、文件 watcher、通用事件总线或每会话常驻 Agent。
+PrepareBoundary 只有 Start、ModelRequest、ToolBatch。执行开始和每个模型请求前观察全部来源；
+工具执行前的一致性检查通过 Extension 的可选 before-tools hook 保留，Instructions 检查全局和
+当前 cwd 规则，不将普通日期变化当作拒绝工具批次的理由。没有轮询、文件 watcher、通用事件
+总线或每会话常驻 Agent。
 
-PrepareOutput 是按来源封闭的枚举：Instructions 只能返回规则文件，Skills 返回目录、持续正文与
-加载器，Mcp 返回服务目录与工具，Collaboration 只在 Start 返回工具。Unchanged 不替换任何类别；
-其余变体完整观察所拥有的类别，显式空值撤销旧值，初次为空无需记录。历史由内部 baseline 与
-按时间追加的 ContextUpdate 构成；执行期 EffectiveContext 只保留每类最新值，集中负责 diff、类别访问和压缩回放，不是另一份
-持久事实。重复来源、来源与输出变体不符及工具重名都会拒绝。列表排序后比较语义值，无变化不
-提交。读取失败保留为错误，不能冒充空目录或撤销。
+PrepareOutput 是 `sections: Vec<ContextUpdate>` 与可选 `tools: ToolContribution`。每个来源返回
+自己拥有的完整 section 快照，宿主验证 update 的来源与 Section 的 source/key 唯一性。
+一次完整观察中省略曾有的可撤销 section 会产生显式撤销；未观察来源仍保留原值。初次为空
+无需记录。Core/Profile 在窗口内固定，Environment 携带明确类型化字段。历史由内部 baseline 与
+按时间追加的 ContextRecord 构成；执行期 EffectiveContext 只保留每个身份的最新值，集中负责
+语义 diff、类别访问和压缩回放，不是另一份持久事实。重复来源、越权类别及工具重名都会拒绝。
+列表排序后比较类型化语义值，无变化不提交；新版 renderer 不因字节变化重写历史记录。
+读取失败保留为错误，不能冒充空目录或撤销。
 
-带工具的 PrepareOutput 变体中，tools 的 None 表示未刷新，Some 完整替换该来源候选集。
+PrepareOutput.tools 的 None 表示未刷新，Some 完整替换该来源候选集，并显式指定独立于调度的
+能力选择策略（Selected、Always 或 Mcp）。
 Runner 在执行开始、完整目录到齐后统一校验 Profile；显式安装到 Agent 的基础工具不因来源刷新
 丢失。后续按固定选择、Profile、持续激活技能和本次执行已加载技能计算可用工具。候选工具不等于全部开放。完整 schema 保留在
 普通模型工具定义中；MCP 完整 schema 通过 `mcp_search` 按名称或关键词获取，再使用固定的
@@ -77,16 +83,24 @@ Runner 对完整有效值中的 SkillCatalog 和 McpCatalog 渲染文本设置�
 
 ## 唯一事实与模型投影
 
-宿主首次准备时将有效值保存为内部 `PartBody::ContextBaseline { values }`；后续变化以
-`PartBody::Context { update }` 按时间追加到当前执行的 Message，保留已有请求前缀。二者均经
-Committer 持久化，不增加 context Message、队列输入或独立上下文日志。Baseline 不进入公开 DTO；
-Context 通过类型化 MessageUpdate 发布。模型不能流式生成这两种 Part。
-动态规则、技能目录/持续正文和 MCP 目录从 system prompt 迁出，静态系统、Profile、环境及
-工具使用说明继续留在 system。正常 skill 加载依然返回真实 ToolOutput。
+宿主首次准备时将有效值保存为内部 `PartBody::ContextBaseline { values, system }`。
+values 是 `ContextRecord { update, text }` 数组，text 为确认时冻结的模型段落正文，system 是窗口
+完整冻结前缀。后续变化以 `PartBody::Context { update: ContextRecord }` 按时间追加到当前执行的
+Message，保留已有请求前缀。二者均经 Committer 持久化，不增加 context Message、队列输入或
+独立上下文日志。Baseline 不进入公开 DTO；公开 Context 仅通过类型化 update 发布语义值，
+不暴露冻结正文或 system。模型不能流式生成这些宿主 Part。
 
-Baseline 渲染为 `<context kind="...">`；后续 Context 变为 Item::Context，渲染为
-`<context_update kind="...">`。三个模型协议共用文本投影，按 Item 原顺序编码为用户输入。工具调用和结果先闭合，再写后续 Context。确认只证明输入准备
-已持久化，不表示远端模型已经处理。历史规则、正文和工具结果从不回写。
+统一 renderer 按 Core、Profile、Environment、Instructions、Collaboration、Skills、MCP 和
+自定义来源排序，把初始有效段落放入 system。运行中变化只追加 Context；正常 skill 加载依然
+返回真实 ToolOutput。Section 使用 source/key 身份，text=None 撤销，Some("") 是显式空正文；
+Environment 保存 cwd/date/utc_offset/os/arch 的观察值。
+
+system 段落使用 `<context kind="...">`；后续 Context 变为 Item::Context，使用冻结 text 渲染为
+`<context_update kind="...">`。三个模型协议共用文本投影，适配器只负责编码，不再各自拼接
+提示词。工具调用和结果先闭合，再写后续 Context。确认只证明输入准备已持久化，不表示远端
+模型已经处理。历史规则、正文和工具结果从不回写。
+内部 ResponseEnd 保存模型回复边界，ContinuationReset 清除其前的私有 continuation 并保留
+reset 标记；两者均不生成模型正文、不进入公开过程计数，也不改变最后 Text 的展示与复制。
 
 提示词使用固定分段标签与内部 Markdown，三个协议共用一份 Context 投影。环境、来源路径、
 名称、描述和 Skill 资源路径统一转义 `& < > " '`；AGENTS、Skill 正文和 MCP instructions
@@ -105,14 +119,16 @@ MCP 模块按工作目录及实际配置复用连接，配置替换不影响仍�
 Skill 发现保留内置、全局、当前 cwd 覆盖及错误语义，目录与加载器来自同次观察。技能重载只失效
 Skills，配置保存只失效发生变化的领域；重载不会无故重启 MCP。
 
-成功压缩将完整最新有效 Context（包括保留尾部的变化）提升为新 baseline，与 Finished Summary
-原子确认；Summary 只保存摘要正文、覆盖位置和耗时，不再保存 context。旧窗口的 Context 更新从
-模型投影移除，但持久历史保持不变；摘要模型不改写 Context。失败、取消或提交失败保留原模型
-上下文及压缩计划。Fork 只取所选前缀；Copy 保留已迁移的历史文本，不解析其中的 Agent 身份，
-也不复制资源或协作权限。
+成功压缩将完整最新有效 Context（包括保留尾部的变化）提升为新 baseline，以冻结段落正文
+组装新 system，与 Finished Summary 原子确认；Summary 只保存摘要正文、覆盖位置和耗时，
+不再保存 context。恢复直接读取保存的 system 字节，不以新版 renderer 重新生成。
+旧窗口的 Context 更新从模型投影移除，但持久历史保持不变；摘要模型不改写 Context。
+失败、取消或提交失败保留原模型上下文及压缩计划。Fork 只取所选前缀；Copy 保留冻结正文和
+baseline system，不解析历史文本中的 Agent 身份，也不复制资源或协作权限。
 恢复旧历史不读取今天的文件重写过去。下一次新执行才观察当前外部状态。
 
-SQLite 当前 schema（见 MIGRATING.md）、Web 当前协议（见 PROTOCOL.md） 同步切换，无旧 schema 或旧 Summary 格式兼容。前端 Context 默认折叠，通过原 Part 身份和展开状态
+SQLite schema 20、Web 协议 v11 同步切换；schema 19 及更早库拒绝启动，先通过离线脚本迁移，
+不能用今天的环境补造缺失历史。前端 Context 默认折叠，通过原 Part 身份和展开状态
 展示，不将目录正文当成正在运行的步骤。协议与兼容边界见 [PROTOCOL.md](../PROTOCOL.md)、
 [MIGRATING.md](../MIGRATING.md)。协作结果交付见 [COLLABORATION.md](../COLLABORATION.md)。
 

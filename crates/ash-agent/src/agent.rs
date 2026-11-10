@@ -92,32 +92,36 @@ impl Agent {
 
     #[cfg(test)]
     pub(crate) fn system_prompt(&self) -> Option<String> {
-        self.prompt_with_tools(crate::capabilities::Capabilities::new(self).model_tools())
-    }
-
-    pub(crate) fn prompt_with_tools<'a>(
-        &'a self,
-        tools: impl Iterator<Item = &'a Arc<dyn Tool>>,
-    ) -> Option<String> {
-        let explicit = self
+        let sections = self
             .config
             .system_prompt
             .as_deref()
             .into_iter()
-            .chain(self.config.profile.as_ref().map(Profile::instructions));
-        let environment = self
-            .prompt_context
-            .as_ref()
-            .map(|context| context.environment());
-        let tools = tools.filter_map(|tool| tool.instructions());
-        let sections = explicit
-            .chain(environment)
-            .chain(tools)
-            .map(str::trim)
-            .filter(|section| !section.is_empty())
-            .map(str::to_owned)
+            .chain(self.config.profile.iter().map(Profile::instructions))
             .collect::<Vec<_>>();
         (!sections.is_empty()).then(|| sections.join("\n\n"))
+    }
+
+    pub(crate) fn sources(&self) -> Vec<Arc<dyn ash_core::Extension>> {
+        let mut sources: Vec<Arc<dyn ash_core::Extension>> = vec![
+            Arc::new(crate::prompt::PromptInstructions {
+                source: "core",
+                text: self.config.system_prompt.clone(),
+            }),
+            Arc::new(crate::prompt::PromptInstructions {
+                source: "profile",
+                text: self
+                    .config
+                    .profile
+                    .as_ref()
+                    .map(|profile| profile.instructions().to_owned()),
+            }),
+        ];
+        if let Some(context) = &self.prompt_context {
+            sources.push(context.clone());
+        }
+        sources.extend(self.extensions.iter().cloned());
+        sources
     }
 
     #[must_use]
@@ -177,7 +181,7 @@ mod tests {
         assert!(crate::extension::test_context(&environment_only)
             .await
             .unwrap()
-            .is_empty());
+            .contains("<environment_context>"));
         for agent in [
             environment_only.with_extensions(vec![source.clone()]),
             base.with_extensions(vec![source.clone()])
@@ -186,10 +190,7 @@ mod tests {
             let context = crate::extension::test_context(&agent).await.unwrap();
             assert!(context.contains("explicit global rules"));
             assert!(context.contains("cwd rules"));
-            assert!(agent
-                .system_prompt()
-                .unwrap()
-                .contains("<environment_context>"));
+            assert!(context.contains("<environment_context>"));
         }
     }
 

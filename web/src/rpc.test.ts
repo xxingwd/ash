@@ -32,7 +32,7 @@ async function connect(client: RpcClient) {
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 10, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 11, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -44,15 +44,15 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RPC connection boundaries', () => {
-  it('requires protocol v10 and rejects obsolete versions', async () => {
+  it('requires protocol v11 and rejects obsolete versions', async () => {
     const client = new RpcClient();
     const pending = client.connect();
     const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
     const socket = Socket.instances.at(-1)!;
     socket.onopen?.();
     await Promise.resolve();
-    expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 10 } });
-    socket.respond({ protocol_version: 8, instance_id: 'old-instance' });
+    expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 11 } });
+    socket.respond({ protocol_version: 10, instance_id: 'old-instance' });
     await rejected;
     expect(socket.readyState).toBe(3);
   });

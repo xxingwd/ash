@@ -42,14 +42,6 @@ pub(crate) fn context_bytes(context: &ModelContext) -> usize {
         )
         .fold(0, usize::saturating_add)
         .saturating_add(context.summary().map_or(0, str::len))
-        .saturating_add(
-            context
-                .baseline()
-                .into_iter()
-                .flatten()
-                .map(|value| value.baseline_input().byte_len())
-                .sum::<usize>(),
-        )
 }
 
 #[must_use]
@@ -79,7 +71,8 @@ fn items_bytes(items: &[Arc<Item>]) -> usize {
     items
         .iter()
         .map(|item| match item.as_ref() {
-            Item::Context(update) => update.byte_len(),
+            Item::ResponseEnd | Item::ContinuationReset => 0,
+            Item::Context(update) => update.model_input().byte_len(),
             Item::Input(input) => input.byte_len(),
             Item::Continuation(data) => data.data.to_string().len(),
             Item::Text(text) | Item::Thought { text, .. } => text.len(),

@@ -1916,7 +1916,7 @@ impl Runtime {
                 }
                 let visible = parts
                     .iter()
-                    .filter(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                    .filter(|part| !part.body.is_internal())
                     .map(|part| part.id)
                     .collect();
                 self.publish(
@@ -2118,7 +2118,7 @@ impl Runtime {
                 .parts
                 .iter()
                 .rev()
-                .find(|part| !matches!(part.body, PartBody::ContextBaseline { .. }))
+                .find(|part| !part.body.is_internal())
                 .map(|part| part.id),
         );
         overview.user_receipts = active
@@ -3653,7 +3653,29 @@ mod step_tests {
     async fn extension_save_invalidates_sources_even_when_the_caller_drops_its_reply() {
         use ash_core::Extension;
         let (dir, mut runtime, _, _) = inbox_fixture().await;
-        let previous = runtime.resources.skills.revision();
+        let skill = dir.path().join(".agents/skills/review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: review\ndescription: review fixture\n---\nReview carefully.",
+        )
+        .unwrap();
+        let cancellation = CancellationToken::new();
+        let preparation = ash_core::PrepareContext {
+            session_id: SessionId::new(),
+            message_id: MessageId::new(),
+            working_directory: dir.path(),
+            cancellation: &cancellation,
+            boundary: ash_core::PrepareBoundary::ModelRequest,
+        };
+        let before = runtime
+            .resources
+            .skills
+            .prepare(&preparation)
+            .await
+            .unwrap();
+        assert!(before.sections.iter().any(|section| matches!(section,
+            ash_core::ContextUpdate::SkillCatalog { entries } if entries.iter().any(|skill| skill.name == "review"))));
         let config = crate::ExtensionConfiguration {
             disabled_skills: ["review".to_owned()].into(),
             ..Default::default()
@@ -3664,7 +3686,14 @@ mod step_tests {
             .handle(Command::SaveExtensions { config, reply })
             .await
             .unwrap();
-        assert_eq!(runtime.resources.skills.revision(), previous + 1);
+        let after = runtime
+            .resources
+            .skills
+            .prepare(&preparation)
+            .await
+            .unwrap();
+        assert!(after.sections.iter().all(|section| !matches!(section,
+            ash_core::ContextUpdate::SkillCatalog { entries } if entries.iter().any(|skill| skill.name == "review"))));
         assert!(
             crate::settings::read_extensions(&dir.path().join("extensions.json"))
                 .unwrap()
@@ -3715,7 +3744,10 @@ mod step_tests {
         active
             .temporary_parts
             .put(
-                Part::new(PartBody::ContextBaseline { values: vec![] }),
+                Part::new(PartBody::ContextBaseline {
+                    values: vec![],
+                    system: String::new(),
+                }),
                 true,
             )
             .unwrap();

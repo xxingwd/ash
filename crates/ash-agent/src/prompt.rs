@@ -1,13 +1,14 @@
 use std::path::Path;
 
-use ash_core::escape_xml;
+use ash_core::{
+    AshError, ContextUpdate, EnvironmentContext, Extension, PrepareContext, PrepareOutput,
+};
 use chrono::Local;
 
 pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");
 
 #[derive(Debug, Clone)]
 pub struct PromptContext {
-    environment: String,
     working_dir: std::path::PathBuf,
 }
 
@@ -19,10 +20,7 @@ impl PromptContext {
                 error,
             )
         })?;
-        Ok(Self {
-            environment: environment_context(&working_dir),
-            working_dir,
-        })
+        Ok(Self { working_dir })
     }
 
     pub(crate) fn reload(&self) -> Result<Self, ash_core::AshError> {
@@ -32,28 +30,53 @@ impl PromptContext {
     pub fn working_directory(&self) -> &Path {
         &self.working_dir
     }
+}
 
-    pub(crate) fn environment(&self) -> &str {
-        &self.environment
+#[async_trait::async_trait]
+impl Extension for PromptContext {
+    fn id(&self) -> &str {
+        "environment"
+    }
+
+    async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+        let now = Local::now();
+        Ok(PrepareOutput {
+            sections: vec![ContextUpdate::Environment {
+                environment: EnvironmentContext {
+                    cwd: self.working_dir.to_string_lossy().into_owned(),
+                    date: now.format("%Y-%m-%d").to_string(),
+                    utc_offset: now.format("%:z").to_string(),
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                },
+            }],
+            tools: None,
+        })
     }
 }
 
-fn environment_context(working_dir: &Path) -> String {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "unknown".to_string());
-    let now = Local::now();
-    format!(
-        "<environment_context>\n  <cwd>{}</cwd>\n  <shell>{}</shell>\n  \
-         <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <os>{}</os>\n  \
-         <arch>{}</arch>\n  The current directory is the path in <cwd>. Relative paths \
-         resolve against it. Bash starts there on every call. Omit a directory parameter \
-         to use it. Do not change directories inside a command.\n</environment_context>",
-        escape_xml(&working_dir.to_string_lossy()),
-        escape_xml(&shell),
-        now.format("%Y-%m-%d"),
-        now.format("%:z"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
+/// Fixed session instructions use the same contribution path as live modules.
+pub(crate) struct PromptInstructions {
+    pub source: &'static str,
+    pub text: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Extension for PromptInstructions {
+    fn id(&self) -> &str {
+        self.source
+    }
+
+    async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+        Ok(PrepareOutput {
+            sections: vec![ContextUpdate::Section {
+                source: self.source.into(),
+                key: "guidance".into(),
+                text: self.text.clone(),
+            }],
+            tools: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -74,12 +97,25 @@ mod tests {
             })
             .await
             .unwrap();
-        match output {
-            ash_core::PrepareOutput::Instructions { files } => files
+        match output.sections.as_slice() {
+            [ContextUpdate::Instructions { files }] => files
                 .iter()
                 .map(|file| format!("Instructions from {}:\n{}", file.path, file.body))
                 .collect(),
             _ => panic!("expected instructions"),
+        }
+    }
+
+    struct PreparedSkills(PrepareOutput);
+
+    #[async_trait::async_trait]
+    impl Extension for PreparedSkills {
+        fn id(&self) -> &str {
+            "skills"
+        }
+
+        async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+            Ok(self.0.clone())
         }
     }
 
@@ -169,44 +205,22 @@ mod tests {
             ))
             .unwrap()
             .with_prompt_context(PromptContext::load(&nested).unwrap())
-            .with_extensions(vec![std::sync::Arc::new(crate::Instructions::new(Some(
-                root.path().join("global"),
-            )))]);
-        let ash_core::PrepareOutput::Skills {
-            catalog,
-            active,
-            tools,
-        } = Skill::prepare(vec![skill.clone()], Some(&skill.name)).unwrap()
-        else {
-            panic!("expected skill contribution")
-        };
-        let updates = [
-            ash_core::ContextUpdate::SkillCatalog { entries: catalog },
-            ash_core::ContextUpdate::ActiveSkill { skill: active },
-        ];
-        let context = ash_core::EffectiveContext::from_iter(&updates);
-        let mut capabilities = crate::capabilities::Capabilities::new(&agent);
-        capabilities
-            .refresh(
-                &agent,
-                vec![(ash_core::ExtensionKind::Skills, tools.unwrap())],
-                &context,
-            )
-            .unwrap();
-        let prompt = format!(
-            "{}\n{}\n{}",
-            agent.prompt_with_tools(capabilities.model_tools()).unwrap(),
-            crate::extension::test_context(&agent).await.unwrap(),
-            context
-                .iter()
-                .map(|update| update.model_input().text())
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+            .with_extensions(vec![
+                std::sync::Arc::new(crate::Instructions::new(Some(root.path().join("global")))),
+                std::sync::Arc::new(PreparedSkills(
+                    Skill::prepare(vec![skill.clone()], Some(&skill.name)).unwrap(),
+                )),
+            ]);
+        let prompt = crate::extension::test_context(&agent).await.unwrap();
 
         assert!(prompt.contains("<environment_context>"));
-        assert!(prompt.contains("The current directory is the path in <cwd>."));
-        assert!(prompt.contains("Do not change directories inside a command."));
+        assert!(prompt.contains(&format!("<cwd>{}</cwd>", nested.display())));
+        assert!(prompt.contains("<current_date>"));
+        assert!(prompt.contains("<utc_offset>"));
+        assert!(prompt.contains(&format!("<os>{}</os>", std::env::consts::OS)));
+        assert!(prompt.contains(&format!("<arch>{}</arch>", std::env::consts::ARCH)));
+        assert!(!prompt.contains("<shell>"));
+        assert!(!prompt.contains("Do not change directories inside a command."));
         assert!(prompt.contains("nested rules"));
         assert!(!prompt.contains("project rules"));
         assert!(!prompt.contains("outside rules"));
@@ -219,7 +233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn composes_role_tools_and_working_directory_rules_in_order() {
+    async fn composes_role_directory_rules_and_module_guidance_in_source_order() {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("nested");
         std::fs::create_dir(root.path().join(".git")).unwrap();
@@ -227,31 +241,31 @@ mod tests {
         std::fs::write(root.path().join("AGENTS.md"), "root rules").unwrap();
         std::fs::write(nested.join("AGENTS.md"), "nested rules").unwrap();
         let tool = ash_core::define_tool("example", "example", |_, ()| async { Ok("ok") }).unwrap();
-        let agent = crate::Agent::new(
-            ash_core::ModelId::new("model"),
-            vec![ash_core::with_tool_instructions(tool, "tool rules")],
-        )
-        .configure(&crate::AgentConfig::new(
-            ash_core::ModelId::new("model"),
-            Some(crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules").unwrap()),
-            Some("explicit rules".into()),
-        ))
-        .unwrap()
-        .with_prompt_context(PromptContext::load(&nested).unwrap())
-        .with_extensions(vec![std::sync::Arc::new(crate::Instructions::new(Some(
-            root.path().join("global"),
-        )))]);
-        let prompt = format!(
-            "{}\n{}",
-            agent.system_prompt().unwrap(),
-            crate::extension::test_context(&agent).await.unwrap()
-        );
+        let agent = crate::Agent::new(ash_core::ModelId::new("model"), vec![tool])
+            .configure(&crate::AgentConfig::new(
+                ash_core::ModelId::new("model"),
+                Some(
+                    crate::Profile::parse("test", "---\ndescription: test\n---\nrole rules")
+                        .unwrap(),
+                ),
+                Some("explicit rules".into()),
+            ))
+            .unwrap()
+            .with_prompt_context(PromptContext::load(&nested).unwrap())
+            .with_extensions(vec![
+                std::sync::Arc::new(PromptInstructions {
+                    source: "example",
+                    text: Some("tool rules".into()),
+                }),
+                std::sync::Arc::new(crate::Instructions::new(Some(root.path().join("global")))),
+            ]);
+        let prompt = crate::extension::test_context(&agent).await.unwrap();
         let positions = [
             "explicit rules",
             "role rules",
             "<environment_context>",
-            "tool rules",
             "nested rules",
+            "tool rules",
         ]
         .map(|section| prompt.find(section).unwrap());
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));

@@ -63,7 +63,9 @@ impl StepPreview {
         let body = match &part.body {
             PartBody::Received { .. }
             | PartBody::Context { .. }
-            | PartBody::ContextBaseline { .. } => return None,
+            | PartBody::ContextBaseline { .. }
+            | PartBody::ResponseEnd
+            | PartBody::ContinuationReset => return None,
             PartBody::Text { text } => StepPreviewBody::Text {
                 text: bounded(text),
             },

@@ -5,7 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use ash_core::{define_tool, with_tool_instructions, Tool, ToolError, ToolOutput};
+use ash_core::{
+    define_tool, ContextUpdate, Tool, ToolContribution, ToolError, ToolOutput, ToolPolicy,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tracing::warn;
@@ -216,10 +218,23 @@ impl Skill {
         } else {
             vec![tool_with_active(skills, active)?]
         };
-        Ok(ash_core::PrepareOutput::Skills {
-            catalog,
-            active: active_context,
-            tools: Some(tools),
+        let guidance = (!tools.is_empty()).then(|| SKILL_INSTRUCTIONS.trim().to_owned());
+        Ok(ash_core::PrepareOutput {
+            sections: vec![
+                ContextUpdate::SkillCatalog { entries: catalog },
+                ContextUpdate::ActiveSkill {
+                    skill: active_context,
+                },
+                ContextUpdate::Section {
+                    source: "skills".into(),
+                    key: "guidance".into(),
+                    text: guidance,
+                },
+            ],
+            tools: Some(ToolContribution {
+                tools,
+                policy: ToolPolicy::Always,
+            }),
         })
     }
 
@@ -233,7 +248,6 @@ fn tool_with_active(
     skills: Vec<Skill>,
     active_skill: Option<&str>,
 ) -> Result<Arc<dyn Tool>, ToolError> {
-    let instructions = SKILL_INSTRUCTIONS.trim().to_string();
     let active_name = active_skill.map(str::to_owned);
     let skills = Arc::new(skills);
     let tool = define_tool(
@@ -265,7 +279,7 @@ fn tool_with_active(
             }
         },
     )?;
-    Ok(with_tool_instructions(tool, instructions))
+    Ok(tool)
 }
 
 fn load_skill(skills: &[Skill], name: &str, already_active: bool) -> Result<String, ToolError> {
@@ -386,25 +400,44 @@ fn parse_frontmatter(content: &str) -> Result<(String, String), ash_core::AshErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{EffectiveContext, ModelId};
+    use ash_core::EffectiveContext;
 
     fn prepared_skills(
         skills: Vec<Skill>,
         active: Option<&str>,
     ) -> (EffectiveContext, Vec<Arc<dyn Tool>>) {
-        let ash_core::PrepareOutput::Skills {
-            catalog,
-            active,
-            tools,
-        } = Skill::prepare(skills, active).unwrap()
-        else {
-            panic!("expected skill contribution")
-        };
-        let updates = [
-            ash_core::ContextUpdate::SkillCatalog { entries: catalog },
-            ash_core::ContextUpdate::ActiveSkill { skill: active },
-        ];
-        (EffectiveContext::from_iter(&updates), tools.unwrap())
+        let output = Skill::prepare(skills, active).unwrap();
+        let records = output
+            .sections
+            .into_iter()
+            .map(ash_core::ContextRecord::new)
+            .collect::<Vec<_>>();
+        (
+            EffectiveContext::from_iter(&records),
+            output.tools.unwrap().tools,
+        )
+    }
+
+    #[test]
+    fn guidance_is_a_section_instead_of_tool_metadata() {
+        let output = Skill::prepare(Skill::builtins().unwrap(), None).unwrap();
+        assert!(output.sections.iter().any(|section| matches!(
+            section,
+            ContextUpdate::Section { source, key, text: Some(text) }
+                if source == "skills" && key == "guidance" && text == SKILL_INSTRUCTIONS.trim()
+        )));
+        assert_eq!(output.tools.unwrap().policy, ToolPolicy::Always);
+    }
+
+    #[test]
+    fn an_empty_catalog_revokes_guidance_and_the_loader() {
+        let output = Skill::prepare(vec![], None).unwrap();
+        assert!(output.sections.iter().any(|section| matches!(
+            section,
+            ContextUpdate::Section { source, key, text: None }
+                if source == "skills" && key == "guidance"
+        )));
+        assert!(output.tools.unwrap().tools.is_empty());
     }
 
     #[tokio::test]
@@ -498,44 +531,23 @@ mod tests {
             instructions: "specialized rules".into(),
             source: SkillSource::File(PathBuf::from("example.md")),
         };
-        let base = crate::Agent::new(ModelId::new("model"), Vec::new());
         let (context, tools) = prepared_skills(vec![skill.clone()], None);
         assert!(context
             .iter()
             .any(|update| update.model_input().text().contains("example description")));
-        let mut idle = crate::capabilities::Capabilities::new(&base);
-        idle.refresh(
-            &base,
-            vec![(ash_core::ExtensionKind::Skills, tools)],
-            &context,
-        )
-        .unwrap();
-        assert!(!base
-            .prompt_with_tools(idle.model_tools())
-            .unwrap()
-            .contains("specialized rules"));
+        assert!(context
+            .iter()
+            .all(|record| !record.text.contains("specialized rules")));
+        assert_eq!(tools[0].name(), SKILL_TOOL_NAME);
         let (context, tools) = prepared_skills(vec![skill.clone()], Some(&skill.name));
         let prompt = context
             .iter()
             .map(|update| update.model_input().text())
             .collect::<Vec<_>>()
             .join("\n");
-        let mut capabilities = crate::capabilities::Capabilities::new(&base);
-        capabilities
-            .refresh(
-                &base,
-                vec![(ash_core::ExtensionKind::Skills, tools)],
-                &context,
-            )
-            .unwrap();
         assert_eq!(prompt.matches("specialized rules").count(), 1);
-        assert!(!base
-            .prompt_with_tools(capabilities.model_tools())
-            .unwrap()
-            .contains("specialized rules"));
-        let output = capabilities
-            .model_tools()
-            .next()
+        let output = tools
+            .first()
             .unwrap()
             .execute(
                 ash_core::ToolContext {
@@ -552,18 +564,9 @@ mod tests {
         assert!(!output.text.contains("specialized rules"));
         assert!(output.text.contains("already present"));
         assert!(output.text.contains("Base directory"));
-        capabilities
-            .refresh(
-                &base,
-                vec![(ash_core::ExtensionKind::Skills, Vec::new())],
-                &EffectiveContext::default(),
-            )
-            .unwrap();
-        assert!(base.prompt_with_tools(capabilities.model_tools()).is_none());
-        assert!(base.system_prompt().is_none());
         let (context, tools) = prepared_skills(Vec::new(), None);
         assert!(tools.is_empty());
-        assert!(context.iter().all(ash_core::ContextUpdate::is_empty));
+        assert!(context.iter().all(ash_core::ContextRecord::is_empty));
     }
 
     #[test]

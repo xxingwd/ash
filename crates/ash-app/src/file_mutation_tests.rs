@@ -117,6 +117,7 @@ async fn cancellation_preserves_written_files_and_recovery_marks_interrupted_exe
     // The second model call holds so cancellation happens after the write is durable.
     struct HoldAfterWrite {
         inner: Arc<Script>,
+        held: Arc<tokio::sync::Notify>,
     }
     impl ModelClient for HoldAfterWrite {
         fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -131,14 +132,26 @@ async fn cancellation_preserves_written_files_and_recovery_marks_interrupted_exe
                 })
                 .is_some();
             if calls {
+                self.held.notify_one();
                 return Ok(Box::pin(futures::stream::pending()));
             }
             self.inner.stream(request)
         }
     }
-    let app = open(data.path(), Arc::new(HoldAfterWrite { inner: script })).await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    let app = open(
+        data.path(),
+        Arc::new(HoldAfterWrite {
+            inner: script,
+            held: held.clone(),
+        }),
+    )
+    .await;
     let id = session(&app, project.path()).await;
     send(&app, id, "write then hold").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+        .await
+        .unwrap();
     let message_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let view = app.session(id).await.unwrap();

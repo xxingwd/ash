@@ -28,11 +28,6 @@ fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
 
 pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
     let mut messages = Vec::new();
-    for value in req.context.baseline().into_iter().flatten() {
-        messages.push(
-            json!({"role": "user", "content": anthropic_blocks(&value.baseline_input().content)}),
-        );
-    }
     if let Some(summary) = req.context.summary() {
         messages.push(json!({
             "role": "assistant",
@@ -115,6 +110,13 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
                     );
                 }
                 messages.push(json!({"role":"user", "content":anthropic_blocks(&update.model_input().content)}));
+            }
+            Item::ResponseEnd | Item::ContinuationReset => {
+                if !assistant.is_empty() {
+                    messages.push(
+                        json!({"role":"assistant", "content":std::mem::take(&mut assistant)}),
+                    );
+                }
             }
             Item::Text(text) => assistant.push(json!({"type": "text", "text": text})),
             Item::Continuation(data)

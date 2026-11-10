@@ -425,11 +425,11 @@ parameters! {
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 10 {
+        if p.protocol_version != 11 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":10,"instance_id":c.app.instance_id().to_string()}));
+        return Ok(json!({"protocol_version":11,"instance_id":c.app.instance_id().to_string()}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());

@@ -20,6 +20,7 @@
     "test:commands": "node command.test.js",
     "test:tooltip": "node tooltip.test.js",
     "test:render": "node render.test.js",
+    "test:prompt-context": "node prompt-context.test.js",
     "test:markdown-stream": "node markdown-stream.test.js",
     "test:mermaid": "node mermaid.test.js",
     "test:thinking": "node thinking.test.js",

@@ -534,7 +534,7 @@ starting Vite. Mock-only suites need no backend. Other browser suites can use th
 URL directly. Run `test:settings` after suites that depend on the fixture model catalog, because it
 intentionally edits that isolated catalog.
 
-The Web handshake is protocol v10 with a service instance UUID. Subscribe returns only its ID;
+The Web handshake is protocol v11 with a service instance UUID. Subscribe returns only its ID;
 initial snapshots, read pages and updates share the observation stream. Session history and queue
 pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
 with additional five-message pages, and prefetches near the top while preserving the reading anchor.
@@ -562,13 +562,20 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. 
 suite list above for source-module checks; pagination, progressive-history and large-message suites
 can use production assets.
 
-工具详情使用协议 v10：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
+工具详情使用协议 v11：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
 Preparing 已有完整调用和有界预览；展开显示等待执行，尚不读取完整输入。执行阶段不等于参数生成阶段。
 归档使用 `session/setArchived { session_id, archived, expected_revision }`，旧 `setMark` 不再接受。
-Context 仅支持 instructions、skill_catalog、active_skill、mcp_catalog；旧 Agents 概览由 schema 16 离线迁移保留为历史 Text。
+Context 支持 instructions、skill_catalog、active_skill、mcp_catalog、section 与 environment。
+Section 以 source/key 标识，null 撤销、空字符串保留为空正文；Environment 展示宿主记录的历史环境。
+内部 frozen ContextRecord、baseline system 和 ResponseEnd/ContinuationReset 不进入公开 DTO。
+当前 SQLite schema 20 使用 `scripts/migrate-schema20.py` 离线转换 schema 19；历史信息重建限制见 MIGRATING.md。
+旧 Agents 概览仅由历史 schema 16 离线迁移保留为 Text。
 
-### Unified input (protocol v10)
+Run `node web/prompt-context.test.js` against an isolated Vite URL (`ASH_WEB_TEST_URL`) to check
+Section/Environment disclosures, historical environment values and retained context DOM/focus after later replies.
+
+### Unified input (protocol v11)
 
 Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
 `send` requires an explicit `mode` (followup, steer or inject); `session/promote` promotes a queued
@@ -585,7 +592,7 @@ The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATIO
 Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
 browser tests to check input loading, source links and answer DOM continuity.
 
-### Conversation process pagination (protocol v10)
+### Conversation process pagination (protocol v11)
 
 Initial messages contain explicit overview facts and directly visible Parts. Expanding a process reads at most
 50 Parts with a 256 KiB target; one larger Part occupies its own page up to the 8 MiB hard limit.

@@ -211,7 +211,7 @@ try {
   await mockRpc(sendPage, async (call, socket) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 10, instance_id: 'fixture-instance' };
+        return { protocol_version: 11, instance_id: 'fixture-instance' };
       case 'model/list':
         return {
           current: 'fixture/coding',
