@@ -1,34 +1,7 @@
-use ash_core::{Content, Input, Item, ModelContext, ToolDefinition};
+//! Payload byte admission, deliberately separate from model token estimates.
+
+use ash_core::{Content, Input, Item, ModelContext};
 use std::sync::Arc;
-
-use crate::agent::COMPACTION_TRIGGER_PERCENT;
-
-const BYTES_PER_TOKEN: usize = 4;
-const MESSAGE_OVERHEAD: usize = 16;
-
-#[must_use]
-pub fn estimate_request_tokens(
-    system: Option<&str>,
-    context: &ModelContext,
-    tools: &[ToolDefinition],
-) -> usize {
-    let tool_bytes = tools
-        .iter()
-        .map(|tool| {
-            tool.name
-                .len()
-                .saturating_add(tool.description.len())
-                .saturating_add(tool.parameters_schema.to_string().len())
-        })
-        .fold(0, usize::saturating_add);
-    system
-        .map_or(0, str::len)
-        .saturating_add(context_bytes(context))
-        .saturating_add(tool_bytes)
-        .div_ceil(BYTES_PER_TOKEN)
-        .saturating_add(context.history().len().saturating_mul(MESSAGE_OVERHEAD))
-        .saturating_add(usize::from(context.current().is_some()) * MESSAGE_OVERHEAD)
-}
 
 pub(crate) fn context_bytes(context: &ModelContext) -> usize {
     context
@@ -42,12 +15,6 @@ pub(crate) fn context_bytes(context: &ModelContext) -> usize {
         )
         .fold(0, usize::saturating_add)
         .saturating_add(context.summary().map_or(0, str::len))
-}
-
-#[must_use]
-pub const fn needs_compaction(estimated_tokens: usize, max_context_tokens: usize) -> bool {
-    estimated_tokens.saturating_mul(100)
-        >= max_context_tokens.saturating_mul(COMPACTION_TRIGGER_PERCENT)
 }
 
 fn input_bytes(input: &Input) -> usize {
@@ -93,20 +60,17 @@ fn items_bytes(items: &[Arc<Item>]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn text_and_request_estimates_use_the_same_utf8_byte_units() {
-        let input = "你好世界";
-        let context = ModelContext::default().with_current(Input::user(input), Vec::new());
-        assert_eq!(
-            estimate_request_tokens(None, &context, &[]),
-            3 + MESSAGE_OVERHEAD
+    fn byte_admission_still_counts_image_payload_independently_of_vision_tokens() {
+        let context = ModelContext::default().with_current(
+            Input {
+                content: vec![Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![0; 3000].into(),
+                }],
+            },
+            Vec::new(),
         );
-    }
-
-    #[test]
-    fn compaction_starts_at_eighty_percent() {
-        assert!(!needs_compaction(159_999, 200_000));
-        assert!(needs_compaction(160_000, 200_000));
+        assert_eq!(context_bytes(&context), "image/png".len() + 4000);
     }
 }

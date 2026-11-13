@@ -121,34 +121,55 @@ try {
       fixture.emit(message);
       const entry = page.locator('#message-tool-scroll');
       const conversation = page.locator('#conversation');
+      const processWindow = entry.locator('.process-window');
       await entry.locator('.tool-name').click();
       const input = entry.locator('.tool-input .tool-scroll');
       await input.locator('pre').waitFor();
-      await input.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+      await conversation.evaluate((node) =>
+        node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1 })),
+      );
+      await input.scrollIntoViewIfNeeded();
       await frames(page);
+      const runningLayout = await input.evaluate((node) => {
+        const step = node.closest('.conversation-step');
+        const process = node.closest('.process-window');
+        const style = getComputedStyle(node);
+        return {
+          sharedProcess:
+            !!process && process === node.closest('.conversation-entry')?.querySelector('.process-window'),
+          retained: !!step && step.hasAttribute('data-retained') && !step.hasAttribute('data-process'),
+          hidden: !!step?.hidden,
+          maxHeight: style.maxHeight,
+          overflow: style.overflowY,
+          inputOverflow: node.scrollHeight - node.clientHeight,
+          processOverflow: process ? process.scrollHeight - process.clientHeight : null,
+        };
+      });
       assert.ok(
-        await input.evaluate(
-          (node) => !node.closest('.process-window') && node.scrollHeight > node.clientHeight,
-        ),
-        'A standalone long tool input keeps its bounded scrollport',
+        runningLayout.sharedProcess && runningLayout.retained && !runningLayout.hidden,
+        'A running tool is retained in the same process timeline as the current text',
+      );
+      assert.equal(runningLayout.maxHeight, 'none', 'The process window, not the input, owns scrolling');
+      assert.equal(runningLayout.overflow, 'visible');
+      assert.ok(runningLayout.inputOverflow <= 1, 'A running tool input keeps its natural height');
+      assert.ok(
+        runningLayout.processOverflow <= 1,
+        'The retained suffix grows the process window without clipping a running tool',
       );
       await checkNativeWheel(input);
-      const outerTop = await conversation.evaluate((node) => node.scrollTop);
       await input.evaluate((node) => (node.scrollTop = 100));
-      await wheelOver(page, input, -80);
-      await expectScroll(page, input, 100, -1);
+      await frames(page);
       assert.equal(
-        await conversation.evaluate((node) => node.scrollTop),
-        outerTop,
-        'A detail that can scroll consumes the wheel before its parent',
+        await input.evaluate((node) => node.scrollTop),
+        0,
+        'The running input has no nested scroll',
       );
       const beforeHandoff = await conversation.evaluate((node) => node.scrollTop);
-      await input.evaluate((node) => (node.scrollTop = 0));
       await wheelOver(page, input, -120);
       await expectScroll(page, conversation, beforeHandoff, -1);
       assert.equal(await input.evaluate((node) => node.scrollTop), 0);
 
-      // Finishing moves the same open tool into the process without a third vertical scrollport.
+      // Finishing folds the open tool into process content without a third vertical scrollport.
       message.parts = [tool(true), textPart('answer', 'Final answer.\n\n'.repeat(30))];
       message.execution = {
         ...message.execution,
@@ -158,11 +179,14 @@ try {
       };
       fixture.emit(message);
       await entry.getByRole('button', { name: '展开过程', exact: true }).click();
-      const processWindow = entry.locator('.process-window');
       await processWindow.waitFor();
       const output = entry.locator('.tool-output .tool-scroll');
-      // Bring the result near the process viewport so its lazy detail can load.
-      await processWindow.evaluate((node) => (node.scrollTop = node.scrollHeight));
+      // Bring the result into the process viewport so its lazy detail can load. The retained
+      // final Text shares this viewport, so centring the result row is more reliable than
+      // scrolling the whole window to an end that may now be the answer itself.
+      const resultRow = entry.locator('.tool-result').first();
+      await resultRow.scrollIntoViewIfNeeded();
+      await frames(page);
       await output.locator('pre').waitFor({ state: 'attached' });
       const code = entry.locator('.tool-output .code-block');
       await code.waitFor({ state: 'attached' });
@@ -230,13 +254,25 @@ try {
       // Mid-gesture latching and boundary overshoot remain browser-owned.
       for (const [detail, direction] of [
         [input, -1],
-        [code, 1],
+        [processWindow, 1],
       ]) {
         await processWindow.evaluate((node, direction) => {
           node.scrollIntoView({ block: 'center' });
           node.scrollTop = direction < 0 ? 0 : node.scrollHeight;
         }, direction);
+        // The final Text follows the code in the shared timeline. At the lower edge,
+        // target the visible process rather than revealing code and leaving that edge.
         await frames(page);
+        assert.ok(
+          await processWindow.evaluate(
+            (node, direction) =>
+              direction < 0
+                ? node.scrollTop === 0
+                : node.scrollHeight - node.clientHeight - node.scrollTop <= 1,
+            direction,
+          ),
+          'The wheel gesture starts at the process boundary',
+        );
         const before = await conversation.evaluate((node) => node.scrollTop);
         await wheelOver(page, detail, direction * 120);
         // Newly visible offscreen content can change the measured boundary by a pixel.

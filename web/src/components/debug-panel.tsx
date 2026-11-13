@@ -6,7 +6,8 @@ import { actions } from '../actions';
 import type { DebugState } from '../debug-state';
 import { createDebugReader } from '../debug-reader';
 import { processGaps } from '../process-ranges';
-import type { DebugMessage, Message, MessageState, Part, ProcessPosition } from '../protocol';
+import { debugMessageState as messageState, debugStatus as status } from '../debug-message';
+import type { DebugMessage, Part, ProcessPosition } from '../protocol';
 import { conversation, facts } from '../store';
 import { subscriptions } from '../subscriptions';
 import { toolDetails } from '../tool-details';
@@ -21,26 +22,6 @@ const scopeOptions = [
   { value: 'branch', label: '当前分支' },
 ];
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-function messageState(entry: DebugMessage, message?: Message): MessageState {
-  if (!message) return entry.state;
-  if (message.role === 'user' && message.queue && message.mode && message.origin && message.queue_order)
-    return {
-      role: 'user',
-      mode: message.mode,
-      origin: message.origin,
-      queue_order: message.queue_order,
-      queue: message.queue,
-    };
-  if (message.role !== 'user' && message.execution)
-    return { role: message.role, execution: message.execution };
-  return entry.state;
-}
-
-function status(state: MessageState) {
-  if (state.role === 'user') return state.queue.kind;
-  return state.execution.kind === 'running' ? 'running' : state.execution.result.kind;
-}
 
 function JsonView(props: { value: unknown; label: string }) {
   const text = createMemo(() => JSON.stringify(props.value, null, 2));
@@ -89,6 +70,7 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
       <Show when={props.sessionId} fallback={<p class="resource-empty">创建会话后可查看调试消息</p>}>
         <div class="debug-filter">
           <SelectField
+            variant="filter"
             label="调试分支范围"
             options={scopeOptions}
             value={state.scope[0]()}
@@ -237,7 +219,7 @@ function DebugMessageDetails(props: {
     }
   };
   createEffect(() => {
-    props.entry;
+    void props.entry;
     const identity = subscriptions.identity(sessionId);
     if (!props.active || !identity) return;
     demand.process(sessionId, messageId);

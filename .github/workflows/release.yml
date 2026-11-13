@@ -13,7 +13,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  frontend:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/frontend.yml
+    permissions:
+      contents: read
+
   release:
+    needs: frontend
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     env:
@@ -41,7 +48,6 @@ jobs:
           cargo fmt --all -- --check
           cargo test --workspace --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          npm test --prefix web
 
       - name: Build and package
         env:

@@ -1,13 +1,18 @@
+pub use crate::compaction::CompactionPlan;
+#[cfg(test)]
+use crate::compaction::SYSTEM_PROMPT as COMPACTION_SYSTEM_PROMPT;
 use crate::{
     capabilities::Capabilities,
-    context::{context_bytes, estimate_request_tokens, needs_compaction},
+    compaction::{self, CompactionPressure},
+    context::context_bytes,
     Agent,
 };
 use ash_core::{
-    AppError, AshError, CancellationToken, Input, MessageId, MessageKind, MessageResult,
-    ModelClient, ModelContext, ModelEvent, ModelRequest, ModelStream, Part, PartBody, PartId,
-    PreparedModelRequest, ProtocolError, ProviderData, SessionId, StopReason, SummaryProgress,
-    ToolContext, ToolError, ToolOutput, ToolProgress, ToolTimeout, Usage,
+    AppError, AshError, BudgetCheckpoint, CancellationToken, MessageId, MessageKind, MessageResult,
+    ModelClient, ModelContext, ModelEvent, ModelRequest, ModelStream, ModelUsage, Part, PartBody,
+    PartId, PreparedModelRequest, ProtocolError, ProviderData, RequestEstimate, RequestScope,
+    SessionId, StopReason, SummaryProgress, ToolContext, ToolError, ToolOutput, ToolProgress,
+    ToolTimeout, Usage,
 };
 use futures::{stream, StreamExt};
 use std::{
@@ -18,6 +23,8 @@ use std::{
 use tokio::sync::{oneshot, Semaphore};
 mod channel;
 mod inbox;
+#[cfg(test)]
+use ash_core::Input;
 pub use channel::{channel, Receiver, Sender};
 pub use inbox::{InboxInput, InputBatch};
 #[cfg(test)]
@@ -31,7 +38,6 @@ const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(2);
 const RETRY_BASE: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-const COMPACTION_SYSTEM_PROMPT: &str = "Summarize only the supplied conversation prefix. Preserve exact technical details, decisions and unresolved tasks. Do not answer it or infer retained later messages. Use the conversation's language.";
 
 pub enum EngineEvent {
     Inbox {
@@ -189,11 +195,6 @@ pub struct ExecutionOutcome {
     pub result: MessageResult,
     pub usage: Usage,
 }
-pub struct CompactionPlan {
-    pub covered_through: MessageId,
-    pub covered_part: Option<PartId>,
-    pub prefix: ModelContext,
-}
 pub struct ExecutionContext {
     pub model: ModelContext,
     pub compaction: Option<CompactionPlan>,
@@ -232,6 +233,7 @@ pub async fn run(
     };
     let mut runner = Runner {
         confirmed_tail: None,
+        response_boundaries: Vec::new(),
         model: model.as_ref(),
         agent,
         state,
@@ -244,7 +246,7 @@ pub async fn run(
     };
     let result = if kind == MessageKind::Compaction {
         runner
-            .compact()
+            .compact_manual()
             .await
             .map(|_| MessageResult::Stopped(StopReason::EndTurn))
     } else {
@@ -263,6 +265,7 @@ pub async fn run(
 }
 struct Runner<'a> {
     confirmed_tail: Option<PartId>,
+    response_boundaries: Vec<PartId>,
     model: &'a dyn ModelClient,
     agent: Agent,
     state: State,
@@ -303,8 +306,14 @@ impl State {
             return Err(AppError::PayloadTooLarge.into());
         }
         for part in &parts {
-            if let PartBody::ContextBaseline { values, system } = &part.body {
-                self.context.reset_baseline(values.clone(), system.clone());
+            match &part.body {
+                PartBody::ContextBaseline { values, system } => {
+                    self.context.reset_baseline(values.clone(), system.clone())
+                }
+                PartBody::ResponseEnd { budget } => {
+                    self.context.set_budget_checkpoint(budget.clone())
+                }
+                _ => {}
             }
         }
         let items = parts
@@ -328,8 +337,8 @@ impl State {
             .flat_map(|(_, items)| items.iter())
             .chain(self.context.current().into_iter().flat_map(|(_, items)| items.iter()))
             .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(data) if data.tools_hash.as_deref() != Some(hash.as_str())));
-        // Manual compaction has no current exchange or prepared tool set. A
-        // failed summary must not invalidate history using base-only capabilities.
+        // History-only transitions have no current exchange for a replay reset.
+        // Successful compaction already invalidates continuations through its baseline.
         if incompatible && self.context.current().is_some() {
             parts.push(Part::new(PartBody::ContinuationReset));
             self.context
@@ -351,23 +360,34 @@ impl State {
 }
 
 impl<'a> Runner<'a> {
-    fn current_compaction(&self) -> Option<Arc<CompactionPlan>> {
-        let part = self.confirmed_tail?;
-        let (_, items) = self.state.context.current()?;
-        if items.is_empty() {
-            return None;
+    fn current_compaction(&self, budget: usize) -> Result<Option<Arc<CompactionPlan>>, AshError> {
+        let context = &self.state.context;
+        let count = compaction::execution_prefix_len(context, budget, |tail| {
+            let mut request = self.request(tail.clone());
+            request.tools.clear();
+            Ok(ash_core::estimate_request_tokens(request.view()))
+        })?;
+        if let Some(count) = count {
+            let (_, items) = context.current().ok_or(AppError::Conflict)?;
+            let remaining = items[count..]
+                .iter()
+                .filter(|item| matches!(item.as_ref(), ash_core::Item::ResponseEnd))
+                .count();
+            if let Some(index) = self.response_boundaries.len().checked_sub(remaining + 1) {
+                return Ok(CompactionPlan::for_execution_prefix(
+                    context,
+                    self.committer.message_id,
+                    self.response_boundaries[index],
+                    count,
+                )
+                .map(Arc::new));
+            }
+            return Ok(None);
         }
-        Some(Arc::new(CompactionPlan {
-            covered_through: self.committer.message_id,
-            covered_part: Some(part),
-            prefix: self.state.context.clone().finish_current(),
-        }))
-    }
-
-    fn plan_current_compaction(&mut self) {
-        if self.state.compaction.is_none() {
-            self.state.compaction = self.current_compaction();
-        }
+        Ok(
+            CompactionPlan::for_execution(context, self.committer.message_id, self.confirmed_tail)
+                .map(Arc::new),
+        )
     }
 
     async fn receive(&mut self) -> Result<bool, AshError> {
@@ -377,6 +397,7 @@ impl<'a> Runner<'a> {
         let Some(batch) = inbox.receive().await? else {
             return Ok(false);
         };
+        let mut compacted = false;
         loop {
             let (mut next, updates) = self
                 .preparation(ash_core::PrepareBoundary::ModelRequest)
@@ -393,24 +414,48 @@ impl<'a> Runner<'a> {
                 Err(AshError::App(AppError::PayloadTooLarge)) => None,
                 Err(error) => return Err(error),
             };
-            let fits = match &transition {
+            let (fits, budget) = match &transition {
                 Some(transition) => {
-                    let (_, tokens) = prepare_request(
+                    let (prepared, tokens) = prepare_request(
                         self.model,
                         self.request_with(&transition.next, transition.next.context.clone()),
+                        &self.events.route,
                     )?;
-                    tokens <= self.agent.max_context_tokens()
+                    let budget = request_estimate(
+                        &self.request_with(&transition.next, transition.next.context.clone()),
+                        &prepared,
+                    )
+                    .input_budget(self.agent.max_context_tokens());
+                    (
+                        tokens <= budget && validate_payload(&prepared).is_ok(),
+                        budget,
+                    )
                 }
-                None => false,
+                None => {
+                    let estimate = RequestEstimate {
+                        input_tokens: 0,
+                        output_reserve: self.model.output_reserve(),
+                        payload_bytes: None,
+                        version: ash_core::REQUEST_ESTIMATE_VERSION,
+                    };
+                    (
+                        false,
+                        estimate.input_budget(self.agent.max_context_tokens()),
+                    )
+                }
             };
             if !fits {
+                if compacted {
+                    return Err(AppError::PayloadTooLarge.into());
+                }
                 // Only confirmed content may be summarized. Keep the reserved batch
                 // unchanged and retry it against the smaller confirmed context.
-                if let Some(plan) = self.current_compaction() {
-                    self.state.compaction = Some(plan);
-                }
+                let execution = self.current_compaction(budget)?;
+                self.state.compaction = CompactionPressure::Overflow
+                    .select_plan(self.state.compaction.clone(), || execution);
                 if self.state.compaction.is_some() {
                     self.compact().await?;
+                    compacted = true;
                     continue;
                 }
                 return Err(AppError::PayloadTooLarge.into());
@@ -490,44 +535,64 @@ impl<'a> Runner<'a> {
                 self.prepare(ash_core::PrepareBoundary::ModelRequest)
                     .await?;
             }
-            let (prepared, tokens) =
-                prepare_request(self.model, self.request(self.state.context.clone()))?;
-            if tokens > self.agent.max_context_tokens() {
-                if let Some(plan) = self.current_compaction() {
-                    self.state.compaction = Some(plan);
-                }
-            } else if needs_compaction(tokens, self.agent.max_context_tokens()) {
-                self.plan_current_compaction();
-            }
-            let prepared = if needs_compaction(tokens, self.agent.max_context_tokens())
-                && self.state.compaction.is_some()
+            let (prepared, tokens) = prepare_request(
+                self.model,
+                self.request(self.state.context.clone()),
+                &self.events.route,
+            )?;
+            let budget = prepared
+                .estimate()
+                .map_or(self.agent.max_context_tokens(), |estimate| {
+                    estimate.input_budget(self.agent.max_context_tokens())
+                });
+            let pressure = compaction::pressure(tokens, budget);
+            let execution = if pressure == CompactionPressure::Overflow
+                || (pressure == CompactionPressure::Threshold && self.state.compaction.is_none())
             {
-                drop(prepared);
-                self.compact().await?
+                self.current_compaction(budget)?
             } else {
-                if tokens > self.agent.max_context_tokens() {
-                    return Err(AshError::Config(
-                        format!(
-                            "context {tokens} exceeds model limit {}",
-                            self.agent.max_context_tokens()
-                        )
-                        .into(),
-                    ));
-                }
-                prepared
+                None
             };
-            match self.call(prepared, true).await? {
+            self.state.compaction =
+                pressure.select_plan(self.state.compaction.clone(), || execution);
+            let prepared =
+                if pressure != CompactionPressure::None && self.state.compaction.is_some() {
+                    drop(prepared);
+                    self.compact_prepared(self.state.clone(), tokens, budget)
+                        .await?
+                } else {
+                    if tokens > budget {
+                        return Err(AshError::Config(
+                            format!("context {tokens} exceeds model limit {}", budget).into(),
+                        ));
+                    }
+                    prepared
+                };
+            let (response, sent_estimate, sent_scope) =
+                self.conversation_response(prepared, budget).await?;
+            match response {
                 ModelResponse::Cancelled { .. } => return Err(AshError::Cancelled),
                 ModelResponse::Failed { error, .. } => return Err(error.into()),
                 ModelResponse::Truncated { content, .. } => {
-                    self.output(content, false).await?;
+                    self.output(content, false, None).await?;
                     return Ok(MessageResult::Truncated);
                 }
                 ModelResponse::Stopped {
-                    content, reason, ..
+                    content,
+                    reason,
+                    observation,
+                    ..
                 } => {
                     let tools = reason == StopReason::EndTurn && has_tool_calls(&content);
-                    let yielded = self.output(content, tools).await?;
+                    let checkpoint = (reason == StopReason::EndTurn
+                        && observation.is_calibratable())
+                    .then(|| BudgetCheckpoint {
+                        version: sent_estimate.version,
+                        scope: sent_scope,
+                        estimated_input: sent_estimate.input_tokens,
+                        observed_input: observation.input_tokens.unwrap_or(0),
+                    });
+                    let yielded = self.output(content, tools, checkpoint).await?;
                     if self.cancellation.is_cancelled() {
                         return Err(AshError::Cancelled);
                     }
@@ -544,10 +609,54 @@ impl<'a> Runner<'a> {
             }
         }
     }
+    async fn conversation_response(
+        &mut self,
+        mut prepared: PreparedModelRequest<'a>,
+        budget: usize,
+    ) -> Result<(ModelResponse, RequestEstimate, RequestScope), AshError> {
+        let mut recovered = false;
+        loop {
+            let sent = self.request(self.state.context.clone());
+            let estimate = request_estimate(&sent, &prepared);
+            let scope =
+                RequestScope::capture(sent.view(), &self.events.route, prepared.budget_key());
+            let response = self.call(prepared, true).await?;
+            if matches!(
+                &response,
+                ModelResponse::Failed {
+                    error: ProtocolError::ContextLimit { .. },
+                    ..
+                }
+            ) && !recovered
+            {
+                let execution = self.current_compaction(budget)?;
+                self.state.compaction = CompactionPressure::Overflow
+                    .select_plan(self.state.compaction.clone(), || execution);
+                if self.state.compaction.is_some() {
+                    prepared = self.compact().await?;
+                    recovered = true;
+                    continue;
+                }
+            }
+            return Ok((response, estimate, scope));
+        }
+    }
+
     async fn call(
         &mut self,
         prepared: PreparedModelRequest<'_>,
         stream_tail: bool,
+    ) -> Result<ModelResponse, AshError> {
+        let mut attempts_left = MAX_RETRIES as usize + 1;
+        self.call_limited(prepared, stream_tail, &mut attempts_left)
+            .await
+    }
+
+    async fn call_limited(
+        &mut self,
+        prepared: PreparedModelRequest<'_>,
+        stream_tail: bool,
+        attempts_left: &mut usize,
     ) -> Result<ModelResponse, AshError> {
         let events = Events {
             tools_hash: Some(tools_hash(&self.state.capabilities.definitions())?),
@@ -562,6 +671,8 @@ impl<'a> Runner<'a> {
                 _ = self.cancellation.cancelled() => return Err(AshError::Cancelled),
                 permit = self.limits.models.acquire() => permit.map_err(|_| AppError::StorageUnavailable)?,
             };
+            validate_payload(&prepared)?;
+            *attempts_left = attempts_left.saturating_sub(1);
             let response = match prepared.stream() {
                 Ok(mut stream) => {
                     collect_response(
@@ -580,7 +691,7 @@ impl<'a> Runner<'a> {
             };
             drop(permit);
             self.usage = self.usage.saturating_add(response.stats());
-            if !should_retry(&response) || attempt == MAX_RETRIES {
+            if !should_retry(&response) || *attempts_left == 0 {
                 return Ok(response);
             }
             if stream_tail {
@@ -593,9 +704,14 @@ impl<'a> Runner<'a> {
             attempt += 1;
         }
     }
-    async fn output(&mut self, mut parts: Vec<Part>, execute: bool) -> Result<bool, AshError> {
+    async fn output(
+        &mut self,
+        mut parts: Vec<Part>,
+        execute: bool,
+        checkpoint: Option<BudgetCheckpoint>,
+    ) -> Result<bool, AshError> {
         reject_duplicate_tool_calls(&parts)?;
-        parts.push(Part::new(PartBody::ResponseEnd));
+        parts.push(Part::new(PartBody::ResponseEnd { budget: checkpoint }));
         let mut next = self.state.clone();
         if execute {
             if !self.agent.extensions.is_empty() {
@@ -649,8 +765,27 @@ impl<'a> Runner<'a> {
         let ValidatedTransition { parts, next } = transition;
         if !parts.is_empty() {
             let tail = parts.last().map(|part| part.id);
+            let new_boundaries = parts
+                .iter()
+                .filter_map(|part| {
+                    matches!(part.body, PartBody::ResponseEnd { .. }).then_some(part.id)
+                })
+                .collect::<Vec<_>>();
+            let retained = next
+                .context
+                .current()
+                .map_or(0, |(_, items)| {
+                    items
+                        .iter()
+                        .filter(|item| matches!(item.as_ref(), ash_core::Item::ResponseEnd))
+                        .count()
+                })
+                .saturating_sub(new_boundaries.len());
             self.committer.commit(parts, self.usage).await?;
             self.confirmed_tail = tail;
+            let remove = self.response_boundaries.len().saturating_sub(retained);
+            self.response_boundaries.drain(..remove);
+            self.response_boundaries.extend(new_boundaries);
         }
         self.state = next;
         Ok(())
@@ -739,9 +874,34 @@ impl<'a> Runner<'a> {
             })
             .await?
     }
+    async fn compact_manual(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
+        // Discover the effective tool definitions without installing newly observed
+        // instructions. The frozen context and prepared capabilities are confirmed
+        // together only if the summary and complete candidate pass validation.
+        let (next, _) = self.preparation(ash_core::PrepareBoundary::Start).await?;
+        self.compact_state(next).await
+    }
+
     async fn compact(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
-        let plan = self
-            .state
+        self.compact_state(self.state.clone()).await
+    }
+
+    async fn compact_state(&mut self, state: State) -> Result<PreparedModelRequest<'a>, AshError> {
+        let request = self.request_with(&state, state.context.clone());
+        let (prepared, before) = prepare_request(self.model, request.clone(), &self.events.route)?;
+        let budget =
+            request_estimate(&request, &prepared).input_budget(self.agent.max_context_tokens());
+        drop(prepared);
+        self.compact_prepared(state, before, budget).await
+    }
+
+    async fn compact_prepared(
+        &mut self,
+        state: State,
+        before: usize,
+        budget: usize,
+    ) -> Result<PreparedModelRequest<'a>, AshError> {
+        let plan = state
             .compaction
             .clone()
             .ok_or_else(|| AshError::Config("no complete history prefix to compact".into()))?;
@@ -754,10 +914,12 @@ impl<'a> Runner<'a> {
         self.events
             .replace_parts(vec![part.clone()], self.usage)
             .await;
-        let result = self.compact_text(&plan.prefix).await.and_then(|summary| {
-            self.compacted_state(&plan, &summary)
+        let result = async {
+            let summary = self.compact_text(&plan, budget).await?;
+            self.compacted_state(state, &plan, &summary, before)
                 .map(|(next, prepared)| (summary, next, prepared))
-        });
+        }
+        .await;
         let elapsed_seconds = started.elapsed().as_secs();
         let progress = match &result {
             Ok((text, _, _)) => SummaryProgress::Finished {
@@ -791,70 +953,128 @@ impl<'a> Runner<'a> {
 
     fn compacted_state(
         &self,
+        mut next: State,
         plan: &CompactionPlan,
         summary: &str,
+        before: usize,
     ) -> Result<(State, PreparedModelRequest<'a>), AshError> {
-        let mut next = self.state.clone();
-        if plan.covered_part.is_some() {
-            let count = plan
-                .prefix
-                .history()
-                .last()
-                .map_or(0, |(_, items)| items.len());
-            next.context.compact_execution(count, summary.to_owned())?;
-        } else {
-            next.context
-                .compact(plan.prefix.history().len(), summary.to_owned())?;
-        }
+        next.context = plan.apply(next.context, summary.to_owned())?;
         next.compaction = None;
         next.validate()?;
-        let (prepared, tokens) = prepare_request(self.model, self.request(next.context.clone()))?;
-        if tokens > self.agent.max_context_tokens() {
-            return Err(AshError::Config(
-                format!(
-                    "context {tokens} exceeds model limit {} after compaction",
-                    self.agent.max_context_tokens()
-                )
-                .into(),
-            ));
-        }
-        Ok((next, prepared))
-    }
-    async fn compact_text(&mut self, prefix: &ModelContext) -> Result<String, AshError> {
-        let prompt = prefix
-            .compact_prompt()
-            .map_err(|e| AshError::Config(e.into()))?
-            .ok_or_else(|| AshError::Config("no history to compact".into()))?;
         let (prepared, tokens) = prepare_request(
             self.model,
-            ModelRequest {
-                model: self.agent.model().clone(),
-                session_id: Some(self.session_id),
-                system: Some(COMPACTION_SYSTEM_PROMPT.into()),
-                context: ModelContext::default().with_current(Input::user(prompt), Vec::new()),
-                tools: Vec::new(),
-                max_tokens: None,
-            },
+            self.request_with(&next, next.context.clone()),
+            &self.events.route,
         )?;
-        if tokens > self.agent.max_context_tokens() {
-            return Err(AppError::PayloadTooLarge.into());
+        let budget = prepared
+            .estimate()
+            .map_or(self.agent.max_context_tokens(), |estimate| {
+                estimate.input_budget(self.agent.max_context_tokens())
+            });
+        validate_payload(&prepared)?;
+        compaction::validate_gain(before, tokens, budget).map_err(|error| {
+            let request = self.request_with(&next, next.context.clone());
+            let fixed = ash_core::estimate_request_tokens(ash_core::ModelRequestRef {
+                context: &ModelContext::default(),
+                ..request.view()
+            });
+            let summary_tokens = summary.len().div_ceil(4);
+            AshError::config(
+                format!("candidate input {tokens}, budget {budget}; approximate fixed system/tools {fixed}, summary text {summary_tokens}; retained content and protocol overhead fill the remainder"),
+                error,
+            )
+        })?;
+        Ok((next, prepared))
+    }
+    async fn compact_text(
+        &mut self,
+        plan: &CompactionPlan,
+        budget: usize,
+    ) -> Result<String, AshError> {
+        let mut attempts_left = compaction::MAX_SUMMARY_ATTEMPTS;
+        let mut previous_prompt = None;
+        let mut last_error = None;
+        for step in 0..compaction::MAX_SUMMARY_ATTEMPTS {
+            if attempts_left == 0 {
+                break;
+            }
+            let request = plan.summary_request_with_budget(
+                self.agent.model().clone(),
+                self.session_id,
+                budget,
+                step,
+            )?;
+            let prompt = request.context.current().map(|(input, _)| input.text());
+            if prompt == previous_prompt {
+                continue;
+            }
+            previous_prompt = prompt;
+            let (prepared, tokens) = prepare_request(self.model, request, &self.events.route)?;
+            let limit = prepared
+                .estimate()
+                .map_or(self.agent.max_context_tokens(), |estimate| {
+                    estimate.input_budget(self.agent.max_context_tokens())
+                });
+            if tokens > limit || validate_payload(&prepared).is_err() {
+                last_error = Some(AppError::PayloadTooLarge.into());
+                continue;
+            }
+            let response = self
+                .call_limited(prepared, false, &mut attempts_left)
+                .await?;
+            match response {
+                ModelResponse::Failed {
+                    error: error @ ProtocolError::ContextLimit { .. },
+                    ..
+                } => last_error = Some(error.into()),
+                response => return summary_text(response),
+            }
         }
-        summary_text(self.call(prepared, false).await?)
+        Err(last_error.unwrap_or_else(|| compaction::CompactionError::AttemptsExhausted.into()))
     }
 }
+fn validate_payload(prepared: &PreparedModelRequest<'_>) -> Result<(), AshError> {
+    if prepared
+        .estimate()
+        .and_then(|estimate| estimate.payload_bytes)
+        .is_some_and(|bytes| bytes > MAX_OUTPUT_BYTES)
+    {
+        return Err(AppError::PayloadTooLarge.into());
+    }
+    Ok(())
+}
+
 fn tools_hash(tools: &[ash_core::ToolDefinition]) -> Result<String, AshError> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(tools).map_err(|error| AshError::Config(error.into()))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
-fn prepare_request(
-    model: &dyn ModelClient,
+fn request_estimate(
+    request: &ModelRequest,
+    prepared: &PreparedModelRequest<'_>,
+) -> RequestEstimate {
+    prepared.estimate().unwrap_or_else(|| RequestEstimate {
+        input_tokens: ash_core::estimate_request_tokens(request.view()),
+        output_reserve: request.max_tokens,
+        payload_bytes: None,
+        version: ash_core::REQUEST_ESTIMATE_VERSION,
+    })
+}
+
+fn prepare_request<'a>(
+    model: &'a dyn ModelClient,
     request: ModelRequest,
-) -> Result<(PreparedModelRequest<'_>, usize), ProtocolError> {
-    let fallback =
-        estimate_request_tokens(request.system.as_deref(), &request.context, &request.tools);
-    let prepared = model.prepare(request)?;
-    let tokens = prepared.estimated_tokens().unwrap_or(fallback);
+    route: &str,
+) -> Result<(PreparedModelRequest<'a>, usize), ProtocolError> {
+    let prepared = model.prepare(request.clone())?;
+    let estimate = request_estimate(&request, &prepared);
+    let tokens = request
+        .context
+        .budget_checkpoint()
+        .and_then(|checkpoint| {
+            checkpoint.calibrated_tokens(request.view(), route, prepared.budget_key(), estimate)
+        })
+        .unwrap_or(estimate.input_tokens);
     Ok((prepared, tokens))
 }
 fn summary_text(response: ModelResponse) -> Result<String, AshError> {
@@ -891,6 +1111,7 @@ enum ModelResponse {
         content: Vec<Part>,
         reason: StopReason,
         stats: Usage,
+        observation: ModelUsage,
     },
     Truncated {
         content: Vec<Part>,
@@ -970,8 +1191,7 @@ struct ResponseAccumulator<'a> {
     thought_started_at: Option<Instant>,
     first_output_at: Option<Instant>,
     current: Option<(PartId, StreamPart)>,
-    input_tokens: u64,
-    output_tokens: u64,
+    observation: ModelUsage,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamPart {
@@ -986,8 +1206,7 @@ impl<'a> ResponseAccumulator<'a> {
             thought_started_at: None,
             first_output_at: None,
             current: None,
-            input_tokens: 0,
-            output_tokens: 0,
+            observation: ModelUsage::default(),
         }
     }
     async fn update(
@@ -1005,7 +1224,7 @@ impl<'a> ResponseAccumulator<'a> {
     fn changes(&mut self, event: ModelEvent, route: &str) -> Vec<PartChange> {
         let mut changes = Vec::new();
         let reasoning = matches!(event, ModelEvent::Reasoning(_));
-        if !matches!(event, ModelEvent::Reasoning(_) | ModelEvent::Usage { .. }) {
+        if !matches!(event, ModelEvent::Reasoning(_) | ModelEvent::Usage(_)) {
             self.end_stream_thought(&mut changes);
         }
         match event {
@@ -1057,13 +1276,7 @@ impl<'a> ResponseAccumulator<'a> {
                 self.current = None;
                 changes.push(PartChange::Put(Box::new(part)));
             }
-            ModelEvent::Usage {
-                input_tokens,
-                output_tokens,
-            } => {
-                self.input_tokens = self.input_tokens.max(input_tokens);
-                self.output_tokens = self.output_tokens.max(output_tokens);
-            }
+            ModelEvent::Usage(snapshot) => self.observation.merge(snapshot),
             ModelEvent::Stop(_) => {}
         }
         changes
@@ -1189,6 +1402,7 @@ impl<'a> ResponseAccumulator<'a> {
                 content: self.content,
                 reason,
                 stats,
+                observation: self.observation,
             },
             ResponseEnd::Eof => {
                 self.content.retain(Part::is_confirmable);
@@ -1201,8 +1415,8 @@ impl<'a> ResponseAccumulator<'a> {
     }
     fn stats(&self) -> Usage {
         Usage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
+            input_tokens: self.observation.input_tokens.unwrap_or(0),
+            output_tokens: self.observation.output_tokens.unwrap_or(0),
             generation_ms: elapsed_generation_ms(self.first_output_at),
         }
     }
@@ -1333,6 +1547,10 @@ fn limit_tool_text(output: &mut ToolOutput) {
 
 #[cfg(test)]
 mod tests {
+    mod budget;
+    mod handoff;
+    mod manual_compaction;
+
     enum TestEvent {
         Tail { parts: Vec<Part>, usage: Usage },
         Tool,
@@ -1656,10 +1874,12 @@ mod tests {
         response
             .update(
                 None,
-                ModelEvent::Usage {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                },
+                ModelEvent::Usage(ModelUsage {
+                    input_tokens: Some(0),
+                    output_tokens: Some(0),
+                    complete: true,
+                    ..Default::default()
+                }),
                 Usage::default(),
             )
             .await
@@ -1801,14 +2021,18 @@ mod tests {
                 data: serde_json::json!({"private": "opaque"}),
                 tools_hash: None,
             }),
-            ModelEvent::Usage {
-                input_tokens: 12,
-                output_tokens: 7,
-            },
-            ModelEvent::Usage {
-                input_tokens: 5,
-                output_tokens: 9,
-            },
+            ModelEvent::Usage(ModelUsage {
+                input_tokens: Some(12),
+                output_tokens: Some(7),
+                complete: true,
+                ..Default::default()
+            }),
+            ModelEvent::Usage(ModelUsage {
+                input_tokens: Some(5),
+                output_tokens: Some(9),
+                complete: true,
+                ..Default::default()
+            }),
             ModelEvent::Stop(StopReason::EndTurn),
         ] {
             response
@@ -1834,7 +2058,7 @@ mod tests {
                 tools_hash: None,
             })
         );
-        assert_eq!(response.stats().input_tokens, 12);
+        assert_eq!(response.stats().input_tokens, 5);
         assert_eq!(response.stats().output_tokens, 9);
         assert!(response.thought_started_at.is_none());
     }
@@ -1850,7 +2074,9 @@ mod tests {
             &self,
             request: ModelRequest,
         ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
-            let tokens = if self.compact_after_output
+            let tokens = if request.context.summary().is_some() {
+                10
+            } else if self.compact_after_output
                 && request.context.summary().is_none()
                 && request
                     .context
@@ -1892,6 +2118,7 @@ mod tests {
         (
             Runner {
                 confirmed_tail: None,
+                response_boundaries: Vec::new(),
                 model,
                 agent,
                 state,
@@ -1981,7 +2208,7 @@ mod tests {
         .configure(&crate::AgentConfig::new(
             ash_core::ModelId::new("test"),
             Some(
-                crate::Profile::parse("empty", "---\ndescription: empty\ntools: ''\n---\nnone")
+                crate::Profile::legacy("empty", "---\ndescription: empty\ntools: ''\n---\nnone")
                     .unwrap(),
             ),
             None,
@@ -2629,10 +2856,12 @@ mod tests {
         accumulator
             .update(
                 Some(&events),
-                ModelEvent::Usage {
-                    input_tokens: 12,
-                    output_tokens: 7,
-                },
+                ModelEvent::Usage(ModelUsage {
+                    input_tokens: Some(12),
+                    output_tokens: Some(7),
+                    complete: true,
+                    ..Default::default()
+                }),
                 base,
             )
             .await
@@ -2662,10 +2891,12 @@ mod tests {
                 };
                 Ok(Box::pin(futures::stream::iter([
                     Ok(ModelEvent::Text(text.into())),
-                    Ok(ModelEvent::Usage {
-                        input_tokens,
-                        output_tokens,
-                    }),
+                    Ok(ModelEvent::Usage(ModelUsage {
+                        input_tokens: Some(input_tokens),
+                        output_tokens: Some(output_tokens),
+                        complete: true,
+                        ..Default::default()
+                    })),
                     if first {
                         Err(ProtocolError::Request("retry this attempt".into()))
                     } else {
@@ -2693,13 +2924,14 @@ mod tests {
         assert_eq!(outcome.usage.output_tokens, 9);
         assert_eq!(parts.len(), 2);
         assert!(matches!(&parts[0].body, PartBody::Text { text } if text == "confirmed"));
-        assert!(matches!(parts[1].body, PartBody::ResponseEnd));
+        assert!(matches!(parts[1].body, PartBody::ResponseEnd { .. }));
     }
     struct Budgeted {
         preparations: AtomicUsize,
         streams: AtomicUsize,
         tokens: usize,
         compaction_tokens: Option<usize>,
+        continuation_tokens: Option<usize>,
         retry: bool,
     }
     impl ModelClient for Budgeted {
@@ -2710,6 +2942,8 @@ mod tests {
             self.preparations.fetch_add(1, Ordering::SeqCst);
             let tokens = if request.system.as_deref() == Some(COMPACTION_SYSTEM_PROMPT) {
                 self.compaction_tokens.unwrap_or(self.tokens)
+            } else if request.context.summary().is_some() {
+                self.continuation_tokens.unwrap_or(self.tokens)
             } else {
                 self.tokens
             };
@@ -2735,6 +2969,7 @@ mod tests {
                 streams: AtomicUsize::new(0),
                 tokens,
                 compaction_tokens: None,
+                continuation_tokens: Some(20),
                 retry: true,
             });
             let (outcome, _) = recorded_execution(
@@ -2773,7 +3008,12 @@ mod tests {
                 &self,
                 request: ModelRequest,
             ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
-                Ok(PreparedModelRequest::new(Some(85), move || {
+                let tokens = if request.context.summary().is_some() {
+                    20
+                } else {
+                    85
+                };
+                Ok(PreparedModelRequest::new(Some(tokens), move || {
                     self.stream(request.clone())
                 }))
             }
@@ -2907,6 +3147,7 @@ mod tests {
             streams: AtomicUsize::new(0),
             tokens: 85,
             compaction_tokens: Some(20),
+            continuation_tokens: Some(20),
             retry: false,
         });
         let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
@@ -2946,6 +3187,7 @@ mod tests {
             streams: AtomicUsize::new(0),
             tokens: 85,
             compaction_tokens: Some(20),
+            continuation_tokens: Some(20),
             retry: false,
         });
         let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
@@ -3008,6 +3250,7 @@ mod tests {
             streams: AtomicUsize::new(0),
             tokens: 85,
             compaction_tokens: Some(101),
+            continuation_tokens: Some(20),
             retry: false,
         });
         let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
@@ -3044,6 +3287,7 @@ mod tests {
             streams: AtomicUsize::new(0),
             tokens: 101,
             compaction_tokens: Some(20),
+            continuation_tokens: Some(101),
             retry: false,
         });
         let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
@@ -3273,7 +3517,7 @@ mod tests {
             .unwrap();
         assert!(parts
             .iter()
-            .any(|part| part.id == cursor && matches!(part.body, PartBody::ResponseEnd)));
+            .any(|part| part.id == cursor && matches!(part.body, PartBody::ResponseEnd { .. })));
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         let resumed = &requests[2].context;
@@ -3481,6 +3725,7 @@ mod tests {
         (
             Runner {
                 confirmed_tail: None,
+                response_boundaries: Vec::new(),
                 model,
                 agent,
                 state,

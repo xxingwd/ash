@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import { ToolDetails } from './tool-details';
 import type { RpcClient } from './rpc';
 import type { ToolInputResponse, ToolResultResponse } from './protocol';

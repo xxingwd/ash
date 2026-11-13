@@ -7,7 +7,7 @@ export function ResourceTitle(props: { directory: string; path: string }) {
   };
   return (
     <>
-      <FileIcon />
+      <FileIcon path={props.path} />
       <span class="resource-title" title={props.path}>
         <span class="resource-directory">
           {relative().split('/').slice(0, -1).join('/')}

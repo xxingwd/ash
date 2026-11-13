@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { createRoot, createSignal } from 'solid-js';
 import { createDebugReader } from './debug-reader';
 import { createDebugState } from './debug-state';
@@ -50,6 +50,7 @@ beforeEach(() => {
     last_result: null,
     queued: 0,
     dispatch_enabled: true,
+    bot_enabled: null,
     stopping: false,
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
     current_step: null,

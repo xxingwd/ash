@@ -1,13 +1,20 @@
 import { fileReference } from './resource-target';
-import { Marked, Renderer, Tokenizer, type Token } from 'marked';
+import { Marked, Renderer, Tokenizer, type RendererThis, type Token, type TokenizerThis } from 'marked';
 import remend from 'remend';
 import DOMPurify from 'dompurify';
 
 export const escapeHtml = (value: unknown) =>
+  // String coercion is intentional: escaping accepts arbitrary display values.
+  // oxlint-disable-next-line typescript/no-base-to-string
   String(value ?? '').replace(
     /[&<>"']/g,
     (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!,
   );
+
+// Marked emits HTML strings, not Solid components. This trusted SVG uses the
+// Lucide Check geometry (ISC), matching CheckField without mounting UI in parsing.
+const checkSvg =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"></path></svg>';
 
 function fileLink(label: string, path: string, line?: number) {
   return `<a href="#" data-resource-path="${escapeHtml(path)}"${line ? ` data-resource-line="${line}"` : ''} title="在侧栏查看 ${escapeHtml(path)}${line ? `:${line}` : ''}">${label}</a>`;
@@ -36,11 +43,40 @@ function linkFiles(html: string) {
   );
 }
 
+// Marked follows CommonMark's delimiter-flanking rules, which leave emphasis
+// literal when punctuation closes it directly before CJK prose (for example,
+// `**结论。**下一句`). Model output commonly uses that form, so recognize the
+// otherwise unambiguous strong span without changing code spans or fenced code.
+const adjacentPunctuationStrong = {
+  name: 'adjacentPunctuationStrong',
+  level: 'inline' as const,
+  start(source: string) {
+    const index = source.indexOf('**');
+    return index < 0 ? undefined : index;
+  },
+  tokenizer(this: TokenizerThis, source: string) {
+    const match = source.match(/^\*\*(?!\*)(?=\S)([\s\S]*?\S)(?<!\*)\*\*(?!\*)(?=\S)/u);
+    const content = match?.[1];
+    if (!content || !/[\p{P}\p{S}]/u.test(content.at(-1)!)) return;
+    return {
+      type: 'strong' as const,
+      raw: match[0],
+      text: content,
+      tokens: this.lexer.inlineTokens(content),
+    };
+  },
+  renderer(this: RendererThis, { tokens }: { tokens: Token[] }) {
+    return `<strong>${this.parser.parseInline(tokens)}</strong>`;
+  },
+};
+
 let inLink = false;
-// Raw model HTML/images stay inert. The same renderer handles completed and partial replies.
+// Raw model HTML stays inert; only HTTP(S) Markdown images are displayable.
+// Local paths need an explicit resource resolver, not browser-relative requests.
 const parser = new Marked({
   gfm: true,
   breaks: true,
+  extensions: [adjacentPunctuationStrong],
   tokenizer: {
     url(source) {
       // GFM's bare URL matcher otherwise includes Chinese punctuation and following prose.
@@ -50,13 +86,15 @@ const parser = new Marked({
   },
   renderer: {
     checkbox({ checked }) {
-      return `<span class="task-check${checked ? ' checked' : ''}" role="img" aria-label="${checked ? '已完成' : '未完成'}">${checked ? '✓' : ''}</span>`;
+      return `<span class="task-check${checked ? ' checked' : ''}" role="img" aria-label="${checked ? '已完成' : '未完成'}">${checked ? checkSvg : ''}</span>`;
     },
     html({ text }) {
       return escapeHtml(text);
     },
-    image({ text }) {
-      return escapeHtml(text);
+    image({ text, href, title }) {
+      if (!/^https?:\/\//i.test(href)) return escapeHtml(text);
+      const alt = escapeHtml(text);
+      return `<img src="${escapeHtml(href)}" alt="${alt}"${title ? ` title="${escapeHtml(title)}"` : ''} loading="lazy" referrerpolicy="no-referrer" data-image-preview tabindex="0" role="button" aria-label="预览图片：${alt || '图片'}">`;
     },
     link({ href, tokens }) {
       let label: string;
@@ -114,7 +152,7 @@ export function codeFenceComplete(raw: string): boolean {
 }
 
 export function repairMarkdown(source: string) {
-  return remend(source, { linkMode: 'text-only', inlineKatex: false });
+  return remend(source, { linkMode: 'text-only', inlineKatex: false, htmlTags: false });
 }
 
 export function markdownTokens(source: string, streaming = false) {
@@ -130,27 +168,8 @@ export function markdownHtml(tokens: Token[]): string {
 }
 
 export function markdown(text: unknown, streaming = false): string {
+  // Keep the display helper's existing nullish and arbitrary-value coercion.
+  // oxlint-disable-next-line typescript/no-base-to-string
   return `<div class="prose markdown">${markdownHtml(markdownTokens(String(text ?? ''), streaming))}</div>`;
 }
-const numberFormatter = new Intl.NumberFormat('en', {
-  notation: 'compact',
-  maximumFractionDigits: 1,
-});
-
-export function shortNumber(value = 0) {
-  return numberFormatter.format(value).toLowerCase();
-}
-
-export function formatTokensPerSecond(outputTokens: number, generationMs: number) {
-  if (!generationMs || !outputTokens) return '—';
-  return ((outputTokens * 1000) / generationMs).toFixed(1);
-}
-
-export function formatDuration(milliseconds: number) {
-  if (!Number.isFinite(milliseconds) || milliseconds < 0) return '';
-  const seconds = Math.floor(milliseconds / 1000);
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 1) return `${seconds}s`;
-  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${seconds % 60}s`;
-}
+export { shortNumber, formatTokensPerSecond, formatDuration } from './format-numbers';

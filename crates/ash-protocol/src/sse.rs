@@ -3,9 +3,13 @@ use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use reqwest::RequestBuilder;
 
+use crate::error::normalize_error;
+
 pub enum DecodeResult {
     Continue(Vec<ModelEvent>),
     Close(Vec<ModelEvent>),
+    /// Report real usage before surfacing a terminal provider error.
+    Error(Vec<ModelEvent>, ProtocolError),
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
@@ -34,7 +38,7 @@ impl StreamEventCounts {
             ModelEvent::Reasoning(_) => self.reasoning_deltas += 1,
             ModelEvent::Continuation(_) => {}
             ModelEvent::ToolCall { .. } => self.tool_calls += 1,
-            ModelEvent::Usage { .. } => self.usage_reports += 1,
+            ModelEvent::Usage(_) => self.usage_reports += 1,
             ModelEvent::Stop(_) => self.stop_events += 1,
         }
     }
@@ -63,11 +67,12 @@ where
             counts.frames += 1;
             let result = decoder.decode(&event.data).map_err(|error| {
                 tracing::warn!(%error, event_bytes = event.data.len(), "sse decode failed");
-                error
+                normalize_error(error)
             })?;
-            let (items, closes_wire) = match result {
-                DecodeResult::Continue(items) => (items, false),
-                DecodeResult::Close(items) => (items, true),
+            let (items, closes_wire, error) = match result {
+                DecodeResult::Continue(items) => (items, false, None),
+                DecodeResult::Close(items) => (items, true, None),
+                DecodeResult::Error(items, error) => (items, true, Some(error)),
             };
             tracing::debug!(closes_wire, event_bytes = event.data.len(), "sse event");
             for item in items {
@@ -76,13 +81,16 @@ where
                 counts.observe(&item);
                 yield item;
             }
+            if let Some(error) = error {
+                Err(normalize_error(error))?;
+            }
             if closes_wire {
                 wire_closed = true;
                 break;
             }
         }
 
-        let (items, stop) = decoder.finalize()?;
+        let (items, stop) = decoder.finalize().map_err(normalize_error)?;
         let provider_terminated = stop.is_some();
         for item in items {
             validate_nonterminal(&item)?;
@@ -121,10 +129,7 @@ fn log_model_event(item: &ModelEvent) {
         ModelEvent::ToolCall { id, name, .. } => {
             tracing::debug!(tool_call_id = %id, tool = %name, "model tool call")
         }
-        ModelEvent::Usage {
-            input_tokens,
-            output_tokens,
-        } => tracing::debug!(%input_tokens, %output_tokens, "model usage"),
+        ModelEvent::Usage(usage) => tracing::debug!(?usage, "model usage"),
         ModelEvent::Stop(reason) => tracing::debug!(reason = %reason, "model stop"),
     }
 }
@@ -161,7 +166,7 @@ async fn read_error_body(response: reqwest::Response) -> String {
 }
 
 fn map_status(status: reqwest::StatusCode, message: String) -> ProtocolError {
-    match status {
+    normalize_error(match status {
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
             ProtocolError::Auth { message }
         }
@@ -170,7 +175,7 @@ fn map_status(status: reqwest::StatusCode, message: String) -> ProtocolError {
             status: status.as_u16(),
             message,
         },
-    }
+    })
 }
 
 #[cfg(test)]
@@ -211,13 +216,34 @@ mod tests {
     }
 
     async fn run_stream<D: Decoder>(body: &str, path: &str, decoder: D) -> Vec<ModelEvent> {
+        run_stream_results(body, path, decoder)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    async fn run_stream_results<D: Decoder>(
+        body: &str,
+        path: &str,
+        decoder: D,
+    ) -> Vec<Result<ModelEvent, ProtocolError>> {
+        run_http_results(reqwest::StatusCode::OK, body, path, decoder).await
+    }
+
+    async fn run_http_results<D: Decoder>(
+        status: reqwest::StatusCode,
+        body: &str,
+        path: &str,
+        decoder: D,
+    ) -> Vec<Result<ModelEvent, ProtocolError>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let body = body.to_string();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n\
                  Content-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
@@ -232,10 +258,115 @@ mod tests {
         let mut stream = super::stream(request, decoder);
         let mut events = Vec::new();
         while let Some(item) = stream.next().await {
-            events.push(item.unwrap());
+            events.push(item);
         }
         server.await.unwrap();
         events
+    }
+
+    #[tokio::test]
+    async fn http_context_limits_require_supported_status_and_context_details() {
+        for status in [400, 413, 422] {
+            let body = r#"{"error":{"code":"context_length_exceeded","message":"input rejected"}}"#;
+            let events = run_http_results(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                body,
+                "/v1/chat/completions",
+                crate::completions::CompletionsDecoder::default(),
+            )
+            .await;
+            assert!(
+                matches!(events.as_slice(), [Err(ProtocolError::ContextLimit { message })] if message == body)
+            );
+        }
+        for (status, message) in [
+            (413, "image payload too large"),
+            (500, "maximum context length"),
+        ] {
+            let events = run_http_results(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                message,
+                "/v1/chat/completions",
+                crate::completions::CompletionsDecoder::default(),
+            )
+            .await;
+            assert!(
+                matches!(events.as_slice(), [Err(ProtocolError::Upstream { status: actual, message: detail })] if *actual == status && detail == message)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completions_context_code_keeps_usage_before_the_typed_error() {
+        let events = run_stream_results(
+            "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"input rejected\"},\"usage\":{\"prompt_tokens\":123,\"completion_tokens\":0}}\n\n",
+            "/v1/chat/completions",
+            crate::completions::CompletionsDecoder::default(),
+        ).await;
+        assert!(matches!(events.as_slice(), [
+            Ok(ModelEvent::Usage(ash_core::ModelUsage { input_tokens: Some(123), .. })),
+            Err(ProtocolError::ContextLimit { message }),
+        ] if message == "input rejected"));
+    }
+
+    #[tokio::test]
+    async fn responses_context_code_keeps_usage_before_the_typed_error() {
+        let events = run_stream_results(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"input rejected\"},\"usage\":{\"input_tokens\":123,\"output_tokens\":0}}}\n\n",
+            "/v1/responses",
+            crate::responses::ResponsesDecoder::default(),
+        ).await;
+        assert!(matches!(events.as_slice(), [
+            Ok(ModelEvent::Usage(ash_core::ModelUsage { input_tokens: Some(123), .. })),
+            Err(ProtocolError::ContextLimit { message }),
+        ] if message == "input rejected"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_request_context_messages_are_normalized_at_the_stream_boundary() {
+        for category in ["invalid_request_error", "request_too_large"] {
+            let events = run_stream_results(
+                &format!("data: {{\"type\":\"error\",\"error\":{{\"type\":\"{category}\",\"message\":\"prompt is too long\"}}}}\n\n"),
+                "/v1/messages",
+                crate::anthropic::AnthropicDecoder::default(),
+            ).await;
+            assert!(
+                matches!(events.as_slice(), [Err(ProtocolError::ContextLimit { message })] if message.contains("prompt is too long"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_sse_errors_are_not_reclassified_from_message_alone() {
+        let events = run_stream_results(
+            "data: {\"type\":\"error\",\"code\":\"unknown_error\",\"message\":\"prompt is too long\"}\n\n",
+            "/v1/responses",
+            crate::responses::ResponsesDecoder::default(),
+        ).await;
+        assert!(matches!(
+            events.as_slice(),
+            [Err(ProtocolError::InvalidResponse(_))]
+        ));
+    }
+
+    #[tokio::test]
+    async fn response_failure_yields_real_usage_before_the_terminal_error() {
+        let events = run_stream_results(
+            "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":3},\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}}\n\n",
+            "/v1/responses",
+            crate::responses::ResponsesDecoder::default(),
+        ).await;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(3),
+                    ..
+                })),
+                Err(ProtocolError::Upstream { status: 503, .. }),
+            ]
+        ));
     }
 
     #[tokio::test]
@@ -304,10 +435,12 @@ mod tests {
             events,
             vec![
                 ModelEvent::Text("hi".into()),
-                ModelEvent::Usage {
-                    input_tokens: 12,
-                    output_tokens: 3,
-                },
+                ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(12),
+                    output_tokens: Some(3),
+                    complete: true,
+                    ..ash_core::ModelUsage::default()
+                }),
                 ModelEvent::Stop(StopReason::EndTurn),
             ]
         );
@@ -327,10 +460,12 @@ mod tests {
             events,
             vec![
                 ModelEvent::Text("hi".into()),
-                ModelEvent::Usage {
-                    input_tokens: 12,
-                    output_tokens: 3,
-                },
+                ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(12),
+                    output_tokens: Some(3),
+                    complete: true,
+                    ..ash_core::ModelUsage::default()
+                }),
                 ModelEvent::Stop(StopReason::EndTurn),
             ]
         );

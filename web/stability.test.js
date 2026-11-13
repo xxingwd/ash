@@ -127,6 +127,7 @@ async function fixture() {
   }
   return { page, sessions, input, output, calls, errors, emit };
 }
+/** @type {Array<[string, (state: Awaited<ReturnType<typeof fixture>>) => Promise<void>]>} */
 const tests = [
   [
     'clicking the current session keeps its subscription and reading position',

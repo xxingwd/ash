@@ -89,6 +89,7 @@ export function RenameSessionDialog() {
             <Dialog.Title>重命名会话</Dialog.Title>
             <Dialog.Description class="sr-only">修改会话在项目列表中的显示名称。</Dialog.Description>
             <TextField
+              class="dialog-field"
               value={name()}
               onChange={(value) => {
                 setName(value);
@@ -305,6 +306,7 @@ export function ProjectDialog() {
             </div>
             <Dialog.Description class="empty-copy">从已有目录开始一个工作区。</Dialog.Description>
             <TextField
+              class="dialog-field"
               value={directory()}
               onChange={(value) => {
                 setDirectory(value);
@@ -324,7 +326,7 @@ export function ProjectDialog() {
                 {error()}
               </TextField.ErrorMessage>
             </TextField>
-            <TextField value={name()} onChange={setName} disabled={busy()}>
+            <TextField class="dialog-field" value={name()} onChange={setName} disabled={busy()}>
               <TextField.Label for="project-label">项目名称（可选）</TextField.Label>
               <TextField.Input id="project-label" />
             </TextField>

@@ -1,6 +1,6 @@
 # Skills
 
-Skill 是按名称加载的专用说明。发现时把名称、描述和工具声明放进 SkillCatalog Context；正文和附带文件要由 `skill` 工具或启动参数显式加载。
+Skill 是按名称加载的专用说明。发现时把名称、描述和工具声明放进 SkillCatalog Context；正文和附带文件由 `skill` 工具或启动参数显式加载。
 
 磁盘技能与 AGENTS.md 使用相同的两层来源：全局配置和当前工作目录，不扫描父目录、Git 根或
 工具目标目录。内置 Skill 作为默认项保留。
@@ -46,11 +46,14 @@ Give reusable steps and the checks that establish completion.
 | --- | --- |
 | `name` | 必填。1–64 个字符，只能是小写 ASCII 字母、数字和单个连字符，不能以连字符开头、结尾或连续使用 |
 | `description` | 必填。去掉空白后不能为空，最多 1024 个字符 |
-| `tools` | 可选。已注册工具名的 YAML 列表；省略、空列表和未写该字段含义不同，但空列表不会安装工具 |
+| `tools` | 可选。已注册工具名的 YAML 列表；省略或空列表均不安装工具 |
 
 磁盘 Skill 的 `name` 必须与所在目录名相同。内置 Skill 没有目录，只校验 frontmatter。
 
-`tools` 把已注册工具加入当前执行，不创建工具实现，也不把会话限制为这份列表。名称未知时，激活失败。模型选择不在 Skill 中配置，使用 `--model` 或会话设置。
+`tools` 声明加载时需要的已注册工具，不创建工具实现，也不把会话限制为这份列表。新 Profile
+使用 `strict_tools: true`：Skill 不能启用 Profile 工具选择之外的能力；未知工具名或被 Profile
+排除的工具会使加载失败。保留的旧 Profile 语义允许 Skill 加入已注册工具。模型选择不在 Skill
+中配置，通过 `--model`、会话或 Bot 设置选择。
 
 ## 发现与错误
 
@@ -82,7 +85,7 @@ Web 扩展设置可以把 Skill 名称列入禁用列表。禁用发生在发现
 
 未知名称会返回错误，并列出当前可用名称。已经通过 `--skill` 激活的 Skill 再次加载时，不重复正文，只说明它已在 ActiveSkill Context 中。
 
-`--skill <name>` 在会话启动时激活一个已发现的 Skill：正文通过持续 ActiveSkill Context 确认，其 `tools` 随确认一起生效。名称不存在时启动失败。Skill 指令不覆盖用户的直接要求。
+`--skill <name>` 在会话启动时激活一个已发现的 Skill：正文通过持续 ActiveSkill Context 确认，其 `tools` 随确认一起生效。名称不存在或工具超出严格 Profile 选择时失败。Skill 指令不覆盖用户的直接要求。
 
 加载 Skill 后安装的工具属于当前执行的运行时状态。新的一轮以当前可用工具为准；历史中曾经加载过，不代表本轮工具仍然存在。
 

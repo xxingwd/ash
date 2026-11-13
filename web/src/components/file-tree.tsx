@@ -122,7 +122,7 @@ export function FileTree(props: {
                   <For each={Array.from({ length: row().depth })}>
                     {(_, index) => <span class="tree-guide" style={{ left: `${14 + index() * 12}px` }} />}
                   </For>
-                  <FileIcon directory={row().directory} expanded={row().expanded} />
+                  <FileIcon path={row().path} directory={row().directory} expanded={row().expanded} />
                   <span class="tree-label">{row().name}</span>
                   <Show when={row().symlink}>
                     <ArrowUpRight class="tree-symlink" />

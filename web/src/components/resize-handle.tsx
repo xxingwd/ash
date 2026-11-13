@@ -1,6 +1,15 @@
 import { Button } from '@kobalte/core/button';
 import { onCleanup } from 'solid-js';
-import { widths, resizeSide, saveWidths, resetWidth, type Side } from '../layout';
+import {
+  widths,
+  resizeSide,
+  saveWidths,
+  resetWidth,
+  minWidth,
+  maxWidth,
+  viewport,
+  type Side,
+} from '../layout';
 
 export function ResizeHandle(props: { side: Side }) {
   let drag: { x: number; width: number; pointer: number } | undefined;
@@ -19,8 +28,8 @@ export function ResizeHandle(props: { side: Side }) {
       class={`resize-handle resize-${props.side}`}
       aria-label={props.side === 'left' ? '调整项目侧栏宽度' : '调整工作区侧栏宽度'}
       aria-orientation="vertical"
-      aria-valuemin={props.side === 'left' ? 200 : 280}
-      aria-valuemax={props.side === 'left' ? 420 : 800}
+      aria-valuemin={minWidth(props.side)}
+      aria-valuemax={maxWidth(props.side, viewport())}
       aria-valuenow={widths()[props.side]}
       onDblClick={() => resetWidth(props.side)}
       onPointerDown={(event) => {

@@ -41,6 +41,7 @@ id!(BranchId);
 id!(MessageId);
 id!(PartId);
 id!(ProjectId);
+id!(TerminalId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, From, Into, Display)]
 pub struct ToolCallId(String);

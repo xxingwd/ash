@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import type { Message } from './protocol';
 import { rpc, RpcError } from './rpc';
 import { facts, messages } from './store';

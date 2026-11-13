@@ -99,8 +99,11 @@ try {
   assert.equal(await noticeBubble.locator('a.input-source').count(), 1);
   assert.equal(await page.locator('#message-notice .process-label').count(), 0);
   const steerBubble = page.locator('.user-step').filter({ has: page.locator('[data-input="steer"]') });
-  await steerBubble.waitFor({ state: 'attached' });
-  assert.equal(await steerBubble.isVisible(), false, 'a folded steer stays hidden with the process');
+  assert.equal(
+    await steerBubble.count(),
+    0,
+    'a folded history receipt is not mounted until its process is expanded',
+  );
   await page.getByRole('button', { name: '展开过程', exact: true }).click();
   await steerBubble.waitFor();
   assert.equal(await steerBubble.innerText(), '补充 补充一下');

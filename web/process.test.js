@@ -17,6 +17,8 @@ const browser = await chromium.launch({
 });
 const frames = (page) =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const markdown =
+  'Working on the change\n\n```js\nconst value = 1;\n```\n\nSecond paragraph with **emphasis**.';
 const runningTool = (id) =>
   toolPart({ id, name: 'bash', input: { command: `echo ${id}` }, preview: toolPreview(`echo ${id}`) });
 const completedTool = (id) =>
@@ -27,12 +29,38 @@ const completedTool = (id) =>
     input: { command: `echo ${id}` },
     result: { kind: 'ok', text: 'done', attachments: [] },
   });
-const finish = (message) => ({
+const finish = (message, result = { kind: 'stopped', reason: 'end_turn' }) => ({
   ...message.execution,
   kind: 'finished',
   finished_at: new Date().toISOString(),
-  result: { kind: 'stopped', reason: 'end_turn' },
+  result,
 });
+async function styleFingerprint(part) {
+  return part.evaluate((root) => {
+    const style = (node) => {
+      if (!node) return null;
+      const computed = getComputedStyle(node);
+      return {
+        size: computed.fontSize,
+        weight: computed.fontWeight,
+        lineHeight: computed.lineHeight,
+        family: computed.fontFamily,
+        color: computed.color,
+        margin: computed.margin,
+        padding: computed.padding,
+      };
+    };
+    return {
+      paragraph: style(root.querySelector('.markdown p')),
+      heading: style(root.querySelector('.markdown :is(h1, h2, h3, h4, h5, h6)')),
+      strong: style(root.querySelector('.markdown strong')),
+      quote: style(root.querySelector('.markdown blockquote')),
+      code: style(root.querySelector('.markdown .code-block')),
+      card: style(root.querySelector('.markdown .code-card')),
+      codeHeading: style(root.querySelector('.markdown .code-heading')),
+    };
+  });
+}
 try {
   await mkdir('../tmp/ui-review', { recursive: true });
   for (const viewport of [
@@ -63,58 +91,69 @@ try {
       const entry = page.locator('#message-process');
       const thoughtNode = await entry.locator('.thought-block').elementHandle();
       await entry.locator('.thought-block').waitFor();
+      assert.equal(await entry.locator('.transcript-current').count(), 0, 'The split region is gone');
       assert.equal(
         await entry
           .locator('.thought-block')
-          .evaluate((n) => n.hasAttribute('data-expanded') && !n.closest('.process-window')),
+          .evaluate(
+            (node) =>
+              !node.closest('.conversation-step').hasAttribute('data-process') &&
+              node.closest('.conversation-step').hasAttribute('data-retained') &&
+              node.closest('.conversation-step').parentElement ===
+                document.querySelector('#message-process .process-window'),
+          ),
         true,
+        'Live work is retained inside the single timeline',
       );
       const status = entry.locator('.message-status');
       const statusNode = await status.elementHandle();
-      assert.equal(await status.evaluate((n) => n.tagName), 'BUTTON');
+      assert.equal(await status.evaluate((node) => node.tagName), 'BUTTON');
       assert.equal(await status.isDisabled(), true, 'A status without process content is not actionable');
       assert.equal(
-        await status.evaluate((n) => getComputedStyle(n).opacity),
+        await status.evaluate((node) => getComputedStyle(node).opacity),
         '1',
         'Status-only execution remains readable',
       );
-      const middle = textPart('middle', 'Working on the change\n\n```js\nconst value = 1;\n```');
+      const middle = textPart('middle', markdown);
       thought.body.finished = true;
       message.parts.push(middle);
       fixture.emit(message);
       const text = entry.locator('[data-part="middle"]');
       await text.waitFor();
+      const code = await text.locator('code').elementHandle();
+      const retainedStyle = await styleFingerprint(text);
       assert.equal(
         await thoughtNode.evaluate(
-          (n) => n.isConnected && !!n.closest('.process-window') && !n.hasAttribute('data-expanded'),
+          (node) =>
+            node.isConnected &&
+            node.closest('.conversation-step').hasAttribute('data-process') &&
+            node.closest('.conversation-step').parentElement ===
+              document.querySelector('#message-process .process-window'),
         ),
+        true,
+        'Completing work folds the same Step in place',
+      );
+      assert.equal(
+        await text.evaluate((node) => node.closest('.conversation-step').hasAttribute('data-retained')),
         true,
       );
       assert.equal(
-        await entry.locator('.process-frame').isVisible(),
-        true,
-        'Completed work defaults to an open process',
-      );
-      const paragraph = await text.locator('p').elementHandle();
-      await text.locator('code span').first().waitFor();
-      const code = await text.locator('code').elementHandle();
-      const outsideStyle = await text
-        .locator('p')
-        .evaluate((n) => ({ font: getComputedStyle(n).fontSize, color: getComputedStyle(n).color }));
-      await entry.getByRole('button', { name: '收起过程', exact: true }).waitFor();
-      assert.ok(
         await statusNode.evaluate(
-          (n) =>
-            n.isConnected && n === document.querySelector('#message-process .message-status') && !n.disabled,
+          (node) =>
+            node.isConnected &&
+            node === document.querySelector('#message-process .message-status') &&
+            !node.disabled,
         ),
-        'The same component becomes actionable when process content arrives',
+        true,
+        'The same status component becomes actionable',
       );
-      const statusStyle = await status.evaluate((n) => {
-        const s = getComputedStyle(n);
+      assert.equal(await status.getAttribute('aria-expanded'), 'true');
+      const statusStyle = await status.evaluate((node) => {
+        const style = getComputedStyle(node);
         return {
-          background: s.backgroundColor,
-          borderBottom: s.borderBottomWidth,
-          paddingBottom: s.paddingBottom,
+          background: style.backgroundColor,
+          borderBottom: style.borderBottomWidth,
+          paddingBottom: style.paddingBottom,
         };
       });
       assert.deepEqual(statusStyle, {
@@ -122,99 +161,144 @@ try {
         borderBottom: '1px',
         paddingBottom: '8px',
       });
+
       await status.focus();
       await status.press('Enter');
-      assert.equal(await entry.locator('.process-frame').isHidden(), true, 'Enter toggles once');
-      await status.press('Space');
-      assert.equal(await entry.locator('.process-frame').isVisible(), true, 'Space toggles once');
+      await page.waitForFunction(
+        () => document.querySelector('#message-process .process-frame')?.dataset.collapsed === 'true',
+      );
+      assert.equal(
+        await thoughtNode.evaluate((node) => node.closest('.conversation-step').hidden),
+        true,
+        'Enter hides only the completed prefix',
+      );
+      assert.equal(await text.isVisible(), true, 'Folding retains current Text in the same timeline');
       assert.ok(
-        await statusNode.evaluate((n) => n === document.activeElement),
+        await thoughtNode.evaluate((node) => node.isConnected),
+        'A folded running prefix stays loaded',
+      );
+      await status.press('Space');
+      assert.equal(
+        await thoughtNode.evaluate((node) => node.closest('.conversation-step').hidden),
+        false,
+        'Space restores the process prefix',
+      );
+      assert.ok(
+        await statusNode.evaluate((node) => node === document.activeElement),
         'Keyboard activation preserves focus',
       );
-      await paragraph.evaluate(
-        (n, { cross, reverse }) => {
-          const selection = getSelection();
-          const first = cross
-            ? document.querySelector('#message-output-entry [data-step="text"] p').firstChild
-            : n.firstChild;
-          if (reverse) selection.setBaseAndExtent(n.firstChild, n.firstChild.length - 2, first, 2);
-          else selection.setBaseAndExtent(first, 2, n.firstChild, n.firstChild.length - 2);
-          window.movingTextSelection = {
-            anchor: selection.anchorNode,
-            anchorOffset: selection.anchorOffset,
-            focus: selection.focusNode,
-            focusOffset: selection.focusOffset,
-            text: selection.toString(),
-            cross,
-          };
-        },
-        { cross: viewport.width === 375, reverse: colorScheme === 'dark' },
-      );
+
       message.parts.push(runningTool('one'), runningTool('two'));
       fixture.emit(message);
       const first = entry.locator('[data-part="one"]');
       const second = entry.locator('[data-part="two"]');
       await second.waitFor();
       for (const tool of [first, second])
-        assert.equal(await tool.evaluate((n) => !n.closest('.process-window')), true);
+        assert.equal(
+          await tool.evaluate(
+            (node) =>
+              node.closest('.conversation-step').hasAttribute('data-retained') &&
+              !node.closest('.conversation-step').hidden,
+          ),
+          true,
+          'Parallel active tools stay retained inside the timeline',
+        );
       await text.waitFor();
       assert.ok(
-        await page.evaluate(() => {
-          const selection = getSelection(),
-            saved = window.movingTextSelection;
-          // A cross-message selection includes changing execution statistics between its boundaries.
-          return (
-            (saved.cross || selection.toString() === saved.text) &&
-            selection.anchorNode === saved.anchor &&
-            selection.focusNode === saved.focus &&
-            selection.anchorOffset === saved.anchorOffset &&
-            selection.focusOffset === saved.focusOffset
-          );
-        }),
-        'Moving completed Text into an open process preserves selection boundaries',
+        await text.evaluate(
+          (node) =>
+            node.closest('.conversation-step').hasAttribute('data-process') &&
+            !node.closest('.conversation-step').hidden &&
+            node.closest('.conversation-step').parentElement ===
+              document.querySelector('#message-process .process-window'),
+        ),
+        'Completing Text keeps the original Step in the one timeline',
       );
-      await page.evaluate(() => getSelection().removeAllRanges());
-      const insideStyle = await text
-        .locator('p')
-        .evaluate((n) => ({ font: getComputedStyle(n).fontSize, color: getComputedStyle(n).color }));
-      assert.notDeepEqual(insideStyle, outsideStyle, 'Text changes from body style to process style');
-      assert.ok(
-        await paragraph.evaluate((n) => n.isConnected && !!n.closest('.process-window')),
-        'Moving Text keeps the paragraph',
+      assert.deepEqual(
+        await styleFingerprint(text),
+        retainedStyle,
+        'data-process does not change Text typography',
       );
-      assert.ok(await code.evaluate((n) => n.isConnected), 'Moving Text keeps highlighted code');
+      assert.ok(await code.evaluate((node) => node.isConnected), 'Folding keeps highlighted code');
+
       await first.locator('.tool-block').click();
       const toolControl = await first.locator('.tool-block').elementHandle();
-      message.parts[2] = completedTool('one');
+      message.parts[message.parts.findIndex((part) => part.id === 'one')] = completedTool('one');
       fixture.emit(message);
-      await page.waitForFunction(() =>
-        document.querySelector('[data-part="one"]')?.closest('.process-window'),
-      );
+      await frames(page);
       assert.equal(
-        await second.evaluate((n) => !n.closest('.process-window')),
+        await first.evaluate(
+          (node) =>
+            node.closest('.conversation-step').hasAttribute('data-process') &&
+            !node.closest('.conversation-step').hasAttribute('data-retained') &&
+            !node.closest('.conversation-step').hidden,
+        ),
         true,
-        'An unfinished parallel tool stays outside',
+        'Expanded focused process work does not inflate the mandatory retained span',
       );
       assert.ok(
         await toolControl.evaluate(
-          (n) => n.isConnected && n === document.activeElement && n.getAttribute('aria-expanded') === 'true',
+          (node) => node.isConnected && node.getAttribute('aria-expanded') === 'true',
         ),
-        'Tool expansion survives moving into history',
+        'Tool expansion survives the update',
       );
-      message.parts[3] = completedTool('two');
-      const answer = textPart('answer', 'The final answer');
+      assert.ok(
+        await toolControl.evaluate((node) => node === document.activeElement),
+        'Focused tool keeps focus while its process classification updates',
+      );
+      await toolControl.evaluate((node) => node.blur());
+      await status.focus();
+      await status.press('Enter');
+      await status.press('Space');
+      await page.waitForFunction(() =>
+        document
+          .querySelector('#message-process [data-part="one"]')
+          ?.closest('.conversation-step')
+          .hasAttribute('data-process'),
+      );
+      assert.equal(
+        await second.evaluate(
+          (node) =>
+            node.closest('.conversation-step').hasAttribute('data-retained') &&
+            !node.closest('.conversation-step').hidden,
+        ),
+        true,
+        'An unfinished parallel tool stays protected outside the folded prefix',
+      );
+
+      message.parts[message.parts.findIndex((part) => part.id === 'two')] = completedTool('two');
+      const answer = textPart('answer', markdown);
       message.parts.push(answer);
       fixture.emit(message);
-      const answerNode = await entry.locator('[data-part="answer"] p').elementHandle();
+      const answerNode = await entry.locator('[data-part="answer"]').elementHandle();
+      const answerParagraph = await entry.locator('[data-part="answer"] p').first().elementHandle();
       await entry.locator('[data-part="answer"]').waitFor();
+      assert.deepEqual(
+        await styleFingerprint(entry.locator('[data-part="middle"]')),
+        await styleFingerprint(entry.locator('[data-part="answer"]')),
+        'Process Text and current Text compute identical body and code styles',
+      );
       await entry.getByRole('button', { name: '收起过程', exact: true }).click();
       assert.equal(
-        await entry.locator('[data-part="answer"]').evaluate((n) => !n.closest('.process-window')),
+        await entry
+          .locator('[data-part="middle"]')
+          .evaluate(
+            (node) =>
+              node.closest('.conversation-step').hidden &&
+              node.closest('.conversation-step').parentElement ===
+                document.querySelector('#message-process .process-window'),
+          ),
         true,
+        'Manual folding hides but retains loaded process Steps',
       );
-      await answerNode.evaluate((n) => {
+      assert.equal(await entry.locator('[data-part="answer"]').isVisible(), true);
+
+      const answerHeight = await answerNode.evaluate((node) => node.getBoundingClientRect().height);
+      const answerParent = await answerNode.evaluateHandle((node) => node.parentElement);
+      const answerSelection = await answerParagraph.evaluate((node) => node.textContent);
+      await answerParagraph.evaluate((node) => {
         const range = document.createRange();
-        range.selectNodeContents(n);
+        range.selectNodeContents(node);
         getSelection().removeAllRanges();
         getSelection().addRange(range);
       });
@@ -222,32 +306,37 @@ try {
       fixture.emit(message);
       await entry.locator('.message-result').getByText('Worked', { exact: true }).waitFor();
       assert.equal(
-        await entry.locator('.process-frame').isHidden(),
-        true,
-        'Manual collapse survives completion',
+        await entry.locator('[data-part="middle"]').count(),
+        0,
+        'Historical completion releases the folded prefix',
       );
       assert.ok(
-        await answerNode.evaluate((n) => n.isConnected && !n.closest('.process-window')),
-        'Completion keeps the final answer node outside',
+        await answerNode.evaluate(
+          (node, { height }) =>
+            node.isConnected && Math.abs(node.getBoundingClientRect().height - height) <= 1,
+          { height: answerHeight },
+        ),
+        'Completion keeps the answer height',
+      );
+      assert.ok(
+        await answerNode.evaluate((node, parent) => node.parentElement === parent, answerParent),
+        'Completion keeps the answer part parent',
+      );
+      assert.ok(
+        await answerNode.evaluate(
+          (node) =>
+            node.closest('.conversation-step')?.parentElement ===
+            document.querySelector('#message-process .process-window'),
+        ),
+        'Completion keeps the answer Step parent',
       );
       assert.equal(
         await page.evaluate(() => getSelection().toString()),
-        'The final answer',
-        'Completion preserves answer selection',
-      );
-      assert.deepEqual(
-        await entry
-          .locator('[data-part="answer"] p')
-          .evaluate((n) => ({ font: getComputedStyle(n).fontSize, color: getComputedStyle(n).color })),
-        outsideStyle,
-      );
-      await page.screenshot({ path: `../tmp/ui-review/process-${viewport.width}-${colorScheme}.png` });
-      assert.equal(
-        await entry.locator('[data-part="middle"]').count(),
-        0,
-        'Collapsed process bodies are unmounted',
+        answerSelection,
+        'Completion preserves the answer selection',
       );
       await page.evaluate(() => getSelection().removeAllRanges());
+      await page.screenshot({ path: `../tmp/ui-review/process-${viewport.width}-${colorScheme}.png` });
 
       // A completed Text must stop repairing unfinished Markdown before its message finishes.
       const formatting = makeMessage(
@@ -266,15 +355,27 @@ try {
       const formattingParagraph = await formattingText.locator('p').elementHandle();
       formatting.parts.push(runningTool('formatting-tool'));
       fixture.emit(formatting);
-      await formattingRow.getByRole('button', { name: '收起过程', exact: true }).waitFor();
-      await formattingText.waitFor();
+      await page.waitForFunction(() =>
+        document
+          .querySelector('#message-formatting [data-part="formatting-text"]')
+          ?.closest('.conversation-step')
+          .hasAttribute('data-process'),
+      );
       assert.equal(
         await formattingText.locator('strong').count(),
         0,
         'Completed Text uses final Markdown while the next tool is still running',
       );
       assert.equal(await formattingText.locator('p').innerText(), '**unfinished');
-      assert.ok(await formattingParagraph.evaluate((n) => n.isConnected && !!n.closest('.process-window')));
+      assert.ok(
+        await formattingParagraph.evaluate(
+          (node) =>
+            node.isConnected &&
+            node.closest('.conversation-step')?.parentElement ===
+              document.querySelector('#message-formatting .process-window'),
+        ),
+        'Finished Markdown keeps its paragraph in the timeline',
+      );
       formatting.parts[1] = completedTool('formatting-tool');
       formatting.execution = finish(formatting);
       fixture.emit(formatting);
@@ -302,7 +403,15 @@ try {
           const block = row.locator('.summary-card');
           await block.waitFor();
           const node = await block.elementHandle();
-          assert.equal(await block.evaluate((n) => !n.closest('.process-window')), true);
+          assert.equal(
+            await block.evaluate(
+              (element) =>
+                element.closest('.conversation-step').hasAttribute('data-retained') &&
+                element.closest('.conversation-step').parentElement === element.closest('.process-window'),
+            ),
+            true,
+            'A running summary is retained in the one timeline',
+          );
           await block.getByText('正在压缩', { exact: true }).waitFor();
           assert.equal(
             await block.locator('.disclosure-trigger').isDisabled(),
@@ -311,13 +420,15 @@ try {
           );
           assert.equal(await block.locator('.disclosure-trigger').getAttribute('aria-expanded'), 'false');
           assert.equal(
-            await block.locator('.disclosure-trigger').evaluate((n) => getComputedStyle(n).opacity),
+            await block
+              .locator('.disclosure-trigger')
+              .evaluate((element) => getComputedStyle(element).opacity),
             '1',
-            'A status-only summary remains readable instead of receiving disabled-button dimming',
+            'A status-only summary remains readable',
           );
           await page.clock.setFixedTime(new Date(start.getTime() + 3000));
           await page.clock.runFor(1000);
-          assert.match(await block.locator('.disclosure-trigger').innerText(), /3s/);
+          assert.match(await block.locator('.disclosure-trigger').textContent(), /3s/);
           summary.body.progress = {
             kind: result,
             elapsed_seconds: 3,
@@ -330,7 +441,11 @@ try {
           if (kind === 'normal' && result === 'finished') {
             fixture.emit(compact);
             await page.waitForFunction(
-              (id) => !!document.querySelector(`#message-${id} .summary-card`)?.closest('.process-window'),
+              (messageId) =>
+                document
+                  .querySelector(`#message-${messageId} .summary-card`)
+                  ?.closest('.conversation-step')
+                  .hasAttribute('data-process'),
               id,
             );
             assert.equal(
@@ -341,7 +456,7 @@ try {
             assert.equal(
               await block.isVisible(),
               true,
-              'Completing a summary keeps the running process open',
+              'Completing a summary keeps the running process visible',
             );
             await row.locator('.message-result').getByText('Working', { exact: true }).waitFor();
             compact.parts.push(textPart(`${id}-answer`, 'Answer after automatic compaction'));
@@ -349,35 +464,34 @@ try {
             const reply = row.locator(`[data-part="${id}-answer"]`);
             await reply.waitFor();
             assert.equal(
-              await reply.evaluate((n) => !n.closest('.process-window')),
+              await reply.evaluate(
+                (element) =>
+                  element.closest('.conversation-step').hasAttribute('data-retained') &&
+                  element.closest('.conversation-step').parentElement === element.closest('.process-window'),
+              ),
               true,
-              'The reply after automatic compaction streams outside the completed summary',
+              'The reply after automatic compaction stays retained in the timeline',
             );
           }
-          compact.execution = {
-            ...finish(compact),
-            result:
-              result === 'failed'
-                ? { kind: 'failed', error: 'fixture failure' }
-                : result === 'cancelled'
-                  ? { kind: 'cancelled' }
-                  : { kind: 'stopped', reason: 'end_turn' },
-          };
+          compact.execution = finish(
+            compact,
+            result === 'failed'
+              ? { kind: 'failed', error: 'fixture failure' }
+              : result === 'cancelled'
+                ? { kind: 'cancelled' }
+                : { kind: 'stopped', reason: 'end_turn' },
+          );
           fixture.emit(compact);
           await page.waitForFunction(
-            (id) => document.querySelector(`#message-${id}`)?.getAttribute('aria-busy') === 'false',
+            (messageId) =>
+              document.querySelector(`#message-${messageId}`)?.getAttribute('aria-busy') === 'false',
             id,
           );
           if (result === 'finished') {
             assert.equal(
-              await node.evaluate((n) => n.isConnected),
+              await node.evaluate((element) => element.isConnected),
               false,
-              'Finishing unmounts the folded process',
-            );
-            assert.equal(
-              await block.isHidden(),
-              true,
-              'The process collapses when the whole Message finishes',
+              'Finishing disposes the folded summary prefix',
             );
             await row.getByRole('button', { name: '展开过程', exact: true }).click();
             await block.waitFor();
@@ -390,11 +504,19 @@ try {
             await block.getByText('Compacted history', { exact: true }).waitFor();
           } else {
             assert.ok(
-              await node.evaluate((n) => n.isConnected),
+              await node.evaluate((element) => element.isConnected),
               'Failed or cancelled summaries keep their visible block',
             );
             await block.waitFor();
-            assert.equal(await block.evaluate((n) => !n.closest('.process-window')), true);
+            assert.equal(
+              await block.evaluate(
+                (element) =>
+                  element.closest('.conversation-step').hasAttribute('data-retained') &&
+                  !element.closest('.conversation-step').hidden,
+              ),
+              true,
+              'Failed or cancelled summaries stay retained after completion',
+            );
             assert.match(
               await block.innerText(),
               result === 'failed' ? /压缩失败：fixture failure/ : /压缩已取消/,
@@ -419,7 +541,7 @@ try {
     }
   }
   console.log(
-    'Live steps, parallel completion, Text styles, stable nodes, selection and shared compaction lifecycle pass',
+    'Live Steps, prefix-only folding, parallel completion, Text styles, stable nodes, selection and compaction lifecycle pass',
   );
 } finally {
   await browser.close();

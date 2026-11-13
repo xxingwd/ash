@@ -5,6 +5,22 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 #[derive(Clone, Serialize, TS)]
+pub struct Terminal {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+}
+impl From<ash_app::Terminal> for Terminal {
+    fn from(terminal: ash_app::Terminal) -> Self {
+        Self {
+            id: terminal.id.to_string(),
+            project_id: terminal.project_id.to_string(),
+            title: terminal.title,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, TS)]
 pub struct DebugMessage {
     pub id: String,
     pub session_id: String,
@@ -305,6 +321,7 @@ pub struct Session {
     pub last_result: Option<MessageResult>,
     pub queued: usize,
     pub dispatch_enabled: bool,
+    pub bot_enabled: Option<bool>,
     pub stopping: bool,
     pub usage: Usage,
     pub current_step: Option<StepPreview>,
@@ -334,6 +351,7 @@ impl From<&ash_app::SessionView> for Session {
             last_result: v.last_result.as_ref().map(Into::into),
             queued: v.queued,
             dispatch_enabled: v.dispatch_enabled,
+            bot_enabled: v.bot_enabled,
             stopping: v.stopping,
             usage: v.usage.into(),
             current_step: v.current_step.as_ref().map(Into::into),
@@ -971,6 +989,10 @@ impl From<core::InputMode> for InputMode {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputOrigin {
     User,
+    Channel {
+        channel_id: String,
+        sender: String,
+    },
     Agent {
         source: MessageRef,
     },
@@ -986,6 +1008,10 @@ impl From<&core::InputOrigin> for InputOrigin {
     fn from(value: &core::InputOrigin) -> Self {
         match value {
             core::InputOrigin::User => Self::User,
+            core::InputOrigin::Channel { channel_id, sender } => Self::Channel {
+                channel_id: channel_id.clone(),
+                sender: sender.clone(),
+            },
             core::InputOrigin::Agent { source } => Self::Agent {
                 source: source.into(),
             },
@@ -1639,6 +1665,7 @@ pub(crate) fn typescript() -> String {
         UserReceipt::decl(&config),
         MessageOverview::decl(&config),
         MessagePhase::decl(&config),
+        Terminal::decl(&config),
         Snapshot::decl(&config),
         BranchChange::decl(&config),
         Change::decl(&config),
@@ -1724,6 +1751,22 @@ mod tests {
     };
 
     #[test]
+    fn channel_origin_exposes_its_trusted_source() {
+        let origin = super::InputOrigin::from(&ash_core::InputOrigin::Channel {
+            channel_id: "feishu-main".into(),
+            sender: "ou_sender".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(origin).unwrap(),
+            serde_json::json!({
+                "kind": "channel",
+                "channel_id": "feishu-main",
+                "sender": "ou_sender"
+            })
+        );
+    }
+
+    #[test]
     fn preserved_history_is_exposed_without_execution_semantics() {
         let dto = super::MessageResult::from(&MessageResult::Preserved);
         assert_eq!(
@@ -1789,7 +1832,7 @@ mod tests {
                 values: vec![update.clone().into()],
                 system: "frozen system".into(),
             }),
-            ash_core::Part::new(ash_core::PartBody::ResponseEnd),
+            ash_core::Part::new(ash_core::PartBody::ResponseEnd { budget: None }),
             ash_core::Part::new(ash_core::PartBody::ContinuationReset),
             ash_core::Part::new(ash_core::PartBody::Context {
                 update: update.into(),
@@ -1823,7 +1866,7 @@ mod tests {
             .confirm(
                 vec![
                     answer.clone(),
-                    ash_core::Part::new(ash_core::PartBody::ResponseEnd),
+                    ash_core::Part::new(ash_core::PartBody::ResponseEnd { budget: None }),
                     ash_core::Part::new(ash_core::PartBody::ContinuationReset),
                 ],
                 Usage::default(),

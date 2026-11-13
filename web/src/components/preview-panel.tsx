@@ -4,7 +4,6 @@ import { IconButton } from './icon-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import { ToggleButton } from '@kobalte/core/toggle-button';
 import { Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
-import { Globe } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
 import { readFile } from '../workspace-api';
 import type { ResourceView } from '../detail-state';
@@ -148,7 +147,7 @@ export function PreviewPanel(props: {
         {(target) => (
           <>
             <ResourceHeader>
-              <Globe />
+              <Icon name="web" />
               <span class="resource-path" title={displayUrl(target().url)}>
                 {displayUrl(target().url)}
               </span>

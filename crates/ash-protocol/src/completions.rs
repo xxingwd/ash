@@ -5,9 +5,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::{
-    content_value, context_messages, image_data_url,
-    pending_calls::{usage_event, PendingCall},
-    sse,
+    content_value, context_messages, image_data_url, pending_calls::PendingCall, sse,
+    usage::openai_usage,
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
@@ -49,7 +48,7 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
         body["tools"] = json!(tools);
     }
     if let Some(max_tokens) = req.max_tokens {
-        body["max_tokens"] = json!(max_tokens);
+        body["max_completion_tokens"] = json!(max_tokens);
     }
     body
 }
@@ -151,17 +150,22 @@ impl sse::Decoder for CompletionsDecoder {
 
         let chunk: Value = serde_json::from_str(data)
             .map_err(|error| ProtocolError::InvalidResponse(error.to_string()))?;
-        if chunk.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(stream_error(&chunk));
-        }
         let mut items = Vec::new();
         if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
-            items.push(usage_event(
-                usage["prompt_tokens"].as_u64().unwrap_or(0),
-                usage["completion_tokens"].as_u64().unwrap_or(0),
-            ));
+            let complete = self.stop.is_some()
+                || chunk["choices"].as_array().is_some_and(Vec::is_empty)
+                || chunk["choices"][0]["finish_reason"].as_str().is_some();
+            items.push(ModelEvent::Usage(openai_usage(usage, true, complete)));
         }
 
+        if chunk.get("error").is_some_and(|error| !error.is_null()) {
+            let error = stream_error(&chunk);
+            return if items.is_empty() {
+                Err(error)
+            } else {
+                Ok(sse::DecodeResult::Error(items, error))
+            };
+        }
         let Some(choice) = chunk["choices"]
             .as_array()
             .and_then(|choices| choices.first())
@@ -228,6 +232,9 @@ impl sse::Decoder for CompletionsDecoder {
 
 fn stream_error(chunk: &Value) -> ProtocolError {
     let error = &chunk["error"];
+    if let Some(error) = crate::error::provider_context_limit(error) {
+        return error;
+    }
     let error_type = error["type"].as_str();
     let message = error["message"]
         .as_str()

@@ -8,7 +8,8 @@ import { Spinner } from './icon';
 import '@xterm/xterm/css/xterm.css';
 
 export function TerminalPanel(props: {
-  directory: string;
+  projectId: string;
+  terminalId: string;
   autoStart?: boolean;
   focusRequest?: number;
   onExit: () => void;
@@ -154,7 +155,8 @@ export function TerminalPanel(props: {
       }
       const url = new URL('/api/workspace/terminal', location.href);
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      url.searchParams.set('directory', props.directory);
+      url.searchParams.set('project_id', props.projectId);
+      url.searchParams.set('terminal_id', props.terminalId);
       const connection = new WebSocket(url);
       socket = connection;
       connection.binaryType = 'arraybuffer';

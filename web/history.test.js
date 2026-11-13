@@ -8,7 +8,6 @@ import {
   mockRpc,
   setTheme,
   waitForApp,
-  zeroUsage,
 } from './test-helpers.js';
 
 const browser = await chromium.launch({

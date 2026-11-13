@@ -4,6 +4,7 @@ type Route =
   | { kind: 'session'; sessionId: string }
   | { kind: 'board'; previewId?: string }
   | { kind: 'board-project'; projectId: string }
+  | { kind: 'bots' }
   | { kind: 'unknown' };
 
 function decodeSegment(value: string) {
@@ -18,6 +19,7 @@ function decodeSegment(value: string) {
 export function parseRoute(pathname: string): Route {
   const segments = pathname.split('/').filter(Boolean);
   if (!segments.length) return { kind: 'home' };
+  if (segments.length === 1 && segments[0] === 'bots') return { kind: 'bots' };
   if (segments.length === 2 && segments[0] === 'projects') {
     const projectId = decodeSegment(segments[1]);
     if (projectId) return { kind: 'project', projectId };
@@ -55,4 +57,8 @@ export function boardPath(previewId?: string) {
 
 export function boardProjectPath(projectId: string) {
   return `/board/projects/${encodeURIComponent(projectId)}`;
+}
+
+export function botsPath() {
+  return '/bots';
 }

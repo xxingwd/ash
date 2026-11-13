@@ -1,0 +1,54 @@
+.panel {
+  --drawer-safe-bottom: env(safe-area-inset-bottom);
+  position: fixed;
+  z-index: 61;
+  top: var(--app-offset, 0px);
+  height: var(--app-height, 100dvh);
+  width: min(var(--drawer-width), calc(100vw - var(--control-height-touch)));
+  box-shadow: var(--shadow);
+}
+.backdrop[data-expanded] {
+  animation: var(--motion-fade-in);
+}
+.panel[data-expanded] {
+  animation:
+    var(--motion-fade-in),
+    drawer-enter var(--motion-normal) var(--motion-ease-enter);
+}
+@keyframes drawer-enter {
+  from {
+    transform: translateX(var(--drawer-enter-offset));
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+.projects {
+  --drawer-enter-offset: calc(-1 * var(--space-3));
+  --drawer-width: 300px;
+  left: 0;
+}
+.agents {
+  --drawer-enter-offset: var(--space-3);
+  --drawer-width: 500px;
+  right: 0;
+}
+@media (max-width: 700px) {
+  .panel {
+    width: 100%;
+  }
+  .panel.projects {
+    padding-top: env(safe-area-inset-top);
+    padding-right: max(10px, env(safe-area-inset-right));
+    padding-bottom: max(var(--space-3), var(--drawer-safe-bottom));
+    padding-left: max(10px, env(safe-area-inset-left));
+  }
+  .panel.agents {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) var(--drawer-safe-bottom)
+      env(safe-area-inset-left);
+    border: 0;
+  }
+  :global(html[data-keyboard]) .panel {
+    --drawer-safe-bottom: 0px;
+  }
+}

@@ -5,6 +5,70 @@ use ash_core::{
 use std::path::PathBuf;
 
 #[tokio::test]
+async fn bot_profile_selects_extensions_per_session_without_changing_global_settings() {
+    struct BotModel;
+    impl ModelClient for BotModel {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            assert!(request.context.effective_context().skills().is_empty());
+            assert!(request.context.effective_context().active_skill().is_none());
+            assert!(request.tools.iter().any(|tool| tool.name == "spawn_agent"));
+            assert!(!request
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.name.as_str(), "bash" | "edit" | "write")));
+            Fake::new(false).stream(request)
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let app = open(directory.path(), Arc::new(BotModel)).await;
+    app.save_extension_configuration(crate::ExtensionConfiguration {
+        mcp_servers: vec![crate::McpExtension {
+            enabled: true,
+            config: ash_agent::McpServerConfig {
+                name: "offline".into(),
+                command: "ash-mcp-must-not-exist".into(),
+                args: vec![],
+                env: None,
+            },
+        }],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let project = app
+        .create_project(directory.path().into(), None)
+        .await
+        .unwrap();
+    let bot = SessionId::new();
+    app.create_session(bot, project.id, Some("bot".into()), None)
+        .await
+        .unwrap();
+    send(&app, bot, MessageId::new(), "hello".into(), None)
+        .await
+        .unwrap();
+    app.drain(bot).await.unwrap();
+    assert_eq!(
+        app.session(bot).await.unwrap().last_result,
+        Some(MessageResult::Stopped(StopReason::EndTurn))
+    );
+
+    let ordinary = SessionId::new();
+    app.create_session(ordinary, project.id, None, None)
+        .await
+        .unwrap();
+    send(&app, ordinary, MessageId::new(), "work".into(), None)
+        .await
+        .unwrap();
+    app.drain(ordinary).await.unwrap();
+    assert!(matches!(
+        app.session(ordinary).await.unwrap().last_result,
+        Some(MessageResult::Failed(_))
+    ));
+    assert!(app.extension_configuration().await.unwrap().mcp_servers[0].enabled);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn historical_agent_snapshots_are_plain_text_not_effective_context() {
     struct HistoricalModel(String);
     impl ModelClient for HistoricalModel {
@@ -138,7 +202,7 @@ async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not
         .unwrap();
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let model = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let model = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap()
         .model;
@@ -471,7 +535,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
         )
         .await
         .unwrap();
-    let restored = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let restored = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap()
         .model;
@@ -481,7 +545,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
         Some(ash_core::render_system(std::slice::from_ref(&rule)).as_str())
     );
     response(&store, branch, revoke.clone()).await;
-    let loaded = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let loaded = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap()
         .model;
@@ -491,7 +555,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
     store.copy_session(id, copy).await.unwrap();
     let copy_branch = store.session(copy).await.unwrap().selected_branch_id;
     assert_eq!(
-        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m")
+        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m", 32)
             .await
             .unwrap()
             .model,
@@ -507,7 +571,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
         )
         .await
         .unwrap();
-    let before = crate::context::load(&store, fork, None, "p/m", "openai", "m")
+    let before = crate::context::load(&store, fork, None, "p/m", "openai", "m", 32)
         .await
         .unwrap()
         .model;
@@ -515,7 +579,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     assert_eq!(
-        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m")
+        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m", 32)
             .await
             .unwrap()
             .model,
@@ -607,39 +671,64 @@ impl ModelClient for SkillTools {
             "Profiles retain the skill loader"
         );
         assert!(
-            request.tools.iter().any(|tool| tool.name == "write"),
-            "active skill enables its declared tools"
+            !request.tools.iter().any(|tool| tool.name == "write"),
+            "strict profiles do not activate unlisted skill tools"
         );
         assert!(
             !request.tools.iter().any(|tool| tool.name == "edit"),
             "unselected capabilities stay restricted"
         );
-        assert!(request.context.context_updates().iter().any(|record|matches!(&record.update,ContextUpdate::ActiveSkill {skill:Some(skill)} if skill.name=="demo")));
-        let wrote = request.context.current().unwrap().1.iter().any(|item| {
-            item.tool_call().is_some_and(|call| {
-                assert!(call.result.is_ok());
-                call.name == "write"
-            })
-        });
-        let event = if wrote {
-            ModelEvent::Text("done".into())
-        } else {
-            ModelEvent::ToolCall {
-                id: ash_core::ToolCallId::new(),
-                name: "write".into(),
-                arguments:
-                    serde_json::json!({"path": "skill-created.txt", "content": "skill output\n"})
-                        .to_string(),
-            }
-        };
-        Ok(Box::pin(futures::stream::iter([
-            Ok(event),
-            Ok(ModelEvent::Stop(StopReason::EndTurn)),
-        ])))
+        assert!(request
+            .context
+            .effective_context()
+            .active_skill()
+            .is_some_and(|skill| skill.name == "demo"));
+        Fake::new(false).stream(request)
     }
 }
 #[tokio::test]
-async fn restrictive_profiles_keep_the_loader_and_only_activate_declared_skill_tools() {
+async fn global_skill_starts_without_expanding_a_strict_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let skills = dir.path().join(".agents/skills/demo");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(
+        skills.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\nSkill body",
+    )
+    .unwrap();
+    let app = App::open(
+        AppConfig {
+            data_dir: dir.path().into(),
+            profile: "explore".into(),
+            skill: Some("demo".into()),
+            ..Default::default()
+        },
+        models(Arc::new(SkillTools)),
+    )
+    .await
+    .unwrap();
+    let id = root(&app, dir.path()).await;
+    send(&app, id, MessageId::new(), "inspect".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert_eq!(
+        app.session(id).await.unwrap().last_result,
+        Some(MessageResult::Stopped(StopReason::EndTurn))
+    );
+    app.shutdown().await.unwrap();
+}
+
+struct NoActiveSkill;
+impl ModelClient for NoActiveSkill {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        assert!(request.context.effective_context().active_skill().is_none());
+        assert!(request.tools.iter().any(|tool| tool.name == "skill"));
+        Fake::new(false).stream(request)
+    }
+}
+#[tokio::test]
+async fn profiles_do_not_activate_a_global_skill_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let skills = dir.path().join(".agents/skills/demo");
     std::fs::create_dir_all(&skills).unwrap();
@@ -652,10 +741,9 @@ async fn restrictive_profiles_keep_the_loader_and_only_activate_declared_skill_t
         AppConfig {
             data_dir: dir.path().into(),
             profile: "explore".into(),
-            skill: Some("demo".into()),
-            ..Default::default()
+            ..AppConfig::default()
         },
-        models(Arc::new(SkillTools)),
+        models(Arc::new(NoActiveSkill)),
     )
     .await
     .unwrap();

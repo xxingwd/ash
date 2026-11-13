@@ -1,6 +1,7 @@
 import { children, onCleanup, onMount, Show, untrack, type JSX } from 'solid-js';
 import * as Dialog from '@kobalte/core/dialog';
 import { drawer, closeDrawer, shouldRestoreDrawerFocus, type DrawerName } from '../overlays';
+import styles from './drawer.module.css';
 
 export function Drawer(props: { name: DrawerName; class: string; label: string; children: JSX.Element }) {
   // Resolve once: moving between the desktop rail and modal preserves keyed rows and tabs.
@@ -29,10 +30,10 @@ export function Drawer(props: { name: DrawerName; class: string; label: string; 
         }}
       >
         <Dialog.Portal>
-          <Dialog.Overlay id="drawer-backdrop" class="drawer-backdrop" />
+          <Dialog.Overlay id="drawer-backdrop" class={`drawer-backdrop ${styles.backdrop}`} />
           <Dialog.Content
             as="aside"
-            class={`${props.class} drawer-panel drawer-${props.name}`}
+            class={`${props.class} drawer-panel drawer-${props.name} ${styles.panel} ${styles[props.name]}`}
             aria-label={props.label}
             aria-modal="true"
             onOpenAutoFocus={(event) => {

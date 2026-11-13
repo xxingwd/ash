@@ -1,0 +1,38 @@
+/* Preview owns its image triggers; no wrappers are inserted into streamed prose. */
+.gallery:global(img[data-image-preview]),
+.gallery :global(img[data-image-preview]) {
+  max-width: 100%;
+  height: auto;
+  cursor: zoom-in;
+}
+
+/* PhotoSwipe adapter: mainClass and --pswp-* are public styling interfaces.
+ * Vendor runtime styles own slide geometry. Overlay level matches app popovers;
+ * the library's SVG slot is scoped here to isolate it from the global SVG reset.
+ * Regressions: image-preview.test.js (themes, touch sizes, focus, reduced motion).
+ */
+.viewer:global(.pswp) {
+  --pswp-root-z-index: 65;
+  --pswp-bg: var(--canvas);
+  --pswp-icon-color: var(--text);
+  --pswp-icon-color-secondary: var(--surface);
+  --pswp-placeholder-bg: var(--surface);
+  --pswp-preloader-color: var(--muted);
+  --pswp-preloader-color-secondary: var(--text);
+  --pswp-error-text-color: var(--text);
+  font-family: var(--font-family);
+}
+.viewer :global(.pswp__icn) {
+  fill: none;
+  stroke: currentColor;
+  color: var(--text);
+}
+.viewer :global(.pswp__button) {
+  min-width: var(--control-height-touch);
+  min-height: var(--control-height-touch);
+}
+.viewer :global(.pswp__counter) {
+  color: var(--text);
+  font-size: var(--font-size-label);
+  text-shadow: none;
+}

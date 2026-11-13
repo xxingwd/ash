@@ -1174,7 +1174,14 @@ fn generated_types_match_checked_in_browser_contract() {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut formatter = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" })
-        .args(["exec", "--", "prettier", "--parser", "typescript"])
+        .args([
+            "exec",
+            "--",
+            "vp",
+            "fmt",
+            "--stdin-filepath",
+            "src/protocol.ts",
+        ])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1360,7 +1367,7 @@ impl ModelClient for CompactHold {
         if request
             .system
             .as_deref()
-            .is_some_and(|s| s.starts_with("Summarize only"))
+            .is_some_and(|s| s.starts_with("Create a concise handoff"))
         {
             self.started.notify_one();
             Ok(Box::pin(futures::stream::pending()))
@@ -1460,7 +1467,7 @@ impl ModelClient for BarrierTerminalModel {
         if request
             .system
             .as_deref()
-            .is_some_and(|s| s.starts_with("Summarize only"))
+            .is_some_and(|s| s.starts_with("Create a concise handoff"))
             || self.first.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return self.compact.stream(request);
@@ -2009,4 +2016,424 @@ fn public_message_parts_preserve_images_and_never_expose_provider_continuation()
     assert_eq!(public["parts"][1]["body"]["alt"], "image");
     assert!(public["parts"][0].get("provider").is_none());
     assert!(!public.to_string().contains("provider-private-secret"));
+}
+
+#[tokio::test]
+async fn bot_detail_returns_current_config_and_rejects_non_bots_and_deleted_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let id = ash_core::SessionId::new();
+    let created = app
+        .create_bot(ash_app::CreateBot {
+            id,
+            project_id: project,
+            config: ash_app::BotConfiguration {
+                name: "Detail Bot".into(),
+                profile: ash_agent::Profile::builtin("bot").unwrap(),
+                model: None,
+                enabled: false,
+            },
+        })
+        .await
+        .unwrap();
+    let routes = router(app.clone());
+    let uri = format!("/api/bots/{id}");
+    let detail = json(request(&routes, "GET", &uri, serde_json::Value::Null).await).await;
+    assert_eq!(detail, serde_json::to_value(&created).unwrap());
+
+    // The returned Profile must be the owned config, not today's built-in template.
+    let profile = ash_agent::Profile::parse(
+        "bot",
+        "---\ndescription: Updated Bot\n---\nUpdated Bot instructions",
+    )
+    .unwrap();
+    let updated = app
+        .update_bot(
+            id,
+            ash_app::BotConfiguration {
+                name: "Updated Bot".into(),
+                profile,
+                model: None,
+                enabled: false,
+            },
+            created.session.session.revision,
+        )
+        .await
+        .unwrap();
+    let detail = json(request(&routes, "GET", &uri, serde_json::Value::Null).await).await;
+    let expected = serde_json::to_value(&updated).unwrap();
+    assert_eq!(detail["session"]["config"], expected["session"]["config"]);
+    assert_eq!(
+        detail["session"]["revision"],
+        expected["session"]["revision"]
+    );
+    assert_eq!(detail["session"]["title"], "Updated Bot");
+    assert_eq!(detail["enabled"], false);
+
+    let ordinary = ash_core::SessionId::new();
+    app.create_session(ordinary, project, None, None)
+        .await
+        .unwrap();
+    for missing in [ordinary, ash_core::SessionId::new()] {
+        assert_eq!(
+            request(
+                &routes,
+                "GET",
+                &format!("/api/bots/{missing}"),
+                serde_json::Value::Null,
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    app.delete_session(id, updated.session.session.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&routes, "GET", &uri, serde_json::Value::Null)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_delete_rejects_non_bots_without_deleting_the_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let ordinary = ash_core::SessionId::new();
+    app.create_session(ordinary, project, None, None)
+        .await
+        .unwrap();
+    let before = app.session(ordinary).await.unwrap();
+    let routes = router(app.clone());
+    assert_eq!(
+        request(
+            &routes,
+            "DELETE",
+            &format!(
+                "/api/bots/{ordinary}?expected_revision={}",
+                before.session.revision
+            ),
+            serde_json::Value::Null,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let after = app.session(ordinary).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_delete_requires_the_current_revision_and_rejects_missing_bots() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let id = ash_core::SessionId::new();
+    let created = app
+        .create_bot(ash_app::CreateBot {
+            id,
+            project_id: project,
+            config: ash_app::BotConfiguration {
+                name: "Delete Bot".into(),
+                profile: ash_agent::Profile::builtin("bot").unwrap(),
+                model: None,
+                enabled: false,
+            },
+        })
+        .await
+        .unwrap();
+    let revision = created.session.session.revision;
+    let routes = router(app.clone());
+    assert_eq!(
+        request(
+            &routes,
+            "DELETE",
+            &format!("/api/bots/{id}?expected_revision={}", revision + 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.bot(id).await.unwrap().session.session.revision,
+        revision
+    );
+    let uri = format!("/api/bots/{id}?expected_revision={revision}");
+    assert_eq!(
+        request(&routes, "DELETE", &uri, serde_json::Value::Null)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(matches!(
+        app.session(id).await,
+        Err(ash_core::AshError::App(ash_core::AppError::NotFound))
+    ));
+    for missing in [id, ash_core::SessionId::new()] {
+        assert_eq!(
+            request(
+                &routes,
+                "DELETE",
+                &format!("/api/bots/{missing}?expected_revision={revision}"),
+                serde_json::Value::Null,
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn channel_rest_and_feishu_webhook_enforce_local_origin_and_token_boundaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let bot = ash_core::SessionId::new();
+    app.create_bot(ash_app::CreateBot {
+        id: bot,
+        project_id: project,
+        config: ash_app::BotConfiguration {
+            name: "Boundary Bot".into(),
+            profile: ash_agent::Profile::builtin("bot").unwrap(),
+            model: None,
+            enabled: false,
+        },
+    })
+    .await
+    .unwrap();
+    let local_bot = ash_core::SessionId::new();
+    app.create_bot(ash_app::CreateBot {
+        id: local_bot,
+        project_id: project,
+        config: ash_app::BotConfiguration {
+            name: "Local Bot".into(),
+            profile: ash_agent::Profile::builtin("bot").unwrap(),
+            model: None,
+            enabled: false,
+        },
+    })
+    .await
+    .unwrap();
+    app.save_channel(ash_app::ChannelConfiguration {
+        id: "local".into(),
+        name: "Local".into(),
+        bot_id: local_bot,
+        transport: ash_app::ChannelTransport::Local,
+        conversation: "local".into(),
+        allowed_senders: vec!["local-user".into()],
+        enabled: true,
+    })
+    .await
+    .unwrap();
+    let token_env = format!("ASH_WEB_TEST_FEISHU_TOKEN_{}", ash_core::SessionId::new());
+    std::env::set_var(&token_env, "verify-token");
+    app.save_channel(ash_app::ChannelConfiguration {
+        id: "feishu".into(),
+        name: "Feishu".into(),
+        bot_id: bot,
+        transport: ash_app::ChannelTransport::Feishu {
+            app_id: "app-id".into(),
+            app_secret_env: "ASH_WEB_TEST_FEISHU_SECRET_UNUSED".into(),
+            verification_token_env: token_env.clone(),
+            bot_open_id: "ou_bot".into(),
+        },
+        conversation: "oc_1".into(),
+        allowed_senders: vec!["ou_sender".into()],
+        enabled: true,
+    })
+    .await
+    .unwrap();
+    let routes = router(app.clone());
+    let bots = json(request(&routes, "GET", "/api/bots", serde_json::Value::Null).await).await;
+    assert_eq!(bots["bots"].as_array().unwrap().len(), 2);
+    assert!(bots["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|profile| profile["name"] == "bot"));
+    assert!(bots["bots"][0]["session"]["revision"].is_number());
+    let resources = json(
+        request(
+            &routes,
+            "GET",
+            &format!("/api/bots/resources?project_id={project}"),
+            serde_json::Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert!(resources["tools"].is_array());
+    assert!(resources["skills"].is_array());
+
+    let local = serde_json::json!({
+        "external_id": "local-1",
+        "conversation": "local",
+        "sender": "local-user",
+        "input": { "content": [{ "Text": "local hello" }] }
+    });
+    let first =
+        json(request(&routes, "POST", "/api/channels/local/input", local.clone()).await).await;
+    assert_eq!(first["fresh"], true);
+    let duplicate = json(request(&routes, "POST", "/api/channels/local/input", local).await).await;
+    assert_eq!(duplicate["fresh"], false);
+    assert_eq!(duplicate["message_id"], first["message_id"]);
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/api/channels/feishu/input",
+            serde_json::json!({
+                "external_id": "local-2",
+                "conversation": "oc_1",
+                "sender": "ou_sender",
+                "input": { "content": [{ "Text": "wrong boundary" }] }
+            }),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let challenge = serde_json::json!({
+        "type": "url_verification",
+        "challenge": "challenge-value",
+        "token": "verify-token"
+    });
+    let accepted = json(request(&routes, "POST", "/channels/feishu/feishu", challenge).await).await;
+    assert_eq!(accepted["challenge"], "challenge-value");
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            serde_json::json!({
+                "type": "url_verification",
+                "challenge": "challenge-value",
+                "token": "wrong"
+            }),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            serde_json::json!({ "encrypt": "ciphertext" }),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let event = |sender_type: &str, mention: bool, message_id: &str| {
+        let mentions = if mention {
+            serde_json::json!([
+                { "key": "@_user_1", "id": { "open_id": "ou_bot" }, "name": "Bot" }
+            ])
+        } else {
+            serde_json::json!([
+                { "key": "@_user_1", "id": { "open_id": "ou_other" }, "name": "Other" }
+            ])
+        };
+        serde_json::json!({
+            "header": {
+                "event_type": "im.message.receive_v1",
+                "token": "verify-token"
+            },
+            "event": {
+                "sender": {
+                    "sender_type": sender_type,
+                    "sender_id": { "open_id": "ou_sender" }
+                },
+                "message": {
+                    "message_id": message_id,
+                    "chat_id": "oc_1",
+                    "chat_type": "group",
+                    "message_type": "text",
+                    "content": serde_json::json!({ "text": "@_user_1 hello" }).to_string(),
+                    "mentions": mentions
+                }
+            }
+        })
+    };
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            event("user", false, "om_ignored"),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.session(bot).await.unwrap().queued, 0);
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            event("app", true, "om_bot"),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.session(bot).await.unwrap().queued, 0);
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            event("user", true, "om_accepted"),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.session(bot).await.unwrap().queued, 1);
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            event("user", true, "om_accepted"),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.session(bot).await.unwrap().queued, 1);
+
+    std::env::set_var(&token_env, "   ");
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/channels/feishu/feishu",
+            serde_json::json!({
+                "header": { "event_type": "im.message.receive_v1" },
+                "event": {}
+            }),
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }

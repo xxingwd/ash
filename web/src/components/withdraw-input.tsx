@@ -15,13 +15,13 @@ export function WithdrawInput(props: { id: string }) {
   };
   return (
     <IconButton
-      class="step-action"
+      variant="action"
       aria-label="撤回输入"
       tooltip="撤回编辑"
       disabled={busy()}
       onClick={() => {
         const view = viewOf(pane.target());
-        if (view) actions.branch('edit', props.id, { paneId: pane.paneId, view });
+        if (view) void actions.branch('edit', props.id, { paneId: pane.paneId, view });
       }}
     >
       <Icon name="undo" />

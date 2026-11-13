@@ -1,6 +1,6 @@
 # 执行准备与 Context
 
-本文描述已实现的准备链路，实施范围与验收记录见 [todo.md](../todo.md)。
+本文描述已实现的准备链路，已完成范围与历史验收记录见 [统一 TODO 的回归基线](../todo.md#completed)。
 
 App 持有 Instructions、Skills、Mcp 领域模块；协作适配器读取 Runtime 当前事实。模块通过一个
 Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不读取规则文件、发现技能
@@ -60,7 +60,9 @@ PrepareOutput 是 `sections: Vec<ContextUpdate>` 与可选 `tools: ToolContribut
 读取失败保留为错误，不能冒充空目录或撤销。
 
 PrepareOutput.tools 的 None 表示未刷新，Some 完整替换该来源候选集，并显式指定独立于调度的
-能力选择策略（Selected、Always 或 Mcp）。
+能力选择策略（Selected、Always、Skill 或 Mcp），不从来源标识推断策略。新 Profile 下，
+Selected/Always 遵守工具名单，Skill 加载器和 Mcp 执行器分别遵守技能与服务范围；旧持久
+Profile 保留 Always/Skill 自动启用及 Mcp 按工具名单选择的语义。
 Runner 在执行开始、完整目录到齐后统一校验 Profile；显式安装到 Agent 的基础工具不因来源刷新
 丢失。后续按固定选择、Profile、持续激活技能和本次执行已加载技能计算可用工具。候选工具不等于全部开放。完整 schema 保留在
 普通模型工具定义中；MCP 完整 schema 通过 `mcp_search` 按名称或关键词获取，再使用固定的
@@ -127,8 +129,9 @@ Skills，配置保存只失效发生变化的领域；重载不会无故重启 M
 baseline system，不解析历史文本中的 Agent 身份，也不复制资源或协作权限。
 恢复旧历史不读取今天的文件重写过去。下一次新执行才观察当前外部状态。
 
-SQLite schema 20、Web 协议 v11 同步切换；schema 19 及更早库拒绝启动，先通过离线脚本迁移，
-不能用今天的环境补造缺失历史。前端 Context 默认折叠，通过原 Part 身份和展开状态
+统一 Prompt 窗口最初随 SQLite schema 20、Web 协议 v11 切换；当前 schema 为 21，
+schema 20 及更早库拒绝启动，须先通过离线脚本迁移，不能用今天的环境补造缺失历史。
+前端 Context 默认折叠，通过原 Part 身份和展开状态
 展示，不将目录正文当成正在运行的步骤。协议与兼容边界见 [PROTOCOL.md](../PROTOCOL.md)、
 [MIGRATING.md](../MIGRATING.md)。协作结果交付见 [COLLABORATION.md](../COLLABORATION.md)。
 

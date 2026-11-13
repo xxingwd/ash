@@ -1,4 +1,5 @@
 import { v4 as newId } from 'uuid';
+import { restoreTerminals } from './terminal-state';
 import { batch } from 'solid-js';
 import { readPreference, writePreference, persistSubmission } from './preferences';
 import {
@@ -59,7 +60,7 @@ import { setNotice, closeDrawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
 import type { Project, Models, BranchChange, Input } from './protocol';
 import type { Change, Snapshot } from './protocol';
-import { parseRoute, projectPath, sessionPath, boardPath, boardProjectPath } from './navigation';
+import { parseRoute, projectPath, sessionPath, boardPath, boardProjectPath, botsPath } from './navigation';
 import { notifyCompletion } from './notifications';
 
 type NavigationPort = {
@@ -118,7 +119,12 @@ export function initialize(navigation: NavigationPort): Controller {
           if (event.message.queue?.kind === 'queued') break;
         }
         publishConversation(event.message.session_id);
-        if (event.message.origin && event.message.origin.kind !== 'user') publish(messages);
+        if (
+          event.message.origin &&
+          event.message.origin.kind !== 'user' &&
+          event.message.origin.kind !== 'channel'
+        )
+          publish(messages);
         break;
       case 'communication':
         publish(messages);
@@ -353,6 +359,7 @@ export function initialize(navigation: NavigationPort): Controller {
   function currentPath() {
     const surface = ui.surface;
     if (surface.kind === 'board') return previewPath(surface.preview);
+    if (surface.kind === 'bots') return botsPath();
     const view = ui.opened;
     if (!view) return '/';
     return view.sessionId === null ? projectPath(view.projectId) : sessionPath(view.sessionId);
@@ -509,6 +516,17 @@ export function initialize(navigation: NavigationPort): Controller {
       }
       case 'board': {
         openBoard(route.previewId ? { kind: 'session', id: route.previewId } : { kind: 'closed' });
+        return;
+      }
+      case 'bots': {
+        saveDraft(ui.opened);
+        ui.surface = { kind: 'bots' };
+        ui.opened = null;
+        closeDrawer(false);
+        setNotice('');
+        publish(header, projects, conversation);
+        closeContextMenu(false);
+        flush();
         return;
       }
     }
@@ -903,6 +921,7 @@ export function initialize(navigation: NavigationPort): Controller {
       hydrated = true;
       resolveRoute(navigation.path(), initial);
       void loadModels().catch(report);
+      restoreTerminals();
       attempts = 0;
       publish(header, conversation);
     } catch (error) {
@@ -1016,6 +1035,7 @@ export function initialize(navigation: NavigationPort): Controller {
       const route = saved ? parseRoute(saved) : null;
       setPath(saved && (route?.kind === 'board' || route?.kind === 'board-project') ? saved : boardPath());
     },
+    showBots: () => setPath(botsPath()),
     showSessions: () => {
       const saved = JSON.parse(readPreference('ash.last-session') || 'null');
       const session = saved?.id

@@ -4,6 +4,7 @@ import { App } from './app';
 import { requestNotificationsOnFirstOpen } from './notifications';
 import { installViewportSync } from './viewport';
 import './theme';
+import './form-controls.css';
 import './styles.css';
 import './workspace.css';
 import './settings.css';

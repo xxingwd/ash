@@ -4,6 +4,7 @@ import { createMarkdownStream, type MarkdownBlock } from '../markdown-stream';
 import { useWorkspace } from '../workspace-context';
 import { MarkdownCode } from './markdown-code';
 import { patchMarkdown, splitTextRuns } from './markdown-dom';
+import { createImagePreview } from './image-preview';
 
 /** Rich blocks have no extra layout wrapper: their semantic nodes stay direct
  * children of .markdown. Only changed HTML is patched, never the stable prefix.
@@ -44,12 +45,15 @@ function RichBlock(props: { block: MarkdownBlock }) {
 
 export function Markdown(props: { text: string; streaming?: boolean; directory?: string }) {
   const workspace = useWorkspace();
+  const preview = createImagePreview();
   const stream = createMarkdownStream();
   const blocks = createMemo(() => stream.update(props.text, props.streaming));
   return (
     <div
-      class="markdown-host"
+      class={`markdown-host ${preview.class}`}
+      onKeyDown={preview.onKeyDown}
       onClick={(event) => {
+        if (preview.onClick(event)) return;
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
         const element = (event.target as Element).closest('a');
         if (

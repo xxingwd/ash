@@ -1,4 +1,4 @@
-import { test } from 'vitest';
+import { test } from 'vite-plus/test';
 import assert from 'node:assert/strict';
 import { shortNumber, formatTokensPerSecond, formatDuration, markdown } from './format';
 
@@ -72,13 +72,74 @@ test('renders tables, nested lists, task lists and inline emphasis', () => {
   assert.ok(html.includes('<em>emphasis</em>'));
   assert.ok(html.includes('<del>old</del>'));
 });
-test('model content cannot inject HTML, active URLs or remote images', () => {
+test('task checks use decorative SVG without changing literal user symbols or HTML safety', () => {
   const html = markdown(
-    '<script>alert(1)</script>\n\n<img src="https://remote.invalid/pixel" onerror="alert(1)">\n\n![pixel](https://remote.invalid/pixel)\n\n[run](javascript:alert%281%29)\n\n[entity](&#106;avascript:alert)\n\n[data](data:text/html,evil)\n\n```html" onclick="evil\n<script>bad()</script>\n```',
+    '- [x] Done\n- [ ] Next\n\nLiteral ✓ stays.\n\n<svg onload="alert(1)"><path d="evil" /></svg>',
+  );
+  assert.match(html, /class="task-check checked" role="img" aria-label="已完成"><svg[^>]*aria-hidden="true"/);
+  assert.match(html, /class="task-check" role="img" aria-label="未完成"><\/span>/);
+  assert.equal((html.match(/<svg/g) ?? []).length, 1);
+  assert.ok(html.includes('Literal ✓ stays.'));
+  assert.ok(html.includes('&lt;svg'));
+  assert.ok(!html.includes('<svg onload='));
+});
+
+test('renders strong text before adjacent CJK prose', () => {
+  const html = markdown(
+    '**对，方向是这样，但不是把用户问题直接改写成设计文档。**中间需要先形成明确、经过判断的需求。',
+  );
+  assert.ok(
+    html.includes(
+      '<strong>对，方向是这样，但不是把用户问题直接改写成设计文档。</strong>中间需要先形成明确、经过判断的需求。',
+    ),
+  );
+  assert.ok(!html.includes('**'));
+});
+
+test('leaves multi-star delimiters literal', () => {
+  for (const source of ['***a。***b', '****a。****b', '**a。***b']) {
+    const html = markdown(source);
+    assert.ok(html.includes(source));
+    assert.ok(!html.includes('<strong>'));
+  }
+});
+
+test('keeps incomplete HTML visible while streaming', () => {
+  const html = markdown('<div', true);
+  assert.ok(html.includes('&lt;div'));
+});
+
+test('model content cannot inject HTML or active URLs', () => {
+  const html = markdown(
+    '<script>alert(1)</script>\n\n<img src="https://remote.invalid/pixel" onerror="alert(1)">\n\n[run](javascript:alert%281%29)\n\n[entity](&#106;avascript:alert)\n\n[data](data:text/html,evil)\n\n```html" onclick="evil\n<script>bad()</script>\n```',
   );
   assert.ok(!/<script|<img|href="(?:javascript|data|&#106;)/i.test(html));
   assert.ok(!html.includes('onclick="evil"'));
   assert.ok(html.includes('&lt;script&gt;'));
+});
+
+test('renders HTTP Markdown images as keyboard-accessible preview triggers without referrers', () => {
+  const html = markdown('![screen](https://example.com/image.png "A screenshot")');
+  assert.match(html, /<img src="https:\/\/example.com\/image.png" alt="screen" title="A screenshot"/);
+  assert.ok(html.includes('loading="lazy" referrerpolicy="no-referrer"'));
+  assert.ok(html.includes('data-image-preview tabindex="0" role="button" aria-label="预览图片：screen"'));
+  assert.ok(markdown('![plain](http://example.com/image.png)').includes('<img'));
+  assert.match(markdown('![a"b](https://example.com/"image.png)'), /alt="a&quot;b"/);
+});
+
+test('keeps unsafe, local and incomplete Markdown image sources inert', () => {
+  for (const source of [
+    'javascript:alert%281%29',
+    'data:image/svg+xml,evil',
+    'file:///tmp/image.png',
+    '//example.com/image.png',
+    '/tmp/image.png',
+    './image.png',
+    '&#106;avascript:alert',
+  ]) {
+    assert.ok(!markdown(`![blocked](${source})`).includes('<img'), source);
+  }
+  assert.ok(!markdown('![unfinished](https://example.com', true).includes('<img'));
 });
 
 test('incomplete streamed formatting is repaired only for display', () => {

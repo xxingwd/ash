@@ -206,6 +206,7 @@ try {
       await trigger.click();
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      await details.locator('.markdown').waitFor({ state: 'detached' });
       assert.equal(await details.locator('.markdown').isHidden(), true);
       assert.equal(
         await content.evaluate((node) => node.isConnected),
@@ -301,6 +302,7 @@ try {
       assert.equal(await contextTrigger.getAttribute('aria-expanded'), 'true');
       await contextTrigger.press('Space');
       assert.equal(await contextTrigger.getAttribute('aria-expanded'), 'false');
+      await contextBlock.locator('.prose').waitFor({ state: 'detached' });
       assert.equal(await contextBlock.locator('.prose').isVisible(), false);
       await contextTrigger.press('Enter');
       await contextBlock.locator('.prose').waitFor();

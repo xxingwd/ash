@@ -1,15 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import {
-  makeMessage,
-  makeBranch,
-  textPart,
-  makeSession,
-  mockRpc,
-  waitForApp,
-  zeroUsage,
-} from './test-helpers.js';
+import { makeMessage, makeBranch, textPart, makeSession, mockRpc, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -238,7 +230,7 @@ try {
       const geometry = await queue.evaluate((node) => {
         const list = node.querySelector('ol'),
           scrollport = node.querySelector('.pending-list'),
-          button = node.querySelector('button'),
+          button = list.querySelector('button'),
           composer = document.getElementById('composer');
         return {
           queue: node.getBoundingClientRect().bottom,

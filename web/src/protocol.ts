@@ -15,7 +15,9 @@ export type ModelOption = { id: string; name: string; provider: string; current:
 export type Models = { current: string; choices: Array<ModelOption> };
 export type Project = { id: string; directory: string; name: string | null; archived: boolean };
 export type Scope =
-  { kind: 'projects' } | { kind: 'project'; project_id: string } | { kind: 'session'; session_id: string };
+  | { kind: 'projects' }
+  | { kind: 'project'; project_id: string }
+  | { kind: 'session'; session_id: string };
 export type Origin = { session_id: string };
 export type Session = {
   id: string;
@@ -37,6 +39,7 @@ export type Session = {
   last_result: MessageResult | null;
   queued: number;
   dispatch_enabled: boolean;
+  bot_enabled: boolean | null;
   stopping: boolean;
   usage: Usage;
   current_step: StepPreview | null;
@@ -66,10 +69,12 @@ export type Execution =
   | { kind: 'running'; started_at: string; usage: Usage }
   | { kind: 'finished'; started_at: string; finished_at: string; result: MessageResult; usage: Usage };
 export type ResultContent =
-  { kind: 'text'; text: string } | { kind: 'image'; media_type: string; url: string };
+  | { kind: 'text'; text: string }
+  | { kind: 'image'; media_type: string; url: string };
 export type ResultInput = { content: Array<ResultContent> };
 export type ToolResult =
-  { kind: 'ok'; text: string; attachments: Array<ResultContent> } | { kind: 'error'; error: string };
+  | { kind: 'ok'; text: string; attachments: Array<ResultContent> }
+  | { kind: 'error'; error: string };
 export type ToolProgress =
   | { kind: 'preparing'; preview: ToolPreview }
   | { kind: 'running'; preview: ToolPreview }
@@ -87,7 +92,8 @@ export type ToolResultResponse =
   | { kind: 'not_ready' }
   | { kind: 'available'; part_id: string; durability: PartDurability; content: ToolResult };
 export type ToolInputResponse =
-  { kind: 'not_ready' } | { kind: 'available'; part_id: string; durability: PartDurability; content: Json };
+  | { kind: 'not_ready' }
+  | { kind: 'available'; part_id: string; durability: PartDurability; content: Json };
 export type HistoryRange = {
   start_depth: number;
   range_id: string;
@@ -214,6 +220,7 @@ export type MessageOverview = {
   phase: MessagePhase;
 };
 export type MessagePhase = 'working' | 'thinking' | 'compacting';
+export type Terminal = { id: string; project_id: string; title: string };
 export type Snapshot = {
   scope: Scope;
   projects: Array<Project>;
@@ -238,6 +245,7 @@ export type Change =
 export type InputMode = 'followup' | 'steer' | 'inject';
 export type InputOrigin =
   | { kind: 'user' }
+  | { kind: 'channel'; channel_id: string; sender: string }
   | { kind: 'agent'; source: MessageRef }
   | { kind: 'agent_finished'; execution: MessageRef; result: MessageResult }
   | { kind: 'request_cancelled'; request: MessageRef };

@@ -113,7 +113,7 @@ export function Sidebar() {
           class="mode-tab"
           aria-current={(() => {
             header.version();
-            return ui.surface.kind !== 'board' ? 'page' : undefined;
+            return ui.surface.kind === 'session' ? 'page' : undefined;
           })()}
           onClick={(event) => {
             if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -137,6 +137,21 @@ export function Sidebar() {
           }}
         >
           Agent 看板
+        </Link>
+        <Link
+          href="/bots"
+          class="mode-tab"
+          aria-current={(() => {
+            header.version();
+            return ui.surface.kind === 'bots' ? 'page' : undefined;
+          })()}
+          onClick={(event) => {
+            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            actions.showBots();
+          }}
+        >
+          Bots
         </Link>
       </nav>
       <Button

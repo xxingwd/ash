@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import { assignScroll, isPlacedScroll, placedScroll, revealShift, settlePlacedScroll } from './reading';
 
 describe('placed scroll lifecycle', () => {

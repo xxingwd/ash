@@ -184,12 +184,21 @@ impl Usage {
 /// Execution-local model projection. It has no persistence, totals or lifecycle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelContext {
+    budget_checkpoint: Option<crate::BudgetCheckpoint>,
     summary: Option<String>,
     baseline: Option<(Vec<crate::ContextRecord>, String)>,
     history: Vec<(Arc<Input>, Vec<Arc<Item>>)>,
     current: Option<(Arc<Input>, Vec<Arc<Item>>)>,
 }
 impl ModelContext {
+    pub fn budget_checkpoint(&self) -> Option<&crate::BudgetCheckpoint> {
+        self.budget_checkpoint.as_ref()
+    }
+
+    pub fn set_budget_checkpoint(&mut self, checkpoint: Option<crate::BudgetCheckpoint>) {
+        self.budget_checkpoint = checkpoint;
+    }
+
     /// A changed context prefix invalidates opaque provider continuations.
     pub fn with_summary(mut self, summary: String) -> Self {
         self.summary = Some(summary);
@@ -247,6 +256,7 @@ impl ModelContext {
         }
     }
     pub fn invalidate_continuations(&mut self) {
+        self.budget_checkpoint = None;
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
             items.retain(|item| !matches!(item.as_ref(), Item::Continuation(_)));
         }
@@ -265,6 +275,7 @@ impl ModelContext {
         let (_, output) = self.current.as_mut().ok_or(crate::AppError::Conflict)?;
         for item in items {
             if matches!(item.as_ref(), Item::ContinuationReset) {
+                self.budget_checkpoint = None;
                 for previous in self
                     .history
                     .iter_mut()
@@ -313,6 +324,7 @@ impl ModelContext {
     }
     /// Start a new window without replaying updates or continuations from the previous one.
     pub fn reset_baseline(&mut self, values: Vec<crate::ContextRecord>, system: String) {
+        self.budget_checkpoint = None;
         self.baseline = Some((values, system));
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
             items.retain(|item| {

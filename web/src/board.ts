@@ -1,10 +1,20 @@
 import type { Session } from './protocol';
-import type { ComponentProps } from 'solid-js';
-import type { Icon } from './components/icon';
-import type { BoardFilters } from './pane-state';
-import { agentStatus } from './agent-status';
+import { agentStatus, agentStatuses } from './agent-status';
 import { sessionOrder } from './session-order';
 import { displayToolName } from './tool-display';
+
+export const boardStatuses = { all: '全部状态', ...agentStatuses } as const;
+export type BoardStatus = keyof typeof boardStatuses;
+export function boardStatus(value: unknown): BoardStatus {
+  return typeof value === 'string' && Object.hasOwn(boardStatuses, value) ? (value as BoardStatus) : 'all';
+}
+export type BoardFilters = {
+  projectId: string | null;
+  query: string;
+  status: BoardStatus;
+  showChildren: boolean;
+};
+type BoardIcon = 'stop' | 'refresh' | 'workflow' | 'check' | 'alert' | 'queue';
 
 const cardStatuses = {
   stopping: { label: '正在停止', icon: 'stop' },
@@ -17,7 +27,7 @@ const cardStatuses = {
   limited: { label: '达到上限', icon: 'alert' },
   yielded: { label: '已让出', icon: 'workflow' },
   idle: { label: '空闲', icon: 'queue' },
-} as const satisfies Record<string, { label: string; icon: ComponentProps<typeof Icon>['name'] }>;
+} as const satisfies Record<string, { label: string; icon: BoardIcon }>;
 
 export type BoardCardStatusKind = keyof typeof cardStatuses;
 export type BoardCardStatus = { kind: BoardCardStatusKind } & (typeof cardStatuses)[BoardCardStatusKind];

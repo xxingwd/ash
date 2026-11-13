@@ -19,6 +19,8 @@ export function patchMarkdown(node: Node, desired: Node): Node {
       desired.querySelector('code')?.getAttribute('data-language')
   )
     return desired;
+  // Removing attributes mutates this live collection, so iterate over a snapshot.
+  // oxlint-disable-next-line unicorn/no-useless-spread
   for (const attribute of [...node.attributes])
     if (!desired.hasAttribute(attribute.name)) node.removeAttribute(attribute.name);
   for (const attribute of desired.attributes)

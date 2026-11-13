@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { createServer } from 'vite';
+import { createServer } from 'vite-plus';
 
 // Render the real component without requiring a mutable Git repository or backend.
 const entry = '\0virtual:git-history-test';

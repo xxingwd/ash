@@ -232,6 +232,14 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+@media (prefers-reduced-motion: no-preference) {
+  :where(.root) :global(.agent-expand svg) {
+    transition: transform var(--motion-normal) var(--motion-ease-standard);
+  }
+  :where(.root) :global(.agent-list:not([hidden]) > .session-node) {
+    animation: var(--motion-fade-in);
+  }
+}
 @media (max-width: 1050px), (pointer: coarse) {
   :where(.root) :global(.project-label),
   :where(.root) :global(.session-row),

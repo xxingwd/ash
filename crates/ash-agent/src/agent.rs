@@ -14,7 +14,6 @@ pub struct AgentConfig {
 }
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
-pub const COMPACTION_TRIGGER_PERCENT: usize = 80;
 
 /// Fixed definition assembled for an execution. Mutable capabilities belong to Runner.
 #[derive(Clone)]
@@ -268,7 +267,7 @@ mod tests {
 
     #[test]
     fn configuration_does_not_include_runtime_skill_tools() {
-        let profile = Profile::parse(
+        let profile = Profile::legacy(
             "review",
             "---\ndescription: review\ntools: read\n---\nreview",
         )
@@ -348,7 +347,7 @@ mod tests {
             .configure(&AgentConfig::new(
                 ModelId::new("test"),
                 Some(
-                    Profile::parse("empty", "---\ndescription: empty\ntools: ''\n---\nno tools")
+                    Profile::legacy("empty", "---\ndescription: empty\ntools: ''\n---\nno tools")
                         .unwrap(),
                 ),
                 None,
@@ -381,6 +380,33 @@ mod tests {
         tools.pop();
         capabilities.apply_output(&agent, &output).unwrap();
         assert_eq!(capabilities.selected_tools().next().unwrap().name(), "read");
+    }
+
+    #[test]
+    fn strict_skill_effects_cannot_install_unlisted_tools() {
+        let agent = Agent::new(ModelId::new("test"), vec![named_tool("read", "read")])
+            .configure(&AgentConfig::new(
+                ModelId::new("test"),
+                Some(
+                    Profile::parse("empty", "---\ndescription: empty\ntools: ''\n---\nno tools")
+                        .unwrap(),
+                ),
+                None,
+            ))
+            .unwrap();
+        let mut capabilities = crate::capabilities::Capabilities::new(&agent);
+        let output = ash_core::ToolOutput {
+            effects: vec![ash_core::ToolEffect::SkillLoaded {
+                name: "example".into(),
+                tools: vec!["read".into()],
+            }],
+            ..Default::default()
+        };
+        let error = capabilities.validate_output(&agent, &output).unwrap_err();
+        assert!(error.to_string().contains("read"));
+        assert!(capabilities.selected_tools().next().is_none());
+        assert!(capabilities.apply_output(&agent, &output).is_err());
+        assert!(capabilities.selected_tools().next().is_none());
     }
 
     #[test]

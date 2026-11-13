@@ -45,10 +45,10 @@ export class Subscriptions {
     observation.users++;
     const current = observation;
     let released = false;
-    const owner = this;
+    const ensure = () => this.ensure(key, current);
     return {
       get ready() {
-        return released ? Promise.resolve() : owner.ensure(key, current);
+        return released ? Promise.resolve() : ensure();
       },
       release: () => {
         if (released) return;

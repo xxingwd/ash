@@ -44,10 +44,12 @@ impl ModelClient for OversizedAnswer {
                 Ok(ModelEvent::Text(text))
             })
             .chain(futures::stream::iter([
-                Ok(ModelEvent::Usage {
-                    input_tokens: 7,
-                    output_tokens: 3,
-                }),
+                Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(3),
+                    complete: true,
+                    ..Default::default()
+                })),
                 Ok(ModelEvent::Stop(StopReason::EndTurn)),
             ])),
         ))

@@ -54,7 +54,7 @@ export function ModelSelect() {
         onChange={(choice) => {
           const view = viewOf(pane.target());
           if (choice && view && choice.id !== state().current)
-            actions.selectModel(choice.id, { paneId: pane.paneId, view });
+            void actions.selectModel(choice.id, { paneId: pane.paneId, view });
         }}
         placement="top-start"
         gutter={8}

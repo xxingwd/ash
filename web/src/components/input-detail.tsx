@@ -7,7 +7,9 @@ import { sessionPath } from '../navigation';
 import { Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
 import type { InputMode, InputOrigin, Part, PartBody } from '../protocol';
-import { sourceFallback, sourceSessionId } from '../message-parts';
+import { channelOrigin, sourceFallback, sourceSessionId } from '../message-parts';
+import { createImagePreview } from './image-preview';
+import styles from './input-detail.module.css';
 
 export function InputDetail(props: { observed: string; sessionId: string; messageId: string }) {
   const demand = facts.reader();
@@ -65,27 +67,45 @@ export function InputDetail(props: { observed: string; sessionId: string; messag
   );
 }
 
-export function InputLead(props: { origin: InputOrigin | null; mode: InputMode | null }) {
+export function InputLead(props: { origin: InputOrigin | null; mode: InputMode | null; inline?: boolean }) {
   const sessionId = () => sourceSessionId(props.origin);
+  const channel = () => channelOrigin(props.origin);
   const steer = () => !sessionId() && props.origin?.kind === 'user' && props.mode === 'steer';
   return (
     <Show
       when={sessionId()}
       fallback={
-        <Show when={steer()}>
-          <span class="input-tag">补充 </span>
+        <Show
+          when={channel()}
+          fallback={
+            <Show when={steer()}>
+              <span class={`input-tag ${styles.tag}`} classList={{ [styles.inline]: props.inline }}>
+                补充{' '}
+              </span>
+            </Show>
+          }
+        >
+          {(origin) => (
+            <span
+              class={`input-tag input-channel ${styles.tag} ${styles.channel}`}
+              classList={{ [styles.inline]: props.inline }}
+              title={`频道 ${origin().channel_id}`}
+            >
+              外部 · {origin().sender}{' '}
+            </span>
+          )}
         </Show>
       }
     >
       {(id) => (
         <>
-          <SourceLink sessionId={id()} fallback={sourceFallback(props.origin)} />{' '}
+          <SourceLink sessionId={id()} fallback={sourceFallback(props.origin)} inline={props.inline} />{' '}
         </>
       )}
     </Show>
   );
 }
-export function SourceLink(props: { sessionId: string; fallback: string }) {
+export function SourceLink(props: { sessionId: string; fallback: string; inline?: boolean }) {
   const navigate = useNavigate();
   const name = () => {
     agents.version();
@@ -94,7 +114,8 @@ export function SourceLink(props: { sessionId: string; fallback: string }) {
   const href = () => sessionPath(props.sessionId);
   return (
     <a
-      class="input-tag input-source"
+      class={`input-tag input-source ${styles.tag} ${styles.source}`}
+      classList={{ [styles.inline]: props.inline }}
       href={href()}
       onClick={(event) => {
         if (
@@ -120,7 +141,7 @@ export function UserMessageBody(props: {
   parts: readonly Part[];
 }) {
   return (
-    <ScrollArea class="input-body" tabIndex={0} aria-label="输入消息">
+    <ScrollArea class="input-body" data-image-gallery tabIndex={0} aria-label="输入消息">
       <For each={props.parts}>
         {(part, index) => (
           <InputPart
@@ -134,11 +155,24 @@ export function UserMessageBody(props: {
 }
 export function InputPart(props: { part: Part; lead?: JSX.Element }) {
   if (props.part.body.kind === 'image') {
+    const preview = createImagePreview();
     const body = () => props.part.body as Extract<PartBody, { kind: 'image' }>;
     return (
       <>
         {props.lead}
-        <img alt={body().alt ?? '输入图片'} loading="lazy" src={body().url} />
+        <img
+          class={preview.class}
+          onClick={preview.onClick}
+          onKeyDown={preview.onKeyDown}
+          alt={body().alt ?? '输入图片'}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          src={body().url}
+          data-image-preview
+          tabIndex={0}
+          role="button"
+          aria-label={`预览图片：${body().alt ?? '输入图片'}`}
+        />
       </>
     );
   }

@@ -8,6 +8,7 @@ export function CheckField(props: {
   children?: JSX.Element;
   checked: boolean;
   disabled?: boolean;
+  /** Root layout hook for width, flex and placement; control appearance is owned here. */
   class?: string;
   onChange: (checked: boolean) => void;
 }) {

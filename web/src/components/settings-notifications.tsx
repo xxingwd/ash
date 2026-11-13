@@ -1,5 +1,5 @@
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { createSignal, onCleanup, onMount } from 'solid-js';
+import { createSignal, onMount } from 'solid-js';
 import {
   enableNotifications,
   notificationPermission,
@@ -8,12 +8,11 @@ import {
   refreshNotificationPermission,
 } from '../notifications';
 import { setNotice } from '../overlays';
+import styles from './settings-notifications.module.css';
 
 export function NotificationsSettings() {
   const [busy, setBusy] = createSignal(false);
   onMount(refreshNotificationPermission);
-  window.addEventListener('focus', refreshNotificationPermission);
-  onCleanup(() => window.removeEventListener('focus', refreshNotificationPermission));
   const description = () =>
     !notificationsSupported
       ? '当前环境不支持系统通知，请使用支持通知的浏览器并通过 HTTPS 或 localhost 访问。'
@@ -31,8 +30,8 @@ export function NotificationsSettings() {
     }
   }
   return (
-    <>
-      <p class="settings-description">{description()}</p>
+    <div class={styles.root}>
+      <p class={styles.description}>{description()}</p>
       <ToggleButton
         class="secondary-button"
         pressed={notificationsEnabled()}
@@ -44,7 +43,7 @@ export function NotificationsSettings() {
       >
         {notificationsEnabled() ? '关闭任务通知' : '开启任务通知'}
       </ToggleButton>
-      <p class="settings-description">需要保持页面打开；关闭页面后不会发送离线推送。</p>
-    </>
+      <p class={styles.description}>需要保持页面打开；关闭页面后不会发送离线推送。</p>
+    </div>
   );
 }

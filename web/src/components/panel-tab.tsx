@@ -4,12 +4,14 @@ import { Icon } from './icon';
 import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 
 export function PanelTab(props: {
+  ref?: (root: HTMLDivElement) => void;
   value: string;
   title: string;
   description?: string;
   icon?: JSX.Element;
   selected: boolean;
   close?: () => void;
+  closeLabel?: string;
 }) {
   let root!: HTMLDivElement,
     frame = 0;
@@ -30,7 +32,10 @@ export function PanelTab(props: {
   onCleanup(() => cancelAnimationFrame(frame));
   return (
     <div
-      ref={root}
+      ref={(node) => {
+        root = node;
+        props.ref?.(node);
+      }}
       class="workspace-tab-item"
       data-closable={props.close ? '' : undefined}
       data-tab-value={props.value}
@@ -54,9 +59,9 @@ export function PanelTab(props: {
       </Tabs.Trigger>
       <Show when={props.close}>
         <IconButton
-          class="tab-close"
-          aria-label={`关闭 ${props.title}`}
-          tooltip={`关闭 ${props.title}`}
+          variant="tab"
+          aria-label={props.closeLabel ?? `关闭 ${props.title}`}
+          tooltip={props.closeLabel ?? `关闭 ${props.title}`}
           onClick={props.close}
         >
           <Icon name="close" />

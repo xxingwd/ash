@@ -227,8 +227,9 @@ try {
       const settings = page.locator('#settings-dialog');
       await settings.waitFor();
       const settingsBox = await settings.boundingBox();
-      assert.ok(Math.abs(settingsBox.y - full.y) < 1, 'Settings shares the dialog top anchor');
-      assert.ok(settingsBox.y + settingsBox.height <= height, 'Settings fits below the shared top anchor');
+      if (width <= 700) assert.equal(settingsBox.y, 0, 'Phone settings fill the viewport from the top');
+      else assert.ok(Math.abs(settingsBox.y - full.y) < 1, 'Larger settings share the dialog top anchor');
+      assert.ok(settingsBox.y + settingsBox.height <= height, 'Settings fit the available viewport');
       await page.locator('#close-settings').click();
       await settings.waitFor({ state: 'hidden' });
       await open();

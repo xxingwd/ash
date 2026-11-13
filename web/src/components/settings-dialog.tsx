@@ -29,8 +29,18 @@ const sections = [
   { id: 'appearance', label: '外观', icon: 'appearance' },
   { id: 'notifications', label: '通知', icon: 'bell' },
   { id: 'shortcuts', label: '快捷键', icon: 'keyboard' },
-  { id: 'models', label: '模型管理', icon: 'models' },
-  { id: 'extensions', label: '扩展', icon: 'extensions' },
+  {
+    id: 'models',
+    label: '模型管理',
+    icon: 'models',
+    description: '按供应商管理连接与模型，修改后保存生效。',
+  },
+  {
+    id: 'extensions',
+    label: '扩展',
+    icon: 'extensions',
+    description: '管理 MCP 服务与技能，配置修改后保存；安装技能会立即生效。',
+  },
   {
     id: 'archived',
     label: '归档会话',
@@ -40,7 +50,8 @@ const sections = [
 ] as const;
 
 export function SettingsDialog() {
-  const mobile = createMediaQuery('(max-width: 600px)');
+  const mobile = createMediaQuery('(max-width: 700px)');
+  const [footer, setFooter] = createSignal<HTMLElement>();
   let panels: HTMLDivElement | undefined;
   let returnFocus: HTMLElement | null = null;
   createEffect(() => {
@@ -101,39 +112,42 @@ export function SettingsDialog() {
                 )}
               </For>
             </Tabs.List>
-            <ScrollArea ref={panels} class="settings-panels" tabIndex={0} aria-label="设置内容">
-              <For each={sections}>
-                {(section) => (
-                  <Tabs.Content
-                    value={section.id}
-                    class="settings-panel"
-                    hidden={settingsTab() !== section.id}
-                    forceMount
-                  >
-                    <h3>{section.label}</h3>
-                    {'description' in section && <p class="settings-description">{section.description}</p>}
-                    <Show when={section.id === 'appearance'}>
-                      <AppearanceSettings />
-                    </Show>
-                    <Show when={section.id === 'notifications'}>
-                      <NotificationsSettings />
-                    </Show>
-                    <Show when={section.id === 'shortcuts'}>
-                      <ShortcutsList />
-                    </Show>
-                    <Show when={section.id === 'models'}>
-                      <ModelsSettings />
-                    </Show>
-                    <Show when={section.id === 'archived'}>
-                      <ArchivedSessionsSettings />
-                    </Show>
-                    <Show when={section.id === 'extensions'}>
-                      <ExtensionsSettings />
-                    </Show>
-                  </Tabs.Content>
-                )}
-              </For>
-            </ScrollArea>
+            <div class="settings-body">
+              <ScrollArea ref={panels} class="settings-panels" tabIndex={0} aria-label="设置内容">
+                <For each={sections}>
+                  {(section) => (
+                    <Tabs.Content
+                      value={section.id}
+                      class="settings-panel"
+                      hidden={settingsTab() !== section.id}
+                      forceMount
+                    >
+                      <h3>{section.label}</h3>
+                      {'description' in section && <p class="settings-description">{section.description}</p>}
+                      <Show when={section.id === 'appearance'}>
+                        <AppearanceSettings />
+                      </Show>
+                      <Show when={section.id === 'notifications'}>
+                        <NotificationsSettings />
+                      </Show>
+                      <Show when={section.id === 'shortcuts'}>
+                        <ShortcutsList />
+                      </Show>
+                      <Show when={section.id === 'models'}>
+                        <ModelsSettings />
+                      </Show>
+                      <Show when={section.id === 'archived'}>
+                        <ArchivedSessionsSettings />
+                      </Show>
+                      <Show when={section.id === 'extensions'}>
+                        <ExtensionsSettings footerMount={footer()} />
+                      </Show>
+                    </Tabs.Content>
+                  )}
+                </For>
+              </ScrollArea>
+              <div class="settings-footer" hidden={settingsTab() !== 'extensions'} ref={setFooter} />
+            </div>
           </Tabs>
         </Dialog.Content>
       </Dialog.Portal>
@@ -230,7 +244,7 @@ function FontSelect(props: { group: (typeof fontGroups)[number] }) {
                   </Button>
                 )}
               </For>
-              <Combobox.Input class="font-search" />
+              <Combobox.Input class="text-input font-search" />
             </div>
             <Tooltip
               portalMount={() => document.getElementById('settings-dialog') ?? undefined}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { createServer } from 'vite';
+import { createServer } from 'vite-plus';
 
 const entry = '\0virtual:select-test';
 const server = await createServer({
@@ -19,9 +19,17 @@ const server = await createServer({
       import { SelectField } from '/src/components/select-field.tsx';
       import '/src/styles.css';
       const [value, setValue] = createSignal('0');
+      const [options, setOptions] = createSignal(Array.from({ length: 35 }, (_, i) => ({ value: String(i), label: '项目 ' + i })));
+      window.selectChanges = 0;
+      window.selectOpenChanges = [];
+      window.updateSelectOptions = () => setOptions((current) => [
+        ...current.filter((option) => option.value !== '35').map((option) => ({ ...option, label: option.value === '10' ? '更新项目 10' : option.label })),
+        { value: '35', label: '新增项目 35' },
+      ]);
       render(() => createComponent(SelectField, {
-        label: '项目筛选', options: Array.from({ length: 35 }, (_, i) => ({ value: String(i), label: '项目 ' + i })),
-        get value() { return value(); }, onChange: setValue,
+        label: '项目筛选', get options() { return options(); },
+        get value() { return value(); }, onChange: (next) => { window.selectChanges++; setValue(next); },
+        onOpenChange: (open) => window.selectOpenChanges.push(open),
       }), document.getElementById('fixture'));
     `
           : undefined,
@@ -29,7 +37,7 @@ const server = await createServer({
         server.middlewares.use('/__select-test', (_request, response) => {
           response.setHeader('Content-Type', 'text/html');
           response.end(
-            '<!doctype html><html><body><div id="fixture" style="width:220px;margin:20px"></div><script type="module" src="/@id/__x00__virtual:select-test"></script></body></html>',
+            '<!doctype html><html><body><div id="fixture" style="width:220px;margin:20px"></div><button id="outside">外部操作</button><script type="module" src="/@id/__x00__virtual:select-test"></script></body></html>',
           );
         });
       },
@@ -95,13 +103,70 @@ try {
         0,
         'Hiding the overlay keeps the same content width',
       );
+      const selectedValue = await trigger.elementHandle();
+      const listNode = await list.elementHandle();
+      await page.evaluate(
+        () =>
+          new Promise((resolve) =>
+            queueMicrotask(() => {
+              window.updateSelectOptions();
+              resolve();
+            }),
+          ),
+      );
+      await page.getByRole('option', { name: '新增项目 35', exact: true }).waitFor();
+      assert.equal(
+        await trigger.getAttribute('data-expanded'),
+        '',
+        'Async catalog changes keep the menu open',
+      );
+      assert.equal(
+        await selectedValue.evaluate((node) => node.isConnected && node.textContent.trim() === '项目 0'),
+        true,
+        'Catalog updates retain the selected value and its trigger node',
+      );
+      assert.equal(
+        await listNode.evaluate((node) => node.isConnected && node.contains(document.activeElement)),
+        true,
+        'Async catalog changes preserve the focused listbox',
+      );
+      assert.equal(await page.getByRole('option', { name: '更新项目 10', exact: true }).count(), 1);
+      assert.equal(
+        await page.evaluate(() => window.selectChanges),
+        0,
+        'Refreshing options is not a user selection',
+      );
+      assert.deepEqual(await page.evaluate(() => window.selectOpenChanges), [true]);
       await page.keyboard.press('End');
       await page.keyboard.press('Enter');
       await list.waitFor({ state: 'hidden' });
-      assert.equal(await trigger.innerText(), '项目 34', 'Keyboard selection still reaches the final option');
+      assert.equal(
+        await trigger.innerText(),
+        '新增项目 35',
+        'Keyboard selection reaches the asynchronously added final option',
+      );
+      await page.waitForFunction(() => document.activeElement === document.querySelector('.select-trigger'));
       assert.ok(
         await trigger.evaluate((node) => node === document.activeElement),
         'Selection restores trigger focus',
+      );
+      await trigger.click();
+      await list.waitFor();
+      await page.keyboard.press('Escape');
+      await list.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement === document.querySelector('.select-trigger'));
+      await page.keyboard.press('Tab');
+      const outside = page.locator('#outside');
+      assert.equal(
+        await outside.evaluate((node) => node === document.activeElement),
+        true,
+        'Escape then Tab leaves the select normally',
+      );
+      await page.evaluate(() => window.updateSelectOptions());
+      assert.equal(
+        await outside.evaluate((node) => node === document.activeElement),
+        true,
+        'Closed-menu catalog refresh never steals another control focus',
       );
       assert.deepEqual(errors, []);
       await page.close();

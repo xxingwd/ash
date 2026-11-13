@@ -1,0 +1,4 @@
+/* A failed member keeps the group's neutral header; only its own file is marked. */
+.file.failed {
+  color: var(--danger);
+}

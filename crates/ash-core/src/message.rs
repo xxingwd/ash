@@ -161,7 +161,10 @@ pub enum PartBody {
     Context {
         update: crate::ContextRecord,
     },
-    ResponseEnd,
+    ResponseEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<crate::BudgetCheckpoint>,
+    },
     ContinuationReset,
     Text {
         text: String,
@@ -191,7 +194,7 @@ impl PartBody {
     pub fn is_internal(&self) -> bool {
         matches!(
             self,
-            Self::ContextBaseline { .. } | Self::ResponseEnd | Self::ContinuationReset
+            Self::ContextBaseline { .. } | Self::ResponseEnd { .. } | Self::ContinuationReset
         )
     }
 }
@@ -257,7 +260,12 @@ impl Part {
                 .map(crate::ContextRecord::byte_len)
                 .fold(system.len(), usize::saturating_add),
             PartBody::Context { update } => update.byte_len(),
-            PartBody::ResponseEnd | PartBody::ContinuationReset => 0,
+            PartBody::ResponseEnd { budget } => budget.as_ref().map_or(0, |checkpoint| {
+                let mut count = crate::ByteCount(0);
+                let _ = serde_json::to_writer(&mut count, checkpoint);
+                count.0
+            }),
+            PartBody::ContinuationReset => 0,
             PartBody::Received { input_ids } => input_ids.len() * std::mem::size_of::<MessageId>(),
             PartBody::Text { text } | PartBody::Reasoning { text, .. } => text.len(),
             PartBody::Summary { progress } => match progress {
@@ -386,7 +394,7 @@ impl Part {
     pub fn model_items(&self, route: &str, protocol: &str, model: &str) -> Vec<Item> {
         let mut items = match &self.body {
             PartBody::Context { update } => vec![Item::Context(update.clone())],
-            PartBody::ResponseEnd => vec![Item::ResponseEnd],
+            PartBody::ResponseEnd { .. } => vec![Item::ResponseEnd],
             PartBody::ContinuationReset => vec![Item::ContinuationReset],
             PartBody::Text { text } => vec![Item::Text(text.clone())],
             PartBody::Reasoning {
@@ -512,6 +520,15 @@ impl Message {
     pub fn model_input(&self) -> Input {
         let input = self.input_content();
         match self.origin() {
+            Some(origin @ crate::InputOrigin::Channel { .. }) => Input {
+                content: std::iter::once(Content::Text(format!(
+                    "<request request_id=\"{}\">",
+                    self.id
+                )))
+                .chain(origin.model_content(input.content))
+                .chain(std::iter::once(Content::Text("</request>".into())))
+                .collect(),
+            },
             Some(origin) => Input {
                 content: origin.model_content(input.content),
             },
@@ -720,11 +737,15 @@ impl Message {
                 origin,
             } => {
                 order.0 > 0
-                    && (!matches!(
-                        origin,
-                        crate::InputOrigin::AgentFinished { .. }
-                            | crate::InputOrigin::RequestCancelled { .. }
-                    ) || *mode == crate::InputMode::Inject)
+                    && match origin {
+                        crate::InputOrigin::AgentFinished { .. } => {
+                            matches!(mode, crate::InputMode::Inject | crate::InputMode::Followup)
+                        }
+                        crate::InputOrigin::RequestCancelled { .. } => {
+                            *mode == crate::InputMode::Inject
+                        }
+                        _ => true,
+                    }
                     && (matches!(delivery, Delivery::Claimed { .. }) || self.parent_id.is_none())
                     && self.parts.iter().all(|part| {
                         matches!(part.body, PartBody::Text { .. } | PartBody::Image { .. })
@@ -835,7 +856,10 @@ mod tests {
 
     #[test]
     fn response_boundaries_and_continuation_resets_are_durable_model_items() {
-        let markers = [PartBody::ResponseEnd, PartBody::ContinuationReset];
+        let markers = [
+            PartBody::ResponseEnd { budget: None },
+            PartBody::ContinuationReset,
+        ];
         insta::assert_json_snapshot!(markers, @r#"
         [
           {
@@ -887,6 +911,45 @@ mod tests {
             );
         }
         assert_eq!(queued().input_mode(), Some(crate::InputMode::Followup));
+    }
+
+    #[test]
+    fn completion_reports_allow_independent_followups_but_not_steering() {
+        for (mode, valid) in [
+            (crate::InputMode::Inject, true),
+            (crate::InputMode::Followup, true),
+            (crate::InputMode::Steer, false),
+        ] {
+            let mut message = queued();
+            if let MessageState::Input {
+                mode: current,
+                origin,
+                ..
+            } = &mut message.state
+            {
+                *current = mode;
+                *origin = crate::InputOrigin::AgentFinished {
+                    execution: running().reference(None),
+                    result: MessageResult::Stopped(crate::StopReason::EndTurn),
+                };
+            }
+            assert_eq!(message.validate().is_ok(), valid, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn cancellation_notices_remain_non_waking_injections() {
+        let mut message = queued();
+        if let MessageState::Input { origin, .. } = &mut message.state {
+            *origin = crate::InputOrigin::RequestCancelled {
+                request: running().reference(None),
+            };
+        }
+        assert!(message.validate().is_err());
+        if let MessageState::Input { mode, .. } = &mut message.state {
+            *mode = crate::InputMode::Inject;
+        }
+        assert!(message.validate().is_ok());
     }
 
     #[test]
@@ -1097,6 +1160,32 @@ mod tests {
         assert_eq!(old_branch.head_message_id, Some(shared.id));
         assert_eq!(fork.head_message_id, Some(assistant.id));
         assert_eq!(shared.branch_id, old_branch.id);
+    }
+
+    #[test]
+    fn channel_input_projects_trusted_identity_and_a_stable_reply_reference() {
+        let mut message = queued();
+        if let MessageState::Input { origin, .. } = &mut message.state {
+            *origin = crate::InputOrigin::Channel {
+                channel_id: "channel\"<&".into(),
+                sender: "sender\"<&".into(),
+            };
+        }
+        let input = message.model_input();
+        assert_eq!(
+            input.content.first(),
+            Some(&Content::Text(format!(
+                "<request request_id=\"{}\">",
+                message.id
+            )))
+        );
+        assert_eq!(input.content[1],Content::Text("<channel_message channel=\"channel&quot;&lt;&amp;\" sender=\"sender&quot;&lt;&amp;\">".into()));
+        assert_eq!(
+            input.content.last(),
+            Some(&Content::Text("</request>".into()))
+        );
+        assert!(message.source().is_none());
+        assert!(message.withdraw("later".into()).is_err());
     }
 
     #[test]

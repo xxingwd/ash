@@ -192,7 +192,7 @@ try {
   await page.clock.runFor(1000);
   await timer.getByText('12s', { exact: true }).waitFor();
   assert.ok(await statusNode.evaluate((node) => node.isConnected), 'Timer ticks keep the status node');
-  assert.equal(await phase.evaluate((node) => getComputedStyle(node).animationName), 'text-shimmer');
+  assert.match(await phase.evaluate((node) => getComputedStyle(node).animationName), /text-shimmer/);
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await phase.evaluate((node) => getComputedStyle(node).animationName), 'none');
   await page.emulateMedia({ reducedMotion: 'no-preference', forcedColors: 'active' });

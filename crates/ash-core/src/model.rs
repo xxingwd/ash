@@ -4,7 +4,9 @@ use derive_more::{Display, From, Into};
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelContext, ProtocolError, SessionId, StopReason, ToolCallId, ToolDefinition};
+use crate::{
+    ModelContext, ProtocolError, RequestEstimate, SessionId, StopReason, ToolCallId, ToolDefinition,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, From, Into, Display)]
 pub struct ModelId(String);
@@ -59,7 +61,8 @@ impl ModelRequest {
 /// A translated request that can start a fresh stream for each retry.
 /// The implementation owns any wire payload; core never interprets it.
 pub struct PreparedModelRequest<'a> {
-    estimated_tokens: Option<usize>,
+    estimate: Option<RequestEstimate>,
+    budget_key: Option<String>,
     start: Box<dyn Fn() -> Result<ModelStream, ProtocolError> + Send + 'a>,
 }
 
@@ -69,14 +72,49 @@ impl<'a> PreparedModelRequest<'a> {
         start: impl Fn() -> Result<ModelStream, ProtocolError> + Send + 'a,
     ) -> Self {
         Self {
-            estimated_tokens,
+            estimate: estimated_tokens.map(|input_tokens| RequestEstimate {
+                input_tokens,
+                output_reserve: None,
+                payload_bytes: None,
+                version: crate::REQUEST_ESTIMATE_VERSION,
+            }),
+            budget_key: None,
             start: Box::new(start),
         }
     }
 
+    pub fn with_estimate(
+        estimate: RequestEstimate,
+        start: impl Fn() -> Result<ModelStream, ProtocolError> + Send + 'a,
+    ) -> Self {
+        Self {
+            estimate: Some(estimate),
+            budget_key: None,
+            start: Box::new(start),
+        }
+    }
+
+    /// Adapter/configuration identity, excluding the conversation itself.
+    pub fn with_budget_key(mut self, key: String) -> Self {
+        self.budget_key = Some(key);
+        self
+    }
+
+    pub fn budget_key(&self) -> Option<&str> {
+        self.budget_key.as_deref()
+    }
+
+    #[must_use]
+    pub const fn estimate(&self) -> Option<RequestEstimate> {
+        self.estimate
+    }
+
     #[must_use]
     pub const fn estimated_tokens(&self) -> Option<usize> {
-        self.estimated_tokens
+        match self.estimate {
+            Some(estimate) => Some(estimate.input_tokens),
+            None => None,
+        }
     }
 
     pub fn stream(&self) -> Result<ModelStream, ProtocolError> {
@@ -97,11 +135,42 @@ pub enum ModelEvent {
         /// Raw JSON, parsed at the tool execution boundary.
         arguments: String,
     },
-    Usage {
-        input_tokens: u64,
-        output_tokens: u64,
-    },
+    Usage(ModelUsage),
     Stop(StopReason),
+}
+
+/// Cumulative provider statistics for one actual model attempt.
+/// `None` means unreported, not zero. Cache/reasoning details are subsets of
+/// the input/output totals, never additional window occupancy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    /// The provider has reported final statistics, not a mid-stream snapshot.
+    pub complete: bool,
+}
+
+impl ModelUsage {
+    /// Merge a normalized cumulative snapshot, retaining fields not reported by it.
+    pub fn merge(&mut self, snapshot: Self) {
+        self.input_tokens = snapshot.input_tokens.or(self.input_tokens);
+        self.output_tokens = snapshot.output_tokens.or(self.output_tokens);
+        self.cache_read_tokens = snapshot.cache_read_tokens.or(self.cache_read_tokens);
+        self.cache_creation_tokens = snapshot
+            .cache_creation_tokens
+            .or(self.cache_creation_tokens);
+        self.reasoning_tokens = snapshot.reasoning_tokens.or(self.reasoning_tokens);
+        self.complete |= snapshot.complete;
+    }
+
+    #[must_use]
+    pub fn is_calibratable(&self) -> bool {
+        self.complete && self.input_tokens.is_some() && self.output_tokens.is_some()
+    }
 }
 
 pub type ModelStream =
@@ -109,10 +178,22 @@ pub type ModelStream =
 
 /// Provider-neutral streaming model interface used by the agent runtime.
 pub trait ModelClient: Send + Sync {
+    /// Configured route output cap for requests without a per-request override.
+    /// `None` means the client/provider default is unknown.
+    fn output_reserve(&self) -> Option<u32> {
+        None
+    }
+
     /// Translate once before budget checks, retaining the payload for retries.
-    /// Clients without a wire payload use the runtime's fallback token estimate.
+    /// Clients without a wire payload use the shared conservative estimate.
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
-        Ok(PreparedModelRequest::new(None, move || {
+        let estimate = RequestEstimate {
+            input_tokens: crate::estimate_request_tokens(request.view()),
+            output_reserve: request.max_tokens.or_else(|| self.output_reserve()),
+            payload_bytes: None,
+            version: crate::REQUEST_ESTIMATE_VERSION,
+        };
+        Ok(PreparedModelRequest::with_estimate(estimate, move || {
             self.stream(request.clone())
         }))
     }
@@ -124,4 +205,68 @@ pub trait ModelClient: Send + Sync {
     /// Returns [`ProtocolError`] when the request cannot be started (invalid
     /// request shape, transport failure, or provider rejection).
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_snapshots_replace_reported_fields_without_inventing_missing_values() {
+        let mut usage = ModelUsage::default();
+        usage.merge(ModelUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(8),
+            ..ModelUsage::default()
+        });
+        usage.merge(ModelUsage {
+            output_tokens: Some(0),
+            complete: true,
+            ..ModelUsage::default()
+        });
+        assert_eq!(
+            usage,
+            ModelUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(0),
+                complete: true,
+                ..ModelUsage::default()
+            }
+        );
+        assert!(usage.is_calibratable());
+    }
+
+    #[test]
+    fn partial_usage_and_unknown_output_cannot_calibrate() {
+        assert!(!ModelUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(0),
+            ..ModelUsage::default()
+        }
+        .is_calibratable());
+        assert!(!ModelUsage {
+            input_tokens: Some(10),
+            complete: true,
+            ..ModelUsage::default()
+        }
+        .is_calibratable());
+    }
+
+    #[test]
+    fn non_http_output_reserve_is_unknown_by_default() {
+        struct Client;
+        impl ModelClient for Client {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+        assert_eq!(Client.output_reserve(), None);
+    }
+
+    #[test]
+    fn legacy_prepared_requests_keep_unknown_estimates_unknown() {
+        let prepared = PreparedModelRequest::new(None, || Ok(Box::pin(futures::stream::empty())));
+        assert_eq!(prepared.estimate(), None);
+        assert_eq!(prepared.estimated_tokens(), None);
+    }
 }

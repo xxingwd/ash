@@ -18,9 +18,11 @@ import {
   closeTerminal,
   hideTerminal,
   terminalFocus,
+  terminalExited,
+  terminalCreating,
 } from '../terminal-state';
 
-export function TerminalDock(props: { directory: string }) {
+export function TerminalDock() {
   let dock!: HTMLElement;
   let drag: { y: number; height: number; pointer: number } | undefined;
   const available = () => dock?.parentElement?.clientHeight ?? innerHeight;
@@ -101,7 +103,8 @@ export function TerminalDock(props: { directory: string }) {
                   value={tab.id}
                   title={tab.title}
                   selected={activeTerminal() === tab.id}
-                  close={() => closeTerminal(tab.id)}
+                  closeLabel={`结束 ${tab.title}`}
+                  close={() => void closeTerminal(tab.id)}
                 />
               )}
             </For>
@@ -109,6 +112,8 @@ export function TerminalDock(props: { directory: string }) {
           <IconButton
             class="icon-button"
             aria-label="新建终端"
+            disabled={terminalCreating()}
+            aria-busy={terminalCreating()}
             tooltip={`新建终端（${shortcutLabel('newTerminal')}）`}
             onClick={newTerminal}
           >
@@ -120,7 +125,7 @@ export function TerminalDock(props: { directory: string }) {
             tooltip={`隐藏终端面板（${shortcutLabel('toggleTerminal')}）`}
             onClick={hideTerminal}
           >
-            <Icon name="close" />
+            <Icon name="hideTerminal" />
           </IconButton>
         </div>
         <For each={terminalTabs()}>
@@ -132,9 +137,10 @@ export function TerminalDock(props: { directory: string }) {
               hidden={activeTerminal() !== tab.id}
             >
               <TerminalPanel
-                directory={props.directory}
+                projectId={tab.project_id}
+                terminalId={tab.id}
                 autoStart
-                onExit={() => closeTerminal(tab.id)}
+                onExit={terminalExited}
                 focusRequest={terminalOpen() && activeTerminal() === tab.id ? terminalFocus() : 0}
               />
             </Tabs.Content>

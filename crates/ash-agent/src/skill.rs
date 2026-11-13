@@ -233,7 +233,7 @@ impl Skill {
             ],
             tools: Some(ToolContribution {
                 tools,
-                policy: ToolPolicy::Always,
+                policy: ToolPolicy::Skill,
             }),
         })
     }
@@ -426,7 +426,7 @@ mod tests {
             ContextUpdate::Section { source, key, text: Some(text) }
                 if source == "skills" && key == "guidance" && text == SKILL_INSTRUCTIONS.trim()
         )));
-        assert_eq!(output.tools.unwrap().policy, ToolPolicy::Always);
+        assert_eq!(output.tools.unwrap().policy, ToolPolicy::Skill);
     }
 
     #[test]

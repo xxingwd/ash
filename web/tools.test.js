@@ -134,15 +134,24 @@ try {
       const read = page.locator('.tool-card[data-tool="read"]');
       assert.equal(await read.count(), 1, 'Adjacent reads share a card');
       assert.match(await read.locator('.tool-hint').first().textContent(), /a.txt:10–12/);
-      await read.locator('a.tool-file').click();
-      await page.locator('.source-view:visible [data-content]').first().waitFor();
-      if (width <= 1050) await page.getByRole('button', { name: '关闭状态侧栏', exact: true }).click();
-      assert.equal(reads().length, 0, 'Opening the current file does not request historical output');
-      await read.locator('button.tool-name').click();
-      await read.getByText('Historical read output', { exact: true }).waitFor({ state: 'attached' });
-      await read.getByText('File does not exist', { exact: true }).waitFor({ state: 'attached' });
+      await read.locator('button.tool-file').first().click();
+      await read
+        .locator('.tool-result[data-call="read"] .tool-output')
+        .getByText('Historical read output', { exact: true })
+        .waitFor({ state: 'attached' });
+      assert.equal(
+        await page.locator('.source-view:visible').count(),
+        0,
+        'A Read filename opens its call detail, not the workspace file',
+      );
       assert.ok(reads().some((c) => c.method === 'session/toolInput'));
       assert.ok(reads().some((c) => c.method === 'session/toolResult'));
+      await read.locator('button.tool-file').nth(1).click();
+      await read
+        .locator('.tool-result[data-call="failed-read"] .tool-error')
+        .getByText('File does not exist', { exact: true })
+        .waitFor({ state: 'attached' });
+      assert.equal(await read.locator('.tool-result').count(), 1, 'Only the chosen call is displayed');
       const count = reads().length;
       const toggle = read.getByRole('button', { name: 'Read，1 次工具调用失败', exact: true });
       await toggle.focus();
@@ -150,7 +159,10 @@ try {
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
       await page.keyboard.press('Enter');
       assert.ok(await toggle.evaluate((node) => node === document.activeElement));
-      await read.getByText('Historical read output', { exact: true }).waitFor({ state: 'attached' });
+      await read
+        .locator('.tool-result[data-call="failed-read"] .tool-error')
+        .getByText('File does not exist', { exact: true })
+        .waitFor({ state: 'attached' });
       assert.equal(reads().length, count, 'Reopening reuses input and result cache');
       await read.locator('button.tool-name').click();
 
@@ -239,7 +251,7 @@ try {
   await page.getByRole('button', { name: '更早的步骤', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.tool-card-header .tool-hint').length === 80);
   const group = page.locator('.tool-card[data-tool="read"]');
-  const first = await group.locator('a.tool-file').first().elementHandle();
+  const first = await group.locator('button.tool-file').first().elementHandle();
   await first.focus();
   fixture.message.parts.push(
     toolPart(
@@ -273,14 +285,11 @@ try {
     .waitFor({ state: 'attached' });
   await frames(page);
   let reads = fixture.sockets.calls.filter((c) => c.method === 'session/toolResult');
-  assert.ok(reads.length > 0 && reads.length < 80, `Only visible read rows load (${reads.length}/80)`);
+  assert.equal(reads.length, 1, 'Only the chosen read call loads its result');
   const bottom = group.getByRole('group', { name: 'missing.txt', exact: true });
-  await bottom.scrollIntoViewIfNeeded();
+  await group.locator('button.tool-file').last().click();
   await bottom.getByText('Late read failed', { exact: true }).waitFor({ state: 'attached' });
-  assert.ok(
-    await group.locator('.tool-result').first().getByText('output read-0', { exact: true }).count(),
-    'Scrolling does not discard loaded rows or shrink their height',
-  );
+  assert.equal(await group.locator('.tool-result').count(), 1, 'Switching files displays one call');
   await page.close();
   console.log(
     'Unified tool preview, input/result demand, resources, copies, grouping and layout passed (1440/375/320/812, light/dark)',

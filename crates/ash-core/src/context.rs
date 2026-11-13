@@ -513,8 +513,13 @@ pub struct ToolContribution {
 /// Capability-selection policy, independent of execution scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolPolicy {
+    /// Follow the Profile's tool-name selection.
     Selected,
+    /// Follow strict tool-name selection, but always enable for legacy Profiles.
     Always,
+    /// Follow the Profile's skill selection; legacy Profiles always enable the loader.
+    Skill,
+    /// Follow the Profile's MCP server selection; legacy Profiles select tool names.
     Mcp,
 }
 

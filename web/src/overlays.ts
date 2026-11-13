@@ -14,6 +14,7 @@ export type SettingsTab = 'appearance' | 'notifications' | 'shortcuts' | 'models
 export const [settingsOpen, setSettingsOpen] = createSignal(false);
 export const [settingsTab, setSettingsTab] = createSignal<SettingsTab>('appearance');
 export const [commandPaletteOpen, setCommandPaletteOpen] = createSignal(false);
+export const [imagePreviewOpen, setImagePreviewOpen] = createSignal(false);
 export function openSettings(tab: SettingsTab = 'appearance') {
   closeDrawer(false);
   setSettingsTab(tab);
@@ -28,6 +29,7 @@ export function modalOpen() {
     projectDialogOpen() ||
     settingsOpen() ||
     commandPaletteOpen() ||
+    imagePreviewOpen() ||
     !!renameSessionTarget() ||
     !!deleteSessionTarget()
   );

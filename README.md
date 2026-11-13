@@ -9,6 +9,16 @@ Message 历史，Part 保存有序内容；Agent 只在消息执行时存在。�
 
 数据库仅支持新建库和同版本 schema，不自动迁移。数据边界见 [MIGRATING.md](MIGRATING.md)。
 
+## Bots 与消息通道
+
+Web 的 **Bots** 入口管理项目协调者、统一 Profile 和消息通道。Bot 复用同一 Agent 与
+Session/Runtime，异步委派直属子 Agent，按原请求显式回复；暂停和重启不会被报告自动解除。
+每个 Bot 最多一个渠道：Local 本地消息、飞书原生 HTTPS 回调、QQ 官方 WSS 或微信 iLink
+Bot 长轮询。多个渠道分别创建 Bot，不自动跨渠道转发或通知。
+平台账号需要自己的准入和凭证；密钥使用环境变量引用。使用、schema 21 显式迁移及
+信任边界见 [Bots 与消息通道](docs/bots.md)。已有 schema 20 数据需停机离线迁移；
+不会在服务启动时自动升级。
+
 ## 下载与发布
 
 [`main` Release](https://github.com/xxingwd/ash/releases/tag/main) 跟随 `main` 分支滚动更新。
@@ -72,6 +82,9 @@ providers:
 配置后覆盖供应商地址和协议默认路径，适用于自定义网关。请求格式与鉴权仍由 protocol 决定。
 地址仅接受不含用户名、密码和 fragment 的 HTTP(S) URL。API 密钥可使用完整的 {env:VARIABLE}
 引用；只要求实际选择的模型凭据有效。未知配置字段和无效参数明确报错。
+`options` 使用所选协议的原生字段，并优先于请求级输出上限偏好。`openai` 默认将请求级上限
+映射为 `max_completion_tokens`；仅支持旧字段的网关可显式配置 `options.max_tokens`，适配器
+不会额外注入竞争字段。不要同时配置两种上限；摘要同样按最终请求的实际输出预留检查预算。
 
 启动选择依次为 --model、数据库中的有效默认模型、排序后的第一个模型。配置在启动时加载，
 Web 保存模型配置后更新可用模型，后续执行使用新配置，活动 Message 保留原执行环境。模型选择只在会话无活动 Message 时修改，含装配和压缩阶段。
@@ -116,14 +129,16 @@ Session 内创建共享历史的 Branch，保留原分支后缀及其队列。�
 宿主重启把未完成 Message 记为 Interrupted，保留已确认 Part 和排队输入；不会重跑工具或自动
 启动队列。外部工具效果与 SQLite 不构成分布式事务，崩溃前已发生但尚未提交的效果可能存在。
 
-上下文使用最新摘要 + 未覆盖后缀，覆盖边界以 Message 身份表示。自动压缩保留当前交换，
-已完成历史进入摘要；摘要经过候选请求预算校验并确认后才替换内存前缀。模型调用前检查
-上下文预算，达到阈值时自动压缩；空闲时也可手动压缩。模型上下文压缩不删除持久历史。
+上下文使用最新摘要 + 未覆盖后缀，覆盖边界以 Message 身份及可选的已确认 Part 身份表示。
+自动压缩按约 16% 可用输入预算保留近期原文，并按完整交互／回复边界调整；超长执行可压缩
+已确认前缀，不无条件保留整个当前交换。完整候选通过预算与收益校验，且 Summary 与冻结
+上下文 baseline 原子确认后才替换内存投影。模型调用前检查预算，达到阈值时自动压缩；
+空闲时也可手动压缩。模型上下文压缩不删除持久历史。
 会话订阅先返回最近一页、队首页、活动消息与分支概览，历史和过程按需分页，工具参数及结果在
 展开时读取；基线与后续变化经同一观察流安装。客户端共享已加载事实，可淘汰无读者的缓存，
 需要时从服务端补读；草稿、折叠与阅读锚点按各自视图生命周期保留。
 模型上下文预算不限制用户能继续读取的历史。
-当前行为、参考实现和后续建议见 [消息摘要与上下文压缩策略](docs/compaction.md)。
+当前策略、数据流、限制与源码入口见 [消息摘要与上下文压缩](docs/compaction.md)。
 
 ## 项目规则、角色、Skills 与 MCP
 
@@ -135,20 +150,29 @@ Session 内创建共享历史的 Branch，保留原分支后缀及其队列。�
 Skills 从内置、~/.agents/skills、工作目录 .agents/skills 发现，同名后者覆盖前者。Skill 的
 SKILL.md 包含 name、description 和可选 tools；名称为不超过 64 字符的小写字母、数字及单连字符，
 并与所在目录同名。按需 skill({"name":"..."}) 加载，--skill 可指定启动技能，模型由 --model 或
-会话设置选择。每次执行重新装配环境，AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。
+会话、Bot 设置选择。每次执行重新装配环境，AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。
 发现、加载和安装见 [Skills](docs/skills.md)。
 Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和缓存属于资源边界。
 
 ## 协作
 
-根使用 agent({"message":"review the changes","profile":"review"}) 创建直属子，返回
-session_id；message({"session_id":"...","message":"..."}) 向父或直属子投递。
-wait_agent({"session_ids":["..."]}) 等所选已调度工作结束，在工具结果中接收未消费回复。
+根使用 `spawn_agent({"name":"变更审查","message":"review the changes","profile":"review"})`
+创建直属子，`name` 必填，返回 `agent_id`；
+`send_message({"agent_id":"...","message":"..."})` 向父或直属子投递。
+`wait_agent({"agent_ids":["..."]})` 等待输入或任一目标就绪，只返回原因和状态，不返回报告正文；
+子 Agent 的完成报告自动进入父级 inbox，无需通过 wait 消费。
 消息保留源 Session / Message / Part 和可选回复引用，可直接用于通信视图。
 
 多个 Session 不相互持有内存实体。等待不占模型/普通工具额度；消费与工具 Part 同事务确认，
 取消释放未确认预留。没有伪造的成功/失败消息；结果通过真实 Message 执行事实呈现。
 详细契约见 [COLLABORATION.md](COLLABORATION.md)。
+
+## 架构与迁移计划
+
+全部待办按职责模块统一维护在 [todo.md](todo.md)，执行顺序、产品功能、验收和已完成记录分别列出。
+
+当前架构见 [DESIGN.md](DESIGN.md)。通用 Agent SDK、可组合 Harness、Git 工作流与 Goal 的
+[目标架构规范](docs/agent-sdk-harness.md) 定义后续职责与契约；规划中的能力尚未全部实现。
 
 ## 开发检查
 
@@ -156,10 +180,9 @@ wait_agent({"session_ids":["..."]}) 等所选已调度工作结束，在工具�
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-npm --prefix web run format:check
-npm --prefix web run typecheck
-npm --prefix web test
-npm --prefix web run build
+npm --prefix web ci
+npm --prefix web run check
+python3 -m unittest scripts/test_frontend_build.py -v
 ```
 
 浏览器 fixture 和资源回归命令见 [web/README.md](web/README.md)。架构约束见

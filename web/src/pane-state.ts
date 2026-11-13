@@ -1,4 +1,5 @@
-import { agentStatuses } from './agent-status';
+import { boardStatus, type BoardFilters } from './board';
+export { boardStatus, boardStatuses, type BoardStatus, type BoardFilters } from './board';
 import { writePreference } from './preferences';
 import type { ThoughtReading } from './thought';
 import type { PaneId } from './pane-target';
@@ -74,22 +75,6 @@ export function paneDomId(paneId: PaneId, name: string) {
 export function messageDomId(paneId: PaneId, messageId: string) {
   return paneId === 'primary' ? `message-${messageId}` : `message-${paneId}-${messageId}`;
 }
-
-export const boardStatuses = {
-  all: '全部状态',
-  ...agentStatuses,
-} as const;
-export type BoardStatus = keyof typeof boardStatuses;
-
-export function boardStatus(value: unknown): BoardStatus {
-  return typeof value === 'string' && Object.hasOwn(boardStatuses, value) ? (value as BoardStatus) : 'all';
-}
-export type BoardFilters = {
-  projectId: string | null;
-  query: string;
-  status: BoardStatus;
-  showChildren: boolean;
-};
 
 let currentFilters: BoardFilters | undefined;
 

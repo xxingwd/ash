@@ -31,7 +31,7 @@ Give concrete instructions, expected inputs, steps, and the checks that establis
 
 Both `name` and `description` are required. Write a nonempty description within 1024 characters that explains when to use the skill. Only the name and description are disclosed before activation; keep the body focused on reusable instructions rather than a transcript of the current task. Skill instructions remain subordinate to direct user instructions.
 
-Ash supports an optional `tools` extension: a YAML list such as `tools: [read, bash]`. It adds registered tools to the session's existing tools; it does not restrict tools or create new implementations. Omit it when no additions are needed. Unknown tools fail activation. Choose models through the session settings or CLI `--model`.
+Ash supports an optional `tools` extension: a YAML list such as `tools: [read, bash]`. It requests registered tools for the current execution; it does not restrict tools or create new implementations. Profiles with `strict_tools: true` reject tools outside their selected capabilities, so a skill cannot expand that selection. Legacy profiles may add registered tools. Omit the field when no tools are needed. Unknown tools fail activation. Choose models through session or Bot settings, or CLI `--model`.
 
 Add `references/`, `scripts/`, or `assets/` only when the workflow needs them. Refer to resources relative to the skill's own directory. Loading a disk skill reports its base directory and at most 10 sampled resource paths; resource contents are read separately when needed. Avoid embedding secrets, machine-specific paths, or unnecessary copies of other documentation.
 
@@ -39,4 +39,4 @@ Add `references/`, `scripts/`, or `assets/` only when the workflow needs them. R
 
 Read the saved file back. Check the frontmatter delimiters, YAML types, name, description, and any referenced resources. Confirm the instructions address the requested workflow and that scripts behave as described when running them is appropriate to the task.
 
-Ash discovers skills once at CLI startup. Tell the user to restart Ash to discover a new or edited skill, then use its listed name with the `skill` tool or start with `--skill <name>` for explicit activation. Creating another session in the same CLI process does not refresh the skill catalog. Report the saved path and how to use it.
+Ash discovers skills at execution start and after an explicit skill reload or relevant settings change. Use the listed name with the `skill` tool to load it on demand, or start with `--skill <name>` for explicit activation. For an ongoing execution, reload skills to discover a new or edited file without restarting the host. Report the saved path and how to use it.

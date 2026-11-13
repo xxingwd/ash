@@ -1,7 +1,7 @@
 use crate::{dto, WebState};
 use ash_app::{App, Observed};
 use ash_core::ByteCount as Count;
-use ash_core::{AppError, AshError, BranchId, MessageId, ProjectId, SessionId};
+use ash_core::{AppError, AshError, BranchId, MessageId, ProjectId, SessionId, TerminalId};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -387,6 +387,7 @@ macro_rules! parameters {
 parameters! {
     Empty {}
     Initialize {protocol_version:u64}
+    TerminalParam {project_id:ProjectId,terminal_id:TerminalId}
     ProjectParam {project_id:ProjectId}
     ProjectCreate {directory:std::path::PathBuf,name:Option<String>}
     ProjectRename {project_id:ProjectId,name:Option<String>}
@@ -436,6 +437,32 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
     }
     let app = &c.app;
     match method {
+        "terminal/list" => {
+            let p: ProjectParam = parse(params)?;
+            value(
+                app.terminals(p.project_id)
+                    .await
+                    .map_err(business)?
+                    .into_iter()
+                    .map(dto::Terminal::from)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        "terminal/create" => {
+            let p: TerminalParam = parse(params)?;
+            value(dto::Terminal::from(
+                app.create_terminal(p.project_id, p.terminal_id)
+                    .await
+                    .map_err(business)?,
+            ))
+        }
+        "terminal/stop" => {
+            let p: TerminalParam = parse(params)?;
+            app.stop_terminal(p.project_id, p.terminal_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
+        }
         "project/list" => {
             let _: Empty = parse(params)?;
             value(

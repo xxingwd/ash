@@ -1,0 +1,77 @@
+.root {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--control-height);
+  min-height: var(--control-height);
+  cursor: pointer;
+}
+/* Switch geometry belongs to the control, independently of its row or touch target. */
+.track {
+  display: inline-flex;
+  align-items: center;
+  width: 32px;
+  height: 20px;
+  padding: 2px;
+  border: 1px solid var(--muted);
+  border-radius: 999px;
+  background: var(--surface);
+}
+.thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.control[data-checked] .track {
+  border-color: var(--text);
+  background: var(--text);
+}
+.thumb[data-checked] {
+  transform: translateX(12px);
+  background: var(--canvas);
+}
+.root:focus-within .track {
+  outline: 2px solid var(--muted);
+  outline-offset: 3px;
+}
+.control[data-disabled] {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .thumb {
+    transition: transform var(--motion-normal) var(--motion-ease-standard);
+  }
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .control {
+    min-width: var(--control-height-touch);
+    min-height: var(--control-height-touch);
+  }
+}
+@media (forced-colors: active) {
+  .track {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: Canvas;
+  }
+  .thumb {
+    background: ButtonText;
+  }
+  .control[data-checked] .track {
+    border-color: Highlight;
+    background: Highlight;
+  }
+  .thumb[data-checked] {
+    background: HighlightText;
+  }
+  .root:focus-within .track {
+    outline-color: Highlight;
+  }
+}

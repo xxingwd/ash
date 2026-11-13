@@ -33,6 +33,7 @@ pub(crate) struct Queued {
     pub _bytes: Option<OwnedSemaphorePermit>,
 }
 pub(crate) enum Command {
+    Bot(Box<crate::bots::BotCommand>),
     Projects {
         reply: Reply<Vec<Project>>,
     },
@@ -275,6 +276,7 @@ impl Command {
             }};
         }
         match self {
+            Self::Bot(command) => command.reject(),
             Self::Projects { reply } => {
                 reject!(reply)
             }
@@ -392,7 +394,13 @@ impl Resources {
             bytes,
         }
     }
-    async fn agent(&self, session: Session, project: Project, models: &Models) -> Result<Agent> {
+    async fn agent(
+        &self,
+        session: Session,
+        project: Project,
+        models: &Models,
+        bot: bool,
+    ) -> Result<Agent> {
         models
             .prepare(session.config.model.as_str())
             .map_err(|error| AshError::Config(error.into()))?;
@@ -401,12 +409,13 @@ impl Resources {
             .map_err(|error| AshError::Config(error.into()))?;
         let extensions: Vec<Arc<dyn ash_core::Extension>> = vec![
             self.instructions.clone(),
-            self.skills.clone(),
-            self.mcp.clone(),
+            Arc::new(self.skills.with_profile(session.config.profile.as_ref())),
+            Arc::new(self.mcp.with_profile(session.config.profile.as_ref())),
             Arc::new(crate::collaboration::Collaboration::new(
                 self.sender.clone(),
                 self.bytes.clone(),
                 &session,
+                bot,
             )),
         ];
         tokio::task::spawn_blocking(move || {
@@ -432,7 +441,8 @@ impl Resources {
     ) -> Result<PreparedExecution> {
         let route = session.config.model.as_str().to_owned();
         let project = store.project(session.project_id).await?;
-        let agent = self.agent(session, project, models).await?;
+        let bot = store.bot_enabled(session.id).await?.is_some();
+        let agent = self.agent(session, project, models, bot).await?;
         let protocol = models
             .continuation_protocol(&route)
             .map_err(|e| AshError::Config(e.into()))?;
@@ -446,6 +456,9 @@ impl Resources {
             &route,
             protocol,
             &model,
+            models
+                .input_budget(&route)
+                .map_err(|error| AshError::Config(error.into()))?,
         )
         .await?;
         Ok(PreparedExecution { agent, context })
@@ -624,7 +637,7 @@ pub(crate) struct Runtime {
     pub store: Store,
     pub resources: Arc<Resources>,
     pub selected: String,
-    models: Arc<Models>,
+    pub(crate) models: Arc<Models>,
     pub active: HashMap<SessionId, ActiveExecution>,
     pub(crate) scheduler: Scheduler,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
@@ -786,6 +799,7 @@ impl Runtime {
     async fn handle(&mut self, command: Command) -> Result<()> {
         self.settle_pending = true;
         match command {
+            Command::Bot(command) => command.handle(self).await?,
             Command::Projects { reply } => {
                 let _ = reply.send(self.store.projects().await);
             }
@@ -844,9 +858,7 @@ impl Runtime {
                 model,
                 reply,
             } => {
-                let result = self
-                    .create_session(id, project_id, None, profile, model)
-                    .await;
+                let result = self.create_session(id, project_id, profile, model).await;
                 let _ = reply.send(result);
             }
             Command::Session { id, reply } => {
@@ -1333,6 +1345,7 @@ impl Runtime {
             last_result: self.store.last_result(id).await?,
             queued: self.store.queued_count(id).await?,
             dispatch_enabled: self.scheduler.is_enabled(&id),
+            bot_enabled: self.store.bot_enabled(id).await?,
             stopping,
             usage: self.store.usage(id).await?,
             current_step,
@@ -1360,12 +1373,11 @@ impl Runtime {
         &mut self,
         id: SessionId,
         project_id: ProjectId,
-        parent: Option<SessionId>,
         profile: Option<String>,
         model: Option<String>,
     ) -> Result<()> {
         let session = self
-            .new_session(id, project_id, parent, profile, model)
+            .new_session(id, project_id, None, "root".into(), profile, model)
             .await?;
         self.store.create_session(session).await?;
         self.publish_session(id).await
@@ -1375,6 +1387,7 @@ impl Runtime {
         id: SessionId,
         project_id: ProjectId,
         parent: Option<SessionId>,
+        name: String,
         profile: Option<String>,
         model: Option<String>,
     ) -> Result<Session> {
@@ -1404,11 +1417,7 @@ impl Runtime {
             parent_id: parent,
             root_id: root,
             selected_branch_id: BranchId::new(),
-            name: if parent.is_none() {
-                "root".into()
-            } else {
-                format!("agent-{}", &id.to_string()[..8])
-            },
+            name,
             title: None,
             config,
             archived: false,
@@ -1544,7 +1553,7 @@ impl Runtime {
                 continue;
             }
             let session = self.store.session(id).await?;
-            if self.is_stopping(&session) {
+            if self.is_stopping(&session) || self.store.bot_enabled(id).await? == Some(false) {
                 self.scheduler.pause(id);
                 continue;
             }
@@ -1992,8 +2001,11 @@ impl Runtime {
             .store
             .finish_execution(outcome.message_id, outcome.result, outcome.usage)
             .await?;
-        if message.result().is_some_and(MessageResult::pauses_queue) {
-            self.scheduler.pause(id);
+        if message.result().is_some_and(MessageResult::pauses_queue)
+            || (matches!(message.result(), Some(MessageResult::Cancelled))
+                && self.store.bot_enabled(id).await?.is_some())
+        {
+            self.pause_session(id).await?;
         }
         self.dirty_messages.remove(&message.id);
         active.temporary_parts.clear(true);
@@ -2946,6 +2958,26 @@ impl Runtime {
         Ok(())
     }
 
+    // Automatic inputs may wake an idle Bot, but never lift a pause or Stop barrier.
+    pub(crate) async fn wake_bot(&mut self, session: &Session) -> Result<()> {
+        if self.store.bot_enabled(session.id).await? == Some(true)
+            && !self.scheduler.is_paused(&session.id)
+            && !self.is_stopping(session)
+        {
+            self.scheduler.enable(session.id);
+        }
+        Ok(())
+    }
+
+    // Pausing a queue revokes a Bot's durable automatic permission, not its children's work.
+    pub(crate) async fn pause_session(&mut self, id: SessionId) -> Result<()> {
+        if self.store.bot_enabled(id).await? == Some(true) {
+            self.store.set_bot_enabled(id, false).await?;
+        }
+        self.scheduler.pause(id);
+        Ok(())
+    }
+
     async fn stop(
         &mut self,
         root_id: SessionId,
@@ -2953,6 +2985,9 @@ impl Runtime {
     ) -> std::result::Result<(), (AshError, Reply<()>)> {
         match self.store.session(root_id).await {
             Ok(session) if session.parent_id.is_none() => {
+                if let Err(error) = self.pause_session(root_id).await {
+                    return Err((error, reply));
+                }
                 self.stop_scope(root_id, Some(reply));
                 Ok(())
             }
@@ -2976,7 +3011,7 @@ impl Runtime {
         }
         // Remove pending targets in settle(), using the durable scope relationship.
     }
-    async fn resume(&mut self, root_id: SessionId) -> Result<()> {
+    pub(crate) async fn resume(&mut self, root_id: SessionId) -> Result<()> {
         let root = self.store.session(root_id).await?;
         if root.parent_id.is_some() {
             return Err(AppError::Forbidden.into());
@@ -2984,11 +3019,19 @@ impl Runtime {
         if self.is_stopping(&root) {
             return Err(AppError::Busy.into());
         }
+        if self.store.bot_enabled(root_id).await? == Some(false) {
+            self.store.set_bot_enabled(root_id, true).await?;
+        }
         for session in self.store.sessions(None, Some(root_id)).await? {
             if self.store.queued_count(session.id).await? > 0 {
                 self.scheduler
                     .authorize(session.id, storage::StartPermission::Resume);
                 self.publish_session(session.id).await?;
+            } else {
+                self.scheduler.disable(session.id);
+                if session.id == root_id {
+                    self.publish_session(session.id).await?;
+                }
             }
         }
         Ok(())
@@ -3234,6 +3277,21 @@ impl Runtime {
 mod step_tests {
     use super::*;
     use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
+
+    #[test]
+    fn scheduler_wake_does_not_authorize_a_paused_queue() {
+        let mut scheduler = Scheduler::default();
+        let id = SessionId::new();
+        scheduler.enable(id);
+        scheduler.pause(id);
+
+        scheduler.wake();
+
+        assert!(scheduler.take_pending());
+        assert!(scheduler.is_paused(&id));
+        assert!(scheduler.permission(id).is_none());
+        assert_eq!(scheduler.len(), 0);
+    }
 
     #[tokio::test]
     async fn process_baseline_and_later_operations_share_the_runtime_order() {
@@ -3510,6 +3568,7 @@ mod step_tests {
         runtime
             .scheduler
             .authorize(context.session_id, storage::StartPermission::Resume);
+        runtime.scheduler.enable(context.session_id);
         runtime.dispatch().await.unwrap();
         let execution = runtime.active[&context.session_id].message.id;
         assert!(matches!(

@@ -18,6 +18,10 @@ pub enum InputMode {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputOrigin {
     User,
+    Channel {
+        channel_id: String,
+        sender: String,
+    },
     Agent {
         source: MessageRef,
     },
@@ -32,7 +36,7 @@ pub enum InputOrigin {
 impl InputOrigin {
     pub fn source(&self) -> Option<&MessageRef> {
         match self {
-            Self::User => None,
+            Self::User | Self::Channel { .. } => None,
             Self::Agent { source } => Some(source),
             Self::AgentFinished { execution, .. } => Some(execution),
             Self::RequestCancelled { request } => Some(request),
@@ -40,7 +44,7 @@ impl InputOrigin {
     }
     pub fn source_mut(&mut self) -> Option<&mut MessageRef> {
         match self {
-            Self::User => None,
+            Self::User | Self::Channel { .. } => None,
             Self::Agent { source } => Some(source),
             Self::AgentFinished { execution, .. } => Some(execution),
             Self::RequestCancelled { request } => Some(request),
@@ -49,6 +53,16 @@ impl InputOrigin {
     pub fn model_content(&self, content: Vec<Content>) -> Vec<Content> {
         let (tag, source, detail) = match self {
             Self::User => return content,
+            Self::Channel { channel_id, sender } => {
+                return std::iter::once(Content::Text(format!(
+                    "<channel_message channel=\"{}\" sender=\"{}\">",
+                    crate::escape_xml(channel_id),
+                    crate::escape_xml(sender),
+                )))
+                .chain(content)
+                .chain(std::iter::once(Content::Text("</channel_message>".into())))
+                .collect();
+            }
             Self::Agent { source } => ("agent_message", source, String::new()),
             Self::AgentFinished { execution, result } => (
                 "agent_finished",

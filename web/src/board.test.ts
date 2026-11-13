@@ -1,5 +1,5 @@
 import { visitSession } from './session-view';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vite-plus/test';
 import { forgetReadings, readingFor } from './pane-state';
 import { paneShows, ui } from './store';
 import { boardCardStatus, filterAgents } from './board';
@@ -28,6 +28,7 @@ function session(id: string, extra: Partial<Session> = {}): Session {
     last_result: null,
     queued: 0,
     dispatch_enabled: false,
+    bot_enabled: null,
     stopping: false,
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
     current_step: null,

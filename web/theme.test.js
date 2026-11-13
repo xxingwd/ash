@@ -56,6 +56,8 @@ try {
   await fixture(page);
   await page.goto(url);
   await waitForApp(page);
+  // The fixture text precedes its tool, so it belongs to the collapsed process.
+  await expandProcesses(page);
   await page.waitForFunction(() => document.querySelector('.code-block span[style]'));
   const code = await page.locator('.code-block code').elementHandle();
   await page.emulateMedia({ colorScheme: 'dark' });

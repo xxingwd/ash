@@ -1,3 +1,4 @@
+import styles from './agent-panel.module.css';
 import { InputDetail } from './input-detail';
 import { useWorkspace } from '../workspace-context';
 import { ResourceHeader } from './resource-header';
@@ -76,7 +77,7 @@ function AgentTree(props: {
             <Tooltip content={`${expanded() ? '收起' : '展开'}子 Agent`}>
               <TooltipTrigger
                 as={Collapsible.Trigger}
-                class="icon-button agent-fold-toggle"
+                class={`icon-button agent-fold-toggle ${styles.toggle}`}
                 type="button"
                 aria-label={`${expanded() ? '收起' : '展开'} ${label()}`}
               >
@@ -107,7 +108,7 @@ function AgentTree(props: {
           </IconButton>
         </div>
         <Collapsible.Content
-          class="agent-tree"
+          class={`agent-tree ${styles.content}`}
           role="group"
           aria-label={`${label()} 的子 Agent`}
           hidden={!expanded()}
@@ -124,7 +125,7 @@ function AgentTree(props: {
 function SentMessages(props: { ids: readonly string[]; observed: string; open: (id: string) => void }) {
   let list: HTMLDivElement | undefined;
   createEffect(() => {
-    props.ids;
+    void props.ids;
     if (!list) return;
     const height = [...list.querySelectorAll('.agent-message')]
       .slice(0, 3)
@@ -162,13 +163,13 @@ function AgentSent(props: {
         forceMount
       >
         <Collapsible.Trigger
-          class="agent-sent-row"
+          class={`agent-sent-row ${styles.toggle}`}
           aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的消息`}
         >
           <Icon name="chevron" />
           <span>{label()}</span>
         </Collapsible.Trigger>
-        <Collapsible.Content hidden={!expanded()}>
+        <Collapsible.Content class={styles.content} hidden={!expanded()}>
           <SentMessages ids={props.ids} observed={props.observed} open={props.open} />
         </Collapsible.Content>
       </Collapsible>

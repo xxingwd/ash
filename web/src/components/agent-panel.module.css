@@ -1,0 +1,14 @@
+.toggle[aria-expanded='true'] > svg {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toggle > svg {
+    transition: transform var(--motion-normal) var(--motion-ease-standard);
+  }
+
+  /* Kobalte owns content measurement; animate the retained children, not that container. */
+  .content:not([hidden]) > * {
+    animation: var(--motion-fade-in);
+  }
+}

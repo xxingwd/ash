@@ -862,14 +862,14 @@ pub(super) fn communication_page(
     before: Option<MessageId>,
 ) -> Result<crate::CommunicationPage> {
     let edge: i64 = match before {
-        Some(message) => c.query_row("SELECT m.rowid FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=?1 AND s.root_id=?2 AND m.role='user' AND json_extract(m.input_origin,'$.kind')!='user'",
+        Some(message) => c.query_row("SELECT m.rowid FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=?1 AND s.root_id=?2 AND m.role='user' AND json_extract(m.input_origin,'$.kind') IN ('agent','agent_finished','request_cancelled')",
             params![message.to_string(),root.to_string()],|row|row.get(0)).optional().map_err(db)?.ok_or(AppError::Conflict)?,
         None => i64::MAX,
     };
     let mut entries = query(c,"SELECT m.*,(
         SELECT substr(json_extract(p.payload,'$.text'),1,160) FROM message_parts p
         WHERE p.message_id=m.id AND p.kind='text' ORDER BY p.position LIMIT 1
-    ) AS preview FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.root_id=?1 AND m.role='user' AND json_extract(m.input_origin,'$.kind')!='user' AND m.rowid<?2 ORDER BY m.rowid DESC LIMIT ?3",
+    ) AS preview FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.root_id=?1 AND m.role='user' AND json_extract(m.input_origin,'$.kind') IN ('agent','agent_finished','request_cancelled') AND m.rowid<?2 ORDER BY m.rowid DESC LIMIT ?3",
         params![root.to_string(),edge,crate::HISTORY_LIMIT as u32 + 1],|row| {
             let message = message_row(row)?;
             Ok(crate::CommunicationPreview {
@@ -1456,7 +1456,7 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
         let payload = match body {
             PartBody::Context { .. }
             | PartBody::ContextBaseline { .. }
-            | PartBody::ResponseEnd
+            | PartBody::ResponseEnd { .. }
             | PartBody::ContinuationReset => encode(body)?,
             _ => match crate::PartContent::new(body, crate::PartDurability::Confirmed) {
                 Some(content) => encode(&content)?,
@@ -1480,7 +1480,7 @@ fn insert_parts(c: &Connection, message: MessageId, start: usize, parts: &[Part]
             PartBody::Context { .. } => ("context", None),
             PartBody::Received { .. } => ("received", None),
             PartBody::ContextBaseline { .. } => ("context_baseline", None),
-            PartBody::ResponseEnd => ("response_end", None),
+            PartBody::ResponseEnd { .. } => ("response_end", None),
             PartBody::ContinuationReset => ("continuation_reset", None),
             PartBody::Text { .. } => ("text", None),
             PartBody::Reasoning { .. } => ("reasoning", None),
@@ -1896,7 +1896,7 @@ pub(super) fn communications(
              FROM messages m
              JOIN sessions s ON s.id=m.session_id
              WHERE s.root_id=?1
-             AND m.role='user' AND json_extract(m.input_origin,'$.kind')!='user'
+             AND m.role='user' AND json_extract(m.input_origin,'$.kind') IN ('agent','agent_finished','request_cancelled')
              ORDER BY m.rowid",
             [root.to_string()],
             message_row,

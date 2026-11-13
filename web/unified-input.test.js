@@ -131,7 +131,12 @@ try {
       'A role input renders from session/inputs, not a collapsed detail fetch',
     );
     const answer = await page.locator('[data-step="text"] .markdown').first().elementHandle();
-    assert.equal(await reportBubble.locator('.prose').textContent(), '**Raw report**\nSecond line');
+    assert.equal(
+      await reportBubble.locator('.prose').textContent(),
+      '完成 **Raw report**\nSecond line',
+      'The completion source label precedes the unchanged plain-text input',
+    );
+    assert.equal(await reportBubble.locator('a.input-source').getAttribute('href'), '/sessions/child');
     assert.equal(await reportBubble.locator('strong').count(), 0);
     assert.ok(await answer.evaluate((node) => node.isConnected), 'Unrelated answer survives input rendering');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

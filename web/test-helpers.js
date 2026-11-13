@@ -90,6 +90,7 @@ export function makeSession(id, projectId, values = {}) {
     last_result: null,
     queued: 0,
     dispatch_enabled: false,
+    bot_enabled: null,
     stopping: false,
     usage: zeroUsage,
     current_step: null,
@@ -518,8 +519,25 @@ export async function mockConversation(
     { project, id },
   );
   let registration = 0;
+  const fixtureTerminals = [];
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
+      case 'terminal/list':
+        return fixtureTerminals;
+      case 'terminal/create': {
+        const terminal = {
+          id: call.params.terminal_id,
+          project_id: call.params.project_id,
+          title: `终端 ${fixtureTerminals.length + 1}`,
+        };
+        fixtureTerminals.push(terminal);
+        return terminal;
+      }
+      case 'terminal/stop': {
+        const index = fixtureTerminals.findIndex((terminal) => terminal.id === call.params.terminal_id);
+        if (index >= 0) fixtureTerminals.splice(index, 1);
+        return null;
+      }
       case 'initialize':
         return { protocol_version: 11, instance_id: 'fixture-instance' };
       case 'model/list':

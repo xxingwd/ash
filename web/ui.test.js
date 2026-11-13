@@ -303,8 +303,8 @@ try {
   await sendPage.getByText('Reply Jump after send').first().waitFor();
   await sendPage.waitForFunction(atBottom);
   assert.equal(
-    await sendPage.locator('#scroll-bottom').getAttribute('class'),
-    'scroll-bottom hidden',
+    await sendPage.locator('#scroll-bottom').getAttribute('aria-hidden'),
+    'true',
     'Sending returns to the conversation tail, including the new AI output',
   );
   await sendPage.locator('#conversation').evaluate((node) => {

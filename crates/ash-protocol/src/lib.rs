@@ -1,10 +1,15 @@
 mod anthropic;
+#[cfg(test)]
+mod budget_tests;
 mod completions;
+mod error;
+mod estimate;
 mod model_config;
 mod pending_calls;
 mod responses;
 mod sse;
 mod tool_schema;
+mod usage;
 
 use std::sync::Arc;
 
@@ -187,17 +192,43 @@ impl HttpAdapter {
             Protocol::Completions => completions::build_request(req),
             Protocol::Responses => responses::build_request(req),
         };
-        self.config.model_config.apply(&mut body)?;
+        self.config
+            .model_config
+            .apply_request(self.config.protocol, req.max_tokens, &mut body)?;
         Ok(body)
     }
 
     fn request(
         &self,
         req: ModelRequestRef<'_>,
-    ) -> Result<(reqwest::RequestBuilder, usize), ash_core::ProtocolError> {
-        let body = serde_json::to_vec(&self.body(req)?)
+    ) -> Result<(reqwest::RequestBuilder, ash_core::RequestEstimate, String), ash_core::ProtocolError>
+    {
+        let shape = self.body(req)?;
+        let output_reserve = self
+            .config
+            .model_config
+            .prepared_output_reserve(self.config.protocol, &shape);
+        let options: serde_json::Map<String, Value> = shape
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "messages" | "input" | "system" | "instructions" | "tools"
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let input_tokens = estimate::estimate_request_shape(&shape);
+        let body = serde_json::to_vec(&shape)
             .map_err(|error| ash_core::ProtocolError::InvalidRequest(error.to_string()))?;
-        let tokens = body.len().div_ceil(4);
+        let estimate = ash_core::RequestEstimate {
+            input_tokens,
+            output_reserve,
+            payload_bytes: Some(body.len()),
+            version: ash_core::REQUEST_ESTIMATE_VERSION,
+        };
         let path = match self.config.protocol {
             Protocol::AnthropicMessages => "/v1/messages",
             Protocol::Completions => "/v1/chat/completions",
@@ -215,6 +246,7 @@ impl HttpAdapter {
                         .base_url(self.config.protocol.default_base_url())
                 )
             });
+        let budget_key = format!("{}:{url}:{}", self.config.protocol, Value::Object(options));
         let request = self
             .config
             .protocol
@@ -223,20 +255,28 @@ impl HttpAdapter {
             request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body),
-            tokens,
+            estimate,
+            budget_key,
         ))
     }
 }
 
 impl ModelClient for HttpAdapter {
+    fn output_reserve(&self) -> Option<u32> {
+        self.config
+            .model_config
+            .output_reserve(self.config.protocol)
+    }
+
     fn prepare(
         &self,
         req: ModelRequest,
     ) -> Result<PreparedModelRequest<'_>, ash_core::ProtocolError> {
-        let (request, tokens) = self.request(req.view())?;
+        let (request, estimate, budget_key) =
+            self.request(req.view()).map_err(error::normalize_error)?;
         let protocol = self.config.protocol;
         let model = req.model;
-        Ok(PreparedModelRequest::new(Some(tokens), move || {
+        Ok(PreparedModelRequest::with_estimate(estimate, move || {
             let request = request.try_clone().ok_or_else(|| {
                 ash_core::ProtocolError::InvalidRequest(
                     "prepared request body cannot be replayed".into(),
@@ -255,7 +295,8 @@ impl ModelClient for HttpAdapter {
                     responses::ResponsesDecoder::default().with_model(model.as_str()),
                 ),
             })
-        }))
+        })
+        .with_budget_key(budget_key))
     }
 
     fn stream(&self, req: ModelRequest) -> Result<ModelStream, ash_core::ProtocolError> {
@@ -1049,7 +1090,9 @@ mod http_tests {
         assert_eq!(bodies[0], bodies[1]);
         assert_eq!(
             prepared.estimated_tokens(),
-            Some(bodies[0].len().div_ceil(4))
+            Some(estimate::estimate_request_shape(
+                &serde_json::from_slice::<Value>(&bodies[0]).unwrap()
+            ))
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&bodies[0]).unwrap()["model"],

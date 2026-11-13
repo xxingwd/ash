@@ -11,3 +11,12 @@
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
+
+.content[data-expanded] {
+  animation: var(--motion-fade-in);
+}
+
+.content[data-closed] {
+  animation: var(--motion-fade-out);
+  pointer-events: none;
+}

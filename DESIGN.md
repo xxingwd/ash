@@ -4,6 +4,11 @@ The Message/Part cutover is the production architecture. [PROTOCOL.md](PROTOCOL.
 wire contract. This is a breaking schema/API replacement; [MIGRATING.md](MIGRATING.md)
 describes the data boundary.
 
+The [Agent SDK, Harness and workflow specification](docs/agent-sdk-harness.md) defines the
+migration target discussed on 2026-11-13; the [unified TODO](todo.md) tracks its
+implementation and acceptance checks. Those target capabilities are not all implemented. This
+document continues to describe the production architecture until each migration is delivered.
+
 One host owns a data directory. SQLite owns durable facts, one private Runtime orders mutations
 and scheduling, and App exposes operations. Sessions have no resident actors. An Agent and its
 model context exist only while an assistant or compaction Message executes.
@@ -79,13 +84,82 @@ content; Received itself retains all input identities and never duplicates their
 Summary progress is Running, Finished, Failed or Cancelled. Manual and automatic triggers use the
 same engine operation and stable PartId from live preview to durable result. Running summaries are
 temporary; terminal summaries are confirmed. Only Finished summaries replace model context and
-invalidate covered provider continuations; only that variant carries text, covered_through and elapsed time.
+invalidate covered provider continuations; only that variant carries text, covered_through,
+optional covered_part and elapsed time.
 Summary never stores context. Successful compaction atomically confirms the Summary and a baseline
 of the full latest effective context, including retained tail updates, with a newly assembled system
 string built from frozen paragraph bodies. Replay then restores those exact saved system bytes.
-Previous-window updates are
-removed from model projection, not persisted history. Summary coverage references an ancestor Message, not insertion
-time or a numeric public sequence. Failed and cancelled summaries preserve the original context.
+Previous-window updates are removed from model projection, not persisted history. Summary coverage
+references a Message on the selected path and optionally a confirmed Part within it, inclusive; it is
+not insertion time or a numeric public sequence. Without covered_part it covers the whole Message.
+Failed and cancelled summaries preserve the original context.
+Agent's compaction module owns the pressure decision, confirmed-prefix plan, summary request
+construction and candidate context transformation. Request estimation stays in the context/protocol
+layers; App selects the completed history prefix from the selected path. Runner alone owns model
+calls, cancellation, retries, budget validation and confirmation, installing a candidate only after
+confirmation succeeds. These are stateless policy/transform boundaries, not a separate service or
+execution state owner.
+
+### Request budgeting and compaction
+
+Budget decisions use the prepared request after protocol translation and model options have been
+applied, not serialized history bytes or the execution's cumulative Usage. RequestEstimate separates
+model-visible input tokens, the final output reserve, optional transport bytes and estimator version.
+Protocol owns final wire-JSON shape estimation; Core owns shared types, visual rules and the neutral
+fallback, not provider JSON interpretation. For a shared context window C, input budget B subtracts
+the output reserve once and a 1% safety margin
+capped at 1,024 tokens; synthetic windows below 1,024 omit the margin. Unknown output reserve remains
+unknown rather than acquiring an invented fixed cap. App reads the prepared client's resolved output
+cap when selecting history; Runner validates each fully prepared summary and replacement request.
+Summary output limits are preferences resolved by Protocol against native options and provider constraints,
+not unconditional wire fields. Explicit native caps retain precedence; a smaller synthetic cap must not
+invalidate a valid thinking budget. The prepared estimate charges the final wire cap, including any
+compatibility adjustment, before a summary can be sent.
+Images contribute visual token estimates from model/detail/dimensions, never their base64 length.
+
+Provider ModelUsage events are cumulative snapshots of one actual attempt, not deltas. Optional
+counts distinguish unreported from explicitly reported zero. Cache read/creation counts are subsets
+of total input, and reasoning counts are a subset of total output; they are not added again to window
+occupancy. Retried, interrupted and summary attempts contribute to execution Usage separately, but
+only a successful, complete, compatible observation can calibrate a future input estimate. A final
+snapshot merges earlier reported fields without erasing them when the final event omits a field.
+
+Internal ResponseEnd may carry an optional BudgetCheckpoint with estimator version, request scope,
+estimated input and observed input. The scope fingerprints the measured prefix and identity of the
+route/model, frozen system, summary, tool definitions and prepared protocol/configuration (including
+endpoint and resolved options). It is calibration for that prefix, not a billing total or a promise
+that the current request still fits. An unchanged matching prefix uses observed input plus the
+estimated growth since that observation; edits, changed identity/version or incompatible estimates
+fall back to full estimation. Estimator version 2 revised visual rules; current version 3 also includes
+Anthropic structured-output `output_config.format` in the rough billable-input estimate, not the
+output reserve. Version 1 and 2 checkpoints are invalidated and fall back to full estimation without
+rewriting history or changing the database schema. Only ResponseEnd restores
+checkpoints during App projection. Later
+baselines, summaries and continuation resets invalidate them; a later compatible checkpoint may
+restore calibration. Fork follows only its selected prefix; Copy preserves calibration data but
+changed projected content still has to pass the fingerprint check. Raw/internal diagnostic message
+reads and export can inspect this source; public DTOs hide it and no budget UI is introduced.
+
+Automatic pressure begins at 80% of B. Prefix selection retains approximately 16% of B in raw recent
+exchanges, rather than a fixed number of turns; response boundaries support confirmed prefixes of a
+long execution and map to durable PartId coverage, not in-memory item indices. An indivisible latest
+exchange can exceed the retention target. Explicit manual compaction may cover the only completed
+text exchange. Manual candidate validation includes the actual effective tool schemas, while retaining
+frozen Instructions and the same atomic Summary/baseline commit; it does not run a normal reply.
+A replacement must fit B, reach at most 70%
+of B and save at least 10% of the pre-compaction full request estimate. Summary generation has at
+most three actual attempts, with bounded, explicit reductions of supplied tool bodies for recoverable
+size/overflow errors; it does not silently discard a different history range. Protocol normalizes
+provider context-limit rejections to a typed error; Runner does not classify them by parsing raw
+provider payloads. A rejected, failed or cancelled candidate leaves original context and durable
+history intact, and stops this execution even when the original request was below the hard limit.
+
+A prefix containing original input images or tool-result image attachments is not summarized: the
+current path has no general durable image-reference recovery contract and does not infer one from
+adjacent text. Selection stops before the first such exchange or response boundary. If no safe prefix
+can relieve pressure, compaction fails explicitly and retains
+the original images; an omission marker, expired URL or invented path is not a recovery reference.
+These are policy and fixture-tested contracts, not a completed live-provider benchmark.
 
 SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images. Agent creation metadata supports creation idempotency; communication content remains in Messages.
 InputOrigin is the single persisted input provenance; communication sources are derived from it rather
@@ -94,7 +168,10 @@ not maintained as a full-message byte counter.
 All typed images, including tool attachments and received Agent inputs, use BLOBs. Headers and
 indexed parent traversal are loaded before a batch of selected Parts. Public reads use only payload;
 finished tool results live in nullable result_payload on the same row, provider data in provider, and image
-metadata references part_images(media_type,data). There is no duplicate full/light JSON. Internal model,
+metadata references part_images(media_type,data). There is no duplicate full/light JSON. Optional
+ResponseEnd budget data uses the existing internal Part payload; it adds no table, column or schema
+version. A missing budget field decodes as None and None is omitted on write, preserving old
+`{"kind":"response_end"}` JSON. Existing history is neither deleted nor backfilled. Internal model,
 copy and export reads restore the complete typed result and selected images in batches;
 other branches' payloads are not read. Summary coverage stops model-context traversal before covered
 images. Foreign keys, immutable-content triggers, CHECKs and uniqueness constraints protect the
@@ -141,6 +218,15 @@ confirmation succeeds; no fallible local state transition happens after the dura
 Skill loaders return ToolEffect::SkillLoaded with explicit skill and tool names. Runner applies these
 typed effects to the candidate before confirmation, without interpreting tool names or raw arguments.
 Effects are runtime-only: serialization omits them and historical tool results never reactivate them.
+New Profiles use strict selection: local and collaboration tools follow `tools`, while `skills` and
+`mcp_servers` scope their resource catalogs before assembly. Selection rules come from the contribution's
+explicit policy, never inferred from source identifiers or special tool names: `ToolPolicy::Selected`
+and `Always` follow `tools`; `Skill` enables loaders when `skills` is inherited or nonempty; `Mcp` selects
+assembled remote executors when `mcp_servers` is inherited or nonempty. Skill effects cannot install an
+executor outside that selection. Existing stored Profiles without the strict marker retain legacy
+semantics: `Always` contributions and `Skill` loaders are automatically enabled, including custom
+sources, while `Mcp` contributions still follow the tool-name selection. Resource scopes share
+invalidation, not cached snapshots or selected capability state.
 Runner caps the combined effective Skill/MCP catalog text at 64 KiB after rendering, including
 retained categories. Oversized catalogs fail before context commit or tool application; entries and
 tool schemas are never silently discarded. This is separate from history/request token budgeting.
@@ -166,7 +252,29 @@ Finished summaries preserve effective Context independently of generated prose. 
 covered categories unless retained Items update them, including explicit revocation. Fork follows
 only its prefix; Copy remaps structured internal identities without cloning resources or control.
 Skills and MCP invalidate independently; MCP connections are shared by working directory/config.
+Live execution snapshots retain the managers; the resource registry holds only weak references.
+Unchanged refreshes reuse them, and the last scope dropping or replacing a configuration releases
+its manager. Tools already in flight retain their own connections until they finish.
 See [context-updates.md](docs/context-updates.md) and [COLLABORATION.md](COLLABORATION.md).
+
+## Bots and channels
+
+A Bot is a registered root Session, not another execution host. Runtime owns its enablement,
+request/task association and stop barriers; the existing Message queue owns input and child reports.
+Schema 21 adds registration, channel routing and durable delivery facts without rewriting schema 20's
+frozen context or project ordering. Each Bot has at most one exact channel binding. Validated channel
+inputs retain their trusted origin and request identity; `bot_reply` persists an explicit reply intent
+for that original request rather than accepting a model-provided destination. Final assistant text
+is not implicitly sent to a platform. The transactional `(channel_id, external_id)` receipt mapping
+owns inbound deduplication; a genuinely new receipt gets a fresh MessageId. Deleting a channel removes
+its routing receipts, not conversation history. Recreating its textual ID never reuses a historical
+Message or redirects an old request's replies to the new binding.
+
+Web adapters perform platform IO outside Runtime and report bounded outcomes through App. Unknown
+send results require explicit retry; restart pauses Bots and never silently resends interrupted work.
+Credentials remain environment references, and platform reply capabilities stay private to the host.
+The Bots surface is a peer of Sessions and Agent board; opening a Bot's conversation reuses the same
+session view, subscriptions and history. See [bots.md](docs/bots.md) for channel trust boundaries.
 
 ## Execution and queue
 
@@ -377,3 +485,18 @@ A Summary can cover a complete historical execution or a confirmed Part prefix o
 The latter records both MessageId and PartId; restoration replaces the covered prefix with summary
 and a continuation input, restores the effective Context baseline, and replays the uncovered tail.
 Copy remaps both cursor identities. Unconfirmed received inputs are never included in a summary.
+
+## Project terminals
+
+`ash-app` owns project terminal identities and a private tmux socket namespace derived from the
+canonical data directory. tmux owns the Shell, screen and history; terminal lists come from live
+tmux sessions, without a second SQLite registry. Explicit creation supplies a `TerminalId`; repeating
+creation of a live identity returns that session. List and attach never create a Shell.
+
+`ash-web` owns only attach-client PTYs and WebSocket forwarding. Disconnect, refresh, project switches
+and App shutdown release the attach client, leaving the tmux session alive. Reap the attach client
+before dropping portable-pty's writer, whose Drop otherwise sends newline/EOF to the Shell.
+Explicit terminal stop kills the exact project's session; a natural Shell exit also removes it.
+Archiving a project and deleting/archiving Agent sessions preserve terminals. The current project
+remove operation archives; a future permanent project deletion must end its terminals before deleting
+the project. Host/container/tmux-server termination does not replay commands or rebuild sessions.

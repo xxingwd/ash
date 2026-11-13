@@ -3,7 +3,98 @@
 生产路径已统一到 Message/Part/Branch；不保留旧 Turn/Entry Store、DTO、客户端投影或双读双写。
 这是源码与数据库的同步替换，不表示远程发布或实际用户数据重置。
 
-## 当前：统一 Prompt 窗口：schema 20 / 协议 v11
+## 请求预算与压缩校准：不改变 schema 21 / 协议 v11
+
+本次预算校准复用已有 `message_parts.payload` 中的内部 ResponseEnd，不新增表、列、历史日志或
+公开 DTO，不需要数据库 schema 升级或数据迁移；当前 schema 仍为 21，Web 协议仍为 v11。
+压缩仍只替换模型上下文投影，原消息、Part、工具结果和图片继续保存在既有历史中，不重写或
+回填旧记录。原始 App 消息、内部调试和 export 可查看 checkpoint 来源；公共消息、过程页、
+观察增量及 `session/debugMessages` 索引不暴露内部 budget，本次不新增 Web UI。
+
+Rust 的 `PartBody::ResponseEnd` 从无字段变为 `{ budget: Option<BudgetCheckpoint> }`；构造无
+checkpoint 的标记需用 `budget: None`，匹配可用 `{ .. }`。内部 JSON 的 `budget` 字段缺省为
+None，None 不写入 JSON，因此新版仍可读取既有 `{"kind":"response_end"}`，无校准信息时采用
+完整请求估算。新的 checkpoint 包含估算器版本、请求身份/前缀指纹、估算输入和观察输入，
+随正常 Part 确认持久化，不从旧累计 usage 猜测或补造。恢复只沿所选父链读取 ResponseEnd；
+baseline、成功 summary 和 continuation reset 使旧校准失效，后续有效 checkpoint 可再次恢复。
+Fork/Copy/Edit 保留的校准数据仍须通过请求 scope 验证；编辑覆盖的前缀不可继续复用旧观察。
+估算器版本现为 3：在版本 2 的视觉规则修订基础上，将 Anthropic structured-output
+`output_config.format` 纳入计费输入的本地粗估，而非输出预留。版本 1／2 checkpoint 均失效并
+自动回退完整重估，不改写旧 payload，不影响旧历史可读性，也不需要 schema 迁移；
+后续合格响应再建立当前版本的校准。该粗估不代表真实 Provider 账单或效果已验证。
+
+这只是新版读旧数据的兼容，不是双向兼容。旧二进制的 `deny_unknown_fields` 解码不能读取
+带 `budget` 的新 ResponseEnd payload，即使数据库 schema 号相同也不能安全降级读取新写入。
+需要回退时先停掉所有使用目录的进程，保留新数据目录，并用升级前的完整备份在独立目录运行
+匹配旧二进制；不要覆盖运行中的数据库，不复制 `-wal` / `-shm`，备份后的新写入不会合并回旧库。
+本次文档更新不代表已迁移真实用户数据、重启服务或完成 live-provider benchmark。
+
+模型适配器的 `ModelEvent::Usage` 改为类型化 `ModelUsage` attempt 快照：未知不等于零，同一
+attempt 的累计快照合并而非相加；cache 统计是总输入子集，reasoning 是总输出子集。执行 Usage
+继续累计各次真实调用，但不能作为当前窗口占用。预算依赖最终 prepared 请求及其配置身份，
+输出预留只扣一次，路由、配置、前缀或估算版本不匹配时放弃校准。自定义 ModelClient 应报告
+解析后的输出预留和 prepared estimate/config identity，未报告的信息不伪造成观察值。
+最终 HTTP wire JSON 的解释和估算归 `ash-protocol`；`ash-core` 只保留共享估算类型、视觉规则
+及中性请求回退。Provider 容量拒绝由协议适配器归一为 `ProtocolError::ContextLimit`，执行器
+不再解析原始 Provider 错误 JSON 或字符串判定容量恢复；自定义 `ModelClient` 同样需报告此
+类型化错误，不能只返回带容量关键词的普通 `Upstream` / `InvalidRequest`。
+
+摘要的输出上限是偏好，最终由协议层结合原生配置解析。Chat Completions 的请求级上限默认使用
+`max_completion_tokens`；显式仅配置 `max_tokens` 的旧接口继续使用旧字段，不额外注入现代字段。
+原生选项仍优先，不自动修正用户显式配置的相互冲突字段。Anthropic 未配置原生 `max_tokens` 时，
+若较小摘要上限会破坏原本合法的手动 thinking 预算，保留普通请求的 8192 上限；不缩减 thinking
+预算，也不修复原本已非法的配置。摘要准入按最终请求上限预留，不能仍按较小偏好计算。
+
+自动压缩阈值为输入预算 B 的 80%，按约 16% B 保留近期原文；候选须降到不超过 70% B，且相对
+压缩前完整请求至少节省 10%。近期范围按安全交互／回复边界调整，超长执行可覆盖同一
+Message 内的已确认 Part 前缀；Summary 的可选 covered_part 缺省时仍表示覆盖整个 Message。
+摘要最多三次实际 attempt；失败、取消或收益不足保留原上下文。手动压缩补齐实际有效的工具
+schema 后验证完整候选，但不替换冻结 Instructions，仍原子确认 Summary 与 ContextBaseline，
+不额外续跑。软阈值下失败也停止本次执行，不隐式回退原请求。
+无可靠持久回读引用时，不摘要包含原始输入图片或工具图片附件的前缀；只能选图前安全前缀，
+无法释放足够空间时明确失败并保留原图。详细规则见 [DESIGN.md](DESIGN.md#request-budgeting-and-compaction)。
+
+## 协作工具：子 Agent 职责名称
+
+`spawn_agent` 新增必填 `name`，用于简短、稳定地描述子 Agent 的可复用职责；名称去除首尾空白后
+不得为空，不要求唯一。旧调用方、自定义提示词和测试夹具需要补充该参数，不能继续只传首任务。
+`profile` 仍选择执行能力与约束，`message` 仍是首任务，后续操作仍以 `agent_id` 寻址。
+
+名称写入已有 `Session.name` 并随 `list_agents` 返回，不增加 `purpose` 或数据库字段，亦不改变
+Web 协议结构，无需增加 schema 迁移。已有会话名称及历史工具参数保持原样，不批量重命名或改写。
+
+## 当前：Bot 与渠道持久化：schema 21
+
+schema 21 在 web schema 20 上增加 `bots`、`channels`、`channel_inputs`、`bot_tasks`、
+`channel_deliveries` 和 `channel_cursors`。Bot 仍是普通根 Session，不引入第二套执行生命周期。
+新建数据库直接为 21；项目排序、Session、Message/Part、图片、私有参数/结果、Profile 与冻结
+context 均不改写。渠道入站去重以同事务持久化的 `(channel_id, external_id)` 回执为准；新回执分配
+新 MessageId，不再从可复用的渠道字符串 ID 推导。删除渠道后重建同名绑定会产生新请求，不能
+将保留的历史消息重新绑定到新会话；删除前请求也不能通过新绑定回复。已有回执和 MessageId
+保持不变，本次修复不增加 schema 或回填数据。
+
+正常启动只接受新库或 schema 21。web schema 20 在任何 recover 前明确拒绝并提示迁移；
+先停止使用目标目录的全部 Ash 进程，再预览并显式应用：
+
+```sh
+python3 scripts/migrate-schema21.py --data-dir ~/.ash         # 预览 20 → 21
+python3 scripts/migrate-schema21.py --data-dir ~/.ash --apply
+```
+
+更早版本按 `18 → 19 → 20 → 21` 顺序执行。schema 21 迁移沿用离线锁、0600 完整备份和单事务；
+失败回滚，重复执行不改动。它只接受主 web schema 20，并拒绝 Bot worktree 曾使用的异构 schema 20
+（已有 Bot 表、缺少 `projects.sort_order` 与统一 context 边界）；不自动导入或救援该数据，
+需保留在独立数据目录或人工核对。
+
+2026-11-12 已按用户指令将本机 `~/.ash/ash.sqlite3` 从 20 升级至 21。
+迁移前确认无 Ash 进程或数据库文件占用，脚本取得目录锁并创建权限 0600 的完整备份：
+`~/.ash/ash.sqlite3.before-schema21-e012f8b7839d436c8d9e1e8bf8e8991f.bak`。
+迁移后与备份逐表按 rowid 顺序计算完整行摘要，原有 8 张表内容完全一致：12 个项目、
+1,199 个会话、1,389 条分支、11,480 条消息、172,767 个 Part、545 条图片数据、
+705 条 Agent 创建记录及 1 条偏好。新增 6 张 Bot/渠道表均为空；完整性和外键检查通过。
+本次仅迁移该本机目录，未启动服务。
+
+## 历史：统一 Prompt 窗口：schema 20 / 协议 v11
 
 Context Part 的 update 现在是内部 `ContextRecord {update,text,model_text}`：类型化语义与确认时冻结的模型
 段落正文同时持久化。ContextBaseline 保存 records 和该窗口完整冻结的 system 字符串；
@@ -12,7 +103,7 @@ Environment（cwd/date/utc_offset/os/arch），以及不公开的 ResponseEnd/Co
 公开 Context DTO 仍只暴露类型化 update，新增 section/environment 类别；Web 握手升至 v11，
 v10 客户端明确拒绝，前后端必须同步更新。
 
-正常启动只接受新库或 schema 20；旧库通过显式离线脚本迁移，不在运行时保留兼容解码。
+该版本发布时正常启动只接受新库或 schema 20；旧库通过显式离线脚本迁移，不在运行时保留兼容解码。
 
 ```sh
 python3 scripts/migrate-schema19.py --data-dir ~/.ash --apply # schema 18 → 19
@@ -214,7 +305,7 @@ MCP 图片及结构化结果进入现有工具内容链路；音频及不支持�
 
 ## 数据边界
 
-当前 SQLite schema 为 20。正常启动仅支持新建库或同版本库；旧版本（包括 schema 19）和未知版本
+当前 SQLite schema 为 21。正常启动仅支持新建库或同版本库；旧版本（包括 web schema 20）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
 编辑已消费输入的保留前缀与 `preserved` 终态只改变运行时物化和公开结果，不需要 schema 迁移，
@@ -227,8 +318,8 @@ schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes`
 退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
 `scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
 2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见该次迁移的历史提交；
-这是历史操作，不表示已升级到当前 schema 20。本轮没有迁移用户目录或重启服务；离线升级链为
-15 → 16 → 17 → 18 → 19 → 20，最后一步的历史信息边界见本文顶部。
+这是历史操作，不表示已升级到当前 schema 21。本轮没有迁移用户目录或重启服务；离线升级链为
+15 → 16 → 17 → 18 → 19 → 20 → 21，最后两步的边界见本文顶部。
 
 schema 6 为会话增加 `updated_at`。当前规则：创建或复制时初始化，仅新的 Followup / Steer
 入队时与消息同事务更新，不区分输入来源，取现有时间与入队时间的最大值，不因时钟回拨而倒退。
@@ -304,7 +395,7 @@ Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_pay
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
 旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6。
-后续需依次升级至 schema 20；重建历史上下文的限制见本文顶部。
+后续需依次升级至 schema 21；重建历史上下文的限制见本文顶部。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 
@@ -459,3 +550,16 @@ python3 scripts/migrate-schema14.py --data-dir /path/to/data-dir --apply
 新增 119 条 Received。项目、会话、分支、配置偏好、创建幂等和文件变更逐表一致；消息身份与
 状态、工具参数、Provider 和独立图像字节核对一致。完整性与外键检查通过，后端保持关闭。
 未自动执行待处理输入，模型配置、扩展配置和实际工作目录未修改。
+
+## Project terminals managed by tmux (2026-11-10)
+
+The Web terminal now requires `tmux` on the Ash host (verified with tmux 3.8). Existing connection-owned
+Shells cannot be adopted into tmux: finish their work before upgrading. New terminals use the canonical
+Ash data directory to select a private tmux namespace; retain that directory and OS user on restart.
+The terminal WebSocket resource now requires `project_id` and `terminal_id`; reload old browser pages
+with the new frontend. This adds terminal RPC methods and a resource contract, without changing the
+SQLite schema or existing conversation RPC shapes.
+
+Ash shutdown detaches its clients. Supervisors must preserve the tmux server when restarting Ash;
+a service manager that kills the entire process group/cgroup or stops the container also kills tmux.
+Terminal processes do not survive host or tmux-server termination. No commands are automatically rerun.

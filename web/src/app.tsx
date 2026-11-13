@@ -5,17 +5,20 @@ import { createMemo, createEffect, on, Show, onMount, onCleanup } from 'solid-js
 import { initialize } from './controller';
 import { Sidebar } from './components/sidebar';
 import { SessionLayout } from './components/session-layout';
+import { BotsPage } from './components/bots';
 import { BoardLayout } from './components/agent-board';
 import { ResizeHandle } from './components/resize-handle';
 import { collapsed, widths, constrainWidths } from './layout';
-import { header, openedProject, ui } from './store';
+import { header, openedProject, projectRegistry, ui } from './store';
 import { DeleteSessionDialog, ProjectDialog, RenameSessionDialog } from './components/dialogs';
 import { SettingsDialog } from './components/settings-dialog';
 import { CommandPalette } from './components/command-palette';
 import { ToastRegion } from './components/feedback';
-import { resetTerminals } from './terminal-state';
+import { bindTerminalProject, restoreTerminals } from './terminal-state';
 import { installWorkspaceShortcuts } from './workspace-shortcuts';
 import { BandwidthMeter } from './components/bandwidth-meter';
+import { actions } from './actions';
+import { setNotice } from './overlays';
 
 export function App() {
   const location = useLocation();
@@ -28,11 +31,18 @@ export function App() {
     header.version();
     return ui.surface.kind === 'board';
   });
+  const bots = createMemo(() => {
+    header.version();
+    return ui.surface.kind === 'bots';
+  });
   const directory = createMemo(() => {
     header.version();
     return openedProject()?.directory;
   });
-  createEffect(on(directory, resetTerminals, { defer: true }));
+  createEffect(() => {
+    header.version();
+    bindTerminalProject(openedProject()?.id);
+  });
   onMount(() => {
     const controller = initialize({
       path: () => location.pathname,
@@ -41,12 +51,15 @@ export function App() {
     createEffect(on(() => location.pathname, controller.routeChanged));
     const disposeShortcuts = installWorkspaceShortcuts(() => !board() && !!directory());
     const closeMenu = () => closeContextMenu();
+    const refresh = () => restoreTerminals();
+    window.addEventListener('focus', refresh);
     window.addEventListener('resize', closeMenu);
     constrainWidths();
     window.addEventListener('resize', constrainWidths);
     onCleanup(() => {
       controller.dispose();
       disposeShortcuts();
+      window.removeEventListener('focus', refresh);
       window.removeEventListener('resize', closeMenu);
       window.removeEventListener('resize', constrainWidths);
     });
@@ -62,14 +75,27 @@ export function App() {
           classList={{
             'left-collapsed': collapsed().left,
             'right-collapsed': collapsed().right,
-            'without-project': !board() && !directory(),
+            'without-project': !board() && (!directory() || bots()),
             'board-workspace': board(),
           }}
           style={{ '--left-width': `${widths().left}px`, '--right-width': `${widths().right}px` }}
         >
           <Sidebar />
-          <Show when={board()} fallback={<SessionLayout />}>
-            <BoardLayout />
+          <Show
+            when={bots()}
+            fallback={
+              <Show when={board()} fallback={<SessionLayout />}>
+                <BoardLayout />
+              </Show>
+            }
+          >
+            <BotsPage
+              onOpen={(bot) => {
+                const project = projectRegistry.get(bot.project_id);
+                if (project) actions.navigate(project, bot.id);
+                else setNotice('找不到 Bot 所属项目。');
+              }}
+            />
           </Show>
           <ResizeHandle side="left" />
           <ResizeHandle side="right" />

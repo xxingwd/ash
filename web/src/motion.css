@@ -1,0 +1,58 @@
+/* Shared motion effects. Components own when they enter, leave or report active work. */
+:root {
+  --motion-fade-in: ash-fade-in var(--motion-normal) var(--motion-ease-enter);
+  --motion-fade-out: ash-fade-out var(--motion-fast) var(--motion-ease-exit);
+}
+
+@keyframes ash-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ash-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+/* Shared busy-text presentation for execution status, tool names and compaction.
+ * This effect owns its readable reduced-motion/forced-color fallback, not its consumers. */
+.text-shimmer {
+  background: linear-gradient(100deg, var(--quiet) 43%, var(--text) 50%, var(--quiet) 57%);
+  background-size: 220% 100%;
+  -webkit-text-fill-color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: ash-text-shimmer 3s ease-in-out infinite;
+}
+@keyframes ash-text-shimmer {
+  0%,
+  100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .text-shimmer {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+}
+@media (forced-colors: active) {
+  .text-shimmer {
+    background: none;
+    color: CanvasText;
+    -webkit-text-fill-color: CanvasText;
+    animation: none;
+  }
+}

@@ -5,15 +5,13 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::{
-    base64_image, context_messages,
-    pending_calls::{usage_event, PendingCall},
-    sse,
+    base64_image, context_messages, pending_calls::PendingCall, sse, usage::AnthropicUsage,
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
 pub(crate) const CONTINUATION_PROTOCOL: &str = "anthropic";
 
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
+pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
     json!({
@@ -161,6 +159,7 @@ pub(crate) struct AnthropicDecoder {
     announced_stop: Option<StopReason>,
     /// Stop reason confirmed by `message_stop`; drives `finalize`.
     completed_stop: Option<StopReason>,
+    usage: AnthropicUsage,
 }
 
 impl AnthropicDecoder {
@@ -186,13 +185,16 @@ impl sse::Decoder for AnthropicDecoder {
             ProtocolError::InvalidResponse("Anthropic event is missing type".to_string())
         })?;
         match event_type {
-            "message_start" => Self::message_start(&event, &mut items),
+            "message_start" => self.message_start(&event, &mut items),
             "content_block_start" => self.content_block_start(&event)?,
             "content_block_delta" => self.content_block_delta(&event, &mut items)?,
             "content_block_stop" => self.content_block_stop(&event, &mut items)?,
             "message_delta" => self.message_delta(&event, &mut items),
             "message_stop" => {
                 self.message_stop()?;
+                if let Some(usage) = self.usage.finish() {
+                    items.push(ModelEvent::Usage(usage));
+                }
                 return Ok(sse::DecodeResult::Close(items));
             }
             "error" => return Err(Self::stream_error(&event)),
@@ -207,12 +209,9 @@ impl sse::Decoder for AnthropicDecoder {
 }
 
 impl AnthropicDecoder {
-    fn message_start(event: &Value, items: &mut Vec<ModelEvent>) {
+    fn message_start(&mut self, event: &Value, items: &mut Vec<ModelEvent>) {
         if let Some(usage) = event["message"].get("usage") {
-            items.push(usage_event(
-                usage["input_tokens"].as_u64().unwrap_or(0),
-                usage["output_tokens"].as_u64().unwrap_or(0),
-            ));
+            items.push(ModelEvent::Usage(self.usage.update(usage)));
         }
     }
 
@@ -303,16 +302,19 @@ impl AnthropicDecoder {
         let index = Self::block_index(event)?;
         if let Some(data) = self.thinking.remove(&index) {
             if data["type"] == "thinking" && data["signature"].as_str().is_none_or(str::is_empty) {
-                return Err(ProtocolError::InvalidResponse(
-                    "thinking block is missing signature".into(),
-                ));
+                // Unsigned reasoning is display-only; replaying it would invalidate history.
+                tracing::warn!(
+                    index,
+                    "omitting Anthropic thinking block without a signature"
+                );
+            } else {
+                items.push(ModelEvent::Continuation(ash_core::Continuation {
+                    tools_hash: None,
+                    protocol: CONTINUATION_PROTOCOL.into(),
+                    model: self.model.clone(),
+                    data,
+                }));
             }
-            items.push(ModelEvent::Continuation(ash_core::Continuation {
-                tools_hash: None,
-                protocol: CONTINUATION_PROTOCOL.into(),
-                model: self.model.clone(),
-                data,
-            }));
         }
         if let Some(call) = self.calls.remove(&index) {
             items.push(call.finish("Anthropic")?);
@@ -322,7 +324,7 @@ impl AnthropicDecoder {
 
     fn message_delta(&mut self, event: &Value, items: &mut Vec<ModelEvent>) {
         if let Some(usage) = event.get("usage") {
-            items.push(usage_event(0, usage["output_tokens"].as_u64().unwrap_or(0)));
+            items.push(ModelEvent::Usage(self.usage.update(usage)));
         }
         if let Some(reason) = event["delta"]["stop_reason"]
             .as_str()
@@ -353,6 +355,9 @@ impl AnthropicDecoder {
 
     fn stream_error(event: &Value) -> ProtocolError {
         let error = &event["error"];
+        if let Some(error) = crate::error::provider_context_limit(error) {
+            return error;
+        }
         let error_type = error["type"].as_str();
         let message = error["message"]
             .as_str()
@@ -433,13 +438,69 @@ mod tests {
     }
 
     #[test]
-    fn rejects_thinking_without_a_signature() {
+    fn omits_thinking_without_a_signature_from_continuations() {
         let mut decoder = AnthropicDecoder::default();
         decoder.decode(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"private"}}"#).unwrap();
+
+        let result = decoder
+            .decode(r#"{"type":"content_block_stop","index":0}"#)
+            .unwrap();
+
+        assert!(matches!(result, sse::DecodeResult::Continue(items) if items.is_empty()));
+    }
+
+    #[test]
+    fn omits_thinking_with_an_empty_signature_from_continuations() {
+        let mut decoder = AnthropicDecoder::default();
+        decoder.decode(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"private","signature":""}}"#).unwrap();
+
+        let result = decoder
+            .decode(r#"{"type":"content_block_stop","index":0}"#)
+            .unwrap();
+
+        assert!(matches!(result, sse::DecodeResult::Continue(items) if items.is_empty()));
+    }
+
+    #[test]
+    fn unsigned_thinking_preserves_reasoning_text_and_tool_calls_until_message_stop() {
+        let mut decoder = AnthropicDecoder::default();
+        let mut items = Vec::new();
+        for event in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "checking"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Let me read that."}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_123", "name": "read"}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"README.md\"}"}}),
+            json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        ] {
+            let sse::DecodeResult::Continue(events) = decoder.decode(&event.to_string()).unwrap()
+            else {
+                panic!("expected the stream to continue");
+            };
+            items.extend(events);
+        }
+
+        assert_eq!(
+            items,
+            vec![
+                ModelEvent::Reasoning("checking".into()),
+                ModelEvent::Text("Let me read that.".into()),
+                ModelEvent::ToolCall {
+                    id: ToolCallId::from_provider("toolu_123"),
+                    name: "read".into(),
+                    arguments: json!({"path": "README.md"}).to_string(),
+                },
+            ]
+        );
         assert!(matches!(
-            decoder.decode(r#"{"type":"content_block_stop","index":0}"#),
-            Err(ProtocolError::InvalidResponse(_))
+            decoder.decode(r#"{"type":"message_stop"}"#).unwrap(),
+            sse::DecodeResult::Close(_)
         ));
+        assert_eq!(decoder.finalize().unwrap().1, Some(StopReason::EndTurn));
     }
 
     #[test]
@@ -497,7 +558,10 @@ mod tests {
 
         let result = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
 
-        assert!(matches!(result, sse::DecodeResult::Close(items) if items.is_empty()));
+        assert!(matches!(result, sse::DecodeResult::Close(items)
+        if items == vec![ModelEvent::Usage(ash_core::ModelUsage {
+            output_tokens: Some(1), complete: true, ..ash_core::ModelUsage::default()
+        })]));
         assert_eq!(decoder.finalize().unwrap().1, Some(StopReason::EndTurn));
     }
 

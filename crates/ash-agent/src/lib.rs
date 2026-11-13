@@ -1,5 +1,6 @@
 mod agent;
 mod capabilities;
+pub mod compaction;
 mod context;
 pub mod engine;
 mod extension;

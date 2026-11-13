@@ -1,6 +1,6 @@
 import { Tabs } from '@kobalte/core/tabs';
-import { createEffect, For, Show } from 'solid-js';
-import { Bug, Globe } from 'lucide-solid';
+import { createEffect, createMemo, For, onCleanup, onMount, Show } from 'solid-js';
+import { Bug } from 'lucide-solid';
 import { PanelSidebar } from './panel-sidebar';
 import { panelTitle, panelDescription, type Workspace, type PanelInstance } from '../panels';
 import { collapsed } from '../layout';
@@ -9,16 +9,16 @@ import { createMediaQuery } from '../media';
 import { PanelContent } from './panel-plugins';
 import { PanelTab } from './panel-tab';
 import { Icon } from './icon';
+import { FileIcon } from './file-icon';
 import { WorkspaceHeaderMenu } from './workspace-menu';
+import { createListMotion } from '../list-motion';
 
 function PanelIcon(props: { panel: PanelInstance }) {
-  const kind = props.panel.spec.kind;
-  if (kind === 'debug') return <Bug aria-hidden="true" />;
-  return kind === 'web' ? (
-    <Globe aria-hidden="true" />
-  ) : (
-    <Icon name={kind === 'agent' ? 'info' : kind === 'explorer' ? 'folder' : 'git'} />
-  );
+  const spec = props.panel.spec;
+  if (spec.kind === 'debug') return <Bug aria-hidden="true" />;
+  if (spec.kind === 'web') return <Icon name="web" />;
+  if (spec.kind === 'explorer' && spec.path) return <FileIcon path={spec.path} />;
+  return <Icon name={spec.kind === 'agent' ? 'info' : spec.kind === 'explorer' ? 'folder' : 'git'} />;
 }
 
 /** The host owns tab lifecycle; content and resource state belong to each plugin instance. */
@@ -46,12 +46,44 @@ export function WorkspacePanel(props: { workspace: Workspace }) {
 /** Resource tabs are shared by the session and board sidebars. */
 export function WorkspaceTabs(props: { workspace: Workspace }) {
   const workspace = props.workspace;
+  let anchor: HTMLDivElement | undefined;
+  const motion = createListMotion(
+    () => anchor?.parentElement ?? undefined,
+    (node) => node.dataset.tabValue!,
+  );
+  onCleanup(() => motion.dispose());
+  onMount(() => {
+    const list = anchor?.parentElement;
+    if (!list) return;
+    let size: string | undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      const next = `${entry.contentRect.width}/${entry.contentRect.height}`;
+      if (size !== undefined && next !== size) motion.cancel();
+      size = next;
+    });
+    observer.observe(list);
+    onCleanup(motion.bind(list));
+    list.addEventListener('keydown', motion.cancel);
+    onCleanup(() => {
+      observer.disconnect();
+      list.removeEventListener('keydown', motion.cancel);
+    });
+  });
+  const ids = createMemo(() => {
+    const ids = workspace.panels().map((panel) => panel.id);
+    // Measure before For reconciles; the fixed information tab anchors this workspace's list.
+    motion.beforeUpdate(workspace, ids);
+    return ids;
+  });
   return (
-    <For each={workspace.panels().map((panel) => panel.id)}>
+    <For each={ids()}>
       {(id) => {
         const panel = () => workspace.find(id)!;
         return (
           <PanelTab
+            ref={(node) => {
+              if (id === 'info') anchor = node;
+            }}
             value={id}
             title={panelTitle(panel())}
             description={panelDescription(panel())}

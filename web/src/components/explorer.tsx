@@ -50,7 +50,8 @@ export function Explorer(props: {
   const toggle = (row: TreeRow) => {
     setExpanded((previous) => {
       const next = new Set(previous);
-      next.has(row.path) ? next.delete(row.path) : next.add(row.path);
+      if (next.has(row.path)) next.delete(row.path);
+      else next.add(row.path);
       return next;
     });
     if (expanded().has(row.path) && !trees().has(row.path) && !pending().has(row.path)) void load(row.path);

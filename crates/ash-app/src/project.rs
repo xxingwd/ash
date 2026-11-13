@@ -1,9 +1,14 @@
 use anyhow::{Context, Result};
 use ash_core::AshError;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio::sync::{Mutex, OnceCell};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
+use tokio::sync::Mutex;
 
-type McpCells = BTreeMap<PathBuf, (String, Arc<OnceCell<Arc<ash_agent::McpManager>>>)>;
+type McpSlot = Arc<Mutex<Weak<ash_agent::McpManager>>>;
+type McpCells = BTreeMap<String, McpSlot>;
 
 #[derive(Default)]
 pub(crate) struct McpResources {
@@ -20,30 +25,50 @@ impl McpResources {
         let key = serde_json::to_value((directory, &servers))
             .and_then(|value| serde_json::to_string(&value))
             .map_err(|error| AshError::Config(error.into()))?;
-        let cell = {
+        let slot = {
             let mut connections = self.connections.lock().await;
-            let entry = connections
-                .entry(directory.to_path_buf())
-                .or_insert_with(|| (key.clone(), Arc::new(OnceCell::new())));
-            if entry.0 != key {
-                *entry = (key, Arc::new(OnceCell::new()));
-            }
-            entry.1.clone()
+            // Slots only contain weak references. Remove idle slots so paths and
+            // server credentials do not accumulate after their manager is gone.
+            retain_live(&mut connections);
+            connections
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(Weak::new())))
+                .clone()
         };
-        cell.get_or_try_init(|| async {
-            let mut manager = ash_agent::McpManager::new();
-            for server in servers {
-                manager.connect_in(server, directory).await?;
-            }
-            Ok(Arc::new(manager))
-        })
-        .await
-        .cloned()
+        let mut manager = slot.lock().await;
+        if let Some(manager) = manager.upgrade() {
+            return Ok(manager);
+        }
+        let mut created = ash_agent::McpManager::new();
+        for server in servers {
+            created.connect_in(server, directory).await?;
+        }
+        let created = Arc::new(created);
+        *manager = Arc::downgrade(&created);
+        Ok(created)
     }
 
     pub async fn clear(&self) {
         self.connections.lock().await.clear();
     }
+
+    pub fn prune(&self) {
+        if let Ok(mut connections) = self.connections.try_lock() {
+            retain_live(&mut connections);
+        }
+    }
+}
+
+fn retain_live(connections: &mut McpCells) {
+    connections.retain(|_, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        match slot.try_lock() {
+            Ok(manager) => manager.strong_count() > 0,
+            Err(_) => true,
+        }
+    });
 }
 
 pub fn canonical_working_dir(directory: PathBuf) -> Result<PathBuf> {
@@ -80,16 +105,44 @@ mod tests {
             env: None,
         };
         assert!(resources.get(first.path(), vec![broken]).await.is_err());
-        let replacement = resources.get(first.path(), vec![]).await.unwrap();
-        assert!(!Arc::ptr_eq(&a, &replacement));
+        let restored = resources.get(first.path(), vec![]).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &restored));
         assert!(Arc::ptr_eq(
             &b,
             &resources.get(second.path(), vec![]).await.unwrap()
         ));
         resources.clear().await;
         assert!(!Arc::ptr_eq(
-            &replacement,
+            &restored,
             &resources.get(first.path(), vec![]).await.unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn dropped_managers_are_not_kept_by_the_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = McpResources::default();
+        let manager = resources.get(directory.path(), vec![]).await.unwrap();
+        let weak = Arc::downgrade(&manager);
+        drop(manager);
+        assert!(weak.upgrade().is_none());
+        let replacement = resources.get(directory.path(), vec![]).await.unwrap();
+        let replacement_weak = Arc::downgrade(&replacement);
+        drop(replacement);
+        resources.clear().await;
+        assert!(replacement_weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_reuse_one_manager_for_the_same_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = Arc::new(McpResources::default());
+        let (first, second) = tokio::join!(
+            resources.get(directory.path(), vec![]),
+            resources.get(directory.path(), vec![]),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

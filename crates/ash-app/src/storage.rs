@@ -1,3 +1,4 @@
+mod bots;
 mod images;
 mod messages;
 mod requests;
@@ -156,12 +157,23 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, "PRAGMA user_version=20; COMMIT;"].concat()).map_err(db)?;
-                    } else if version != 20 {
-                        return Err(db(format!("unsupported schema version {version}; expected 20 (use scripts/migrate-schema20.py for schema 19; upgrade older schemas in order; see MIGRATING.md for reconstruction limits)")));
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, bots::SCHEMA, "PRAGMA user_version=21; COMMIT;"].concat()).map_err(db)?;
+                    } else if version == 20 {
+                        // A web schema 20 has no Bot tables. The Bot worktree used
+                        // schema 20 for a different layout, so never pass it to the
+                        // web migration or recovery as if it were compatible.
+                        let bot_schema: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bots')", [], |r| r.get(0)).map_err(db)?;
+                        return Err(db(if bot_schema {
+                            "schema 20 with Bot tables is a Bot-worktree database, not the main web schema 20; schema 21 does not import Bot-worktree data. Keep it in a separate data directory or reconcile it manually; see MIGRATING.md"
+                        } else {
+                            "schema 20 requires migration before opening; stop Ash and run scripts/migrate-schema21.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"
+                        }));
+                    } else if version != 21 {
+                        return Err(db(format!("unsupported schema version {version}; expected 21 (upgrade in order: scripts/migrate-schema20.py for schema 19, then scripts/migrate-schema21.py for schema 20; see MIGRATING.md)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
+                    bots::recover(&mut connection, &now())?;
                     Ok::<_, AshError>((connection, lock))
                 })();
                 match opened {
@@ -597,6 +609,41 @@ impl Store {
         )
         .await
     }
+}
+pub(super) fn submit_in(
+    tx: &rusqlite::Transaction<'_>,
+    branch_id: BranchId,
+    id: MessageId,
+    input: Input,
+    origin: ash_core::InputOrigin,
+    reply_to: Option<MessageRef>,
+    mode: ash_core::InputMode,
+) -> Result<(Message, bool)> {
+    let title = input
+        .title()
+        .map(|text| text.chars().take(100).collect::<String>());
+    let submitted = messages::enqueue_in(
+        tx,
+        messages::Submission {
+            mode,
+            id,
+            branch_id,
+            input,
+            origin,
+            reply_to,
+            created_at: now(),
+        },
+    )?;
+    if submitted.inserted {
+        tx.execute(
+            "UPDATE sessions SET title=coalesce(title,?2) WHERE id=?1",
+            params![submitted.message.session_id.to_string(), title],
+        )
+        .map_err(db)?;
+    }
+    Ok((submitted.message, submitted.inserted))
+}
+impl Store {
     pub async fn send_mode(
         &self,
         branch_id: BranchId,
@@ -617,33 +664,20 @@ impl Store {
                     return Err(AppError::Conflict.into());
                 }
             }
-            let title = input
-                .title()
-                .map(|text| text.chars().take(100).collect::<String>());
             let tx = c.transaction().map_err(db)?;
-            let submitted = messages::enqueue_in(
+            let (message, inserted) = submit_in(
                 &tx,
-                messages::Submission {
-                    mode,
-                    id,
-                    branch_id,
-                    input,
-                    origin: source.map_or(ash_core::InputOrigin::User, |source| {
-                        ash_core::InputOrigin::Agent { source }
-                    }),
-                    reply_to,
-                    created_at: now(),
-                },
+                branch_id,
+                id,
+                input,
+                source.map_or(ash_core::InputOrigin::User, |source| {
+                    ash_core::InputOrigin::Agent { source }
+                }),
+                reply_to,
+                mode,
             )?;
-            if submitted.inserted {
-                tx.execute(
-                    "UPDATE sessions SET title=coalesce(title,?2) WHERE id=?1",
-                    params![submitted.message.session_id.to_string(), title],
-                )
-                .map_err(db)?;
-            }
             tx.commit().map_err(db)?;
-            Ok((Arc::new(submitted.message), submitted.inserted))
+            Ok((Arc::new(message), inserted))
         })
         .await
     }
@@ -800,7 +834,7 @@ fn create_session_in(tx: &rusqlite::Transaction<'_>, value: &Session) -> Result<
     } else if value.root_id != value.id {
         return Err(AppError::Conflict.into());
     }
-    tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
+    tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,title,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?8)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, value.title, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
     messages::create_root(tx, &Branch::root(value.selected_branch_id, value.id))?;
     Ok(())
 }
@@ -810,7 +844,7 @@ mod schema_tests {
     use super::*;
 
     #[tokio::test]
-    async fn new_databases_use_schema_twenty_and_reopen() {
+    async fn new_databases_use_schema_twenty_one_and_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).await.unwrap();
         store.close().await.unwrap();
@@ -818,7 +852,15 @@ mod schema_tests {
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
+        let bots: i64 = database
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='bots'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bots, 1);
         drop(database);
         Store::open(directory.path())
             .await
@@ -826,6 +868,62 @@ mod schema_tests {
             .close()
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_twenty_is_rejected_before_recovery_without_rewriting_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE original(payload TEXT);\n                 INSERT INTO original VALUES('{\"kind\":\"context_baseline\",\"values\":[]}');\n                 PRAGMA user_version=20;",
+            )
+            .unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("schema 20 was accepted"),
+        };
+        assert!(error.contains("schema 20"), "{error}");
+        assert!(error.contains("migrate-schema21.py"), "{error}");
+        assert!(!error.contains("migrate-schema20.py"), "{error}");
+        assert!(!error.contains("Bot-worktree"), "{error}");
+        let version: i64 = database
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+        let payload: String = database
+            .query_row("SELECT payload FROM original", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(payload, r#"{"kind":"context_baseline","values":[]}"#);
+    }
+
+    #[tokio::test]
+    async fn bot_worktree_schema_twenty_is_rejected_separately() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE sessions(id TEXT PRIMARY KEY);\n                 CREATE TABLE bots(session_id TEXT PRIMARY KEY REFERENCES sessions(id));\n                 INSERT INTO sessions VALUES('s');\n                 INSERT INTO bots VALUES('s');\n                 PRAGMA user_version=20;",
+            )
+            .unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("Bot-worktree schema 20 was accepted"),
+        };
+        assert!(error.contains("Bot-worktree"), "{error}");
+        assert!(!error.contains("migrate-schema21.py"), "{error}");
+        assert_eq!(
+            database
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            20
+        );
+        assert_eq!(
+            database
+                .query_row("SELECT count(*) FROM bots", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -841,8 +939,9 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("schema 19 was accepted"),
         };
-        assert!(error.contains("expected 20"), "{error}");
+        assert!(error.contains("expected 21"), "{error}");
         assert!(error.contains("migrate-schema20.py"), "{error}");
+        assert!(error.contains("migrate-schema21.py"), "{error}");
         assert!(!error.contains("migrate-schema19.py"), "{error}");
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))

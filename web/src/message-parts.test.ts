@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import type { Message, Part } from './protocol';
 import { hasProcessContent, partIsActive, partitionParts } from './message-parts';
 
@@ -87,6 +87,55 @@ describe('partial message process folding', () => {
     };
     expect(partitionParts([read], [], new Map([['read', []]]))).toEqual({ process: [], outside: [] });
     expect(partitionParts([read], [])).toEqual({ process: ['read'], outside: [] });
+  });
+  it('retains a continuous suffix while parallel work is unfinished', () => {
+    const parts = ['finished', 'running', 'later-finished', 'answer'].map((id, position) => ({
+      ...text(id),
+      position,
+    }));
+    expect(partitionParts(parts, ['running', 'answer'])).toEqual({
+      process: ['finished'],
+      outside: ['running', 'later-finished', 'answer'],
+    });
+    expect(partitionParts(parts, ['answer'])).toEqual({
+      process: ['finished', 'running', 'later-finished'],
+      outside: ['answer'],
+    });
+  });
+  it('retains the group representative when a later member is outside', () => {
+    const call = (id: string) => ({
+      id,
+      partId: id,
+      name: 'read',
+      preview: { description: id, resource: null, changes: null },
+      inputReadable: true,
+    });
+    const reads = new Map([
+      ['first', [call('first'), call('second')]],
+      ['second', []],
+    ]);
+    const first: Part = {
+      id: 'first',
+      position: 1,
+      durability: 'confirmed',
+      body: {
+        kind: 'tool',
+        call_id: 'first',
+        name: 'read',
+        progress: { kind: 'running', preview: call('first').preview },
+      },
+    };
+    expect(partitionParts([text('before'), first, text('after')], ['second'], reads)).toEqual({
+      process: ['before'],
+      outside: ['first', 'after'],
+    });
+  });
+  it('does not let an input receipt retain completed output after it', () => {
+    expect(
+      partitionParts([text('receipt'), text('middle'), text('answer')], ['receipt', 'answer'], undefined, [
+        'receipt',
+      ]),
+    ).toEqual({ process: ['receipt', 'middle'], outside: ['answer'] });
   });
   it('uses a reasoning completion fact even when it is the newest loaded part', () => {
     const thought: Part = {

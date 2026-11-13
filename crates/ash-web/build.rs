@@ -8,12 +8,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
         return Ok(());
     }
-    let web = Path::new(&env::var("CARGO_MANIFEST_DIR")?)
-        .join("../../web")
+    let root = Path::new(&env::var("CARGO_MANIFEST_DIR")?)
+        .join("../..")
         .canonicalize()?;
     let output = env::var("OUT_DIR")?;
     // Cargo builds must not reinstall dependencies used by a running Vite server.
-    let frontend = Path::new(&output).join("frontend");
+    let web = root.join("web");
+    let frontend = Path::new(&output).join("frontend/web");
     fs::create_dir_all(&frontend)?;
     for source in [
         "src",

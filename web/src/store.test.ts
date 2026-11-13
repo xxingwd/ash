@@ -1,4 +1,4 @@
-import { afterEach, describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
   facts,
   openedProject,
@@ -43,6 +43,7 @@ describe('session activity ordering', () => {
     last_result: null,
     queued: 0,
     dispatch_enabled: false,
+    bot_enabled: null,
     stopping: false,
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
     current_step: null,
@@ -313,6 +314,7 @@ describe('single canonical session state', () => {
       last_result: null,
       queued: 0,
       dispatch_enabled: false,
+      bot_enabled: null,
       stopping: false,
       usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
       current_step: null,

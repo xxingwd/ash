@@ -29,8 +29,9 @@ export function Tooltip(props: TooltipProps) {
 function TooltipBody(props: TooltipProps) {
   const context = useTooltipContext();
   const trigger = children(() => props.children);
-  const mount = createMemo(() => {
-    if (!context.isOpen()) return undefined;
+  const mount = createMemo<HTMLElement | undefined>((previous) => {
+    // Presence keeps the portal alive during exit; retain its positioning context until it unmounts.
+    if (!context.isOpen()) return context.contentPresent() ? previous : undefined;
     // Drawers move existing controls: resolve their current modal when opening, not at mount.
     const element = trigger.toArray().find((node): node is HTMLElement => node instanceof HTMLElement);
     return props.portalMount?.() ?? element?.closest<HTMLElement>('[role="dialog"]') ?? undefined;

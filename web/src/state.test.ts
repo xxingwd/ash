@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'vite-plus/test';
 import { Projection } from './state';
 import { processGaps } from './process-ranges';
 import type { Message, Session, Snapshot } from './protocol';
@@ -46,6 +46,38 @@ const snapshot = (messages: Message[]): Snapshot => ({
   branches: [],
   messages,
 });
+describe('session membership', () => {
+  const session = { id: 'bot', project_id: 'project', archived: true } as Session;
+  const projectSnapshot = (sessions: Session[]): Snapshot => ({
+    ...snapshot([]),
+    scope: { kind: 'project', project_id: 'project' },
+    sessions,
+  });
+
+  it('distinguishes unobserved sessions from explicit deletion, even before any snapshot', () => {
+    const state = new Projection();
+    expect(state.sessionPresence('bot')).toBe('unknown');
+    state.apply({ kind: 'session_deleted', session_id: 'bot' });
+    expect(state.sessionPresence('bot')).toBe('deleted');
+    state.resetInstance();
+    expect(state.sessionPresence('bot')).toBe('unknown');
+  });
+
+  it('uses complete project snapshots for offline deletion without hiding archived members', () => {
+    const state = new Projection();
+    state.install(projectSnapshot([session]));
+    expect(state.sessionPresence('bot')).toBe('present');
+    state.install(projectSnapshot([]));
+    expect(state.sessionPresence('bot')).toBe('deleted');
+    expect(state.sessionPresence('never-seen')).toBe('unknown');
+    expect(state.sessionPresence('other')).toBe('unknown');
+    state.apply({ kind: 'session', view: session });
+    expect(state.sessionPresence('bot')).toBe('present');
+    state.resetInstance();
+    expect(state.sessionPresence('never-seen')).toBe('unknown');
+  });
+});
+
 describe('canonical message projection', () => {
   it('does not reuse confirmed identities from another service instance', () => {
     const state = new Projection();

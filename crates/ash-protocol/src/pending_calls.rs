@@ -1,13 +1,6 @@
 use ash_core::{ModelEvent, ProtocolError, ToolCallId};
 use serde_json::Value;
 
-pub const fn usage_event(input_tokens: u64, output_tokens: u64) -> ModelEvent {
-    ModelEvent::Usage {
-        input_tokens,
-        output_tokens,
-    }
-}
-
 /// A tool call being accumulated from incremental stream deltas.
 ///
 /// Providers deliver the call in fragments: an opening event may or may not
@@ -262,18 +255,6 @@ mod tests {
                 id: ToolCallId::from_provider("call_1"),
                 name: "read".to_string(),
                 arguments: json!({"path": "new"}).to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn usage_helper_is_provider_neutral() {
-        let usage = usage_event(120, 25);
-        assert_eq!(
-            usage,
-            ModelEvent::Usage {
-                input_tokens: 120,
-                output_tokens: 25,
             }
         );
     }

@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from 'solid-js';
+import { createScrollMotion } from './scroll-motion';
 import type { PaneReading } from './pane-state';
 import { assignScroll, placedScroll } from './reading';
 
@@ -17,6 +18,7 @@ export function createConversationScroll(options: {
   let restoring = true;
   let dragging = false;
   let frame = 0;
+  const bottomMotion = createScrollMotion();
   let measuredEnd = 0;
   const end = (host: HTMLElement) => Math.max(0, host.scrollHeight - host.clientHeight);
   const recordPosition = (host: HTMLElement, current: ScrollReading) => {
@@ -32,6 +34,7 @@ export function createConversationScroll(options: {
     setAtBottom(end(host) - host.scrollTop <= 24);
   };
   const pause = () => {
+    bottomMotion.cancel();
     const current = reading();
     if (current) current.following = false;
   };
@@ -45,13 +48,15 @@ export function createConversationScroll(options: {
       // A hidden viewport has no layout. Keep restoration pending until it is visible.
       if (!current || !host.clientHeight) return;
       if (current.jumpTo) {
+        bottomMotion.cancel();
         const target = options.mountMessage(current.jumpTo);
         if (!target) return;
         current.jumpTo = undefined;
         const bounds = target.getBoundingClientRect();
         const offset = bounds.top - host.getBoundingClientRect().top - host.clientTop;
         assignScroll(host, host.scrollTop + offset - (host.clientHeight - bounds.height) / 2);
-      } else if (restoring && !current.following) {
+      } else if (bottomMotion.active()) return;
+      else if (restoring && !current.following) {
         if (!current.anchor || !options.restoreAnchor(current.anchor.messageId, current.anchor.offset))
           assignScroll(host, current.scrollTop);
       } else if (current.following && !dragging && !window.getSelection()?.toString())
@@ -62,12 +67,16 @@ export function createConversationScroll(options: {
   };
   createEffect(
     on(reading, () => {
+      bottomMotion.cancel();
       restoring = true;
       setAtBottom(true);
       schedule();
     }),
   );
-  onCleanup(() => cancelAnimationFrame(frame));
+  onCleanup(() => {
+    cancelAnimationFrame(frame);
+    bottomMotion.cancel();
+  });
   const onScroll = () => {
     const host = options.host();
     const placed = placedScroll(host);
@@ -79,6 +88,7 @@ export function createConversationScroll(options: {
     // Layout can clamp a previous placement before the next size notification.
     // Only a scroll through stable geometry changes following; gestures can pause it directly.
     if (placed || !moved || resized) return;
+    bottomMotion.cancel();
     current.following = atBottom() && !dragging;
     if (!current.following) options.onScrollAway(host);
   };
@@ -86,6 +96,9 @@ export function createConversationScroll(options: {
     atBottom,
     schedule,
     pause,
+    interrupt() {
+      if (bottomMotion.active()) pause();
+    },
     onScroll,
     dragging: () => dragging,
     onDragChange(active: boolean) {
@@ -96,12 +109,28 @@ export function createConversationScroll(options: {
     toBottom() {
       const current = reading();
       if (!current) return;
+      bottomMotion.cancel();
       current.jumpTo = undefined;
       current.following = true;
+      restoring = false;
       window.getSelection()?.removeAllRanges();
       const host = options.host();
-      assignScroll(host, end(host));
-      recordPosition(host, current);
+      bottomMotion.start({
+        host,
+        target: () => end(host),
+        place: (top) => {
+          assignScroll(host, top);
+          recordPosition(host, current);
+        },
+        canContinue: () => {
+          if (reading() !== current || !host.clientHeight) return false;
+          if (dragging || window.getSelection()?.toString()) {
+            pause();
+            return false;
+          }
+          return true;
+        },
+      });
     },
   };
 }

@@ -28,7 +28,30 @@ pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<Opt
     let Some(result) = execution.result() else {
         return Err(AppError::Conflict.into());
     };
-    let content = completion_content(tx, execution.id)?;
+    let mut content = completion_content(tx, execution.id)?;
+    let bot = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE session_id=?1)",
+            [parent_id.to_string()],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db)?;
+    if bot {
+        let requests = super::bots::task_sources_in(tx, execution.id)?;
+        if !requests.is_empty() {
+            content.insert(
+                0,
+                Content::Text(format!(
+                    "<requests request_ids=\"{}\"/>",
+                    requests
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )),
+            );
+        }
+    }
     let id = MessageId::from(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         format!("ash.agent_finished/{}", execution.id).as_bytes(),
@@ -36,7 +59,11 @@ pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<Opt
     let notice = messages::enqueue_in(
         tx,
         messages::Submission {
-            mode: InputMode::Inject,
+            mode: if bot {
+                InputMode::Followup
+            } else {
+                InputMode::Inject
+            },
             id,
             branch_id: parent.selected_branch_id,
             input: Input { content },
@@ -146,12 +173,24 @@ fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<
 }
 
 impl Store {
+    #[cfg(test)]
     pub async fn create_agent(
         &self,
         value: crate::Session,
         source: MessageRef,
         spec: serde_json::Value,
         initial: (MessageId, Input),
+    ) -> Result<(crate::Session, Arc<Message>, bool)> {
+        self.create_agent_for_request(value, source, spec, initial, None)
+            .await
+    }
+    pub async fn create_agent_for_request(
+        &self,
+        value: crate::Session,
+        source: MessageRef,
+        spec: serde_json::Value,
+        initial: (MessageId, Input),
+        request: Option<MessageId>,
     ) -> Result<(crate::Session, Arc<Message>, bool)> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
@@ -192,6 +231,9 @@ impl Store {
                 Err(ash_core::AshError::App(AppError::NotFound)) => {}
                 Err(error) => return Err(error),
             }
+            if let Some(request) = request {
+                super::bots::validate_request_in(&tx, source.session_id, request)?;
+            }
             super::create_session_in(&tx, &value)?;
             let input = Arc::new(
                 messages::enqueue_in(
@@ -222,6 +264,9 @@ impl Store {
                 ],
             )
             .map_err(db)?;
+            if let Some(request) = request {
+                super::bots::associate_task_in(&tx, input.id, request)?;
+            }
             tx.commit().map_err(db)?;
             Ok((value, input, true))
         })

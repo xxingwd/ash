@@ -1,0 +1,41 @@
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--step-gap);
+  width: 100%;
+  min-width: 0;
+}
+.transcript[data-motion] {
+  overflow: clip;
+}
+.processFrame {
+  position: relative;
+  min-width: 0;
+}
+.processWindow {
+  display: flex;
+  flex-direction: column;
+  gap: var(--step-gap);
+  width: 100%;
+  min-width: 0;
+  line-height: 1.6;
+  max-height: max(min(18lh, 54dvh), var(--retained-height, 0px));
+  /* Overlay-thumb clearance scales with text, not fixed control spacing. */
+  padding-right: 0.5rem;
+  overflow-y: auto;
+  overflow-anchor: none;
+  scrollbar-width: none;
+}
+/* Folding hides only the completed prefix; retained work keeps natural height. */
+.processFrame[data-collapsed='true'] .processWindow {
+  max-height: none;
+  overflow: visible;
+}
+/* Placement owns each Step's external layout and remembered intrinsic height. */
+.processWindow > :global(.conversation-step) {
+  flex-shrink: 0;
+}
+.processWindow > :global(.conversation-step[data-process][data-measured]) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--step-height);
+}

@@ -81,7 +81,7 @@ export function headerLabel(tool: Tool, directory?: string) {
   };
 }
 
-/** Consecutive reads are grouped within their owning Message. */
+/** Consecutive reads join a group once running; the first member owns the group key. */
 export function readGroups(messages: readonly Message[]) {
   const groups = new Map<string, ToolCall[]>();
   for (const message of messages) {
@@ -91,21 +91,22 @@ export function readGroups(messages: readonly Message[]) {
       if (previous !== undefined && part.position !== previous + 1) group = undefined;
       previous = part.position;
       if ((part.body.kind === 'text' || part.body.kind === 'reasoning') && !part.body.text) continue;
+      if (part.body.kind !== 'tool' || part.body.progress.kind === 'preparing') {
+        group = undefined;
+        continue;
+      }
       const call = toolOf(part);
-      if (
-        call?.preview.resource?.kind === 'file' &&
-        call.preview.resource.read &&
-        part.body.kind === 'tool' &&
-        part.body.progress.kind === 'finished'
-      ) {
-        if (group) {
-          group.push(call);
-          groups.set(part.id, []);
-        } else {
-          group = [call];
-          groups.set(part.id, group);
-        }
-      } else group = undefined;
+      if (!call || call.preview.resource?.kind !== 'file' || !call.preview.resource.read) {
+        group = undefined;
+        continue;
+      }
+      if (group) {
+        group.push(call);
+        groups.set(part.id, []);
+      } else {
+        group = [call];
+        groups.set(part.id, group);
+      }
     }
   }
   return groups;

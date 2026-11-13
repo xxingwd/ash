@@ -1,0 +1,82 @@
+/* Explicit text controls and the unstyled input slots owned by the shared form roots.
+ * Never style native hidden checkbox/switch/file inputs through a global element rule. */
+.text-input,
+:is(.form-field, .dialog-field) > :is(input, textarea) {
+  min-width: 0;
+  min-height: var(--field-height);
+  border: 0;
+  border-radius: var(--field-radius);
+  background: var(--surface);
+  padding: var(--field-padding);
+  accent-color: var(--text);
+}
+:is(.text-input, :is(.form-field, .dialog-field) > :is(input, textarea)):focus {
+  outline: none;
+  box-shadow: none;
+  background: var(--surface-2);
+}
+:is(.text-input, :is(.form-field, .dialog-field) > :is(input, textarea))::placeholder {
+  color: var(--quiet);
+}
+:is(.text-input, :is(.form-field, .dialog-field) > :is(input, textarea))[aria-invalid='true'] {
+  background: var(--danger-bg);
+}
+:is(.text-input, :is(.form-field, .dialog-field) > :is(input, textarea)):disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .text-input,
+  :is(.form-field, .dialog-field) > :is(input, textarea) {
+    font-size: 1rem;
+    min-height: var(--control-height-touch);
+  }
+}
+
+/* Shared form composition for FormField, labeled SelectField and Kobalte NumberField.
+ * The root owns label spacing and the unstyled Kobalte input/textarea slots, not pages.
+ * Compact fields are explicit through .form-field; ordinary dialog fields keep their
+ * original regular size through .dialog-field. Neither depends on a business ancestor.
+ */
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--field-gap);
+  min-width: 0;
+  margin: 0;
+}
+.form-field > .field-label {
+  display: block;
+  margin: 0;
+  font-size: var(--font-size-label);
+}
+.form-field > :is(input, textarea) {
+  width: 100%;
+  min-height: var(--control-height);
+  border-radius: var(--control-radius);
+  padding: var(--control-padding);
+}
+.form-field > textarea {
+  min-height: 96px;
+  resize: vertical;
+  font-family: var(--font-code);
+  line-height: var(--line-height-description);
+}
+.dialog-field > label {
+  display: block;
+  margin: var(--space-3) 0 6px;
+  font-size: var(--font-size-label);
+}
+.dialog-field > input {
+  width: 100%;
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .form-field > input {
+    min-height: var(--control-height-touch);
+  }
+}
+@media (forced-colors: active) {
+  :is(.text-input, :is(.form-field, .dialog-field) > :is(input, textarea)):focus {
+    outline: 2px solid Highlight;
+  }
+}

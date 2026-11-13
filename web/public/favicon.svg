@@ -1,1 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" rx="10" fill="#242424"/><path d="M18.5 8h4L33 32h-6.5l-2-5H15l-2 5H7L18.5 8Zm2 7-3.4 7h6.5l-3.1-7Z" fill="#fcfcfb" fill-rule="evenodd"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+  <defs>
+    <path id="ash-mark" d="M14 3h5l11 26h-7l-2-5H10l-2 5H2L14 3Zm1.7 8L12 19h7.3l-3.6-8Z" fill-rule="evenodd"/>
+  </defs>
+  <rect width="40" height="40" rx="10" fill="#242424"/>
+  <use href="#ash-mark" transform="translate(4 4)" fill="#fcfcfb"/>
+</svg>

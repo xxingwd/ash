@@ -24,12 +24,13 @@ type AppActions = {
   removeProject: (directory: string) => void;
   addProject: (project: Project) => Promise<void>;
   refresh: () => Promise<void>;
-  copyText: (text: string) => Promise<void>;
+  copyText: (text: string) => Promise<boolean>;
   submit: (event: SubmitEvent, origin: PaneOrigin) => Promise<void>;
   draftChanged: (view: SessionView) => void;
   jumpToMessage: (id: string, origin: PaneOrigin) => void;
   showBoard: () => void;
   showSessions: () => void;
+  showBots: () => void;
   previewSession: (id: string) => SessionView | null;
   filterBoard: (patch: Partial<BoardFilters>) => void;
 };

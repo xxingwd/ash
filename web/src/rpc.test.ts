@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { RpcClient } from './rpc';
 import type { Snapshot } from './protocol';
 import { bandwidth } from './bandwidth';
@@ -45,16 +45,18 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('RPC connection boundaries', () => {
   it('requires protocol v11 and rejects obsolete versions', async () => {
-    const client = new RpcClient();
-    const pending = client.connect();
-    const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
-    const socket = Socket.instances.at(-1)!;
-    socket.onopen?.();
-    await Promise.resolve();
-    expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 11 } });
-    socket.respond({ protocol_version: 10, instance_id: 'old-instance' });
-    await rejected;
-    expect(socket.readyState).toBe(3);
+    for (const protocol_version of [10, 8]) {
+      const client = new RpcClient();
+      const pending = client.connect();
+      const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
+      const socket = Socket.instances.at(-1)!;
+      socket.onopen?.();
+      await Promise.resolve();
+      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 11 } });
+      socket.respond({ protocol_version, instance_id: 'old-instance' });
+      await rejected;
+      expect(socket.readyState).toBe(3);
+    }
   });
 
   it('requests five messages in the initial session subscription', async () => {

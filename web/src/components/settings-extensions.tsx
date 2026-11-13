@@ -1,42 +1,40 @@
 import { IconButton } from './icon-button';
-import { CheckField } from './check-field';
+import { SwitchField } from './switch-field';
 import { FormField } from './form-field';
 import { SettingsAdvanced } from './settings-advanced';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
 import { Collapsible } from '@kobalte/core/collapsible';
-import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { Tabs } from '@kobalte/core/tabs';
+import { createMemo, createSignal, For, onMount, Show, type JSX } from 'solid-js';
+import { Portal } from 'solid-js/web';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
 import { header, openedProject } from '../store';
-import { useSettingsRequest, type ExtensionConfiguration, type McpServer, type Skill } from '../settings-api';
+import {
+  useSettingsRequest,
+  jsonArgs,
+  jsonObject,
+  importMcpServers,
+  type ExtensionConfiguration,
+  type McpServer,
+  type Skill,
+} from '../settings-api';
 import { SettingsFeedback } from './settings-models';
 import { Icon, Spinner } from './icon';
 import { SelectField } from './select-field';
+import styles from './settings-extensions.module.css';
 
 type EditableServer = McpServer & { key: string; argsText?: string; envText?: string };
-function jsonObject(value: string): Record<string, string> | null {
-  const parsed: unknown = JSON.parse(value || '{}');
-  if (parsed === null) return null;
-  if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    Array.isArray(parsed) ||
-    Object.values(parsed).some((value) => typeof value !== 'string')
-  )
-    throw new Error('环境变量需要是值为字符串的 JSON 对象。');
-  return parsed as Record<string, string>;
-}
-function jsonArgs(value: string): string[] {
-  const parsed: unknown = JSON.parse(value || '[]');
-  if (!Array.isArray(parsed) || parsed.some((value) => typeof value !== 'string'))
-    throw new Error('启动参数需要是字符串组成的 JSON 数组。');
-  return parsed as string[];
-}
-export function ExtensionsSettings() {
+export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined }) {
   const request = useSettingsRequest();
   const [loaded, setLoaded] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
+  const [refreshing, setRefreshing] = createSignal(false);
+  const [tab, setTab] = createSignal('skills');
   const [servers, setServers] = createSignal<EditableServer[]>([]);
+  const [savedServers, setSavedServers] = createSignal('');
+  const [savedDisabled, setSavedDisabled] = createSignal('');
   const [disabled, setDisabled] = createSignal<string[]>([]);
   const [skills, setSkills] = createSignal<Skill[]>([]);
   const [importText, setImportText] = createSignal('');
@@ -48,6 +46,34 @@ export function ExtensionsSettings() {
     return openedProject()?.directory;
   });
   const keys = createMemo(() => servers().map((s) => s.key));
+  const skillNames = createMemo(() => skills().map((skill) => skill.name));
+  const serverDraft = createMemo(() =>
+    JSON.stringify(
+      servers().map((s) => ({
+        name: s.name,
+        command: s.command,
+        enabled: s.enabled,
+        args: s.argsText ?? JSON.stringify(s.args, null, 2),
+        env: s.envText ?? JSON.stringify(s.env ?? {}, null, 2),
+      })),
+    ),
+  );
+  const disabledDraft = createMemo(() => JSON.stringify([...disabled()].sort()));
+  const serversDirty = () => loaded() && serverDraft() !== savedServers();
+  const dirty = () => loaded() && (serversDirty() || disabledDraft() !== savedDisabled());
+  function markSaved() {
+    setSavedServers(serverDraft());
+    setSavedDisabled(disabledDraft());
+  }
+  function loadServers(values: McpServer[]) {
+    setServers((current) =>
+      values.map((server) => ({
+        ...server,
+        key: current.find((item) => item.name === server.name)?.key ?? newId(),
+      })),
+    );
+    setSavedServers(serverDraft());
+  }
   const skillUrl = () =>
     `/api/settings/skills${directory() ? `?directory=${encodeURIComponent(directory()!)}` : ''}`;
   async function load() {
@@ -59,43 +85,36 @@ export function ExtensionsSettings() {
       return { config, skills };
     });
     if (result) {
-      setServers(result.config.mcp_servers.map((s) => ({ ...s, key: newId() })));
+      loadServers(result.config.mcp_servers);
       setDisabled(result.config.disabled_skills);
       setSkills(result.skills);
+      markSaved();
       setLoaded(true);
     }
   }
   onMount(() => void load());
+  async function refresh() {
+    setRefreshing(true);
+    if (tab() === 'skills') {
+      const result = await request.run((signal) => api<Skill[]>(skillUrl(), { signal }));
+      if (result) setSkills(result);
+    } else {
+      const result = await request.run((signal) =>
+        api<ExtensionConfiguration>('/api/settings/extensions', { signal }),
+      );
+      if (result) loadServers(result.mcp_servers);
+    }
+    setRefreshing(false);
+  }
   function update(key: string, change: Partial<EditableServer>) {
     setServers((values) => values.map((s) => (s.key === key ? { ...s, ...change } : s)));
   }
   function importServers() {
     try {
-      const parsed: unknown = JSON.parse(importText());
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        !('mcpServers' in parsed) ||
-        !parsed.mcpServers ||
-        typeof parsed.mcpServers !== 'object' ||
-        Array.isArray(parsed.mcpServers)
-      )
-        throw new Error('请粘贴包含 mcpServers 的 MCP 配置。');
-      const incoming = Object.entries(parsed.mcpServers).map(([name, raw]) => {
-        if (!raw || typeof raw !== 'object' || !('command' in raw) || typeof raw.command !== 'string')
-          throw new Error(`${name} 缺少启动命令。目前支持 stdio MCP 服务。`);
-        const server = raw as Record<string, unknown>;
-        return {
-          key: newId(),
-          name,
-          command: server.command as string,
-          args: jsonArgs(JSON.stringify(server.args ?? [])),
-          env: jsonObject(JSON.stringify(server.env ?? {})),
-          enabled: true,
-        };
-      });
-      const duplicate = incoming.find((item) => servers().some((s) => s.name === item.name));
-      if (duplicate) throw new Error(`MCP 服务 ${duplicate.name} 已存在。`);
+      const incoming = importMcpServers(importText(), servers()).map((server) => ({
+        ...server,
+        key: newId(),
+      }));
       setServers((values) => [...values, ...incoming]);
       setImportText('');
       request.setError('');
@@ -106,6 +125,7 @@ export function ExtensionsSettings() {
   }
   async function save(event: SubmitEvent) {
     event.preventDefault();
+    setSaving(true);
     const result = await request.run(async (signal) => {
       const config: ExtensionConfiguration = {
         mcp_servers: servers().map((s) => ({
@@ -120,16 +140,10 @@ export function ExtensionsSettings() {
       await api('/api/settings/extensions', { method: 'PUT', signal, body: config });
       return true;
     });
-    if (result) request.setMessage('扩展配置已保存，后续执行立即使用新配置。');
-  }
-  async function refreshSkills() {
-    const result = await request.run(async (signal) => {
-      await api('/api/settings/skills/reload', { method: 'POST', signal });
-      return api<Skill[]>(skillUrl(), { signal });
-    });
+    setSaving(false);
     if (result) {
-      setSkills(result);
-      request.setMessage('技能已重新加载。');
+      markSaved();
+      request.setMessage('扩展配置已保存，后续执行立即使用新配置。');
     }
   }
   async function installSkills() {
@@ -170,123 +184,123 @@ export function ExtensionsSettings() {
           </div>
         }
       >
-        <form onSubmit={save} aria-busy={request.busy()}>
+        <form id="extensions-form" onSubmit={save} aria-busy={request.busy()}>
           <fieldset disabled={request.busy()}>
-            <div class="settings-section-title">
-              <h4>MCP 服务</h4>
-              <span>{servers().length} 个</span>
-            </div>
-            <div class="settings-list">
-              <For each={keys()} fallback={<p class="settings-empty">尚未配置 MCP 服务。</p>}>
-                {(key) => (
-                  <ServerEditor
-                    server={servers().find((s) => s.key === key)!}
-                    disabled={request.busy()}
-                    onChange={(change) => update(key, change)}
-                    onRemove={() => setServers((values) => values.filter((s) => s.key !== key))}
-                  />
-                )}
-              </For>
-              <Button
-                class="settings-add-row"
-                type="button"
-                onClick={() =>
-                  setServers((values) => [
-                    ...values,
-                    { key: newId(), name: '', command: '', args: [], env: null, enabled: true },
-                  ])
-                }
-              >
-                <Icon name="plus" />
-                添加 MCP
-              </Button>
-            </div>
-            <SettingsAdvanced label="导入 MCP 配置">
-              <FormField
-                label="配置 JSON"
-                accessibleLabel="导入 MCP 配置 JSON"
-                value={importText()}
-                disabled={request.busy()}
-                onChange={setImportText}
-              >
-                <TextField.TextArea
-                  rows="4"
-                  spellcheck={false}
-                  placeholder={
-                    '{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/path"]}}}'
-                  }
-                />
-              </FormField>
-              <Button
-                class="secondary-button"
-                type="button"
-                disabled={!importText().trim()}
-                onClick={importServers}
-              >
-                导入配置
-              </Button>
-            </SettingsAdvanced>
-            <div class="settings-section-title">
-              <h4>技能</h4>
-              <div class="settings-heading-actions">
-                <span>{skills().length} 个</span>
-                <IconButton
-                  portalMount={() => document.getElementById('settings-dialog') ?? undefined}
-                  class="icon-button"
-                  type="button"
-                  aria-label="刷新技能"
-                  tooltip="重新加载本地技能"
-                  onClick={refreshSkills}
-                >
-                  <Icon name="refresh" />
-                </IconButton>
-              </div>
-            </div>
-            <div class="settings-list">
-              <For each={skills()} fallback={<p class="settings-empty">没有发现技能。</p>}>
-                {(skill) => (
-                  <SkillRow
-                    skill={skill}
-                    enabled={!disabled().includes(skill.name)}
-                    disabled={request.busy()}
-                    onToggle={(enabled) =>
-                      setDisabled((values) =>
-                        enabled ? values.filter((name) => name !== skill.name) : [...values, skill.name],
-                      )
+            <Tabs value={tab()} onChange={setTab} class={styles.tabs}>
+              <div class={styles.toolbar}>
+                <Tabs.List class={styles.tabList} aria-label="扩展分类">
+                  <Tabs.Trigger class={styles.tab} value="skills">
+                    Skills <span class={styles.count}>{skills().length}</span>
+                  </Tabs.Trigger>
+                  <Tabs.Trigger class={styles.tab} value="mcp">
+                    MCP <span class={styles.count}>{servers().length}</span>
+                  </Tabs.Trigger>
+                </Tabs.List>
+                <div class={styles.actions}>
+                  <IconButton
+                    portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+                    class="icon-button"
+                    type="button"
+                    aria-label={tab() === 'skills' ? '刷新技能' : '刷新 MCP'}
+                    tooltip={tab() === 'skills' ? '重新扫描技能' : '重新读取 MCP 配置'}
+                    aria-description={
+                      tab() === 'mcp' && serversDirty() ? '请先保存 MCP 配置再刷新。' : undefined
                     }
-                  />
-                )}
-              </For>
-              <Show
-                when={!installOpen()}
-                fallback={
-                  <div class="skill-install">
-                    <div class="settings-card-heading">
-                      <strong>从 Git 安装技能</strong>
-                      <IconButton
-                        portalMount={() => document.getElementById('settings-dialog') ?? undefined}
-                        class="icon-button"
-                        type="button"
-                        aria-label="取消添加技能"
-                        tooltip="取消添加技能"
-                        onClick={() => setInstallOpen(false)}
+                    disabled={request.busy() || (tab() === 'mcp' && serversDirty())}
+                    onClick={refresh}
+                  >
+                    <Show when={refreshing()} fallback={<Icon name="refresh" />}>
+                      <Spinner />
+                    </Show>
+                  </IconButton>
+                  <IconButton
+                    portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+                    class="icon-button"
+                    type="button"
+                    aria-label={tab() === 'skills' ? '添加技能' : '添加 MCP'}
+                    tooltip={tab() === 'skills' ? '从 Git 安装技能' : '添加 MCP 服务'}
+                    disabled={request.busy() || (tab() === 'skills' && installOpen())}
+                    onClick={() => {
+                      if (tab() === 'mcp')
+                        setServers((values) => [
+                          ...values,
+                          { key: newId(), name: '', command: '', args: [], env: null, enabled: true },
+                        ]);
+                      else setInstallOpen(true);
+                    }}
+                  >
+                    <Icon name="plus" />
+                  </IconButton>
+                </div>
+              </div>
+              <Tabs.Content value="mcp" forceMount hidden={tab() !== 'mcp'}>
+                <div class="settings-list">
+                  <For each={keys()} fallback={<p class="settings-empty">尚未配置 MCP 服务。</p>}>
+                    {(key) => (
+                      <ServerEditor
+                        server={servers().find((s) => s.key === key)!}
+                        disabled={request.busy()}
+                        onChange={(change) => update(key, change)}
+                        onRemove={() => setServers((values) => values.filter((s) => s.key !== key))}
+                      />
+                    )}
+                  </For>
+                </div>
+                <SettingsAdvanced label="导入 MCP 配置">
+                  <FormField
+                    label="配置 JSON"
+                    accessibleLabel="导入 MCP 配置 JSON"
+                    value={importText()}
+                    disabled={request.busy()}
+                    onChange={setImportText}
+                  >
+                    <TextField.TextArea
+                      rows="4"
+                      spellcheck={false}
+                      placeholder={
+                        '{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/path"]}}}'
+                      }
+                    />
+                  </FormField>
+                  <Button
+                    class="secondary-button"
+                    type="button"
+                    disabled={!importText().trim()}
+                    onClick={importServers}
+                  >
+                    导入配置
+                  </Button>
+                </SettingsAdvanced>
+              </Tabs.Content>
+              <Tabs.Content value="skills" forceMount hidden={tab() !== 'skills'}>
+                <div class="settings-list">
+                  <Show when={installOpen()}>
+                    <div class="skill-install">
+                      <div class="settings-card-heading">
+                        <strong>从 Git 安装技能</strong>
+                        <IconButton
+                          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+                          class="icon-button"
+                          type="button"
+                          aria-label="取消添加技能"
+                          tooltip="取消添加技能"
+                          onClick={() => setInstallOpen(false)}
+                        >
+                          <Icon name="close" />
+                        </IconButton>
+                      </div>
+                      <FormField
+                        label="Git 仓库地址"
+                        accessibleLabel="技能 Git 地址"
+                        value={gitUrl()}
+                        disabled={request.busy()}
+                        onChange={setGitUrl}
                       >
-                        <Icon name="close" />
-                      </IconButton>
-                    </div>
-                    <FormField
-                      label="Git 仓库地址"
-                      accessibleLabel="技能 Git 地址"
-                      value={gitUrl()}
-                      disabled={request.busy()}
-                      onChange={setGitUrl}
-                    >
-                      <TextField.Input placeholder="https://github.com/owner/skills.git" />
-                    </FormField>
-                    <div class="settings-install-actions">
-                      <label>
-                        安装到
+                        <TextField.Input placeholder="https://github.com/owner/skills.git" />
+                      </FormField>
+                      <div class="settings-install-actions">
                         <SelectField
+                          fieldLabel="安装到"
                           label="技能安装位置"
                           value={directory() ? scope() : 'user'}
                           disabled={request.busy()}
@@ -296,45 +310,70 @@ export function ExtensionsSettings() {
                             { value: 'user', label: '用户目录' },
                           ]}
                         />
-                      </label>
-                      <Button
-                        class="secondary-button"
-                        type="button"
-                        onClick={installSkills}
-                        disabled={!gitUrl().trim()}
-                      >
-                        <Show when={request.busy()}>
-                          <Spinner />
-                        </Show>
-                        安装技能
-                      </Button>
+                        <Button
+                          class="secondary-button"
+                          type="button"
+                          onClick={installSkills}
+                          disabled={!gitUrl().trim()}
+                        >
+                          <Show when={request.busy()}>
+                            <Spinner />
+                          </Show>
+                          安装技能
+                        </Button>
+                      </div>
+                      <p class="settings-field-hint">
+                        {scope() === 'project' && directory()
+                          ? `${directory()}/.agents/skills`
+                          : '~/.agents/skills'}
+                      </p>
                     </div>
-                    <p class="settings-field-hint">
-                      {scope() === 'project' && directory()
-                        ? `${directory()}/.agents/skills`
-                        : '~/.agents/skills'}
-                    </p>
-                  </div>
-                }
-              >
-                <Button class="settings-add-row" type="button" onClick={() => setInstallOpen(true)}>
-                  <Icon name="plus" />
-                  添加技能
-                </Button>
-              </Show>
-            </div>
+                  </Show>
+                  <For each={skillNames()} fallback={<p class="settings-empty">没有发现技能。</p>}>
+                    {(name) => (
+                      <SkillRow
+                        skill={skills().find((skill) => skill.name === name)!}
+                        enabled={!disabled().includes(name)}
+                        disabled={request.busy()}
+                        onToggle={(enabled) =>
+                          setDisabled((values) =>
+                            enabled ? values.filter((item) => item !== name) : [...values, name],
+                          )
+                        }
+                      />
+                    )}
+                  </For>
+                </div>
+              </Tabs.Content>
+            </Tabs>
           </fieldset>
-          <div class="settings-save">
-            <div class="settings-feedback">
-              <SettingsFeedback {...request} />
-            </div>
-            <Button class="primary-button" type="submit" disabled={request.busy()}>
-              <Show when={request.busy()}>
-                <Spinner />
-              </Show>
-              {request.busy() ? '正在处理…' : '保存扩展配置'}
-            </Button>
-          </div>
+          <Show when={props.footerMount}>
+            {(mount) => (
+              <Portal mount={mount()}>
+                <div class="settings-save" data-docked>
+                  <div class="settings-feedback">
+                    <Show when={dirty()}>
+                      <span class={styles.unsaved} role="status">
+                        有未保存的更改
+                      </span>
+                    </Show>
+                    <SettingsFeedback {...request} />
+                  </div>
+                  <Button
+                    class="primary-button"
+                    type="submit"
+                    form="extensions-form"
+                    disabled={request.busy()}
+                  >
+                    <Show when={saving()}>
+                      <Spinner />
+                    </Show>
+                    {saving() ? '正在保存…' : '保存扩展配置'}
+                  </Button>
+                </div>
+              </Portal>
+            )}
+          </Show>
         </form>
       </Show>
     </div>
@@ -347,32 +386,17 @@ function ServerEditor(props: {
   onChange: (change: Partial<EditableServer>) => void;
   onRemove: () => void;
 }) {
-  const [expanded, setExpanded] = createSignal(!props.server.name);
   return (
-    <Collapsible class="mcp-setting" open={expanded()} onOpenChange={setExpanded} forceMount>
-      <div class="settings-item-row">
-        <CheckField
-          label={`启用 MCP ${props.server.name || '新服务'}`}
-          checked={props.server.enabled}
-          disabled={props.disabled}
-          onChange={(enabled) => props.onChange({ enabled })}
-        />
-        <Collapsible.Trigger class="settings-item-trigger" type="button">
-          <Icon name="chevron" />
-          <strong>{props.server.name || '新 MCP 服务'}</strong>
-        </Collapsible.Trigger>
-        <IconButton
-          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
-          class="icon-button danger-text"
-          type="button"
-          aria-label="移除 MCP"
-          tooltip="移除 MCP 服务"
-          onClick={props.onRemove}
-        >
-          <Icon name="trash" />
-        </IconButton>
-      </div>
-      <Collapsible.Content class="settings-item-content" hidden={!expanded()}>
+    <ExtensionRow
+      class="mcp-setting"
+      name={props.server.name || '新 MCP 服务'}
+      switchLabel={`启用 MCP ${props.server.name || '新服务'}`}
+      enabled={props.server.enabled}
+      disabled={props.disabled}
+      defaultExpanded={!props.server.name}
+      onToggle={(enabled) => props.onChange({ enabled })}
+    >
+      <div class={styles.serverContent}>
         <div class="settings-field-grid">
           <FormField
             label="服务名称"
@@ -415,8 +439,18 @@ function ServerEditor(props: {
             </FormField>
           </div>
         </SettingsAdvanced>
-      </Collapsible.Content>
-    </Collapsible>
+        <IconButton
+          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+          class="icon-button danger-text"
+          type="button"
+          aria-label="移除 MCP"
+          tooltip="移除 MCP 服务"
+          onClick={props.onRemove}
+        >
+          <Icon name="trash" />
+        </IconButton>
+      </div>
+    </ExtensionRow>
   );
 }
 
@@ -426,31 +460,63 @@ function SkillRow(props: {
   disabled: boolean;
   onToggle: (enabled: boolean) => void;
 }) {
-  const [expanded, setExpanded] = createSignal(false);
   return (
-    <Collapsible class="skill-setting" open={expanded()} onOpenChange={setExpanded} forceMount>
-      <div class="settings-item-row">
-        <CheckField
-          class="settings-grow"
-          label={props.skill.name}
+    <ExtensionRow
+      class="skill-setting"
+      name={props.skill.name}
+      summary={props.skill.description}
+      switchLabel={`启用技能 ${props.skill.name}`}
+      enabled={props.enabled}
+      disabled={props.disabled}
+      onToggle={props.onToggle}
+    >
+      <p class={`skill-description ${styles.description}`}>{props.skill.description}</p>
+    </ExtensionRow>
+  );
+}
+
+function ExtensionRow(props: {
+  class: string;
+  name: string;
+  summary?: string;
+  switchLabel: string;
+  enabled: boolean;
+  disabled: boolean;
+  defaultExpanded?: boolean;
+  onToggle: (enabled: boolean) => void;
+  children: JSX.Element;
+}) {
+  const [expanded, setExpanded] = createSignal(props.defaultExpanded ?? false);
+  return (
+    <Collapsible
+      class={`${props.class} ${styles.item}`}
+      open={expanded()}
+      onOpenChange={setExpanded}
+      forceMount
+    >
+      <div class={styles.row}>
+        <Collapsible.Trigger
+          class={styles.trigger}
+          classList={{ [styles.withSummary]: !!props.summary }}
+          type="button"
+          aria-label={`${expanded() ? '收起' : '展开'} ${props.name} 详情`}
+        >
+          <strong class={styles.name}>{props.name}</strong>
+          <Show when={props.summary}>
+            <span class={`skill-summary ${styles.summary}`} aria-hidden="true">
+              {props.summary}
+            </span>
+          </Show>
+          <Icon name="chevron" class={styles.chevron} />
+        </Collapsible.Trigger>
+        <SwitchField
+          label={props.switchLabel}
           checked={props.enabled}
           disabled={props.disabled}
           onChange={props.onToggle}
-        >
-          <strong>{props.skill.name}</strong>
-        </CheckField>
-        <Collapsible.Trigger
-          class="icon-button settings-detail-trigger"
-          type="button"
-          aria-label={`查看 ${props.skill.name} 详情`}
-          title="查看技能详情"
-        >
-          <Icon name="chevron" />
-        </Collapsible.Trigger>
+        />
       </div>
-      <Collapsible.Content as="p" class="skill-description" hidden={!expanded()}>
-        {props.skill.description}
-      </Collapsible.Content>
+      <Collapsible.Content hidden={!expanded()}>{props.children}</Collapsible.Content>
     </Collapsible>
   );
 }

@@ -1,6 +1,9 @@
 # Ash Web client
 
-The production client uses Message/Part with shared Branch cursors.
+The Solid client in `web` is used by development tasks and embedded builds.
+The experimental React client has been moved out of the repository.
+
+The client uses Message/Part with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
 The session sidebar's Debug tab keeps its branch filter, disclosures and scroll position with the
@@ -10,15 +13,141 @@ observation; tool inputs and results load on disclosure. Provider continuation, 
 and image bytes remain outside these public facts. New messages offer an explicit refresh without
 moving the current reader. Run `npm --prefix web run test:debug` against an isolated browser fixture.
 
-`web/` is a SolidJS + strict TypeScript client built with Vite. Kobalte supplies unstyled
+`web/` is a SolidJS + strict TypeScript client built with project-local Vite+ (Vite and Rolldown). Kobalte supplies unstyled
 accessible buttons, text and number fields, file pickers, menus, dialogs/drawers, collapsibles, tabs,
 toggles, alerts, toasts and the context meter; Lucide icons are compiled as inline SVG. Component CSS
 Modules and semantic CSS variables preserve the custom appearance and system/light/dark themes.
+The favicon and `AshLogo` share the A path in `public/favicon.svg#ash-mark`. Pending file attachments
+reuse the workspace's `FileIcon`; image attachments retain thumbnails. Markdown task checks use a
+trusted Lucide Check SVG without altering source text or allowing model-authored HTML. Run
+`npm run test:icon-consistency` against an isolated Vite or preview URL to check these marks,
+attachment removal and the distinct terminal hide/close icons in both themes and viewport sizes.
 App-authored controls use Kobalte and the existing shared wrappers (`IconButton`, `FormField`,
 `SelectField`, `CheckField`, `Tooltip`) rather than parallel native controls or hand-written interaction
 protocols. Style shared semantic classes/variables for global appearance changes; Kobalte itself is
 unstyled. Browser-only plumbing (such as clipboard fallback elements) and specialized virtual trees,
 node-preserving transcript placement and resize/scroll mechanics remain separate from generic controls.
+
+Shared UI metrics live in `src/styles.css`'s `:root`, separately from the color themes:
+
+| Tokens | Default / role |
+| --- | --- |
+| `--font-size-body` / `--font-size-label` / `--font-size-caption` / `--font-size-title` | 14 / 13 / 12 / 16px at the default root size; expressed in rem |
+| `--control-height-compact` / `--control-height` / `--control-height-touch` | 30 / 30 / 44px minimum heights; desktop controls share the workspace's compact rhythm and content may grow |
+| `--control-radius` / `--control-padding` | Compact field radius (6px) and padding (4px 8px) |
+| `--field-height` / `--field-radius` / `--field-padding` | Regular inputs: 36px minimum height, 7px radius, 7px 10px padding |
+| `--action-height` | Ordinary primary/secondary actions retain their 32px minimum height |
+| `--field-gap` / `--space-1` … `--space-4` | Label-to-field gap; 4 / 8 / 12 / 16px spacing scale |
+
+Shared form composition is registered in `src/form-controls.css`. Explicit `.text-input` controls
+and the input/textarea slots of the shared `.form-field` / `.dialog-field` roots own their skin;
+bare native inputs (including Kobalte hidden inputs) do not receive text-field appearance. The public `.form-field` root
+owns compact Kobalte input/textarea slots, the `.field-label` slot and touch sizes for `FormField`, labeled
+`SelectField` and `NumberField`; `.dialog-field` owns regular short-dialog field layout. Pages must
+not restyle their nested labels or inputs. Ordinary project/rename inputs retain their regular
+size rather than inheriting the compact settings/Bot density. Touch inputs remain at least 44px.
+`npm run test:bot-styles` uses a Vite URL (`ASH_WEB_TEST_URL`) with mocked API reads to verify
+ordinary dialog baselines, minimum-width navigation, field alignment and Bot/channel appearance
+with all settings-owned styles disabled. It also checks 44px touch navigation, text zoom,
+landscape forms, keyboard-visible headers/actions and draft/focus continuity through the existing
+visualViewport bridge. `npm run test:bot-feedback` intercepts all HTTP requests and checks the first
+keyboard-visible save tap, visible local/HTTP errors, retained drafts and unconfirmed creation guidance.
+Save feedback stays outside the Bot/channel body scroller, above the actions. The shared viewport bridge
+keeps an already-open keyboard frame through blur until the visible viewport recovers, so actions do not
+move between press and release; the application entry installs it once.
+Bot feedback and input-source labels own CSS Modules;
+they do not consume settings-private classes.
+
+`SelectField` owns its trigger in `select-field.module.css`: default fields, filled `filter`
+controls and `outlined` compact selectors are semantic variants; caller classes only arrange its root.
+The shared busy-text effect in `motion.css` serves execution, tool and summary labels with the same
+reduced-motion and forced-color fallback. Icon buttons use their ordinary shared dimensions in settings,
+without settings-ancestor appearance overrides. `IconButton.class` is additive and only arranges its
+root: arbitrary layout classes retain the default `icon` skin. Existing special adapters select the
+explicit `action`, `copy`, `tab` or `floating` variant instead of replacing the base skin through `class`.
+These map to the established step-action, code-copy, tab-close and return-button styles; tab/floating
+hosts retain their existing presence/placement ownership. This compatibility contract does not grant
+arbitrary caller skin overrides. `npm run test:control-styles` runs an isolated
+real-component fixture for these boundaries, live shimmer, focus geometry and reduced-motion/forced-color
+fallbacks; it requires no backend.
+
+Shared form controls, select/font menu items and settings fields consume these metrics; settings
+layout stays in `src/settings.css`. Use the same tokens for the same UI roles instead of adding
+page-specific size literals. Specialized transcript, code and terminal metrics retain their own
+layout rules. Settings use label size (13px) for navigation, fields, item names and actions,
+matching sidebar project/session names and shared buttons. Auxiliary copy uses the existing
+`--font-size-caption` (12px) and `--quiet` color tokens together: settings section descriptions,
+FormField descriptions, field hints, notification explanations, Skill row summaries, extension
+counts, archived-session metadata, provider counts and model ID/protocol metadata. Sidebar and
+welcome keyboard hints, command descriptions/footer hints, model-option provider labels and
+session-group counts use the same pair. These tokens are the shared definition; consume them
+in each owning component, without local opacity or
+mixed-color overrides. Changing the caption scale in `styles.css` or the quiet color in
+`theme-config.ts` updates consumers together. Caption-sized action buttons remain controls,
+not auxiliary copy, and retain their control colors. Expanded Skill descriptions and feedback
+remain 13px. Settings headings use body size (14px), while the font-preview prose retains the
+conversation's 14px body size.
+Narrow-screen settings inputs remain at least 16px, with 44px touch targets.
+Desktop settings keep 13px interface text and compact 30px fields (ordinary primary/secondary
+actions remain 32px), but distinguish control density from
+layout spacing: field labels use a 4px internal gap, field grids own 12px row / 16px column gaps,
+and fields do not add outer margins. Expanded editors have 8px top / 12px bottom insets;
+item rows add 4px on each side without enlarging their controls. Section headings separate
+independent groups by 24px. Extension lists share light row dividers.
+Desktop panels use 16px gutters (12px on phones); appearance rows use 12px vertical padding
+and share a 720px maximum width with the preview. Shortcut rows use 8px vertical padding;
+notification copy and actions form a 12px stack. These layout rules belong to each structure's
+owner, not page-specific control-height overrides.
+
+Model management keeps provider connections and models in one shallow group. The provider's
+connection fields and model list share a left edge, separated by an 8px layout gap rather than
+stacked list margins. A model heading owns discover/add actions; model editors use only an 8px
+inner inset. Common model fields are ID, display name, protocol and context window. The optional
+full request endpoint lives under Advanced settings with JSON parameters; a non-empty override
+is also indicated in the model row, even while collapsed. Provider/model serialization, masked
+keys and the explicit save contract are unchanged. These private layout rules live in
+`src/components/settings-models.module.css`; shared field grids and control styles retain their
+existing owners.
+
+Extension management uses Skills and MCP tabs, defaulting to Skills. Counts live in the tab labels;
+actions align to the toolbar's right edge, with Refresh followed by Add at the far right.
+Refresh reads only the active tab: Skills rescans the current project's skill list without
+changing enablement, connection or installer drafts; MCP rereads server configuration while
+preserving same-name row identities and expansion. MCP refresh is disabled while server edits
+are unsaved, but pending skill enablement does not block it or get marked saved by it.
+Requests keep the existing list mounted and disable controls until completion; failures leave
+the current list and drafts intact. Both panels stay mounted
+while switching tabs so connection drafts, import text, the Git installer and expanded details
+are retained. One shared save action persists skill enablement and MCP service configuration,
+with an unsaved-changes hint until the current draft is saved; skill installation remains an
+immediate operation. Skills and MCP services share `ExtensionRow`: the name/summary area
+expands details and the trailing `SwitchField` independently controls enablement. MCP rows show
+just the name, with configuration and removal inside the expanded body. Skills use two lines
+on both desktop and phones: name/chevron and the independent switch on the first line,
+followed by a single-line, ellipsized description on the second. The name and summary share
+one details trigger; clicking either opens the full description below. Summary text consumes
+the shared caption/quiet tokens, names use the label scale, and layout uses shared spacing
+and control-height tokens: 8px vertical padding, 12px column gaps and a 4px name/summary gap.
+There is no separate Expand button, and disabled skills remain readable and expandable.
+Metadata updates preserve rows by skill name. Source paths, full SKILL.md content and per-tool
+MCP controls are not exposed by this frontend-only layout. Private tab, toolbar, row and description styles belong to
+`src/components/settings-extensions.module.css`; `SwitchField` owns its Kobalte control skin,
+keyboard/focus states and touch targets in `src/components/switch-field.module.css`.
+The shared save bar is portalled into the dialog's footer slot with an explicit HTML form
+association, keeping it visible outside the content scroller. Switching settings categories hides
+that slot without recreating the action or discarding the draft. Run
+`npm --prefix web run test:extensions-refresh` against an isolated Vite or preview URL to check
+refresh scope, draft/identity retention, failure handling and toolbar alignment with mocked reads.
+
+On phones (up to 700px), settings and the project/resource modal panels fill the available viewport
+without outer margins or rounded corners. Settings keep their heading and footer outside the one
+content scroller; category tabs become horizontal at the same breakpoint used for keyboard navigation.
+Panel geometry belongs to `src/components/drawer.module.css`, while settings own their layout in
+`src/settings.css`. Both reuse the app's visible-viewport variables and safe-area insets; the keyboard
+removes the bottom safe-area gap. Larger screens retain desktop dialogs and tablet side panels;
+short confirmations and renaming dialogs stay compact. Run `npm --prefix web run test:mobile-overlays`
+from the repository root against `ASH_WEB_TEST_URL` to check this layout with mocked RPC/settings
+responses and no configuration writes.
 
 Navigation uses Solid Router with resource paths: `/` is the workspace home, `/projects/:id`
 represents a project's local draft, and `/sessions/:id` identifies a durable conversation.
@@ -33,6 +162,12 @@ restores saved preferences when mounted; changes are not synchronized between ta
 session deletions remove their preferences, while archived projects and sessions retain theirs.
 The selected Agent's ancestry can be revealed without changing the saved expansion preference.
 
+Desktop sidebars can be resized up to 35% of the viewport on the left and 50% on the right.
+Minimum widths remain 200px and 280px, and the shared width budget leaves the conversation at least
+360px. Default widths are still 240px and 360px. Saved pixel widths are clamped when the window
+resizes; narrow-screen drawers do not overwrite desktop preferences. Run `npm run test:layout`
+for the isolated browser regression covering these limits and draft continuity.
+
 All runtime resources are local: scripts, CSS, selected Shiki grammars and both code
 themes, xterm.js and its fit/link/WebGL addons. Terminals prefer WebGL, with DOM rendering
 as a fallback, and distribute the unused cell space evenly through dynamic padding.
@@ -43,10 +178,65 @@ Cargo stages frontend sources and installs dependencies under its own `OUT_DIR/f
 the development server's `web/node_modules` untouched. An installation stamp contains both package
 manifests; missing or changed contents trigger `npm ci`, including after a lockfile switch.
 
-Frontend development requires Node 22.12+ (or another version supported by the pinned tooling)
-and npm. `npm ci` installs the exact lockfile; all direct dependencies were pinned to the latest
-stable registry versions when this migration was made. Versions stay explicit rather than
-using floating `latest` dependencies in production.
+Frontend development uses Node 26 (matching CI) and npm. The pinned tools also support
+Node ^22.22.2 or ^24.15.0. `npm ci` installs the exact lockfile; no global `vp` is needed.
+Vite+ supplies dev/build/preview, Vitest, Oxlint with type-aware checking, and Oxfmt.
+Stylelint remains the CSS checker. Keep the `vite` alias/override aligned with `vite-plus`
+and the `vitest` override aligned with `vp toolchain vitest`. Source imports use `vite-plus`
+and `vite-plus/test`; do not install separate formatter, TypeScript CLI or test-runner versions.
+
+### Local checks and CI
+
+Run from the repository root:
+
+```sh
+npm ci --prefix web
+npm --prefix web run lint          # Oxlint + component boundaries + Stylelint
+npm --prefix web run format:check  # Oxfmt, read-only
+npm --prefix web run check         # lint + format + unit/rule tests + typecheck/build
+```
+
+`npm --prefix web run format` applies formatting; lint never rewrites files. The npm `check`
+script combines `vp check --deny-warnings`, CSS lint, unit/rule tests and production build.
+`npm run typecheck` is a direct alias for `vp check --no-fmt --no-lint --deny-warnings`.
+Run checks in the source checkout, not Cargo's gitignored staging directory. `npm run build`
+and Cargo's embedded-UI build only run `vp build`: they transpile and bundle without a TS
+quality gate. Run `npm --prefix web run check` before merging or publishing; both PR and release
+workflows execute that command in the source checkout. Formatting settings and lint/type-check
+options live in `vite.config.ts`, with no custom type-check wrapper or parallel formatter config.
+
+Correctness and type-aware lint rules are enabled. The scoped `no-unassigned-vars` exemption
+for TSX recognizes compiler-assigned Solid refs; enumerated tests exempt `unbound-method`
+where assertions inspect mocks or save prototype methods for an explicit `.call(this)`.
+Other exceptions must remain local and justified, not broaden these scopes.
+
+`lint/component-rules.js` rejects cross-component private CSS Module imports, business imports
+from the explicitly registered shared controls, and inline appearance declarations. Inline styles
+are restricted to enumerated dynamic geometry, with a local virtual-tree indentation exception;
+`DiffViewer.style` is a domain layout prop, not CSS. Register new shared controls in that rule's
+classification rather than assuming the flat component directory establishes a boundary.
+`stylelint.config.js` rejects literal theme colors (including functions/named colors), unauthorized
+`!important`, module ID selectors and invalid CSS. Declaration-level exceptions specify their
+file, selector, property, value and at-rule scope. Drawer geometry no longer requires display
+`!important` overrides. Do not expand exceptions to silence new errors.
+CSS disable comments cannot bypass these policies.
+
+These checks do not infer all CSS ownership, detect every class-based penetration or validate
+spacing Token usage; those still require review. Existing global component styles and module
+`:global` class hooks have not been fully migrated. Runtime styles hidden in prop spreads or
+imperative DOM/library APIs also require review. Rule regression tests run with `npm test`.
+
+`.github/workflows/frontend.yml` is reusable and runs for PRs or manual dispatch. It executes
+the same `check` script, embedded-build staging tests and real Chromium Solid HMR, Select and
+ScrollArea regressions. On main pushes, the release workflow calls it instead of starting a
+duplicate standalone frontend run.
+These browser fixtures use isolated temporary/local servers and no backend data. HMR preserves
+the document and unedited parent state; edited components reinitialize local state according to
+Solid Refresh semantics. Run `npm --prefix web run test:toolchain` to exercise this contract.
+Other backend/browser suites remain explicit, not implicitly covered by `check`. The release
+job depends on the reusable frontend job succeeding, including its browser regressions; failure
+or cancellation prevents Rust tests, packaging and publishing. To block merges, configure GitHub's
+branch rules to require **Frontend / check**; a workflow file alone does not enable branch protection.
 
 With [go-task](https://taskfile.dev/docs/installation) installed, run `task dev` from the
 repository root. It installs dependencies when the package manifests change, then starts
@@ -66,7 +256,8 @@ The equivalent manual commands (run Vite and Cargo in separate terminals) are:
 ```sh
 npm --prefix web ci
 npm --prefix web run dev       # 0.0.0.0:5173, proxies /api and /rpc to 127.0.0.1:8081
-npm --prefix web run build     # strict typecheck and production assets in ignored web/dist/
+npm --prefix web run check     # format/lint/type checks, tests and production build
+npm --prefix web run build     # bundle only: production assets in ignored web/dist/
 npm --prefix web run preview   # serves web/dist and proxies the same API
 cargo run -p ash-cli -- --data-dir /path/to/new-data web --port 8081
 ```
@@ -304,25 +495,39 @@ Running tool names share the same three-second text sweep; completed tools retur
 Reduced motion disables the animation, and forced colors keeps
 the animated text visible. Cancellation retains the execution's usage and shows Cancel.
 
-Current text/thinking, every unfinished tool call, and running compaction remain outside the process
-fold. Completed steps and user receipts share one chronological process window per assistant Message;
-receipts fold with that window, rather than splitting it into separate segments. If there is no
-collapsible process content, receipts remain visible. The process defaults to open during execution
-and shows its latest content. It collapses when the Message finishes; the final answer stays outside.
-Each pane retains the window's reading position and anchor. Only reader activity selects a restoration
-anchor; saving or disposing the window does not count as reader activity. Paging earlier steps pauses
-that window's tail following.
-Manual open/closed choices survive updates and remounts within the same execution state.
-Moving parts reuses their DOM and highlighted code; Text
-stops streaming Markdown repair as soon as its own block completes, even while later work is running. It
-uses normal body styling outside and compact process styling inside. Native `Element.moveBefore`
-preserves focus; selection boundary nodes, offsets and direction are restored around moves. Process scrolling stays capped
-at eighteen lines or 54% of the dynamic viewport height, whichever is smaller, with an overlay scrollbar.
-Opening a process reveals its tail without flashing the top.
+Each message uses one chronological timeline and one scroll window. A Part keeps the same parent
+when it completes; folding changes visibility, not placement or typography. Only the completed prefix
+before the earliest mandatory Step may fold. From an unfinished tool/thought/summary or the trailing
+Text onward, the whole suffix stays visible, even if a later parallel call has already finished.
+The final Text remains mandatory after its own output ends until later content makes it intermediate.
+Initial loading follows `overview.outside`; user receipts there are loading facts, not mandatory output.
+A grouped tool stays mandatory if any member is unfinished.
+
+The open window has a soft cap of `max(min(18lh, 54dvh), R)`, where R is the natural height of the
+retained suffix, including its gaps. Short current content shares the normal cap with completed
+history; long current content grows the same window instead of being clipped or moved elsewhere.
+Folding hides only the prefix, leaving retained content at natural height. There is no automatic
+fold/unfold loop driven by a second container's remaining budget. Completion defaults the process to
+folded without moving the final Text or changing its height.
+
+During execution, loaded Steps and their process demand survive folds. Finished historical messages
+release folded process pages normally. A selection or focus in live process content temporarily retains
+its continuous suffix across folding and completion; clearing it releases the lease without requiring
+another stream update. Offscreen messages remain subject to MessageList's DOM window and shared cache
+limits; this is not an unbounded hidden history cache. Each pane keeps its window reading position and
+anchor; reader activity alone selects restoration anchors. Paging pauses window following. Reader
+input cancels pending anchor restoration, so a late page cannot override a newer reading position.
+Manual choices survive updates and remounts within the same execution state.
+All Text uses the same body Markdown typography and code-block layout, regardless of fold eligibility.
+`data-process` only identifies fold membership and offscreen intrinsic sizing; it never changes Text
+appearance. The timeline layout and measured retained-height variable belong to `conversation.module.css`.
+Selection endpoints and focus survive stable-ID updates and page insertion. Text stops streaming
+Markdown repair as soon as its own block completes. Opening a process reveals its tail.
 Both manual and automatic compaction show the same live summary block and elapsed timer. Success
 folds the summary; its Markdown content is indented like internal Thinking content while keeping
 summary-specific status styling. Failure and cancellation keep a visible result. Summary progress is not a percentage,
-and unsuccessful compaction never discards history. `npm run test:process` covers these transitions.
+and unsuccessful compaction never discards history. `npm run test:process` covers these transitions,
+the single timeline's soft height cap, prefix-only folding and retained final Text identity.
 
 Completed AI replies, including historical messages, offer copying of their last Text part.
 An empty or whitespace-only last Text never falls back to an earlier Text. Only the latest
@@ -367,11 +572,10 @@ Tool headers stay on one line and show only the core parameter, stretched across
 Agent calls keep the tool name concise and put a one-line session preview underneath; status, usage and open stay collapsed.
 Hover labels to see their full text.
 Grouped Read paths wrap when they exceed the available width; a name fades only at that edge.
-Failed calls mark the tool name in red; activate the tool name to expand the error.
-Successful Read/Write/Edit/WebFetch calls use
-their file, diff or web target directly. Tools without a dedicated target and failed calls expand
-to show input above output in compact sections, with keyboard controls. All tool headers keep
-the same plain text appearance, including while expanded.
+Adjacent Read calls are grouped from their running state, not merged only on completion. Each path
+keeps its own stable call identity, busy/failure state and click target for that call's input/output/error.
+Only failed paths turn red. Other resource tools retain their file, diff or web targets; failed calls
+expand their details. Group labels keep the same plain text appearance while expanded.
 WebFetch labels decode Unicode URL text while preserving the navigation target.
 Edit paths open an independent diff of that call's replacement fragments. Git status controls
 belong to the navigation pane; the adjacent diff owns its own header and display controls.
@@ -381,7 +585,14 @@ on one line; paths clip beneath the statistics and actions when space is limited
 label stays vertically aligned with the action buttons.
 
 Kobalte handles menus, dialogs and focus. Markdown uses Marked, Remend, DOMPurify and local Shiki
-chunks. Each Markdown instance projects top-level blocks: stable verbatim prefixes at blank-line
+chunks. HTTP(S) Markdown images and sent image attachments open the same lazy-loaded PhotoSwipe
+viewer, with zoom/pan, message-local navigation, keyboard controls and focus restoration without
+scrolling. Markdown image requests (including the viewer) use `no-referrer`; remote images still
+contact their host. Raw HTML and non-HTTP(S) Markdown image sources remain inert; local file paths
+are not resolved as browser-relative image URLs. The viewer's triggers and third-party theme/icon
+adapter belong to `components/image-preview.module.css`; PhotoSwipe owns runtime slide geometry.
+Run `npm run test:image-preview` for an isolated, mocked browser regression (no backend needed).
+Each Markdown instance projects top-level blocks: stable verbatim prefixes at blank-line
 boundaries are retained, while two content tokens remain available for tail grammar changes. Lists
 and quotes remain atomic. Definitions trigger full-document lexing so forward and nested references
 resolve immediately. Remend still runs on the original whole source (its repairs can cross blank
@@ -405,7 +616,101 @@ Themes and ordered system-font preferences apply live,
 persist locally and synchronize across tabs. Navigation, forms and prose share a sans-serif stack;
 code, diffs and terminals use a separate monospace stack. Inputs indicate focus through their
 surface color without adding borders; keyboard navigation keeps visible control focus. No remote font download is needed. Settings edit
-model/provider and MCP/skill configuration. Saved models update the live catalog; later executions use the new model and extension configuration while active executions retain their current environment. Skills can be installed from Git into the current project or user skill directory and reloaded without restarting.
+model/provider and MCP/skill configuration. Saved models update the live catalog; later executions use the new model and extension configuration while active executions retain their current environment. Skills can be installed from Git into the current project or user skill directory.
+
+## Motion
+
+Motion timing and easing live alongside the shared metrics in `src/styles.css`:
+
+| Tokens | Default / role |
+| --- | --- |
+| `--motion-fast` | 120ms for hover feedback and opacity transitions |
+| `--motion-normal` | 180ms for state movement and entrances |
+| `--motion-ease-standard` | `ease` for reversible state transitions |
+| `--motion-ease-enter` | `cubic-bezier(0.2, 0, 0, 1)` for entrances |
+| `--motion-ease-exit` | `ease-in` for exits |
+
+Components consume these tokens instead of defining their own interaction timing. Effect rules and
+keyframes belong to the owning component's CSS Module; existing global component rules remain in
+place until their owning styles are migrated. `src/motion.css`, imported by `styles.css`, owns the
+shared opacity-only `--motion-fade-in` / `--motion-fade-out` animation presets and their keyframes.
+Using complete animation presets also lets CSS Modules reference shared keyframes without local name
+rewriting. Do not prebuild unused animation utilities or a wrapper framework.
+Continuous indicators (spinner, status breathing and text shimmer) retain their own component-specific
+cycles rather than using interaction durations.
+
+The global `prefers-reduced-motion` policy disables CSS animations and transitions. Components still
+own any necessary static presentation, such as readable shimmer text. JS/WAAPI effects read the same
+tokens through `src/motion.ts`, honor reduced motion and cancel on cleanup. Never apply global smooth
+scrolling or ease the thumb position: native input, streaming follow, history anchors and reading
+restoration stay immediate. Only an explicit return-to-bottom click animates scroll placement, with
+per-frame programmatic-scroll markers and cancellation on reader gestures, selection or navigation.
+`src/scroll-motion.ts` owns only the animation clock and interpolation. `conversation-scroll.ts`
+still owns follow/jump/anchor policy, permission to continue, and the placement callback; the executor
+never changes reading state and reads the controller's latest target each frame.
+Live message completion fades only the status text, and does not replay for mounted history or
+statistics updates. The return-to-bottom button fades without moving;
+its hidden state is immediately inert and disabled. Tooltip and Toast presence use Kobalte's animation
+lifecycle, without JS unmount timers. The existing shared Kobalte menu/dialog adapters in `styles.css`
+own their public state rules: menus and dialogs fade in but close immediately. In particular, modal
+exit animations would retain Kobalte's focus lock during the exit, delaying the user's return to the
+composer. Advanced-settings chevrons rotate without animating disclosure height.
+
+The transcript owns one soft-capped timeline and explicit disclosure height changes. Its
+layout/clipping state lives in `conversation.module.css`; `src/transcript-motion.ts` uses
+runtime-measured WAAPI geometry, not static inline skin overrides. Part classification and completion
+do not replay height or Step entrance animations. Explicit expand/collapse may animate height.
+Late pages retarget the existing effect without extending its deadline. Step shells and reading
+anchors are not transformed or cloned during streaming updates. Selection suppresses the effect and
+reader gestures cancel it. Opening pauses tail-follow immediately, before animation or asynchronous
+page loading, and reveals the completed layout only if the effect was not canceled. The view keeps
+its transition snapshot and commits node placement before restoring reading position, playing any
+permitted motion, and revealing an opened disclosure. Geometry animation remains transcript-specific;
+it does not decide fold membership, loaded ranges or follow policy.
+
+`DetailContent` adapts Kobalte presence for tool results, Thinking, summaries and context details.
+Its CSS Module animates a fractional grid track and opacity rather than a cached pixel height, so
+late results participate in the same layout without restarting the effect. Closing marks the
+content inert and hidden from assistive technology immediately; Kobalte releases it after the
+short exit. Initial live Thinking and streaming text updates do not replay the entrance.
+Agent tree arrows share the reversible timing, with opacity-only subtree entrances that preserve
+retained rows and instant hiding on collapse. Mobile drawers enter 12px from their corresponding
+edge with a fading backdrop, but close immediately to release the modal focus lock.
+Queue motion is local to the keyed pending rows: live additions fade in, and remaining rows settle
+into gaps after removal. Canceled or executing inputs leave immediately without ghost copies;
+initial observations, session/branch switches and paginated queue loads establish a new baseline.
+The queue's measured transforms are runtime geometry, do not change row skin, and are disabled
+for reduced motion and active text selection.
+
+`src/list-motion.ts` owns the repeated keyed-list effect shared by pending inputs, composer attachments
+and resource tabs: silent initial/scope baselines, opacity-only additions, and two-axis survivor
+placement after removal. Geometry includes the host's screen movement while accounting for its own
+scroll offset: a bottom-anchored composer shrinking must not animate stationary attachments, and
+horizontal tab reveal must not become artificial displacement. Lists keep their real nodes and remove
+items immediately. Sequential additions retain each other's entrances. Reader gestures, selection,
+reduced-motion changes and cleanup cancel owned effects; pressing an interactive control freezes
+its placement until release so the hit region cannot slide away during the click. Restoring attachment
+drafts and switching workspaces do not replay entrances. Call `beforeUpdate(scope, ids)` before
+keyed reconciliation so old positions are still measurable. `bind(host)` attaches the shared
+pointer/touch/wheel handlers to an explicit real container and returns its cleanup; register that
+cleanup with the container's owner, including conditional mount/unmount. Callers keep business scope,
+extra keyboard cancellation and container resize policy; the helper never infers them from the DOM.
+Resource tabs also crossfade their selection colors, without animating or remounting file, Diff or
+terminal contents.
+
+Message copy buttons show a check for 1.5 seconds only after a successful copy. This is confirmation
+state, not animation timing; the icon entrance uses the shared fade preset. Repeated success renews
+the confirmation, failures never show success, and stale asynchronous results cannot update an
+unmounted or changed button. Clipboard actions return a success boolean; existing toast messages
+and fallback copying remain available.
+
+Run `npm --prefix web run test:motion` for an isolated real-component Chromium fixture covering
+completion/history, DOM and selection continuity, return-button accessibility, popup presence and
+focus restoration, disclosure drafts, both themes, desktop/narrow widths and reduced motion. It also
+runs explicit-scroll and real-App transcript fixtures for intermediate fold geometry, delayed process
+pages, original-node relocation, selection retention and user interruption, plus detail presence,
+Agent trees, drawers and queue changes. `npm --prefix web run test:motion-feedback` runs just the
+copy, attachment and resource-tab fixtures. No backend is required.
 
 ## Verification
 
@@ -516,7 +821,7 @@ Regenerate the browser contract after editing Rust DTOs:
 cargo run -p ash-web --example export_protocol
 ```
 
-The exporter formats its output with the locked Prettier version. The Rust contract test formats
+The exporter formats its output with the locked Vite+ Oxfmt version. The Rust contract test formats
 the generated declarations and compares the complete file with checked-in `protocol.ts`.
 
 For a small concurrency/idle smoke measurement, start the fixture with `--release`, then run
@@ -569,7 +874,9 @@ Preparing 已有完整调用和有界预览；展开显示等待执行，尚不�
 Context 支持 instructions、skill_catalog、active_skill、mcp_catalog、section 与 environment。
 Section 以 source/key 标识，null 撤销、空字符串保留为空正文；Environment 展示宿主记录的历史环境。
 内部 frozen ContextRecord、baseline system 和 ResponseEnd/ContinuationReset 不进入公开 DTO。
-当前 SQLite schema 20 使用 `scripts/migrate-schema20.py` 离线转换 schema 19；历史信息重建限制见 MIGRATING.md。
+当前 SQLite schema 为 21，正常启动不接受旧库。停止使用目标数据目录的所有 Ash 进程后，先运行
+`python3 scripts/migrate-schema21.py --data-dir ~/.ash` 预览 20 → 21，再显式加 `--apply` 应用。
+更早版本按 18 → 19 → 20 → 21 顺序离线迁移；完整备份、锁与历史信息重建限制见 [MIGRATING.md](../MIGRATING.md)。
 旧 Agents 概览仅由历史 schema 16 离线迁移保留为 Text。
 
 Run `node web/prompt-context.test.js` against an isolated Vite URL (`ASH_WEB_TEST_URL`) to check
@@ -603,3 +910,23 @@ existing byte cache. A disconnected running range retains its immutable prefix a
 Run `npm run test:process-pagination` against the isolated Vite/host fixture. Its thousand-step matrix checks
 initial bytes and DOM, bounded requests, screen anchors, cached reopening, outside node identity and selection
 on desktop/narrow viewports in both themes. `test:process`, `test:thinking` and `test:disclosures` cover live lifecycles.
+
+### Persistent project terminals
+
+Terminals use host tmux (verified with 3.8). Refresh, connection loss, project switches and Ash restart
+preserve the Shell. The terminal tab's `结束` action ends it; hiding the dock only hides its view.
+A natural Shell exit removes the terminal. Projects share their own terminal list across Agent
+sessions; archiving a project preserves it. `project/remove` currently archives rather than permanently
+deleting. A future permanent project deletion must end its terminals first.
+
+The browser stores only selected terminal and dock preferences. Opening/restoring the dock reads the
+live tmux catalog; reconnect attaches by the original identity and does not execute another Shell.
+A disconnected attachment offers `重新连接`. tmux uses `window-size latest`; hidden views do not resize.
+Screen restoration comes from tmux; a new xterm does not receive the entire old local scrollback.
+The extended history/search/OSC/ligature work in todo10 remains separate from this lifecycle change.
+
+Run `node terminal-persistence.test.js` against an isolated real backend with `ASH_WEB_TEST_URL` and
+`ASH_WEB_TEST_PROJECT_ID`. It covers retained DOM when hiding, refresh, two browser attachments,
+connection loss/reconnect and explicit stop. The Rust regression
+`cargo test -p ash-app terminal_process_survives -- --ignored` requires tmux and checks process identity
+across App restart, archive, idempotent creation and project isolation.

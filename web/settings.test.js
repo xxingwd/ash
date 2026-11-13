@@ -4,7 +4,7 @@ import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { join } from 'node:path';
-import { waitForApp, openSettings, rpcCall, clickNewSession, setChecked } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession } from './test-helpers.js';
 
 const browser = await chromium.launch({
   headless: true,
@@ -146,8 +146,26 @@ try {
       .filter({ has: page.locator('.provider-trigger strong').filter({ hasText: new RegExp(`^${name}$`) }) });
   const fixture = group('fixture');
   const fixtureKey = fixture.getByRole('textbox', { name: '供应商 API 密钥', exact: true });
+  const workspaceSize = await page
+    .locator('.project-label')
+    .first()
+    .evaluate((node) => getComputedStyle(node).fontSize);
+  for (const control of [
+    page.getByRole('tab', { name: '模型管理', exact: true }),
+    fixture.locator('.provider-trigger'),
+    fixtureKey,
+    page.getByRole('button', { name: '保存模型配置', exact: true }),
+  ]) {
+    assert.equal(
+      await control.evaluate((node) => getComputedStyle(node).fontSize),
+      workspaceSize,
+      'Settings UI uses the workspace label scale rather than conversation body text',
+    );
+  }
   assert.equal(await fixtureKey.inputValue(), '');
-  assert.ok((await fixtureKey.getAttribute('placeholder')).includes('已配置'));
+  const keyDescriptionId = await fixtureKey.getAttribute('aria-describedby');
+  assert.ok(keyDescriptionId, 'Key retention guidance remains associated with the field after typing');
+  assert.ok((await page.locator(`[id="${keyDescriptionId}"]`).textContent()).includes('已配置密钥'));
   await fixture.locator('.settings-item-trigger').click();
   const fixtureWindow = fixture.getByRole('spinbutton', { name: '模型上下文窗口', exact: true });
   assert.equal(await fixtureWindow.inputValue(), '8192');
@@ -177,7 +195,21 @@ try {
     .fill('https://example.invalid');
   const key = gateway.getByRole('textbox', { name: '供应商 API 密钥', exact: true });
   await key.fill('gateway-secret');
-  await gateway.getByRole('button', { name: '添加模型', exact: true }).click();
+  for (const provider of [fixture, gateway]) {
+    const modelList = provider.locator('.model-list');
+    const heading = modelList.getByRole('heading', { name: '模型', exact: true });
+    assert.equal(await heading.count(), 1, 'Each provider has a model list heading');
+    for (const name of ['拉取模型', '添加模型']) {
+      const action = modelList.getByRole('button', { name, exact: true });
+      assert.equal(await action.count(), 1, 'Model actions belong to the provider’s model list');
+      assert.equal(
+        await heading.locator('..').getByRole('button', { name, exact: true }).count(),
+        1,
+        'Fetch and add actions share the model list heading, not the provider heading or list footer',
+      );
+    }
+  }
+  await gateway.locator('.model-list').getByRole('button', { name: '添加模型', exact: true }).click();
   const model = gateway.locator('.model-editor').first();
   const id = model.getByRole('textbox', { name: '模型 ID', exact: true });
   await id.fill('original-model');
@@ -187,26 +219,69 @@ try {
     'Editing identity preserves focus',
   );
   const displayName = model.getByRole('textbox', { name: '模型显示名称', exact: true });
+  const protocol = model.locator('button[aria-label="模型协议"]');
+  const contextWindow = model.getByRole('spinbutton', { name: '模型上下文窗口', exact: true });
+  const modelAdvanced = model.getByRole('button', { name: '高级设置', exact: true });
+  const modelTitle = model.locator('.settings-item-trigger');
+  const endpointHint = modelTitle.getByText('已覆盖请求地址', { exact: true });
+  assert.equal(await modelAdvanced.getAttribute('aria-expanded'), 'false');
+  assert.equal(await model.getByRole('textbox', { name: '模型请求地址', exact: true }).count(), 0);
+  assert.equal(await endpointHint.count(), 0, 'Models without an endpoint have no override hint');
+  await id.focus();
+  for (const control of [displayName, protocol, contextWindow, modelAdvanced]) {
+    await page.keyboard.press('Tab');
+    assert.equal(
+      await control.evaluate((node) => node === document.activeElement),
+      true,
+      'Common model fields precede advanced settings in keyboard order',
+    );
+  }
   await displayName.fill('编码模型');
+  await chooseOption(protocol, 'OpenAI Responses');
+  await modelAdvanced.click();
+  assert.equal(await modelAdvanced.getAttribute('aria-expanded'), 'true');
   const endpoint = model.getByRole('textbox', { name: '模型请求地址', exact: true });
+  const options = model.getByRole('textbox', { name: '模型参数', exact: true });
+  assert.equal(await model.getByText('请求地址覆盖', { exact: true }).isVisible(), true);
+  await modelAdvanced.focus();
+  for (const control of [endpoint, options]) {
+    await page.keyboard.press('Tab');
+    assert.equal(
+      await control.evaluate((node) => node === document.activeElement),
+      true,
+      'Advanced settings expose the endpoint before JSON parameters',
+    );
+  }
   const customEndpoint = 'https://gateway.example/custom/responses?version=1';
   await endpoint.fill(customEndpoint);
-  const protocol = model.locator('button[aria-label="模型协议"]');
-  await displayName.focus();
-  await page.keyboard.press('Tab');
-  assert.equal(
-    await protocol.evaluate((node) => node === document.activeElement),
-    true,
-    'The protocol follows the display name in keyboard order',
+  assert.equal(await endpointHint.isVisible(), true);
+  assert.equal(await endpointHint.getAttribute('title'), customEndpoint);
+  await endpoint.fill('');
+  assert.equal(await endpointHint.count(), 0, 'Clearing the endpoint removes the override hint');
+  await endpoint.fill(customEndpoint);
+  const endpointNode = await endpoint.elementHandle();
+  const optionsNode = await options.elementHandle();
+  await modelAdvanced.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await modelAdvanced.getAttribute('aria-expanded'), 'false');
+  assert.ok(
+    await endpointNode.evaluate((node, value) => node.isConnected && node.value === value, customEndpoint),
+    'Collapsing advanced settings keeps the endpoint node and draft mounted',
   );
-  await page.keyboard.press('Tab');
+  assert.ok(await optionsNode.evaluate((node) => node.isConnected));
+  assert.equal(await endpointNode.isVisible(), false);
+  assert.equal(await optionsNode.isVisible(), false);
   assert.equal(
-    await endpoint.evaluate((node) => node === document.activeElement),
+    await endpointHint.isVisible(),
     true,
-    'The request endpoint follows the protocol in keyboard order',
+    'The override hint remains visible outside advanced settings',
   );
-  await chooseOption(protocol, 'OpenAI Responses');
-  const contextWindow = model.getByRole('spinbutton', { name: '模型上下文窗口', exact: true });
+  assert.equal(await endpointHint.getAttribute('title'), customEndpoint);
+  await page.keyboard.press('Space');
+  assert.equal(await modelAdvanced.getAttribute('aria-expanded'), 'true');
+  assert.equal(await endpoint.evaluate((node, original) => node === original, endpointNode), true);
+  assert.equal(await endpoint.inputValue(), customEndpoint);
+  await modelAdvanced.click();
   await contextWindow.fill('32000');
   assert.equal(await contextWindow.inputValue(), '32000', 'Tokens are not locale-formatted');
   await contextWindow.focus();
@@ -224,6 +299,8 @@ try {
   const modelIdNode = await id.elementHandle();
   await model.locator('.settings-item-trigger').click();
   assert.ok(await modelIdNode.evaluate((node) => node.isConnected), 'Collapsed model fields remain mounted');
+  assert.equal(await endpointHint.isVisible(), true, 'Collapsed models still identify endpoint overrides');
+  assert.equal(await endpointHint.getAttribute('title'), customEndpoint);
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.getByText('gateway/original-model 的上下文窗口必须是正整数。', { exact: true }).waitFor();
   await model.locator('.settings-item-trigger').click();
@@ -231,8 +308,12 @@ try {
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.getByText('gateway/original-model 的上下文窗口必须是正整数。', { exact: true }).waitFor();
   await contextWindow.fill('32000');
-  await model.locator('.settings-advanced-trigger').click();
-  const options = model.getByRole('textbox', { name: '模型参数', exact: true });
+  await modelAdvanced.click();
+  assert.equal(
+    await endpoint.inputValue(),
+    customEndpoint,
+    'Reopening advanced settings preserves the endpoint',
+  );
   await options.fill('{broken');
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.locator('.models-settings [role=alert]').waitFor();
@@ -247,13 +328,18 @@ try {
   );
   await endpoint.fill(customEndpoint);
   await id.fill('renamed-model');
-  await gateway.getByRole('button', { name: '添加模型', exact: true }).click();
+  await gateway.locator('.model-list').getByRole('button', { name: '添加模型', exact: true }).click();
   const second = gateway.locator('.model-editor').nth(1);
   await second.getByRole('textbox', { name: '模型 ID', exact: true }).fill('renamed-model');
   await page.getByRole('button', { name: '保存模型配置', exact: true }).click();
   await page.getByText('gateway 的模型 ID 不能重复。', { exact: true }).waitFor();
   await second.getByRole('textbox', { name: '模型 ID', exact: true }).fill('manual-model');
   await second.getByRole('textbox', { name: '模型显示名称', exact: true }).fill('手动模型');
+  assert.equal(
+    await second.locator('.settings-item-trigger').getByText('已覆盖请求地址', { exact: true }).count(),
+    0,
+    'A model without an override does not inherit another model’s hint',
+  );
   await chooseOption(second.locator('button[aria-label="模型协议"]'), 'OpenAI Responses');
   const draftNode = await options.elementHandle();
   await trigger.focus();
@@ -276,9 +362,9 @@ try {
       json: [{ id: 'remote-model' }, ...Array.from({ length: 24 }, (_, i) => ({ id: `remote-${i}` }))],
     }),
   );
-  await gateway.getByRole('button', { name: '拉取模型', exact: true }).click();
+  await gateway.locator('.model-list').getByRole('button', { name: '拉取模型', exact: true }).click();
   await chooseOption(gateway.locator('button[aria-label="拉取协议"]'), 'OpenAI Responses');
-  await gateway.getByRole('button', { name: '拉取模型', exact: true }).click();
+  await gateway.locator('.model-list').getByRole('button', { name: '拉取模型', exact: true }).click();
   const remoteList = gateway.locator('.remote-model-list');
   await remoteList.getByRole('button', { name: '添加', exact: true }).last().waitFor();
   const beforeScroll = await remoteList.evaluate((node) => ({
@@ -381,7 +467,33 @@ try {
   await page.screenshot({ path: new URL('settings-models.png', artifacts).pathname });
 
   await page.getByRole('tab', { name: '扩展', exact: true }).click();
+  const unsavedExtensions = page.locator('#settings-dialog').getByText('有未保存的更改', { exact: true });
+  const extensionsFooter = page.locator('#settings-dialog .settings-footer');
+  const saveExtensions = extensionsFooter.getByRole('button', { name: '保存扩展配置', exact: true });
+  assert.equal(await extensionsFooter.locator('.settings-save[data-docked]').count(), 1);
+  assert.equal(
+    await saveExtensions.evaluate((node) => node.form?.id === 'extensions-form' && !node.form.contains(node)),
+    true,
+    'The docked save button remains associated with the extensions form outside its DOM subtree',
+  );
+  assert.equal(await unsavedExtensions.count(), 0, 'Loaded extensions have no unsaved changes');
+  const skillsTab = page.getByRole('tab', { name: /^Skills \d+$/ });
+  const mcpTab = page.getByRole('tab', { name: /^MCP \d+$/ });
+  assert.equal(await skillsTab.getAttribute('aria-selected'), 'true');
+  await skillsTab.focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(
+    await mcpTab.getAttribute('aria-selected'),
+    'true',
+    'Extension tabs support horizontal arrow navigation',
+  );
   await page.getByRole('button', { name: '添加 MCP', exact: true }).click();
+  await unsavedExtensions.waitFor();
+  assert.equal(
+    await page.getByRole('switch', { name: '启用 MCP 新服务', exact: true }).isChecked(),
+    true,
+    'New MCP services expose an accessible enable switch',
+  );
   await page.getByText('导入 MCP 配置', { exact: true }).click();
   await page
     .getByRole('textbox', { name: '导入 MCP 配置 JSON', exact: true })
@@ -390,10 +502,20 @@ try {
   const imported = page.locator('.mcp-setting').filter({ hasText: 'imported-server' });
   await imported.waitFor();
   assert.equal(await page.locator('.mcp-setting').count(), 2, 'Imported and new MCP rows stay distinct');
+  const importedTrigger = imported.getByRole('button', { name: /^(展开|收起) imported-server 详情$/ });
+  assert.equal(await imported.getByRole('button', { name: '移除 MCP', exact: true }).isVisible(), false);
+  await importedTrigger.locator('strong').click();
+  assert.equal(await importedTrigger.getAttribute('aria-expanded'), 'true');
   await imported.getByRole('button', { name: '移除 MCP', exact: true }).click();
   const server = page.locator('.mcp-setting').first();
   await server.getByRole('textbox', { name: 'MCP 名称', exact: true }).fill('test-server');
+  const serverTrigger = server.getByRole('button', { name: /^(展开|收起) test-server 详情$/ });
+  assert.equal(await serverTrigger.locator('strong').textContent(), 'test-server');
+  assert.equal(await serverTrigger.getByRole('textbox').count(), 0, 'MCP row headings are static titles');
   await server.getByRole('textbox', { name: 'MCP 启动命令', exact: true }).fill('npx');
+  assert.equal(await unsavedExtensions.isVisible(), true, 'MCP edits remain visibly unsaved');
+  const serverSwitch = server.getByRole('switch', { name: '启用 MCP test-server', exact: true });
+  const serverControl = serverSwitch.locator('..').locator('[aria-hidden="true"]');
   const advanced = server.locator('.settings-advanced-trigger');
   await advanced.click();
   await server.getByRole('textbox', { name: 'MCP 参数', exact: true }).fill('["-y","example-mcp"]');
@@ -406,60 +528,230 @@ try {
   await page.keyboard.press('Space');
   assert.equal(await advanced.getAttribute('aria-expanded'), 'true');
   assert.ok(await serverDraft.isVisible());
-  await setChecked(server.getByRole('checkbox'), false);
-  assert.equal(await server.getByRole('checkbox').isChecked(), false);
-  await server.locator('.settings-item-trigger').click();
+  await serverSwitch.focus();
+  await page.keyboard.press('Space');
+  assert.equal(await serverSwitch.isChecked(), false);
+  await serverControl.locator(':scope > span').click();
+  assert.equal(await serverSwitch.isChecked(), true, 'Clicking the MCP switch control toggles once');
+  await serverControl.locator(':scope > span > *').click();
+  assert.equal(await serverSwitch.isChecked(), false, 'Clicking the MCP switch thumb toggles once');
+  assert.equal(await serverSwitch.evaluate((node) => node === document.activeElement), true);
+  assert.equal(
+    await serverTrigger.getAttribute('aria-expanded'),
+    'true',
+    'Changing MCP enablement does not collapse its configuration',
+  );
+  await serverTrigger.locator('strong').click();
+  assert.equal(await serverTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(await serverSwitch.isChecked(), false, 'Clicking an MCP name does not toggle enablement');
+  assert.equal(await server.getByRole('button', { name: '移除 MCP', exact: true }).isVisible(), false);
   assert.ok(await serverDraft.evaluate((node) => node.isConnected && node.value === '["-y","example-mcp"]'));
-  await server.locator('.settings-item-trigger').click();
+  await serverTrigger.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await serverTrigger.getAttribute('aria-expanded'), 'true');
   assert.equal(await serverDraft.evaluate((node) => node === document.getElementById(node.id)), true);
-  await server.locator('.settings-item-trigger').click();
+  await page.keyboard.press('Space');
+  assert.equal(await serverTrigger.getAttribute('aria-expanded'), 'false');
   assert.ok(await serverDraft.evaluate((node) => node.isConnected && node.value === '["-y","example-mcp"]'));
-  await server.locator('.settings-item-trigger').click();
+  await serverTrigger.click();
   assert.equal(
     await server
       .getByRole('textbox', { name: 'MCP 参数', exact: true })
       .evaluate((node, original) => node === original, serverDraft),
     true,
   );
-  await server.locator('.settings-item-trigger').click();
+  await serverTrigger.click();
   assert.equal(
     await server.getByRole('textbox', { name: 'MCP 启动命令', exact: true }).isVisible(),
     false,
     'MCP rows show names until expanded',
   );
-  const skill = page.locator('.skill-setting').first();
-  const skillName = await skill.locator('strong').textContent();
+  await skillsTab.click();
+  assert.ok(await serverDraft.evaluate((node) => node.isConnected && node.value === '["-y","example-mcp"]'));
+  assert.equal(await serverDraft.isVisible(), false, 'Inactive MCP tab stays mounted but hidden');
+  const firstSkill = page.locator('.skill-setting').first();
+  await firstSkill.waitFor();
+  const skillName = (await firstSkill.locator('strong').textContent()).trim();
+  const skill = page.locator('.skill-setting').filter({ has: page.getByText(skillName, { exact: true }) });
+  const skillSwitch = skill.getByRole('switch', { name: `启用技能 ${skillName}`, exact: true });
+  const skillControl = skillSwitch.locator('..').locator('[aria-hidden="true"]');
+  const expandSkill = skill.getByRole('button', { name: `展开 ${skillName} 详情`, exact: true });
+  const collapseSkill = skill.getByRole('button', { name: `收起 ${skillName} 详情`, exact: true });
   assert.equal(await skill.locator('.skill-description').isVisible(), false);
+  assert.equal(
+    await skill.locator('.skill-summary').isVisible(),
+    true,
+    'Skill summaries are visible without opening details',
+  );
+  assert.deepEqual(
+    await skill.locator('.skill-summary').evaluate((node) => {
+      const style = getComputedStyle(node);
+      return [style.whiteSpace, style.overflow, style.textOverflow];
+    }),
+    ['nowrap', 'hidden', 'ellipsis'],
+    'Skill summaries occupy one line and truncate with an ellipsis',
+  );
+  assert.equal(await expandSkill.locator('strong').textContent(), skillName);
+  assert.equal(await expandSkill.locator('.skill-summary').count(), 1);
+  assert.equal(
+    await expandSkill.getByRole('switch').count(),
+    0,
+    'The enable switch is outside the disclosure',
+  );
+  assert.equal(
+    await skill.getByRole('button', { name: /^(展开|收起) .+ 描述$/ }).count(),
+    0,
+    'Skill details use the name and summary trigger, not a separate description button',
+  );
   const skillDescription = await skill.locator('.skill-description').elementHandle();
   assert.ok(skillDescription, 'Collapsed skill details remain mounted');
-  await skill.getByRole('button').click();
+  const skillEnabled = await skillSwitch.isChecked();
+  await skill.locator('strong').click();
+  assert.equal(await collapseSkill.getAttribute('aria-expanded'), 'true');
+  assert.equal(await skill.locator('.skill-description').isVisible(), true);
+  assert.equal(await skillSwitch.isChecked(), skillEnabled, 'Clicking a skill name only expands details');
+  await skill.locator('.skill-summary').click();
+  assert.equal(await expandSkill.getAttribute('aria-expanded'), 'false');
+  assert.equal(await skill.locator('.skill-description').isVisible(), false);
+  assert.equal(
+    await skillSwitch.isChecked(),
+    skillEnabled,
+    'Clicking a skill summary only collapses details',
+  );
+  await expandSkill.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await collapseSkill.getAttribute('aria-expanded'), 'true');
+  assert.equal(
+    await skillSwitch.isChecked(),
+    skillEnabled,
+    'Expanding the description does not change skill enablement',
+  );
   assert.ok(await skillDescription.evaluate((node) => node.isConnected));
   assert.equal(await skill.locator('.skill-description').isVisible(), true);
-  await setChecked(skill.getByRole('checkbox'), false);
-  assert.equal(await skill.getByRole('checkbox').isChecked(), false);
+  await skillSwitch.focus();
+  await page.keyboard.press('Space');
+  assert.equal(await skillSwitch.isChecked(), false);
+  await skillControl.locator(':scope > span').click();
+  assert.equal(await skillSwitch.isChecked(), true, 'Clicking the skill switch control toggles once');
+  await skillControl.locator(':scope > span > *').click();
+  assert.equal(await skillSwitch.isChecked(), false, 'Clicking the skill switch thumb toggles once');
+  assert.equal(await skillSwitch.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await unsavedExtensions.isVisible(), true, 'Skill switches expose unsaved changes');
+  assert.equal(
+    await collapseSkill.getAttribute('aria-expanded'),
+    'true',
+    'Changing skill enablement does not collapse its description',
+  );
+  assert.equal(
+    await skill.locator('.skill-summary').isVisible(),
+    true,
+    'Expanded descriptions keep the single-line summary in the header',
+  );
+  await collapseSkill.focus();
+  await page.keyboard.press('Space');
+  assert.equal(await expandSkill.getAttribute('aria-expanded'), 'false');
+  assert.equal(await skill.locator('.skill-summary').isVisible(), true);
+  assert.equal(await skillDescription.isVisible(), false);
+  assert.equal(await skillSwitch.isChecked(), false, 'Collapsing descriptions does not enable skills');
+  await skill.locator('.skill-summary').click();
+  assert.equal(await collapseSkill.getAttribute('aria-expanded'), 'true');
+  assert.equal(await skillSwitch.isChecked(), false, 'Disabled skills can still expand their details');
+  assert.ok(await skillDescription.evaluate((node) => node.isConnected));
+  assert.equal(
+    await skill
+      .locator('.skill-description')
+      .evaluate((node, original) => node === original, skillDescription),
+    true,
+    'Expanding a disabled skill preserves its description node',
+  );
+  const skillNode = await skill.elementHandle();
+  await mcpTab.click();
+  await serverTrigger.click();
+  assert.equal(await serverDraft.isVisible(), true);
+  assert.equal(await serverDraft.evaluate((node) => node.value), '["-y","example-mcp"]');
+  assert.equal(await serverSwitch.isChecked(), false);
+  await skillsTab.click();
+  assert.ok(await skillNode.evaluate((node) => node.isConnected));
+  assert.equal(await skillSwitch.isChecked(), false);
+  assert.equal(
+    await skillDescription.isVisible(),
+    true,
+    'Tab switching preserves skill expansion and enablement drafts',
+  );
+  const saveExtensionsNode = await saveExtensions.elementHandle();
+  for (const category of ['模型管理', '快捷键']) {
+    await page.getByRole('tab', { name: category, exact: true }).click();
+    assert.equal(
+      await extensionsFooter.isVisible(),
+      false,
+      'Other settings categories hide the extensions footer',
+    );
+    assert.equal(await saveExtensionsNode.isVisible(), false);
+    assert.ok(await saveExtensionsNode.evaluate((node) => node.isConnected));
+    assert.equal(await unsavedExtensions.isVisible(), false);
+    await page.getByRole('tab', { name: '扩展', exact: true }).click();
+    assert.equal(await extensionsFooter.isVisible(), true);
+    assert.equal(
+      await unsavedExtensions.isVisible(),
+      true,
+      'Changing settings categories preserves dirty state',
+    );
+    assert.equal(
+      await saveExtensions.evaluate((node, original) => node === original, saveExtensionsNode),
+      true,
+      'Returning to extensions preserves the docked save button node',
+    );
+    assert.ok(await skillNode.evaluate((node) => node.isConnected));
+    assert.equal(await skillSwitch.isChecked(), false);
+    assert.equal(await skillDescription.isVisible(), true);
+  }
   let finishSave;
   const saving = new Promise((resolve) => {
     finishSave = resolve;
   });
+  let extensionSaveRequests = 0;
   const holdSave = async (route) => {
-    if (route.request().method() === 'PUT') await saving;
+    if (route.request().method() === 'PUT') {
+      extensionSaveRequests++;
+      await saving;
+    }
     await route.continue();
   };
   await page.route('**/api/settings/extensions', holdSave);
-  await page.getByRole('button', { name: '保存扩展配置', exact: true }).click();
+  await saveExtensions.click();
   try {
     await page.waitForFunction(
       () => document.querySelector('.extensions-settings form')?.getAttribute('aria-busy') === 'true',
     );
-    for (const checkbox of [server.getByRole('checkbox'), skill.getByRole('checkbox')]) {
-      assert.equal(await checkbox.isDisabled(), true, 'Saving disables the library checkbox');
-      await checkbox.locator('..').locator('label').dispatchEvent('click');
-      assert.equal(await checkbox.isChecked(), false, 'Disabled label clicks cannot change the draft');
+    assert.equal(await unsavedExtensions.isVisible(), true, 'Pending changes remain visible while saving');
+    assert.equal(await page.getByRole('button', { name: '正在保存…', exact: true }).isDisabled(), true);
+    assert.equal(await page.locator('.extensions-settings fieldset').evaluate((node) => node.disabled), true);
+    assert.equal(await collapseSkill.isDisabled(), true, 'Saving also disables skill disclosure triggers');
+    assert.equal(
+      await server
+        .getByRole('button', { name: /^(展开|收起) test-server 详情$/, includeHidden: true })
+        .isDisabled(),
+      true,
+      'Saving disables MCP disclosure triggers through the parent fieldset',
+    );
+    for (const enableSwitch of [
+      server.getByRole('switch', { name: '启用 MCP test-server', exact: true, includeHidden: true }),
+      skillSwitch,
+    ]) {
+      assert.equal(await enableSwitch.isDisabled(), true, 'Saving disables extension switches');
+      await enableSwitch.locator('..').locator('[aria-hidden="true"]').dispatchEvent('click');
+      assert.equal(await enableSwitch.isChecked(), false, 'Disabled control clicks cannot change the draft');
     }
   } finally {
     finishSave();
   }
   await page.getByText('扩展配置已保存，后续执行立即使用新配置。', { exact: true }).waitFor();
+  assert.equal(await unsavedExtensions.count(), 0, 'Saving clears the unsaved changes hint');
+  assert.equal(
+    extensionSaveRequests,
+    1,
+    'The docked save button submits one extensions PUT after category changes',
+  );
   await page.unroute('**/api/settings/extensions', holdSave);
   const extensions = await (await page.request.get(`${url}/api/settings/extensions`)).json();
   assert.deepEqual(extensions.mcp_servers[0].args, ['-y', 'example-mcp']);
@@ -489,16 +781,79 @@ try {
     execFileSync('git', args, { cwd: repository, stdio: 'ignore' });
   await page.getByRole('button', { name: '添加技能', exact: true }).click();
   await page.getByRole('textbox', { name: '技能 Git 地址', exact: true }).fill(repository);
+  const installerDraft = await page
+    .getByRole('textbox', { name: '技能 Git 地址', exact: true })
+    .elementHandle();
+  await mcpTab.click();
+  assert.ok(await installerDraft.evaluate((node) => node.isConnected));
+  assert.equal(await installerDraft.isVisible(), false);
+  await skillsTab.click();
+  assert.equal(
+    await installerDraft.evaluate((node) => node.value),
+    repository,
+    'Git installer drafts survive tab switching',
+  );
+  assert.equal(await installerDraft.isVisible(), true);
   await chooseOption(page.locator('button[aria-label="技能安装位置"]'), '当前项目');
   await page.getByRole('button', { name: '安装技能', exact: true }).click();
   await page.getByText('已安装 browser-installed-skill，后续执行立即可用。', { exact: true }).waitFor();
   const installed = page.locator('.skill-setting').filter({ hasText: 'browser-installed-skill' });
   await installed.waitFor();
-  assert.equal(await installed.locator('.skill-description').isVisible(), false);
-  await installed.getByRole('button').click();
-  await installed.getByText('Installed from a local Git repository', { exact: true }).waitFor();
+  assert.equal(await installed.locator('.skill-summary').isVisible(), true);
+  assert.equal(
+    await installed.locator('.skill-summary').textContent(),
+    'Installed from a local Git repository',
+  );
+  const installedTrigger = installed.getByRole('button', {
+    name: /^(展开|收起) browser-installed-skill 详情$/,
+  });
+  assert.equal(await installedTrigger.getAttribute('aria-expanded'), 'false');
+  const installedDescription = await installed.locator('.skill-description').elementHandle();
+  assert.ok(installedDescription, 'Short skill descriptions remain mounted while collapsed');
+  assert.equal(await installedDescription.isVisible(), false);
+  await installedTrigger.locator('strong').click();
+  assert.equal(await installedTrigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(
+    await installedDescription.isVisible(),
+    true,
+    'Short descriptions can expand just like long ones',
+  );
+  assert.equal(await installed.locator('.skill-summary').isVisible(), true);
+  await installed.locator('.skill-summary').click();
+  assert.equal(await installedTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(await installedDescription.isVisible(), false);
+  assert.ok(await installedDescription.evaluate((node) => node.isConnected));
+  assert.equal(
+    await installed
+      .getByRole('switch', { name: '启用技能 browser-installed-skill', exact: true })
+      .isChecked(),
+    true,
+  );
+  const installedNode = await installed.elementHandle();
+  const refreshedSkills = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/settings/skills',
+  );
   await page.getByRole('button', { name: '刷新技能', exact: true }).click();
-  await page.getByText('技能已重新加载。', { exact: true }).waitFor();
+  await refreshedSkills;
+  await page.waitForFunction(
+    () => document.querySelector('#extensions-form')?.getAttribute('aria-busy') === 'false',
+  );
+  assert.ok(
+    await installedNode.evaluate((node) => node.isConnected),
+    'Refreshing skills preserves installed skill rows',
+  );
+  await mcpTab.click();
+  await skillsTab.click();
+  assert.ok(
+    await installedNode.evaluate((node) => node.isConnected),
+    'Tab switching preserves installed skill rows',
+  );
+  assert.equal(
+    await installed.locator('.skill-summary').isVisible(),
+    true,
+    'Tab switching keeps short skill descriptions visible',
+  );
   await page.screenshot({ path: new URL('settings-extensions.png', artifacts).pathname });
   await page.keyboard.press('Escape');
   await page.locator('#settings-dialog').waitFor({ state: 'hidden' });
@@ -567,6 +922,34 @@ try {
         'Settings content must fit the viewport',
       );
       if (name === '模型管理') {
+        if (size.width === 1440) {
+          const savedModel = gateway.locator('.model-editor').first();
+          const savedTitle = savedModel.locator('.settings-item-trigger');
+          const savedHint = savedTitle.getByText('已覆盖请求地址', { exact: true });
+          await savedHint.waitFor();
+          assert.equal(await savedHint.isVisible(), true, 'Reopened settings show saved endpoint overrides');
+          assert.equal(await savedHint.getAttribute('title'), customEndpoint);
+          await savedTitle.click();
+          const savedAdvanced = savedModel.getByRole('button', { name: '高级设置', exact: true });
+          assert.equal(await savedAdvanced.getAttribute('aria-expanded'), 'false');
+          assert.equal(
+            await savedModel.getByRole('textbox', { name: '模型请求地址', exact: true }).count(),
+            0,
+          );
+          await savedAdvanced.click();
+          assert.equal(
+            await savedModel.getByRole('textbox', { name: '模型请求地址', exact: true }).inputValue(),
+            customEndpoint,
+            'Saved endpoints remain accessible inside advanced settings after reopening the dialog',
+          );
+          assert.equal(
+            await savedModel.getByRole('textbox', { name: '模型参数', exact: true }).inputValue(),
+            JSON.stringify({ reasoning: { effort: 'high' } }, null, 2),
+          );
+          await savedAdvanced.click();
+          assert.equal(await savedHint.isVisible(), true);
+          await savedTitle.click();
+        }
         const model = page.locator('.model-editor').first();
         await model.locator('.settings-item-trigger').focus();
         await page.keyboard.press('Space');
@@ -579,9 +962,32 @@ try {
         await page.keyboard.press('Space');
       }
       if (name === '扩展') {
+        await mcpTab.click();
         const server = page.locator('.mcp-setting').first();
-        await server.locator('.settings-item-trigger').click();
+        const serverTrigger = server.getByRole('button', { name: /^(展开|收起) test-server 详情$/ });
+        await serverTrigger.click();
         await server.locator('.settings-advanced-trigger').click();
+        assert.equal(
+          await page.locator('.settings-panels').evaluate((node) => node.scrollWidth > node.clientWidth),
+          false,
+          'Expanded MCP fields fit the viewport',
+        );
+        await skillsTab.click();
+        const firstSkill = page.locator('.skill-setting').first();
+        await firstSkill.waitFor();
+        const name = (await firstSkill.locator('strong').textContent()).trim();
+        const skill = page.locator('.skill-setting').filter({ has: page.getByText(name, { exact: true }) });
+        const enableSwitch = skill.getByRole('switch', { name: `启用技能 ${name}`, exact: true });
+        const enabled = await enableSwitch.isChecked();
+        await skill.getByRole('button', { name: `展开 ${name} 详情`, exact: true }).click();
+        assert.equal(await skill.locator('.skill-description').isVisible(), true);
+        assert.equal(await enableSwitch.isChecked(), enabled);
+        assert.equal(
+          await page.locator('.settings-panels').evaluate((node) => node.scrollWidth > node.clientWidth),
+          false,
+          'Expanded skill descriptions and separate enable switches fit the viewport',
+        );
+        await skill.getByRole('button', { name: `收起 ${name} 详情`, exact: true }).click();
         await page.getByRole('button', { name: '添加技能', exact: true }).click();
         assert.equal(
           await page.locator('.settings-panels').evaluate((node) => node.scrollWidth > node.clientWidth),
@@ -589,8 +995,10 @@ try {
           'Expanded MCP fields and the Git installer fit the viewport',
         );
         await page.getByRole('button', { name: '取消添加技能', exact: true }).click();
+        await mcpTab.click();
         await server.locator('.settings-advanced-trigger').click();
-        await server.locator('.settings-item-trigger').click();
+        await serverTrigger.click();
+        await skillsTab.click();
       }
       for (let i = 0; i < 8; i++) {
         await page.keyboard.press('Tab');
@@ -605,12 +1013,18 @@ try {
     await page.screenshot({ path: new URL(`settings-${size.width}-dark.png`, artifacts).pathname });
     await page.getByRole('tab', { name: '扩展', exact: true }).click();
     await page.screenshot({ path: new URL(`extensions-${size.width}-dark.png`, artifacts).pathname });
+    await mcpTab.click();
+    await page.screenshot({ path: new URL(`extensions-mcp-${size.width}-dark.png`, artifacts).pathname });
+    await skillsTab.click();
     await page.getByRole('tab', { name: '外观', exact: true }).click();
     await chooseOption(page.locator('button[aria-label="配色"]'), '浅色');
     await page.getByRole('tab', { name: '模型管理', exact: true }).click();
     await page.screenshot({ path: new URL(`settings-${size.width}-light.png`, artifacts).pathname });
     await page.getByRole('tab', { name: '扩展', exact: true }).click();
     await page.screenshot({ path: new URL(`extensions-${size.width}-light.png`, artifacts).pathname });
+    await mcpTab.click();
+    await page.screenshot({ path: new URL(`extensions-mcp-${size.width}-light.png`, artifacts).pathname });
+    await skillsTab.click();
     await page.keyboard.press('Escape');
     await page.keyboard.press('Control+k');
     await page.locator('#command-palette').waitFor();

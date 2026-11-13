@@ -195,24 +195,48 @@ async function assertReadError(alert, narrow) {
   }
 }
 
-async function codeStyle(block) {
-  await block.waitFor();
-  return block.evaluate((node) => {
-    const style = getComputedStyle(node);
-    const card = getComputedStyle(node.closest('.code-card'));
-    const heading = getComputedStyle(node.closest('.code-card').querySelector('.code-heading'));
-    return {
-      size: style.fontSize,
-      weight: style.fontWeight,
-      lineHeight: style.lineHeight,
-      family: style.fontFamily,
-      color: style.color,
-      margin: style.margin,
-      padding: style.padding,
-      cardPadding: card.padding,
-      cardMargin: card.margin,
-      headingWeight: heading.fontWeight,
+async function fingerprint(root) {
+  return root.evaluate((node) => {
+    const style = (element) => {
+      if (!element) return null;
+      const computed = getComputedStyle(element);
+      return {
+        size: computed.fontSize,
+        weight: computed.fontWeight,
+        lineHeight: computed.lineHeight,
+        family: computed.fontFamily,
+        color: computed.color,
+        margin: computed.margin,
+        padding: computed.padding,
+      };
     };
+    const step = node.closest('.conversation-step');
+    return {
+      section: step.dataset.step,
+      paragraph: style(node.querySelector('.markdown p')),
+      heading: style(node.querySelector('.markdown :is(h1, h2, h3, h4, h5, h6)')),
+      strong: style(node.querySelector('.markdown strong')),
+      quote: style(node.querySelector('.markdown blockquote')),
+      code: style(node.querySelector('.markdown .code-block')),
+      card: style(node.querySelector('.markdown .code-card')),
+      codeHeading: style(node.querySelector('.markdown .code-heading')),
+      toolText: style(node.querySelector('.tool-text')),
+    };
+  });
+}
+
+async function semanticColors(root) {
+  return root.evaluate((node) => {
+    const probe = document.createElement('span');
+    node.append(probe);
+    const colors = Object.fromEntries(
+      ['text', 'thinking', 'tool', 'muted'].map((name) => {
+        probe.style.color = `var(--${name})`;
+        return [name, getComputedStyle(probe).color];
+      }),
+    );
+    probe.remove();
+    return colors;
   });
 }
 
@@ -233,7 +257,8 @@ try {
       await page.goto(base);
       await waitForApp(page);
       await expandProcesses(page);
-      const raw = page.locator('[data-part="raw"]');
+      const entry = page.locator('#message-styles-output');
+      const raw = entry.locator('[data-part="raw"]');
       await raw.locator('.tool-name').click();
       for (const method of ['session/toolInput', 'session/toolResult']) {
         const alert = raw.locator('.read-error').filter({ hasText: `${method} fixture failure` });
@@ -256,64 +281,108 @@ try {
       );
       assert.equal(await page.locator('.read-error').count(), 0, 'Successful retries remove all errors');
 
-      await page.locator('[data-part="thought"] .disclosure-trigger').click();
-      await page.locator('[data-part="summary"] .disclosure-trigger').click();
-      await page.locator('[data-part="url"] .tool-name').click();
-      const baseline = await codeStyle(page.locator('[data-part="answer"] .code-block'));
-      assert.equal(baseline.size, '12px');
-      assert.equal(baseline.weight, '400');
-      assert.ok(Math.abs(parseFloat(baseline.lineHeight) - 12 * 1.8) < 0.01);
-      const colors = await page.locator('[data-part="answer"]').evaluate((node) => {
-        const probe = document.createElement('span');
-        node.append(probe);
-        const colors = Object.fromEntries(
-          ['text', 'thinking', 'tool'].map((name) => {
-            probe.style.color = `var(--${name})`;
-            return [name, getComputedStyle(probe).color];
-          }),
-        );
-        probe.remove();
-        return colors;
-      });
-      assert.equal(baseline.color, colors.text);
-      for (const part of ['thought', 'summary', 'process-text', 'url']) {
-        const style = await codeStyle(page.locator(`[data-part="${part}"] .code-block`));
-        for (const property of ['size', 'weight', 'lineHeight', 'family', 'color'])
-          assert.equal(style[property], baseline[property], `${part} code preserves body ${property}`);
-        assert.equal(style.margin, '0px', `${part} pre has no default margin`);
-        assert.equal(style.padding, '8px 10px', `${part} code has one compact padding layer`);
-        assert.equal(style.cardPadding, '0px', `${part} card does not double the code padding`);
-        assert.equal(style.cardMargin, '4px 0px', `${part} code card has compact vertical spacing`);
-        assert.equal(style.headingWeight, '400', `${part} heading does not inherit tool emphasis`);
-        const expectedColor = part === 'thought' ? colors.thinking : colors.tool;
-        const quoteColors = await page
-          .locator(
-            `[data-part="${part}"] .markdown blockquote, [data-part="${part}"] .markdown blockquote td`,
-          )
-          .evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node).color));
-        assert.ok(quoteColors.length >= 2, `${part} renders a quoted table sample`);
-        assert.ok(
-          quoteColors.every((color) => color === expectedColor),
-          `${part} quote content preserves its semantic color`,
-        );
+      assert.equal(await entry.locator('.transcript-current').count(), 0, 'No split current region');
+      assert.equal(await entry.locator('.process-window').count(), 1);
+      assert.ok(
+        await entry
+          .locator('.process-window')
+          .evaluate((window) =>
+            [...window.querySelectorAll(':scope > .conversation-step')].every(
+              (step) => step.querySelector('[data-part]') && step.parentElement === window,
+            ),
+          ),
+        'Every Step shares the single timeline parent',
+      );
+      await entry.locator('[data-part="thought"] .disclosure-trigger').click();
+      await entry.locator('[data-part="summary"] .disclosure-trigger').click();
+      await entry.locator('[data-part="url"] .tool-name').click();
+      for (const id of ['thought', 'summary', 'url'])
+        await entry.locator(`[data-part="${id}"] .markdown p`).first().waitFor();
+
+      const answer = entry.locator('[data-part="answer"]');
+      const processText = entry.locator('[data-part="process-text"]');
+      const answerStyle = await fingerprint(answer);
+      const processStyle = await fingerprint(processText);
+      assert.equal(answerStyle.section, 'text');
+      assert.equal(
+        await answer.evaluate((node) => node.closest('.conversation-step').hasAttribute('data-retained')),
+        true,
+      );
+      assert.equal(processStyle.section, 'text');
+      assert.equal(
+        await processText.evaluate((node) => node.closest('.conversation-step').hasAttribute('data-process')),
+        true,
+      );
+      assert.deepEqual(
+        processStyle,
+        answerStyle,
+        'Text keeps identical body, heading, quote and code style inside the folded prefix',
+      );
+      assert.equal(answerStyle.code.size, '12px');
+      assert.equal(answerStyle.code.weight, '400');
+      assert.ok(Math.abs(parseFloat(answerStyle.code.lineHeight) - 12 * 1.8) < 0.01);
+      assert.equal(
+        answerStyle.code.padding,
+        width === 375 ? '10px' : '14px',
+        'Text code uses responsive body padding',
+      );
+      assert.equal(answerStyle.card.padding, '0px', 'The code card does not double the code padding');
+      assert.equal(answerStyle.card.margin, width === 375 ? '10px 0px 0px' : '16px 0px 0px');
+      assert.equal(answerStyle.codeHeading.weight, '400', 'The code heading does not inherit emphasis');
+
+      const colors = await semanticColors(answer);
+      assert.equal(answerStyle.paragraph.color, colors.text);
+      assert.equal(answerStyle.quote.color, colors.muted, 'Text quotes keep the muted markdown color');
+
+      // data-process is only placement metadata; removing it must not change Text computation.
+      const processStep = await processText.evaluateHandle((node) => node.closest('.conversation-step'));
+      await processStep.evaluate((node) => node.removeAttribute('data-process'));
+      assert.deepEqual(
+        await fingerprint(processText),
+        processStyle,
+        'data-process does not contribute any Text typography',
+      );
+      await processStep.evaluate((node) => node.setAttribute('data-process', ''));
+
+      const thoughtStyle = await fingerprint(entry.locator('[data-part="thought"]'));
+      assert.equal(thoughtStyle.paragraph.color, colors.thinking);
+      assert.equal(thoughtStyle.paragraph.size, '13px');
+      assert.equal(thoughtStyle.paragraph.weight, '400');
+      assert.equal(thoughtStyle.quote.color, colors.thinking);
+      assert.equal(thoughtStyle.code.padding, '8px 10px', 'Reasoning details keep compact code padding');
+      assert.equal(thoughtStyle.card.margin, '4px 0px');
+
+      for (const [id, expectedColor] of [
+        ['summary', colors.tool],
+        ['url', colors.tool],
+      ]) {
+        const style = await fingerprint(entry.locator(`[data-part="${id}"]`));
+        assert.equal(style.paragraph.color, expectedColor, `${id} preserves its semantic color`);
+        assert.equal(style.quote.color, expectedColor, `${id} quote preserves its semantic color`);
+        assert.equal(style.paragraph.size, '13px');
+        assert.equal(style.paragraph.weight, '500');
+        assert.equal(style.code.padding, '8px 10px', `${id} code keeps one compact padding layer`);
+        assert.equal(style.card.padding, '0px', `${id} card does not double code padding`);
+        assert.equal(style.card.margin, '4px 0px', `${id} card keeps compact vertical spacing`);
+        assert.equal(style.codeHeading.weight, '400', `${id} heading does not inherit emphasis`);
+        assert.equal(style.code.size, '12px');
+        assert.equal(style.code.color, colors.text);
       }
-      const rawStyle = await raw.locator('.tool-output .tool-text').evaluate((node) => {
-        const style = getComputedStyle(node);
-        return { size: style.fontSize, weight: style.fontWeight, color: style.color, padding: style.padding };
+
+      const rawStyle = await fingerprint(raw);
+      assert.deepEqual(rawStyle.toolText, {
+        size: '13px',
+        weight: '400',
+        lineHeight: '23.4px',
+        family: '"Cascadia Code", SFMono-Regular, Consolas, "Liberation Mono", monospace',
+        color: colors.text,
+        margin: '0px',
+        padding: '8px 10px',
       });
-      assert.deepEqual(rawStyle, { size: '13px', weight: '500', color: colors.tool, padding: '8px 10px' });
       assert.equal(
         await raw.locator('.code-block').count(),
         0,
         'Raw tool output is not a Markdown code block',
-      );
-      assert.equal(
-        await page
-          .locator('[data-part="thought"] .markdown p')
-          .first()
-          .evaluate((node) => getComputedStyle(node).color),
-        colors.thinking,
-        'Unifying code styles preserves the thinking paragraph color',
       );
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       assert.deepEqual(errors, []);

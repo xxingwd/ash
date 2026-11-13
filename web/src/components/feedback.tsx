@@ -3,6 +3,7 @@ import { Alert } from '@kobalte/core/alert';
 import { Toast, toaster } from '@kobalte/core/toast';
 import { notice, setNotice } from '../overlays';
 import { Icon } from './icon';
+import styles from './feedback.module.css';
 
 export function Notice() {
   return (
@@ -17,7 +18,7 @@ export function Notice() {
 export function toast(message: string) {
   toaster.clear();
   toaster.show((props) => (
-    <Toast toastId={props.toastId} id="toast" class="toast">
+    <Toast toastId={props.toastId} id="toast" class={`toast ${styles.toast}`}>
       <Toast.Description>{message}</Toast.Description>
     </Toast>
   ));
@@ -25,7 +26,7 @@ export function toast(message: string) {
 export function ToastRegion() {
   return (
     <Toast.Region duration={3500} limit={1} aria-label="操作提示">
-      <Toast.List class="toast-list" />
+      <Toast.List class={`toast-list ${styles.list}`} />
     </Toast.Region>
   );
 }

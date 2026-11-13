@@ -67,6 +67,9 @@ pub enum ProtocolError {
     RateLimited { message: String },
     #[error("upstream {status}: {message}")]
     Upstream { status: u16, message: String },
+    /// The provider rejected the model input because its context limit was exceeded.
+    #[error("context limit exceeded: {message}")]
+    ContextLimit { message: String },
     #[error("request failed: {0}")]
     Request(String),
     #[error("invalid request: {0}")]

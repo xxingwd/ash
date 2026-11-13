@@ -12,11 +12,19 @@ import type {
   ProcessRange,
   Part,
 } from './protocol';
-import { toolDetails } from './tool-details';
 import { updateMessage } from './message-update';
+
+/** Optional cache lifecycle belongs to the frontend that consumes these framework-free facts. */
+export type PartLifecycle = {
+  forget(id: string): void;
+  confirm(id: string): void;
+  invalidate(id: string): void;
+  validate(id: string): void;
+};
 
 /** Shared facts. A page declares a loaded range; absence from a page is not deletion. */
 export class Projection {
+  constructor(private readonly details?: PartLifecycle) {}
   private sizes = new WeakMap<object, number>();
   private readers = new Map<symbol, { sessionId: string; ids: Set<string>; process?: string }>();
   releaseRange: (sessionId: string, rangeId: string) => void = () => {};
@@ -125,13 +133,19 @@ export class Projection {
     for (const entry of this.processRanges.values()) held.add(entry.range.message_id);
     for (const [id, message] of this.messages)
       if (!held.has(id) && !protectedIds.has(id) && message.execution?.kind !== 'running') {
-        for (const part of message.parts) toolDetails.forget(part.id);
+        for (const part of message.parts) this.details?.forget(part.id);
         this.messages.delete(id);
         changed.add(message.session_id);
       }
     if (changed.size) this.trimmed(changed);
   }
   readonly sessions = new Map<string, Session>();
+  private readonly deletedSessions = new Set<string>();
+  /** Missing facts are unknown until a deletion or replacement snapshot removes a known Session. */
+  sessionPresence(id: string): 'present' | 'deleted' | 'unknown' {
+    if (this.sessions.has(id)) return 'present';
+    return this.deletedSessions.has(id) ? 'deleted' : 'unknown';
+  }
   readonly branches = new Map<string, Branch>();
   readonly messages = new Map<string, Message>();
   readonly communications = new Map<string, CommunicationPreview>();
@@ -145,6 +159,7 @@ export class Projection {
   readonly communicationBefore = new Map<string, string | null>();
   resetInstance() {
     this.sessions.clear();
+    this.deletedSessions.clear();
     this.branches.clear();
     this.messages.clear();
     this.communications.clear();
@@ -163,21 +178,21 @@ export class Projection {
       const parts = new Map(previous.parts.map((p) => [p.id, p]));
       message = {
         ...message,
-        parts: [
-          ...new Map([...previous.parts, ...message.parts].map((part) => [part.id, part])).values(),
-        ].map((part) => {
-          const old = parts.get(part.id);
-          if (part.durability === 'confirmed') toolDetails.confirm(part.id);
-          return old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part;
-        }),
+        parts: [...new Map([...previous.parts, ...message.parts].map((part) => [part.id, part])).values()]
+          .map((part) => {
+            const old = parts.get(part.id);
+            if (part.durability === 'confirmed') this.details?.confirm(part.id);
+            return old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part;
+          })
+          .sort((a, b) => a.position - b.position),
       };
       const present = new Set(message.parts.map((part) => part.id));
       for (const old of previous.parts)
-        if (!present.has(old.id) && old.durability === 'temporary') toolDetails.invalidate(old.id);
+        if (!present.has(old.id) && old.durability === 'temporary') this.details?.invalidate(old.id);
     }
     for (const part of message.parts) {
-      toolDetails.validate(part.id);
-      if (part.durability === 'confirmed') toolDetails.confirm(part.id);
+      this.details?.validate(part.id);
+      if (part.durability === 'confirmed') this.details?.confirm(part.id);
     }
     this.messages.set(message.id, message);
     if (!this.processHeld(message.id)) this.pruneParts(message.id);
@@ -190,7 +205,7 @@ export class Projection {
       if (entry.range.message_id === messageId) for (const id of entry.ids) kept.add(id);
     const parts = message.parts.filter((part) => kept.has(part.id)).sort((a, b) => a.position - b.position);
     for (const part of message.parts)
-      if (!kept.has(part.id) && part.durability === 'temporary') toolDetails.invalidate(part.id);
+      if (!kept.has(part.id) && part.durability === 'temporary') this.details?.invalidate(part.id);
     if (parts.length !== message.parts.length) this.messages.set(messageId, { ...message, parts });
   }
   private processHeld(messageId: string) {
@@ -258,8 +273,8 @@ export class Projection {
     for (const part of parts) {
       const old = existing.get(part.id);
       existing.set(part.id, old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part);
-      toolDetails.validate(part.id);
-      if (part.durability === 'confirmed') toolDetails.confirm(part.id);
+      this.details?.validate(part.id);
+      if (part.durability === 'confirmed') this.details?.confirm(part.id);
     }
     this.messages.set(messageId, {
       ...message,
@@ -267,10 +282,13 @@ export class Projection {
     });
   }
   deleteSession(id: string) {
+    this.deletedSessions.add(id);
     this.sessions.delete(id);
+    this.queueNext.delete(id);
+    this.communicationBefore.delete(id);
     for (const [key, message] of this.messages)
       if (message.session_id === id) {
-        for (const part of message.parts) toolDetails.invalidate(part.id);
+        for (const part of message.parts) this.details?.invalidate(part.id);
         this.messages.delete(key);
       }
     for (const [key, entry] of this.ranges) if (entry.sessionId === id) this.ranges.delete(key);
@@ -289,7 +307,10 @@ export class Projection {
         if (session.project_id === scope.project_id && !present.has(session.id))
           this.deleteSession(session.id);
     }
-    for (const session of snapshot.sessions) this.sessions.set(session.id, session);
+    for (const session of snapshot.sessions) {
+      this.deletedSessions.delete(session.id);
+      this.sessions.set(session.id, session);
+    }
     for (const branch of snapshot.branches) this.branches.set(branch.id, branch);
     if (scope.kind === 'session') {
       const selected = this.sessions.get(scope.session_id)?.selected_branch_id;
@@ -306,8 +327,7 @@ export class Projection {
       // Previously read history stays mounted until its anchor is validated on this observation.
       for (const [id, entry] of this.queueRanges)
         if (entry.sessionId === scope.session_id) this.queueRanges.delete(id);
-      if (snapshot.history)
-        this.ranges.set(snapshot.history.range_id, { sessionId: scope.session_id, range: snapshot.history });
+      if (snapshot.history) this.putHistory(scope.session_id, snapshot.history);
       if (snapshot.queue_range_id)
         this.queueRanges.set(snapshot.queue_range_id, {
           sessionId: scope.session_id,
@@ -366,7 +386,7 @@ export class Projection {
       case 'history':
         if (this.sessions.get(sessionId)?.selected_branch_id !== page.range.branch_id) return;
         for (const message of page.messages) this.put(message);
-        this.ranges.set(page.range.range_id, { sessionId, range: page.range });
+        this.putHistory(sessionId, page.range);
         break;
       case 'queue':
         if (this.sessions.get(sessionId)?.selected_branch_id !== page.branch_id) return;
@@ -393,6 +413,17 @@ export class Projection {
         break;
     }
   }
+  private putHistory(sessionId: string, range: HistoryRange) {
+    const end = range.start_depth + range.message_ids.length;
+    for (const [id, entry] of this.ranges) {
+      if (entry.sessionId !== sessionId || entry.range.branch_id !== range.branch_id) continue;
+      const old = entry.range;
+      if (old.start_depth < range.start_depth || old.start_depth + old.message_ids.length > end) continue;
+      this.ranges.delete(id);
+      this.releaseRange(sessionId, id);
+    }
+    this.ranges.set(range.range_id, { sessionId, range });
+  }
   before(sessionId: string) {
     return (
       [...this.ranges.values()]
@@ -414,6 +445,7 @@ export class Projection {
   apply(change: Change) {
     switch (change.kind) {
       case 'session':
+        this.deletedSessions.delete(change.view.id);
         this.sessions.set(change.view.id, change.view);
         break;
       case 'session_deleted':
@@ -442,10 +474,10 @@ export class Projection {
                       entry.range.end = Math.max(entry.range.end, part.position + 1);
                   }
             }
-          for (const part of previous.parts) if (!present.has(part.id)) toolDetails.invalidate(part.id);
+          for (const part of previous.parts) if (!present.has(part.id)) this.details?.invalidate(part.id);
           for (const part of next.parts) {
-            toolDetails.validate(part.id);
-            if (part.durability === 'confirmed') toolDetails.confirm(part.id);
+            this.details?.validate(part.id);
+            if (part.durability === 'confirmed') this.details?.confirm(part.id);
           }
           this.messages.set(next.id, next);
           if (!this.processHeld(next.id)) this.pruneParts(next.id);

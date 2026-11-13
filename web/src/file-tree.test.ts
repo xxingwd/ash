@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import { changedTree, flattenTree } from './file-tree';
 
 describe('changed file tree', () => {

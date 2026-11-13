@@ -1,0 +1,11 @@
+.root {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+}
+.description {
+  margin: 0;
+  color: var(--quiet);
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-description);
+}

@@ -50,7 +50,7 @@ try {
       await entry.getByRole('button', { name: '展开过程', exact: true }).click();
       console.log('Opened process', width, colorScheme);
       await page.waitForFunction(
-        () => document.querySelectorAll('#message-large-process .process-window [data-part]').length === 49,
+        () => document.querySelectorAll('#message-large-process .process-window [data-part]').length === 50,
       );
       assert.equal(requests().length, 1);
       assert.equal(requests()[0].params.position.kind, 'latest');
@@ -74,7 +74,7 @@ try {
         .getByRole('button', { name: '更早的步骤', exact: true })
         .evaluate((button) => button.click());
       await page.waitForFunction(
-        () => document.querySelectorAll('#message-large-process .process-window [data-part]').length === 99,
+        () => document.querySelectorAll('#message-large-process .process-window [data-part]').length === 100,
       );
       assert.equal(requests().length, 2);
       const shifted = await entry
@@ -91,13 +91,15 @@ try {
         getSelection().addRange(range);
       });
       await entry.getByRole('button', { name: '收起过程', exact: true }).evaluate((button) => button.click());
-      await page.waitForFunction(() => !document.querySelector('#message-large-process .process-frame'));
+      await page.waitForFunction(
+        () => document.querySelector('#message-large-process .process-frame')?.dataset.collapsed === 'true',
+      );
       assert.equal(await entry.locator('.thought-block').count(), 0, 'Collapse releases heavy components');
       assert.ok(await answer.evaluate((node) => node.isConnected));
       assert.equal(await page.evaluate(() => getSelection().toString()), 'Stable final answer');
       await entry.getByRole('button', { name: '展开过程', exact: true }).evaluate((button) => button.click());
       await page.waitForFunction(
-        () => document.querySelectorAll('#message-large-process .process-window [data-part]').length === 99,
+        () => document.querySelectorAll('#message-large-process .process-window [data-part]').length === 100,
       );
       assert.equal(requests().length, 2, 'Immutable cached pages reopen without downloading');
       assert.ok(await answer.evaluate((node) => node.isConnected));
@@ -110,36 +112,48 @@ try {
         return { id: part.dataset.part, offset: part.getBoundingClientRect().top - rect.top };
       });
       await entry.getByRole('button', { name: '收起过程', exact: true }).evaluate((button) => button.click());
-      await page.waitForFunction(() => !document.querySelector('#message-large-process .process-frame'));
-      // Exercise real cache pressure at the projection boundary, without a second body cache.
-      await page.evaluate(
-        async (steps) => {
-          const { facts, conversation } = await import('/src/store.ts');
-          const cursor = (part) => ({
-            session_id: 'render-session',
-            message_id: 'large-process',
-            part_id: part.id,
-            confirmed_through: 'answer',
-          });
-          for (const [index, part] of steps.entries())
-            facts.page('render-session', {
-              kind: 'process',
-              range: {
-                range_id: `cache-pressure-${index}`,
-                session_id: 'render-session',
-                message_id: 'large-process',
-                start: index,
-                end: index + 1,
-                before: index ? cursor(part) : null,
-                after: cursor(part),
-              },
-              parts: [{ ...part, position: index, durability: 'confirmed' }],
-            });
-          facts.trim();
-          conversation.publish();
-        },
-        steps.slice(0, 98),
+      await page.waitForFunction(
+        () => document.querySelector('#message-large-process .process-frame')?.dataset.collapsed === 'true',
       );
+      // Exercise real cache pressure at the projection boundary, without a second body cache.
+      const evictProcessPages = (pressure) =>
+        page.evaluate(
+          async ({ steps, pressure }) => {
+            const { facts, conversation } = await import('/src/store.ts');
+            if (pressure)
+              facts.page(pressure.session_id, {
+                kind: 'message',
+                range_id: 'cache-pressure-message',
+                message: pressure,
+              });
+            const sessionId = pressure?.session_id ?? 'render-session';
+            const messageId = pressure?.id ?? 'large-process';
+            const cursor = (part) => ({
+              session_id: sessionId,
+              message_id: messageId,
+              part_id: part.id,
+              confirmed_through: 'answer',
+            });
+            for (const [index, part] of steps.entries())
+              facts.page(sessionId, {
+                kind: 'process',
+                range: {
+                  range_id: `cache-pressure-${messageId}-${index}`,
+                  session_id: sessionId,
+                  message_id: messageId,
+                  start: index,
+                  end: index + 1,
+                  before: index ? cursor(part) : null,
+                  after: cursor(part),
+                },
+                parts: [{ ...part, position: index, durability: 'confirmed' }],
+              });
+            facts.trim();
+            conversation.publish();
+          },
+          { steps: steps.slice(0, 98), pressure },
+        );
+      await evictProcessPages();
       assert.equal(
         await page.evaluate(async (id) => {
           const { facts } = await import('/src/store.ts');
@@ -162,6 +176,141 @@ try {
       }, saved);
       assert.ok(await answer.evaluate((node) => node.isConnected));
       assert.equal(await page.evaluate(() => getSelection().toString()), 'Stable final answer');
+      // A historical process without an outside answer has no visible anchor while its page is pending.
+      const pendingMessage = makeMessage('pending-process', 'render-session', steps, {
+        parent_id: message.id,
+      });
+      fixture.emit(pendingMessage);
+      const pendingEntry = page.locator('#message-pending-process');
+      await pendingEntry
+        .getByRole('button', { name: '展开过程', exact: true })
+        .evaluate((button) => button.click());
+      const pendingScroller = pendingEntry.locator('.process-window');
+      await page.waitForFunction(
+        () => document.querySelectorAll('#message-pending-process .process-window [data-part]').length === 50,
+      );
+      const pendingRequests = () =>
+        fixture.sockets.calls.filter(
+          (call) => call.method === 'session/process' && call.params.message_id === pendingMessage.id,
+        );
+      await page.waitForFunction(() => {
+        const node = document.querySelector('#message-pending-process .process-window');
+        return node && node.scrollHeight - node.clientHeight - node.scrollTop < 2;
+      });
+      await pendingScroller.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      // Keep a non-following, nonzero offset so an obsolete restore would visibly pull the reader back.
+      await pendingScroller.evaluate(
+        (node) =>
+          new Promise((resolve) => {
+            getSelection().removeAllRanges();
+            node.addEventListener('scroll', resolve, { once: true });
+            node.scrollTop = 320;
+          }),
+      );
+      await page.waitForFunction(
+        () => document.querySelector('#message-pending-process .process-window')?.scrollTop === 320,
+      );
+      const interrupted = await pendingScroller.evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        const part = [...node.querySelectorAll('[data-part]')].find(
+          (part) => part.getBoundingClientRect().bottom > rect.top,
+        );
+        return { id: part.dataset.part, offset: part.getBoundingClientRect().top - rect.top };
+      });
+      assert.ok(Math.abs(interrupted.offset) > 2, 'The saved anchor requires a visible offset restore');
+      await pendingEntry
+        .getByRole('button', { name: '收起过程', exact: true })
+        .evaluate((button) => button.click());
+      await page.waitForFunction(
+        () => document.querySelector('#message-pending-process .process-frame')?.hidden === true,
+      );
+      // Pressure in another session leaves this process completely unloaded, not merely missing its anchor.
+      await evictProcessPages(
+        fixture.sockets.messageView(
+          makeMessage('pressure-process', 'pressure-session', [
+            ...steps.slice(0, 98),
+            textPart('answer', 'Cache pressure only'),
+          ]),
+        ),
+      );
+      assert.equal(
+        await page.evaluate(async () => {
+          const { facts } = await import('/src/store.ts');
+          return facts.messages.get('pending-process').parts.length;
+        }),
+        0,
+        'All process bodies are evicted before reopening',
+      );
+      // Keep subsequent pages gated too: an automatic earlier-page prepend is a separate scroll change.
+      const pendingAnchor = new Promise((resolve) => {
+        for (const socket of fixture.sockets) {
+          const send = socket.send.bind(socket);
+          socket.send = (raw) => {
+            const packet = JSON.parse(raw);
+            if (
+              packet.method === 'page' &&
+              packet.params.page.kind === 'process' &&
+              packet.params.page.range.message_id === pendingMessage.id
+            ) {
+              resolve(() => send(raw));
+            } else send(raw);
+          };
+        }
+      });
+      await pendingEntry
+        .getByRole('button', { name: '展开过程', exact: true })
+        .evaluate((button) => button.click());
+      const deliverAnchor = await pendingAnchor;
+      assert.equal(pendingRequests().length, 2);
+      assert.equal(pendingRequests()[1].params.position.kind, 'anchor');
+      assert.equal(pendingRequests()[1].params.position.cursor.part_id, interrupted.id);
+      assert.equal(
+        await pendingScroller.locator('[data-part]').count(),
+        0,
+        'Only paging is mounted while the anchor response is pending',
+      );
+      const intent =
+        width === 1440
+          ? colorScheme === 'light'
+            ? 'wheel'
+            : 'PageDown'
+          : colorScheme === 'light'
+            ? 'touchstart'
+            : 'pointerdown';
+      const beforeDelivery = await pendingScroller.evaluate((node, intent) => {
+        if (intent === 'wheel') node.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+        else if (intent === 'PageDown')
+          node.dispatchEvent(new KeyboardEvent('keydown', { key: intent, bubbles: true }));
+        else if (intent === 'pointerdown') node.dispatchEvent(new PointerEvent(intent, { bubbles: true }));
+        else node.dispatchEvent(new Event(intent, { bubbles: true }));
+        return node.scrollTop;
+      }, intent);
+      deliverAnchor();
+      await pendingEntry.locator(`[data-part="${interrupted.id}"]`).waitFor();
+      // Wait for layout/ResizeObserver work after the gated page, not an arbitrary network delay.
+      await pendingScroller.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      const afterDelivery = await pendingScroller.evaluate(
+        (node, id) => ({
+          top: node.scrollTop,
+          offset:
+            node.querySelector(`[data-part="${id}"]`).getBoundingClientRect().top -
+            node.getBoundingClientRect().top,
+        }),
+        interrupted.id,
+      );
+      assert.ok(
+        Math.abs(afterDelivery.top - beforeDelivery) < 2,
+        `${intent} cancels a pending anchor restore (${afterDelivery.top - beforeDelivery}px)`,
+      );
+      assert.ok(
+        Math.abs(afterDelivery.offset - interrupted.offset) > 2,
+        'The delayed page does not restore the obsolete anchor offset',
+      );
+      assert.ok(await answer.evaluate((node) => node.isConnected));
       assert.deepEqual(errors, []);
       console.log(
         JSON.stringify({
@@ -172,6 +321,7 @@ try {
           foldedParts: 1,
           firstPageParts: 50,
           processRequests: requests().length,
+          interruptedRestore: intent,
         }),
       );
       await page.close();

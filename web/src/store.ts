@@ -1,7 +1,9 @@
 import { createSignal } from 'solid-js';
 import { agentStatus, agentStatuses } from './agent-status';
 import { Projection } from './state';
+import { toolDetails } from './tool-details';
 import { sessionOrder } from './session-order';
+import { hasNewResult } from './session-completion';
 import { projectViews, findSessionView, type SessionView } from './session-view';
 import type { Project, Models, Session } from './protocol';
 import type { PaneId } from './pane-target';
@@ -14,7 +16,7 @@ export type BoardPreview =
   | { kind: 'session'; id: string }
   | { kind: 'missing'; id: string };
 
-export type Surface = { kind: 'session' } | { kind: 'board'; preview: BoardPreview };
+export type Surface = { kind: 'session' } | { kind: 'board'; preview: BoardPreview } | { kind: 'bots' };
 
 /** Sidebar archive, delete, and copy. Not a flag on whichever session happens to be open. */
 export type NavigationBusy =
@@ -33,7 +35,7 @@ export const header = channel(),
   queue = channel(),
   agents = channel(),
   messages = channel();
-export const facts = new Projection();
+export const facts = new Projection(toolDetails);
 export const projectRegistry = new Map<string, Project>();
 export const [projectOrderBusy, setProjectOrderBusy] = createSignal(false);
 
@@ -129,15 +131,7 @@ export function interactionLocked(view: SessionView | null = ui.opened) {
 export const unread = new Set<string>();
 export function observeView(view: Session) {
   const previous = facts.sessions.get(view.id);
-  if (
-    previous?.active_message_id &&
-    !view.active_message_id &&
-    view.last_result &&
-    previous.selected_branch_id === view.selected_branch_id &&
-    previous.current_step?.body.kind !== 'summary' &&
-    !sessionVisible(view.id)
-  )
-    unread.add(view.id);
+  if (hasNewResult(previous, view) && !sessionVisible(view.id)) unread.add(view.id);
 }
 
 export function sessionVisible(id: string) {

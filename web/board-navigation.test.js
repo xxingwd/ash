@@ -112,6 +112,7 @@ async function waitForSend(page, id) {
   }, id);
 }
 
+/** @type {Array<[string, (context: Awaited<ReturnType<typeof fixture>>) => Promise<void>, { width: number, height: number }?]>} */
 const scenarios = [
   [
     'narrow board projects expose a usable preview composer',

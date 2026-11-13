@@ -1,5 +1,8 @@
 use crate::storage::Store;
-use ash_agent::engine::{CompactionPlan, ExecutionContext};
+use ash_agent::{
+    compaction::{history_prefix_len, CompactionPlan},
+    engine::ExecutionContext,
+};
 use ash_core::{AshError, Delivery, Input, Message, MessageId, MessageState, ModelContext, Role};
 use std::sync::Arc;
 
@@ -11,6 +14,7 @@ pub(crate) async fn load(
     route: &str,
     protocol: &str,
     model: &str,
+    input_budget: usize,
 ) -> Result<ExecutionContext, AshError> {
     let messages = store.context(branch).await?;
     let ids = messages
@@ -42,14 +46,31 @@ pub(crate) async fn load(
         .enumerate()
         .filter_map(|(i, m)| (m.role() == Role::User).then_some(i))
         .collect::<Vec<_>>();
-    // Keep only the newest exchange outside the compaction prefix. While an
-    // assistant is running, this is the current exchange; a previous completed
-    // exchange may itself be large enough that it must be summarized too.
-    let keep = exchanges.len().saturating_sub(1);
-    let split = if exchanges.len() <= 1 && current.is_none() {
-        messages.len()
+    let model_id = ash_core::ModelId::new(model);
+    let count = history_prefix_len(&model_context, input_budget, |context| {
+        Ok(ash_core::estimate_request_tokens(
+            ash_core::ModelRequestRef {
+                model: &model_id,
+                session_id: None,
+                system: None,
+                context,
+                tools: &[],
+                max_tokens: None,
+            },
+        ))
+    })?;
+    // In-execution summaries can remove older exchanges from the projection.
+    // Match the surviving model exchanges to the trailing input messages.
+    let offset = exchanges.len().saturating_sub(
+        model_context.history().len() + usize::from(model_context.current().is_some()),
+    );
+    let split = if count == 0 {
+        0
     } else {
-        exchanges.get(keep).copied().unwrap_or(0)
+        exchanges
+            .get(offset + count)
+            .copied()
+            .unwrap_or(messages.len())
     };
     let prefix = || {
         let prefix = projection(&messages[..split]).without_current();
@@ -110,6 +131,14 @@ fn projection_resolved(
                     match &part.body {
                         ash_core::PartBody::Received { input_ids } => {
                             output.extend(input_ids.iter().map(|id| (position, inputs[id].clone())))
+                        }
+                        ash_core::PartBody::ResponseEnd { budget } => {
+                            result.set_budget_checkpoint(budget.clone());
+                            output.extend(
+                                part.model_items(route, protocol, model)
+                                    .into_iter()
+                                    .map(|item| (position, Arc::new(item))),
+                            );
                         }
                         ash_core::PartBody::ContextBaseline { values, system } => {
                             result.reset_baseline(values.clone(), system.clone());
@@ -203,6 +232,158 @@ fn projection(
 mod tests {
     use super::*;
     use ash_core::{Branch, BranchId, MessageId, MessageResult, QueueOrder, SessionId, Usage};
+
+    fn checkpoint() -> ash_core::BudgetCheckpoint {
+        ash_core::BudgetCheckpoint {
+            version: ash_core::REQUEST_ESTIMATE_VERSION,
+            scope: ash_core::RequestScope {
+                identity: "request identity".into(),
+                prefix_len: 1,
+                prefix_hash: "measured prefix".into(),
+            },
+            estimated_input: 100,
+            observed_input: 150,
+        }
+    }
+
+    #[test]
+    fn checkpoints_restore_only_at_response_boundaries_and_obey_later_invalidations() {
+        use ash_core::{Part, PartBody, SummaryProgress};
+        let session = SessionId::new();
+        let branch_id = BranchId::new();
+        let mut branch = Branch::root(branch_id, session);
+        let mut input = Message::input(
+            MessageId::new(),
+            session,
+            branch_id,
+            "task".into(),
+            QueueOrder(1),
+            String::new(),
+        );
+        let execution = branch
+            .claim(&mut input, MessageId::new(), String::new())
+            .unwrap();
+        let response = Part::new(PartBody::ResponseEnd {
+            budget: Some(checkpoint()),
+        });
+        let project = |execution: &Message| {
+            projection(
+                &[input.clone(), execution.clone()],
+                Some(execution.id),
+                "p/m",
+                "openai",
+                "m",
+            )
+        };
+        for invalidation in [
+            Part::new(PartBody::ContextBaseline {
+                values: vec![],
+                system: String::new(),
+            }),
+            Part::new(PartBody::ContinuationReset),
+            Part::new(PartBody::Summary {
+                progress: SummaryProgress::Finished {
+                    text: "summary".into(),
+                    covered_through: execution.id,
+                    covered_part: None,
+                    elapsed_seconds: 0,
+                },
+            }),
+            Part::new(PartBody::Summary {
+                progress: SummaryProgress::Finished {
+                    text: "execution summary".into(),
+                    covered_through: execution.id,
+                    covered_part: Some(response.id),
+                    elapsed_seconds: 0,
+                },
+            }),
+            Part::new(PartBody::ResponseEnd { budget: None }),
+        ] {
+            let mut execution = execution.clone();
+            execution
+                .confirm(vec![response.clone()], Usage::default())
+                .unwrap();
+            assert_eq!(project(&execution).budget_checkpoint(), Some(&checkpoint()));
+            execution
+                .confirm(vec![invalidation], Usage::default())
+                .unwrap();
+            assert!(project(&execution).budget_checkpoint().is_none());
+            execution
+                .confirm(
+                    vec![Part::new(PartBody::ResponseEnd {
+                        budget: Some(checkpoint()),
+                    })],
+                    Usage::default(),
+                )
+                .unwrap();
+            assert_eq!(project(&execution).budget_checkpoint(), Some(&checkpoint()));
+        }
+    }
+
+    #[test]
+    fn an_edited_prefix_cannot_reuse_a_preserved_response_checkpoint() {
+        use ash_core::{
+            BudgetCheckpoint, ModelId, ModelRequest, Part, PartBody, RequestEstimate, RequestScope,
+            REQUEST_ESTIMATE_VERSION,
+        };
+        let session = SessionId::new();
+        let branch_id = BranchId::new();
+        let mut branch = Branch::root(branch_id, session);
+        let mut input = Message::input(
+            MessageId::new(),
+            session,
+            branch_id,
+            "original".into(),
+            QueueOrder(1),
+            String::new(),
+        );
+        let mut execution = branch
+            .claim(&mut input, MessageId::new(), String::new())
+            .unwrap();
+        let request = |input: &Message, execution: &Message| ModelRequest {
+            model: ModelId::new("m"),
+            session_id: None,
+            system: None,
+            context: projection(
+                &[input.clone(), execution.clone()],
+                Some(execution.id),
+                "p/m",
+                "openai",
+                "m",
+            ),
+            tools: vec![],
+            max_tokens: None,
+        };
+        let checkpoint = BudgetCheckpoint {
+            scope: RequestScope::capture(request(&input, &execution).view(), "p/m", None),
+            ..checkpoint()
+        };
+        execution
+            .confirm(
+                vec![Part::new(PartBody::ResponseEnd {
+                    budget: Some(checkpoint.clone()),
+                })],
+                Usage::default(),
+            )
+            .unwrap();
+        input.parts = vec![Part::text("edited")];
+        let edited = request(&input, &execution);
+        assert_eq!(edited.context.budget_checkpoint(), Some(&checkpoint));
+        assert_eq!(
+            checkpoint.calibrated_tokens(
+                edited.view(),
+                "p/m",
+                None,
+                RequestEstimate {
+                    input_tokens: 100,
+                    output_reserve: None,
+                    payload_bytes: None,
+                    version: REQUEST_ESTIMATE_VERSION,
+                },
+            ),
+            None
+        );
+    }
 
     #[test]
     fn summary_cursors_preserve_tails_even_when_the_covered_part_has_no_model_items() {
@@ -313,7 +494,7 @@ mod tests {
             .confirm(
                 vec![
                     continuation("old history"),
-                    Part::new(PartBody::ResponseEnd),
+                    Part::new(PartBody::ResponseEnd { budget: None }),
                 ],
                 Usage::default(),
             )
@@ -337,7 +518,7 @@ mod tests {
                 continuation("old current"),
                 Part::new(PartBody::ContinuationReset),
                 continuation("new current"),
-                Part::new(PartBody::ResponseEnd),
+                Part::new(PartBody::ResponseEnd { budget: None }),
             ],
             Usage::default(),
         )

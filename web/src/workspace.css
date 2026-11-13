@@ -115,6 +115,9 @@
   border-radius: 5px;
   color: var(--muted);
   font-size: 0.75rem;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-standard),
+    color var(--motion-fast) var(--motion-ease-standard);
 }
 .workspace-tab-item:hover {
   background: var(--surface);
@@ -474,9 +477,6 @@
   width: 14px;
   height: 14px;
 }
-.agent-fold-toggle[aria-expanded='true'] svg {
-  transform: rotate(90deg);
-}
 .agent-fold-toggle:is(:hover, :focus-visible) {
   background: transparent;
   color: var(--text);
@@ -512,9 +512,6 @@
   width: 14px;
   height: 14px;
   color: var(--quiet);
-}
-.agent-sent-row[aria-expanded='true'] > svg {
-  transform: rotate(90deg);
 }
 .agent-sent-row > span {
   min-width: 0;

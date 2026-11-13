@@ -1,5 +1,7 @@
-//! Connection-owned PTYs. Switching tabs keeps the socket; closing it reaps the shell.
-use super::{registered_project, ApiError, WebState};
+//! Connection-owned tmux attach clients. Shells belong to tmux and survive detach.
+use super::{ApiError, WebState};
+use ash_app::TerminalAttachment;
+use ash_core::{ProjectId, TerminalId};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -9,16 +11,14 @@ use axum::{
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use serde::Deserialize;
-use std::{
-    io::{Read, Write},
-    path::PathBuf,
-};
+use std::io::{Read, Write};
 use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TerminalRequest {
-    directory: PathBuf,
+    project_id: ProjectId,
+    terminal_id: TerminalId,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -38,10 +38,9 @@ impl Drop for ChildGuard {
 struct Pty {
     input: mpsc::Sender<Command>,
     output: mpsc::Receiver<Vec<u8>>,
-    _child: ChildGuard,
 }
 impl Pty {
-    fn start(directory: PathBuf) -> anyhow::Result<Self> {
+    fn start(target: TerminalAttachment) -> anyhow::Result<Self> {
         let pair = native_pty_system().openpty(PtySize {
             rows: 24,
             cols: 80,
@@ -50,13 +49,18 @@ impl Pty {
         })?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/bash".into());
-        let mut command = CommandBuilder::new(shell);
-        command.arg("-i");
-        command.cwd(directory);
+        let mut command = CommandBuilder::new("tmux");
+        command.args([
+            "-L",
+            &target.socket_name,
+            "-f",
+            "/dev/null",
+            "attach-session",
+            "-t",
+            &format!("={}", target.session),
+        ]);
+        command.env_remove("TMUX");
+        command.env_remove("TMUX_TMPDIR");
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         // The host may disable log colors; the interactive PTY has its own color support.
@@ -86,14 +90,14 @@ impl Pty {
                     break;
                 }
             }
-        });
-        std::thread::spawn(move || {
+            // portable-pty's writer sends newline + EOF on drop. Reap the attach
+            // client first, so closing a socket cannot send Ctrl+D to the Shell.
+            drop(guard);
             let _ = child.wait();
         });
         Ok(Self {
             input,
             output: received,
-            _child: guard,
         })
     }
 }
@@ -102,7 +106,11 @@ pub(super) async fn upgrade(
     Query(query): Query<TerminalRequest>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let project = registered_project(&state.app, query.directory).await?;
+    let target = state
+        .app
+        .attach_terminal(query.project_id, query.terminal_id)
+        .await
+        .map_err(ApiError::from)?;
     let slot = state
         .terminal_slots
         .clone()
@@ -112,11 +120,11 @@ pub(super) async fn upgrade(
         .max_message_size(65536)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            run(socket, project.directory, state).await;
+            run(socket, target, state).await;
         }))
 }
-async fn run(mut socket: WebSocket, directory: PathBuf, state: WebState) {
-    let pty = tokio::task::spawn_blocking(move || Pty::start(directory))
+async fn run(mut socket: WebSocket, target: TerminalAttachment, state: WebState) {
+    let pty = tokio::task::spawn_blocking(move || Pty::start(target))
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity);

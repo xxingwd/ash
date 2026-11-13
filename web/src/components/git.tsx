@@ -58,7 +58,7 @@ export function Git(props: {
     if ((value === 'history') !== history()) props.state.details.clear();
     setArea(value);
     // Changes may have happened while reading history; keep counts fresh without polling.
-    if (leavingHistory) refetch();
+    if (leavingHistory) void refetch();
   };
   const [list, setList] = props.state.list;
   const [collapsed, setCollapsed] = props.state.collapsed;
@@ -181,7 +181,8 @@ export function Git(props: {
                     onToggle={(row) =>
                       setCollapsed((previous) => {
                         const next = new Set(previous);
-                        next.has(row.path) ? next.delete(row.path) : next.add(row.path);
+                        if (next.has(row.path)) next.delete(row.path);
+                        else next.add(row.path);
                         return next;
                       })
                     }

@@ -115,7 +115,7 @@ export function updateMessage(message: Message, update: MessageUpdate): Message 
     throw new Error('执行终态不能回退');
   return {
     ...message,
-    ...(state ?? {}),
+    ...state,
     overview: update.overview ?? message.overview,
     parts: [...parts.values()].sort((a, b) => a.position - b.position),
   };

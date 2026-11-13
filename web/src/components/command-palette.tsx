@@ -1,3 +1,4 @@
+import { filterCommands } from '../command-search';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import * as Dialog from '@kobalte/core/dialog';
 import { Combobox, useComboboxContext } from '@kobalte/core/combobox';
@@ -106,6 +107,13 @@ export function CommandPalette() {
         run: () => openSettings('archived'),
       },
       {
+        id: 'bots',
+        label: '管理 Bots',
+        detail: 'Bot 配置、频道与投递',
+        keywords: 'bots channels delivery',
+        run: () => actions.showBots(),
+      },
+      {
         id: 'refresh',
         label: '刷新状态',
         detail: '重新连接并同步项目与会话',
@@ -164,14 +172,7 @@ export function CommandPalette() {
       ),
     ];
   });
-  const filtered = createMemo(() => {
-    const terms = query().trim().toLocaleLowerCase().split(/\s+/);
-    return commands().filter((command) =>
-      terms.every((term) =>
-        `${command.label} ${command.detail} ${command.keywords ?? ''}`.toLocaleLowerCase().includes(term),
-      ),
-    );
-  });
+  const filtered = createMemo(() => filterCommands(commands(), query()));
   const commandsById = createMemo(() => new Map(filtered().map((command) => [command.id, command])));
   const optionId = (id: string) => `command-option-${encodeURIComponent(id)}`;
   createEffect(() => {
@@ -323,6 +324,7 @@ export function CommandPalette() {
       <Combobox.Control class="command-search">
         <Icon name="search" />
         <Combobox.Input
+          class="text-input"
           ref={input}
           id="command-search"
           aria-label="搜索命令或会话"

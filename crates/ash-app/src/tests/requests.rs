@@ -402,31 +402,47 @@ async fn agent_creation_retries_keep_the_same_child_and_initial_input() {
     let (_dir, store, parent, mut child, source) = fixture().await;
     child.id = SessionId::new();
     child.selected_branch_id = BranchId::new();
+    child.name = "协作模块开发".into();
     let input_id = MessageId::new();
-    let spec = serde_json::json!({"message":"task", "profile":"review"});
+    let spec = serde_json::json!({"name":"协作模块开发", "message":"task", "profile":"review"});
     let initial = (input_id, Input::user("task"));
-    let (_, first, created) = store
+    let (created_child, first, created) = store
         .create_agent(child.clone(), source.clone(), spec.clone(), initial.clone())
         .await
         .unwrap();
     assert!(created);
+    assert_eq!(created_child.name, "协作模块开发");
     assert_eq!(first.input_mode(), Some(InputMode::Followup));
-    let (_, retry, created) = store
+    let (retried_child, retry, created) = store
         .create_agent(child.clone(), source.clone(), spec, initial)
         .await
         .unwrap();
     assert!(!created);
+    assert_eq!(retried_child.name, created_child.name);
     assert_eq!(retry.id, first.id);
     assert_eq!(
         store.pending(child.selected_branch_id).await.unwrap().len(),
         1
     );
+    let mut renamed_child = child.clone();
+    renamed_child.name = "独立审查".into();
+    assert!(matches!(
+        store
+            .create_agent(
+                renamed_child,
+                source.clone(),
+                serde_json::json!({"name":"独立审查", "message":"task", "profile":"review"}),
+                (input_id, "task".into())
+            )
+            .await,
+        Err(AshError::App(AppError::Conflict))
+    ));
     assert!(matches!(
         store
             .create_agent(
                 child,
                 source,
-                serde_json::json!({"message":"changed"}),
+                serde_json::json!({"name":"协作模块开发", "message":"changed"}),
                 (input_id, "changed".into())
             )
             .await,

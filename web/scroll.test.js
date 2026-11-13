@@ -157,6 +157,11 @@ const emit = (message) => {
 };
 const frames = () =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const waitForBottom = () =>
+  page.waitForFunction(() => {
+    const host = document.querySelector('#conversation');
+    return host && host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
+  });
 const pauseFrames = () =>
   page.evaluate(() => {
     const request = window.requestAnimationFrame.bind(window);
@@ -212,6 +217,7 @@ try {
   await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('#message-short-message').waitFor({ state: 'attached' });
   await frames();
+  await returnButton.waitFor({ state: 'hidden' });
   assert.equal(await returnButton.isVisible(), false, 'A short session starts at the bottom');
   await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await frames();
@@ -224,6 +230,7 @@ try {
   await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('#message-short-message').waitFor({ state: 'attached' });
   await frames();
+  await returnButton.waitFor({ state: 'hidden' });
   assert.equal(
     await returnButton.isVisible(),
     false,
@@ -297,6 +304,8 @@ try {
   await page.locator('.session-row[data-session="scroll-short"]').first().click();
   await page.locator('.session-row[data-session="scroll-session"]').first().click();
   await frames();
+  await waitForBottom();
+  await returnButton.waitFor({ state: 'hidden' });
   assert.equal(await returnButton.isVisible(), false, 'A long session at the bottom keeps the button hidden');
   await page.setViewportSize({ width: 1440, height: 700 });
   await frames();
@@ -314,6 +323,7 @@ try {
       .evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
     'Growing the composer keeps a tail-following conversation at the bottom',
   );
+  await returnButton.waitFor({ state: 'hidden' });
   assert.equal(await returnButton.isVisible(), false, 'Layout changes keep the tail button synchronized');
   await page.locator('#message-input').fill('');
   await page.setViewportSize({ width: 1440, height: 960 });
@@ -384,13 +394,14 @@ try {
     document.querySelector('#scroll-bottom').click();
     window.resumeScrollFrames();
   });
-  await frames();
+  await waitForBottom();
   assert.ok(
     await page
       .locator('#conversation')
       .evaluate((host) => host.scrollHeight - host.clientHeight - host.scrollTop <= 1),
     'An explicit return to bottom supersedes an earlier queued message navigation',
   );
+  await returnButton.waitFor({ state: 'hidden' });
   assert.equal(await returnButton.isVisible(), false);
   await page.locator('#conversation').evaluate((host) => (host.style.display = 'none'));
   await page.evaluate(async () => {
@@ -666,7 +677,19 @@ try {
     null,
     'A lone live thought has no completed process to toggle',
   );
-  assert.equal(await thoughtScroll.evaluate((node) => !!node.closest('.process-window')), false);
+  assert.ok(
+    await thoughtScroll.evaluate((node) => {
+      const step = node.closest('.conversation-step');
+      return (
+        !!node.closest('.process-window') &&
+        !!step &&
+        step.hasAttribute('data-retained') &&
+        !step.hasAttribute('data-process') &&
+        !step.hidden
+      );
+    }),
+    'A lone live thought stays retained in the same process timeline',
+  );
   await page.locator('#message-row-61 .thought-block > .disclosure-trigger').click();
   await page.locator('#message-input').focus();
   await reveal(79);
@@ -688,7 +711,26 @@ try {
   });
   await frames();
   await sizing.locator('button.tool-block').first().click();
-  await frames();
+  await page.waitForFunction(() => {
+    const frame = document.querySelector('#message-row-62 .process-frame');
+    if (
+      frame
+        .getAnimations({ subtree: true })
+        .some(
+          (animation) =>
+            animation.effect.getComputedTiming().iterations !== Infinity &&
+            (animation.playState === 'running' || animation.pending),
+        )
+    )
+      return false;
+    const node = frame.querySelector('.process-window');
+    const thumb = frame.querySelector(
+      ':scope > .scroll-area > .scroll-viewport > .scroll-overlay > .scroll-track > .scroll-thumb',
+    );
+    return (
+      Math.abs(parseFloat(thumb.style.height) - Math.max(28, node.clientHeight ** 2 / node.scrollHeight)) < 1
+    );
+  });
   const thumbSize = await sizing.locator('.process-frame').evaluate((frame) => {
     const node = frame.querySelector('.process-window');
     return {
@@ -763,11 +805,28 @@ try {
   await runningStatus.click();
   const streaming = page.locator('#message-row-63 .process-window');
   await streaming.evaluate((node) => {
+    node.scrollIntoView({ block: 'center' });
     node.scrollTop = node.scrollHeight;
   });
   await frames();
   await page.locator('#message-row-63 button.tool-block').last().click();
+  await page.locator('#message-row-63 [data-call="stream-tool-29"] .tool-output').waitFor({
+    state: 'attached',
+  });
   await frames();
+  // Disclosure motion can replace an animation; wait for the current subtree to settle
+  // rather than rejecting when a superseded animation's finished promise is canceled.
+  await page.waitForFunction(
+    () =>
+      !document
+        .querySelector('#message-row-63 .process-window')
+        .getAnimations({ subtree: true })
+        .some(
+          (animation) =>
+            animation.effect.getComputedTiming().iterations !== Infinity &&
+            (animation.playState === 'running' || animation.pending),
+        ),
+  );
   const openedToolTop = await streaming.evaluate((node) => node.scrollTop);
   messages[63] = {
     ...messages[63],
@@ -867,6 +926,17 @@ try {
   );
   await page.locator('#message-row-63 .thought-block > .disclosure-trigger').evaluate((node) => node.click());
   await frames();
+  await page.waitForFunction(
+    () =>
+      !document
+        .querySelector('#message-row-63 .process-window')
+        .getAnimations({ subtree: true })
+        .some(
+          (animation) =>
+            animation.effect.getComputedTiming().iterations !== Infinity &&
+            (animation.playState === 'running' || animation.pending),
+        ),
+  );
   await streaming.evaluate((node) => {
     node.scrollTop = 0;
   });
@@ -877,7 +947,14 @@ try {
     node.dispatchEvent(new Event('scroll'));
   });
   await frames();
-  const thoughtReading = await streaming.evaluate((node) => node.scrollTop);
+  assert.equal(
+    await page.evaluate(async () => {
+      const { readingFor } = await import('/src/pane-state.ts');
+      return readingFor('primary', 'scroll-project/scroll-session').messages.get('row-63').process.following;
+    }),
+    true,
+    'Returning to the process tail resumes following before remount',
+  );
   await page.locator('#message-input').focus();
   await reveal(79);
   await page.locator('#message-row-63').waitFor({ state: 'detached' });
@@ -889,9 +966,16 @@ try {
     true,
   );
   assert.equal(
-    await streaming.evaluate((node) => node.scrollTop),
-    thoughtReading,
-    'Restoring an expanded disclosure does not cancel process position restoration',
+    await page.evaluate(async () => {
+      const { readingFor } = await import('/src/pane-state.ts');
+      return readingFor('primary', 'scroll-project/scroll-session').messages.get('row-63').process.following;
+    }),
+    true,
+    'Restoring an expanded disclosure preserves the resumed following intent',
+  );
+  assert.ok(
+    await streaming.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
+    'Restoring a following process stays at its tail as the disclosure height is remeasured',
   );
   messages[63] = {
     ...messages[63],
@@ -917,8 +1001,20 @@ try {
   );
   // Programmatic following keeps the idle scrollbar hidden. Activate it as a reader would,
   // then return to the live tail before testing that a thumb drag pauses following.
+  await streaming.evaluate((node) => {
+    node.closest('.conversation').dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1 }));
+    node.scrollIntoView({ block: 'center' });
+  });
+  await page.waitForFunction(() => {
+    const node = document.querySelector('#message-row-63 .process-window');
+    const view = node.getBoundingClientRect();
+    const host = node.closest('.conversation').getBoundingClientRect();
+    return view.top >= host.top && view.bottom <= host.bottom;
+  });
   const processBox = await streaming.boundingBox();
-  await page.mouse.move(processBox.x + processBox.width - 1, processBox.y + processBox.height / 2);
+  // Disclosure measurement can still move preceding messages. Let Playwright check
+  // stable geometry and pointer hit testing instead of reusing absolute page coordinates.
+  await streaming.hover({ position: { x: processBox.width - 1, y: processBox.height / 2 } });
   await page.mouse.wheel(0, -120);
   await page.waitForFunction(() => {
     const node = document.querySelector('#message-row-63 .process-window');
@@ -946,6 +1042,7 @@ try {
   const liveThumb = page.locator(
     '#message-row-63 .process-frame > .scroll-area > .scroll-viewport > .scroll-overlay > .scroll-track > .scroll-thumb',
   );
+  await liveThumb.hover();
   assert.ok(
     await liveThumb.evaluate((node) => {
       const rect = node.getBoundingClientRect();
@@ -1040,6 +1137,17 @@ try {
     'A live tail thought opens in a scrolling viewport',
   );
   await page.locator('#message-row-63 .thought-block .disclosure-trigger').last().press('Enter');
+  await page.waitForFunction(
+    () =>
+      !document
+        .querySelector('#message-row-63 .process-window')
+        .getAnimations({ subtree: true })
+        .some(
+          (animation) =>
+            animation.effect.getComputedTiming().iterations !== Infinity &&
+            (animation.playState === 'running' || animation.pending),
+        ),
+  );
   await frames();
   assert.equal(
     await page
@@ -1098,7 +1206,7 @@ try {
     'A process completed offscreen collapses on remount, including a manual running open choice',
   );
   assert.equal(
-    await page.locator('#message-row-63 .transcript > [data-step="text"]').innerText(),
+    await page.locator('#message-row-63 [data-retained] [data-part="stream-answer"]').innerText(),
     '屏外完成后的最终回复。',
   );
   await frames();

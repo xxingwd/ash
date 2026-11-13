@@ -1,0 +1,3 @@
+.confirmed {
+  animation: var(--motion-fade-in);
+}

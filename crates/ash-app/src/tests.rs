@@ -1,4 +1,7 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
+mod bots;
+mod budget;
+mod compaction_readback;
 mod edit;
 mod prompt;
 mod storage_reads;
@@ -240,10 +243,12 @@ impl ModelClient for Fake {
         }
         Ok(Box::pin(futures::stream::iter(vec![
             Ok(ModelEvent::Text("answer".into())),
-            Ok(ModelEvent::Usage {
-                input_tokens: 7,
-                output_tokens: 3,
-            }),
+            Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                input_tokens: Some(7),
+                output_tokens: Some(3),
+                complete: true,
+                ..Default::default()
+            })),
             Ok(ModelEvent::Stop(StopReason::EndTurn)),
         ])))
     }
@@ -1030,10 +1035,12 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
         sender.send(ModelEvent::Text(delta.into())).unwrap();
         // Usage forces the engine's tail publication without relying on its wall-clock throttle.
         sender
-            .send(ModelEvent::Usage {
-                input_tokens: 1,
-                output_tokens: 1,
-            })
+            .send(ModelEvent::Usage(ash_core::ModelUsage {
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                complete: true,
+                ..Default::default()
+            }))
             .unwrap();
         let mut steps = Vec::new();
         loop {
@@ -1657,7 +1664,7 @@ async fn schema_seventeen_is_rejected_without_rewriting_history() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("schema 17 was accepted"),
     };
-    assert!(error.contains("expected 20"), "{error}");
+    assert!(error.contains("expected 21"), "{error}");
     assert!(error.contains("migrate-schema20.py"), "{error}");
     assert_eq!(
         database
@@ -1795,7 +1802,7 @@ impl ModelClient for Collaborative {
             events.push(ModelEvent::Text("child done".into()));
         } else if calls.is_empty() {
             *self.parent.lock().unwrap() = request.session_id;
-            for profile in ["explore", "review"] { events.push(tool("spawn_agent", serde_json::json!({"message":"child-work","profile":profile}))); }
+            for profile in ["explore", "review"] { events.push(tool("spawn_agent", serde_json::json!({"name":format!("{profile} specialist"),"message":"child-work","profile":profile}))); }
         } else if text == "remove child" && !calls.iter().any(|call| call.name == "interrupt_agent") {
             let created: serde_json::Value = serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
             events.push(tool("interrupt_agent", serde_json::json!({"agent_id":created["agent_id"]})));
@@ -1810,6 +1817,174 @@ impl ModelClient for Collaborative {
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
 }
+#[tokio::test]
+async fn named_children_can_be_listed_reused_and_reopened() {
+    struct NamedChildren;
+    impl ModelClient for NamedChildren {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let (input, items) = request.context.current().unwrap();
+            let calls = items
+                .iter()
+                .filter_map(|item| item.tool_call())
+                .collect::<Vec<_>>();
+            let tool = |name: &str, arguments: serde_json::Value| ModelEvent::ToolCall {
+                id: ash_core::ToolCallId::new(),
+                name: name.into(),
+                arguments: arguments.to_string(),
+            };
+            let events = if input.text().starts_with("child:") {
+                vec![ModelEvent::Text("child done".into())]
+            } else {
+                match calls.len() {
+                    0 => (0..2)
+                        .map(|_| {
+                            tool(
+                                "spawn_agent",
+                                serde_json::json!({
+                                    "name": "  协作模块开发  ",
+                                    "message": "child:first"
+                                }),
+                            )
+                        })
+                        .collect(),
+                    2 => vec![tool("list_agents", serde_json::json!({}))],
+                    3 => {
+                        let listed: serde_json::Value =
+                            serde_json::from_str(&calls[2].result.as_ref().unwrap().text).unwrap();
+                        assert_eq!(listed.as_array().unwrap().len(), 3);
+                        assert_eq!(
+                            listed
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter(|view| view["name"] == "协作模块开发")
+                                .count(),
+                            2
+                        );
+                        let created: serde_json::Value =
+                            serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
+                        vec![tool(
+                            "followup_task",
+                            serde_json::json!({
+                                "agent_id": created["agent_id"],
+                                "message": "child:followup"
+                            }),
+                        )]
+                    }
+                    4 => {
+                        let created: serde_json::Value =
+                            serde_json::from_str(&calls[0].result.as_ref().unwrap().text).unwrap();
+                        let followed: serde_json::Value =
+                            serde_json::from_str(&calls[3].result.as_ref().unwrap().text).unwrap();
+                        assert_eq!(followed["agent_id"], created["agent_id"]);
+                        vec![ModelEvent::Text("parent done".into())]
+                    }
+                    count => panic!("unexpected tool count: {count}"),
+                }
+            };
+            Ok(Box::pin(futures::stream::iter(
+                events
+                    .into_iter()
+                    .chain([ModelEvent::Stop(StopReason::EndTurn)])
+                    .map(Ok),
+            )))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Arc::new(NamedChildren)).await;
+    let parent = root(&app, dir.path()).await;
+    send(
+        &app,
+        parent,
+        MessageId::new(),
+        "name and reuse".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), app.drain(parent))
+        .await
+        .unwrap()
+        .unwrap();
+    let children = app
+        .sessions(None, Some(parent))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|view| view.session.parent_id == Some(parent))
+        .map(|view| view.session)
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    assert_ne!(children[0].id, children[1].id);
+    assert!(children.iter().all(|child| child.name == "协作模块开发"));
+    app.shutdown().await.unwrap();
+
+    let app = open(dir.path(), Arc::new(NamedChildren)).await;
+    for child in children {
+        assert_eq!(
+            app.session(child.id).await.unwrap().session.name,
+            child.name
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blank_child_names_do_not_create_sessions() {
+    struct BlankNames;
+    impl ModelClient for BlankNames {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let (_, items) = request.context.current().unwrap();
+            let calls = items
+                .iter()
+                .filter_map(|item| item.tool_call())
+                .collect::<Vec<_>>();
+            let mut events = if calls.is_empty() {
+                ["", " \t\n", "　"]
+                    .into_iter()
+                    .map(|name| ModelEvent::ToolCall {
+                        id: ash_core::ToolCallId::new(),
+                        name: "spawn_agent".into(),
+                        arguments: serde_json::json!({"name": name, "message": "task"}).to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                assert_eq!(calls.len(), 3);
+                for call in calls {
+                    assert!(call
+                        .result
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("agent name must not be empty"));
+                }
+                vec![ModelEvent::Text("rejected".into())]
+            };
+            events.push(ModelEvent::Stop(StopReason::EndTurn));
+            Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Arc::new(BlankNames)).await;
+    let parent = root(&app, dir.path()).await;
+    send(
+        &app,
+        parent,
+        MessageId::new(),
+        "reject blank names".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), app.drain(parent))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.sessions(None, Some(parent)).await.unwrap().len(), 1);
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn interrupting_a_child_preserves_its_session_and_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -1865,7 +2040,6 @@ async fn child_agents_use_the_current_default_model_instead_of_the_parent_model(
     let app = App::open(
         AppConfig {
             data_dir: dir.path().into(),
-            model: Some("p/parent".into()),
             ..Default::default()
         },
         Arc::new(models),
@@ -1873,6 +2047,10 @@ async fn child_agents_use_the_current_default_model_instead_of_the_parent_model(
     .await
     .unwrap();
     let id = root(&app, dir.path()).await;
+    let revision = app.session(id).await.unwrap().session.revision;
+    app.set_model(id, "p/parent".into(), revision)
+        .await
+        .unwrap();
     app.set_default_model("p/default".into()).await.unwrap();
     send(&app, id, MessageId::new(), "collaborate".into(), None)
         .await
@@ -1969,11 +2147,11 @@ async fn failed_setup_is_a_terminal_claim_and_does_not_requeue() {
     let fake = Fake::new(false);
     let config = AppConfig {
         data_dir: dir.path().into(),
-        skill: Some("does-not-exist".into()),
         ..Default::default()
     };
     let app = App::open(config, models(fake.clone())).await.unwrap();
     let id = root(&app, dir.path()).await;
+    std::fs::write(dir.path().join("extensions.json"), "invalid JSON").unwrap();
     let input = MessageId::new();
     send(&app, id, input, "input".into(), None).await.unwrap();
     app.drain(id).await.unwrap();
@@ -2073,12 +2251,36 @@ async fn an_overloaded_observer_closes_without_blocking_execution() {
 
 #[tokio::test]
 async fn manual_compaction_of_one_exchange_covers_the_answer_and_survives_reopen() {
+    struct MeasuredInput;
+    impl ModelClient for MeasuredInput {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            // This budget test needs a consistent calibration anchor, unlike
+            // Fake's fixed seven-token accounting fixture.
+            let input_tokens = ash_core::estimate_request_tokens(request.view()) as u64;
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text("answer".into())),
+                Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(input_tokens),
+                    output_tokens: Some(2),
+                    complete: true,
+                    ..Default::default()
+                })),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
-    let app = open(dir.path(), Fake::new(false)).await;
+    let app = open(dir.path(), Arc::new(MeasuredInput)).await;
     let id = root(&app, dir.path()).await;
-    send(&app, id, MessageId::new(), "input".into(), None)
-        .await
-        .unwrap();
+    send(
+        &app,
+        id,
+        MessageId::new(),
+        "input ".repeat(2000).into(),
+        None,
+    )
+    .await
+    .unwrap();
     app.drain(id).await.unwrap();
     let before = app.read_session(id).await.unwrap();
     let covered = before.messages.last().unwrap().id;
@@ -2113,7 +2315,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     stored_response(&store, id, "latest").await;
     let branch = store.session(id).await.unwrap().selected_branch_id;
     summary(&store, branch, first.id, "first summary").await;
-    let mut context = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let mut context = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap();
     assert_eq!(context.model.summary(), Some("first summary"));
@@ -2136,7 +2338,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
     assert_eq!(context.model.history()[0].0.text(), "latest");
     summary(&store, branch, plan.covered_through, "second summary").await;
     assert_eq!(
-        crate::context::load(&store, branch, None, "p/m", "openai", "m")
+        crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
             .await
             .unwrap()
             .model
@@ -2153,7 +2355,7 @@ async fn summaries_use_coverage_and_fork_excludes_future_summaries() {
         )
         .await
         .unwrap();
-    let context = crate::context::load(&store, fork, None, "p/m", "openai", "m")
+    let context = crate::context::load(&store, fork, None, "p/m", "openai", "m", 32)
         .await
         .unwrap();
     assert_eq!(context.model.summary(), None);
@@ -2169,7 +2371,7 @@ async fn a_summary_without_uncovered_history_is_not_a_compaction_prefix() {
     let (_, covered) = stored_response(&store, id, "covered").await;
     let branch = store.session(id).await.unwrap().selected_branch_id;
     summary(&store, branch, covered.id, "existing summary").await;
-    let idle = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let idle = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap();
     assert_eq!(idle.model.summary(), Some("existing summary"));
@@ -2181,7 +2383,7 @@ async fn a_summary_without_uncovered_history_is_not_a_compaction_prefix() {
         .await
         .unwrap();
     let (_, current) = store.claim(branch).await.unwrap().unwrap();
-    let active = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m")
+    let active = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m", 32)
         .await
         .unwrap();
     assert_eq!(active.model.current().unwrap().0.text(), "current");
@@ -2202,7 +2404,7 @@ async fn automatic_compaction_includes_the_latest_completed_exchange_when_an_exe
         .await
         .unwrap();
     let (_, current) = store.claim(branch).await.unwrap().unwrap();
-    let context = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m")
+    let context = crate::context::load(&store, branch, Some(current.id), "p/m", "openai", "m", 32)
         .await
         .unwrap();
     let plan = context.compaction.unwrap();
@@ -2890,20 +3092,24 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
                         name: "bash".into(),
                         arguments: serde_json::json!({"command":"printf confirmed"}).to_string(),
                     }),
-                    Ok(ModelEvent::Usage {
-                        input_tokens: 7,
-                        output_tokens: 3,
-                    }),
+                    Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(3),
+                        complete: true,
+                        ..Default::default()
+                    })),
                     Ok(ModelEvent::Stop(StopReason::EndTurn)),
                 ])));
             }
             Ok(Box::pin(
                 futures::stream::iter([
                     Ok(ModelEvent::Text("unconfirmed attempt".into())),
-                    Ok(ModelEvent::Usage {
-                        input_tokens: 11,
-                        output_tokens: 5,
-                    }),
+                    Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                        input_tokens: Some(11),
+                        output_tokens: Some(5),
+                        complete: true,
+                        ..Default::default()
+                    })),
                 ])
                 .chain(futures::stream::pending()),
             ))
@@ -2966,7 +3172,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
                 part.body,
                 PartBody::Context { .. }
                     | PartBody::ContextBaseline { .. }
-                    | PartBody::ResponseEnd
+                    | PartBody::ResponseEnd { .. }
                     | PartBody::ContinuationReset
             ))
             .count(),
@@ -3012,10 +3218,12 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     impl ModelClient for UsageOnly {
         fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
             Ok(Box::pin(
-                futures::stream::iter([Ok(ModelEvent::Usage {
-                    input_tokens: 1200,
-                    output_tokens: 0,
-                })])
+                futures::stream::iter([Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(1200),
+                    output_tokens: Some(0),
+                    complete: true,
+                    ..Default::default()
+                }))])
                 .chain(futures::stream::pending()),
             ))
         }
@@ -3347,11 +3555,18 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
         )
         .await
         .unwrap();
-    let mut expected =
-        crate::context::load(&store, branch, Some(execution.id), "p/m", "openai", "m")
-            .await
-            .unwrap()
-            .model;
+    let mut expected = crate::context::load(
+        &store,
+        branch,
+        Some(execution.id),
+        "p/m",
+        "openai",
+        "m",
+        100,
+    )
+    .await
+    .unwrap()
+    .model;
     let count = expected.current().unwrap().1.len();
     // A confirmed suffix can precede the Summary that covers an older cursor.
     // The suffix includes a receipt and context, not just a later Text Part.
@@ -3385,10 +3600,18 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
         )
         .await
         .unwrap();
-    expected = crate::context::load(&store, branch, Some(execution.id), "p/m", "openai", "m")
-        .await
-        .unwrap()
-        .model;
+    expected = crate::context::load(
+        &store,
+        branch,
+        Some(execution.id),
+        "p/m",
+        "openai",
+        "m",
+        100,
+    )
+    .await
+    .unwrap()
+    .model;
     expected
         .compact_execution(count, "execution summary".into())
         .unwrap();
@@ -3453,10 +3676,18 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
             Arc::new(ash_core::Item::Text("uncovered answer".into())),
         ])
         .unwrap();
-    let restored = crate::context::load(&store, branch, Some(execution.id), "p/m", "openai", "m")
-        .await
-        .unwrap()
-        .model;
+    let restored = crate::context::load(
+        &store,
+        branch,
+        Some(execution.id),
+        "p/m",
+        "openai",
+        "m",
+        100,
+    )
+    .await
+    .unwrap()
+    .model;
     assert_eq!(restored, expected);
     store
         .finish(
@@ -3470,7 +3701,7 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
     store.copy_session(session, copy).await.unwrap();
     store.delete_session(session).await.unwrap();
     let branch = store.session(copy).await.unwrap().selected_branch_id;
-    let copied = crate::context::load(&store, branch, None, "p/m", "openai", "m")
+    let copied = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap()
         .model;
@@ -3580,7 +3811,9 @@ impl ModelClient for LateChild {
             ModelEvent::ToolCall {
                 id: ash_core::ToolCallId::new(),
                 name: "spawn_agent".into(),
-                arguments: serde_json::json!({"message":"delayed child"}).to_string(),
+                arguments:
+                    serde_json::json!({"name":"background investigation","message":"delayed child"})
+                        .to_string(),
             }
         } else {
             ModelEvent::Text("parent done".into())

@@ -21,6 +21,39 @@ Part.position 是执行内的持久位置；页内按 position 升序，不以�
 Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务、资源缓存或锁。输入提交仍使用 base64 图片；公开消息和工具结果只返回受身份校验的资源 URL。
 数据库使用原始 BLOB，消息页不恢复图片、不读取工具结果或 Provider 列。
 
+## Bot 管理资源
+
+Bot 管理是同源 HTTP 资源，不增加另一种执行协议。聊天/历史/队列/子 Agent 仍使用上述 RPC。
+`GET /api/bots` 返回 `{bots,profiles}`；BotView 为 `{session,enabled}`，session 是含完整配置值
+的 SessionView，profiles 是内置模板，不是动态引用。`GET /api/bots/{id}` 返回单个 BotView，
+不存在或不是 Bot 的 Session 返回 404；客户端按 Session 观察流维护成员与删除事实，仅按需
+读取新成员配置，不以迟到的管理快照恢复已删除成员。`POST /api/bots` 使用
+`{id,project_id,config:{name,profile,model,enabled}}`；`PUT /api/bots/{id}` 使用
+`{expected_revision,config}`。管理资源的 revision 使用原始 JSON 整数，和 RPC 的十进制字符串
+分开处理。Session 观察 DTO 的 `bot_enabled` 对 Bot 为 true/false，普通会话为 null；
+暂停、恢复、失败和重启后的事实与其它 Session 变化经同一观察流推送。
+创建请求的 id 与原始配置是不可变身份，同请求重放返回现状，不覆盖后续编辑或恢复运行资格。
+`model:null` 在创建/更新时选用数据库中的当前默认模型。
+`POST /api/bots/{id}/pause|resume` 显式改变运行资格并推进 revision；DELETE 使用 expected_revision，
+只删除已注册 Bot 及其子 Agent；普通 Session、不存在或已删除的 Bot 返回 404。
+`GET /api/bots/resources?project_id=...` 返回本地工具、可发现 Skills 和全局 MCP 服务名，不返回密钥。
+
+`GET /api/channels` 返回通道数组；`PUT|DELETE /api/channels/{id}` 管理精确来源绑定。
+每个 Bot 最多一个通道（停用仍占用绑定），Local、QQ、微信、飞书四选一；第二个通道返回
+409，不替换既有绑定或回复路由。需要多个渠道或会话时创建不同 Bot。
+`POST /api/channels/{id}/input` 只用于 Local，输入为原生 `{external_id,conversation,sender,input}`
+（Content 使用 Rust 的 `{"Text":"..."}` 标签格式，不是 RPC 的浏览器 Content DTO）。
+平台回调不能调用该控制入口；飞书只有 `/channels/feishu/{id}` 使用平台 token 认证。
+QQ/微信使用宿主的原生出站长连接/长轮询，无公网管理入口。
+
+`GET /api/bots/{id}/deliveries` 返回最多 200 条投递；`POST /api/deliveries/{id}/retry`
+使用 `{allow_unknown:false}` 重试明确失败；Unknown 必须显式设置 true 并提示可能重复。
+投递不成功不触发模型重跑。
+
+输入新增 `origin:{kind:"channel",channel_id,sender}`，是宿主校验并持久保存的来源；
+它不是 Agent MessageRef，没有 source session，不能按正文自称授予权限。
+完整约束见 [docs/bots.md](docs/bots.md)。
+
 ## 操作
 
 | 方法 | 参数 → 结果 |
@@ -111,6 +144,12 @@ Usage 的 input_tokens / output_tokens 来自 Provider；generation_ms 是本地
 Running Message 的推送和快照包含当前已收到的累计用量，更新频率取决于 Provider 的 Usage 事件。
 流式用量随临时内容投影，确认或结束执行时持久化；取消会保留已产生的用量。
 
+内部 `ModelUsage` 是单次实际模型 attempt 的累计快照，不是待累加的 delta；`None` 表示未报告，
+`Some(0)` 才是明确的零，最终事件缺少字段不擦除先前快照已报告的值。cache read/creation 是总输入
+的子集，reasoning 是总输出的子集，不能再次加到上下文占用。重试和压缩调用各自计入执行累计
+Usage，但累计 Usage 不是当前请求窗口的占用值。公开 Usage DTO 保持现有数字字段，不因内部
+未知值、cache 细节或 checkpoint 新增字段；不能从公开的零反推 Provider 明确报告了零。
+
 Part 是 Text/Image/Reasoning/Tool/Summary/Context。Tool 持有 provider call_id、名称及 Preparing、Running
 或 Finished progress。三个阶段都只带有界 preview；Finished 另带 `{success}` 概要。
 preview 包含纯文本 description、可选 resource（file/edit/url/session）和可选 changes（additions/deletions）。
@@ -124,8 +163,11 @@ Available 携 part_id、durability 和 content；content.kind 为 ok（text、at
 空成功与 NotReady 不同；错误归属为 Forbidden，非工具为 Conflict，不存在为 NotFound。
 Part.durability 为 temporary / confirmed，与工具阶段正交；确认后公开内容不可变。
 Reasoning 携 finished 与 elapsed_seconds，结束后不能继续追加，即使结束耗时为 0。
-Summary 只有必需的 progress，为 Running（started_at）、Finished（text、covered_through、elapsed_seconds）、Failed
-（elapsed_seconds、error）或 Cancelled（elapsed_seconds）。手动和自动压缩共用该状态；运行中
+Summary 只有必需的 progress，为 Running（started_at）、Finished（text、covered_through、可选
+covered_part、elapsed_seconds）、Failed（elapsed_seconds、error）或 Cancelled（elapsed_seconds）。
+covered_through 指向所选路径中的 Message；covered_part 存在时覆盖到该 Message 内的已确认
+Part（含该 Part），缺省则覆盖整个 Message。边界使用持久身份，不使用内存 Item 下标。
+手动和自动压缩共用该状态；运行中
 通过 MessageUpdate 的临时 Parts 发布，结束后以同一 PartId 确认。摘要正文仅在成功后出现，
 不提供百分比进度。Failed/Cancelled 不截断上下文或替换之前的成功摘要。
 Context 是 `{kind:"context",update:ContextUpdate}`，由宿主确认，默认折叠展示。update.kind 为
@@ -144,10 +186,39 @@ Summary DTO。初始段落按统一顺序进入 system，后续变化追加 Cont
 `<context kind="...">`，后续更新使用 `<context_update kind="...">`；Summary 不保存 context。
 内部 ResponseEnd/ContinuationReset 不发送公开 Part，不计入过程数量，也不影响最终 Text 的选择。
 前者保留模型回复边界，后者使恢复投影丢弃其前的私有 continuation，并保留 reset 边界；均不产生模型正文。
+ResponseEnd 的内部 JSON 可带可选 `budget` checkpoint，包含估算版本、请求 scope/前缀指纹、估算输入
+和观察输入。字段缺省为无 checkpoint，无值时序列化仍为 `{"kind":"response_end"}`，新版可读旧记录。
+它只作为匹配前缀的预算校准；后续 baseline、成功 summary 或 continuation reset 使旧值失效，
+后续 ResponseEnd 可恢复新值。模型路由、prepared 协议/端点/最终配置、system/summary/tools 或
+已测前缀不匹配时回到完整估算，不能复用编辑覆盖的 checkpoint。估算器版本 2 曾修订视觉规则；
+当前版本 3 另将 Anthropic structured-output `output_config.format` 纳入计费输入的本地粗估，
+不计入输出预留。版本 1／2 的 checkpoint 均失效并回退完整重估；旧记录不改写，
+无需 schema 迁移或公开协议升级。
+原始 App 消息、内部调试和 export 可检查该来源；公开 Message、过程页、快照和增量均隐藏它，
+`session/debugMessages` 仍只返回索引，不加载 Parts。本次不新增 RPC、公开预算 DTO 或 Web UI。
+该字段使用现有内部 Part payload，不升级 SQLite schema 21 或 Web 协议 v11；这不表示旧二进制
+能读取新 payload，降级边界见 [MIGRATING.md](MIGRATING.md)。
 服务端和客户端须统一使用协议 v11，v10 及更旧版本初始化会拒绝。
 协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
+
+### 请求预算与压缩结果
+
+预算使用模型最终 prepared 请求的输入估算；从共享窗口中扣除实际输出预留和安全余量得到 B，
+不按历史 JSON 字节或累计 Usage 判断。自动压缩在 80% B 触发，近期原文按约 16% B 保留而非固定
+轮数；长执行可覆盖同一 Message 的已确认 Part 前缀，而非无限保留整个当前 exchange。
+成功候选须不超过 70% B 且相对压缩前完整请求至少节省 10%，摘要调用最多三次实际 attempt。
+完整 prepared 请求仍须满足硬预算。手动压缩也按实际有效工具 schema 验证候选，保留冻结
+Instructions，并沿用 Summary 与完整 ContextBaseline 的原子确认；手动操作不额外续跑。
+协议适配器将 Provider 上下文拒绝归一为类型化错误，执行器据此有限恢复。失败、取消或收益
+不足不替换已确认上下文，也不删除历史；软阈值下失败也停止本次执行，不隐式回退原请求。
+
+当前没有通用持久图片回读契约，包含输入图片或工具图片附件的前缀不交给纯文本摘要，也不从
+相邻文字推断图片可恢复；只选择图片之前的安全前缀。没有足够安全前缀时明确失败并保留原图，
+不用占位文字冒充可恢复图片。
+详细估算、校准与验收规则见 [DESIGN.md](DESIGN.md#request-budgeting-and-compaction)；这些规则
+不代表已完成真实 Provider 的效果或性能 benchmark。
 
 ## 快照、分页与变化
 
@@ -276,3 +347,26 @@ Summary.finished 增加 covered_part：null 表示完整历史覆盖；非 null 
 指向当前执行已确认前缀，之后的 Parts 仍按顺序重放。
 
 该历史版本初始化要求 v8；当前使用 v11，不提供旧版本兼容解释，前端与服务端必须同时更新。
+
+## Project terminal resources
+
+The additive RPC methods `terminal/list {project_id}`, `terminal/create {project_id, terminal_id}`
+and `terminal/stop {project_id, terminal_id}` use project identity and UUID terminal identity.
+List returns `Terminal[]`; create returns `Terminal {id, project_id, title}`. Create retries with the
+same live identity return the existing terminal; stop of an already-ended terminal is successful.
+Missing projects and cross-project attach targets are rejected. tmux invocation failures remain
+errors rather than an empty catalog; an instance with no live tmux server has an empty list.
+
+`/api/workspace/terminal?project_id=...&terminal_id=...` attaches to an existing terminal.
+The previous directory-based implicit Shell creation is removed. Binary input/output and JSON resize
+controls retain their existing framing. A WebSocket close releases only its attach client.
+An `exit` control means the attachment ended; clients refresh the live list to distinguish Shell exit
+from a detached client. Use `terminal/stop` for explicit termination, affecting every attached browser.
+Terminal list reads on panel open, project restoration, focus and RPC reconnection refresh local tabs.
+
+### Bot delivery pages
+
+`GET /api/bots/{id}/deliveries` accepts optional `state` and `before` query parameters.
+It returns `{items, next}` in newest-first order, up to 200 items per page. `next` is an opaque
+string cursor or null; pass it as `before` with the same state filter. Filtering happens before
+pagination so old failed/unknown sends remain available for explicit recovery.

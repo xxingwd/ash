@@ -7,6 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use ash_core::{
     ModelClient, ModelId, ModelRequest, ModelStream, PreparedModelRequest, ProtocolError,
+    RequestEstimate, REQUEST_ESTIMATE_VERSION,
 };
 use ash_protocol::{create_adapter, ModelConfig, Protocol, ProviderConfig};
 use secrecy::{ExposeSecret, SecretString};
@@ -167,6 +168,22 @@ impl Models {
 
     pub fn context_window(&self, id: &str) -> Result<usize> {
         Ok(self.entry(id)?.context_window)
+    }
+
+    /// Input occupancy available after the prepared client's output cap and safety margin.
+    pub fn input_budget(&self, id: &str) -> Result<usize> {
+        let entry = self.entry(id)?;
+        let client = entry
+            .client
+            .get()
+            .context("model connection has not been prepared")?;
+        Ok(RequestEstimate {
+            input_tokens: 0,
+            output_reserve: client.output_reserve(),
+            payload_bytes: None,
+            version: REQUEST_ESTIMATE_VERSION,
+        }
+        .input_budget(entry.context_window))
     }
 
     pub(crate) fn api_model(&self, id: &str) -> Result<String> {
@@ -764,6 +781,59 @@ providers:
         assert_eq!(*a.0.lock().unwrap(), ["actual/model", "actual/model"]);
         assert_eq!(*b.0.lock().unwrap(), ["actual/model"]);
     }
+    #[test]
+    fn input_budget_uses_the_prepared_protocol_output_cap_and_shared_margin() {
+        for (protocol, options) in [
+            (
+                Protocol::Responses,
+                serde_json::json!({"max_output_tokens": 4000}),
+            ),
+            (
+                Protocol::Completions,
+                serde_json::json!({"max_tokens": 4000}),
+            ),
+            (
+                Protocol::Completions,
+                serde_json::json!({"max_tokens": 2000, "max_completion_tokens": 4000}),
+            ),
+            (
+                Protocol::AnthropicMessages,
+                serde_json::json!({"max_tokens": 4000}),
+            ),
+        ] {
+            let models = Models::from_config(
+                serde_json::from_value(serde_json::json!({
+                    "providers": {"p": {"api_key": "test", "models": {"m": {
+                        "protocol": protocol,
+                        "context_window": 200000,
+                        "options": options,
+                    }}}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(models.input_budget("p/m").is_err());
+            models.prepare("p/m").unwrap();
+            assert_eq!(models.input_budget("p/m").unwrap(), 194976);
+        }
+    }
+
+    #[test]
+    fn input_budget_for_external_clients_keeps_the_unknown_output_cap() {
+        struct External;
+        impl ModelClient for External {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+        let models = Models {
+            entries: BTreeMap::from([("p/m".into(), entry("m", "test"))]),
+        }
+        .with_client("p/m", Arc::new(External))
+        .unwrap();
+        assert_eq!(models.input_budget("p/m").unwrap(), 198976);
+    }
+
     #[test]
     fn model_context_limit_uses_default_and_requires_positive_value() {
         assert_eq!(resolve_context_window(None).unwrap(), 1_000_000);

@@ -52,7 +52,7 @@ export function MarkdownCode(props: { code: HTMLElement; revision: number; strea
     <>
       <Portal mount={toolbar}>
         <IconButton
-          class="copy-button"
+          variant="copy"
           data-copy-code
           aria-label="复制代码"
           tooltip="复制代码"

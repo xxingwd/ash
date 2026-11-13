@@ -64,7 +64,7 @@ impl StepPreview {
             PartBody::Received { .. }
             | PartBody::Context { .. }
             | PartBody::ContextBaseline { .. }
-            | PartBody::ResponseEnd
+            | PartBody::ResponseEnd { .. }
             | PartBody::ContinuationReset => return None,
             PartBody::Text { text } => StepPreviewBody::Text {
                 text: bounded(text),

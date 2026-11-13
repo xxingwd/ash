@@ -139,7 +139,7 @@ impl PartContent {
     pub(crate) fn new(body: &PartBody, durability: PartDurability) -> Option<Self> {
         Some(match body {
             PartBody::ContextBaseline { .. }
-            | PartBody::ResponseEnd
+            | PartBody::ResponseEnd { .. }
             | PartBody::ContinuationReset => return None,
             PartBody::Received { input_ids } => PartContent::Received {
                 input_ids: input_ids.clone(),
@@ -227,7 +227,7 @@ impl MessageOverview {
                 !matches!(
                     part.body,
                     PartBody::ContextBaseline { .. }
-                        | PartBody::ResponseEnd
+                        | PartBody::ResponseEnd { .. }
                         | PartBody::ContinuationReset
                 )
             })
@@ -377,7 +377,7 @@ impl MessageView {
                     !matches!(
                         part.body,
                         PartBody::ContextBaseline { .. }
-                            | PartBody::ResponseEnd
+                            | PartBody::ResponseEnd { .. }
                             | PartBody::ContinuationReset
                     )
                 })

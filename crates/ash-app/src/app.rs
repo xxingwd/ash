@@ -17,6 +17,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 
 pub struct App {
+    pub(crate) terminals: crate::terminal::Terminals,
     instance_id: uuid::Uuid,
     config: Arc<AppConfig>,
     sender: mpsc::Sender<Queued>,
@@ -58,6 +59,7 @@ impl App {
         let runtime = Runtime::new(store, resources, selected, models);
         let task = tokio::spawn(runtime.run(receiver, controls));
         Ok(Self {
+            terminals: crate::terminal::Terminals::new(&std::fs::canonicalize(&config.data_dir)?),
             instance_id: uuid::Uuid::new_v4(),
             config,
             sender,
@@ -714,6 +716,34 @@ pub(crate) async fn request<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opening_the_host_preserves_the_saved_default_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let models = Arc::new(
+            Models::from_config(
+                serde_json::from_value(serde_json::json!({
+                    "providers": {"p": {"api_key": "test", "models": {
+                        "a": {"protocol": "openai"},
+                        "b": {"protocol": "openai"}
+                    }}}
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let app = App::open(config.clone(), models.clone()).await.unwrap();
+        app.set_default_model("p/b".into()).await.unwrap();
+        app.shutdown().await.unwrap();
+
+        let reopened = App::open(config, models).await.unwrap();
+        assert_eq!(reopened.models(None).await.unwrap().current, "p/b");
+        reopened.shutdown().await.unwrap();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn concurrent_extension_saves_share_and_release_the_command_byte_budget() {

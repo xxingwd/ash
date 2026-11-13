@@ -236,9 +236,15 @@ try {
       await details.getByText('Paused line', { exact: true }).waitFor();
       await frames(page);
       assert.equal(await scroll.evaluate((node) => node.scrollTop), 20, 'Upward reading pauses following');
+      const beforeCloseHeight = await scroll.evaluate((node) => node.clientHeight);
       await details.locator('.disclosure-trigger').click();
+      assert.ok(
+        (await scroll.evaluate((node) => node.clientHeight)) <= beforeCloseHeight + 1,
+        'Closing a live thought retains its six-line cap throughout exit presence',
+      );
       await frames(page);
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      await scroll.waitFor({ state: 'detached' });
       assert.equal(await scroll.isHidden(), true);
       assert.equal(
         await content.evaluate((node) => node.isConnected),
@@ -320,9 +326,14 @@ try {
       await entry.getByText('Final answer', { exact: true }).waitFor();
       await entry.getByRole('button', { name: '展开过程', exact: true }).waitFor();
       assert.equal(
-        await entry.locator('.process-frame').isHidden(),
+        await entry.locator('.process-frame').getAttribute('data-collapsed'),
+        'true',
+        'Finishing the Message folds the prefix in the same timeline',
+      );
+      assert.equal(await entry.locator('[data-process]:visible').count(), 0);
+      assert.equal(
+        await entry.locator('.process-window').getByText('Final answer', { exact: true }).isVisible(),
         true,
-        'Finishing the Message collapses the process',
       );
       await entry.getByRole('button', { name: '展开过程', exact: true }).click();
       await frames(page);

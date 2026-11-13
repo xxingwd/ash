@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test, vi } from 'vitest';
+import { test, vi } from 'vite-plus/test';
 import * as format from './format';
 import { createMarkdownStream } from './markdown-stream';
 

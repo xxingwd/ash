@@ -19,7 +19,18 @@ fn context_parts() -> Vec<Part> {
             update: frozen_record(),
         }),
         Part::text("public answer"),
-        Part::new(PartBody::ResponseEnd),
+        Part::new(PartBody::ResponseEnd {
+            budget: Some(ash_core::BudgetCheckpoint {
+                version: ash_core::REQUEST_ESTIMATE_VERSION,
+                scope: ash_core::RequestScope {
+                    identity: "private request identity".into(),
+                    prefix_len: 1,
+                    prefix_hash: "private measured prefix".into(),
+                },
+                estimated_input: 100,
+                observed_input: 150,
+            }),
+        }),
         Part::new(PartBody::ContinuationReset),
     ]
 }
@@ -66,6 +77,9 @@ fn public_reads_project_context_updates_and_hide_internal_markers() {
         "context_baseline",
         "response_end",
         "continuation_reset",
+        "private request identity",
+        "private measured prefix",
+        "observed_input",
     ] {
         assert!(!public.contains(hidden), "leaked {hidden}: {public}");
     }
@@ -86,6 +100,31 @@ fn public_reads_project_context_updates_and_hide_internal_markers() {
         );
         assert!(matches!(result, Err(AshError::App(AppError::Conflict))));
     }
+}
+
+#[test]
+fn legacy_response_end_payload_without_budget_still_round_trips() {
+    let (mut c, root) = fixture();
+    submit(&mut c, root.id, "question");
+    let (_, execution) = claim(&mut c, root.id);
+    let marker = Part::new(PartBody::ResponseEnd { budget: None });
+    confirm(
+        &mut c,
+        execution.id,
+        vec![marker.clone()],
+        Usage::default(),
+        &[],
+    )
+    .unwrap();
+    let payload: String = c
+        .query_row(
+            "SELECT payload FROM message_parts WHERE id=?1",
+            [marker.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(payload, r#"{"kind":"response_end"}"#);
+    assert_eq!(message(&c, execution.id).unwrap().parts, vec![marker]);
 }
 
 #[test]

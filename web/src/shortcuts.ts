@@ -59,7 +59,7 @@ function matches(event: KeyboardEvent, binding: Binding, mac: boolean) {
 export function createShortcuts() {
   const registrations = new Set<Shortcut>();
   return {
-    register(shortcut: Shortcut) {
+    register: (shortcut: Shortcut) => {
       registrations.add(shortcut);
       return () => registrations.delete(shortcut);
     },

@@ -1,5 +1,5 @@
 import { api } from './api';
-import type { PreviewTarget } from './inspector';
+import type { PreviewTarget } from './resource-target';
 
 export type DirectoryEntry = { name: string; path: string; directory: boolean; symlink: boolean };
 export type DirectoryTree = { path: string; entries: DirectoryEntry[]; truncated: boolean };

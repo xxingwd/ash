@@ -1,5 +1,6 @@
 mod active_parts;
 mod app;
+mod bots;
 mod collaboration;
 mod config;
 mod context;
@@ -16,6 +17,7 @@ mod runtime;
 mod settings;
 mod skills;
 mod storage;
+mod terminal;
 mod tool_result;
 mod waiting;
 
@@ -23,6 +25,7 @@ mod waiting;
 mod file_mutation_tests;
 
 pub use app::App;
+pub use bots::*;
 pub use config::AppConfig;
 pub use domain::*;
 pub use models::{
@@ -35,5 +38,6 @@ pub use project::canonical_working_dir;
 pub use read_model::*;
 pub use settings::{ExtensionConfiguration, McpExtension};
 pub use skills::SkillInstallation;
+pub use terminal::{Terminal, TerminalAttachment};
 #[cfg(test)]
 mod tests;

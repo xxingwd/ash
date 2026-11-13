@@ -119,7 +119,7 @@
   margin: 6px 0;
 }
 @media (max-width: 1050px) {
-  .debug-panel :is(.debug-message-heading, .debug-part-heading, .select-trigger, .debug-copy) {
+  .debug-panel :is(.debug-message-heading, .debug-part-heading, .debug-copy) {
     min-height: 44px;
   }
   .debug-copy {

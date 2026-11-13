@@ -1,12 +1,16 @@
 //! Local HTTP resources and a JSON-RPC WebSocket client boundary.
 mod assets;
 mod attachments;
+mod bots;
+mod channels;
 mod dto;
+mod qq;
 mod rpc;
 mod settings;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod weixin;
 mod workspace;
 use anyhow::Context;
 use ash_app::{App, Project};
@@ -15,13 +19,14 @@ use axum::{
     http::{header, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     serve::ListenerExt,
     Json, Router,
 };
 use serde::Serialize;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 struct WebState {
@@ -29,6 +34,18 @@ struct WebState {
     shutdown: CancellationToken,
     terminal_slots: Arc<tokio::sync::Semaphore>,
     read_slots: Arc<tokio::sync::Semaphore>,
+    outbox: Arc<Notify>,
+}
+impl WebState {
+    fn new(app: Arc<App>, shutdown: CancellationToken) -> Self {
+        Self {
+            app,
+            shutdown,
+            terminal_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            outbox: Arc::new(Notify::new()),
+        }
+    }
 }
 #[derive(Debug)]
 enum ApiError {
@@ -95,15 +112,9 @@ struct ErrorResponse {
     error: String,
 }
 pub fn router(app: Arc<App>) -> Router {
-    router_with_shutdown(app, CancellationToken::new())
+    router_with_state(WebState::new(app, CancellationToken::new()))
 }
-fn router_with_shutdown(app: Arc<App>, shutdown: CancellationToken) -> Router {
-    let state = WebState {
-        app,
-        shutdown,
-        terminal_slots: Arc::new(tokio::sync::Semaphore::new(8)),
-        read_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-    };
+fn router_with_state(state: WebState) -> Router {
     Router::new()
         .route(
             "/api/health",
@@ -111,6 +122,25 @@ fn router_with_shutdown(app: Arc<App>, shutdown: CancellationToken) -> Router {
         )
         .route("/rpc", get(rpc::upgrade))
         .route("/api/session/attachment", get(attachments::read))
+        .route("/api/bots", get(bots::bots).post(bots::create_bot))
+        .route("/api/bots/resources", get(bots::bot_resources))
+        .route(
+            "/api/bots/{id}",
+            get(bots::bot)
+                .put(bots::update_bot)
+                .delete(bots::delete_bot),
+        )
+        .route("/api/bots/{id}/pause", post(bots::pause_bot))
+        .route("/api/bots/{id}/resume", post(bots::resume_bot))
+        .route("/api/bots/{id}/deliveries", get(bots::bot_deliveries))
+        .route("/api/channels", get(bots::channels))
+        .route(
+            "/api/channels/{id}",
+            put(bots::save_channel).delete(bots::delete_channel),
+        )
+        .route("/api/channels/{id}/input", post(bots::channel_input))
+        .route("/api/deliveries/{id}/retry", post(bots::retry_delivery))
+        .route("/channels/feishu/{id}", post(channels::feishu_webhook))
         .route(
             "/api/settings/models",
             get(settings::models).put(settings::save_models),
@@ -181,13 +211,20 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) -> anyhow::Result<()> {
         }
     });
     let shutdown = CancellationToken::new();
-    axum::serve(listener, router_with_shutdown(app, shutdown.clone()))
+    let state = WebState::new(app, shutdown.clone());
+    let outbox = channels::start_outbox(state.clone()).context("build platform HTTP client")?;
+    let inbound = channels::start_inbound(state.clone());
+    let graceful = shutdown.clone();
+    let served = axum::serve(listener, router_with_state(state))
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            shutdown.cancel();
+            graceful.cancel();
         })
-        .await
-        .context("web server stopped")
+        .await;
+    shutdown.cancel();
+    inbound.await.context("join channel inbound host")?;
+    outbox.await.context("join channel outbox")?;
+    served.context("web server stopped")
 }
 
 async fn registered_project(app: &App, directory: PathBuf) -> Result<Project, ApiError> {

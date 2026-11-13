@@ -738,16 +738,16 @@ try {
       ) || ''
     ).includes('ORIGINAL_kept'),
   );
-  await page.getByRole('button', { name: '关闭 终端 2', exact: true }).click();
-  assert.equal(await tab('终端 2').count(), 0);
+  await page.getByRole('button', { name: '结束 终端 2', exact: true }).click();
+  await tab('终端 2').waitFor({ state: 'detached' });
   await page.keyboard.press('Control+Alt+t');
-  await tab('终端 3').waitFor();
+  await tab('终端 2').waitFor();
   await until(
     () =>
       document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status ===
       'connected',
   );
-  await page.getByRole('button', { name: '关闭 终端 3', exact: true }).click();
+  await page.getByRole('button', { name: '结束 终端 2', exact: true }).click();
   assert.equal(await tab('终端 1').getAttribute('aria-selected'), 'true');
   assert.ok(
     await input.evaluate((node) => node === document.activeElement),
@@ -786,7 +786,7 @@ try {
   );
   assert.ok((await terminalText()).includes(directory));
   await page.keyboard.press('Control+Alt+t');
-  await tab('终端 4').waitFor();
+  await tab('终端 2').waitFor();
   await until(
     () =>
       document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status ===
@@ -795,7 +795,7 @@ try {
   await input.focus();
   await page.keyboard.type('exit');
   await page.keyboard.press('Enter');
-  await tab('终端 4').waitFor({ state: 'detached' });
+  await tab('终端 2').waitFor({ state: 'detached' });
   assert.equal(
     await tab('终端 1').getAttribute('aria-selected'),
     'true',
@@ -803,7 +803,7 @@ try {
   );
   assert.ok(await input.evaluate((node) => node === document.activeElement));
   await page.keyboard.press('Control+Alt+t');
-  await tab('终端 5').waitFor();
+  await tab('终端 2').waitFor();
   await until(
     () =>
       document.querySelector('.terminal-dock-content:not([hidden]) .terminal-pane')?.dataset.status ===
@@ -820,7 +820,7 @@ try {
     ),
   );
   await page.locator('#message-input').focus();
-  await tab('终端 5').waitFor({ state: 'detached' });
+  await tab('终端 2').waitFor({ state: 'detached' });
   assert.equal(await tab('终端 1').getAttribute('aria-selected'), 'true');
   assert.ok(
     await page.locator('#message-input').evaluate((node) => node === document.activeElement),
@@ -884,19 +884,20 @@ try {
     true,
     'Landscape retains the composer and terminal',
   );
-  await page.getByRole('button', { name: '关闭 终端 6', exact: true }).click();
-  assert.equal(
-    await page.locator('.terminal-dock').count(),
-    0,
-    'Closing the last terminal removes the panel',
-  );
-  // Verify the binary-input/text-control WebSocket contract and shell cleanup independently of xterm.
+  await page.getByRole('button', { name: '结束 终端 1', exact: true }).click();
+  await page.locator('.terminal-dock').waitFor({ state: 'detached' });
+  // Verify attach forwarding and explicit stop independently of xterm.
+  const protocolTerminal = await rpcCall(new URL(page.url()).origin, 'terminal/create', {
+    project_id: fixtureProject.id,
+    terminal_id: crypto.randomUUID(),
+  });
   const pid = await page.evaluate(
-    (directory) =>
+    (terminal) =>
       new Promise((resolve, reject) => {
         const url = new URL('/api/workspace/terminal', location.href);
         url.protocol = 'ws:';
-        url.searchParams.set('directory', directory);
+        url.searchParams.set('project_id', terminal.project_id);
+        url.searchParams.set('terminal_id', terminal.id);
         const socket = new WebSocket(url);
         socket.binaryType = 'arraybuffer';
         let output = '';
@@ -917,7 +918,7 @@ try {
           if (event.data instanceof ArrayBuffer) output += decoder.decode(event.data, { stream: true });
           const match = /ASH_SHELL_PID=(\d+)/.exec(output);
           const colorEnv = /\r?\nASH_COLOR_ENV=([^\r\n]*)/.exec(output);
-          if (colorEnv && colorEnv[1] !== 'xterm-256color,truecolor,unset') {
+          if (colorEnv && !/^(?:screen|tmux)(?:-256color)?,truecolor,unset$/.test(colorEnv[1])) {
             clearTimeout(timer);
             socket.close();
             reject(new Error(`Unexpected PTY color environment: ${colorEnv[1]}`));
@@ -940,8 +941,13 @@ try {
           reject(new Error('PTY protocol connection failed'));
         };
       }),
-    directory,
+    protocolTerminal,
   );
+  process.kill(pid, 0);
+  await rpcCall(new URL(page.url()).origin, 'terminal/stop', {
+    project_id: fixtureProject.id,
+    terminal_id: protocolTerminal.id,
+  });
   let exited = false;
   for (let attempt = 0; attempt < 50; attempt++) {
     try {
@@ -955,7 +961,7 @@ try {
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert.equal(exited, true, 'Disconnect kills and reaps the shell');
+  assert.equal(exited, true, 'Explicit stop ends the shell after disconnect preserved it');
   // Real Solid tool/Markdown components with deterministic wire data; previews still use the real server.
   const messageContext = await browser.newContext({ viewport: { width: 1440, height: 960 } });
   const messagePage = await messageContext.newPage();
@@ -1104,10 +1110,10 @@ try {
     localStorage.setItem('ash.last-project', projectId);
   }, fixtureProject.id);
   let rejectConnection = true;
-  await retryContext.routeWebSocket(/\/api\/workspace\/terminal/, (socket) => {
+  await retryContext.routeWebSocket(/\/api\/workspace\/terminal/, async (socket) => {
     if (rejectConnection) {
       rejectConnection = false;
-      socket.close({ code: 1011, reason: 'fixture connection failure' });
+      await socket.close({ code: 1011, reason: 'fixture connection failure' });
     } else socket.connectToServer();
   });
   const retryPage = await retryContext.newPage();

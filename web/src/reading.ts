@@ -76,6 +76,13 @@ export function revealShift(
   return Math.max(0, target);
 }
 
+export function pauseExpansion(node: HTMLElement | null | undefined) {
+  for (const selector of ['.process-window', '.conversation']) {
+    const host = node?.closest<HTMLElement>(selector);
+    if (host) tailPauses.get(host)?.();
+  }
+}
+
 export function revealExpansion(node: HTMLElement | null | undefined) {
   const conversation = node?.closest<HTMLElement>('.conversation');
   if (!node || !conversation) return;
@@ -89,7 +96,7 @@ export function revealExpansion(node: HTMLElement | null | undefined) {
         ]
       : [{ node, host: conversation }]
   ).map((area) => ({ ...area, top: area.host.scrollTop }));
-  for (const { host } of areas) tailPauses.get(host)?.();
+  pauseExpansion(node);
   requestAnimationFrame(() => {
     if (!conversation.isConnected) return;
     const stale =

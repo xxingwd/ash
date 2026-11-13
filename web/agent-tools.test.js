@@ -8,7 +8,7 @@ const tools = [
   {
     name: 'spawn_agent',
     preview: toolPreview(agentMessage.slice(0, 160)),
-    input: { message: agentMessage, profile: 'review' },
+    input: { name: 'reviewer', message: agentMessage, profile: 'review' },
     result: ok('{"agent_id":"child","message_id":"task"}'),
   },
   {
@@ -23,7 +23,12 @@ const tools = [
     input: { agent_id: 'child', message: 'Continue the review' },
     result: ok('{"agent_id":"child","message_id":"followup"}'),
   },
-  { name: 'list_agents', preview: toolPreview(), input: {}, result: ok('[{"session_id":"child"}]') },
+  {
+    name: 'list_agents',
+    preview: toolPreview(),
+    input: {},
+    result: ok('[{"id":"child","name":"reviewer"}]'),
+  },
   {
     name: 'wait_agent',
     preview: toolPreview('child'),

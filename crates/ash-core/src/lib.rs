@@ -1,3 +1,5 @@
+mod budget;
+pub use budget::*;
 mod bytes;
 mod context;
 pub use bytes::ByteCount;
@@ -8,7 +10,9 @@ mod domain;
 pub use domain::*;
 mod conversation;
 mod error;
+mod estimate;
 mod event;
+pub use estimate::*;
 mod model;
 mod paths;
 mod tool;
@@ -19,7 +23,7 @@ pub use conversation::*;
 pub use error::*;
 pub use event::*;
 pub use model::{
-    ModelClient, ModelEvent, ModelId, ModelRequest, ModelRequestRef, ModelStream,
+    ModelClient, ModelEvent, ModelId, ModelRequest, ModelRequestRef, ModelStream, ModelUsage,
     PreparedModelRequest,
 };
 pub use paths::*;

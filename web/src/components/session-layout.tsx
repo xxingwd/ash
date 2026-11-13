@@ -26,11 +26,9 @@ export function SessionLayout() {
           }}
         />
         <Show when={directory()} keyed>
-          {(dir) => (
-            <Show when={terminalTabs().length > 0}>
-              <TerminalDock directory={dir} />
-            </Show>
-          )}
+          <Show when={terminalTabs().length > 0}>
+            <TerminalDock />
+          </Show>
         </Show>
       </main>
       <Show

@@ -1,0 +1,30 @@
+.toast {
+  position: fixed;
+  z-index: 70;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.8125rem;
+}
+
+.toast[data-opened] {
+  animation: var(--motion-fade-in);
+}
+
+.toast[data-closed] {
+  animation: var(--motion-fade-out);
+  pointer-events: none;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}

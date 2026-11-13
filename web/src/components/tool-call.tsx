@@ -24,15 +24,28 @@ import { Markdown } from './markdown';
 import { ScrollArea } from './scroll-area';
 import { useNavigate } from '@solidjs/router';
 import { sessionPath } from '../navigation';
+import { DetailContent } from './detail-content';
+import styles from './tool-call.module.css';
 
-function ToolArguments(props: { tool: Tool; directory?: string; summary?: boolean }) {
+function ToolArguments(props: {
+  tool: Tool;
+  directory?: string;
+  summary?: boolean;
+  failed?: boolean;
+  running?: boolean;
+}) {
   const preview = createMemo(() => headerLabel(props.tool, props.directory));
   return (
     <span class="tool-parameters">
       <Show when={preview().text}>
         <span
           class="tool-file-label"
-          classList={{ 'tool-summary-text': props.summary }}
+          classList={{
+            [styles.file]: props.failed || props.running,
+            [styles.failed]: props.failed,
+            'text-shimmer': props.running,
+            'tool-summary-text': props.summary,
+          }}
           title={preview().title}
         >
           <span class="tool-hint">{preview().text}</span>
@@ -83,6 +96,7 @@ export function ToolDetail(props: {
   calls?: readonly ToolCall[];
   directory?: string;
   running?: boolean;
+  live?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -102,7 +116,39 @@ export function ToolDetail(props: {
   const callMap = createMemo(() => new Map(calls().map((call) => [call.partId, call])));
   const callIds = createMemo(() => [...callMap().keys()]);
   const failed = () => calls().filter((call) => call.summary?.success === false).length;
-  const reads = () => props.tool.preview.resource?.kind === 'file' && props.tool.preview.resource.read;
+  const reads = () =>
+    calls().length > 0 &&
+    calls().every((call) => call.preview.resource?.kind === 'file' && call.preview.resource.read);
+  const running = createMemo(() => props.running || (props.live && calls().some((call) => !call.summary)));
+  const [chosen, setChosen] = createSignal<string>();
+  const selectedId = createMemo(() => {
+    const pick = chosen();
+    return pick && callMap().has(pick) ? pick : props.tool.partId;
+  });
+  const selected = createMemo(() => callMap().get(selectedId()) ?? props.tool);
+  const showCall = (call: ToolCall) => {
+    setChosen(call.partId);
+    if (!expanded()) {
+      setExpanded(true);
+      props.onOpenChange?.(true);
+    }
+    revealExpansion(card);
+  };
+  const callDisabled = (call: ToolCall) => running() || call.summary?.success === false;
+  const actionable = (call: ToolCall) => {
+    const resource = call.preview.resource;
+    return !!resource && (resource.kind !== 'file' || !!props.directory);
+  };
+  const openTool = (call: ToolCall, event: MouseEvent) => {
+    if (callDisabled(call)) {
+      event.preventDefault();
+      return;
+    }
+    void activate(call, event);
+  };
+  const blockUnavailable = (call: ToolCall, event: MouseEvent) => {
+    if (callDisabled(call)) event.preventDefault();
+  };
   const activate = async (call: ToolCall, event: MouseEvent) => {
     if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     const resource = call.preview.resource;
@@ -157,7 +203,7 @@ export function ToolDetail(props: {
     <Collapsible
       ref={card}
       class="tool-card"
-      classList={{ failed: failed() > 0 }}
+      classList={{ failed: failed() > 0 && !reads() }}
       data-tool={props.tool.name}
       open={expanded()}
       onOpenChange={(open) => {
@@ -169,13 +215,13 @@ export function ToolDetail(props: {
       <div class="tool-card-header">
         <Collapsible.Trigger
           class="tool-name tool-block"
-          classList={{ 'text-shimmer': props.running }}
-          aria-busy={props.running}
+          classList={{ 'text-shimmer': running() }}
+          aria-busy={running()}
           title={expanded() ? '收起工具详情' : '展开工具详情'}
           aria-label={
             failed()
               ? `${displayToolName(props.tool.name)}，${failed()} 次工具调用失败`
-              : props.running
+              : running()
                 ? `${displayToolName(props.tool.name)}，执行中`
                 : undefined
           }
@@ -183,54 +229,80 @@ export function ToolDetail(props: {
           {displayToolName(props.tool.name)}
         </Collapsible.Trigger>
         <span classList={{ 'tool-files': reads(), 'tool-preview': !reads() }}>
-          <For each={calls()}>
-            {(call) => (
-              <Show
-                when={
-                  call.preview.resource &&
-                  !props.running &&
-                  call.summary?.success !== false &&
-                  (props.directory ||
-                    call.preview.resource?.kind === 'url' ||
-                    call.preview.resource?.kind === 'session')
-                }
-                fallback={<ToolArguments tool={call} directory={props.directory} summary />}
-              >
+          <For each={callIds()}>
+            {(id) => {
+              const call = () => callMap().get(id) ?? props.tool;
+              const callFailed = () => call().summary?.success === false;
+              const callRunning = () => !call().summary && !!props.live;
+              return (
                 <Show
-                  when={href(call)}
+                  when={reads()}
                   fallback={
-                    <Button
-                      class="tool-file"
-                      classList={{ 'text-shimmer': !!reading() }}
-                      title="查看本次修改"
-                      aria-busy={!!reading()}
-                      onClick={(event) => void activate(call, event)}
+                    <Show
+                      when={actionable(call())}
+                      fallback={<ToolArguments tool={call()} directory={props.directory} summary />}
                     >
-                      <ToolArguments tool={call} directory={props.directory} summary />
-                    </Button>
+                      <Show
+                        when={href(call())}
+                        fallback={
+                          <Button
+                            class="tool-file"
+                            classList={{ 'text-shimmer': !!reading() }}
+                            title="查看本次修改"
+                            aria-busy={!!reading()}
+                            aria-disabled={callDisabled(call()) ? true : undefined}
+                            onClick={(event) => openTool(call(), event)}
+                          >
+                            <ToolArguments tool={call()} directory={props.directory} summary />
+                          </Button>
+                        }
+                      >
+                        {(url) => (
+                          <a
+                            class="tool-file"
+                            title={
+                              call().preview.resource?.kind === 'file'
+                                ? '打开当前工作区文件'
+                                : call().preview.resource?.kind === 'session'
+                                  ? '打开会话'
+                                  : '打开网页'
+                            }
+                            href={callDisabled(call()) ? undefined : url()}
+                            aria-disabled={callDisabled(call()) ? true : undefined}
+                            role={callDisabled(call()) ? 'link' : undefined}
+                            tabIndex={callDisabled(call()) ? 0 : undefined}
+                            onClick={(event) => openTool(call(), event)}
+                            onAuxClick={(event) => blockUnavailable(call(), event)}
+                            onContextMenu={(event) => blockUnavailable(call(), event)}
+                            target={call().preview.resource?.kind === 'url' ? '_blank' : undefined}
+                            rel="noopener noreferrer"
+                          >
+                            <ToolArguments tool={call()} directory={props.directory} summary />
+                          </a>
+                        )}
+                      </Show>
+                    </Show>
                   }
                 >
-                  {(url) => (
-                    <a
-                      class="tool-file"
-                      title={
-                        call.preview.resource?.kind === 'file'
-                          ? '打开当前工作区文件'
-                          : call.preview.resource?.kind === 'session'
-                            ? '打开会话'
-                            : '打开网页'
-                      }
-                      href={url()}
-                      onClick={(event) => void activate(call, event)}
-                      target={call.preview.resource?.kind === 'url' ? '_blank' : undefined}
-                      rel="noopener noreferrer"
-                    >
-                      <ToolArguments tool={call} directory={props.directory} summary />
-                    </a>
-                  )}
+                  <Button
+                    class="tool-file"
+                    classList={{ [styles.file]: true, [styles.failed]: callFailed() }}
+                    title={`查看 ${headerLabel(call(), props.directory).text} 的调用详情`}
+                    aria-busy={callRunning()}
+                    aria-pressed={selectedId() === id}
+                    onClick={() => showCall(call())}
+                  >
+                    <ToolArguments
+                      tool={call()}
+                      directory={props.directory}
+                      summary
+                      failed={callFailed()}
+                      running={callRunning()}
+                    />
+                  </Button>
                 </Show>
-              </Show>
-            )}
+              );
+            }}
           </For>
         </span>
       </div>
@@ -239,19 +311,15 @@ export function ToolDetail(props: {
           {error()}
         </div>
       </Show>
-      <Collapsible.Content class="tool-card-body">
-        <For each={callIds()}>
-          {(id) => (
-            <ToolResult
-              call={callMap().get(id)!}
-              sessionId={props.sessionId}
-              messageId={props.messageId}
-              directory={props.directory}
-              grouped={calls().length > 1}
-            />
-          )}
-        </For>
-      </Collapsible.Content>
+      <DetailContent bodyClass="tool-card-body">
+        <ToolResult
+          call={selected()}
+          sessionId={props.sessionId}
+          messageId={props.messageId}
+          directory={props.directory}
+          grouped={calls().length > 1}
+        />
+      </DetailContent>
     </Collapsible>
   );
 }
@@ -272,7 +340,7 @@ function ToolSection(props: { kind: 'input' | 'output'; text: string; children?:
       <div class="tool-section-heading">
         <span>{label()}</span>
         <IconButton
-          class="step-action"
+          variant="action"
           data-copy-output={props.kind === 'output' ? '' : undefined}
           aria-label={copyLabel()}
           tooltip={copyLabel()}
@@ -365,7 +433,11 @@ function ToolResult(props: {
       aria-label={headerLabel(props.call, props.directory).text || displayToolName(props.call.name)}
     >
       <Show when={props.grouped}>
-        <ToolArguments tool={props.call} directory={props.directory} />
+        <ToolArguments
+          tool={props.call}
+          directory={props.directory}
+          failed={props.call.summary?.success === false}
+        />
       </Show>
       <Show when={!inputReadable()}>
         <span role="status">等待执行…</span>

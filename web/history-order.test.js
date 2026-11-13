@@ -77,7 +77,7 @@ function publish(socket, event) {
 }
 
 await page.addInitScript(() => localStorage.removeItem('ash.last-session'));
-const sockets = await mockRpc(page, (call, socket) => {
+const sockets = await mockRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
@@ -165,8 +165,8 @@ try {
     'Live baselines stay in path order',
   );
   assert.equal(
-    (await page.locator('#scroll-bottom').getAttribute('class'))?.split(' ').includes('hidden'),
-    true,
+    await page.locator('#scroll-bottom').getAttribute('aria-hidden'),
+    'true',
     'Stay following the tail while live messages arrive',
   );
 

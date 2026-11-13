@@ -17,6 +17,7 @@ import { InputPart, UserMessageBody } from './input-detail';
 export { InputPart } from './input-detail';
 import { ScrollArea } from './scroll-area';
 import { Spinner } from './icon';
+import { DetailContent } from './detail-content';
 
 type StepKind = 'input' | 'text' | 'thought' | 'tool' | 'summary' | 'context' | 'received';
 
@@ -128,17 +129,17 @@ function PartContent(props: {
     case 'tool': {
       const body = () => props.part.body as Extract<PartBody, { kind: 'tool' }>;
       const tool = createMemo(() => toolOf(props.part)!);
-      const finished = () => body().progress.kind === 'finished';
-      const running = createMemo(() => props.live && !finished());
+      const running = createMemo(() => props.live && body().progress.kind !== 'finished');
       return (
         <div data-part={props.part.id}>
           <ToolDetail
             sessionId={props.sessionId}
             messageId={props.messageId}
             tool={tool()}
-            calls={finished() ? (props.reads?.get(props.part.id) ?? [tool()]) : undefined}
+            calls={props.reads?.get(props.part.id)}
             directory={props.directory}
             running={running()}
+            live={props.live}
             open={props.expanded.has(props.part.id)}
             onOpenChange={(open) => {
               if (open) props.expanded.add(props.part.id);
@@ -285,11 +286,11 @@ function ContextBlock(props: { part: Part; expanded: Set<string> }) {
         <span class="context-kind">{contextTag(update())}</span>
         <span class="context-preview">{contextPreview(update())}</span>
       </Collapsible.Trigger>
-      <Collapsible.Content hidden={!expanded()}>
+      <DetailContent>
         <div class="disclosure-content">
           <div class="prose">{contextText(update())}</div>
         </div>
-      </Collapsible.Content>
+      </DetailContent>
     </Collapsible>
   );
 }
@@ -349,11 +350,11 @@ function SummaryBlock(props: { part: Part; expanded: Set<string>; live: boolean 
         </span>
         <span class="process-meta"> · {formatDuration(seconds() * 1000)}</span>
       </Collapsible.Trigger>
-      <Collapsible.Content hidden={!open()}>
+      <DetailContent>
         <div class="disclosure-content">
           <Show when={text()}>{(content) => <Markdown text={content()} />}</Show>
         </div>
-      </Collapsible.Content>
+      </DetailContent>
     </Collapsible>
   );
 }
@@ -377,7 +378,9 @@ function ThoughtBlock(props: {
   const live = createMemo(() => props.live);
   const now = createClock(live);
   const shown = createMemo(() => thoughtVisible(live(), choice()));
-  const liveView = createMemo(() => live() && shown());
+  // Keep the last visible cap through Kobalte's exit; closing a six-line thought must
+  // not first expand its retained content to full height. Reopening recomputes the cap.
+  const liveView = createMemo<boolean>((capped) => (shown() ? live() : capped), live());
   const seconds = () =>
     live()
       ? Math.max(props.elapsed, Math.floor(Math.max(0, now() - reading.startedAt) / 1000))
@@ -403,11 +406,9 @@ function ThoughtBlock(props: {
         <span class="process-label">Thinking</span>
         <span class="thought-time process-meta">· {formatDuration(seconds() * 1000)}</span>
       </Collapsible.Trigger>
-      <Collapsible.Content hidden={!shown()}>
-        <Show when={shown()}>
-          <ThoughtContent text={props.text} live={live()} reading={reading} />
-        </Show>
-      </Collapsible.Content>
+      <DetailContent>
+        <ThoughtContent text={props.text} live={live()} reading={reading} />
+      </DetailContent>
     </Collapsible>
   );
 }
@@ -430,8 +431,8 @@ function ThoughtContent(props: { text: string; live: boolean; reading: ThoughtRe
     assignScroll(scroller, scroller.scrollHeight);
   };
   createEffect(() => {
-    props.text;
-    props.live;
+    void props.text;
+    void props.live;
     // Follow before paint so reopening a live thought does not flash its beginning.
     follow();
   });

@@ -1,0 +1,42 @@
+.root {
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+}
+.body {
+  min-width: 0;
+  min-height: 0;
+}
+.root[data-expanded] {
+  animation: expand var(--motion-normal) var(--motion-ease-enter);
+}
+.root[data-closed] {
+  animation: collapse var(--motion-fast) var(--motion-ease-exit);
+  pointer-events: none;
+}
+/* Fractional tracks follow the real content, including tool results arriving mid-animation.
+   Clipping is temporary; resting details keep focus rings and their normal overflow. */
+@keyframes expand {
+  from {
+    grid-template-rows: 0fr;
+    overflow: clip;
+    opacity: 0;
+  }
+  to {
+    grid-template-rows: 1fr;
+    overflow: clip;
+    opacity: 1;
+  }
+}
+@keyframes collapse {
+  from {
+    grid-template-rows: 1fr;
+    overflow: clip;
+    opacity: 1;
+  }
+  to {
+    grid-template-rows: 0fr;
+    overflow: clip;
+    opacity: 0;
+  }
+}

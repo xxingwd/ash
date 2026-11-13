@@ -286,6 +286,11 @@ try {
       theme,
     );
     const content = page.locator('#settings-dialog');
+    // Responsive scroll viewports finish their ResizeObserver update before paint.
+    await page.waitForFunction(() => {
+      const node = document.getElementById('settings-dialog');
+      return node && node.scrollWidth <= node.clientWidth + 1;
+    });
     assert.ok(
       await content.evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
       'Settings fit the viewport',

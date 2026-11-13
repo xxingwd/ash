@@ -14,18 +14,38 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 
 const COLLABORATION_INSTRUCTIONS: &str =
-    "When spawn_agent is available, delegate independent work and continue useful work while children run; wait when their results are needed. \
-     Child final reports are forwarded automatically. Final responses close the turn; \
-     reports arriving afterward remain queued until a new task or explicit Resume.";
+    "When spawn_agent is available, delegate only when parallel work, context isolation, or independent review materially benefits the task. \
+     Account for briefing, repeated exploration, and integration costs. Unless your profile is coordination-only, \
+     keep simple, tightly coupled, and immediate critical-path work local. \
+     Prefer followup_task for related work that benefits from an existing child's context and fits its profile. \
+     Spawn a new child when the scope is distinct or a fresh perspective is valuable; do not create one for each task phase. \
+     Give each child a short, stable name describing its reusable responsibility, not its first task. \
+     Names need not be unique; use agent_id to address a child. \
+     Give each child a bounded task and the relevant context. Do not duplicate delegated work; keep parallel edits non-overlapping. \
+     Continue useful, non-overlapping work while children run; wait only when their results are needed for your next step. \
+     Child final reports are forwarded automatically. Final responses close the turn. In ordinary sessions, \
+     reports arriving afterward remain queued until a new task or explicit Resume. \
+     Enabled Bots may resume automatically on child reports unless paused or stopped.";
 
 pub(crate) struct Collaboration {
     tools: Vec<Arc<dyn Tool>>,
 }
 impl Collaboration {
-    pub fn new(sender: mpsc::WeakSender<Queued>, bytes: Arc<Semaphore>, session: &Session) -> Self {
-        Self {
-            tools: tools(sender.clone(), bytes.clone(), session),
+    pub fn new(
+        sender: mpsc::WeakSender<Queued>,
+        bytes: Arc<Semaphore>,
+        session: &Session,
+        bot: bool,
+    ) -> Self {
+        let mut tools = tools(sender.clone(), bytes.clone(), session);
+        if bot {
+            tools.push(Arc::new(AgentTool {
+                kind: ToolKind::Reply,
+                sender,
+                bytes,
+            }));
         }
+        Self { tools }
     }
 }
 #[async_trait::async_trait]
@@ -59,6 +79,7 @@ pub(crate) enum ToolKind {
     Wait,
     List,
     Interrupt,
+    Reply,
 }
 impl ToolKind {
     fn name(self) -> &'static str {
@@ -69,6 +90,7 @@ impl ToolKind {
             Self::Wait => "wait_agent",
             Self::List => "list_agents",
             Self::Interrupt => "interrupt_agent",
+            Self::Reply => "bot_reply",
         }
     }
 }
@@ -135,13 +157,28 @@ impl ProfileName {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SpawnArgs {
+    /// Short, non-blank name describing the child's reusable responsibility, not its first task. Need not be unique; use agent_id for subsequent calls.
+    #[schemars(length(min = 1))]
+    name: String,
     message: String,
     profile: Option<ProfileName>,
+    /// Original trusted channel request id. Required when delegating from a Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<MessageId>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
     agent_id: SessionId,
+    message: String,
+    /// Original trusted channel request id for a Bot followup task.
+    #[serde(default)]
+    request_id: Option<MessageId>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReplyArgs {
+    request_id: MessageId,
     message: String,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -172,9 +209,10 @@ impl Tool for AgentTool {
     }
     fn description(&self) -> &str {
         match self.kind {
-        ToolKind::Spawn => "Create a persistent direct child with its first task. Returns immediately. The host forwards the child's final output automatically. Only roots can spawn.",
+        ToolKind::Reply => "Queue a durable reply to an original channel request. Pass its trusted request_id, not a chat address. Returns after persistence, not delivery. Check delivery status in Bots; never repeat a reply because transport is slow. Final assistant text is not sent to channels.",
+        ToolKind::Spawn => "Create a new persistent direct child with a responsibility name and its first task. Returns immediately. The host forwards the child's final output automatically. Only roots can spawn.",
         ToolKind::Send => "Deliver a durable injected message to your parent or direct child. Use for progress, questions and coordination; do not duplicate the automatically forwarded final report. An idle recipient stays idle; a running recipient receives it before its next model request. Messages arriving during a final response wait for the next turn. Does not wait or interrupt.",
-        ToolKind::Followup => "Queue an independent task for a direct child. Starts an idle child; a busy child begins it after its current execution ends. Does not interrupt current work. Do not use merely to collect a result; final reports are forwarded automatically.",
+        ToolKind::Followup => "Queue a new or follow-up task for an existing direct child, preserving its context. Starts an idle child; a busy child begins it after its current execution ends. Does not interrupt current work. Do not use merely to collect a result; final reports are forwarded automatically.",
         ToolKind::Wait => "Wait until incoming input is available, any target is idle, paused or deleted, or the timeout expires. Returns only the reason and target states; report content arrives separately through the inbox before the next model request. Already-ready targets return immediately; after a partial result, wait only for remaining running or queued targets, or omit agent_ids to reselect working children. No targets returns immediately. Waiting never cancels children.",
         ToolKind::List => "Read current state of yourself, your parent and direct children. Does not start or consume work.",
         ToolKind::Interrupt => "Stop a direct child and wait for its active execution to end. Preserves queued input and history; use followup_task to restart deliberately.",
@@ -193,6 +231,7 @@ impl Tool for AgentTool {
             ToolKind::Wait => schema::<crate::waiting::WaitArgs>(),
             ToolKind::List => schema::<Empty>(),
             ToolKind::Interrupt => schema::<Target>(),
+            ToolKind::Reply => schema::<ReplyArgs>(),
         }
     }
     fn preview(&self, input: &Value) -> ash_core::ToolPreview {
@@ -312,18 +351,24 @@ impl Runtime {
                     .await
             }
             ToolKind::List => self.list_agents(&context, value).await,
+            ToolKind::Reply => self.reply_to_channel(&context, value).await,
             ToolKind::Wait | ToolKind::Interrupt => Err(AppError::Conflict.into()),
         };
         let _ = reply.send(result);
     }
     async fn spawn_agent(&mut self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
         let args: SpawnArgs = args(value)?;
+        let name = args.name.trim();
+        if name.is_empty() {
+            return Err(AshError::Config("agent name must not be empty".into()));
+        }
         let input = Input::from(args.message.clone());
         input.validate()?;
         let caller = self.store.session(context.session_id).await?;
         if caller.parent_id.is_some() {
             return Err(AppError::Forbidden.into());
         }
+        let request_id = self.delegation_request(context, args.request_id).await?;
         let id = SessionId::from(uuid::Uuid::from(context.part_id));
         match self.store.session(id).await {
             Ok(_) => {} // A retry does not consume another creation slot.
@@ -339,7 +384,13 @@ impl Runtime {
                 id,
                 caller.project_id,
                 Some(caller.id),
-                args.profile.as_ref().map(|profile| profile.name().into()),
+                name.to_owned(),
+                Some(
+                    args.profile
+                        .as_ref()
+                        .map_or("default", ProfileName::name)
+                        .into(),
+                ),
                 None,
             )
             .await?;
@@ -347,7 +398,13 @@ impl Runtime {
         let spec = serde_json::to_value(&args).map_err(|e| AshError::Config(e.into()))?;
         let (session, input, fresh) = self
             .store
-            .create_agent(session, source(context), spec, (input_id, input))
+            .create_agent_for_request(
+                session,
+                source(context),
+                spec,
+                (input_id, input),
+                request_id,
+            )
             .await?;
         self.publish_agent_input(&session, input, fresh).await?;
         DeliveryReceipt {
@@ -373,18 +430,37 @@ impl Runtime {
         if self.is_stopping(&session) {
             return Err(AppError::Busy.into());
         }
+        let request_id = if mode == InputMode::Followup {
+            self.delegation_request(context, args.request_id).await?
+        } else {
+            if args.request_id.is_some() {
+                return Err(AppError::Conflict.into());
+            }
+            None
+        };
         let id = MessageId::from(uuid::Uuid::from(context.part_id));
-        let (input, fresh) = self
-            .store
-            .send_mode(
-                session.selected_branch_id,
-                id,
-                input,
-                Some(source(context)),
-                None,
-                mode,
-            )
-            .await?;
+        let (input, fresh) = if let Some(request_id) = request_id {
+            self.store
+                .send_bot_task(
+                    session.selected_branch_id,
+                    id,
+                    input,
+                    source(context),
+                    request_id,
+                )
+                .await?
+        } else {
+            self.store
+                .send_mode(
+                    session.selected_branch_id,
+                    id,
+                    input,
+                    Some(source(context)),
+                    None,
+                    mode,
+                )
+                .await?
+        };
         self.publish_agent_input(&session, input, fresh).await?;
         DeliveryReceipt {
             agent_id: session.id,
@@ -400,7 +476,15 @@ impl Runtime {
     ) -> Result<()> {
         if fresh {
             if input.input_mode() == Some(InputMode::Followup) {
-                self.scheduler.enable(session.id);
+                let report = matches!(
+                    input.origin(),
+                    Some(ash_core::InputOrigin::AgentFinished { .. })
+                );
+                if report {
+                    self.wake_bot(session).await?;
+                } else {
+                    self.scheduler.enable(session.id);
+                }
             }
             self.publish(
                 crate::Change::MessageBaseline {
@@ -412,6 +496,43 @@ impl Runtime {
             self.publish_session(session.id).await?;
         }
         Ok(())
+    }
+    async fn delegation_request(
+        &self,
+        context: &ToolContext,
+        request: Option<MessageId>,
+    ) -> Result<Option<MessageId>> {
+        if self.store.bot_enabled(context.session_id).await?.is_some() {
+            let id = request.ok_or_else(|| {
+                AshError::Config("Bot delegation requires the original request_id".into())
+            })?;
+            if self.store.channel_input_owner(id).await? != context.session_id {
+                return Err(AppError::Forbidden.into());
+            }
+            Ok(Some(id))
+        } else if request.is_some() {
+            Err(AppError::Forbidden.into())
+        } else {
+            Ok(None)
+        }
+    }
+    async fn reply_to_channel(&self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
+        let args: ReplyArgs = args(value)?;
+        if self.store.bot_enabled(context.session_id).await? != Some(true) {
+            return Err(AppError::Forbidden.into());
+        }
+        let delivery = self
+            .store
+            .enqueue_reply(
+                context.session_id,
+                context.part_id.to_string(),
+                args.request_id,
+                args.message,
+            )
+            .await?;
+        Ok(serde_json::to_string(&delivery)
+            .map_err(|e| AshError::Config(e.into()))?
+            .into())
     }
     async fn list_agents(&self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
         let _: Empty = args(value)?;
@@ -479,16 +600,40 @@ mod tests {
     #[test]
     fn collaboration_arguments_reject_old_modes_empty_profiles_and_missing_tasks() {
         assert!(args::<SpawnArgs>(json!({})).is_err());
-        assert!(args::<SpawnArgs>(json!({"message":"task","profile":""})).is_err());
-        assert!(args::<SpawnArgs>(json!({"message":"task","reply_mode":"sync"})).is_err());
-        let valid: SpawnArgs = args(json!({"message":"task"})).unwrap();
+        assert!(args::<SpawnArgs>(json!({"name":"reviewer"})).is_err());
+        assert!(args::<SpawnArgs>(json!({"message":"task"})).is_err());
+        assert!(
+            args::<SpawnArgs>(json!({"name":"reviewer","message":"task","profile":""})).is_err()
+        );
+        assert!(
+            args::<SpawnArgs>(json!({"name":"reviewer","message":"task","reply_mode":"sync"}))
+                .is_err()
+        );
+        let valid: SpawnArgs = args(json!({"name":"reviewer","message":"task"})).unwrap();
+        assert_eq!(valid.name, "reviewer");
         assert!(valid.profile.is_none());
         for name in ["default", "explore", "review"] {
-            assert!(args::<SpawnArgs>(json!({"message":"task","profile":name})).is_ok());
+            assert!(
+                args::<SpawnArgs>(json!({"name":"reviewer","message":"task","profile":name}))
+                    .is_ok()
+            );
         }
         assert!(
             args::<SendArgs>(json!({"session_id":SessionId::new(), "message":"task"})).is_err()
         );
+    }
+
+    #[test]
+    fn spawn_schema_requires_a_responsibility_name_and_first_task() {
+        let schema = schema::<SpawnArgs>();
+        assert_eq!(schema["required"], json!(["name", "message"]));
+        insta::assert_json_snapshot!(schema["properties"]["name"], @r#"
+        {
+          "description": "Short, non-blank name describing the child's reusable responsibility, not its first task. Need not be unique; use agent_id for subsequent calls.",
+          "minLength": 1,
+          "type": "string"
+        }
+        "#);
     }
 
     #[test]

@@ -10,16 +10,18 @@ import { SelectField } from './select-field';
 import styles from './composer.module.css';
 import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from 'solid-js';
-import { conversation, facts, header, interactionLocked, projectName, queue } from '../store';
+import { facts, header, interactionLocked, projectName, queue } from '../store';
 import { usePane } from '../session-context';
 import { projectOf, sessionIdOf, sessionOf, targetReady, viewOf, viewReady } from '../pane-target';
 import { readingFor } from '../pane-state';
 import { inputOf, inputText } from '../state';
 import { mutateSession } from '../controller';
 import { Icon, Spinner } from './icon';
+import { ComposerAttachments } from './composer-attachments';
 import { bindPrimaryInput, setNotice } from '../overlays';
 import { SidebarToggle } from './sidebar-toggle';
 import { ScrollArea } from './scroll-area';
+import { createListMotion } from '../list-motion';
 
 function paneOrigin(pane: ReturnType<typeof usePane>) {
   const view = viewOf(pane.target());
@@ -70,6 +72,7 @@ export function ConversationHeader(props: { shell?: boolean }) {
       <Show when={state().branches.length > 1}>
         <SelectField
           class={styles.branchSelect}
+          variant="outlined"
           label="会话分支"
           value={state().selected ?? ''}
           disabled={state().busy}
@@ -79,7 +82,7 @@ export function ConversationHeader(props: { shell?: boolean }) {
           }))}
           onChange={(value) => {
             const origin = state().origin;
-            if (origin) actions.branch('select', value, origin);
+            if (origin) void actions.branch('select', value, origin);
           }}
         />
       </Show>
@@ -91,10 +94,25 @@ export function ConversationHeader(props: { shell?: boolean }) {
 }
 function PendingInputs() {
   const pane = usePane();
+  let list: HTMLOListElement | undefined;
+  const motion = createListMotion(
+    () => list,
+    (node) => node.dataset.pendingEntry!,
+  );
+  onCleanup(() => motion.dispose());
   const entries = createMemo(() => {
     queue.version();
-    const session = sessionIdOf(pane.target());
-    return session ? facts.queued(session).map((m) => m.id) : [];
+    const target = pane.target();
+    const session = sessionIdOf(target);
+    const ids = session ? facts.queued(session).map((m) => m.id) : [];
+    const observation = session ? subscriptions.identity(session) : undefined;
+    // Observations, branch switches and queue pages install a baseline, not new live inputs.
+    const scope =
+      observation && session
+        ? `${session}/${observation}/${sessionOf(target)?.selected_branch_id}/${facts.queueNext.get(session)}`
+        : undefined;
+    motion.beforeUpdate(scope, ids);
+    return ids;
   });
   const [loading, setLoading] = createSignal(false);
   const next = () => {
@@ -116,6 +134,9 @@ function PendingInputs() {
     }
   };
   const [expanded, setExpanded] = createSignal(true);
+  createEffect(() => {
+    if (!expanded()) motion.cancel();
+  });
   return (
     <Show when={entries().length}>
       <section class="pending-inputs" aria-label="待执行消息">
@@ -131,7 +152,13 @@ function PendingInputs() {
           </Collapsible.Trigger>
           <Collapsible.Content class="pending-list-container" hidden={!expanded()}>
             <ScrollArea class="pending-list" aria-label="待执行消息列表">
-              <ol class="pending-list-items">
+              <ol
+                ref={(node) => {
+                  list = node;
+                  onCleanup(motion.bind(node));
+                }}
+                class="pending-list-items"
+              >
                 <For each={entries()}>
                   {(id, index) => {
                     const [cancelling, setCancelling] = createSignal(false);
@@ -216,7 +243,11 @@ function PendingInputs() {
                           {index() + 1}
                         </span>
                         <span class="pending-mode">
-                          <InputLead origin={message()?.origin ?? null} mode={message()?.mode ?? null} />
+                          <InputLead
+                            origin={message()?.origin ?? null}
+                            mode={message()?.mode ?? null}
+                            inline
+                          />
                         </span>
                         <div class="pending-text" title={text()}>
                           {text()}
@@ -236,9 +267,11 @@ function PendingInputs() {
                           class="icon-button"
                           aria-label="取消待执行消息"
                           tooltip={
-                            facts.messages.get(id)?.origin?.kind !== 'user'
-                              ? 'Agent 投递不能在这里取消'
-                              : '取消待执行消息'
+                            message()?.origin?.kind === 'channel'
+                              ? '频道输入不能在这里取消'
+                              : message()?.origin?.kind !== 'user'
+                                ? 'Agent 投递不能在这里取消'
+                                : '取消待执行消息'
                           }
                           disabled={disabled()}
                           onClick={cancel}
@@ -268,7 +301,11 @@ function readFile(file: File, mode: 'data' | 'text') {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
-      const result = String(reader.result);
+      const result = reader.result;
+      if (typeof result !== 'string') {
+        reject(new Error(`无法读取“${file.name}”。`));
+        return;
+      }
       resolve(mode === 'data' ? result.split(',')[1] : result);
     };
     reader.onerror = () => reject(new Error(`无法读取“${file.name}”。`));
@@ -287,7 +324,7 @@ function FilePickerControls() {
           // Kobalte processes the change after this handler; release its File cache afterwards.
           queueMicrotask(() => {
             input.value = '';
-            for (const file of [...(context?.acceptedFiles ?? [])]) context?.removeFile(file);
+            for (const file of Array.from(context?.acceptedFiles ?? [])) context?.removeFile(file);
           });
         }}
       />
@@ -447,7 +484,7 @@ export function Composer() {
             event.preventDefault();
             return;
           }
-          actions.submit(event, current);
+          void actions.submit(event, current);
         }}
         class="composer"
         classList={{ hidden: !state().visible }}
@@ -484,41 +521,20 @@ export function Composer() {
           />
           <TextField.Description class="sr-only">Enter 发送，Shift + Enter 换行。</TextField.Description>
         </TextField>
-        <Show when={composer()?.attachments.length}>
-          <div class="composer-attachments">
-            <For each={composer()?.attachments}>
-              {(attachment) => (
-                <div class={attachment.kind === 'image' ? 'composer-image' : 'composer-file'}>
-                  {attachment.kind === 'image' ? (
-                    <img src={`data:${attachment.media_type};base64,${attachment.data}`} alt="待发送图片" />
-                  ) : (
-                    <>
-                      <Icon name="file" />
-                      <span title={attachment.name}>{attachment.name}</span>
-                    </>
-                  )}
-                  <IconButton
-                    type="button"
-                    class="icon-button"
-                    aria-label={attachment.kind === 'image' ? '移除图片' : `移除 ${attachment.name}`}
-                    disabled={state().uncertain || state().sending}
-                    onClick={() => {
-                      const view = viewOf(pane.target());
-                      if (!view) return;
-                      view.setComposer(
-                        'attachments',
-                        view.composer.attachments.filter((item) => item !== attachment),
-                      );
-                      actions.draftChanged(view);
-                    }}
-                  >
-                    <Icon name="close" />
-                  </IconButton>
-                </div>
-              )}
-            </For>
-          </div>
-        </Show>
+        <ComposerAttachments
+          scope={viewOf(pane.target())}
+          items={composer()?.attachments ?? []}
+          disabled={state().uncertain || state().sending}
+          onRemove={(attachment) => {
+            const view = viewOf(pane.target());
+            if (!view) return;
+            view.setComposer(
+              'attachments',
+              view.composer.attachments.filter((item) => item !== attachment),
+            );
+            actions.draftChanged(view);
+          }}
+        />
         <div class="composer-footer">
           <div class="composer-controls">
             <FileField
@@ -541,7 +557,7 @@ export function Composer() {
                 disabled={!state().writable || state().working}
                 onClick={() => {
                   const current = origin();
-                  if (current) actions.sessionAction('cancel', current);
+                  if (current) void actions.sessionAction('cancel', current);
                 }}
               >
                 <Icon name="stop" />
@@ -553,7 +569,7 @@ export function Composer() {
                 if (state().stop) {
                   event.preventDefault();
                   const current = origin();
-                  if (current) actions.sessionAction('cancel', current);
+                  if (current) void actions.sessionAction('cancel', current);
                 }
               }}
               class="send-button"

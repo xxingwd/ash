@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import { commitGraph, graphWidth, laneX } from './git-graph';
 import type { GitCommit } from './workspace-api';
 

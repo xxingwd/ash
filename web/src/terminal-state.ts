@@ -1,12 +1,21 @@
 import { batch, createSignal } from 'solid-js';
-import { focusPrimaryInput } from './overlays';
+import { v4 as newId } from 'uuid';
+import { focusPrimaryInput, setNotice } from './overlays';
+import { rpc } from './rpc';
+import { readPreference, writePreference } from './preferences';
 
-export type TerminalTab = { id: string; title: string };
+import type { Terminal } from './protocol';
+export type TerminalTab = Terminal;
 export const [terminalTabs, setTerminalTabs] = createSignal<TerminalTab[]>([]);
 export const [activeTerminal, setActiveTerminal] = createSignal('');
 export const [terminalOpen, setTerminalOpen] = createSignal(false);
 export const [terminalFocus, setTerminalFocus] = createSignal(0);
-let nextId = 0;
+export const [terminalProject, setTerminalProject] = createSignal<string | undefined>();
+const pendingCreation = new Map<string, string>();
+let generation = 0;
+let request = 0;
+export const [terminalCreating, setTerminalCreating] = createSignal(false);
+const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
 function savedHeight() {
   try {
     return Number(localStorage.getItem('ash:terminal-height')) || 280;
@@ -25,57 +34,129 @@ export function saveTerminalHeight() {
     /* Storage may be disabled. */
   }
 }
-export function newTerminal() {
-  const number = ++nextId,
-    tab = { id: `terminal:${number}`, title: `终端 ${number}` };
-  setTerminalTabs((tabs) => [...tabs, tab]);
-  setActiveTerminal(tab.id);
-  setTerminalOpen(true);
-  focusTerminal();
+function saveSelection() {
+  const project = terminalProject();
+  if (project) {
+    writePreference(`ash:terminal:${project}:selected`, activeTerminal());
+    writePreference(`ash:terminal:${project}:open`, String(terminalOpen()));
+  }
+}
+export function bindTerminalProject(project: string | undefined) {
+  if (project === terminalProject()) return;
+  generation++;
+  request++;
+  const selected = project ? readPreference(`ash:terminal:${project}:selected`) : null;
+  const open = project ? readPreference(`ash:terminal:${project}:open`) === 'true' : false;
+  batch(() => {
+    setTerminalProject(project);
+    setTerminalTabs([]);
+    setActiveTerminal(selected ?? '');
+    setTerminalOpen(open);
+    setTerminalFocus(0);
+  });
+  if (project && open && rpc.connected) void refreshTerminals().catch(report);
+}
+export async function refreshTerminals() {
+  const project = terminalProject();
+  if (!project) return;
+  const owner = generation;
+  const version = ++request;
+  const terminals = await rpc.call<TerminalTab[]>('terminal/list', { project_id: project });
+  if (owner !== generation || version !== request) return;
+  const previous = new Map(terminalTabs().map((tab) => [tab.id, tab]));
+  batch(() => {
+    setTerminalTabs(
+      terminals.map((tab) => {
+        const old = previous.get(tab.id);
+        return old?.title === tab.title ? old : tab;
+      }),
+    );
+    if (!terminals.some((tab) => tab.id === activeTerminal())) setActiveTerminal(terminals[0]?.id ?? '');
+    if (!terminals.length) setTerminalOpen(false);
+  });
+  if (terminals.some((tab) => tab.id === pendingCreation.get(project))) pendingCreation.delete(project);
+  saveSelection();
+}
+export async function newTerminal() {
+  const project = terminalProject();
+  if (!project || terminalCreating()) return;
+  setTerminalCreating(true);
+  const owner = generation;
+  const id = pendingCreation.get(project) ?? newId();
+  pendingCreation.set(project, id);
+  try {
+    await rpc.call<TerminalTab>('terminal/create', { project_id: project, terminal_id: id });
+    pendingCreation.delete(project);
+    if (owner !== generation) return;
+    await refreshTerminals();
+    if (owner !== generation) return;
+    setActiveTerminal(id);
+    setTerminalOpen(true);
+    saveSelection();
+    focusTerminal();
+  } catch (error) {
+    report(error);
+  } finally {
+    setTerminalCreating(false);
+  }
 }
 export function focusTerminal() {
   setTerminalFocus((value) => value + 1);
 }
 export function selectTerminal(id: string) {
   setActiveTerminal(id);
+  saveSelection();
   focusTerminal();
 }
 export function hideTerminal() {
   setTerminalOpen(false);
+  saveSelection();
   focusPrimaryInput({ preventScroll: true });
 }
-export function toggleTerminal() {
+export async function toggleTerminal() {
   if (terminalOpen()) hideTerminal();
   else {
-    if (!terminalTabs().length) newTerminal();
-    else {
-      setTerminalOpen(true);
-      focusTerminal();
+    const owner = generation;
+    try {
+      await refreshTerminals();
+      if (owner !== generation) return;
+      if (!terminalTabs().length) await newTerminal();
+      else {
+        setTerminalOpen(true);
+        saveSelection();
+        focusTerminal();
+      }
+    } catch (error) {
+      report(error);
     }
   }
 }
-export function closeTerminal(id: string) {
-  const tabs = terminalTabs(),
-    index = tabs.findIndex((tab) => tab.id === id);
-  if (index < 0) return;
+export async function closeTerminal(id: string) {
+  const project = terminalProject();
+  if (!project) return;
+  const owner = generation;
   const restoreFocus = !!document.activeElement?.closest('.terminal-dock');
-  const remaining = tabs.filter((tab) => tab.id !== id);
-  batch(() => {
-    if (activeTerminal() === id && !restoreFocus) setTerminalFocus(0);
-    setTerminalTabs(remaining);
-    if (activeTerminal() === id) {
-      setActiveTerminal(tabs[index + 1]?.id ?? tabs[index - 1]?.id ?? '');
-      if (restoreFocus) focusTerminal();
-    }
-    if (!remaining.length) {
-      if (restoreFocus) hideTerminal();
-      else setTerminalOpen(false);
-    }
-  });
+  try {
+    await rpc.call('terminal/stop', { project_id: project, terminal_id: id });
+    if (owner !== generation) return;
+    await refreshTerminals();
+    if (owner !== generation || !restoreFocus) return;
+    if (terminalTabs().length) focusTerminal();
+    else focusPrimaryInput({ preventScroll: true });
+  } catch (error) {
+    report(error);
+  }
 }
-export function resetTerminals() {
-  setTerminalTabs([]);
-  setActiveTerminal('');
-  setTerminalOpen(false);
-  nextId = 0;
+export function terminalExited() {
+  const restoreFocus = !!document.activeElement?.closest('.terminal-dock');
+  void refreshTerminals()
+    .then(() => {
+      if (!restoreFocus) return;
+      if (terminalTabs().length) focusTerminal();
+      else focusPrimaryInput({ preventScroll: true });
+    })
+    .catch(report);
+}
+export function restoreTerminals() {
+  if (terminalOpen() || terminalTabs().length) void refreshTerminals().catch(report);
 }

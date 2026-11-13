@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import type { Message, Part } from './protocol';
 import type { ToolCall } from './tool-display';
 import {
@@ -10,6 +10,7 @@ import {
   toolOutputText,
   toolOf,
 } from './tool-display';
+import { visiblePart } from './message-parts';
 const read = (id: string, path = `${id}.rs`): ToolCall => ({
   id,
   partId: id,
@@ -22,7 +23,14 @@ const read = (id: string, path = `${id}.rs`): ToolCall => ({
   },
   summary: { success: true },
 });
-const item = (call: ToolCall): Part => ({
+const running = (id: string, path = `${id}.rs`): ToolCall => ({
+  ...read(id, path),
+  summary: undefined,
+});
+const item = (
+  call: ToolCall,
+  progress: 'preparing' | 'running' | 'finished' = call.summary ? 'finished' : 'running',
+): Part => ({
   id: call.id,
   position: 0,
   durability: 'confirmed',
@@ -30,7 +38,10 @@ const item = (call: ToolCall): Part => ({
     kind: 'tool',
     call_id: call.id,
     name: call.name,
-    progress: { kind: 'finished', preview: call.preview!, result: call.summary! },
+    progress:
+      progress === 'finished'
+        ? { kind: 'finished', preview: call.preview, result: call.summary! }
+        : { kind: progress, preview: call.preview },
   },
 });
 const message = (id: string, parts: Part[]): Message => ({
@@ -111,6 +122,33 @@ describe('tool display names', () => {
 });
 
 describe('read aggregation', () => {
+  it('starts an adjacent read group while members are still running', () => {
+    const a = running('a'),
+      b = read('b'),
+      c = running('c');
+    const groups = readGroups([message('1', [item(a), item(b), item(c)])]);
+    expect(groups.get('a')).toEqual([a, b, c]);
+    expect(groups.get('b')).toEqual([]);
+    expect(groups.get('c')).toEqual([]);
+    expect(groups.get('a')?.map((call) => !!call.summary)).toEqual([false, true, false]);
+    expect(visiblePart(item(a), groups)).toBe(true);
+    expect(visiblePart(item(b), groups)).toBe(false);
+  });
+  it('joins a preparing read only after it starts running', () => {
+    const a = read('a'),
+      b = running('b'),
+      started = item(b);
+    const preparing: Part = {
+      ...started,
+      body: {
+        ...started.body,
+        progress: { kind: 'preparing', preview: b.preview },
+      } as Extract<Part['body'], { kind: 'tool' }>,
+    };
+    expect(readGroups([message('1', [item(a), preparing])]).get('a')).toEqual([a]);
+    expect(readGroups([message('1', [item(a), preparing])]).has('b')).toBe(false);
+    expect(readGroups([message('1', [item(a), item(b)])]).get('a')).toEqual([a, b]);
+  });
   it('does not merge tools across an unloaded range and joins adjacent pages after loading', () => {
     const a = read('a'),
       b = read('b'),

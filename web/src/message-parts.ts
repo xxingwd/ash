@@ -1,6 +1,18 @@
 import type { InputOrigin, Message, Part } from './protocol';
 import type { readGroups } from './tool-display';
 
+export function isUserInputOrigin(origin: InputOrigin | null | undefined) {
+  return origin?.kind === 'user' || origin?.kind === 'channel';
+}
+
+export function canRegenerateInputOrigin(origin: InputOrigin | null | undefined) {
+  return origin?.kind === 'user';
+}
+
+export function channelOrigin(origin: InputOrigin | null | undefined) {
+  return origin?.kind === 'channel' ? origin : null;
+}
+
 export function sourceSessionId(origin: InputOrigin | null) {
   switch (origin?.kind) {
     case 'agent':
@@ -67,18 +79,22 @@ export function partIsActive(part: Part | undefined, lastId: string | undefined,
   }
 }
 
-/** Inactive steps fold together; live work and the final answer stay outside. */
+/** Fold only the completed prefix. A group containing live work retains its first Step. */
 export function partitionParts(
   parts: readonly Part[],
   outsideIds: readonly string[],
   reads?: ReturnType<typeof readGroups>,
+  receiptIds: readonly string[] = [],
 ) {
   const process: string[] = [];
   const outside: string[] = [];
-  const visible = new Set(outsideIds);
+  const mandatory = new Set(outsideIds.filter((id) => !receiptIds.includes(id)));
+  let retained = false;
   for (const part of parts) {
     if (!visiblePart(part, reads)) continue;
-    (visible.has(part.id) ? outside : process).push(part.id);
+    const group = reads?.get(part.id);
+    retained ||= mandatory.has(part.id) || !!group?.some((call) => mandatory.has(call.partId));
+    (retained ? outside : process).push(part.id);
   }
   return { process, outside };
 }

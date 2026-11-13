@@ -8,19 +8,38 @@ Agent 只在执行 Message 时运行，空闲会话仍可持久接收输入。Me
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| spawn_agent | message、profile?（default/explore/review） | 根创建直属子，必带首任务；使用当前全局默认模型，事务返回 agent_id/message_id |
+| spawn_agent | name、message、profile?（default/explore/review）、request_id? | 根创建直属子，必带名称和首任务；省略 Profile 固定使用 default，不继承协调 Profile；事务返回 agent_id/message_id |
 | send_message | agent_id、message | 向父或直属子投递 Inject 输入；入队即返回 |
-| followup_task | agent_id、message | 根向直属子投递 Followup 输入；可继续使用已有子 Agent |
+| followup_task | agent_id、message、request_id? | 根向直属子投递 Followup 输入；可继续使用已有子 Agent |
 | wait_agent | agent_ids?、timeout? | 等待输入或任一目标就绪；返回原因和状态，不消费正文 |
 | list_agents | 空对象 | 查询自己、父和直属子；不启用调度 |
 | interrupt_agent | agent_id | 根停止直属子并等待收尾，保留会话、历史和排队输入 |
+| bot_reply | request_id、message | 仅已注册 Bot 根可用；宿主解析已认领的原始通道请求，持久保存回复意图，不猜测目标 |
 
-根拥有六个工具；子仅拥有 send_message、wait_agent、list_agents。工具根据可信 ToolContext
+普通根可用六个工具；子仅可用 send_message、wait_agent、list_agents。新 Profile 的工具选择
+仍可从角色上限中收窄，不能扩权。Bot 默认不选 wait；完成报告自动授权另起协调轮次。
+工具根据可信 ToolContext
 构造来源，每次调用验证当前执行与关系。历史来源、Copy 和 Agent 概览不赋予控制权。
 根不能向无关会话发送，子不能继续创建子树。所有 Agent 共用工作目录，不提供文件归属或隔离。
 
+spawn_agent 的 name 必填且非空，简短稳定地表达可复用职责（如“协作模块开发”），写入现有
+Session.name，不要求唯一；profile 约束能力，message 描述首任务。后续寻址仍使用 agent_id，
+名称不替代身份，也不新增 purpose 或数据库字段。
+
 spawn 的会话和首输入身份、send/followup 的输入身份由当前工具 PartId 稳定导出；同一调用重试
 返回同一事实，改变参数会冲突。不同工具调用创建不同输入，不接受模型指定来源或通知返回地址。
+
+## 委派策略
+
+协作提示词要求按实际收益选择委派，而不是因为工具可用就创建子 Agent。考虑任务交接、重复探索和
+结果整合的成本；普通执行 Profile 将简单、紧耦合和阻塞眼前下一步的工作留在本地。Bot 等纯协调
+Profile 仍委派项目工作，但按完整任务组织，不机械地为调查、实现、验证各建一个子 Agent。
+
+相关工作与已有子的职责、上下文及 Profile 匹配时，优先 followup_task 复用；职责不同或需要独立
+视角时再创建新子。名称描述职责，不照抄单次任务或按阶段命名。委派时提供清晰边界与必要上下文，
+不重复执行已委派的工作，并行修改避免文件交叠。
+父继续处理不交叠的工作，仅在下一步需要报告时等待；Bot 保持不等待、由报告触发后续协调的策略。
+这些是模型的决策指引，不改变工具权限、调度或数量限制。
 
 ## 输入与调度
 
@@ -30,7 +49,11 @@ spawn 的会话和首输入身份、send/followup 的输入身份由当前工具
 | Steer | 授予调度资格，作为下一次执行的首输入 | 下一次正常模型请求前接收 |
 | Inject | 持久保留，等待可启动的输入或显式 Resume | 下一次正常模型请求前接收 |
 
-用户、CLI 输入、spawn 首任务和 followup_task 默认为 Followup；send_message 与执行完成通知为 Inject。
+用户、CLI 输入、spawn 首任务和 followup_task 默认为 Followup；send_message 与普通会话执行完成通知为 Inject。
+已注册 Bot 根的终态报告作为 Followup 持久入队，但仅在 Bot 启用且没有 Stop/失败/重启暂停时
+授予调度资格。进度消息保持 Inject；Closing 不重新打开。Bot 委派必带原始 request_id，
+关联与子任务输入同事务保存，报告按执行实际认领/消费的任务恢复请求引用，复用子 Agent 不覆盖路由。
+详见 [Bots](docs/bots.md)。
 来源 InputOrigin 和投递 InputMode 分开建模。运行中只能接收 Steer 和 Inject，Inject 不启动其他任务。
 用户可将已排队的 Followup 提升为 Steer，提升绑定当前执行；执行结束或恢复时未消费的提升回退
 为 Followup。原始提交模式不可变，同身份重试仍按原始请求比较。显式 Resume 一次性允许只含
@@ -104,8 +127,8 @@ Copy 生成独立根，复制完整持久事实并重映射本地 Message/Part/B
 
 ## 调用示例
 
-根可并行调用 `spawn_agent({"message":"检查输入确认链路","profile":"review"})` 与
-`spawn_agent({"message":"检查模型适配器","profile":"explore"})`；每次返回
+根可并行调用 `spawn_agent({"name":"输入链路审查","message":"检查输入确认链路","profile":"review"})` 与
+`spawn_agent({"name":"模型协议探索","message":"检查模型适配器","profile":"explore"})`；每次返回
 `{"agent_id":"<SessionId>","message_id":"<MessageId>"}`，仅表示创建及投递成功。
 随后调用 `wait_agent({"agent_ids":["<A>","<B>"],"timeout":30})`。
 若返回 `{"reason":"input_available","agents":[{"agent_id":"<A>","state":"idle"},

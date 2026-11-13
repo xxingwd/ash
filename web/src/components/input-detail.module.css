@@ -1,0 +1,21 @@
+.tag {
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+}
+.inline {
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  vertical-align: baseline;
+}
+.channel,
+.source {
+  color: var(--accent);
+}
+.source {
+  text-decoration: none;
+}
+.source:is(:hover, :focus-visible) {
+  text-decoration: underline;
+}

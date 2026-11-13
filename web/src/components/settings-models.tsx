@@ -13,7 +13,7 @@ import { actions } from '../actions';
 import {
   loadProviders,
   protocols,
-  readModelOptions,
+  serializeProviders,
   useSettingsRequest,
   type ModelDefinition,
   type Protocol,
@@ -21,6 +21,7 @@ import {
 } from '../settings-api';
 import { Icon, Spinner } from './icon';
 import { SelectField } from './select-field';
+import styles from './settings-models.module.css';
 
 const protocolOptions = protocols.map((protocol) => ({ value: protocol.id, label: protocol.label }));
 
@@ -62,6 +63,7 @@ export function ModelsSettings() {
   const request = useSettingsRequest();
   const [providers, setProviders] = createSignal<ProviderDraft[]>([]);
   const [loaded, setLoaded] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
   const keys = createMemo(() => providers().map((p) => p.key));
   async function load() {
     const result = await request.run(loadProviders);
@@ -84,44 +86,16 @@ export function ModelsSettings() {
   }
   async function save(event: SubmitEvent) {
     event.preventDefault();
+    setSaving(true);
     const result = await request.run(async (signal) => {
-      const entries = providers().map((p) => {
-        const id = p.id.trim();
-        if (!id || id.includes('/')) throw new Error('供应商名称不能为空，且不能包含 /。');
-        const models = p.models.map((m) => {
-          if (!m.id.trim()) throw new Error(`${id} 的模型 ID 不能为空。`);
-          if (m.context_window !== null && (!Number.isSafeInteger(m.context_window) || m.context_window < 1))
-            throw new Error(`${id}/${m.id.trim()} 的上下文窗口必须是正整数。`);
-          return [
-            m.id.trim(),
-            {
-              protocol: m.protocol,
-              endpoint: m.endpoint?.trim() || null,
-              name: m.name?.trim() || null,
-              context_window: m.context_window,
-              options: m.optionsText === undefined ? m.options : readModelOptions(m.optionsText),
-            },
-          ] as const;
-        });
-        if (new Set(models.map(([id]) => id)).size !== models.length)
-          throw new Error(`${id} 的模型 ID 不能重复。`);
-        return [
-          id,
-          {
-            base_url: p.base_url?.trim() || null,
-            api_key: p.api_key?.trim() || null,
-            models: Object.fromEntries(models),
-          },
-        ] as const;
-      });
-      if (new Set(entries.map(([id]) => id)).size !== entries.length) throw new Error('供应商名称不能重复。');
       await api('/api/settings/models', {
         method: 'PUT',
         signal,
-        body: { providers: Object.fromEntries(entries) },
+        body: { providers: serializeProviders(providers()) },
       });
       return loadProviders(signal);
     });
+    setSaving(false);
     if (result) {
       setProviders((values) =>
         values.map((p) => ({
@@ -159,47 +133,52 @@ export function ModelsSettings() {
       >
         <form onSubmit={save} aria-busy={request.busy()} noValidate>
           <fieldset disabled={request.busy()}>
-            <For each={keys()} fallback={<p class="settings-empty">还没有供应商，从下方添加连接和模型。</p>}>
-              {(key) => (
-                <ProviderEditor
-                  provider={providers().find((p) => p.key === key)!}
-                  onChange={(change) => update(key, change)}
-                  onRemove={() => setProviders((values) => values.filter((p) => p.key !== key))}
-                  request={request}
-                />
-              )}
-            </For>
-            <Button
-              class="settings-add-row"
-              type="button"
-              onClick={() =>
-                setProviders((values) => [
-                  ...values,
-                  {
-                    key: newId(),
-                    id: '',
-                    fresh: true,
-                    base_url: '',
-                    api_key: '',
-                    has_api_key: false,
-                    models: [],
-                  },
-                ])
-              }
-            >
-              <Icon name="plus" />
-              添加供应商
-            </Button>
+            <div class="settings-list">
+              <For
+                each={keys()}
+                fallback={<p class="settings-empty">还没有供应商，从下方添加连接和模型。</p>}
+              >
+                {(key) => (
+                  <ProviderEditor
+                    provider={providers().find((p) => p.key === key)!}
+                    onChange={(change) => update(key, change)}
+                    onRemove={() => setProviders((values) => values.filter((p) => p.key !== key))}
+                    request={request}
+                  />
+                )}
+              </For>
+              <Button
+                class="settings-add-row"
+                type="button"
+                onClick={() =>
+                  setProviders((values) => [
+                    ...values,
+                    {
+                      key: newId(),
+                      id: '',
+                      fresh: true,
+                      base_url: '',
+                      api_key: '',
+                      has_api_key: false,
+                      models: [],
+                    },
+                  ])
+                }
+              >
+                <Icon name="plus" />
+                添加供应商
+              </Button>
+            </div>
           </fieldset>
           <div class="settings-save">
             <div class="settings-feedback">
               <SettingsFeedback {...request} />
             </div>
             <Button class="primary-button" type="submit" disabled={request.busy()}>
-              <Show when={request.busy()}>
+              <Show when={saving()}>
                 <Spinner />
               </Show>
-              {request.busy() ? '正在保存…' : '保存模型配置'}
+              {saving() ? '正在保存…' : '保存模型配置'}
             </Button>
           </div>
         </form>
@@ -262,16 +241,6 @@ function ProviderEditor(props: {
         </Collapsible.Trigger>
         <IconButton
           portalMount={() => document.getElementById('settings-dialog') ?? undefined}
-          class="icon-button"
-          type="button"
-          aria-label="拉取模型"
-          tooltip="拉取模型"
-          onClick={discover}
-        >
-          <Icon name="refresh" />
-        </IconButton>
-        <IconButton
-          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
           class="icon-button danger-text"
           type="button"
           aria-label="移除供应商"
@@ -281,30 +250,36 @@ function ProviderEditor(props: {
           <Icon name="trash" />
         </IconButton>
       </div>
-      <Collapsible.Content class="provider-content" hidden={!expanded()}>
-        <div class={`provider-fields${props.provider.fresh ? ' fresh' : ''}`}>
+      <Collapsible.Content class={styles.providerContent} hidden={!expanded()}>
+        <div class="settings-field-grid">
           <Show when={props.provider.fresh}>
-            <FormField
-              label="供应商名称"
-              value={props.provider.id}
-              disabled={props.request.busy()}
-              onChange={(value) => props.onChange({ id: value })}
-            >
-              <TextField.Input placeholder="例如 openai" />
-            </FormField>
+            <div class={styles.providerName}>
+              <FormField
+                label="供应商名称"
+                value={props.provider.id}
+                disabled={props.request.busy()}
+                onChange={(value) => props.onChange({ id: value })}
+              >
+                <TextField.Input placeholder="例如 openai" />
+              </FormField>
+            </div>
           </Show>
           <FormField
             label="API 地址"
             accessibleLabel="供应商 API 地址"
+            description="留空使用官方地址。"
             value={props.provider.base_url ?? ''}
             disabled={props.request.busy()}
             onChange={(value) => props.onChange({ base_url: value })}
           >
-            <TextField.Input placeholder="留空使用官方地址" />
+            <TextField.Input placeholder="https://api.example.com/v1" />
           </FormField>
           <FormField
             label="API 密钥"
             accessibleLabel="供应商 API 密钥"
+            description={
+              props.provider.has_api_key ? '已配置密钥，留空保留原密钥。' : '支持 {env:变量名} 引用环境变量。'
+            }
             value={props.provider.api_key ?? ''}
             disabled={props.request.busy()}
             onChange={(value) => props.onChange({ api_key: value })}
@@ -312,12 +287,37 @@ function ProviderEditor(props: {
             <TextField.Input
               type="password"
               autocomplete="new-password"
-              placeholder={props.provider.has_api_key ? '已配置，留空保留原密钥' : 'API Key 或 {env:变量名}'}
+              placeholder="API Key 或 {env:变量名}"
             />
           </FormField>
         </div>
-        <div class="model-list">
-          <For each={modelKeys()} fallback={<p class="settings-empty">暂无模型</p>}>
+        <div class={`model-list ${styles.models}`}>
+          <div class={styles.modelsHeading}>
+            <h4 class={styles.modelsTitle}>模型</h4>
+            <div class={styles.modelActions}>
+              <IconButton
+                portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+                class="icon-button"
+                type="button"
+                aria-label="拉取模型"
+                tooltip="拉取模型"
+                onClick={discover}
+              >
+                <Icon name="refresh" />
+              </IconButton>
+              <IconButton
+                portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+                class="icon-button"
+                type="button"
+                aria-label="添加模型"
+                tooltip="添加模型"
+                onClick={() => addModel()}
+              >
+                <Icon name="plus" />
+              </IconButton>
+            </div>
+          </div>
+          <For each={modelKeys()} fallback={<p class="settings-empty">暂无模型，可添加或从供应商拉取。</p>}>
             {(key) => (
               <ModelEditor
                 model={props.provider.models.find((m) => m.key === key)!}
@@ -329,24 +329,18 @@ function ProviderEditor(props: {
               />
             )}
           </For>
-          <Button class="settings-add-row" type="button" onClick={() => addModel()}>
-            <Icon name="plus" />
-            添加模型
-          </Button>
         </div>
         <Show when={showRemote()}>
           <div class="remote-models">
             <div class="settings-field-grid">
-              <label>
-                拉取协议
-                <SelectField
-                  label="拉取协议"
-                  value={protocol()}
-                  disabled={props.request.busy()}
-                  onChange={(value) => setProtocol(value as Protocol)}
-                  options={protocolOptions}
-                />
-              </label>
+              <SelectField
+                fieldLabel="拉取协议"
+                label="拉取协议"
+                value={protocol()}
+                disabled={props.request.busy()}
+                onChange={(value) => setProtocol(value as Protocol)}
+                options={protocolOptions}
+              />
               <FormField
                 label="筛选模型"
                 accessibleLabel="筛选拉取的模型"
@@ -405,6 +399,9 @@ function ModelEditor(props: {
             <Show when={props.model.name && props.model.name !== props.model.id}>
               <small>{props.model.id}</small>
             </Show>
+            <Show when={props.model.endpoint?.trim()}>
+              <small title={props.model.endpoint ?? undefined}>已覆盖请求地址</small>
+            </Show>
           </span>
           <span class="model-protocol">{protocols.find((p) => p.id === props.model.protocol)?.label}</span>
         </Collapsible.Trigger>
@@ -419,8 +416,8 @@ function ModelEditor(props: {
           <Icon name="trash" />
         </IconButton>
       </div>
-      <Collapsible.Content class="model-editor-content" hidden={!expanded()}>
-        <div class="model-primary-fields">
+      <Collapsible.Content class={styles.editorContent} hidden={!expanded()}>
+        <div class="settings-field-grid">
           <FormField
             label="模型 ID"
             value={props.model.id}
@@ -438,25 +435,14 @@ function ModelEditor(props: {
           >
             <TextField.Input placeholder="留空使用模型 ID" />
           </FormField>
-          <label>
-            协议
-            <SelectField
-              label="模型协议"
-              value={props.model.protocol}
-              disabled={props.disabled}
-              onChange={(value) => props.onChange({ protocol: value as Protocol })}
-              options={protocolOptions}
-            />
-          </label>
-          <FormField
-            label="请求地址（可选）"
-            accessibleLabel="模型请求地址"
-            value={props.model.endpoint ?? ''}
+          <SelectField
+            fieldLabel="协议"
+            label="模型协议"
+            value={props.model.protocol}
             disabled={props.disabled}
-            onChange={(value) => props.onChange({ endpoint: value })}
-          >
-            <TextField.Input placeholder="留空使用供应商地址和协议默认路径" />
-          </FormField>
+            onChange={(value) => props.onChange({ protocol: value as Protocol })}
+            options={protocolOptions}
+          />
           <NumberField
             class="form-field"
             value={props.model.context_window?.toString() ?? ''}
@@ -467,11 +453,23 @@ function ModelEditor(props: {
             changeOnWheel={false}
             onChange={(value) => props.onChange({ context_window: value ? Number(value) : null })}
           >
-            <NumberField.Label aria-label="模型上下文窗口">上下文窗口（tokens）</NumberField.Label>
+            <NumberField.Label class="field-label" aria-label="模型上下文窗口">
+              上下文窗口（tokens）
+            </NumberField.Label>
             <NumberField.Input placeholder="使用默认值" />
           </NumberField>
         </div>
-        <SettingsAdvanced label="高级参数">
+        <SettingsAdvanced label="高级设置">
+          <FormField
+            label="请求地址覆盖"
+            accessibleLabel="模型请求地址"
+            description="留空使用供应商地址和协议默认路径；仅特殊连接需要覆盖完整请求地址。"
+            value={props.model.endpoint ?? ''}
+            disabled={props.disabled}
+            onChange={(value) => props.onChange({ endpoint: value })}
+          >
+            <TextField.Input placeholder="https://api.example.com/v1/chat/completions" />
+          </FormField>
           <FormField
             label="模型参数（JSON）"
             accessibleLabel="模型参数"

@@ -36,10 +36,12 @@ impl ModelClient for FaultModel {
         };
         let arguments = serde_json::json!({ "command": command }).to_string();
         Ok(Box::pin(futures::stream::iter([
-            Ok(ModelEvent::Usage {
-                input_tokens: 4,
-                output_tokens: 1,
-            }),
+            Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                input_tokens: Some(4),
+                output_tokens: Some(1),
+                complete: true,
+                ..Default::default()
+            })),
             Ok(ModelEvent::ToolCall {
                 id: ToolCallId::from_provider("fault-tool"),
                 name: "bash".into(),

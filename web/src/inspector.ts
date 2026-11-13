@@ -1,12 +1,9 @@
 import type { PanelSpec, Workspace } from './panels';
 import { revealRight } from './layout';
-export type Edit = { oldText: string; newText: string };
-export type PreviewTarget =
-  | { kind: 'file'; directory: string; path: string; line?: number }
-  | { kind: 'url'; url: string }
-  | { kind: 'edit'; directory: string; path: string; edits: Edit[] }
-  | { kind: 'git'; directory: string; path: string; staged: boolean }
-  | { kind: 'commit'; directory: string; hash: string; subject: string };
+import type { PreviewTarget } from './resource-target';
+export type { Edit } from './edit-input';
+export { editsOf } from './edit-input';
+export type { PreviewTarget } from './resource-target';
 
 /** Link and tool actions open bound instances without changing application context. */
 export function inspect(workspace: Workspace | undefined, target: PreviewTarget) {
@@ -25,19 +22,6 @@ export function inspect(workspace: Workspace | undefined, target: PreviewTarget)
     case 'commit':
       return openPanel(workspace, { kind: 'diff', target });
   }
-}
-
-/** Only well-formed edit fragments can enter the diff viewer. */
-export function editsOf(value: import('./protocol').Json | undefined): Edit[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter(
-    (edit): edit is Edit =>
-      !!edit &&
-      typeof edit === 'object' &&
-      !Array.isArray(edit) &&
-      typeof edit.oldText === 'string' &&
-      typeof edit.newText === 'string',
-  );
 }
 
 export function openPanel(workspace: Workspace | undefined, spec: PanelSpec) {

@@ -216,6 +216,7 @@ function BoardFilters() {
   return (
     <div class="board-filters">
       <SelectField
+        variant="filter"
         label="项目筛选"
         options={choices()}
         value={state().projectId ?? ''}
@@ -227,9 +228,10 @@ function BoardFilters() {
         onChange={(query) => actions.filterBoard({ query })}
       >
         <TextField.Label class="sr-only">搜索 Agent</TextField.Label>
-        <TextField.Input placeholder="搜索" />
+        <TextField.Input class="text-input" placeholder="搜索" />
       </TextField>
       <SelectField
+        variant="filter"
         label="状态筛选"
         options={statuses}
         value={state().status}

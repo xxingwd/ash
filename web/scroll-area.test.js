@@ -59,6 +59,41 @@ async function mount(page) {
   await frames(page);
 }
 
+async function checkMotion(page) {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const track = page.locator('.scroll-track');
+  assert.equal(
+    await track.evaluate((node) => getComputedStyle(node).transitionProperty),
+    'opacity',
+    'Scrollbar motion only fades visibility, never its position or size',
+  );
+  await page.evaluate(() => document.documentElement.style.setProperty('--motion-fast', '73ms'));
+  assert.equal(
+    await track.evaluate((node) => getComputedStyle(node).transitionDuration),
+    '0.073s',
+    'Scrollbar visibility consumes the shared motion timing',
+  );
+  await page.evaluate(() => document.documentElement.style.removeProperty('--motion-fast'));
+  assert.deepEqual(
+    await page.locator('.scroll-thumb').evaluate((node) => {
+      const style = getComputedStyle(node);
+      return {
+        transition: style.transitionDuration,
+        scroll: getComputedStyle(node.closest('.scroll-viewport')).scrollBehavior,
+      };
+    }),
+    { transition: '0s', scroll: 'auto' },
+    'Thumb position and native scrolling remain immediate',
+  );
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(
+    await track.evaluate((node) => getComputedStyle(node).transitionDuration),
+    '0s',
+    'Reduced motion disables the visibility transition',
+  );
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+}
+
 async function checkGeometry(page) {
   const geometry = await page.locator('.scroll-track').evaluate((track) => {
     const viewport = track.closest('.scroll-viewport');
@@ -275,6 +310,7 @@ try {
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
       await mount(page);
+      await checkMotion(page);
       await checkGeometry(page);
       await page.evaluate(async () => {
         const { assignScroll } = await import('/src/reading.ts');

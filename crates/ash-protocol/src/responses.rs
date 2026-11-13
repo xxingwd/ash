@@ -5,9 +5,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::{
-    content_value, context_messages, image_data_url,
-    pending_calls::{usage_event, PendingCall},
-    sse,
+    content_value, context_messages, image_data_url, pending_calls::PendingCall, sse,
+    usage::openai_usage,
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
@@ -220,6 +219,14 @@ impl sse::Decoder for ResponsesDecoder {
         let event_type = event["type"].as_str().ok_or_else(|| {
             ProtocolError::InvalidResponse("Responses event is missing type".to_string())
         })?;
+        let usage = event["response"].get("usage").unwrap_or(&event["usage"]);
+        if !usage.is_null() {
+            let complete = matches!(
+                event_type,
+                "response.completed" | "response.incomplete" | "response.failed"
+            );
+            items.push(ModelEvent::Usage(openai_usage(usage, false, complete)));
+        }
         match event_type {
             "response.output_text.delta" => Self::output_text_delta(&event, &mut items),
             "response.refusal.delta" => self.refusal_delta(&event, &mut items)?,
@@ -239,7 +246,13 @@ impl sse::Decoder for ResponsesDecoder {
             }
             "response.output_item.done" => self.output_item_done(&event, &mut items)?,
             "response.completed" => {
-                self.finish(&event, &mut items, StopReason::EndTurn)?;
+                if let Err(error) = self.finish(&event, StopReason::EndTurn) {
+                    return if items.is_empty() {
+                        Err(error)
+                    } else {
+                        Ok(sse::DecodeResult::Error(items, error))
+                    };
+                }
                 return Ok(sse::DecodeResult::Close(items));
             }
             "response.incomplete" => {
@@ -255,8 +268,17 @@ impl sse::Decoder for ResponsesDecoder {
                     "max_output_tokens" => StopReason::MaxTokens,
                     other => StopReason::Other(other.to_string()),
                 };
-                self.finish(&event, &mut items, stop)?;
+                if let Err(error) = self.finish(&event, stop) {
+                    return if items.is_empty() {
+                        Err(error)
+                    } else {
+                        Ok(sse::DecodeResult::Error(items, error))
+                    };
+                }
                 return Ok(sse::DecodeResult::Close(items));
+            }
+            "error" | "response.failed" if !items.is_empty() => {
+                return Ok(sse::DecodeResult::Error(items, Self::stream_error(&event)));
             }
             "error" | "response.failed" => return Err(Self::stream_error(&event)),
             _ => {}
@@ -410,12 +432,7 @@ impl ResponsesDecoder {
         Ok(())
     }
 
-    fn finish(
-        &mut self,
-        event: &Value,
-        items: &mut Vec<ModelEvent>,
-        stop: StopReason,
-    ) -> Result<(), ProtocolError> {
+    fn finish(&mut self, event: &Value, stop: StopReason) -> Result<(), ProtocolError> {
         if !self.calls.is_empty() {
             return Err(ProtocolError::InvalidResponse(
                 "Responses API stopped with an unfinished tool call".to_string(),
@@ -438,19 +455,15 @@ impl ResponsesDecoder {
                 .collect::<Vec<_>>(),
             "Responses completion structure"
         );
-        let usage = response.get("usage").unwrap_or_else(|| &event["usage"]);
-        if !usage.is_null() {
-            items.push(usage_event(
-                usage["input_tokens"].as_u64().unwrap_or(0),
-                usage["output_tokens"].as_u64().unwrap_or(0),
-            ));
-        }
         self.completed = Some(stop);
         Ok(())
     }
 
     fn stream_error(event: &Value) -> ProtocolError {
         let error = event["response"].get("error").unwrap_or(event);
+        if let Some(error) = crate::error::provider_context_limit(error) {
+            return error;
+        }
         let code = error["code"].as_str();
         let message = error["message"]
             .as_str()

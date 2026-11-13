@@ -260,7 +260,7 @@ try {
   await current.locator('#message-input').press('Enter');
   const retry = current.getByRole('button', { name: '重试输入', exact: true });
   await retry.waitFor();
-  const failed = await rpcCall(base, 'session/read', { session_id: copy });
+  await rpcCall(base, 'session/read', { session_id: copy });
   await retry.click();
   await current.waitForFunction(() => document.querySelector('#message-input').value === 'fail');
   assert.equal(await current.locator('#message-input').inputValue(), 'fail');

@@ -6,9 +6,12 @@ export function keyboardFrame(input: {
   height: number;
   offset: number;
   editing: boolean;
+  wasOpen: boolean;
 }): { open: false } | { open: true; height: number; offset: number } {
   const covered = input.full - input.height - input.offset;
-  if (!input.editing || covered <= KEYBOARD_COVER) return { open: false };
+  // Focus can leave the field before the keyboard finishes closing. Keep the visible
+  // frame until the viewport recovers so a pressed action cannot move before release.
+  if ((!input.editing && !input.wasOpen) || covered <= KEYBOARD_COVER) return { open: false };
   return { open: true, height: input.height, offset: input.offset };
 }
 
@@ -21,13 +24,15 @@ function editingField() {
 export function installViewportSync() {
   const root = document.documentElement;
   let full = window.innerHeight;
+  let wasOpen = false;
   const sync = () => {
     const viewport = window.visualViewport;
     const height = viewport?.height ?? window.innerHeight;
     const offset = viewport?.offsetTop ?? 0;
     const editing = editingField();
-    if (!editing) full = Math.max(window.innerHeight, height + offset);
-    const frame = keyboardFrame({ full, height, offset, editing });
+    if (!editing && !wasOpen) full = Math.max(window.innerHeight, height + offset);
+    const frame = keyboardFrame({ full, height, offset, editing, wasOpen });
+    wasOpen = frame.open;
     if (frame.open) {
       root.style.setProperty('--app-height', `${Math.round(frame.height)}px`);
       root.style.setProperty('--app-offset', `${Math.round(frame.offset)}px`);

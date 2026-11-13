@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import { parseRoute, projectPath, sessionPath, boardPath, boardProjectPath } from './navigation';
 
 describe('browser routes', () => {
@@ -12,6 +12,8 @@ describe('browser routes', () => {
       projectId: 'project-one',
     });
     expect(parseRoute('/board/sessions/session-1')).toEqual({ kind: 'board', previewId: 'session-1' });
+    expect(parseRoute('/bots')).toEqual({ kind: 'bots' });
+    expect(parseRoute('/bots/one')).toEqual({ kind: 'unknown' });
   });
 
   it('rejects malformed paths and encodes resource identifiers', () => {

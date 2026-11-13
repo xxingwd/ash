@@ -1,0 +1,45 @@
+.button {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--canvas);
+  color: var(--muted);
+  box-shadow: var(--shadow);
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--motion-fast) var(--motion-ease-standard),
+    visibility 0s;
+}
+/* Do not use the global display:none helper: keep the button mounted for its opacity exit. */
+.hidden,
+.button:disabled {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--motion-fast) var(--motion-ease-standard),
+    visibility 0s var(--motion-fast);
+}
+@media (max-width: 1050px), (pointer: coarse) {
+  .button {
+    min-width: var(--control-height-touch);
+    min-height: var(--control-height-touch);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .button {
+    transition: none;
+  }
+  .hidden,
+  .button:disabled {
+    transition: none;
+  }
+}

@@ -38,6 +38,8 @@ pub struct SessionView {
     pub last_result: Option<MessageResult>,
     pub queued: usize,
     pub dispatch_enabled: bool,
+    /// Persistent Bot enablement; `None` for ordinary sessions.
+    pub bot_enabled: Option<bool>,
     pub stopping: bool,
     pub usage: Usage,
     pub current_step: Option<crate::StepPreview>,
