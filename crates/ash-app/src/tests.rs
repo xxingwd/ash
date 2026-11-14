@@ -3,6 +3,8 @@ mod bots;
 mod budget;
 mod compaction_readback;
 mod edit;
+mod model_defaults;
+mod operations;
 mod prompt;
 mod storage_reads;
 use ash_core::{
@@ -1664,7 +1666,7 @@ async fn schema_seventeen_is_rejected_without_rewriting_history() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("schema 17 was accepted"),
     };
-    assert!(error.contains("expected 21"), "{error}");
+    assert!(error.contains("expected 23"), "{error}");
     assert!(error.contains("migrate-schema20.py"), "{error}");
     assert_eq!(
         database

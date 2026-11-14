@@ -20,7 +20,8 @@ let serial = 0;
 let projectSubscription;
 let sessionSubscriptions = 0;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 11, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 12, instance_id: 'fixture-instance' };
+  if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
       current: 'fixture/coding',

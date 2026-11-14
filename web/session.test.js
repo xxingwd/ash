@@ -1,7 +1,14 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { waitForApp, rpcCall, openSettings, clickNewSession } from './test-helpers.js';
+import {
+  waitForApp,
+  rpcCall,
+  openSettings,
+  clickNewSession,
+  readRecoveryValue,
+  waitForRecoveryValue,
+} from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -26,9 +33,9 @@ await page.routeWebSocket('**/rpc', (route) => {
     const request = JSON.parse(String(raw));
     if (request.method === 'session/send' && request.params.input.content[0].text === 'lost response') {
       blocked = request.id;
-      identity = await page.evaluate(
-        (session) => JSON.parse(localStorage.getItem(`ash.uncertain.${session}`)),
-        await page.locator('.session-row.selected').first().getAttribute('data-session'),
+      identity = await readRecoveryValue(
+        page,
+        `ash.uncertain.${await page.locator('.session-row.selected').first().getAttribute('data-session')}`,
       );
       assert.equal(
         identity.id,
@@ -90,10 +97,7 @@ try {
         }
       }
       if (request.method === 'session/copy' || request.method === 'session/fork') {
-        const saved = await current.evaluate(
-          (source) => JSON.parse(localStorage.getItem(`ash.copy.${source}`)),
-          request.params.source_session_id,
-        );
+        const saved = await readRecoveryValue(current, `ash.copy.${request.params.source_session_id}`);
         assert.equal(
           saved.session_id,
           request.params.session_id,
@@ -106,14 +110,8 @@ try {
   await current.goto(base);
   await waitForApp(current);
   await current.getByText('Fixture reply: lost response', { exact: true }).waitFor();
-  await current.waitForFunction(
-    (session) => localStorage.getItem(`ash.uncertain.${session}`) === null,
-    identity.session,
-  );
-  assert.equal(
-    await current.evaluate((session) => localStorage.getItem(`ash.uncertain.${session}`), identity.session),
-    null,
-  );
+  await waitForRecoveryValue(current, `ash.uncertain.${identity.session}`, (value) => value === null);
+  assert.equal(await readRecoveryValue(current, `ash.uncertain.${identity.session}`), null);
   const original = await rpcCall(base, 'session/read', { session_id: identity.session });
   assert.equal(original.messages.filter((e) => e.role === 'user').length, 1);
   assert.equal(original.messages.find((e) => e.role === 'user').id, identity.id);

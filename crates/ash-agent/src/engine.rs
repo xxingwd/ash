@@ -212,12 +212,30 @@ pub struct Execution {
     pub cancellation: CancellationToken,
     pub limits: Limits,
 }
+/// Execution result plus the original typed failure, without changing persisted MessageResult.
+pub struct ExecutionReport {
+    pub outcome: ExecutionOutcome,
+    pub error: Option<AshError>,
+}
+
 pub async fn run(
     model: Arc<dyn ModelClient>,
     agent: Agent,
     context: ExecutionContext,
     execution: Execution,
 ) -> ExecutionOutcome {
+    run_with_failure(model, agent, context, execution)
+        .await
+        .outcome
+}
+
+/// Run the same engine as [`run`], retaining the original failure for embedded callers.
+pub async fn run_with_failure(
+    model: Arc<dyn ModelClient>,
+    agent: Agent,
+    context: ExecutionContext,
+    execution: Execution,
+) -> ExecutionReport {
     let Execution {
         session_id,
         kind,
@@ -256,12 +274,15 @@ pub async fn run(
         }
         .await
     };
-    let result = match result {
-        Ok(result) => result,
-        Err(AshError::Cancelled) => MessageResult::Cancelled,
-        Err(error) => MessageResult::Failed(error.to_string()),
+    let (result, error) = match result {
+        Ok(result) => (result, None),
+        Err(AshError::Cancelled) => (MessageResult::Cancelled, Some(AshError::Cancelled)),
+        Err(error) => (MessageResult::Failed(error.to_string()), Some(error)),
     };
-    runner.committer.finish(result, runner.usage)
+    ExecutionReport {
+        outcome: runner.committer.finish(result, runner.usage),
+        error,
+    }
 }
 struct Runner<'a> {
     confirmed_tail: Option<PartId>,
@@ -414,7 +435,7 @@ impl<'a> Runner<'a> {
                 Err(AshError::App(AppError::PayloadTooLarge)) => None,
                 Err(error) => return Err(error),
             };
-            let (fits, budget) = match &transition {
+            let (admission, budget) = match &transition {
                 Some(transition) => {
                     let (prepared, tokens) = prepare_request(
                         self.model,
@@ -426,10 +447,12 @@ impl<'a> Runner<'a> {
                         &prepared,
                     )
                     .input_budget(self.agent.max_context_tokens());
-                    (
-                        tokens <= budget && validate_payload(&prepared).is_ok(),
-                        budget,
-                    )
+                    let admission = if tokens > budget {
+                        Err(compaction::CompactionError::InputLimit { tokens, budget }.into())
+                    } else {
+                        validate_payload(&prepared)
+                    };
+                    (admission, budget)
                 }
                 None => {
                     let estimate = RequestEstimate {
@@ -439,14 +462,14 @@ impl<'a> Runner<'a> {
                         version: ash_core::REQUEST_ESTIMATE_VERSION,
                     };
                     (
-                        false,
+                        Err(AppError::PayloadTooLarge.into()),
                         estimate.input_budget(self.agent.max_context_tokens()),
                     )
                 }
             };
-            if !fits {
+            if let Err(error) = admission {
                 if compacted {
-                    return Err(AppError::PayloadTooLarge.into());
+                    return Err(error);
                 }
                 // Only confirmed content may be summarized. Keep the reserved batch
                 // unchanged and retry it against the smaller confirmed context.
@@ -458,7 +481,7 @@ impl<'a> Runner<'a> {
                     compacted = true;
                     continue;
                 }
-                return Err(AppError::PayloadTooLarge.into());
+                return Err(error);
             }
             self.confirm(transition.ok_or(AppError::PayloadTooLarge)?)
                 .await?;
@@ -555,24 +578,23 @@ impl<'a> Runner<'a> {
             };
             self.state.compaction =
                 pressure.select_plan(self.state.compaction.clone(), || execution);
-            let prepared =
-                if pressure != CompactionPressure::None && self.state.compaction.is_some() {
-                    drop(prepared);
-                    self.compact_prepared(self.state.clone(), tokens, budget)
-                        .await?
-                } else {
-                    if tokens > budget {
-                        return Err(AshError::Config(
-                            format!("context {tokens} exceeds model limit {}", budget).into(),
-                        ));
-                    }
-                    prepared
-                };
+            let prepared = if pressure != CompactionPressure::None
+                && self.state.compaction.is_some()
+            {
+                drop(prepared);
+                self.compact_prepared(self.state.clone(), tokens, budget)
+                    .await?
+            } else {
+                if tokens > budget {
+                    return Err(compaction::CompactionError::InputLimit { tokens, budget }.into());
+                }
+                prepared
+            };
             let (response, sent_estimate, sent_scope) =
                 self.conversation_response(prepared, budget).await?;
             match response {
                 ModelResponse::Cancelled { .. } => return Err(AshError::Cancelled),
-                ModelResponse::Failed { error, .. } => return Err(error.into()),
+                ModelResponse::Failed { error, .. } => return Err(error),
                 ModelResponse::Truncated { content, .. } => {
                     self.output(content, false, None).await?;
                     return Ok(MessageResult::Truncated);
@@ -624,7 +646,7 @@ impl<'a> Runner<'a> {
             if matches!(
                 &response,
                 ModelResponse::Failed {
-                    error: ProtocolError::ContextLimit { .. },
+                    error: AshError::Protocol(ProtocolError::ContextLimit { .. }),
                     ..
                 }
             ) && !recovered
@@ -685,7 +707,7 @@ impl<'a> Runner<'a> {
                     .await
                 }
                 Err(error) => ModelResponse::Failed {
-                    error,
+                    error: error.into(),
                     stats: Usage::default(),
                 },
             };
@@ -1015,8 +1037,18 @@ impl<'a> Runner<'a> {
                 .map_or(self.agent.max_context_tokens(), |estimate| {
                     estimate.input_budget(self.agent.max_context_tokens())
                 });
-            if tokens > limit || validate_payload(&prepared).is_err() {
-                last_error = Some(AppError::PayloadTooLarge.into());
+            if tokens > limit {
+                last_error = Some(
+                    compaction::CompactionError::InputLimit {
+                        tokens,
+                        budget: limit,
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            if let Err(error) = validate_payload(&prepared) {
+                last_error = Some(error);
                 continue;
             }
             let response = self
@@ -1024,9 +1056,9 @@ impl<'a> Runner<'a> {
                 .await?;
             match response {
                 ModelResponse::Failed {
-                    error: error @ ProtocolError::ContextLimit { .. },
+                    error: error @ AshError::Protocol(ProtocolError::ContextLimit { .. }),
                     ..
-                } => last_error = Some(error.into()),
+                } => last_error = Some(error),
                 response => return summary_text(response),
             }
         }
@@ -1101,7 +1133,7 @@ fn summary_text(response: ModelResponse) -> Result<String, AshError> {
                 Ok(text)
             }
         }
-        ModelResponse::Failed { error, .. } => Err(error.into()),
+        ModelResponse::Failed { error, .. } => Err(error),
         ModelResponse::Cancelled { .. } => Err(AshError::Cancelled),
         _ => Err(ProtocolError::InvalidResponse("incomplete compaction response".into()).into()),
     }
@@ -1121,7 +1153,7 @@ enum ModelResponse {
         stats: Usage,
     },
     Failed {
-        error: ProtocolError,
+        error: AshError,
         stats: Usage,
     },
 }
@@ -1161,15 +1193,16 @@ async fn collect_response(
                     });
                     if bytes > MAX_OUTPUT_BYTES {
                         return accumulator.finish(ResponseEnd::Failed(
-                            ProtocolError::InvalidResponse("model output limit exceeded".into()),
+                            ProtocolError::InvalidResponse("model output limit exceeded".into())
+                                .into(),
                         ));
                     }
                     if let Err(error) = accumulator.update(events, item, base_usage).await {
-                        return accumulator.finish(ResponseEnd::Failed(error));
+                        return accumulator.finish(ResponseEnd::Failed(error.into()));
                     }
                     continue;
                 }
-                Err(error) => return accumulator.finish(ResponseEnd::Failed(error)),
+                Err(error) => return accumulator.finish(ResponseEnd::Failed(error.into())),
             },
         };
         if let Err(error) = accumulator.complete(events, base_usage).await {
@@ -1183,7 +1216,7 @@ enum ResponseEnd {
     Stopped(StopReason),
     Eof,
     Cancelled,
-    Failed(ProtocolError),
+    Failed(AshError),
 }
 struct ResponseAccumulator<'a> {
     capabilities: &'a Capabilities,
@@ -1381,15 +1414,12 @@ impl<'a> ResponseAccumulator<'a> {
         &mut self,
         events: Option<&Events>,
         base_usage: Usage,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<(), AshError> {
         let mut changes = Vec::new();
         self.end_stream_thought(&mut changes);
         self.publish(events, changes, base_usage).await?;
         if let Some(events) = events {
-            self.content = events
-                .inspect()
-                .await
-                .map_err(|error| ProtocolError::InvalidResponse(error.to_string()))?;
+            self.content = events.inspect().await?;
         }
         Ok(())
     }
@@ -1445,7 +1475,11 @@ const fn retryable(error: &ProtocolError) -> bool {
 
 fn should_retry(response: &ModelResponse) -> bool {
     match response {
-        ModelResponse::Failed { error, .. } => retryable(error),
+        ModelResponse::Failed {
+            error: AshError::Protocol(error),
+            ..
+        } => retryable(error),
+        ModelResponse::Failed { .. } => false,
         ModelResponse::Truncated { .. } => true,
         ModelResponse::Stopped { .. } | ModelResponse::Cancelled { .. } => false,
     }
@@ -3273,7 +3307,13 @@ mod tests {
         .await;
         assert_eq!(
             outcome.result,
-            MessageResult::Failed(AppError::PayloadTooLarge.to_string())
+            MessageResult::Failed(
+                AshError::from(compaction::CompactionError::InputLimit {
+                    tokens: 101,
+                    budget: 100
+                })
+                .to_string(),
+            )
         );
         assert_eq!(model.preparations.load(Ordering::SeqCst), 2);
         assert_eq!(model.streams.load(Ordering::SeqCst), 0);

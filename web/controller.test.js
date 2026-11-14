@@ -8,6 +8,9 @@ import {
   textPart,
   waitForApp,
   clickNewSession,
+  readRecoveryValue,
+  seedRecovery,
+  waitForRecoveryValue,
 } from './test-helpers.js';
 
 const browser = await chromium.launch({
@@ -69,7 +72,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 11, instance_id: 'fixture-instance' };
+      return { protocol_version: 12, instance_id: 'fixture-instance' };
     case 'subscription/subscribe': {
       const scope = call.params.scope,
         subscription_id = String(++registration);
@@ -160,7 +163,7 @@ async function checkLateConfirmationFeedback() {
       await mockRpc(recovery, async (call, socket) => {
         switch (call.method) {
           case 'initialize':
-            return { protocol_version: 11, instance_id: 'confirmation-fixture' };
+            return { protocol_version: 12, instance_id: 'confirmation-fixture' };
           case 'model/list':
             return { current: 'fixture/a', choices: [] };
           case 'subscription/subscribe': {
@@ -202,9 +205,7 @@ async function checkLateConfirmationFeedback() {
         const { sessionViews } = await import('/src/session-view.ts');
         return sessionViews.get('session-a')?.inflight.send === null;
       });
-      const pending = await recovery.evaluate(() =>
-        JSON.parse(localStorage.getItem('ash.uncertain.session-a')),
-      );
+      const pending = await readRecoveryValue(recovery, 'ash.uncertain.session-a');
       const accepted = makeMessage(
         pending.id,
         'session-a',
@@ -232,7 +233,27 @@ async function checkLateConfirmationFeedback() {
       const input = recovery.locator(
         destination.startsWith('/board/') ? '#message-input-preview' : '#message-input',
       );
-      await input.waitFor({ state: 'visible' });
+      try {
+        await input.waitFor({ state: 'visible' });
+      } catch (error) {
+        console.error(
+          'Confirmation navigation state',
+          destination,
+          await recovery.evaluate(async () => {
+            const { ui, previewView } = await import('/src/store.ts');
+            const preview = previewView();
+            return {
+              path: location.pathname,
+              surface: ui.surface,
+              opened: ui.opened?.key,
+              preview: preview?.key,
+              active: preview?.workspace.active(),
+              input: document.querySelector('#message-input-preview')?.outerHTML,
+            };
+          }),
+        );
+        throw error;
+      }
       if (!visible) await input.fill('Unrelated draft B');
       await input.evaluate((node) => {
         window.confirmationInput = node;
@@ -258,7 +279,7 @@ async function checkLateConfirmationFeedback() {
         await input.evaluate((node) => node === window.confirmationInput && node.isConnected),
         'Late confirmation preserves the visible input node',
       );
-      assert.equal(await recovery.evaluate(() => localStorage.getItem('ash.uncertain.session-a')), null);
+      assert.equal(await readRecoveryValue(recovery, 'ash.uncertain.session-a'), null);
       assert.equal(attempts, 2, 'A definitive conflict never automatically resubmits the input');
       if (!visible) {
         await recovery.evaluate(() => {
@@ -361,7 +382,7 @@ try {
   emit({ kind: 'session', view: { ...sessions[1], revision: '3' } });
   await model.filter({ hasText: 'fixture/remote:fixture/b' }).waitFor();
   finishBranch();
-  await page.waitForFunction(() => localStorage.getItem('ash.branch.session-a') === null);
+  await waitForRecoveryValue(page, 'ash.branch.session-a', (value) => value === null);
   assert.equal(
     await page.getByRole('button', { name: '确认上次分支结果', exact: true }).count(),
     1,
@@ -409,7 +430,7 @@ try {
       'Only uncertain copy outcomes need confirmation',
     );
     assert.equal(
-      await page.evaluate((source) => localStorage.getItem(`ash.copy.${source}`) !== null, source),
+      (await readRecoveryValue(page, `ash.copy.${source}`)) !== null,
       copyOutcome === 'OutcomeUnknown',
       'Known copy failures remove their saved request identity',
     );
@@ -422,16 +443,17 @@ try {
   );
   const typing = await page.evaluate(() => {
     const original = {
-      write: Storage.prototype.setItem,
+      write: IDBObjectStore.prototype.put,
       frame: window.requestAnimationFrame,
     };
     const measured = { writes: 0, frames: 0 };
     const observer = new MutationObserver(() => {});
     for (const element of document.querySelectorAll('.conversation-header,.model-select,.session-row'))
       observer.observe(element, { subtree: true, childList: true, attributes: true, characterData: true });
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith('ash.input.')) measured.writes++;
-      return original.write.call(this, key, value);
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === 'recovery' && typeof key === 'string' && key.startsWith('ash.input.'))
+        measured.writes++;
+      return original.write.call(this, value, key);
     };
     window.requestAnimationFrame = (callback) => {
       measured.frames++;
@@ -451,7 +473,7 @@ try {
       };
     } finally {
       observer.disconnect();
-      Storage.prototype.setItem = original.write;
+      IDBObjectStore.prototype.put = original.write;
       window.requestAnimationFrame = original.frame;
     }
   });
@@ -459,15 +481,21 @@ try {
   assert.equal(typing.unrelatedChanges, 0, 'Typing preserves session navigation, heading and model controls');
   assert.equal(typing.writes, 0, 'Draft persistence stays outside the input event');
   assert.equal(typing.frames, 0, 'Typing does not schedule custom textarea resize work');
-  await page.waitForFunction(
-    () => JSON.parse(localStorage.getItem('ash.input.controller-project/session-b'))?.text === 'x'.repeat(80),
+  await waitForRecoveryValue(
+    page,
+    'ash.input.controller-project/session-b',
+    (value) => value?.text === 'x'.repeat(80),
   );
   await page.locator('#message-input').fill('Save before leaving');
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
   assert.equal(
-    await page.evaluate(
-      () => JSON.parse(localStorage.getItem('ash.input.controller-project/session-b')).text,
-    ),
+    (
+      await waitForRecoveryValue(
+        page,
+        'ash.input.controller-project/session-b',
+        (value) => value?.text === 'Save before leaving',
+      )
+    ).text,
     'Save before leaving',
     'Leaving the page flushes the latest draft before its debounce expires',
   );
@@ -506,7 +534,7 @@ try {
   await page.locator('#composer').waitFor({ state: 'hidden' });
   await page.waitForTimeout(250);
   assert.equal(
-    await page.evaluate(() => localStorage.getItem('ash.input.controller-project/session-b')),
+    await readRecoveryValue(page, 'ash.input.controller-project/session-b'),
     null,
     'A pending draft save cannot recreate storage for a deleted session',
   );
@@ -517,15 +545,10 @@ try {
     0,
     'Deleting a session cannot transfer its attachments into a new draft',
   );
-  await page.evaluate(() =>
-    localStorage.setItem(
-      'ash.input.controller-project/session-a',
-      JSON.stringify({
-        text: 'Restored through preview',
-        attachments: [],
-      }),
-    ),
-  );
+  await seedRecovery(page, 'ash.input.controller-project/session-a', {
+    text: 'Restored through preview',
+    attachments: [],
+  });
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/board/sessions/session-a`);
   await waitForApp(page);
   await page.locator('#message-input-preview').waitFor();
@@ -537,18 +560,15 @@ try {
   const unvisited = makeSession('unvisited-session', project.id);
   emit({ kind: 'session', view: unvisited });
   await page.locator('[data-sidebar-projects] .session-row[data-session="unvisited-session"]').waitFor();
-  await page.evaluate(() =>
-    localStorage.setItem(
-      'ash.input.controller-project/unvisited-session',
-      JSON.stringify({
-        text: 'Saved in a previous visit',
-        attachments: [],
-      }),
-    ),
-  );
+  await seedRecovery(page, 'ash.input.controller-project/unvisited-session', {
+    text: 'Saved in a previous visit',
+    attachments: [],
+  });
   emit({ kind: 'session_deleted', session_id: unvisited.id });
-  await page.waitForFunction(
-    () => localStorage.getItem('ash.input.controller-project/unvisited-session') === null,
+  await waitForRecoveryValue(
+    page,
+    'ash.input.controller-project/unvisited-session',
+    (value) => value === null,
   );
   assert.equal(
     await page.locator('#message-input-preview').inputValue(),
@@ -558,26 +578,18 @@ try {
   const pendingCreation = makeSession('pending-creation', project.id);
   emit({ kind: 'session', view: pendingCreation });
   await page.locator('[data-sidebar-projects] .session-row[data-session="pending-creation"]').waitFor();
-  await page.evaluate(() => {
-    localStorage.setItem(
-      'ash.create.controller-project',
-      JSON.stringify({
-        session_id: 'pending-creation',
-        project_id: 'controller-project',
-        model: 'fixture/default',
-      }),
-    );
-    localStorage.setItem(
-      'ash.input.controller-project/',
-      JSON.stringify({ text: 'Pending creation', attachments: [] }),
-    );
+  await seedRecovery(page, 'ash.create.controller-project', {
+    session_id: 'pending-creation',
+    project_id: 'controller-project',
+    model: 'fixture/default',
+  });
+  await seedRecovery(page, 'ash.input.controller-project/', {
+    text: 'Pending creation',
+    attachments: [],
   });
   emit({ kind: 'session_deleted', session_id: pendingCreation.id });
-  await page.waitForFunction(
-    () =>
-      localStorage.getItem('ash.create.controller-project') === null &&
-      localStorage.getItem('ash.input.controller-project/') === null,
-  );
+  await waitForRecoveryValue(page, 'ash.create.controller-project', (value) => value === null);
+  await waitForRecoveryValue(page, 'ash.input.controller-project/', (value) => value === null);
   await checkLateConfirmationFeedback();
   assert.deepEqual(errors, []);
   console.log(

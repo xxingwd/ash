@@ -1,4 +1,4 @@
-import type { Project } from './protocol';
+import type { Project, Models } from './protocol';
 import type { BranchAction, SessionView } from './session-view';
 import type { PaneId } from './pane-target';
 import type { BoardFilters } from './pane-state';
@@ -16,7 +16,7 @@ type AppActions = {
   renameSession: (id: string, title: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   selectModel: (model: string, origin: PaneOrigin) => Promise<void>;
-  refreshModels: () => Promise<void>;
+  refreshModels: () => Promise<Models | undefined>;
   reorderProject: (id: string, beforeProjectId: string | null) => Promise<void>;
   openProject: (project: Project) => void;
   navigate: (project: Project, id: string) => void;
@@ -31,7 +31,7 @@ type AppActions = {
   showBoard: () => void;
   showSessions: () => void;
   showBots: () => void;
-  previewSession: (id: string) => SessionView | null;
+  previewSession: (id: string) => Promise<SessionView | null>;
   filterBoard: (patch: Partial<BoardFilters>) => void;
 };
 export let actions: AppActions;

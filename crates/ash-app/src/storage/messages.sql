@@ -140,8 +140,12 @@ END;
 CREATE TABLE agent_creations (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     source_session TEXT NOT NULL,
-    source_part TEXT NOT NULL,
+    source_part TEXT,
     input_id TEXT,
     request TEXT NOT NULL,
-    UNIQUE(source_session,source_part)
+    source_operation TEXT,
+    CHECK((source_part IS NOT NULL AND source_operation IS NULL)
+        OR (source_part IS NULL AND source_operation IS NOT NULL)),
+    UNIQUE(source_session,source_part),
+    UNIQUE(source_session,source_operation)
 );

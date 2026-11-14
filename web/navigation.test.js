@@ -44,7 +44,7 @@ await mockRpc(page, async (call, socket) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 11, instance_id: 'fixture-instance' };
+      return { protocol_version: 12, instance_id: 'fixture-instance' };
     case 'model/list':
       await new Promise((resolve) => {
         finishModels = resolve;
@@ -112,6 +112,15 @@ await mockRpc(page, async (call, socket) => {
 await page.route('**/api/workspace/**', async (route) => {
   const url = new URL(route.request().url());
   reads.push(url.pathname);
+  if (url.pathname.endsWith('/file')) {
+    await route.fulfill({
+      contentType: 'text/markdown',
+      body:
+        '# Session-owned file\n\n' +
+        Array.from({ length: 200 }, (_, i) => `Retained line ${i + 1}`).join('\n'),
+    });
+    return;
+  }
   const result = url.pathname.endsWith('/tree')
     ? {
         path: project.directory,
@@ -120,19 +129,12 @@ await page.route('**/api/workspace/**', async (route) => {
         ],
         truncated: false,
       }
-    : url.pathname.endsWith('/path')
-      ? { path: `${project.directory}/note.md`, directory: false }
-      : {
-          path: `${project.directory}/note.md`,
-          text:
-            '# Session-owned file\n\n' +
-            Array.from({ length: 200 }, (_, i) => `Retained line ${i + 1}`).join('\n'),
-          image: null,
-        };
+    : { path: `${project.directory}/note.md`, directory: false };
   await route.fulfill({ json: result });
 });
-const choose = (id) => page.locator(`.session-row[data-session="${id}"]`).click();
-const selected = (id) => page.locator(`.session-row[data-session="${id}"].selected`).waitFor();
+const choose = (id) => page.locator(`[data-sidebar-projects] .session-row[data-session="${id}"]`).click();
+const selected = (id) =>
+  page.locator(`[data-sidebar-projects] .session-row[data-session="${id}"].selected`).waitFor();
 const content = (id) =>
   page.locator('#conversation').getByText(`Session ${id.toUpperCase()} content`, { exact: false }).waitFor();
 try {
@@ -282,7 +284,10 @@ try {
     'The first send waits for the branch snapshot',
   );
   creationSnapshot.resolve();
-  await page.locator('.session-row.selected').filter({ hasText: 'Created draft' }).waitFor();
+  await page
+    .locator('[data-sidebar-projects] .session-row.selected')
+    .filter({ hasText: 'Created draft' })
+    .waitFor();
   const created = sessions.find((session) => session.title === 'Created draft');
   await page.waitForURL(`**/sessions/${created.id}`);
   await page.waitForFunction(() => document.querySelector('#message-input')?.value === '');

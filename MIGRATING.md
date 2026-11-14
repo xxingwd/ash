@@ -3,10 +3,93 @@
 生产路径已统一到 Message/Part/Branch；不保留旧 Turn/Entry Store、DTO、客户端投影或双读双写。
 这是源码与数据库的同步替换，不表示远程发布或实际用户数据重置。
 
-## 请求预算与压缩校准：不改变 schema 21 / 协议 v11
+## 当前：程序协作接受身份：schema 23 / 协议仍 v12
+
+schema 23 为受信 Rust App 程序协作保存独立的宿主 OperationId，不伪造 ToolContext 或工具 Part。
+`agent_creations` 保留旧工具 source_part／原始创建身份，另加 source_operation，二者互斥；
+`host_operations` 以 owner／operation_id 保存完整请求和原收据，直至 owner 删除。
+删除 target 后仍可重放原收据，但不会重建 target 或重新授予运行资格；该表不是执行日志或自动恢复队列。
+
+schema 22 → 23 显式离线迁移：停掉所有使用目标目录的宿主，先预览再 apply，正常启动不自动升级。
+
+```sh
+python3 scripts/migrate-schema23.py --data-dir /path/to/data
+python3 scripts/migrate-schema23.py --data-dir /path/to/data --apply
+```
+
+迁移仅演进创建身份表并增加接受 ledger，保留原有项目／消息／图片／工具来源／Bot 模型及渠道事实。
+旧表约束、外键与统一 Context 边界须通过检查，失败回滚；已有异构 Bot-worktree 库不直接导入。
+本轮仅临时 fixture 验证，未迁移用户库。更早库按 `18 → 19 → 20 → 21 → 22 → 23` 逐级升级，
+每个历史脚本使用固定版本格式，不能因当前 schema 改动而产出混合版本。
+
+无新增 RPC／wire 作者身份，协议保持 v12；受信句柄只由 App 公共 Rust 入口建立。
+程序代表 owner Session 委派，真实输入引用只作 provenance，不证明请求由模型生成。
+完整 API 和恢复保证见 [程序协作](docs/programmatic-collaboration.md)。
+
+## 模型默认与 Bot 覆盖：schema 22 / 协议 v12
+
+普通默认和可选子 Agent 默认统一保存在 SQLite preferences；model.yaml 仍只保存 Provider／模型目录，
+不引入另一份默认真值。旧普通默认和 CLI `--model` 的现有启动选择／持久更新行为保持；新增子默认
+未设置时使用普通默认，不继承父当前模型。默认变化不批量改旧普通会话或已有子 Agent。
+
+schema 22 只给 `bots` 新增 nullable `model_override`。已有 Bot 一律从当前 `sessions.config.model`
+回填为显式覆盖，保持实际既有行为，不从原始 creation_spec 猜测今天是否仍跟随；原始创建幂等身份、
+消息、图片、Context、项目和渠道关联不改写。新版 Bot 创建／更新的 null 表示真正跟随普通默认，
+在后续执行准备解析，活动执行不热换。session/setModel 对 Bot 表示显式覆盖，二者同事务保存。
+
+schema 22 交付时正常启动拒绝 schema 21，当前版本还需继续升级至 23；均不自动迁移。先停止全部使用目标目录的宿主，备份后预览，再显式应用：
+
+```sh
+python3 scripts/migrate-schema22.py --data-dir /path/to/data
+python3 scripts/migrate-schema22.py --data-dir /path/to/data --apply
+```
+
+更早版本按 `18 → 19 → 20 → 21 → 22 → 23` 升级，脚本保持各阶段既有格式；Bot-worktree 异构 schema 20
+仍不能直接导入。迁移沿用离线锁、完整备份、事务与完整性检查，失败回滚，重复执行不改写。
+本轮仅在临时 fixture 验证，**没有升级用户数据目录或重启服务**。降级须使用与旧二进制匹配的完整
+备份和独立目录，不能用旧代码直接打开新 schema。
+
+RPC 新增 model/defaults／model/setChildDefault，并明确分开全局默认和必填身份／revision 的会话切换
+参数；Bot 管理资源返回 model_override。前后端必须同时升级至协议 v12，旧 v11 明确拒绝。
+目录后来删除被引用模型时保留执行准备的默认回退，不静默修改子默认或 Bot 覆盖模式；保存新的
+无效引用则拒绝。管理页会显示未解析的失效引用，用户可主动改为跟随。
+
+## 文件资源响应：原始字节替代 JSON／Base64
+
+`/api/workspace/file` 默认预览和 `download=1` 下载现在返回原始字节及准确 Content-Type／Length，
+旧 FilePreview JSON 解码调用方须同步改用 raw reader，前后端一起更新。消息图片提交仍使用原格式，
+不改变 SQLite schema／RPC 版本，也不重写现有附件数据。
+
+预览实际读取保留 2 MiB 上限，超限 413；下载不受该预览限额／整体 10 秒期限约束，打开阶段仍限时，
+原生浏览器管理流式保存。HTML／SVG 增加无 allow-same-origin 的 CSP sandbox 和 nosniff，
+不是可信同源页面；绝对／目录外路径和普通 symlink 仍沿现有语义，不新增文件沙箱。
+旧前端不能通过同一资源继续读取 JSON，请刷新到匹配版本；无旧接口并行降级。
+
+## 浏览器恢复存储：IndexedDB v1（独立于服务端版本）
+
+Web 将 `ash.input.*`、`ash.uncertain.*`、`ash.create.*`、`ash.copy.*`、`ash.branch.*` 五类业务恢复记录
+迁入同源 IndexedDB `ash-recovery` 的 `recovery` 仓库；主题、布局等轻量偏好继续使用 localStorage，
+服务端 SQLite 和 RPC 不因浏览器存储迁移而改变；后续 MODEL 升级到 schema 22／v12 见上一节。首次访问对应记录时惰性迁移：事务提交后才删除仍与读取时相同的
+旧源；失败保留原数据并提示，已有新值或 tombstone 不被重复迁移覆盖。损坏数据不当作空记录重试。
+旧 uncertain 缺 mode 仍按 Steer 恢复，Session／Message／Branch、模型和原操作参数保持不变；
+已废弃的 `ash.draft.*` 不读、不删。没有 localStorage 降级或重连自动离线重放。
+
+升级前关闭旧版本标签页，再刷新到新前端；旧页面只写 localStorage，不能通过 IndexedDB 的
+version-change 通知强制停用。新标签页通过事务 revision 检查冲突，不自动覆盖其他页的新状态；
+删除保留 tombstone，阻止迟到保存复活。发生冲突先复制当前未保存内容，再刷新核对。
+发送确认的身份／草稿、分支恢复草稿／确认、创建时草稿转移分别原子提交。
+新草稿局部模型选择随草稿保存，不再修改全局默认；已开始创建的重试仍使用原始模型。
+
+降级到旧前端不会把 IndexedDB 记录回填到 localStorage；因此旧页面不能恢复升级后新增的草稿和
+待确认操作。不要为了降级清除浏览器站点数据；先核对未确认操作，保留当前页面中的未保存内容。
+pagehide 只做尽力保存，不承诺真实关页一定提交；浏览器驱逐／手动清除站点数据仍会丢失本地恢复
+记录，不能把它当作服务器备份。本次实现不自动改写用户浏览器，实际迁移只在使用新前端访问时发生。
+
+## 请求预算与压缩校准：不额外增加 schema / 协议版本
 
 本次预算校准复用已有 `message_parts.payload` 中的内部 ResponseEnd，不新增表、列、历史日志或
-公开 DTO，不需要数据库 schema 升级或数据迁移；当前 schema 仍为 21，Web 协议仍为 v11。
+公开 DTO，不需要数据库 schema 升级或数据迁移；该机制交付时为 schema 21／v11，当前模型
+默认变更的 schema 22／v12 见顶部。
 压缩仍只替换模型上下文投影，原消息、Part、工具结果和图片继续保存在既有历史中，不重写或
 回填旧记录。原始 App 消息、内部调试和 export 可查看 checkpoint 来源；公共消息、过程页、
 观察增量及 `session/debugMessages` 索引不暴露内部 budget，本次不新增 Web UI。
@@ -63,7 +146,7 @@ schema 后验证完整候选，但不替换冻结 Instructions，仍原子确认
 名称写入已有 `Session.name` 并随 `list_agents` 返回，不增加 `purpose` 或数据库字段，亦不改变
 Web 协议结构，无需增加 schema 迁移。已有会话名称及历史工具参数保持原样，不批量重命名或改写。
 
-## 当前：Bot 与渠道持久化：schema 21
+## 历史：Bot 与渠道持久化：schema 21
 
 schema 21 在 web schema 20 上增加 `bots`、`channels`、`channel_inputs`、`bot_tasks`、
 `channel_deliveries` 和 `channel_cursors`。Bot 仍是普通根 Session，不引入第二套执行生命周期。
@@ -73,7 +156,7 @@ context 均不改写。渠道入站去重以同事务持久化的 `(channel_id, 
 将保留的历史消息重新绑定到新会话；删除前请求也不能通过新绑定回复。已有回执和 MessageId
 保持不变，本次修复不增加 schema 或回填数据。
 
-正常启动只接受新库或 schema 21。web schema 20 在任何 recover 前明确拒绝并提示迁移；
+schema 21 版本正常启动只接受新库或 schema 21；当前版本还需继续升级至 22、23。web schema 20 在 recover 前明确拒绝并提示迁移；
 先停止使用目标目录的全部 Ash 进程，再预览并显式应用：
 
 ```sh
@@ -305,7 +388,7 @@ MCP 图片及结构化结果进入现有工具内容链路；音频及不支持�
 
 ## 数据边界
 
-当前 SQLite schema 为 21。正常启动仅支持新建库或同版本库；旧版本（包括 web schema 20）和未知版本
+当前 SQLite schema 为 23。正常启动仅支持新建库或同版本库；旧版本（包括 schema 21／22）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
 编辑已消费输入的保留前缀与 `preserved` 终态只改变运行时物化和公开结果，不需要 schema 迁移，
@@ -318,8 +401,8 @@ schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes`
 退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
 `scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
 2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见该次迁移的历史提交；
-这是历史操作，不表示已升级到当前 schema 21。本轮没有迁移用户目录或重启服务；离线升级链为
-15 → 16 → 17 → 18 → 19 → 20 → 21，最后两步的边界见本文顶部。
+这是历史操作，不表示已升级到当前 schema 23。本轮没有迁移用户目录或重启服务；离线升级链为
+15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23，各阶段边界见本文顶部。
 
 schema 6 为会话增加 `updated_at`。当前规则：创建或复制时初始化，仅新的 Followup / Steer
 入队时与消息同事务更新，不区分输入来源，取现有时间与入队时间的最大值，不因时钟回拨而倒退。
@@ -395,7 +478,7 @@ Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_pay
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
 旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6。
-后续需依次升级至 schema 21；重建历史上下文的限制见本文顶部。
+后续需依次升级至 schema 23；重建历史上下文的限制见本文顶部。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 

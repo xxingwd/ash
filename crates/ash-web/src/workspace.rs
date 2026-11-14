@@ -1,17 +1,23 @@
 //! Read-only project resources. Paths retain the same semantics as Ash file tools.
 use super::{registered_project, ApiError, WebState};
 use axum::{
+    body::{Body, Bytes},
     extract::{Query, State},
+    http::{header, HeaderValue},
+    response::{IntoResponse, Response},
     Json,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
+use tokio_util::sync::CancellationToken;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -128,43 +134,233 @@ async fn read_bytes(state: &WebState, path: PathBuf) -> Result<Vec<u8>, ApiError
         _ = tokio::time::sleep(DEADLINE) => { cancellation.cancel(); Err(read_error("读取超时")) },
     }
 }
-#[derive(Serialize)]
-pub(super) struct FilePreview {
+/// Only the file endpoint accepts a download flag; tree/Git queries remain strict.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileRequest {
+    directory: PathBuf,
+    #[serde(default)]
     path: PathBuf,
-    text: Option<String>,
-    image: Option<String>,
-    binary: bool,
+    download: Option<u8>,
 }
+
 pub(super) async fn file(
     State(state): State<WebState>,
-    Query(query): Query<ResourceRequest>,
-) -> Result<Json<FilePreview>, ApiError> {
-    let (_, path) = query.resolve(&state).await?;
-    let bytes = read_bytes(&state, path.clone()).await?;
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
+    Query(query): Query<FileRequest>,
+) -> Result<Response, ApiError> {
+    if query.download.is_some_and(|value| value != 1) {
+        return Err(ApiError::BadRequest(
+            "download must be 1 when specified".into(),
+        ));
+    }
+    let cancellation = state.shutdown.child_token();
+    // Dropping the request (including a disconnected client) cancels a pending open.
+    let _guard = cancellation.clone().drop_guard();
+    let operation = async {
+        let (_, path) = ResourceRequest {
+            directory: query.directory,
+            path: query.path,
+        }
+        .resolve(&state)
+        .await?;
+        let worker = cancellation.clone();
+        let target = path.clone();
+        let (opened, length) = tokio::task::spawn_blocking(move || {
+            let opened =
+                ash_tools::open_regular(&target, "read", &worker, Instant::now() + DEADLINE)
+                    .map_err(read_error)?;
+            let length = opened.metadata().map_err(read_error)?.len();
+            Ok::<_, ApiError>((opened, length))
+        })
+        .await
+        .map_err(ApiError::internal)??;
+        let mut reader = tokio::fs::File::from_std(opened);
+        let download = query.download == Some(1);
+        let (body, mime) = if download {
+            // Sniff a bounded prefix before headers, keeping the same opened file.
+            let mut prefix = vec![0; length.min(512) as usize];
+            reader.read_exact(&mut prefix).await.map_err(read_error)?;
+            let mime = content_type(&path, &prefix);
+            let body = Body::from_stream(file_stream(
+                reader,
+                Bytes::from(prefix),
+                length,
+                state.shutdown.clone(),
+            ));
+            (body, mime)
+        } else {
+            let bytes = preview_bytes(reader, length).await?;
+            let mime = content_type(&path, &bytes);
+            (Body::from(bytes), mime)
+        };
+        let mut response = body.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            mime.parse().map_err(ApiError::internal)?,
+        );
+        headers.insert(header::CONTENT_LENGTH, length.into());
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        // A navigated HTML/SVG resource gets an opaque origin, just like the
+        // preview iframe. Scripts may run but never with the application's origin.
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox allow-scripts; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            disposition(&path, download)
+                .parse()
+                .map_err(ApiError::internal)?,
+        );
+        Ok(response)
+    };
+    tokio::select! {
+        biased;
+        () = state.shutdown.cancelled() => Err(ApiError::Unavailable("服务正在关闭".into())),
+        result = tokio::time::timeout(DEADLINE, operation) => {
+            result.map_err(|_| read_error("打开或预览读取超时"))?
+        }
+    }
+}
+
+async fn preview_bytes(reader: impl AsyncRead + Unpin, length: u64) -> Result<Vec<u8>, ApiError> {
+    if length > MAX_BYTES as u64 {
+        return Err(ApiError::PayloadTooLarge(
+            "文件预览超过 2 MiB，请下载文件".into(),
+        ));
+    }
+    // Read one byte beyond the cap to detect growth, without unbounded allocation.
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(read_error)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(ApiError::PayloadTooLarge(
+            "文件预览超过 2 MiB，请下载文件".into(),
+        ));
+    }
+    if bytes.len() as u64 != length {
+        return Err(ApiError::Conflict(
+            "文件在读取期间变化，请刷新后重试".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Each poll reads at most one chunk. Dropping the body drops the reader; no
+/// download task or whole-file buffer survives a disconnected client.
+fn file_stream(
+    reader: impl AsyncRead + Unpin + Send + 'static,
+    prefix: Bytes,
+    length: u64,
+    shutdown: CancellationToken,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    futures::stream::try_unfold(
+        (reader, Some(prefix), length, shutdown),
+        |(mut reader, mut prefix, remaining, shutdown)| async move {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let bytes = if let Some(prefix) = prefix.take().filter(|bytes| !bytes.is_empty()) {
+                if shutdown.is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "服务正在关闭",
+                    ));
+                }
+                prefix
+            } else {
+                let mut bytes = vec![0; remaining.min(64 * 1024) as usize];
+                let count = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted, "服务正在关闭",
+                    )),
+                    count = reader.read(&mut bytes) => count?,
+                };
+                if count == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "file shortened during download",
+                    ));
+                }
+                bytes.truncate(count);
+                Bytes::from(bytes)
+            };
+            let remaining = remaining - bytes.len() as u64;
+            Ok(Some((bytes, (reader, prefix, remaining, shutdown))))
+        },
+    )
+}
+
+fn content_type(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
     } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
+        "image/jpeg"
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
+        "image/gif"
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
+        "image/webp"
     } else {
-        None
-    };
-    let image = mime.map(|mime| format!("data:{mime};base64,{}", STANDARD.encode(&bytes)));
-    let text = if image.is_none() && !bytes.contains(&0) {
-        String::from_utf8(bytes).ok()
-    } else {
-        None
-    };
-    let binary = text.is_none() && image.is_none();
-    Ok(Json(FilePreview {
-        path,
-        text,
-        image,
-        binary,
-    }))
+        match path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("html" | "htm") => "text/html; charset=utf-8",
+            Some("svg") => "image/svg+xml",
+            Some("xhtml") => "application/xhtml+xml",
+            Some("js" | "mjs" | "cjs") => "text/javascript; charset=utf-8",
+            Some("css") => "text/css; charset=utf-8",
+            Some("json" | "map") => "application/json",
+            _ if !bytes.contains(&0)
+                && std::str::from_utf8(bytes)
+                    .map_or_else(|error| error.error_len().is_none(), |_| true) =>
+            {
+                "text/plain; charset=utf-8"
+            }
+            _ => "application/octet-stream",
+        }
+    }
+}
+
+fn disposition(path: &Path, download: bool) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '"' | '\\' | '/') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let fallback: String = name
+        .chars()
+        .map(|ch| if ch.is_ascii() { ch } else { '_' })
+        .collect();
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        // RFC 8187 attr-char; encode %, apostrophes, spaces and UTF-8 bytes.
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    let kind = if download { "attachment" } else { "inline" };
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 struct GitOutput {
@@ -654,3 +850,7 @@ mod tests {
         assert_eq!(commits[1].subject, "root");
     }
 }
+
+#[cfg(test)]
+#[path = "workspace/file_tests.rs"]
+mod file_tests;

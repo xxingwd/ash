@@ -42,7 +42,7 @@ try {
               ],
       };
     else if (resource === 'path') json = { path, directory: false };
-    else if (resource === 'file') json = { path, text: 'fn main() {}', image: null, binary: false };
+    else if (resource === 'file') return route.fulfill({ contentType: 'text/plain', body: 'fn main() {}' });
     else return route.abort();
     return route.fulfill({ json });
   });

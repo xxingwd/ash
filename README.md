@@ -15,9 +15,30 @@ Web 的 **Bots** 入口管理项目协调者、统一 Profile 和消息通道。
 Session/Runtime，异步委派直属子 Agent，按原请求显式回复；暂停和重启不会被报告自动解除。
 每个 Bot 最多一个渠道：Local 本地消息、飞书原生 HTTPS 回调、QQ 官方 WSS 或微信 iLink
 Bot 长轮询。多个渠道分别创建 Bot，不自动跨渠道转发或通知。
-平台账号需要自己的准入和凭证；密钥使用环境变量引用。使用、schema 21 显式迁移及
-信任边界见 [Bots 与消息通道](docs/bots.md)。已有 schema 20 数据需停机离线迁移；
-不会在服务启动时自动升级。
+平台账号需要自己的准入和凭证；密钥使用环境变量引用。Bot 可显式覆盖或跟随普通默认模型，
+全局设置分别维护普通／子 Agent 默认，新草稿选择只影响本地待创建会话。
+使用、schema 23 显式迁移及信任边界见 [Bots 与消息通道](docs/bots.md)。已有旧 schema 数据
+需停机按版本逐级离线迁移；不会在服务启动时自动升级。
+
+Web 草稿和待确认操作存于 IndexedDB，保留精确重试身份，存储失败不发送新请求；多标签页
+冲突明确提示，不覆盖其他页的新草稿。浏览器存储不是永久备份，升级边界见 [MIGRATING](MIGRATING.md)。
+
+## 可嵌入 SDK
+
+Rust 应用可通过 `ash_agent::memory` 注入模型、工具和初始上下文，独立运行、观察、取消并取得完整
+已确认结果，无需 App／Web／SQLite。运行时保留类型化失败；观察不会承担确认控制。
+使用方式与保证边界见 [独立内存 Agent SDK](docs/embedded-agent.md)，可运行
+`cargo run -p ash-agent --example memory` 查看公开 API 的确定性工具往返示例。
+
+持有 App 的受信 Rust 程序还可使用 [程序协作入口](docs/programmatic-collaboration.md)，
+以稳定 OperationId 创建／派发／查询／等待／中断直属子 Agent，不伪造模型工具调用；示例
+`cargo run -p ash-app --example collaboration` 使用独立临时数据目录。
+
+## 文件资源
+
+Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 上限，下载由浏览器流式保存，不受
+预览大小限制；标题栏、文件行和文件菜单均提供下载。HTML／SVG 保持沙箱隔离，目录仍不是沙箱。
+这是 HTTP 资源响应由 JSON／Base64 切至原始字节的前后端同步变更，见 [协议](PROTOCOL.md)。
 
 ## 下载与发布
 

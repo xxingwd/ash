@@ -289,15 +289,61 @@ on connection, after local model changes, and when opening the model selector. D
 model-configuration changes do not broadcast to other clients; they read on their next load or selector open.
 Submissions keep their originating session when the user navigates away; navigation only controls
 which pane receives route and feedback updates.
-The first visit restores its local draft and pending request identities in either layout.
-Drafts use only `ash.input.<project>/<session>`; legacy `ash.draft.*` keys are neither restored nor deleted.
-The only submission-mode compatibility is at local recovery: a pre-v10 `ash.uncertain.*` record
-without mode restores as `steer`, preserving its original request identity. New records always save
-mode explicitly. Retain this normalization while upgrading existing browser storage is supported;
-remove it only at an explicit storage reset/version boundary that handles unresolved submissions
-without silently retrying them as Followup. It is not a server wire fallback.
-`preferences.ts` owns browser storage access; creating a view does not import application state.
-Navigation prepares session views before publishing pane targets; rendering only reads prepared views.
+The first visit asynchronously restores its local draft and pending request identities before publishing
+a pane target; concurrent preparation of the same target shares the same view/workspace. Obsolete
+navigation cannot publish an older target, and deleted views reject pending restores and saves.
+Drafts use `ash.input.<project>/<session>` keys in the IndexedDB `ash-recovery` database (version 1,
+`recovery` object store). Legacy `ash.draft.*` keys are neither restored nor deleted. The other record
+kinds are `ash.uncertain.*`, `ash.create.*`, `ash.copy.*`, and `ash.branch.*`; they keep the exact original
+operation identities and parameters. `recovery.ts` owns these typed records through `idb`;
+`preferences.ts` only handles optional lightweight localStorage preferences such as theme and layout.
+
+On first access, a legacy localStorage recovery record is migrated only when no IndexedDB record
+exists. Its transaction must commit before removing the unchanged source. Existing values and null
+tombstones take precedence; malformed legacy sources are retained and reported, not used to replace
+valid current state. The only submission-mode compatibility is a pre-v10 uncertain record without
+mode, which restores as `steer`. This is not a server wire fallback. Close old-version tabs before
+upgrading: a localStorage-only page cannot receive IndexedDB version-change notifications and its
+in-memory operations cannot be coordinated by the new storage layer. Downgrading does not copy new
+IndexedDB records back to localStorage.
+
+Every update compares an opaque persisted revision in its write transaction. Another tab's newer
+save or cleanup produces a visible conflict instead of overwriting it; copy the unsaved text before
+refreshing to reconcile. Tombstones prevent a stale writer from resurrecting a cleared record.
+Operations are persisted before their RPC is sent, and transaction failure prevents that new RPC.
+Creation transfers the draft and clears its source/request in one transaction. Successful send
+confirmation clears uncertain identity and its unchanged draft together; an edit/fork result draft
+is persisted with the branch acknowledgement before changing the composer. New text or attachments
+are not cleared by an older confirmation. Unknown outcomes retain their original records; reconnect
+does not add automatic offline replay. Duplicate deletion notifications share cleanup work.
+
+Draft saves are debounced, with required saves awaited at submit boundaries. Visibility/pagehide
+only attempt best-effort saving: closing a page is not a guaranteed final commit. Quota, unavailable
+storage, upgrade/blocked connections, corruption and conflicts are reported; there is no localStorage
+fallback. The browser may still evict its data: IndexedDB is recovery storage, not a durable server
+backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-tab, large-attachment
+and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
+it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
+conflicts against production RPC/SQLite. `src/recovery.test.ts` and `src/session-recovery.test.ts`
+test the real request/transaction boundaries with fake-indexeddb.
+
+New-project model selection belongs to that draft (`DraftInput.model`), including an otherwise empty
+draft. It no longer calls `model/setDefault` or changes another project's default. A first submission
+freezes the resolved local-or-global choice in `CreateRequest.model`; an existing session still uses
+`session/setModel`. Model settings offer separate ordinary and optional child defaults, persisted in
+SQLite preferences through `model/defaults` / `model/setDefault` / `model/setChildDefault`, not duplicated
+in provider YAML. Clearing the child choice follows the ordinary default. Saving defaults does not
+rewrite existing ordinary sessions or children. A new child resolves the child default independently
+of its parent's chosen model.
+
+Bot management uses nullable `model_override`, not the resolved session model, to display and edit
+“跟随普通默认”. Following is resolved at the next execution, while explicit overrides remain independent.
+Older Bots migrate to their current explicit model under schema 22; the original creation identity
+is not used to infer current follow intent. Generic Bot session model changes set an explicit override.
+Unresolved catalog references stay visible for correction; new invalid settings are rejected. The
+protocol v12 client and server must upgrade together. Run `npm run test:model-defaults` for default
+settings, failure/disable/reload behavior, local draft isolation and Bot follow persistence.
+Creating a view does not import application state; rendering only reads prepared views.
 If transferring an input to its server session fails, the original input and creation request remain
 available; navigation reports the failure and restores the address to the current pane.
 The composer uses CSS `field-sizing: content` with responsive height limits, so existing text
@@ -427,6 +473,34 @@ Buttons call the same functions directly. To change a shortcut everywhere, edit 
 in the table, including any alternate bindings.
 Keyboard events inside sandboxed HTML/web preview iframes stay in those documents;
 application shortcuts resume when focus returns to the surrounding workspace controls.
+
+## Raw file preview and downloads
+
+`workspace-api.ts` uses one encoded URL builder for `/api/workspace/file`. Preview returns raw bytes,
+not JSON/Base64: text is bounded to 2 MiB by declared and actually read bytes, with strict UTF-8/binary
+recognition and cancellation on overflow. Images use direct URLs after a header probe; the server
+enforces the same actual preview limit on the image request too. Both responses use no-store, so an
+explicit refresh can reload mutable content; zero duplicate transfer is not promised.
+
+HTML preview remains in a sandboxed iframe. Raw HTML/SVG responses additionally carry CSP sandbox
+without allow-same-origin and nosniff, preventing trusted app-origin execution even when navigated.
+Failed, binary and oversized previews still offer native downloads. `download=1` keeps original bytes,
+a safe UTF-8 filename and length, and streams bounded chunks without the preview size or overall
+10-second deadline; open timeout, shutdown cancellation and disconnect release remain enforced.
+
+The preview ResourceHeader, Explorer file-row action and Kobalte file menu share `FileDownload` /
+`FileDownloadMenu`. Browser anchors own streaming and save/cancel UI; the app never buffers a complete
+download into a Blob. Downloading does not select a different file or rebuild a ready preview/tree,
+and pointer activation preserves the current text selection and focus. Ready detail entries retain
+nodes/reading state; switching away from unfinished details removes those entries and aborts their
+request, while selecting the same target does not start redundant IO.
+
+Registered project validation and existing path semantics are shared: absolute/outside paths and
+ordinary symlinks remain allowed; directories, FIFOs and devices are rejected, not treated as a
+sandbox. Directory ZIP, Range, multi-select download management and a browser full-file cache are
+not part of this change. The raw response replaces the previous HTTP JSON contract, so deploy frontend
+and backend together. Run `npm run test:file-download` against an isolated browser fixture for actual
+saved bytes/filenames, sandbox, loading cancellation, DOM/focus/selection, keyboard and touch targets.
 
 ## Host and client semantics
 
@@ -839,7 +913,7 @@ starting Vite. Mock-only suites need no backend. Other browser suites can use th
 URL directly. Run `test:settings` after suites that depend on the fixture model catalog, because it
 intentionally edits that isolated catalog.
 
-The Web handshake is protocol v11 with a service instance UUID. Subscribe returns only its ID;
+The Web handshake is protocol v12 with a service instance UUID. Subscribe returns only its ID;
 initial snapshots, read pages and updates share the observation stream. Session history and queue
 pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
 with additional five-message pages, and prefetches near the top while preserving the reading anchor.
@@ -867,22 +941,22 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. 
 suite list above for source-module checks; pagination, progressive-history and large-message suites
 can use production assets.
 
-工具详情使用协议 v11：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
+工具详情使用协议 v12：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
 Preparing 已有完整调用和有界预览；展开显示等待执行，尚不读取完整输入。执行阶段不等于参数生成阶段。
 归档使用 `session/setArchived { session_id, archived, expected_revision }`，旧 `setMark` 不再接受。
 Context 支持 instructions、skill_catalog、active_skill、mcp_catalog、section 与 environment。
 Section 以 source/key 标识，null 撤销、空字符串保留为空正文；Environment 展示宿主记录的历史环境。
 内部 frozen ContextRecord、baseline system 和 ResponseEnd/ContinuationReset 不进入公开 DTO。
-当前 SQLite schema 为 21，正常启动不接受旧库。停止使用目标数据目录的所有 Ash 进程后，先运行
-`python3 scripts/migrate-schema21.py --data-dir ~/.ash` 预览 20 → 21，再显式加 `--apply` 应用。
-更早版本按 18 → 19 → 20 → 21 顺序离线迁移；完整备份、锁与历史信息重建限制见 [MIGRATING.md](../MIGRATING.md)。
+当前 SQLite schema 为 23，正常启动不接受旧库。停止使用目标数据目录的所有 Ash 进程后，先运行
+`python3 scripts/migrate-schema23.py --data-dir /path/to/data` 预览 22 → 23，再显式加 `--apply` 应用。
+更早版本按 18 → 19 → 20 → 21 → 22 → 23 顺序离线迁移；完整备份、锁与历史信息重建限制见 [MIGRATING.md](../MIGRATING.md)。
 旧 Agents 概览仅由历史 schema 16 离线迁移保留为 Text。
 
 Run `node web/prompt-context.test.js` against an isolated Vite URL (`ASH_WEB_TEST_URL`) to check
 Section/Environment disclosures, historical environment values and retained context DOM/focus after later replies.
 
-### Unified input (protocol v11)
+### Unified input (protocol v12)
 
 Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
 `send` requires an explicit `mode` (followup, steer or inject); `session/promote` promotes a queued
@@ -899,7 +973,7 @@ The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATIO
 Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
 browser tests to check input loading, source links and answer DOM continuity.
 
-### Conversation process pagination (protocol v11)
+### Conversation process pagination (protocol v12)
 
 Initial messages contain explicit overview facts and directly visible Parts. Expanding a process reads at most
 50 Parts with a 256 KiB target; one larger Part occupies its own page up to the 8 MiB hard limit.

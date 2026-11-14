@@ -4,6 +4,19 @@ Session 保存 parent_id/root_id；单 Runtime 独占投递、调度、等待、
 Agent 只在执行 Message 时运行，空闲会话仍可持久接收输入。Message 保存正文，Received Part
 保存本地输入的接收位置；工具结果只返回操作信息，不夹带其他 Agent 的报告。
 
+## 受信程序入口
+
+持有 App 的受信 Rust 程序通过 `App::collaboration(owner, source)` 使用 typed 创建、Followup／Inject、
+查询、等待与中断；与模型工具共用同一关系／事务／调度内核，不伪造 ToolContext 或工具 Part。
+source 是 owner 的真实已接受输入，只作因果来源；授权来自私有宿主句柄，不从消息正文或 ID 推导。
+宿主代表 Session 发起操作，来源投影不证明模型生成了请求。当前不向 RPC 开放任意宿主身份构造。
+
+宿主 mutation 使用 owner 范围的 OperationId，同身份同参数返回原收据、改参冲突；接受 ledger
+持久至 owner 删除，target 删除不清收据，重放不重建子 Agent、不重新启动或改投当前 Branch。
+创建／首输入／Bot 原请求关联同事务；中断绑定接受时的 execution，重放不能取消后续任务。
+程序 wait 是有界进程内等待，不占模型／工具许可、不改变执行并发账本，取消不取消目标；持久
+Workflow 等待另行建模。完整公开 API、保留期与示例见 [程序协作](docs/programmatic-collaboration.md)。
+
 ## 工具
 
 | 工具 | 参数 | 行为 |

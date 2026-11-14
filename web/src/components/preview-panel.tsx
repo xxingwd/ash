@@ -3,7 +3,7 @@ import { ScrollArea } from './scroll-area';
 import { IconButton } from './icon-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
+import { Show, createEffect, createMemo, createSignal, on, type JSX } from 'solid-js';
 import { createAbortableResource } from '../resource';
 import { readFile } from '../workspace-api';
 import type { ResourceView } from '../detail-state';
@@ -14,6 +14,7 @@ import { Markdown } from './markdown';
 import { Icon } from './icon';
 import { ResourceTitle } from './resource-title';
 import { FileViewer } from './file-viewer';
+import { FileDownload } from './file-download';
 
 function FileContent(props: {
   target: Extract<PreviewTarget, { kind: 'file' }>;
@@ -22,9 +23,17 @@ function FileContent(props: {
 }) {
   const [result, { refetch, lastValue }] = createAbortableResource(() => props.target, readFile);
   const [reading, setReading] = props.view?.reading ?? createSignal(true);
+  const [imageError, setImageError] = createSignal(false);
+  createEffect(
+    on(
+      () => lastValue()?.image,
+      () => setImageError(false),
+    ),
+  );
   const text = createMemo(() => lastValue()?.text ?? '');
   createEffect(() => {
-    if (result.error || lastValue()) props.view?.ready[1](true);
+    const file = lastValue();
+    if (result.error || (file && !file.image)) props.view?.ready[1](true);
   });
   return (
     <>
@@ -32,6 +41,7 @@ function FileContent(props: {
         actions={
           <>
             {props.navigation}
+            <FileDownload directory={props.target.directory} path={props.target.path} />
             <Show when={/\.(md|markdown|html?)$/i.test(props.target.path)}>
               <Tooltip content={reading() ? '查看源码' : '阅读预览'}>
                 <TooltipTrigger
@@ -74,7 +84,10 @@ function FileContent(props: {
             <Show
               when={file().text !== null}
               fallback={
-                <Show when={file().image} fallback={<p class="resource-empty">二进制文件暂不支持预览。</p>}>
+                <Show
+                  when={file().image}
+                  fallback={<p class="resource-empty">二进制文件暂不支持预览，请下载查看。</p>}
+                >
                   {(image) => (
                     <ScrollArea
                       position={props.view?.scroll}
@@ -82,7 +95,19 @@ function FileContent(props: {
                       tabIndex={0}
                       aria-label="图片预览"
                     >
-                      <img src={String(image())} alt={props.target.path} />
+                      <img
+                        src={String(image())}
+                        alt={props.target.path}
+                        hidden={imageError()}
+                        onLoad={() => props.view?.ready[1](true)}
+                        onError={() => {
+                          setImageError(true);
+                          props.view?.ready[1](true);
+                        }}
+                      />
+                      <Show when={imageError()}>
+                        <p class="resource-error">图片无法预览，请下载查看。</p>
+                      </Show>
                     </ScrollArea>
                   )}
                 </Show>

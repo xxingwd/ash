@@ -9,6 +9,7 @@ mod domain;
 mod extensions;
 mod models;
 mod observation;
+mod operations;
 mod persistence;
 mod preview;
 mod project;
@@ -29,10 +30,14 @@ pub use bots::*;
 pub use config::AppConfig;
 pub use domain::*;
 pub use models::{
-    Config as ModelConfiguration, Model as ModelDefinition, ModelList, ModelOption, Models,
-    Provider as ProviderDefinition,
+    Config as ModelConfiguration, Model as ModelDefinition, ModelDefaults, ModelList, ModelOption,
+    Models, Provider as ProviderDefinition,
 };
 pub use observation::{Observed, Observer};
+pub use operations::{
+    AgentProfile, AgentReceipt, AgentState, AgentTask, Collaboration, CreateAgent, OperationId,
+    TargetState, WaitAgents, WaitReason, WaitResult,
+};
 pub use preview::{StepPhase, StepPreview, StepPreviewBody};
 pub use project::canonical_working_dir;
 pub use read_model::*;

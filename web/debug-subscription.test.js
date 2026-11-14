@@ -21,7 +21,7 @@ try {
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'debug-retry' };
+        return { protocol_version: 12, instance_id: 'debug-retry' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':

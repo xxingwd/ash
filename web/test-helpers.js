@@ -2,6 +2,85 @@ import assert from 'node:assert/strict';
 
 const toolDetails = new WeakMap();
 
+// Use the browser's actual storage boundary, independent of development/production module URLs.
+async function recoveryRecord(page, key, value, write = false) {
+  return page.evaluate(
+    async ({ key, value, write }) => {
+      const database = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('ash-recovery', 1);
+        request.onupgradeneeded = () => request.result.createObjectStore('recovery');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        return await new Promise((resolve, reject) => {
+          const transaction = database.transaction('recovery', write ? 'readwrite' : 'readonly');
+          const store = transaction.objectStore('recovery');
+          const request = write
+            ? store.put({ revision: crypto.randomUUID(), value }, key)
+            : Array.isArray(key)
+              ? key.map((target) => store.get(target))
+              : store.get(key);
+          transaction.oncomplete = () =>
+            resolve(
+              write ? value : Array.isArray(request) ? request.map((item) => item.result) : request.result,
+            );
+          transaction.onabort = () => reject(transaction.error ?? new Error('Recovery transaction aborted'));
+          transaction.onerror = () => reject(transaction.error);
+        });
+      } finally {
+        database.close();
+      }
+    },
+    { key, value, write },
+  );
+}
+
+export async function readRecoveryRecord(page, key) {
+  return recoveryRecord(page, key);
+}
+
+export async function readRecoveryRecords(page, keys) {
+  return recoveryRecord(page, keys);
+}
+
+export async function readRecoveryValue(page, key) {
+  return (await readRecoveryRecord(page, key))?.value ?? null;
+}
+
+export async function seedRecovery(page, key, value) {
+  await recoveryRecord(page, key, value, true);
+}
+
+export async function waitForRecoveryValue(page, key, matches, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  let value;
+  do {
+    value = await readRecoveryValue(page, key);
+    if (matches(value)) return value;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } while (Date.now() < deadline);
+  assert.fail(`Recovery value did not match for ${key}: ${JSON.stringify(value)}`);
+}
+
+// Abort the real write transaction: a successful put request alone is not durable.
+export async function failRecoveryWrites(page, key) {
+  await page.evaluate((key) => {
+    // The original is always invoked with the store receiver, then restored to its prototype.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const original = { put: IDBObjectStore.prototype.put };
+    IDBObjectStore.prototype.put = function (value, target) {
+      const request = original.put.call(this, value, target);
+      if (this.name === 'recovery' && target === key)
+        request.addEventListener('success', () => this.transaction.abort());
+      return request;
+    };
+    window.restoreInputStorage = () => {
+      IDBObjectStore.prototype.put = original.put;
+    };
+  }, key);
+}
+
 export async function waitForApp(page) {
   await page.waitForFunction(
     () => document.querySelector('.app-shell')?.getAttribute('aria-busy') === 'false',
@@ -12,6 +91,7 @@ export async function clickNewSession(page) {
   const button = page.getByRole('button', { name: /^在 .+ 中新建会话$/ }).first();
   await button.locator('..').hover();
   await button.click();
+  await page.waitForURL((url) => /^\/(?:board\/)?projects\/[^/]+$/.test(url.pathname));
 }
 
 // Observe PTY output independently of xterm's DOM or WebGL renderer.
@@ -539,7 +619,9 @@ export async function mockConversation(
         return null;
       }
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'fixture-instance' };
+        return { protocol_version: 12, instance_id: 'fixture-instance' };
+      case 'model/defaults':
+        return { model: 'fixture/coding', child_model: null };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -672,7 +754,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 11 });
+    await call('initialize', { protocol_version: 12 });
     return await call(method, params);
   } finally {
     socket.close();

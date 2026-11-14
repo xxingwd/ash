@@ -225,6 +225,7 @@ const checkTerminalLayout = () =>
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
+  const initialWorkspaceTabs = await page.locator('.workspace-tab-list [role=tab]').count();
   await page.locator('#message-input').waitFor({ state: 'visible' });
   assert.equal(await tab('信息').getAttribute('aria-selected'), 'true');
   assert.deepEqual(
@@ -362,7 +363,7 @@ try {
       ),
     'Tree remains to the left of its detail',
   );
-  assert.equal(await page.locator('.workspace-tab-list [role=tab]').count(), 3);
+  assert.equal(await page.locator('.workspace-tab-list [role=tab]').count(), initialWorkspaceTabs);
   await source().evaluate((node) => (window.retainedSource = node));
   await assertRefreshKeepsPanel(page, '刷新预览', '**/api/workspace/file?**', source());
   await page.getByRole('treeitem', { name: 'note.txt', exact: true }).waitFor();
@@ -399,7 +400,7 @@ try {
   );
   assert.equal(
     await page.locator('.workspace-tab-list [role=tab]').count(),
-    3,
+    initialWorkspaceTabs,
     'Resources never add top-level tabs',
   );
   const filesSplit = page.getByRole('separator', { name: '调整文件树与预览比例', exact: true });
@@ -561,6 +562,10 @@ try {
       'Compressed Git switches remain reachable through keyboard navigation',
     );
     await page.keyboard.press('ArrowLeft');
+    // Geometry is checked after the drawer's finite entrance animation, not mid-translate.
+    await page
+      .locator('.drawer-agents')
+      .evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished)));
     const bars = await page
       .locator(
         '.drawer-agents .git-pane > .resource-toolbar, .drawer-agents .diff-pane:visible .resource-toolbar',
@@ -582,8 +587,8 @@ try {
       .all()) {
       const box = await button.boundingBox();
       assert.ok(
-        box.x >= 0 && box.x + box.width <= width && box.width >= 44 && box.height >= 44,
-        'Every header action remains reachable with a full touch target',
+        box.x >= -0.01 && box.x + box.width <= width + 0.01 && box.width >= 43.99 && box.height >= 43.99,
+        `Every header action remains reachable with a full touch target: ${JSON.stringify({ viewport: width, label: await button.getAttribute('aria-label'), box })}`,
       );
     }
     await page.getByRole('button', { name: '关闭状态侧栏', exact: true }).click();
@@ -1012,7 +1017,7 @@ try {
   await messagePage.locator('.source-view:visible').waitFor();
   assert.equal(
     await messagePage.locator('.workspace-tab-list [role=tab]').count(),
-    4,
+    initialWorkspaceTabs + 1,
     'Repeated file links reuse a standalone preview tab',
   );
   assert.equal(

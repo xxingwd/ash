@@ -40,7 +40,13 @@ export function createDetails() {
       existing?.kind === 'file' && target.kind === 'file' && existing.line !== target.line
         ? target
         : (existing ?? target);
-    const next = [...entries().filter((item) => item !== existing), entry].slice(-4);
+    // Only completed details are worth retaining. Removing an obsolete pending entry
+    // unmounts its resource owner, whose cleanup aborts the outstanding request.
+    // Repeated selection of the same entry keeps that pending owner untouched.
+    const next = [
+      ...entries().filter((item) => item !== existing && views.get(item)?.ready[0]()),
+      entry,
+    ].slice(-4);
     if (existing && entry !== existing && views.has(existing)) views.set(entry, views.get(existing)!);
     // A retained viewer keeps its DOM and scroll, but reopening a file starts in reading mode.
     if (selected() !== entry && entry.kind === 'file') views.get(entry)?.reading[1](true);

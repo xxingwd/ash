@@ -241,7 +241,7 @@ async function checkToolDetails(browser, base) {
   const sockets = await mockRpc(page, (call, socket) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'debug-fixture' };
+        return { protocol_version: 12, instance_id: 'debug-fixture' };
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/unsubscribe':

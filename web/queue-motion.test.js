@@ -72,7 +72,7 @@ async function fixture(page) {
   await mockRpc(page, async (call, socket) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'queue-motion-fixture' };
+        return { protocol_version: 12, instance_id: 'queue-motion-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',

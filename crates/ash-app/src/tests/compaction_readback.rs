@@ -1,5 +1,5 @@
 //! Deterministic plumbing coverage, not a test of an LLM understanding references.
-//! The summary is synthetic; original image history is never compacted away here.
+//! Summaries are synthetic; covered images leave model context, not durable history.
 use super::*;
 use ash_core::{Content, ModelId, ToolCallId};
 use std::path::Path;
@@ -237,5 +237,159 @@ async fn deleted_summary_file_references_produce_errors_without_invented_content
     assert_eq!(answer.matches("unavailable:").count(), 2);
     assert!(!answer.contains(NOTE));
     assert!(!answer.contains("image:image/gif:"));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn compacting_the_first_image_exchange_preserves_original_history_and_fork_recovery() {
+    const HANDOFF: &str = "The user supplied a one-pixel GIF; the original task is complete.";
+
+    struct ImageCompactor {
+        calls: AtomicUsize,
+        image: Content,
+    }
+    impl ModelClient for ImageCompactor {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(call < 2, "unexpected model request after compaction");
+            let (input, _) = request.context.current().unwrap();
+            let images = input
+                .content
+                .iter()
+                .filter(|content| matches!(content, Content::Image { .. }))
+                .collect::<Vec<_>>();
+            // Both the original execution and the summary must see the exact GIF,
+            // not a path, an omission marker, or base64 serialized inside text.
+            assert_eq!(images, vec![&self.image]);
+            if call == 1 {
+                assert!(request.tools.is_empty());
+                assert!(request.context.history().is_empty());
+            }
+            let input_tokens = ash_core::estimate_request_tokens(request.view()) as u64;
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text(if call == 0 {
+                    "answer".into()
+                } else {
+                    HANDOFF.into()
+                })),
+                Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(input_tokens),
+                    output_tokens: Some(20),
+                    complete: true,
+                    ..Default::default()
+                })),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let model = Arc::new(ImageCompactor {
+        calls: AtomicUsize::new(0),
+        image: Content::Image {
+            media_type: "image/gif".into(),
+            data: IMAGE.to_vec().into(),
+        },
+    });
+    let app = open(data.path(), model.clone()).await;
+    let session = root(&app, workspace.path()).await;
+    let original = Input {
+        content: vec![
+            Content::Text("Inspect this original picture. ".repeat(2000)),
+            model.image.clone(),
+        ],
+    };
+    let input_id = MessageId::new();
+    send(&app, session, input_id, original.clone(), None)
+        .await
+        .unwrap();
+    app.drain(session).await.unwrap();
+    let before = app.read_session(session).await.unwrap();
+    let covered = before.messages.last().unwrap().id;
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    app.compact(
+        session,
+        app.session(session).await.unwrap().session.revision,
+    )
+    .await
+    .unwrap();
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    let history = app.export_history(session).await.unwrap();
+    let summary_id = history.last().unwrap().id;
+    assert!(history.last().unwrap().parts.iter().any(|part| matches!(
+        &part.body,
+        PartBody::Summary {
+            progress: ash_core::SummaryProgress::Finished {
+                covered_through,
+                covered_part: None,
+                text,
+                ..
+            },
+        } if *covered_through == covered && text == HANDOFF
+    )));
+    assert_eq!(
+        app.message(input_id).await.unwrap().input_content(),
+        original
+    );
+    app.shutdown().await.unwrap();
+
+    let store = Store::open(data.path()).await.unwrap();
+    let compacted = crate::context::load(&store, branch, None, "p/m", "openai", "m", 200000)
+        .await
+        .unwrap();
+    assert_eq!(compacted.model.summary(), Some(HANDOFF));
+    assert!(compacted.model.history().is_empty());
+    let inherited = BranchId::new();
+    store
+        .fork(
+            session,
+            inherited,
+            Some(summary_id),
+            store.session(session).await.unwrap().revision,
+        )
+        .await
+        .unwrap();
+    let before_summary = BranchId::new();
+    store
+        .fork(
+            session,
+            before_summary,
+            Some(covered),
+            store.session(session).await.unwrap().revision,
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+
+    let store = Store::open(data.path()).await.unwrap();
+    let selected = store.session(session).await.unwrap().selected_branch_id;
+    assert_eq!(selected, before_summary);
+    let restored = crate::context::load(&store, selected, None, "p/m", "openai", "m", 200000)
+        .await
+        .unwrap();
+    assert_eq!(restored.model.summary(), None);
+    assert_eq!(restored.model.history().len(), 1);
+    assert_eq!(restored.model.history()[0].0.as_ref(), &original);
+    for compacted_branch in [branch, inherited] {
+        let restored =
+            crate::context::load(&store, compacted_branch, None, "p/m", "openai", "m", 200000)
+                .await
+                .unwrap();
+        assert_eq!(restored.model.summary(), Some(HANDOFF));
+        assert!(restored.model.history().is_empty());
+    }
+    store.close().await.unwrap();
+
+    let app = open(data.path(), model).await;
+    assert_eq!(
+        app.message(input_id).await.unwrap().input_content(),
+        original
+    );
     app.shutdown().await.unwrap();
 }

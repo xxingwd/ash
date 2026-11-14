@@ -124,7 +124,7 @@ await page.addInitScript(
   { project, session },
 );
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 11, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 12, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {

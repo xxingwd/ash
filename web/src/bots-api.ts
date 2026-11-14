@@ -8,11 +8,13 @@ export type BotViewWire = {
     config: BotSessionConfig;
   };
   enabled: boolean;
+  model_override: string | null;
 };
 
 /** Config and revision remain the same REST snapshot, even when display facts advance. */
 export type BotView = Session & {
   enabled: boolean;
+  model_override: string | null;
   config: BotSessionConfig;
 };
 
@@ -53,6 +55,7 @@ function normalizeBot(raw: BotViewWire): BotView {
     profile: config.profile.name,
     bot_enabled: raw.enabled,
     enabled: raw.enabled,
+    model_override: raw.model_override,
     config,
   };
 }
@@ -198,7 +201,7 @@ export function botRevision(bot: BotView) {
 }
 
 export function botModel(bot: BotView) {
-  return bot.model;
+  return bot.model_override;
 }
 
 export function botProfile(bot: BotView) {

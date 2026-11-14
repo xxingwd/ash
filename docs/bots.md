@@ -11,7 +11,8 @@ Bot 是一个使用协调 Profile 的普通根 Session：仍由同一 Runtime �
 
 1. 启动 Web，在已有项目下打开独立 **Bots** 入口，创建 Bot。
 2. 选择内置 Profile 模板并保存实例配置：角色指令、本地/协作工具、Skills、MCP 和模型。
-   保存完整 Profile 值，不是动态引用共享模板；修改在下一次执行生效，活动执行不热替换。
+   模型可选择“跟随普通默认”或显式覆盖；跟随在后续执行准备时解析，活动执行不热替换。
+   Profile 保存完整值，不是动态引用共享模板，修改同样在下一次执行生效。
 3. 为 Bot 配置唯一渠道，设置精确的 conversation 和 sender 白名单；Local 是当前平台的
    本地消息来源，不要求外部平台账号。
 4. 在 Bot 管理入口启用运行，打开会话可查看原有执行历史、队列和子 Agent 树。
@@ -25,18 +26,31 @@ Bot 是一个使用协调 Profile 的普通根 Session：仍由同一 Runtime �
 
 ### 数据目录与升级
 
-当前统一 schema 为 **21**。schema 21 在 web schema 20 上增加 Bot、渠道、入站去重和
+模型回归后当前 schema 为 **23**，协议仍 v12；schema 23 另保存程序协作接受身份，Bot 覆盖机制
+仍来自 schema 22。schema 22 在 21 上增加 Bot 当前 `model_override`，旧 Bot 以当前实际
+模型回填为显式覆盖，不从原始创建配置推断跟随；null 才表示新版显式选择的跟随。
+`BotView.model_override` 与 `session.config.model` 分别表达配置意图和已解析实际模型；
+通用会话切模型对 Bot 同时保存显式覆盖，不能被下一轮跟随悄悄覆盖。
+普通与子默认唯一保存在 SQLite preferences，模型 YAML 只保存目录；子默认空时跟随普通默认，
+Bot 跟随普通默认，不采用子默认。已有子 Agent 不随父或 Bot 切模型批量改变。
+模型目录后来删掉覆盖引用时，执行准备沿用普通默认回退，但保留覆盖选择供管理页核对；新保存的
+无效引用拒绝。跟随／覆盖的变更不改变渠道 request_id 和运行资格。
+
+schema 21 曾在 web schema 20 上增加 Bot、渠道、入站去重和
 出站投递表；项目顺序、Session、Message/Part、图片和 context 正文不改写。遵循仓库原有
-约定，不自动升级数据库。新建独立数据目录最安全；已有 web schema 20 停止宿主后先预览，
-再显式迁移：
+约定，不自动升级数据库。新建独立数据目录最安全；已有库停止宿主后逐级预览、显式迁移：
 
 ```sh
 python3 scripts/migrate-schema21.py --data-dir /path/to/data
 python3 scripts/migrate-schema21.py --data-dir /path/to/data --apply
+python3 scripts/migrate-schema22.py --data-dir /path/to/data
+python3 scripts/migrate-schema22.py --data-dir /path/to/data --apply
+python3 scripts/migrate-schema23.py --data-dir /path/to/data
+python3 scripts/migrate-schema23.py --data-dir /path/to/data --apply
 ```
 
-迁移使用原有离线锁、备份和事务检查，只添加 schema 21 的 Bot 表，不修改既有项目、消息、
-Profile 或 context。更早版本仍需按 `18 → 19 → 20 → 21` 顺序升级。
+迁移使用原有离线锁、备份和事务检查；21 只添加 Bot 表，22 仅增加覆盖模式并保留旧实际选择，
+不修改既有消息、Profile 或 context。更早版本仍需按 `18 → 19 → 20 → 21 → 22 → 23` 顺序升级。
 
 Bot worktree 曾把另一套布局也标记为 schema 20：它已经包含 Bot 表，但没有 web schema 20
 的 `projects.sort_order` 和统一 context 边界。该异构 schema 20 不会被运行时接受，也不会

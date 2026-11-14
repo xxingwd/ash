@@ -24,7 +24,11 @@ const session = makeSession('feedback-bot', 'render-project', {
   profile: 'bot',
   model: 'fixture/coding',
 });
-const bot = { session: { ...session, config: { profile, model: 'fixture/coding' } }, enabled: true };
+const bot = {
+  session: { ...session, config: { profile, model: 'fixture/coding' } },
+  enabled: true,
+  model_override: 'fixture/coding',
+};
 const errors = [];
 
 async function visibleFeedback(dialog, role, text) {

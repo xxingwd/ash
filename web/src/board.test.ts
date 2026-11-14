@@ -1,11 +1,19 @@
-import { visitSession } from './session-view';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import 'fake-indexeddb/auto';
+import { deleteDB } from 'idb';
+import { closeRecovery } from './recovery';
+import { visitSession, sessionViews, projectViews } from './session-view';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { forgetReadings, readingFor } from './pane-state';
 import { paneShows, ui } from './store';
 import { boardCardStatus, filterAgents } from './board';
 import { agentStatus } from './agent-status';
 import { boardStatus } from './pane-state';
 import type { Session } from './protocol';
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
+});
+afterEach(() => vi.unstubAllGlobals());
 
 function session(id: string, extra: Partial<Session> = {}): Session {
   return {
@@ -37,7 +45,11 @@ function session(id: string, extra: Partial<Session> = {}): Session {
 }
 
 describe('pane reading', () => {
-  afterEach(() => {
+  afterEach(async () => {
+    await closeRecovery();
+    await deleteDB('ash-recovery');
+    sessionViews.clear();
+    projectViews.clear();
     forgetReadings('s');
   });
   it('keeps scroll and expansion independent for one session opened twice', () => {
@@ -52,14 +64,14 @@ describe('pane reading', () => {
     expect(preview.expanded.has('tool')).toBe(false);
     expect(primary.scrollTop).toBe(12);
   });
-  it('keeps a slow response on the pane that started it', () => {
+  it('keeps a slow response on the pane that started it', async () => {
     const project = { id: 'p', directory: '/project', name: null, archived: false };
     ui.surface = { kind: 'board', preview: { kind: 'session', id: 'b' } };
-    expect(paneShows('preview', visitSession('a', project))).toBe(false);
+    expect(paneShows('preview', await visitSession('a', project))).toBe(false);
     ui.surface = { kind: 'board', preview: { kind: 'session', id: 'a' } };
-    expect(paneShows('preview', visitSession('a', project))).toBe(true);
+    expect(paneShows('preview', await visitSession('a', project))).toBe(true);
     ui.surface = { kind: 'board', preview: { kind: 'missing', id: 'a' } };
-    expect(paneShows('preview', visitSession('a', project))).toBe(false);
+    expect(paneShows('preview', await visitSession('a', project))).toBe(false);
     ui.surface = { kind: 'session' };
   });
 });

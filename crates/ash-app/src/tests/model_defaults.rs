@@ -1,0 +1,489 @@
+use super::{root, send, Collaborative};
+use crate::{App, AppConfig, BotConfiguration, CreateBot, ModelDefaults, Models, Scope};
+use ash_agent::Profile;
+use ash_core::{
+    AppError, AshError, MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream,
+    ProtocolError, SessionId, StopReason,
+};
+use futures::StreamExt;
+use serde_json::json;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::sync::Notify;
+
+fn config(path: &Path) -> AppConfig {
+    AppConfig {
+        data_dir: path.into(),
+        ..Default::default()
+    }
+}
+
+fn catalog(client: Arc<dyn ModelClient>) -> Arc<Models> {
+    let mut models = Models::from_config(
+        serde_json::from_value(json!({
+            "providers": {"p": {"api_key": "fixture", "models": {
+                "a": {"protocol": "openai", "context_window": 200000},
+                "b": {"protocol": "openai", "context_window": 200000},
+                "child": {"protocol": "openai", "context_window": 200000}
+            }}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for model in ["p/a", "p/b", "p/child"] {
+        models = models.with_client(model, client.clone()).unwrap();
+    }
+    Arc::new(models)
+}
+
+#[derive(Default)]
+struct Capture {
+    requests: Mutex<Vec<(SessionId, String)>>,
+    hold: AtomicBool,
+    started: Notify,
+    release: Arc<Notify>,
+}
+impl ModelClient for Capture {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.session_id.unwrap(), request.model.as_str().into()));
+        let input_tokens = ash_core::estimate_request_tokens(request.view()) as u64;
+        let hold = self.hold.swap(false, Ordering::SeqCst);
+        let release = self.release.clone();
+        self.started.notify_one();
+        Ok(Box::pin(
+            futures::stream::once(async move {
+                if hold {
+                    release.notified().await;
+                }
+                Ok(ModelEvent::Text("answer".into()))
+            })
+            .chain(futures::stream::iter([
+                Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(input_tokens),
+                    output_tokens: Some(2),
+                    complete: true,
+                    ..Default::default()
+                })),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn defaults_reopen_clear_and_validate_without_project_broadcasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = catalog(Arc::new(Capture::default()));
+    let app = App::open(config(dir.path()), models.clone()).await.unwrap();
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Projects)
+        .await
+        .unwrap();
+    observer.recv().await.unwrap();
+    app.set_default_model("p/b".into()).await.unwrap();
+    app.set_child_default_model(Some("p/child".into()))
+        .await
+        .unwrap();
+    let expected = ModelDefaults {
+        model: "p/b".into(),
+        child_model: Some("p/child".into()),
+    };
+    assert_eq!(app.model_defaults().await.unwrap(), expected);
+    assert!(app
+        .set_child_default_model(Some("p/missing".into()))
+        .await
+        .is_err());
+    assert!(app.set_default_model("p/missing".into()).await.is_err());
+    assert_eq!(app.model_defaults().await.unwrap(), expected);
+    assert!(observer.receiver.try_recv().is_err());
+    app.shutdown().await.unwrap();
+    let app = App::open(config(dir.path()), models.clone()).await.unwrap();
+    assert_eq!(app.model_defaults().await.unwrap(), expected);
+    app.set_child_default_model(None).await.unwrap();
+    app.shutdown().await.unwrap();
+    let app = App::open(config(dir.path()), models).await.unwrap();
+    assert_eq!(
+        app.model_defaults().await.unwrap(),
+        ModelDefaults {
+            model: "p/b".into(),
+            child_model: None
+        }
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_default_is_independent_of_parent_and_does_not_rewrite_existing_children() {
+    for child_default in [None, Some("p/child")] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Collaborative {
+            parent: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+        });
+        let app = App::open(config(dir.path()), catalog(fake)).await.unwrap();
+        let parent = root(&app, dir.path()).await;
+        app.set_default_model("p/b".into()).await.unwrap();
+        app.set_child_default_model(Some("p/child".into()))
+            .await
+            .unwrap();
+        app.set_child_default_model(child_default.map(String::from))
+            .await
+            .unwrap();
+        send(&app, parent, MessageId::new(), "collaborate".into(), None)
+            .await
+            .unwrap();
+        app.drain(parent).await.unwrap();
+        let children = app
+            .sessions(None, Some(parent))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|view| view.session.parent_id == Some(parent))
+            .collect::<Vec<_>>();
+        assert_eq!(children.len(), 2);
+        let expected = child_default.unwrap_or("p/b");
+        assert!(children
+            .iter()
+            .all(|view| view.session.config.model.as_str() == expected));
+        assert_eq!(
+            app.session(parent)
+                .await
+                .unwrap()
+                .session
+                .config
+                .model
+                .as_str(),
+            "p/a"
+        );
+        app.set_default_model("p/child".into()).await.unwrap();
+        app.set_child_default_model(None).await.unwrap();
+        let revision = app.session(parent).await.unwrap().session.revision;
+        app.set_model(parent, "p/b".into(), revision).await.unwrap();
+        for child in children {
+            assert_eq!(
+                app.session(child.session.id)
+                    .await
+                    .unwrap()
+                    .session
+                    .config
+                    .model
+                    .as_str(),
+                expected
+            );
+        }
+        app.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn removed_child_default_falls_back_for_new_children_without_rewriting_the_preference() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Collaborative {
+        parent: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let app = App::open(config(dir.path()), catalog(fake.clone()))
+        .await
+        .unwrap();
+    app.set_child_default_model(Some("p/child".into()))
+        .await
+        .unwrap();
+    app.set_default_model("p/b".into()).await.unwrap();
+    let parent = root(&app, dir.path()).await;
+    app.shutdown().await.unwrap();
+    let models = Models::from_config(serde_json::from_value(json!({"providers":{"p":{"api_key":"fixture","models":{"a":{"protocol":"openai","context_window":200000},"b":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap().with_client("p/a", fake.clone()).unwrap().with_client("p/b", fake).unwrap();
+    let app = App::open(config(dir.path()), Arc::new(models))
+        .await
+        .unwrap();
+    let revision = app.session(parent).await.unwrap().session.revision;
+    app.set_model(parent, "p/a".into(), revision).await.unwrap();
+    send(&app, parent, MessageId::new(), "collaborate".into(), None)
+        .await
+        .unwrap();
+    app.drain(parent).await.unwrap();
+    let children = app
+        .sessions(None, Some(parent))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|view| view.session.parent_id == Some(parent))
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    assert!(children
+        .iter()
+        .all(|view| view.session.config.model.as_str() == "p/b"));
+    assert_eq!(
+        app.model_defaults().await.unwrap().child_model.as_deref(),
+        Some("p/child")
+    );
+    app.shutdown().await.unwrap();
+}
+
+async fn bot(app: &App, path: &Path, model: Option<&str>) -> SessionId {
+    let project = app.create_project(path.into(), None).await.unwrap();
+    let id = SessionId::new();
+    app.create_bot(CreateBot {
+        id,
+        project_id: project.id,
+        config: BotConfiguration {
+            name: "fixture".into(),
+            profile: Profile::builtin("bot").unwrap(),
+            model: model.map(String::from),
+            enabled: true,
+        },
+    })
+    .await
+    .unwrap();
+    id
+}
+
+async fn turn(app: &App, id: SessionId) {
+    send(app, id, MessageId::new(), "hello".into(), None)
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+}
+
+fn floor(path: &Path, id: SessionId) -> i64 {
+    rusqlite::Connection::open(path.join("ash.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT provider_floor FROM branches WHERE session_id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = Arc::new(Capture::default());
+    let models = catalog(capture.clone());
+    let app = App::open(config(dir.path()), models.clone()).await.unwrap();
+    let following = bot(&app, dir.path(), None).await;
+    let pinned = bot(&app, dir.path(), Some("p/a")).await;
+    let ordinary = root(&app, dir.path()).await;
+    app.set_child_default_model(Some("p/child".into()))
+        .await
+        .unwrap();
+    turn(&app, following).await;
+    app.set_default_model("p/b".into()).await.unwrap();
+    assert_eq!(
+        app.bot(following)
+            .await
+            .unwrap()
+            .session
+            .session
+            .config
+            .model
+            .as_str(),
+        "p/a"
+    );
+    assert_eq!(app.bot(following).await.unwrap().model_override, None);
+    turn(&app, following).await;
+    turn(&app, pinned).await;
+    assert_eq!(
+        capture.requests.lock().unwrap().as_slice(),
+        [
+            (following, "a".into()),
+            (following, "b".into()),
+            (pinned, "a".into())
+        ]
+    );
+    assert_eq!(
+        floor(dir.path(), following),
+        1,
+        "the old response cannot supply a continuation after the default changes"
+    );
+    assert_eq!(
+        app.session(ordinary)
+            .await
+            .unwrap()
+            .session
+            .config
+            .model
+            .as_str(),
+        "p/a"
+    );
+    let revision = app.session(following).await.unwrap().session.revision;
+    app.set_model(following, "p/a".into(), revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.bot(following).await.unwrap().model_override.as_deref(),
+        Some("p/a")
+    );
+    assert!(matches!(
+        app.set_model(following, "p/child".into(), revision).await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    turn(&app, following).await;
+    assert_eq!(
+        app.bot(following)
+            .await
+            .unwrap()
+            .session
+            .session
+            .config
+            .model
+            .as_str(),
+        "p/a"
+    );
+    assert_eq!(app.model_defaults().await.unwrap().model, "p/b");
+    app.shutdown().await.unwrap();
+    let app = App::open(config(dir.path()), models).await.unwrap();
+    assert_eq!(
+        app.bot(following).await.unwrap().model_override.as_deref(),
+        Some("p/a")
+    );
+    assert_eq!(
+        app.bot(pinned).await.unwrap().model_override.as_deref(),
+        Some("p/a")
+    );
+    app.set_bot_enabled(following, true).await.unwrap();
+    let view = app.bot(following).await.unwrap();
+    app.update_bot(
+        following,
+        BotConfiguration {
+            name: "follow again".into(),
+            profile: Profile::builtin("bot").unwrap(),
+            model: None,
+            enabled: true,
+        },
+        view.session.session.revision,
+    )
+    .await
+    .unwrap();
+    assert_eq!(app.bot(following).await.unwrap().model_override, None);
+    turn(&app, following).await;
+    assert_eq!(
+        capture.requests.lock().unwrap().last().unwrap(),
+        &(following, "b".into())
+    );
+    let view = app.bot(following).await.unwrap();
+    assert!(app
+        .update_bot(
+            following,
+            BotConfiguration {
+                name: "invalid".into(),
+                profile: Profile::builtin("bot").unwrap(),
+                model: Some("p/missing".into()),
+                enabled: true
+            },
+            view.session.session.revision
+        )
+        .await
+        .is_err());
+    assert_eq!(app.bot(following).await.unwrap().model_override, None);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_bot_keeps_its_model_until_the_next_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = Arc::new(Capture::default());
+    capture.hold.store(true, Ordering::SeqCst);
+    let app = App::open(config(dir.path()), catalog(capture.clone()))
+        .await
+        .unwrap();
+    let id = bot(&app, dir.path(), None).await;
+    send(&app, id, MessageId::new(), "hold".into(), None)
+        .await
+        .unwrap();
+    capture.started.notified().await;
+    let active = app.session(id).await.unwrap().active_message_id;
+    assert!(active.is_some());
+    app.set_default_model("p/b".into()).await.unwrap();
+    let view = app.bot(id).await.unwrap();
+    assert_eq!(view.session.active_message_id, active);
+    assert_eq!(view.session.session.config.model.as_str(), "p/a");
+    assert!(matches!(
+        app.set_model(id, "p/b".into(), view.session.session.revision)
+            .await,
+        Err(AshError::App(AppError::Busy))
+    ));
+    assert_eq!(app.bot(id).await.unwrap().model_override, None);
+    capture.release.notify_one();
+    app.drain(id).await.unwrap();
+    turn(&app, id).await;
+    assert_eq!(
+        capture.requests.lock().unwrap().as_slice(),
+        [(id, "a".into()), (id, "b".into())]
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_manual_compaction_resolves_the_current_default_without_pinning_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = Arc::new(Capture::default());
+    let app = App::open(config(dir.path()), catalog(capture.clone()))
+        .await
+        .unwrap();
+    let id = bot(&app, dir.path(), None).await;
+    send(
+        &app,
+        id,
+        MessageId::new(),
+        "input ".repeat(2000).into(),
+        None,
+    )
+    .await
+    .unwrap();
+    app.drain(id).await.unwrap();
+    app.set_default_model("p/b".into()).await.unwrap();
+    let revision = app.session(id).await.unwrap().session.revision;
+    app.compact(id, revision).await.unwrap();
+    assert_eq!(
+        capture.requests.lock().unwrap().as_slice(),
+        [(id, "a".into()), (id, "b".into())]
+    );
+    let view = app.bot(id).await.unwrap();
+    assert_eq!(view.model_override, None);
+    assert_eq!(view.session.session.config.model.as_str(), "p/b");
+    assert_eq!(floor(dir.path(), id), 1);
+    let history = app.read_session(id).await.unwrap();
+    let summary = history.messages.last().unwrap();
+    let stored = app.message(summary.id).await.unwrap();
+    assert!(stored.parts.iter().any(|part| matches!(
+        &part.body,
+        ash_core::PartBody::Summary {
+            progress: ash_core::SummaryProgress::Finished { .. }
+        }
+    )));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removed_bot_override_falls_back_without_becoming_follow_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = Arc::new(Capture::default());
+    let app = App::open(config(dir.path()), catalog(capture.clone()))
+        .await
+        .unwrap();
+    let id = bot(&app, dir.path(), Some("p/b")).await;
+    turn(&app, id).await;
+    let revision = app.session(id).await.unwrap().session.revision;
+    let models = Models::from_config(serde_json::from_value(json!({"providers":{"p":{"api_key":"fixture","models":{"a":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap().with_client("p/a", capture.clone()).unwrap();
+    app.shutdown().await.unwrap();
+    let app = App::open(config(dir.path()), Arc::new(models))
+        .await
+        .unwrap();
+    app.set_bot_enabled(id, true).await.unwrap();
+    turn(&app, id).await;
+    let view = app.bot(id).await.unwrap();
+    assert_eq!(view.model_override.as_deref(), Some("p/b"));
+    assert_eq!(view.session.session.config.model.as_str(), "p/a");
+    assert!(view.session.session.revision > revision);
+    assert_eq!(floor(dir.path(), id), 1);
+    app.shutdown().await.unwrap();
+}

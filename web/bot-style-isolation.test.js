@@ -33,6 +33,7 @@ const bot = {
     config: { profile, model: 'fixture/coding' },
   },
   enabled: true,
+  model_override: 'fixture/coding',
 };
 const errors = [];
 const requests = [];

@@ -211,6 +211,13 @@ pub(crate) enum Command {
         model: String,
         reply: Reply<()>,
     },
+    ModelDefaults {
+        reply: Reply<crate::ModelDefaults>,
+    },
+    ChildDefaultModel {
+        model: Option<String>,
+        reply: Reply<()>,
+    },
     Observer {
         reply: Reply<Observer>,
     },
@@ -256,6 +263,7 @@ pub(crate) enum Command {
     Shutdown {
         reply: Reply<()>,
     },
+    Collaboration(crate::operations::HostCommand),
     InterruptAgent {
         context: ToolContext,
         target: SessionId,
@@ -276,6 +284,7 @@ impl Command {
             }};
         }
         match self {
+            Self::Collaboration(command) => command.reject(),
             Self::Bot(command) => command.reject(),
             Self::Projects { reply } => {
                 reject!(reply)
@@ -322,6 +331,9 @@ impl Command {
             Self::ExportHistory { reply, .. } => {
                 reject!(reply)
             }
+            Self::ModelDefaults { reply } => {
+                reject!(reply)
+            }
             Self::Models { reply, .. } => {
                 reject!(reply)
             }
@@ -349,6 +361,7 @@ impl Command {
             | Self::RenameSession { reply, .. }
             | Self::SetArchived { reply, .. }
             | Self::DefaultModel { reply, .. }
+            | Self::ChildDefaultModel { reply, .. }
             | Self::SaveModels { reply, .. }
             | Self::SaveExtensions { reply, .. }
             | Self::RefreshSkills { reply }
@@ -641,6 +654,7 @@ pub(crate) struct Runtime {
     pub active: HashMap<SessionId, ActiveExecution>,
     pub(crate) scheduler: Scheduler,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
+    pub host_waits: Vec<crate::waiting::HostWait>,
     pub agent_waits: Vec<crate::waiting::AgentWait>,
     drains: Vec<(SessionId, Reply<()>)>,
     deletions: HashMap<SessionId, DeleteReply>,
@@ -674,6 +688,7 @@ impl Runtime {
             active: HashMap::new(),
             scheduler: Scheduler::default(),
             stopping: HashMap::new(),
+            host_waits: Vec::new(),
             agent_waits: Vec::new(),
             drains: Vec::new(),
             deletions: HashMap::new(),
@@ -753,6 +768,7 @@ impl Runtime {
                 .next_message_update
                 .into_iter()
                 .chain(self.agent_waits.iter().map(|wait| wait.deadline))
+                .chain(self.host_waits.iter().map(|wait| wait.deadline))
                 .min();
             tokio::select! {
                 queued = controls.recv(), if !self.shutting_down => match queued {
@@ -799,6 +815,7 @@ impl Runtime {
     async fn handle(&mut self, command: Command) -> Result<()> {
         self.settle_pending = true;
         match command {
+            Command::Collaboration(command) => command.handle(self).await,
             Command::Bot(command) => command.handle(self).await?,
             Command::Projects { reply } => {
                 let _ = reply.send(self.store.projects().await);
@@ -1170,6 +1187,21 @@ impl Runtime {
                     current,
                 }));
             }
+            Command::ModelDefaults { reply } => {
+                let result = self
+                    .store
+                    .preference("child_model".into())
+                    .await
+                    .map(|child_model| crate::ModelDefaults {
+                        model: self.selected.clone(),
+                        child_model,
+                    });
+                let _ = reply.send(result);
+            }
+            Command::ChildDefaultModel { model, reply } => {
+                let result = self.set_child_default(model).await;
+                let _ = reply.send(result);
+            }
             Command::DefaultModel { model, reply } => {
                 let result = self.set_default(model).await;
                 let _ = reply.send(result);
@@ -1303,15 +1335,9 @@ impl Runtime {
                 target,
                 reply,
             } => {
-                let authorized = async {
-                    self.validate_context(&context)?;
-                    let child = self.store.session(target).await?;
-                    if child.parent_id != Some(context.session_id) {
-                        return Err(AppError::Forbidden.into());
-                    }
-                    Ok(())
-                }
-                .await;
+                let authorized = self
+                    .authorize_interrupt(&crate::operations::Invocation::Tool(context), target)
+                    .await;
                 match authorized {
                     Ok(()) => self.stop_scope(target, Some(reply)),
                     Err(error) => {
@@ -1391,8 +1417,16 @@ impl Runtime {
         profile: Option<String>,
         model: Option<String>,
     ) -> Result<Session> {
+        let default = if parent.is_some() && model.is_none() {
+            self.store
+                .preference("child_model".into())
+                .await?
+                .filter(|model| self.models.context_window(model).is_ok())
+        } else {
+            None
+        };
         let config = AgentConfig::new(
-            ash_core::ModelId::new(model.unwrap_or_else(|| self.selected.clone())),
+            ash_core::ModelId::new(model.or(default).unwrap_or_else(|| self.selected.clone())),
             Some(Profile::builtin(
                 profile.as_deref().unwrap_or(&self.resources.config.profile),
             )?),
@@ -1515,12 +1549,21 @@ impl Runtime {
         .await;
     }
     async fn resolve_model(&mut self, mut session: Session) -> Result<Session> {
-        if self
-            .models
-            .context_window(session.config.model.as_str())
-            .is_err()
-        {
-            session.config.model = ash_core::ModelId::new(self.selected.clone());
+        let desired = if self.store.bot_enabled(session.id).await?.is_some() {
+            self.store
+                .bot_model_override(session.id)
+                .await?
+                .unwrap_or_else(|| self.selected.clone())
+        } else {
+            session.config.model.as_str().to_owned()
+        };
+        let resolved = if self.models.context_window(&desired).is_ok() {
+            desired
+        } else {
+            self.selected.clone()
+        };
+        if session.config.model.as_str() != resolved {
+            session.config.model = ash_core::ModelId::new(resolved);
             let revision = session.revision;
             let id = session.id;
             self.store.update_session(session, revision).await?;
@@ -3095,7 +3138,7 @@ impl Runtime {
             .map_err(|e| AshError::Config(e.into()))?;
         let mut session = self.store.session(session_id).await?;
         session.config.model = ash_core::ModelId::new(model);
-        self.store.update_session(session, expected).await?;
+        self.store.set_session_model(session, expected).await?;
         self.publish_session(session_id).await
     }
     pub(crate) async fn delete_session(
@@ -3184,6 +3227,16 @@ impl Runtime {
         self.models = Arc::new(models);
         self.set_default(selected).await
     }
+    async fn set_child_default(&mut self, model: Option<String>) -> Result<()> {
+        if let Some(model) = model.as_deref() {
+            self.models
+                .context_window(model)
+                .map_err(|e| AshError::Config(e.into()))?;
+        }
+        self.store
+            .set_optional_preference("child_model".into(), model)
+            .await
+    }
     async fn set_default(&mut self, model: String) -> Result<()> {
         self.models
             .context_window(&model)
@@ -3266,6 +3319,9 @@ impl Runtime {
         }
         for (_, pending) in self.branch_pending.drain() {
             let _ = pending.reply.send(Err(AppError::StorageUnavailable.into()));
+        }
+        for wait in self.host_waits.drain(..) {
+            let _ = wait.reply.send(Err(AshError::Cancelled));
         }
         for wait in self.agent_waits.drain(..) {
             let _ = wait.reply.send(Err(AshError::Cancelled));
@@ -3708,6 +3764,198 @@ mod step_tests {
         runtime.scheduler.enable(child.id);
         (dir, runtime, context, child)
     }
+    #[tokio::test]
+    async fn host_waits_reclaim_closed_receivers_before_checking_capacity() {
+        let (_dir, mut runtime, context, child) = inbox_fixture().await;
+        let owner = context.session_id;
+        let source_id: MessageId = runtime
+            .store
+            .call(move |c| {
+                c.query_row(
+                    "SELECT id FROM messages WHERE session_id=?1 AND role='user' LIMIT 1",
+                    [owner.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| AshError::Storage(error.into()))
+            })
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        let source = ash_core::MessageRef {
+            session_id: owner,
+            message_id: source_id,
+            part_id: None,
+        };
+        let request = crate::WaitAgents {
+            agent_ids: Some(vec![child.id]),
+            timeout: Some(300),
+        };
+        let mut receivers = Vec::new();
+        for _ in 0..128 {
+            let (reply, receiver) = oneshot::channel();
+            runtime
+                .wait_host(
+                    uuid::Uuid::new_v4(),
+                    source.clone(),
+                    request.clone(),
+                    CancellationToken::new(),
+                    reply,
+                )
+                .await;
+            receivers.push(receiver);
+        }
+        assert_eq!(runtime.host_waits.len(), 128);
+        drop(receivers);
+        // A dropped future closes its reply without going through CancelWait or settle.
+        let (reply, mut receiver) = oneshot::channel();
+        runtime
+            .wait_host(
+                uuid::Uuid::new_v4(),
+                source,
+                request,
+                CancellationToken::new(),
+                reply,
+            )
+            .await;
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "a live wait must be registered instead of receiving Overloaded for abandoned waits"
+        );
+        assert_eq!(runtime.host_waits.len(), 1);
+        drop(receiver);
+        runtime.settle_agent_waits().await;
+        assert!(runtime.host_waits.is_empty());
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_waits_are_bounded_release_on_cancel_and_never_discount_execution_capacity() {
+        let (_dir, mut runtime, context, child) = inbox_fixture().await;
+        let owner = context.session_id;
+        let source_id: MessageId = runtime
+            .store
+            .call(move |c| {
+                c.query_row(
+                    "SELECT id FROM messages WHERE session_id=?1 AND role='user' LIMIT 1",
+                    [owner.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| AshError::Storage(error.into()))
+            })
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        let source = ash_core::MessageRef {
+            session_id: owner,
+            message_id: source_id,
+            part_id: None,
+        };
+        for _ in 1..32 {
+            let mut session = child.clone();
+            session.id = SessionId::new();
+            session.selected_branch_id = BranchId::new();
+            runtime.store.create_session(session.clone()).await.unwrap();
+            runtime
+                .store
+                .send(
+                    session.selected_branch_id,
+                    MessageId::new(),
+                    "held".into(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (_, message) = runtime
+                .store
+                .claim(session.selected_branch_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let task = runtime.tasks.spawn(std::future::pending());
+            runtime.active.insert(
+                session.id,
+                ActiveExecution {
+                    message: message.as_ref().clone(),
+                    session,
+                    task_id: task.id(),
+                    cancellation: CancellationToken::new(),
+                    temporary_parts: Default::default(),
+                    live_usage: Usage::default(),
+                    compact_reply: None,
+                    reservations: Default::default(),
+                    user_inputs: Default::default(),
+                    receiving: Receiving::Open,
+                    staged: None,
+                },
+            );
+        }
+        assert!(runtime.at_capacity());
+        let permits = (
+            runtime.limits.models.available_permits(),
+            runtime.limits.tools.available_permits(),
+        );
+        let cancellation = CancellationToken::new();
+        let mut receivers = Vec::new();
+        for _ in 0..128 {
+            let (reply, receiver) = oneshot::channel();
+            runtime
+                .wait_host(
+                    uuid::Uuid::new_v4(),
+                    source.clone(),
+                    crate::WaitAgents {
+                        agent_ids: Some(vec![child.id]),
+                        timeout: Some(300),
+                    },
+                    cancellation.clone(),
+                    reply,
+                )
+                .await;
+            receivers.push(receiver);
+        }
+        assert_eq!(runtime.host_waits.len(), 128);
+        assert!(runtime.agent_waits.is_empty());
+        assert!(runtime.at_capacity());
+        assert_eq!(
+            (
+                runtime.limits.models.available_permits(),
+                runtime.limits.tools.available_permits()
+            ),
+            permits
+        );
+        let (reply, receiver) = oneshot::channel();
+        runtime
+            .wait_host(
+                uuid::Uuid::new_v4(),
+                source,
+                crate::WaitAgents {
+                    agent_ids: Some(vec![child.id]),
+                    timeout: None,
+                },
+                CancellationToken::new(),
+                reply,
+            )
+            .await;
+        assert!(matches!(
+            receiver.await.unwrap(),
+            Err(AshError::App(AppError::Overloaded))
+        ));
+        cancellation.cancel();
+        runtime.settle_agent_waits().await;
+        assert!(runtime.host_waits.is_empty());
+        for receiver in receivers {
+            assert!(matches!(receiver.await.unwrap(), Err(AshError::Cancelled)));
+        }
+        runtime.tasks.abort_all();
+        runtime.store.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn extension_save_invalidates_sources_even_when_the_caller_drops_its_reply() {
         use ash_core::Extension;

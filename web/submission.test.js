@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeSession, makeMessage, makeBranch, textPart, mockRpc, waitForApp } from './test-helpers.js';
+import {
+  makeSession,
+  makeMessage,
+  makeBranch,
+  textPart,
+  mockRpc,
+  waitForApp,
+  readRecoveryValue,
+  waitForRecoveryValue,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -60,7 +69,7 @@ async function scenario({
   const sockets = await mockRpc(page, async (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: `submission-${name}` };
+        return { protocol_version: 12, instance_id: `submission-${name}` };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
@@ -119,7 +128,7 @@ async function scenario({
         for (let i = 0; i < 3; i++) sockets.emitMessage(socket, message, subscription);
       await frame(page);
       assert.equal(calls, 1, `${name}: unknown verification is not retried on later updates`);
-      assert.ok(await page.evaluate((id) => localStorage.getItem(`ash.uncertain.${id}`), session.id));
+      assert.ok(await readRecoveryValue(page, `ash.uncertain.${session.id}`));
       assert.equal(await page.locator('#message-input').inputValue(), text);
     } else if (
       outcome === 'conflict' ||
@@ -127,17 +136,14 @@ async function scenario({
       (legacy ? 'steer' : pending.mode) !== storedMode
     ) {
       await page.getByText('fixture identity conflict', { exact: false }).waitFor();
-      assert.equal(
-        await page.evaluate((id) => localStorage.getItem(`ash.uncertain.${id}`), session.id),
-        null,
-      );
+      assert.equal(await readRecoveryValue(page, `ash.uncertain.${session.id}`), null);
       assert.equal(
         await page.locator('#message-input').inputValue(),
         text,
         `${name}: conflict preserves the draft`,
       );
     } else {
-      await page.waitForFunction((id) => localStorage.getItem(`ash.uncertain.${id}`) === null, session.id);
+      await waitForRecoveryValue(page, `ash.uncertain.${session.id}`, (value) => value === null);
       await page.waitForFunction(() => document.querySelector('#message-input')?.value === '');
       assert.equal(calls, firstUnknown ? 2 : 1);
     }

@@ -379,6 +379,12 @@ fn revision(value: &str) -> Result<u64, Error> {
         .parse()
         .map_err(|_| Error::invalid_params("revision must be a decimal string"))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildDefaultModel {
+    #[serde(deserialize_with = "Option::deserialize")]
+    model: Option<String>,
+}
 macro_rules! parameters {
     ($($name:ident {$($field:ident:$ty:ty),* $(,)?})*)=>{$(
         #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct $name {$($field:$ty),*}
@@ -404,7 +410,8 @@ parameters! {
 
     Root {root_id:SessionId}
     Revision {session_id:SessionId,expected_revision:String}
-    Model {session_id:Option<SessionId>,model:String,expected_revision:Option<String>}
+    DefaultModel {model:String}
+    SessionModel {session_id:SessionId,model:String,expected_revision:String}
     ModelList {current:Option<String>}
     RenameSession {session_id:SessionId,title:String,expected_revision:String}
     Archive {session_id:SessionId,archived:bool,expected_revision:String}
@@ -426,11 +433,11 @@ parameters! {
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 11 {
+        if p.protocol_version != 12 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":11,"instance_id":c.app.instance_id().to_string()}));
+        return Ok(json!({"protocol_version":12,"instance_id":c.app.instance_id().to_string()}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
@@ -530,8 +537,21 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 choices: models.choices.into_iter().map(Into::into).collect(),
             })
         }
+        "model/defaults" => {
+            let _: Empty = parse(params)?;
+            value(dto::ModelDefaults::from(
+                app.model_defaults().await.map_err(business)?,
+            ))
+        }
+        "model/setChildDefault" => {
+            let p: ChildDefaultModel = parse(params)?;
+            app.set_child_default_model(p.model)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
+        }
         "model/setDefault" => {
-            let p: Model = parse(params)?;
+            let p: DefaultModel = parse(params)?;
             app.set_default_model(p.model).await.map_err(business)?;
             Ok(Value::Null)
         }
@@ -714,19 +734,10 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             Ok(Value::Null)
         }
         "session/setModel" => {
-            let p: Model = parse(params)?;
-            app.set_model(
-                p.session_id
-                    .ok_or_else(|| Error::invalid_params("session_id required"))?,
-                p.model,
-                revision(
-                    p.expected_revision
-                        .as_deref()
-                        .ok_or_else(|| Error::invalid_params("expected_revision required"))?,
-                )?,
-            )
-            .await
-            .map_err(business)?;
+            let p: SessionModel = parse(params)?;
+            app.set_model(p.session_id, p.model, revision(&p.expected_revision)?)
+                .await
+                .map_err(business)?;
             Ok(Value::Null)
         }
         "session/delete" => {

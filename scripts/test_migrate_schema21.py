@@ -16,7 +16,7 @@ APP_SCHEMA = (ROOT / 'scripts/fixtures/app-schema18.sql').read_text().replace(
     'CHECK(archived IN(0,1)),sort_order INTEGER NOT NULL DEFAULT 0);',
     1,
 )
-MESSAGES_SCHEMA = (ROOT / 'crates/ash-app/src/storage/messages.sql').read_text()
+MESSAGES_SCHEMA = (ROOT / 'scripts/fixtures/messages-schema22.sql').read_text()
 BOT_TABLES = {'bots', 'channels', 'channel_inputs', 'bot_tasks',
               'channel_deliveries', 'channel_cursors'}
 

@@ -16,6 +16,9 @@
     "test:notifications": "node notifications.test.js",
     "test:queue": "node queue.test.js && node promotion.test.js",
     "test:submission": "node submission.test.js",
+    "test:recovery": "node recovery.test.js",
+    "test:recovery-real": "node recovery-real.test.js",
+    "test:model-defaults": "node model-defaults.test.js",
     "test:receipt": "node receipt.test.js && node receipt-stream.test.js",
     "test:sidebar": "node sidebar.test.js && node sidebar-hover.test.js",
     "test:project-order": "node project-order.test.js",
@@ -64,6 +67,7 @@
     "format:check": "vp fmt --check src lint *.js vite.config.ts index.html mermaid-frame.html",
     "test:layout": "node layout.test.js",
     "test:workspace": "node workspace.test.js",
+    "test:file-download": "node file-download.test.js",
     "test:terminal": "node terminal.test.js",
     "test:settings": "node settings.test.js",
     "test:extensions-refresh": "node extensions-refresh.test.js",
@@ -81,18 +85,6 @@
     "test:bot-feedback": "node bot-form-feedback.test.js",
     "test:control-styles": "node control-styles.test.js"
   },
-  "devDependencies": {
-    "@types/node": "26.6.5",
-    "playwright": "1.64.0",
-    "stylelint": "18.0.0",
-    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
-    "vite-plugin-solid": "2.11.14",
-    "vite-plus": "1.5.1"
-  },
-  "overrides": {
-    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
-    "vitest": "5.1.0"
-  },
   "dependencies": {
     "@kobalte/core": "0.13.14",
     "@pierre/diffs": "1.5.2",
@@ -108,6 +100,7 @@
     "@xterm/xterm": "6.0.0",
     "diff": "9.0.0",
     "dompurify": "3.4.17",
+    "idb": "8.0.4",
     "lucide-solid": "1.56.0",
     "marked": "18.1.1",
     "mermaid": "12.3.0",
@@ -116,5 +109,18 @@
     "shiki": "4.5.0",
     "solid-js": "1.9.17",
     "uuid": "14.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "fake-indexeddb": "6.2.8",
+    "playwright": "1.64.0",
+    "stylelint": "18.0.0",
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
+    "vite-plugin-solid": "2.11.14",
+    "vite-plus": "1.5.1"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
+    "vitest": "5.1.0"
   }
 }

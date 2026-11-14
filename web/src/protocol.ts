@@ -12,6 +12,7 @@ export type MessageResult =
   | { kind: 'truncated' }
   | { kind: 'failed'; error: string };
 export type ModelOption = { id: string; name: string; provider: string; current: boolean; recent: boolean };
+export type ModelDefaults = { model: string; child_model: string | null };
 export type Models = { current: string; choices: Array<ModelOption> };
 export type Project = { id: string; directory: string; name: string | null; archived: boolean };
 export type Scope =

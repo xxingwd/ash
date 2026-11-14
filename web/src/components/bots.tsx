@@ -574,7 +574,7 @@ function BotOverview(props: { bot: BotView; channels: ChannelConfiguration[] }) 
         </div>
         <div>
           <dt>模型</dt>
-          <dd>{botModel(props.bot) ?? '默认模型'}</dd>
+          <dd title={`当前解析模型：${props.bot.model}`}>{botModel(props.bot) ?? '跟随普通默认'}</dd>
         </div>
         <div>
           <dt>Profile</dt>
@@ -935,7 +935,7 @@ function BotDialog(props: {
       })) ?? [];
     if (current && !choices.some((choice) => choice.value === current))
       choices.unshift({ value: current, label: current });
-    return [{ value: '', label: '默认模型' }, ...choices];
+    return [{ value: '', label: '跟随普通默认' }, ...choices];
   });
   const toolNames = createMemo(() => {
     const selected = profile().tools;

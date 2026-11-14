@@ -47,7 +47,7 @@ const sockets = await mockRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 11, instance_id: 'fixture-instance' };
+      return { protocol_version: 12, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -96,6 +96,8 @@ try {
     const path = `${project.directory}/board-note.txt`;
     const diff =
       'diff --git a/board-note.txt b/board-note.txt\n--- a/board-note.txt\n+++ b/board-note.txt\n@@ -1 +1 @@\n-original\n+Board resource fixture\n';
+    if (url.pathname === '/api/workspace/file')
+      return route.fulfill({ contentType: 'text/plain', body: 'Board resource fixture\n' });
     const responses = {
       '/api/workspace/tree': {
         path: project.directory,
@@ -103,7 +105,6 @@ try {
         truncated: false,
       },
       '/api/workspace/path': { path, directory: false },
-      '/api/workspace/file': { path, text: 'Board resource fixture\n', image: null, binary: false },
       '/api/workspace/git': {
         root: project.directory,
         files: [{ path: 'board-note.txt', previous: null, index: ' ', worktree: 'M' }],

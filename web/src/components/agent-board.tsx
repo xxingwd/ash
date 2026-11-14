@@ -272,7 +272,9 @@ function AgentCard(props: { id: string; now: () => number }) {
     return { total: family.length, ...sessionCounts(family) };
   });
   const status = () => boardCardStatus(session()!);
-  const open = () => actions.previewSession(props.id);
+  const open = () => {
+    void actions.previewSession(props.id);
+  };
   return (
     <Show when={session()}>
       {(view) => (

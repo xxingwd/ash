@@ -144,7 +144,7 @@ Automatic pressure begins at 80% of B. Prefix selection retains approximately 16
 exchanges, rather than a fixed number of turns; response boundaries support confirmed prefixes of a
 long execution and map to durable PartId coverage, not in-memory item indices. An indivisible latest
 exchange can exceed the retention target. Explicit manual compaction may cover the only completed
-text exchange. Manual candidate validation includes the actual effective tool schemas, while retaining
+exchange, including images. Manual candidate validation includes the actual effective tool schemas, while retaining
 frozen Instructions and the same atomic Summary/baseline commit; it does not run a normal reply.
 A replacement must fit B, reach at most 70%
 of B and save at least 10% of the pre-compaction full request estimate. Summary generation has at
@@ -154,11 +154,14 @@ provider context-limit rejections to a typed error; Runner does not classify the
 provider payloads. A rejected, failed or cancelled candidate leaves original context and durable
 history intact, and stops this execution even when the original request was below the hard limit.
 
-A prefix containing original input images or tool-result image attachments is not summarized: the
-current path has no general durable image-reference recovery contract and does not infer one from
-adjacent text. Selection stops before the first such exchange or response boundary. If no safe prefix
-can relieve pressure, compaction fails explicitly and retains
-the original images; an omission marker, expired URL or invented path is not a recovery reference.
+Images do not block prefix selection. Summary input pairs numbered markers in the JSON transcript
+with the original input, received-input and tool-result images attached to the same model request.
+Markers identify supplied images, not durable tool-readable references. The current model must accept
+those images; bounded recovery clips tool text, never the protected images or user constraints.
+Unsupported or oversized image requests fail without installing a summary or dropping original context.
+Successful compaction replaces covered model-visible images with summarized visual evidence, not a
+lossless image copy; original images remain in durable history without a new generic readback API.
+Inbox token-budget failures report the estimate and input budget separately from payload byte limits.
 These are policy and fixture-tested contracts, not a completed live-provider benchmark.
 
 SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images. Agent creation metadata supports creation idempotency; communication content remains in Messages.
@@ -378,6 +381,46 @@ Session usage counts each actual assistant execution once across all branches. S
 not duplicate usage. Branch history and context follow the selected parent path. There is no part
 fork, token-offset fork or partial-message usage reconstruction.
 
+`host_operations` in schema 23 durably binds trusted App caller OperationIds to complete requests and
+receipts until the owner Session is deleted. Tool and host invocations authenticate separately, then
+share typed domain operations; host provenance references real inputs without fabricating ToolContext
+or tool Parts. Replays return accepted facts before resolving current defaults or Branches, do not
+recreate deleted targets and do not authorize scheduling. Host waits remain bounded process-local
+registrations outside the active-execution concurrency discount. See
+[programmatic collaboration](docs/programmatic-collaboration.md).
+
+## Model defaults and resolved execution choices
+
+SQLite preferences are the single durable authority for the ordinary default and optional child
+default; model YAML remains a provider/model catalog. Runtime owns their current projection. Saving
+a default validates the catalog reference without mutating existing ordinary/child Sessions; a new
+child uses its configured child default or ordinary fallback, never its parent's current model.
+The existing explicit CLI model selection behavior remains unchanged.
+
+Bots persist a separate nullable `model_override` in schema 22. Null follows the ordinary default at
+each subsequent execution preparation, while explicit configuration remains independent. The Session
+config holds the resolved model; the original Bot creation spec remains an immutable retry identity,
+not the source of current follow intent. Old Bots migrate their actual model to an explicit override.
+Generic session model changes on a Bot also set that override in the same transaction. Active runs
+retain their prepared Models/session snapshot, and changes reuse continuation invalidation boundaries.
+When a configured model later disappears, execution preparation retains the existing ordinary-default
+fallback without silently converting the child/Bot choice into follow mode. New invalid choices are
+rejected. Model defaults do not broadcast project changes; consumers explicitly refresh the catalog
+and defaults. See [protocol v12](PROTOCOL.md) and [offline migration](MIGRATING.md).
+
+## Standalone in-memory execution
+
+`ash_agent::memory` exposes the default engine through injected Agent, ModelClient, initial current
+ModelContext, cancellation and shared permits, without App/SQLite/global configuration. Its host
+acknowledges Stage/Inspect/Commit, owns confirmed Parts, and shares pure identity/order/completion
+validators with the App rather than copying persistence or UI state. `run_with_failure` preserves
+runtime AshError alongside the original serializable execution outcome; App persistence is unchanged.
+A one-value watch carries bounded temporary previews, explicitly revoked at confirmation/failure/
+cancellation; full confirmed output is returned by the awaited result. Dropping an observer does not
+cancel work. Dropping its run handle requests cancellation; explicit discard waits for cleanup.
+No runtime input injection, cross-restart recovery or external-effect rollback is implied. See
+[embedded SDK](docs/embedded-agent.md).
+
 ## Observation and clients
 
 The Web client keeps one canonical fact projection. Each project has one local new-session view,
@@ -385,10 +428,22 @@ with no SessionId until creation succeeds. The first send saves the complete cre
 uncertain retries reuse it. Creation transfers the same view and input to the server SessionId.
 Existing sessions get an in-memory view only on first visit. Each view
 owns input, pending operations and a workspace. Reading position, follow and expansion belong to
-the pane instance, so the same session can be open twice without sharing scroll state. Selection
-is synchronous; a scoped subscription supplies fresh facts independently. Cached content stays
-visible during resubscription, but commands require a live scope. Model catalogs are independent
-of navigation.
+the pane instance, so the same session can be open twice without sharing scroll state. An uncached
+selection first prepares its local recovery asynchronously, then publishes the target atomically;
+concurrent preparation shares one view, and obsolete navigation/deletion cannot publish a stale view.
+A scoped subscription supplies fresh server facts independently. Cached content stays visible during
+resubscription, but commands require a live scope. Model catalogs are independent of navigation.
+
+Typed browser recovery lives in one IndexedDB `ash-recovery` / `recovery` store through `idb`;
+lightweight preferences remain in localStorage. Updates compare persisted revisions, with tombstones
+preventing stale writers from recreating cleared records. Required transactions finish before new RPCs;
+creation transfers, send confirmation/draft cleanup and branch-result draft/acknowledgement each commit
+atomically. Legacy recovery sources are removed only after successful migration and never override a
+current record. Unknown outcomes retain their original identities, and reconnect does not replay an
+offline queue. Closing a tab is only a best-effort flush; local storage is not a server backup.
+New-project model selection belongs to its recoverable draft, not the global default. First creation
+freezes the chosen local-or-global model in the retry identity; existing sessions keep their own model.
+See [Web storage](web/README.md) and [migration boundaries](MIGRATING.md) for failure and upgrade rules.
 
 Workspace panels receive explicit targets and keep passive state with their owning view. Components
 and resource requests load on first display; leaving the view releases mounted effects and scopes.

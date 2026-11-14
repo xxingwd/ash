@@ -1,10 +1,12 @@
 # 通用 Agent SDK、Harness 与工作流架构规范
 
-版本：0.3；更新：2026-11-13。明确核心模块与装配、编排、产品的区别；保留 v0.2 对权威范围、刷新、计量、恢复和版本证据的复审约束。
+版本：0.4；更新：2026-11-14。明确核心模块与装配、编排、产品的区别；保留 v0.2 对权威范围、刷新、计量、恢复和版本证据的复审约束。
 
-性质：本轮讨论形成的**迁移目标规范**。本文约束后续设计与实现，尚未声明这些能力已经交付。当前运行行为、数据库和公开协议分别以 [DESIGN](../DESIGN.md)、[MIGRATING](../MIGRATING.md)、[PROTOCOL](../PROTOCOL.md) 和 [COLLABORATION](../COLLABORATION.md) 为准。实现某项迁移时，必须同时更新相应生产契约；本文不能用于推断当前 API 已经支持某种行为。
+性质：本轮讨论形成的**迁移目标规范**，不是全量能力已交付声明。最小独立内存 SDK 的当前 API、类型化结果、观察和保证范围见 [独立 SDK](embedded-agent.md)，其余 Harness／编排目标仍按任务清单验收。当前运行行为、数据库和公开协议分别以 [DESIGN](../DESIGN.md)、[MIGRATING](../MIGRATING.md)、[PROTOCOL](../PROTOCOL.md) 和 [COLLABORATION](../COLLABORATION.md) 为准。实现某项迁移时，必须同时更新相应生产契约；本文不能用于推断当前 API 已经支持某种行为。
 
 执行清单、优先级与阶段状态统一维护在 [todo.md](../todo.md)。本文负责定义与约束，不重复维护实施勾选框。本文中的 MUST／必须是目标约束，SHOULD／应是默认设计选择，“待定”项仍需在对应实现开始前作出具体决策。
+
+**当前排期：Workflow／Git 工作流及其流程验收、版本化 Artifact（FLOW、GIT、RESULT-03—05）标注待定，暂不实施。**本文相关规范仅作候选设计约束，不表示继续实施承诺；恢复前先确认需求和最小范围。已交付 SDK／程序协作与独立共享底座不受影响；Goal、进程内动态协调按各自真实需求评估。任务范围和计数只在根 TODO 维护。
 
 ## N01. 目标与适用范围
 
@@ -384,11 +386,20 @@ Copy、Fork、Edit、Regenerate、分支切换和删除必须逐项说明 Goal�
 | D04 | 宿主工作流身份与控制范围 | 可信入口构造，不能从模型参数反序列化授权 | 程序协作操作实现时 |
 | D05 | 推进策略与完成事务的具体接口 | 小而直接的决策输入与事务内校验 | Bot 策略提取时 |
 | D06 | typed 执行错误与现有结果序列化兼容 | 运行时保留类别，显式处理持久／RPC 变化 | 结构化结果实现时 |
-| D07 | WorkflowRun／Step 最小存储形状 | 从 Git 顺序流程与反馈等待推导 | 最小持久流程实现时 |
+| D07 | WorkflowRun／Step 最小存储形状 | **待定、暂不实施**；保留从 Git 顺序流程与反馈等待推导的候选方向 | Workflow 恢复需求确认后、最小持久流程实现前 |
 | D08 | Goal 绑定、数量和验收级别 | 首版按真实场景收窄，不宣称全局通用目标树 | Goal 实现时 |
 | D09 | 累计预算的精度、并发预留与跨范围归属 | 先使用可可靠计量的指标，未知保持未知 | 跨执行限额实现时 |
-| D10 | Git 远端操作、PR 与自动反馈的授权范围 | 从用户请求和流程配置得出，合并单独明确 | 外部效果接入时 |
+| D10 | Git 远端操作、PR 与自动反馈的授权范围 | **工作流集成待定、暂不实施**；未来仍从用户请求和流程配置得出，合并单独明确 | Git 工作流恢复需求确认后、外部效果接入前 |
 | D11 | 外部 Agent／ACP 后端接口 | 有实际消费者再做，完整执行器不降格为模型 | 第二执行后端接入时 |
+
+已落定的最小决策（2026-11-14）：
+
+- **D01**：公开 `ash_agent::memory::run`、RunRequest／RunHandle／Observer／RunResult，直接注入已有模型、Agent、ModelContext 和共享 Limits；可分配或接受 Message／Session 身份。只接初始 current input，不暴露运行中注入或持久多轮；内部确认由内存宿主应答，调用者不消费 EngineEvent 控制消息。watch 观察仅提供有界可替换预览，完整确认事实从最终结果取得。
+- **D06**：`engine::run_with_failure` 与原 `run` 共用 Runner；运行时额外保留原始 AshError，不改变旧 MessageResult 的持久形状。Inspect／确认错误不再假装成 Provider 字符串错误。正常停止、Yield、取消、中断、截断继续用 typed MessageResult；版本化 Artifact 和业务验收仍未交付。
+
+- **D04**：受信 Rust 程序通过 `App::collaboration(owner, source)` 建立字段私有的 Session 操作句柄；真实 source 仅 provenance，不伪造 ToolContext／Part，也不向 RPC 参数开放宿主身份构造。工具／宿主各自认证后共用 typed 领域操作，OperationId 以 owner 为范围保存至 owner 删除，target 删除保留原收据而不重建。宿主等待仅进程内有界，持久 Workflow 等待后续另做，见 [程序协作](programmatic-collaboration.md)。
+
+D02／D03／D05／D07—D11 尚未到对应实现边界，不为目录整齐预建持久定义、环境注册表或编排类型。
 
 ## N24. 来源与维护
 

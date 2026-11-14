@@ -51,8 +51,9 @@ const handleRpc = (call, socket) => {
   calls.push(call);
   if (call.method === 'initialize') {
     observations.clear();
-    return { protocol_version: 11, instance_id: 'fixture-instance' };
+    return { protocol_version: 12, instance_id: 'fixture-instance' };
   }
+  if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list') return { current: 'fixture/coding', choices: [] };
   if (call.method === 'subscription/unsubscribe') {
     observations.delete(call.params.subscription_id);

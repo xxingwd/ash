@@ -179,6 +179,19 @@ impl From<ash_app::ModelOption> for ModelOption {
     }
 }
 #[derive(Serialize, TS)]
+pub struct ModelDefaults {
+    pub model: String,
+    pub child_model: Option<String>,
+}
+impl From<ash_app::ModelDefaults> for ModelDefaults {
+    fn from(value: ash_app::ModelDefaults) -> Self {
+        Self {
+            model: value.model,
+            child_model: value.child_model,
+        }
+    }
+}
+#[derive(Serialize, TS)]
 pub struct Models {
     pub current: String,
     pub choices: Vec<ModelOption>,
@@ -1616,6 +1629,7 @@ pub(crate) fn typescript() -> String {
         Usage::decl(&config),
         MessageResult::decl(&config),
         ModelOption::decl(&config),
+        ModelDefaults::decl(&config),
         Models::decl(&config),
         Project::decl(&config),
         Scope::decl(&config),

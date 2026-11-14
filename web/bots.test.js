@@ -530,7 +530,7 @@ try {
   await browser.close();
 }
 
-// Transport-only fixture: real Solid components consume current v11 observation snapshots/events.
+// Transport-only fixture: real Solid components consume current v12 observation snapshots/events.
 async function mockRegression() {
   const fixtureBrowser = await chromium.launch({
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -553,6 +553,7 @@ async function mockRegression() {
       config: { profile, model: 'fixture/initial' },
     },
     enabled: true,
+    model_override: 'fixture/initial',
   });
   const initial = [wire('bot-a'), wire('bot-b')];
   const configs = new Map(initial.map((bot) => [bot.session.id, bot]));
@@ -575,7 +576,7 @@ async function mockRegression() {
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'bot-lifecycle-fixture' };
+        return { protocol_version: 12, instance_id: 'bot-lifecycle-fixture' };
       case 'terminal/list':
         return [];
       case 'model/list':
@@ -880,7 +881,7 @@ async function mockRegression() {
       'First empty RPC snapshot cannot be overridden by an old REST-only Bot',
     );
     assert.deepEqual(errors, []);
-    console.log('bots v11 mocked lifecycle regression passed');
+    console.log('bots v12 mocked lifecycle regression passed');
   } finally {
     releaseList?.();
     releaseResource?.();

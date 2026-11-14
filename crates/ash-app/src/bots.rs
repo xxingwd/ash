@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct BotView {
     pub session: SessionView,
     pub enabled: bool,
+    pub model_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,6 +300,7 @@ impl BotCommand {
                         result.push(BotView {
                             session: rt.view(session.id).await?,
                             enabled,
+                            model_override: rt.store.bot_model_override(session.id).await?,
                         });
                     }
                     Ok(result)
@@ -327,10 +329,7 @@ impl BotCommand {
                         rt.stop_scope(id, None);
                     }
                     rt.publish_session(id).await?;
-                    Ok(BotView {
-                        session: rt.view(id).await?,
-                        enabled,
-                    })
+                    rt.bot_view(id).await
                 }
                 .await;
                 let _ = reply.send(result);
@@ -547,6 +546,7 @@ impl Runtime {
         Ok(BotView {
             session: self.view(id).await?,
             enabled,
+            model_override: self.store.bot_model_override(id).await?,
         })
     }
     async fn create_bot(&mut self, mut value: CreateBot) -> Result<BotView> {
@@ -589,13 +589,16 @@ impl Runtime {
         }
         session.title = Some(config.name);
         session.config.profile = Some(config.profile);
-        let model = config.model.unwrap_or_else(|| self.selected.clone());
+        let model = config
+            .model
+            .clone()
+            .unwrap_or_else(|| self.selected.clone());
         self.models
             .context_window(&model)
             .map_err(|e| AshError::Config(e.into()))?;
         session.config.model = ash_core::ModelId::new(model);
         self.store
-            .update_bot(session, config.enabled, revision)
+            .update_bot(session, config.enabled, revision, config.model)
             .await?;
         if !config.enabled {
             self.pause_session(id).await?;

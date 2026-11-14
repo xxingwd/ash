@@ -1,12 +1,14 @@
 mod bots;
 mod images;
 mod messages;
+mod operations;
 mod requests;
 use crate::{Project, Session};
 use ash_core::{
     AppError, AshError, Branch, BranchId, Input, Message, MessageId, MessageRef, MessageResult,
     Part, PartId, ProjectId, SessionId, Usage,
 };
+pub(crate) use requests::AgentCreation;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{fs::OpenOptions, path::Path, sync::Arc, thread};
@@ -129,6 +131,21 @@ pub(crate) enum StartPermission {
 pub(crate) struct Store {
     sender: mpsc::Sender<Job>,
 }
+pub(crate) fn update_session_in(
+    tx: &rusqlite::Transaction<'_>,
+    value: &Session,
+    expected: u64,
+) -> Result<()> {
+    let previous = get_session(tx, value.id)?;
+    if previous.config.model != value.config.model {
+        tx.execute("UPDATE branches SET provider_floor=coalesce((SELECT depth FROM messages WHERE id=branches.head_message_id),-1) WHERE session_id=?1", [value.id.to_string()]).map_err(db)?;
+    }
+    let changed = tx.execute("UPDATE sessions SET config=?2,archived=?3,title=?4,revision=revision+1 WHERE id=?1 AND revision=?5", params![value.id.to_string(), encode(&value.config)?, value.archived, value.title, integer(expected)?]).map_err(db)?;
+    if changed != 1 {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(())
+}
 impl Store {
     pub async fn confirmed_text(
         &self,
@@ -157,7 +174,7 @@ impl Store {
                     if version == 0 {
                         let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
                         if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, bots::SCHEMA, "PRAGMA user_version=21; COMMIT;"].concat()).map_err(db)?;
+                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, bots::SCHEMA, operations::SCHEMA, "PRAGMA user_version=23; COMMIT;"].concat()).map_err(db)?;
                     } else if version == 20 {
                         // A web schema 20 has no Bot tables. The Bot worktree used
                         // schema 20 for a different layout, so never pass it to the
@@ -168,8 +185,12 @@ impl Store {
                         } else {
                             "schema 20 requires migration before opening; stop Ash and run scripts/migrate-schema21.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"
                         }));
-                    } else if version != 21 {
-                        return Err(db(format!("unsupported schema version {version}; expected 21 (upgrade in order: scripts/migrate-schema20.py for schema 19, then scripts/migrate-schema21.py for schema 20; see MIGRATING.md)")));
+                    } else if version == 21 {
+                        return Err(db("schema 21 requires migration before opening; stop Ash and run scripts/migrate-schema22.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"));
+                    } else if version == 22 {
+                        return Err(db("schema 22 requires migration before opening; stop Ash and run scripts/migrate-schema23.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"));
+                    } else if version != 23 {
+                        return Err(db(format!("unsupported schema version {version}; expected 23 (upgrade in order: scripts/migrate-schema20.py for schema 19, then scripts/migrate-schema21.py for schema 20, then scripts/migrate-schema22.py for schema 21, then scripts/migrate-schema23.py for schema 22; see MIGRATING.md)")));
                     }
                     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
                     messages::recover(&mut connection, &now())?;
@@ -296,20 +317,38 @@ impl Store {
     pub async fn set_preference(&self, key: String, value: String) -> Result<()> {
         self.call(move |c| c.execute("INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value]).map(|_| ()).map_err(db)).await
     }
+    pub async fn set_optional_preference(&self, key: String, value: Option<String>) -> Result<()> {
+        match value {
+            Some(value) => self.set_preference(key, value).await,
+            None => {
+                self.call(move |c| {
+                    c.execute("DELETE FROM preferences WHERE key=?1", [key])
+                        .map(|_| ())
+                        .map_err(db)
+                })
+                .await
+            }
+        }
+    }
     pub async fn update_session(&self, value: Session, expected: u64) -> Result<()> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
-            let previous = get_session(&tx, value.id)?;
-            if previous.config.model != value.config.model {
-                tx.execute("UPDATE branches SET provider_floor=coalesce((SELECT depth FROM messages WHERE id=branches.head_message_id),-1) WHERE session_id=?1", [value.id.to_string()]).map_err(db)?;
-            }
-            let changed = tx.execute("UPDATE sessions SET config=?2,archived=?3,title=?4,revision=revision+1 WHERE id=?1 AND revision=?5", params![value.id.to_string(), encode(&value.config)?, value.archived, value.title, integer(expected)?]).map_err(db)?;
-            if changed == 1 {
-                tx.commit().map_err(db)?;
-                Ok(())
-            } else {
-                Err(AppError::Conflict.into())
-            }
+            update_session_in(&tx, &value, expected)?;
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+    /// An explicit session model choice also pins a Bot override, in the same revision transaction.
+    pub async fn set_session_model(&self, value: Session, expected: u64) -> Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            update_session_in(&tx, &value, expected)?;
+            tx.execute(
+                "UPDATE bots SET model_override=?2 WHERE session_id=?1",
+                params![value.id.to_string(), value.config.model.as_str()],
+            )
+            .map_err(db)?;
+            tx.commit().map_err(db)
         })
         .await
     }
@@ -844,7 +883,7 @@ mod schema_tests {
     use super::*;
 
     #[tokio::test]
-    async fn new_databases_use_schema_twenty_one_and_reopen() {
+    async fn new_databases_use_schema_twenty_three_and_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).await.unwrap();
         store.close().await.unwrap();
@@ -852,7 +891,7 @@ mod schema_tests {
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 23);
         let bots: i64 = database
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='bots'",
@@ -868,6 +907,56 @@ mod schema_tests {
             .close()
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_twenty_two_requires_explicit_migration_before_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('untouched'); PRAGMA user_version=22;").unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("schema 22 was accepted"),
+        };
+        assert!(error.contains("migrate-schema23.py"), "{error}");
+        assert_eq!(
+            database
+                .query_row("SELECT value FROM original", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            database
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            22
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_twenty_one_requires_explicit_migration_before_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('untouched'); PRAGMA user_version=21;").unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("schema 21 was accepted"),
+        };
+        assert!(error.contains("migrate-schema22.py"), "{error}");
+        assert_eq!(
+            database
+                .query_row("SELECT value FROM original", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            database
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            21
+        );
     }
 
     #[tokio::test]
@@ -939,7 +1028,7 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("schema 19 was accepted"),
         };
-        assert!(error.contains("expected 21"), "{error}");
+        assert!(error.contains("expected 23"), "{error}");
         assert!(error.contains("migrate-schema20.py"), "{error}");
         assert!(error.contains("migrate-schema21.py"), "{error}");
         assert!(!error.contains("migrate-schema19.py"), "{error}");

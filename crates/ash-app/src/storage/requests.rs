@@ -172,6 +172,13 @@ fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<
     Ok(content)
 }
 
+pub(crate) struct AgentCreation {
+    pub source: MessageRef,
+    pub spec: serde_json::Value,
+    pub initial: (MessageId, Input),
+    pub request: Option<MessageId>,
+    pub operation: Option<crate::operations::HostOperation>,
+}
 impl Store {
     #[cfg(test)]
     pub async fn create_agent(
@@ -184,6 +191,7 @@ impl Store {
         self.create_agent_for_request(value, source, spec, initial, None)
             .await
     }
+    #[cfg(test)]
     pub async fn create_agent_for_request(
         &self,
         value: crate::Session,
@@ -192,16 +200,36 @@ impl Store {
         initial: (MessageId, Input),
         request: Option<MessageId>,
     ) -> Result<(crate::Session, Arc<Message>, bool)> {
+        self.create_agent_operation(
+            value,
+            AgentCreation {
+                source,
+                spec,
+                initial,
+                request,
+                operation: None,
+            },
+        )
+        .await
+    }
+    pub async fn create_agent_operation(
+        &self,
+        value: crate::Session,
+        creation: AgentCreation,
+    ) -> Result<(crate::Session, Arc<Message>, bool)> {
         self.call(move |c| {
+            let AgentCreation { source, spec, initial, request, operation } = creation;
             let tx = c.transaction().map_err(db)?;
+            if let Some(operation) = &operation { super::operations::validate_source(&tx, &operation.source)?; }
             let previous = tx
                 .query_row(
                     "SELECT session_id,source_session,input_id,request FROM agent_creations
-                 WHERE session_id=?1 OR (source_session=?2 AND source_part=?3)",
+                 WHERE session_id=?1 OR (source_session=?2 AND source_part=?3) OR (source_session=?2 AND source_operation=?4)",
                     params![
                         value.id.to_string(),
                         source.session_id.to_string(),
-                        source.part_id.map(|id| id.to_string())
+                        source.part_id.map(|id| id.to_string()),
+                        operation.as_ref().map(|operation| operation.id.0.to_string())
                     ],
                     |row| {
                         Ok((
@@ -253,19 +281,23 @@ impl Store {
                 .message,
             );
             tx.execute(
-                "INSERT INTO agent_creations(session_id,source_session,source_part,request,input_id)
-                 VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO agent_creations(session_id,source_session,source_part,request,input_id,source_operation)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
                     value.id.to_string(),
                     source.session_id.to_string(),
                     source.part_id.map(|id| id.to_string()),
                     encode(&spec)?,
-                    input.id.to_string()
+                    input.id.to_string(),
+                    operation.as_ref().map(|operation| operation.id.0.to_string())
                 ],
             )
             .map_err(db)?;
             if let Some(request) = request {
                 super::bots::associate_task_in(&tx, input.id, request)?;
+            }
+            if let Some(operation) = &operation {
+                super::operations::record(&tx, operation, &crate::operations::OperationReceipt::Input(crate::AgentReceipt { agent_id: value.id, message_id: input.id }))?;
             }
             tx.commit().map_err(db)?;
             Ok((value, input, true))

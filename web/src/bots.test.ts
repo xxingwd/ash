@@ -56,6 +56,7 @@ const bot = {
   usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
   current_step: null,
   enabled: true,
+  model_override: 'fixture/model',
   config: { profile: baseProfile, model: 'fixture/model' },
 } satisfies BotView;
 
@@ -75,67 +76,87 @@ const delivery: ChannelDelivery = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('bot configuration', () => {
-  it('normalizes the nested SessionView wire shape into one editor view', async () => {
-    const { enabled: _enabled, config: _config, model: _model, profile: _profile, ...session } = bot;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            bots: [
-              {
-                session: {
-                  ...session,
-                  revision: 42,
-                  config: { profile: baseProfile, model: 'fixture/model' },
+  it.each([null, 'fixture/explicit'])(
+    'normalizes the nested wire shape without rewriting override %s',
+    async (model_override) => {
+      const {
+        enabled: _enabled,
+        config: _config,
+        model: _model,
+        profile: _profile,
+        model_override: _override,
+        ...session
+      } = bot;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              bots: [
+                {
+                  session: {
+                    ...session,
+                    revision: 42,
+                    config: { profile: baseProfile, model: 'fixture/model' },
+                  },
+                  enabled: true,
+                  model_override,
                 },
-                enabled: true,
-              },
-            ],
-            profiles: [baseProfile],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
+              ],
+              profiles: [baseProfile],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
         ),
-      ),
-    );
-    const result = await loadBots(new AbortController().signal);
-    expect(result.bots[0]).toMatchObject({
-      id: 'bot-1',
-      revision: '42',
-      model: 'fixture/model',
-      profile: 'bot',
-      enabled: true,
-      config: { profile: baseProfile, model: 'fixture/model' },
-    });
-  });
+      );
+      const result = await loadBots(new AbortController().signal);
+      expect(result.bots[0]).toMatchObject({
+        id: 'bot-1',
+        revision: '42',
+        model: 'fixture/model',
+        profile: 'bot',
+        enabled: true,
+        model_override,
+        config: { profile: baseProfile, model: 'fixture/model' },
+      });
+    },
+  );
 
   it('uses the direct SessionView config while preserving the Bot enabled flag', () => {
     expect(botRevision(bot)).toBe(42);
     expect(botModel(bot)).toBe('fixture/model');
     expect(botName(bot)).toBe('Coordinator');
     expect(botProfile(bot)).toEqual(baseProfile);
+    expect(botModel({ ...bot, model_override: null })).toBeNull();
   });
 
   it('fails explicitly when the server omits its builtin bot Profile', () => {
     expect(() => botProfileTemplate([{ ...baseProfile, name: 'default' }])).toThrow(/内置 bot Profile/);
   });
 
-  it('uses current RPC display facts without lending their revision to stale config drafts', () => {
-    const live = {
-      ...bot,
-      revision: '45',
-      title: 'Remote title',
-      model: 'fixture/new-model',
-      bot_enabled: false,
-    };
-    const view = mergeBotFacts(bot, live)!;
-    expect(botName(view)).toBe('Remote title');
-    expect(botModel(view)).toBe('fixture/new-model');
-    expect(view.enabled).toBe(false);
-    expect(view.config).toBe(bot.config);
-    expect(botRevision(view)).toBe(42);
-    expect(mergeBotFacts(bot, { ...live, revision: '41' })).toBe(bot);
-  });
+  it.each([null, 'fixture/explicit'])(
+    'merges RPC facts without lending their revision or rewriting override %s',
+    (model_override) => {
+      const configured = { ...bot, model_override };
+      const { config: _config, enabled: _enabled, model_override: _override, ...session } = bot;
+      const live = {
+        ...session,
+        revision: '45',
+        title: 'Remote title',
+        model: 'fixture/new-model',
+        bot_enabled: false,
+      };
+      const view = mergeBotFacts(configured, live)!;
+      expect(botName(view)).toBe('Remote title');
+      expect(botModel(view)).toBe(model_override);
+      expect(view.model).toBe('fixture/new-model');
+      expect(view.enabled).toBe(false);
+      expect(view.config).toBe(bot.config);
+      expect(view.model_override).toBe(model_override);
+      expect(botRevision(view)).toBe(42);
+      expect(mergeBotFacts(configured, { ...live, revision: '41' })).toBe(configured);
+    },
+  );
 
   it('never infers visible membership from REST when the RPC Bot is missing', () => {
     expect(mergeBotFacts(bot, undefined)).toBeNull();

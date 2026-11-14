@@ -1,0 +1,69 @@
+import { describe, expect, it } from 'vite-plus/test';
+import { createDetails } from './detail-state';
+import type { PreviewTarget } from './resource-target';
+
+const file = (path: string, line?: number): PreviewTarget => ({
+  kind: 'file',
+  directory: '/project',
+  path,
+  ...(line === undefined ? {} : { line }),
+});
+
+describe('retained resource owners', () => {
+  it('keeps the same pending owner when selecting the same target repeatedly', () => {
+    const details = createDetails();
+    details.select(file('a.txt'));
+    const target = details.selected()!;
+    const view = details.view(target);
+    details.select(file('a.txt'));
+    expect(details.entries()).toEqual([target]);
+    expect(details.selected()).toBe(target);
+    expect(details.view(details.selected()!)).toBe(view);
+  });
+  it('removes obsolete pending entries so their mounted request owners clean up', () => {
+    const details = createDetails();
+    details.select(file('slow.txt'));
+    const slow = details.selected()!;
+    details.view(slow);
+    details.select(file('next.txt'));
+    expect(details.entries()).not.toContain(slow);
+    expect(details.entries()).toHaveLength(1);
+    expect(details.path()).toBe('next.txt');
+  });
+  it('retains ready content and its view while the next target is pending', () => {
+    const details = createDetails();
+    details.select(file('ready.txt'));
+    const ready = details.selected()!;
+    const view = details.view(ready);
+    view.ready[1](true);
+    view.scroll.top = 140;
+    details.select(file('slow.txt'));
+    expect(details.entries()).toContain(ready);
+    expect(details.view(ready)).toBe(view);
+    expect(details.view(ready).scroll.top).toBe(140);
+    details.select(file('ready.txt'));
+    expect(details.entries()).toEqual([ready]);
+    expect(details.selected()).toBe(ready);
+  });
+  it('preserves the same file view and reading position when only the requested line changes', () => {
+    const details = createDetails();
+    details.select(file('a.txt', 1));
+    const view = details.view(details.selected()!);
+    view.ready[1](true);
+    view.scroll.top = 80;
+    details.select(file('a.txt', 42));
+    expect(details.entries()).toHaveLength(1);
+    expect(details.view(details.selected()!)).toBe(view);
+    expect(details.view(details.selected()!).scroll.top).toBe(80);
+  });
+  it('clears ready and pending owners so every mounted resource can unmount', () => {
+    const details = createDetails();
+    details.select(file('ready.txt'));
+    details.view(details.selected()!).ready[1](true);
+    details.select(file('slow.txt'));
+    expect(details.entries()).toHaveLength(2);
+    details.clear();
+    expect(details.entries()).toEqual([]);
+    expect(details.selected()).toBeUndefined();
+  });
+});

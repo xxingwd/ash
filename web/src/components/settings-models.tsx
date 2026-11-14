@@ -6,10 +6,12 @@ import { TextField } from '@kobalte/core/text-field';
 import { NumberField } from '@kobalte/core/number-field';
 import { Button } from '@kobalte/core/button';
 import { Collapsible } from '@kobalte/core/collapsible';
-import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onMount, Show } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
 import { actions } from '../actions';
+import { rpc } from '../rpc';
+import type { ModelDefaults, Models } from '../protocol';
 import {
   loadProviders,
   protocols,
@@ -59,11 +61,112 @@ export function SettingsFeedback(props: ReturnType<typeof useSettingsRequest>) {
   );
 }
 
+function ModelDefaultsSettings(props: { catalogVersion: number }) {
+  const request = useSettingsRequest();
+  const [state, setState] = createSignal<{ defaults: ModelDefaults; models: Models }>();
+  const options = createMemo(() => {
+    const current = state();
+    if (!current) return [];
+    const choices = current.models.choices.map((model) => ({ value: model.id, label: model.name }));
+    for (const id of [current.defaults.model, current.defaults.child_model])
+      if (id && !choices.some((choice) => choice.value === id))
+        choices.push({ value: id, label: `${id}（不可用）` });
+    return choices;
+  });
+  const childOptions = createMemo(() => [{ value: '', label: '跟随普通默认' }, ...options()]);
+  const read = async () => {
+    const [defaults, models] = await Promise.all([
+      rpc.call<ModelDefaults>('model/defaults', {}),
+      actions.refreshModels(),
+    ]);
+    if (!models) throw new Error('模型目录已变化或未能加载，请重新读取默认模型。');
+    return { defaults, models };
+  };
+  async function load() {
+    const result = await request.run(read);
+    if (result) setState(result);
+  }
+  createEffect(
+    on(
+      () => props.catalogVersion,
+      () => {
+        void load();
+      },
+    ),
+  );
+  async function select(kind: 'ordinary' | 'child', model: string) {
+    const result = await request.run(async () => {
+      await rpc.call(kind === 'ordinary' ? 'model/setDefault' : 'model/setChildDefault', {
+        model: kind === 'child' ? model || null : model,
+      });
+      return read();
+    });
+    if (result) {
+      setState(result);
+      request.setMessage('默认模型已保存；已有会话和子 Agent 不变。');
+    }
+  }
+  return (
+    <section class={styles.defaults} aria-label="默认模型设置">
+      <fieldset disabled={request.busy()}>
+        <legend>默认模型</legend>
+        <Show
+          when={state()}
+          fallback={
+            <Show when={request.busy()}>
+              <Spinner />
+            </Show>
+          }
+        >
+          {(current) => (
+            <div class={styles.defaultFields}>
+              <SelectField
+                label="普通默认模型"
+                fieldLabel="普通默认模型"
+                value={current().defaults.model}
+                options={options()}
+                disabled={request.busy() || !current().models.choices.length}
+                onChange={(model) => {
+                  void select('ordinary', model);
+                }}
+              />
+              <SelectField
+                label="子 Agent 默认模型"
+                fieldLabel="子 Agent 默认模型"
+                value={current().defaults.child_model ?? ''}
+                options={childOptions()}
+                disabled={request.busy()}
+                onChange={(model) => {
+                  void select('child', model);
+                }}
+              />
+            </div>
+          )}
+        </Show>
+      </fieldset>
+      <SettingsFeedback {...request} />
+      <Show when={request.error()}>
+        <Button
+          class="secondary-button"
+          type="button"
+          disabled={request.busy()}
+          onClick={() => {
+            void load();
+          }}
+        >
+          重新加载默认模型
+        </Button>
+      </Show>
+    </section>
+  );
+}
+
 export function ModelsSettings() {
   const request = useSettingsRequest();
   const [providers, setProviders] = createSignal<ProviderDraft[]>([]);
   const [loaded, setLoaded] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
+  const [catalogVersion, setCatalogVersion] = createSignal(0);
   const keys = createMemo(() => providers().map((p) => p.key));
   async function load() {
     const result = await request.run(loadProviders);
@@ -107,7 +210,7 @@ export function ModelsSettings() {
         })),
       );
       request.setMessage('模型配置已保存并生效。');
-      void actions.refreshModels();
+      setCatalogVersion((version) => version + 1);
     }
   }
   return (
@@ -131,6 +234,7 @@ export function ModelsSettings() {
           </div>
         }
       >
+        <ModelDefaultsSettings catalogVersion={catalogVersion()} />
         <form onSubmit={save} aria-busy={request.busy()} noValidate>
           <fieldset disabled={request.busy()}>
             <div class="settings-list">

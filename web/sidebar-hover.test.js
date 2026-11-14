@@ -39,7 +39,7 @@ try {
     await mockRpc(page, (call) => {
       switch (call.method) {
         case 'initialize':
-          return { protocol_version: 11, instance_id: 'hover-fixture' };
+          return { protocol_version: 12, instance_id: 'hover-fixture' };
         case 'model/list':
           return { current: null, choices: [] };
         case 'subscription/subscribe':

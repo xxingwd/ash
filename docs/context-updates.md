@@ -129,8 +129,8 @@ Skills，配置保存只失效发生变化的领域；重载不会无故重启 M
 baseline system，不解析历史文本中的 Agent 身份，也不复制资源或协作权限。
 恢复旧历史不读取今天的文件重写过去。下一次新执行才观察当前外部状态。
 
-统一 Prompt 窗口最初随 SQLite schema 20、Web 协议 v11 切换；当前 schema 为 21，
-schema 20 及更早库拒绝启动，须先通过离线脚本迁移，不能用今天的环境补造缺失历史。
+统一 Prompt 窗口最初随 SQLite schema 20、Web 协议 v11 切换；当前 schema 为 23、协议为 v12，
+schema 22 及更早库拒绝启动，须先通过离线脚本迁移，不能用今天的环境补造缺失历史。
 前端 Context 默认折叠，通过原 Part 身份和展开状态
 展示，不将目录正文当成正在运行的步骤。协议与兼容边界见 [PROTOCOL.md](../PROTOCOL.md)、
 [MIGRATING.md](../MIGRATING.md)。协作结果交付见 [COLLABORATION.md](../COLLABORATION.md)。

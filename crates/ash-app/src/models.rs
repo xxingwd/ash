@@ -16,6 +16,13 @@ use serde::{Deserialize, Serialize};
 use crate::config::AppConfig;
 use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
 
+/// Persistent product defaults; an absent child model follows the ordinary default.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelDefaults {
+    pub model: String,
+    pub child_model: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelList {
     pub current: String,

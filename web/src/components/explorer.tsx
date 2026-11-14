@@ -18,25 +18,22 @@ export function Explorer(props: {
 }) {
   const [trees, setTrees] = props.state.trees;
   const [expanded, setExpanded] = props.state.expanded;
-  const [pending, setPending] = createSignal(new Set<string>());
+  const [requests, setRequests] = createSignal(new Map<string, AbortController>());
   const [error, setError] = createSignal('');
-  const requests = new Map<string, AbortController>();
-  onCleanup(() => requests.forEach((request) => request.abort()));
+  onCleanup(() => requests().forEach((request) => request.abort()));
   const load = async (path: string) => {
-    requests.get(path)?.abort();
+    untrack(requests).get(path)?.abort();
     const request = new AbortController();
-    requests.set(path, request);
-    setPending((previous) => new Set([...previous, path]));
+    setRequests((previous) => new Map(previous).set(path, request));
     try {
       const tree = await readTree(props.directory, path || props.root || '', request.signal);
       if (!request.signal.aborted) setTrees((previous) => new Map(previous).set(path, tree));
     } catch (cause) {
       if (!request.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      if (requests.get(path) === request) {
-        requests.delete(path);
-        setPending((previous) => {
-          const next = new Set(previous);
+      if (untrack(requests).get(path) === request) {
+        setRequests((previous) => {
+          const next = new Map(previous);
           next.delete(path);
           return next;
         });
@@ -54,7 +51,7 @@ export function Explorer(props: {
       else next.add(row.path);
       return next;
     });
-    if (expanded().has(row.path) && !trees().has(row.path) && !pending().has(row.path)) void load(row.path);
+    if (expanded().has(row.path) && !trees().has(row.path) && !requests().has(row.path)) void load(row.path);
   };
   const refresh = () => {
     setError('');
@@ -78,8 +75,8 @@ export function Explorer(props: {
               class="icon-button"
               aria-label="刷新文件列表"
               tooltip="刷新文件列表"
-              disabled={pending().size > 0}
-              aria-busy={pending().has('')}
+              disabled={requests().size > 0}
+              aria-busy={requests().has('')}
               onClick={refresh}
             >
               <Icon name="refresh" />
@@ -102,6 +99,7 @@ export function Explorer(props: {
             rows={rows()}
             active={props.active}
             label="项目文件"
+            directory={props.directory}
             onToggle={toggle}
             onOpen={(row) => {
               props.onOpen({ kind: 'file', directory: props.directory, path: row.path });

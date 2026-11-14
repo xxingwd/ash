@@ -6,10 +6,9 @@ use crate::bots::{
     DeliveryOutcome, DeliveryState,
 };
 use crate::Session;
-use ash_core::{
-    AppError, AshError, BranchId, Input, InputMode, InputOrigin, Message, MessageId, MessageRef,
-    SessionId,
-};
+use ash_core::{AppError, AshError, InputMode, InputOrigin, Message, MessageId, SessionId};
+#[cfg(test)]
+use ash_core::{BranchId, Input, MessageRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use std::sync::Arc;
 
@@ -190,8 +189,8 @@ pub(super) fn create_bot(
     }
     super::create_session_in(&tx, &value)?;
     tx.execute(
-        "INSERT INTO bots(session_id,enabled,creation_spec) VALUES(?1,?2,?3)",
-        params![value.id.to_string(), enabled, spec],
+        "INSERT INTO bots(session_id,enabled,creation_spec,model_override) VALUES(?1,?2,?3,?4)",
+        params![value.id.to_string(), enabled, spec, request.config.model],
     )
     .map_err(db)?;
     tx.commit().map_err(db)?;
@@ -204,6 +203,7 @@ pub(super) fn update_bot(
     value: Session,
     enabled: bool,
     expected: u64,
+    model_override: Option<String>,
 ) -> Result<()> {
     let tx = c.transaction().map_err(db)?;
     let (previous, _) = bot(&tx, value.id)?;
@@ -213,27 +213,10 @@ pub(super) fn update_bot(
     {
         return Err(AppError::Conflict.into());
     }
-    if previous.config.model != value.config.model {
-        tx.execute("UPDATE branches SET provider_floor=coalesce((SELECT depth FROM messages WHERE id=branches.head_message_id),-1) WHERE session_id=?1", [value.id.to_string()]).map_err(db)?;
-    }
-    let changed = tx
-        .execute(
-            "UPDATE sessions SET config=?2,archived=?3,title=?4,revision=revision+1 WHERE id=?1 AND revision=?5",
-            params![
-                value.id.to_string(),
-                encode(&value.config)?,
-                value.archived,
-                value.title,
-                super::integer(expected)?
-            ],
-        )
-        .map_err(db)?;
-    if changed != 1 {
-        return Err(AppError::Conflict.into());
-    }
+    super::update_session_in(&tx, &value, expected)?;
     tx.execute(
-        "UPDATE bots SET enabled=?2 WHERE session_id=?1",
-        params![value.id.to_string(), enabled],
+        "UPDATE bots SET enabled=?2,model_override=?3 WHERE session_id=?1",
+        params![value.id.to_string(), enabled, model_override],
     )
     .map_err(db)?;
     tx.commit().map_err(db)?;
@@ -556,24 +539,6 @@ pub(super) fn associate_task_in(
         return Err(AppError::Conflict.into());
     }
     Ok(())
-}
-
-/// Enqueue a delegated followup and its source association in one transaction.
-/// A replay of the same task input keeps the original association.
-pub(super) fn send_task_in(
-    c: &mut Connection,
-    branch_id: BranchId,
-    id: MessageId,
-    input: Input,
-    origin: InputOrigin,
-    request: MessageId,
-    mode: InputMode,
-) -> Result<(Message, bool)> {
-    let tx = c.transaction().map_err(db)?;
-    let (message, inserted) = super::submit_in(&tx, branch_id, id, input, origin, None, mode)?;
-    associate_task_in(&tx, message.id, request)?;
-    tx.commit().map_err(db)?;
-    Ok((message, inserted))
 }
 
 #[cfg(test)]
@@ -957,6 +922,17 @@ impl Store {
     pub async fn bot_enabled(&self, id: SessionId) -> Result<Option<bool>> {
         self.call(move |c| bot_enabled(c, id)).await
     }
+    pub async fn bot_model_override(&self, id: SessionId) -> Result<Option<String>> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT model_override FROM bots WHERE session_id=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(db)
+        })
+        .await
+    }
     pub async fn bot_creation(&self, id: SessionId) -> Result<Option<CreateBot>> {
         self.call(move |c| bot_creation(c, id)).await
     }
@@ -969,8 +945,14 @@ impl Store {
         self.call(move |c| create_bot(c, value, enabled, request))
             .await
     }
-    pub async fn update_bot(&self, value: Session, enabled: bool, expected: u64) -> Result<()> {
-        self.call(move |c| update_bot(c, value, enabled, expected))
+    pub async fn update_bot(
+        &self,
+        value: Session,
+        enabled: bool,
+        expected: u64,
+        model_override: Option<String>,
+    ) -> Result<()> {
+        self.call(move |c| update_bot(c, value, enabled, expected, model_override))
             .await
     }
     pub async fn set_bot_enabled(&self, id: SessionId, enabled: bool) -> Result<()> {
@@ -1008,6 +990,7 @@ impl Store {
     pub async fn associate_bot_task(&self, task: MessageId, origin: MessageId) -> Result<()> {
         self.call(move |c| associate_task(c, task, origin)).await
     }
+    #[cfg(test)]
     pub async fn send_bot_task(
         &self,
         branch_id: BranchId,
@@ -1016,18 +999,17 @@ impl Store {
         source: MessageRef,
         request: MessageId,
     ) -> Result<(Arc<Message>, bool)> {
-        self.call(move |c| {
-            let (message, inserted) = send_task_in(
-                c,
-                branch_id,
-                id,
+        self.deliver_operation(
+            branch_id,
+            id,
+            crate::AgentTask {
                 input,
-                InputOrigin::Agent { source },
-                request,
-                InputMode::Followup,
-            )?;
-            Ok((Arc::new(message), inserted))
-        })
+                request_id: Some(request),
+            },
+            source,
+            InputMode::Followup,
+            None,
+        )
         .await
     }
     #[cfg(test)]
@@ -1377,7 +1359,7 @@ mod tests {
         updated.title = Some("Updated bot".into());
         updated.config = AgentConfig::new(ModelId::new("p/updated"), None, None);
         store
-            .update_bot(updated, false, session.revision)
+            .update_bot(updated, false, session.revision, None)
             .await
             .unwrap();
         let current = store.bot(session.id).await.unwrap();
@@ -1432,7 +1414,7 @@ mod tests {
         );
         assert!(matches!(
             store
-                .update_bot(session.clone(), true, session.revision)
+                .update_bot(session.clone(), true, session.revision, None)
                 .await,
             Err(AshError::App(AppError::Conflict))
         ));
@@ -1446,7 +1428,7 @@ mod tests {
         assert_eq!(recovered.revision, resumed.revision + 1);
         assert!(matches!(
             store
-                .update_bot(resumed.clone(), true, resumed.revision)
+                .update_bot(resumed.clone(), true, resumed.revision, None)
                 .await,
             Err(AshError::App(AppError::Conflict))
         ));
@@ -1508,7 +1490,7 @@ mod tests {
         session.config = AgentConfig::new(ModelId::new("p/other"), None, Some("system".into()));
         let revision = store.session(session.id).await.unwrap().revision;
         store
-            .update_bot(session.clone(), false, revision)
+            .update_bot(session.clone(), false, revision, None)
             .await
             .unwrap();
         let (updated, enabled) = store.bot(session.id).await.unwrap();
@@ -1517,7 +1499,9 @@ mod tests {
         assert_eq!(updated.config.model, ModelId::new("p/other"));
         assert_eq!(updated.revision, revision + 1);
         assert!(matches!(
-            store.update_bot(session.clone(), true, revision).await,
+            store
+                .update_bot(session.clone(), true, revision, None)
+                .await,
             Err(AshError::App(AppError::Conflict))
         ));
         // A paused bot still persists fresh input; dispatch waits for explicit resume.
@@ -2090,7 +2074,7 @@ mod tests {
             .unwrap();
         let revision = store.session(session.id).await.unwrap().revision;
         store
-            .update_bot(session.clone(), false, revision)
+            .update_bot(session.clone(), false, revision, None)
             .await
             .unwrap();
         assert!(store.claim_delivery().await.unwrap().is_none());
@@ -2105,7 +2089,10 @@ mod tests {
                 .state,
             DeliveryState::Pending
         );
-        store.update_bot(session, true, revision + 1).await.unwrap();
+        store
+            .update_bot(session, true, revision + 1, None)
+            .await
+            .unwrap();
         assert_eq!(
             store.claim_delivery().await.unwrap().unwrap().0.id,
             pending.id
@@ -2123,7 +2110,7 @@ mod tests {
         drop(database);
         let error = Store::open(dir.path()).await.err().unwrap().to_string();
         assert!(error.contains("schema version 19"), "{error}");
-        assert!(error.contains("expected 21"), "{error}");
+        assert!(error.contains("expected 23"), "{error}");
         assert!(error.contains("migrate-schema21.py"), "{error}");
         let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
         assert_eq!(
@@ -2425,7 +2412,7 @@ mod tests {
                 .unwrap();
             drop(database);
             let error = Store::open(dir.path()).await.err().unwrap().to_string();
-            assert!(error.contains("expected 21"), "{error}");
+            assert!(error.contains("expected 23"), "{error}");
             assert!(error.contains("migrate-schema21.py"), "{error}");
             let database = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
             assert_eq!(

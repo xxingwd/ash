@@ -1,5 +1,5 @@
 use crate::{PartDurability, PartOperation, PartView, Utf16Units};
-use ash_agent::engine::PartChange;
+use ash_agent::{engine::PartChange, parts};
 use ash_core::ByteCount as Count;
 use ash_core::{AppError, AshError, Part, PartBody, PartId, ToolProgress};
 use std::collections::{HashMap, HashSet};
@@ -48,24 +48,8 @@ impl ActiveParts {
         Some(view)
     }
     pub fn stage(&mut self, parts: &[Part], observed: bool) -> Result<(), AshError> {
+        parts::validate_stage_order(&self.parts, parts)?;
         let ids: HashSet<_> = parts.iter().map(|part| part.id).collect();
-        if ids.len() != parts.len() || parts.iter().any(|part| !part.is_confirmable()) {
-            return Err(AppError::Conflict.into());
-        }
-        let assembled = self
-            .parts
-            .iter()
-            .filter(|part| ids.contains(&part.id))
-            .map(|part| part.id)
-            .chain(
-                parts
-                    .iter()
-                    .filter(|part| !self.parts.iter().any(|old| old.id == part.id))
-                    .map(|part| part.id),
-            );
-        if assembled.ne(parts.iter().map(|part| part.id)) {
-            return Err(AppError::Conflict.into());
-        }
         for part in parts {
             self.validate(part)?;
         }
@@ -208,37 +192,11 @@ impl ActiveParts {
     }
     fn validate(&self, part: &Part) -> Result<(), AshError> {
         if let Some(old) = self.parts.iter().find(|old| old.id == part.id) {
-            if std::mem::discriminant(&old.body) != std::mem::discriminant(&part.body) {
-                return Err(AppError::Conflict.into());
-            }
-            if self.states.get(&part.id).is_some_and(|state| state.ended) && old.body != part.body {
-                return Err(AppError::Conflict.into());
-            }
-            if let PartBody::Tool {
-                call_id,
-                name,
-                progress,
-                ..
-            } = &old.body
-            {
-                let PartBody::Tool {
-                    call_id: next_id,
-                    name: next_name,
-                    progress: next,
-                    ..
-                } = &part.body
-                else {
-                    return Err(AppError::Conflict.into());
-                };
-                if call_id != next_id
-                    || name != next_name
-                    || (matches!(progress, ToolProgress::Running { .. })
-                        && !matches!(next, ToolProgress::Finished { .. })
-                        && progress != next)
-                {
-                    return Err(AppError::Conflict.into());
-                }
-            }
+            parts::validate_part_update(
+                old,
+                part,
+                self.states.get(&part.id).is_some_and(|state| state.ended),
+            )?;
         }
         Ok(())
     }

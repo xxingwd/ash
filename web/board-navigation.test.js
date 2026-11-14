@@ -46,7 +46,7 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'board-navigation-fixture' };
+        return { protocol_version: 12, instance_id: 'board-navigation-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',

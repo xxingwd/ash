@@ -78,28 +78,36 @@ async fn workspace_preview_reads_registered_project_without_starting_sessions() 
         .find(|entry| entry["name"] == "src")
         .unwrap();
     assert_eq!(source["directory"], true);
-    let file = json(
-        request(
-            &router,
-            "GET",
-            &uri("file", "src/main.rs"),
-            serde_json::Value::Null,
-        )
-        .await,
+    let file = request(
+        &router,
+        "GET",
+        &uri("file", "src/main.rs"),
+        serde_json::Value::Null,
     )
     .await;
-    assert_eq!(file["text"], "fn main() {}\n");
-    let binary = json(
-        request(
-            &router,
-            "GET",
-            &uri("file", "binary"),
-            serde_json::Value::Null,
-        )
-        .await,
+    assert_eq!(
+        file.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        to_bytes(file.into_body(), 1024).await.unwrap(),
+        "fn main() {}\n"
+    );
+    let binary = request(
+        &router,
+        "GET",
+        &uri("file", "binary"),
+        serde_json::Value::Null,
     )
     .await;
-    assert_eq!(binary["binary"], true);
+    assert_eq!(
+        binary.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        to_bytes(binary.into_body(), 1024).await.unwrap(),
+        &b"\0\xff"[..]
+    );
     assert_eq!(
         request(&router, "GET", &uri("file", "src"), serde_json::Value::Null)
             .await
@@ -108,17 +116,17 @@ async fn workspace_preview_reads_registered_project_without_starting_sessions() 
     );
     let outside = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(outside.path(), "outside workspace").unwrap();
-    let preview = json(
-        request(
-            &router,
-            "GET",
-            &uri("file", outside.path().to_str().unwrap()),
-            serde_json::Value::Null,
-        )
-        .await,
+    let preview = request(
+        &router,
+        "GET",
+        &uri("file", outside.path().to_str().unwrap()),
+        serde_json::Value::Null,
     )
     .await;
-    assert_eq!(preview["text"], "outside workspace");
+    assert_eq!(
+        to_bytes(preview.into_body(), 1024).await.unwrap(),
+        "outside workspace"
+    );
     for (path, directory_entry) in [
         ("src", true),
         ("src/main.rs", false),
@@ -679,6 +687,120 @@ async fn subscription_snapshot(socket: &mut Socket, subscription: &Value) -> Val
     }
 }
 #[tokio::test]
+async fn model_default_rpcs_require_method_specific_parameters_and_preserve_error_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let session = ash_core::SessionId::new();
+    app.create_session(session, project, None, None)
+        .await
+        .unwrap();
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":12}),
+    )
+    .await;
+    assert!(response(&mut socket, "init").await.get("error").is_none());
+    for (method, params) in [
+        ("model/setDefault", object!({})),
+        ("model/setDefault", object!({"model":null})),
+        (
+            "model/setDefault",
+            object!({"model":"test/model","session_id":session}),
+        ),
+        ("model/setChildDefault", object!({})),
+        ("model/setChildDefault", object!({"model":7})),
+        ("model/defaults", object!({"current":"test/model"})),
+        (
+            "session/setModel",
+            object!({"model":"test/model","expected_revision":"0"}),
+        ),
+        (
+            "session/setModel",
+            object!({"session_id":session,"model":"test/model"}),
+        ),
+        (
+            "session/setModel",
+            object!({"session_id":session,"expected_revision":"0"}),
+        ),
+        (
+            "session/setModel",
+            object!({"session_id":session,"model":"test/model","expected_revision":0}),
+        ),
+        (
+            "session/setModel",
+            object!({"session_id":session,"model":"test/model","expected_revision":"bad"}),
+        ),
+    ] {
+        send_rpc(&mut socket, "invalid", method, params).await;
+        let result = response(&mut socket, "invalid").await;
+        assert_eq!(result["error"]["code"], -32602, "{method}: {result}");
+    }
+    send_rpc(
+        &mut socket,
+        "child",
+        "model/setChildDefault",
+        object!({"model":"test/model"}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "child").await["result"],
+        serde_json::Value::Null
+    );
+    send_rpc(&mut socket, "defaults", "model/defaults", object!({})).await;
+    assert_eq!(
+        response(&mut socket, "defaults").await["result"],
+        object!({"model":"test/model","child_model":"test/model"})
+    );
+    send_rpc(
+        &mut socket,
+        "clear",
+        "model/setChildDefault",
+        object!({"model":null}),
+    )
+    .await;
+    assert!(response(&mut socket, "clear").await.get("error").is_none());
+    send_rpc(&mut socket, "defaults", "model/defaults", object!({})).await;
+    assert_eq!(
+        response(&mut socket, "defaults").await["result"],
+        object!({"model":"test/model","child_model":null})
+    );
+    for method in ["model/setDefault", "model/setChildDefault"] {
+        send_rpc(
+            &mut socket,
+            "missing",
+            method,
+            object!({"model":"test/missing"}),
+        )
+        .await;
+        let result = response(&mut socket, "missing").await;
+        assert_eq!(result["error"]["code"], -32000);
+        assert_eq!(result["error"]["data"]["kind"], "InvalidParams");
+    }
+    send_rpc(
+        &mut socket,
+        "stale",
+        "session/setModel",
+        object!({"session_id":session,"model":"test/model","expected_revision":"999"}),
+    )
+    .await;
+    let result = response(&mut socket, "stale").await;
+    assert_eq!(result["error"]["code"], -32000);
+    assert_eq!(result["error"]["data"]["kind"], "Conflict");
+    send_rpc(&mut socket, "missing-session", "session/setModel", object!({"session_id":ash_core::SessionId::new(),"model":"test/model","expected_revision":"0"})).await;
+    assert_eq!(
+        response(&mut socket, "missing-session").await["error"]["data"]["kind"],
+        "NotFound"
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn project_order_and_model_preferences_persist_without_broadcasting() {
     let dir = tempfile::tempdir().unwrap();
     let app = embedded(dir.path()).await;
@@ -693,7 +815,7 @@ async fn project_order_and_model_preferences_persist_without_broadcasting() {
             socket,
             "init",
             "initialize",
-            object!({"protocol_version":11}),
+            object!({"protocol_version":12}),
         )
         .await;
         assert!(response(socket, "init").await.get("error").is_none());
@@ -800,7 +922,7 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "old-init",
         "initialize",
-        object!({"protocol_version":10}),
+        object!({"protocol_version":11}),
     )
     .await;
     assert_eq!(
@@ -811,12 +933,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":11}),
+        object!({ "protocol_version":12}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        11
+        12
     );
     send_rpc(
         &mut socket,
@@ -874,7 +996,7 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":11}),
+        object!({"protocol_version":12}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -955,7 +1077,7 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":11}),
+        object!({"protocol_version":12}),
     )
     .await;
     assert!(response(&mut socket, "init").await["error"].is_null());
@@ -1032,7 +1154,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":11}),
+        object!({"protocol_version":12}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1147,7 +1269,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":11}),
+        object!({ "protocol_version":12}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1347,12 +1469,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 11}),
+        object!({"protocol_version": 12}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        11
+        12
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1402,7 +1524,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":11}),
+        object!({ "protocol_version":12}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1523,7 +1645,7 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":11}),
+        object!({"protocol_version":12}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1653,7 +1775,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":11}),
+        object!({"protocol_version":12}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1799,12 +1921,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":11}),
+        object!({"protocol_version":12}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        11
+        12
     );
     send_rpc(
         &mut socket,

@@ -78,6 +78,18 @@ fn text_prefix() -> ModelContext {
     prefix
 }
 
+fn image_input(text: &str) -> Input {
+    Input {
+        content: vec![
+            Content::Text(text.into()),
+            Content::Image {
+                media_type: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            },
+        ],
+    }
+}
+
 async fn accept_commit(receiver: &mut TestReceiver) -> Vec<Part> {
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
@@ -93,7 +105,7 @@ async fn accept_commit(receiver: &mut TestReceiver) -> Vec<Part> {
 }
 
 #[tokio::test]
-async fn overflowing_current_images_do_not_displace_a_safe_history_text_plan() {
+async fn overflowing_current_images_use_the_confirmed_execution_plan() {
     let model = Measured::new(
         |request| {
             if is_summary(request) || request.context.summary().is_some() {
@@ -105,15 +117,7 @@ async fn overflowing_current_images_do_not_displace_a_safe_history_text_plan() {
         vec![completed("handoff"), completed("visual answer")],
     );
     let prefix = text_prefix();
-    let current = Input {
-        content: vec![
-            Content::Text("inspect this original image".into()),
-            Content::Image {
-                media_type: "image/png".into(),
-                data: vec![1, 2, 3].into(),
-            },
-        ],
-    };
+    let current = image_input("inspect this original image");
     let (mut runner, mut receiver) = confirmation_runner(
         &model,
         agent_with_budget(100),
@@ -122,7 +126,73 @@ async fn overflowing_current_images_do_not_displace_a_safe_history_text_plan() {
             vec![Arc::new(Item::Text("confirmed".into()))],
         ),
     );
-    runner.confirmed_tail = Some(PartId::new());
+    let cursor = PartId::new();
+    runner.confirmed_tail = Some(cursor);
+    let covered = MessageId::new();
+    runner.state.compaction = Some(Arc::new(CompactionPlan {
+        covered_through: covered,
+        covered_part: None,
+        prefix,
+    }));
+    let serve = async {
+        let summary = accept_commit(&mut receiver).await;
+        accept_commit(&mut receiver).await;
+        summary
+    };
+    let (result, summary) = tokio::join!(runner.run_loop(), serve);
+    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert!(matches!(&summary[0].body,
+        PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: Some(part), .. } }
+        if *covered_through == runner.committer.message_id && *covered_through != covered && *part == cursor));
+    let started = model.started.lock().unwrap();
+    assert_eq!(started.len(), 2);
+    assert!(is_summary(&started[0]));
+    let summary_input = started[0].context.current().unwrap().0;
+    assert!(summary_input.content.contains(&current.content[1]));
+    assert!(summary_input.text().contains("old text task"));
+    assert!(summary_input.text().contains("inspect this original image"));
+    assert!(summary_input.text().contains("confirmed"));
+    assert_eq!(
+        started[1].context.current().unwrap().0,
+        &ModelContext::continuation_input()
+    );
+    assert!(started[1].context.history().is_empty());
+}
+
+#[tokio::test]
+async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
+    let model = Measured::new(
+        |request| {
+            if is_summary(request) || request.context.summary().is_some() {
+                20
+            } else {
+                80
+            }
+        },
+        vec![completed("visual handoff"), completed("continued answer")],
+    );
+    let original = image_input("original visual requirement");
+    let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
+    prefix.push(
+        original.clone(),
+        vec![Arc::new(Item::Text("old visual evidence".into()))],
+    );
+    let current = Input::user("recent requirement ".repeat(20));
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(100),
+        prefix.clone().with_current(current.clone(), vec![]),
+    );
+    let count = compaction::history_prefix_len(&runner.state.context, 100, |tail| {
+        Ok(ash_core::estimate_request_tokens(
+            runner.request(tail.clone()).view(),
+        ))
+    })
+    .unwrap();
+    assert_eq!(
+        count, 1,
+        "an image in the earliest exchange must not block the prefix"
+    );
     let covered = MessageId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
         covered_through: covered,
@@ -140,8 +210,13 @@ async fn overflowing_current_images_do_not_displace_a_safe_history_text_plan() {
         PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: None, .. } }
         if *covered_through == covered));
     let started = model.started.lock().unwrap();
-    assert_eq!(started.len(), 2);
+    assert_eq!(started.len(), 2, "summarize before sending the 80% request");
     assert!(is_summary(&started[0]));
+    let summary_input = started[0].context.current().unwrap().0;
+    assert!(summary_input.content.contains(&original.content[1]));
+    assert!(summary_input.text().contains("old visual evidence"));
+    assert!(!summary_input.text().contains("recent requirement"));
+    assert_eq!(started[1].context.summary(), Some("visual handoff"));
     assert_eq!(started[1].context.current().unwrap().0, &current);
 }
 
@@ -247,7 +322,9 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
     let (result, committed) = tokio::join!(runner.receive(), serve);
     assert!(matches!(
         result,
-        Err(AshError::App(AppError::PayloadTooLarge))
+        Err(AshError::Config(error)) if error
+            .downcast_ref::<compaction::CompactionError>()
+            .is_some_and(|error| matches!(error, compaction::CompactionError::InputLimit { tokens: 9000, budget: 7920 }))
     ));
     assert!(committed
         .iter()
@@ -263,6 +340,110 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
         .any(|item| matches!(item.as_ref(), Item::Input(_))));
     assert_eq!(input.text(), "PENDING oversized batch");
     assert_eq!(model.started.lock().unwrap().len(), 1);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_recent_tail() {
+    let model = Measured::new(
+        |request| {
+            if is_summary(request) {
+                20
+            } else if request.context.summary().is_some() {
+                100
+            } else if request.context.current().unwrap().1.iter().any(|item| {
+                matches!(item.as_ref(), Item::Input(input) if input.text() == "PENDING inbox task")
+            }) {
+                9000
+            } else {
+                7000
+            }
+        },
+        vec![completed("visual execution handoff")],
+    );
+    let original = image_input("old visual requirement");
+    let mut history = ModelContext::default().with_baseline(vec![], String::new());
+    history.push(
+        original.clone(),
+        vec![Arc::new(Item::Text("history evidence".into()))],
+    );
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(8000),
+        history.with_current(Input::user("current goal"), vec![]),
+    );
+    let old = format!("OLD {}", "a".repeat(10000));
+    let recent = format!("RECENT {}", "b".repeat(6000));
+    let (result, first) = tokio::join!(
+        runner.output(vec![Part::text(&old)], false, None),
+        accept_commit(&mut receiver)
+    );
+    result.unwrap();
+    let cursor = first
+        .iter()
+        .find(|part| matches!(part.body, PartBody::ResponseEnd { .. }))
+        .unwrap()
+        .id;
+    let (result, _) = tokio::join!(
+        runner.output(vec![Part::text(&recent)], false, None),
+        accept_commit(&mut receiver)
+    );
+    result.unwrap();
+    runner.events = runner.events.with_inbox();
+    let receipt = PartId::new();
+    let input_id = MessageId::new();
+    let pending = Arc::new(Input::user("PENDING inbox task"));
+    let serve = async {
+        let EngineEvent::Inbox { reply, .. } = receiver.receiver.recv().await.unwrap() else {
+            panic!("expected inbox read");
+        };
+        assert!(reply
+            .send(Ok(Some(InputBatch {
+                part_id: receipt,
+                inputs: vec![InboxInput {
+                    id: input_id,
+                    content: pending.clone()
+                }],
+            })))
+            .is_ok());
+        let summary = accept_commit(&mut receiver).await;
+        assert!(summary
+            .iter()
+            .all(|part| part.id != receipt && !matches!(part.body, PartBody::Received { .. })));
+        let received = accept_commit(&mut receiver).await;
+        assert!(received.iter().any(|part| part.id == receipt
+            && matches!(&part.body, PartBody::Received { input_ids } if input_ids == &[input_id])));
+        summary
+    };
+    let (result, summary) = tokio::join!(runner.receive(), serve);
+    assert!(result.unwrap());
+    assert!(matches!(&summary[0].body,
+        PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: Some(part), .. } }
+        if *covered_through == runner.committer.message_id && *part == cursor));
+    let (_, items) = runner.state.context.current().unwrap();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item.as_ref(), Item::Text(text) if text == &recent)));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item.as_ref(), Item::Input(input) if input == &pending))
+            .count(),
+        1
+    );
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item.as_ref(), Item::Text(text) if text == &old)));
+    assert!(runner.state.context.history().is_empty());
+    let started = model.started.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    assert!(is_summary(&started[0]));
+    let summary_input = started[0].context.current().unwrap().0;
+    assert!(summary_input.content.contains(&original.content[1]));
+    assert!(summary_input.text().contains("OLD "));
+    assert!(summary_input.text().contains("history evidence"));
+    assert!(!summary_input.text().contains("RECENT "));
+    assert!(!summary_input.text().contains("PENDING inbox task"));
     assert!(receiver.try_recv().is_err());
 }
 

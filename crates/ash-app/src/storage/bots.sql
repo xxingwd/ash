@@ -1,7 +1,8 @@
 CREATE TABLE bots(
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),
-    creation_spec TEXT NOT NULL CHECK(json_valid(creation_spec))
+    creation_spec TEXT NOT NULL CHECK(json_valid(creation_spec)),
+    model_override TEXT
 );
 CREATE TABLE channels(
     id TEXT PRIMARY KEY,

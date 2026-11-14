@@ -22,7 +22,7 @@ from pathlib import Path
 from migration import migrate as migrate_database, open_database, run_cli
 
 ROOT = Path(__file__).resolve().parent.parent
-BOTS_SCHEMA = (ROOT / 'crates/ash-app/src/storage/bots.sql').read_text()
+BOTS_SCHEMA = (ROOT / 'scripts/fixtures/bots-schema21.sql').read_text()
 
 
 def statements(script):

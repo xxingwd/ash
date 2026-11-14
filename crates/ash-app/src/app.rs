@@ -604,6 +604,18 @@ impl App {
         self.call(false, 0, |reply| Command::RefreshSkills { reply })
             .await
     }
+    /// Read the authoritative ordinary and optional child defaults.
+    pub async fn model_defaults(&self) -> Result<crate::ModelDefaults> {
+        self.call(false, 0, |reply| Command::ModelDefaults { reply })
+            .await
+    }
+    /// Set the child default, or clear it to follow the ordinary default.
+    pub async fn set_child_default_model(&self, model: Option<String>) -> Result<()> {
+        self.call(false, model.as_ref().map_or(0, String::len), |reply| {
+            Command::ChildDefaultModel { model, reply }
+        })
+        .await
+    }
     pub async fn set_default_model(&self, model: String) -> Result<()> {
         self.call(false, model.len(), |reply| Command::DefaultModel {
             model,

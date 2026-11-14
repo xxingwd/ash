@@ -19,7 +19,7 @@ export function ModelSelect() {
     const creating = pending?.kind === 'creating';
     return {
       models: ui.models,
-      current: view?.model ?? (creating ? pending.request.model : ui.models?.current),
+      current: view?.model ?? (creating ? pending.request.model : (local?.draftModel ?? ui.models?.current)),
       creating,
       disabled:
         creating ||

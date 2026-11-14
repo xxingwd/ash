@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeBranch, makeMessage, makeSession, mockRpc, textPart, waitForApp } from './test-helpers.js';
+import {
+  makeBranch,
+  makeMessage,
+  makeSession,
+  mockRpc,
+  textPart,
+  waitForApp,
+  readRecoveryValue,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -55,7 +63,7 @@ async function checkEdit(delivery) {
     calls.push(call.method);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 11, instance_id: 'fixture-instance' };
+        return { protocol_version: 12, instance_id: 'fixture-instance' };
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/unsubscribe':
@@ -163,7 +171,7 @@ async function checkEdit(delivery) {
         'A late edit response cannot resurrect a deleted session',
       );
       assert.equal(
-        await page.evaluate(() => localStorage.getItem('ash.input.project/session')),
+        await readRecoveryValue(page, 'ash.input.project/session'),
         null,
         'A late edit response cannot recreate a deleted draft',
       );

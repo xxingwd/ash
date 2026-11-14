@@ -8,6 +8,8 @@ mod frontmatter;
 mod instructions;
 mod mcp;
 mod mcp_discovery;
+pub mod memory;
+pub mod parts;
 mod profile;
 mod prompt;
 mod skill;

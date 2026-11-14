@@ -113,6 +113,7 @@ describe('panel instances', () => {
     const first = createDetails(),
       second = createDetails();
     first.select(file());
+    first.view(first.selected()!).ready[1](true);
     second.select(file('/project/b.md'));
     first.select(file('/project/c.md'));
     expect(second.selected()).toEqual(file('/project/b.md'));
@@ -122,8 +123,10 @@ describe('panel instances', () => {
   it('preserves history objects when reopening a selected resource', () => {
     const state = createDetails();
     state.select(file());
-    const original = state.selected();
+    const original = state.selected()!;
+    state.view(original).ready[1](true);
     state.select(file('/project/b.md'));
+    state.view(state.selected()!).ready[1](true);
     state.select(file());
     expect(state.selected()).toBe(original);
     state.select(file(undefined, 42));

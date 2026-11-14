@@ -1,4 +1,7 @@
-import { afterEach, describe, it, expect, vi } from 'vite-plus/test';
+import 'fake-indexeddb/auto';
+import { deleteDB } from 'idb';
+import { closeRecovery } from './recovery';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
   facts,
   openedProject,
@@ -21,6 +24,17 @@ import {
 } from './store';
 import { visitProject, visitSession, completeSession, projectViews, sessionViews } from './session-view';
 import type { Session } from './protocol';
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
+});
+afterEach(() => vi.unstubAllGlobals());
+afterEach(async () => {
+  await closeRecovery();
+  await deleteDB('ash-recovery');
+  projectViews.clear();
+  sessionViews.clear();
+});
 describe('session activity ordering', () => {
   const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
   const session = (id: string, updated_at: string, extra: Partial<Session> = {}): Session => ({
@@ -127,7 +141,7 @@ describe('session activity ordering', () => {
     expect(root.updated_at).toBe('1');
   });
 
-  it('preserves project registry order regardless of session activity or the opened project', () => {
+  it('preserves project registry order regardless of session activity or the opened project', async () => {
     const other = { id: 'q', directory: '/a/project', name: null, archived: false };
     projectRegistry.set(project.id, project);
     projectRegistry.set(other.id, other);
@@ -143,7 +157,7 @@ describe('session activity ordering', () => {
       facts.sessions.set(child.id, child);
       expect(ui.projects.map((p) => p.id)).toEqual(expected);
       facts.sessions.set(child.id, { ...child, archived: true });
-      ui.opened = visitSession(q.id, other);
+      ui.opened = await visitSession(q.id, other);
       expect(ui.projects.map((p) => p.id)).toEqual(expected);
     } finally {
       ui.opened = null;
@@ -259,8 +273,7 @@ describe('session activity ordering', () => {
 });
 
 describe('single canonical session state', () => {
-  afterEach(() => vi.unstubAllGlobals());
-  it('shares the project draft across layouts and keeps the same view on creation', () => {
+  it('shares the project draft across layouts and keeps the same view on creation', async () => {
     const saved = new Map<string, string>();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => saved.get(key) ?? null,
@@ -268,18 +281,18 @@ describe('single canonical session state', () => {
       removeItem: (key: string) => saved.delete(key),
     });
     const project = { id: 'preview-project', directory: '/tmp/preview', name: null, archived: false };
-    const draft = visitProject(project);
+    const draft = await visitProject(project);
     ui.opened = draft;
     ui.surface = { kind: 'board', preview: { kind: 'project', id: project.id } };
     draft.setComposer('message', 'shared draft');
     const workspace = draft.workspace;
-    expect(previewView()).toBe(visitProject(project));
+    expect(previewView()).toBe(await visitProject(project));
     expect(previewView()?.composer.message).toBe('shared draft');
     expect(paneShows('preview', draft)).toBe(true);
     expect(paneShows('primary', draft)).toBe(true);
     expect(previewSessionId()).toBeNull();
     expect(sessionWatched(project.id)).toBe(false);
-    completeSession(draft, 'preview-session');
+    await completeSession(draft, 'preview-session');
     ui.surface = { kind: 'board', preview: { kind: 'session', id: 'preview-session' } };
     expect(previewView()).toBe(draft);
     expect(previewView()?.workspace).toBe(workspace);
@@ -293,7 +306,7 @@ describe('single canonical session state', () => {
     sessionViews.delete('preview-session');
   });
 
-  it('projects navigation and selected view from the same session facts', () => {
+  it('projects navigation and selected view from the same session facts', async () => {
     const session: Session = {
       id: 's',
       project_id: 'p',
@@ -322,7 +335,7 @@ describe('single canonical session state', () => {
     const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
     projectRegistry.set('p', project);
     facts.sessions.set('s', session);
-    ui.opened = visitSession('s', project);
+    ui.opened = await visitSession('s', project);
     expect(openedProject()).toBe(project);
     expect(openedSession()).toBe(session);
     expect(sessionsFor(project)).toEqual([{ id: 's', title: '新会话' }]);

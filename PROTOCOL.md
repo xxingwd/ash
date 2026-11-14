@@ -1,4 +1,4 @@
-# Ash Web 协议 v11
+# Ash Web 协议 v12
 
 Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端同时更新，不兼容旧 Turn/Entry
 客户端。具体字段以 ash-web/src/dto.rs 和生成的 web/src/protocol.ts 为准。架构见
@@ -21,10 +21,32 @@ Part.position 是执行内的持久位置；页内按 position 升序，不以�
 Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务、资源缓存或锁。输入提交仍使用 base64 图片；公开消息和工具结果只返回受身份校验的资源 URL。
 数据库使用原始 BLOB，消息页不恢复图片、不读取工具结果或 Provider 列。
 
+## 文件预览与原始下载资源
+
+`GET /api/workspace/file?directory=...&path=...` 返回原始字节，不再返回 FilePreview JSON／Base64；
+`download=1` 返回浏览器 attachment。二者共用注册项目校验、路径解析和普通文件安全打开，保留
+绝对路径、工作目录外路径及普通 symlink 语义；拒绝目录、FIFO／设备，不把目录类型当作沙箱授权。
+只有 file 查询接受 download 参数，tree／Git 查询仍严格拒绝额外参数。
+
+预览在发响应头前有界读取并核对实际长度，超过 2 MiB 返回 413；读取期间增长超限或长度变化明确
+失败。下载不受预览限额或 10 秒整体期限限制，打开／读取前缀阶段仍有超时，之后按不超过 64 KiB
+的分块流式传输；断连释放文件，服务关闭取消读取。声明 Content-Length 以已打开文件 metadata 为准，
+读取期间增长不多发、缩短以流错误结束，不伪造完整成功。
+
+响应包含准确长度、Content-Type、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`，
+以及无 allow-same-origin 的 CSP sandbox，HTML／SVG 不能作为可信同源页面执行。
+Content-Disposition 使用安全 basename 和 UTF-8 filename*；预览使用 inline，下载使用 attachment。
+文本按 UTF-8／二进制边界解码，图片使用受同一预览限额保护的直链；主动内容维持受限 iframe。
+下载交浏览器管理，不通过 fetch→Blob 整文件缓冲；预览失败、超大或二进制仍可下载。
+不支持目录 ZIP、Range、多选任务或前端完整文件缓存，不保证预览后零重复传输。
+
+此 HTTP 返回类型是前后端同步破坏性切换；旧前端 JSON 读取不能用于新资源，部署须一起更新。
+它不改变消息附件提交格式，不额外升级 SQLite 或 RPC 版本。
+
 ## Bot 管理资源
 
 Bot 管理是同源 HTTP 资源，不增加另一种执行协议。聊天/历史/队列/子 Agent 仍使用上述 RPC。
-`GET /api/bots` 返回 `{bots,profiles}`；BotView 为 `{session,enabled}`，session 是含完整配置值
+`GET /api/bots` 返回 `{bots,profiles}`；BotView 为 `{session,enabled,model_override}`，session 是含完整配置值
 的 SessionView，profiles 是内置模板，不是动态引用。`GET /api/bots/{id}` 返回单个 BotView，
 不存在或不是 Bot 的 Session 返回 404；客户端按 Session 观察流维护成员与删除事实，仅按需
 读取新成员配置，不以迟到的管理快照恢复已删除成员。`POST /api/bots` 使用
@@ -33,7 +55,11 @@ Bot 管理是同源 HTTP 资源，不增加另一种执行协议。聊天/历史
 分开处理。Session 观察 DTO 的 `bot_enabled` 对 Bot 为 true/false，普通会话为 null；
 暂停、恢复、失败和重启后的事实与其它 Session 变化经同一观察流推送。
 创建请求的 id 与原始配置是不可变身份，同请求重放返回现状，不覆盖后续编辑或恢复运行资格。
-`model:null` 在创建/更新时选用数据库中的当前默认模型。
+`model:null` 持久保存为跟随普通默认，每次后续执行准备时解析；显式值保存为独立覆盖。
+`model_override` 返回当前选择（string/null），`session.config.model` 是当前已解析的实际模型，不能从后者
+推断跟随意图；活动执行不热换。`session/setModel` 定位 Bot 时同时保存显式覆盖。
+旧 Bot 经 schema 22 离线迁移回填其当前实际模型为显式覆盖，原始 creation_spec 不变。
+当前程序协作接受记录使用 SQLite schema 23；无新增 RPC 宿主身份入口，v12 不变。
 `POST /api/bots/{id}/pause|resume` 显式改变运行资格并推进 revision；DELETE 使用 expected_revision，
 只删除已注册 Bot 及其子 Agent；普通 Session、不存在或已删除的 Bot 返回 404。
 `GET /api/bots/resources?project_id=...` 返回本地工具、可发现 Skills 和全局 MCP 服务名，不返回密钥。
@@ -58,10 +84,13 @@ QQ/微信使用宿主的原生出站长连接/长轮询，无公网管理入口�
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| initialize | `{protocol_version:11}` → `{protocol_version:11,instance_id}` |
+| initialize | `{protocol_version:12}` → `{protocol_version:12,instance_id}` |
 | project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
 | project/reorder | project_id、before_project_id（null 表示末尾）→ null；保存项目顺序，不广播 |
-| model/list、model/setDefault | 模型目录/默认模型，不返回凭据 |
+| model/list | 模型目录，不返回凭据 |
+| model/defaults | `{}` → `{model:string,child_model:string\|null}` |
+| model/setDefault | `{model:string}` → null；普通默认 |
+| model/setChildDefault | `{model:string\|null}` → null；null 跟随普通默认 |
 | session/create | session_id、project_id、model? → null |
 | session/read | session_id → Snapshot |
 | session/message | session_id、message_id → 有界公开 Message；独立核验未知提交，不安装投影 |
@@ -101,9 +130,13 @@ QQ/微信使用宿主的原生出站长连接/长轮询，无公网管理入口�
 已归档返回 Conflict。保存成功后不发布排序事件；当前页面本地更新，其余客户端下次刷新或
 重连读取新顺序。多个移动按后端实际处理顺序依次生效，不上传整份过时项目列表。
 
-默认模型与模型配置同样不广播偏好事件。操作页面保存成功后显式读取 `model/list`；
-其他客户端在连接初始化或打开模型选择器时读取。服务器默认模型仍为共享持久配置，
-不将已有会话的模型改成本地偏好。
+默认模型与模型配置同样不广播偏好事件。普通默认和可选子默认唯一持久权威为 SQLite preferences，
+模型配置文件只保存 Provider／模型目录。默认设置保存后显式读取 `model/defaults`／`model/list`；
+其他客户端在重新打开设置或模型选择器时读取，不批量更新已有普通会话或子 Agent。
+新子 Agent 未指定模型时使用子默认，未设置时用普通默认，不继承父当前模型；创建重试不重新选模型。
+新草稿选择属于客户端待创建状态，不调用全局默认接口，首次创建冻结具体模型。已有会话仍只改自身。
+保存不存在的默认／覆盖引用会拒绝；目录后来删除引用时沿用执行准备的默认回退行为，子默认／Bot
+覆盖选择不被静默改为跟随，管理界面保留不可用引用供用户核对。
 
 send 结果只证明持久入队，模型尚可未运行。客户端发送前保存 MessageId、BranchId 和确切 Input；
 同身份同请求返回成功，不重复入队。改内容或原始 mode 冲突，主动再发相同正文需要新 ID。异分支请求也冲突。
@@ -196,9 +229,9 @@ ResponseEnd 的内部 JSON 可带可选 `budget` checkpoint，包含估算版本
 无需 schema 迁移或公开协议升级。
 原始 App 消息、内部调试和 export 可检查该来源；公开 Message、过程页、快照和增量均隐藏它，
 `session/debugMessages` 仍只返回索引，不加载 Parts。本次不新增 RPC、公开预算 DTO 或 Web UI。
-该字段使用现有内部 Part payload，不升级 SQLite schema 21 或 Web 协议 v11；这不表示旧二进制
+该字段使用现有内部 Part payload，本身不额外升级 schema 或协议（当前程序协作变更为 schema 23／v12）；这不表示旧二进制
 能读取新 payload，降级边界见 [MIGRATING.md](MIGRATING.md)。
-服务端和客户端须统一使用协议 v11，v10 及更旧版本初始化会拒绝。
+服务端和客户端须统一使用协议 v12，v11 及更旧版本初始化会拒绝。
 协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
@@ -214,9 +247,11 @@ Instructions，并沿用 Summary 与完整 ContextBaseline 的原子确认；手
 协议适配器将 Provider 上下文拒绝归一为类型化错误，执行器据此有限恢复。失败、取消或收益
 不足不替换已确认上下文，也不删除历史；软阈值下失败也停止本次执行，不隐式回退原请求。
 
-当前没有通用持久图片回读契约，包含输入图片或工具图片附件的前缀不交给纯文本摘要，也不从
-相邻文字推断图片可恢复；只选择图片之前的安全前缀。没有足够安全前缀时明确失败并保留原图，
-不用占位文字冒充可恢复图片。
+图片不阻挡压缩前缀选择。摘要请求在 JSON 中标记输入／接收输入／工具附件图片的位置，并随同
+发送对应原图供当前模型理解；编号不冒充工具回读引用。渐进缩容只裁剪工具正文，不静默剥图。
+模型不接受图片或受保护内容仍超预算时失败，不安装摘要；接收输入的 token 超限报告估算与预算，
+不冒充 payload 字节超限。成功摘要不保证无损保留原图所有细节，原图仍在持久历史中；没有新增
+通用持久图片回读契约。
 详细估算、校准与验收规则见 [DESIGN.md](DESIGN.md#request-budgeting-and-compaction)；这些规则
 不代表已完成真实 Provider 的效果或性能 benchmark。
 
@@ -346,7 +381,7 @@ PartBody.received { input_ids } 仅保存同会话本地输入身份；用户正
 Summary.finished 增加 covered_part：null 表示完整历史覆盖；非 null 与 covered_through 一起
 指向当前执行已确认前缀，之后的 Parts 仍按顺序重放。
 
-该历史版本初始化要求 v8；当前使用 v11，不提供旧版本兼容解释，前端与服务端必须同时更新。
+该历史版本初始化要求 v8；当前使用 v12，不提供旧版本兼容解释，前端与服务端必须同时更新。
 
 ## Project terminal resources
 
