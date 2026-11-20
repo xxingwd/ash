@@ -89,16 +89,16 @@ async fn bot_profile_selects_extensions_per_session_without_changing_global_sett
             assert!(request.context.effective_context().skills().is_empty());
             assert!(request.context.effective_context().active_skill().is_none());
             assert!(request.tools.iter().any(|tool| tool.name == "spawn_agent"));
-            for required in [
-                "bash",
-                "edit",
-                "write",
-                "list_workspaces",
-                "query_workspace_agents",
-            ] {
+            for required in ["list_workspaces", "query_workspace_agents"] {
                 assert!(
                     request.tools.iter().any(|tool| tool.name == required),
                     "{required}"
+                );
+            }
+            for excluded in ["bash", "edit", "write"] {
+                assert!(
+                    !request.tools.iter().any(|tool| tool.name == excluded),
+                    "{excluded}"
                 );
             }
             Fake::new(false).stream(request)
