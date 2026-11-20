@@ -124,9 +124,14 @@ pub struct Continuation {
     pub data: serde_json::Value,
 }
 
+/// A provider-neutral atom in an execution-local model projection.
+///
+/// This has no durable identity, queue ownership or execution lifecycle. It is
+/// not the persistent content Item in the Turn model. Providers may translate
+/// several ModelItems into one API message, or one ModelItem into several.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub enum Item {
+pub enum ModelItem {
     Input(Arc<Input>),
     Text(String),
     Context(crate::ContextRecord),
@@ -142,7 +147,7 @@ pub enum Item {
     Continuation(Continuation),
 }
 
-impl Item {
+impl ModelItem {
     pub fn tool_call(&self) -> Option<&ToolCall> {
         match self {
             Self::ToolCall(call) => Some(call),
@@ -187,8 +192,8 @@ pub struct ModelContext {
     budget_checkpoint: Option<crate::BudgetCheckpoint>,
     summary: Option<String>,
     baseline: Option<(Vec<crate::ContextRecord>, String)>,
-    history: Vec<(Arc<Input>, Vec<Arc<Item>>)>,
-    current: Option<(Arc<Input>, Vec<Arc<Item>>)>,
+    history: Vec<(Arc<Input>, Vec<Arc<ModelItem>>)>,
+    current: Option<(Arc<Input>, Vec<Arc<ModelItem>>)>,
 }
 impl ModelContext {
     pub fn budget_checkpoint(&self) -> Option<&crate::BudgetCheckpoint> {
@@ -252,29 +257,33 @@ impl ModelContext {
     }
     pub fn retain_continuations(&mut self, tools_hash: &str) {
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
-            items.retain(|item|!matches!(item.as_ref(),Item::Continuation(data) if data.tools_hash.as_deref()!=Some(tools_hash)));
+            items.retain(|item|!matches!(item.as_ref(),ModelItem::Continuation(data) if data.tools_hash.as_deref()!=Some(tools_hash)));
         }
     }
     pub fn invalidate_continuations(&mut self) {
         self.budget_checkpoint = None;
         for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
-            items.retain(|item| !matches!(item.as_ref(), Item::Continuation(_)));
+            items.retain(|item| !matches!(item.as_ref(), ModelItem::Continuation(_)));
         }
     }
-    pub fn with_current(mut self, input: impl Into<Arc<Input>>, items: Vec<Arc<Item>>) -> Self {
+    pub fn with_current(
+        mut self,
+        input: impl Into<Arc<Input>>,
+        items: Vec<Arc<ModelItem>>,
+    ) -> Self {
         self.current = Some((input.into(), items));
         self
     }
-    pub fn push(&mut self, input: Input, items: Vec<Arc<Item>>) {
+    pub fn push(&mut self, input: Input, items: Vec<Arc<ModelItem>>) {
         self.history.push((Arc::new(input), items));
     }
     pub fn append_current(
         &mut self,
-        items: impl IntoIterator<Item = Arc<Item>>,
+        items: impl IntoIterator<Item = Arc<ModelItem>>,
     ) -> Result<(), crate::AshError> {
         let (_, output) = self.current.as_mut().ok_or(crate::AppError::Conflict)?;
         for item in items {
-            if matches!(item.as_ref(), Item::ContinuationReset) {
+            if matches!(item.as_ref(), ModelItem::ContinuationReset) {
                 self.budget_checkpoint = None;
                 for previous in self
                     .history
@@ -282,7 +291,7 @@ impl ModelContext {
                     .map(|(_, items)| items)
                     .chain(std::iter::once(&mut *output))
                 {
-                    previous.retain(|item| !matches!(item.as_ref(), Item::Continuation(_)));
+                    previous.retain(|item| !matches!(item.as_ref(), ModelItem::Continuation(_)));
                 }
             }
             output.push(item);
@@ -301,7 +310,7 @@ impl ModelContext {
                 .chain(self.current.iter())
                 .flat_map(|(_, items)| items.iter())
                 .filter_map(|item| match item.as_ref() {
-                    Item::Context(update) => Some(update),
+                    ModelItem::Context(update) => Some(update),
                     _ => None,
                 }),
         )
@@ -330,7 +339,9 @@ impl ModelContext {
             items.retain(|item| {
                 !matches!(
                     item.as_ref(),
-                    Item::Context(_) | Item::Continuation(_) | Item::ContinuationReset
+                    ModelItem::Context(_)
+                        | ModelItem::Continuation(_)
+                        | ModelItem::ContinuationReset
                 )
             });
         }
@@ -338,10 +349,10 @@ impl ModelContext {
     pub fn summary(&self) -> Option<&str> {
         self.summary.as_deref()
     }
-    pub fn history(&self) -> &[(Arc<Input>, Vec<Arc<Item>>)] {
+    pub fn history(&self) -> &[(Arc<Input>, Vec<Arc<ModelItem>>)] {
         &self.history
     }
-    pub fn current(&self) -> Option<(&Input, &[Arc<Item>])> {
+    pub fn current(&self) -> Option<(&Input, &[Arc<ModelItem>])> {
         self.current
             .as_ref()
             .map(|(input, items)| (input.as_ref(), items.as_slice()))
@@ -377,23 +388,23 @@ fn summary_content(content: &[Content]) -> Vec<Content> {
         .collect()
 }
 
-fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
+fn summary_items(items: &[Arc<ModelItem>]) -> Vec<ModelItem> {
     items
         .iter()
         .filter_map(|item| match item.as_ref() {
-            Item::Continuation(_)
-            | Item::Context(_)
-            | Item::ResponseEnd
-            | Item::ContinuationReset => None,
-            Item::Input(input) => Some(Item::Input(Arc::new(Input {
+            ModelItem::Continuation(_)
+            | ModelItem::Context(_)
+            | ModelItem::ResponseEnd
+            | ModelItem::ContinuationReset => None,
+            ModelItem::Input(input) => Some(ModelItem::Input(Arc::new(Input {
                 content: summary_content(&input.content),
             }))),
-            Item::ToolCall(call) => {
+            ModelItem::ToolCall(call) => {
                 let mut call = call.clone();
                 if let Ok(output) = &mut call.result {
                     output.attachments = summary_content(&output.attachments);
                 }
-                Some(Item::ToolCall(call))
+                Some(ModelItem::ToolCall(call))
             }
             item => Some(item.clone()),
         })
@@ -403,6 +414,49 @@ fn summary_items(items: &[Arc<Item>]) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_projection_keeps_existing_serialized_variant_tags() {
+        let items = [
+            ModelItem::Input(Arc::new(Input::user("supplement"))),
+            ModelItem::Text("answer".into()),
+            ModelItem::Thought {
+                text: "reasoning".into(),
+                elapsed_seconds: 2,
+            },
+            ModelItem::ResponseEnd,
+            ModelItem::ContinuationReset,
+        ];
+        let json = serde_json::to_value(&items).unwrap();
+        insta::assert_json_snapshot!(json, @r#"
+        [
+          {
+            "Input": {
+              "content": [
+                {
+                  "Text": "supplement"
+                }
+              ]
+            }
+          },
+          {
+            "Text": "answer"
+          },
+          {
+            "Thought": {
+              "elapsed_seconds": 2,
+              "text": "reasoning"
+            }
+          },
+          "ResponseEnd",
+          "ContinuationReset"
+        ]
+        "#);
+        assert_eq!(
+            serde_json::from_value::<Vec<ModelItem>>(json).unwrap(),
+            items
+        );
+    }
 
     #[test]
     fn updates_preserve_the_window_baseline_and_existing_items() {
@@ -420,11 +474,11 @@ mod tests {
             .with_baseline(vec![initial.clone()], "frozen initial system".into())
             .with_current(
                 Input::user("input"),
-                vec![Arc::new(Item::Text("answer".into()))],
+                vec![Arc::new(ModelItem::Text("answer".into()))],
             );
         let before = context.current().unwrap().1[0].clone();
         context
-            .append_current([Arc::new(Item::Context(changed.clone()))])
+            .append_current([Arc::new(ModelItem::Context(changed.clone()))])
             .unwrap();
         assert_eq!(context.baseline(), Some(std::slice::from_ref(&initial)));
         assert_eq!(context.system(), Some("frozen initial system"));
@@ -447,20 +501,20 @@ mod tests {
             .with_baseline(vec![initial.clone()], crate::render_system(&[initial]));
         context.push(
             "covered".into(),
-            vec![Arc::new(Item::Context(value("covered")))],
+            vec![Arc::new(ModelItem::Context(value("covered")))],
         );
         context.push(
             "retained".into(),
             vec![
-                Arc::new(Item::Context(value("retained"))),
-                Arc::new(Item::Text("keep".into())),
+                Arc::new(ModelItem::Context(value("retained"))),
+                Arc::new(ModelItem::Text("keep".into())),
             ],
         );
         context = context.with_current(
             Input::user("current"),
             vec![
-                Arc::new(Item::Context(value("latest"))),
-                Arc::new(Item::Text("current answer".into())),
+                Arc::new(ModelItem::Context(value("latest"))),
+                Arc::new(ModelItem::Text("current answer".into())),
             ],
         );
         context.compact(1, "summary".into()).unwrap();
@@ -473,20 +527,20 @@ mod tests {
         assert_eq!(context.history().len(), 1);
         assert_eq!(
             context.history()[0].1.as_slice(),
-            [Arc::new(Item::Text("keep".into()))]
+            [Arc::new(ModelItem::Text("keep".into()))]
         );
         assert_eq!(
             context.current().unwrap().1,
-            [Arc::new(Item::Text("current answer".into()))]
+            [Arc::new(ModelItem::Text("current answer".into()))]
         );
     }
 
     #[test]
     fn continuation_resets_clear_all_prior_exchanges_but_keep_later_items() {
         let historical = Arc::new(continuation());
-        let previous_text = Arc::new(Item::Text("previous answer".into()));
-        let current_text = Arc::new(Item::Text("current answer".into()));
-        let reset = Arc::new(Item::ContinuationReset);
+        let previous_text = Arc::new(ModelItem::Text("previous answer".into()));
+        let current_text = Arc::new(ModelItem::Text("current answer".into()));
+        let reset = Arc::new(ModelItem::ContinuationReset);
         let fresh = Arc::new(continuation());
         let mut context = ModelContext::default().with_current(
             Input::user("current"),
@@ -500,16 +554,16 @@ mod tests {
             .append_current([
                 Arc::new(continuation()),
                 reset.clone(),
-                Arc::new(Item::ResponseEnd),
+                Arc::new(ModelItem::ResponseEnd),
                 fresh.clone(),
             ])
             .unwrap();
         assert_eq!(context.history()[0].1, vec![previous_text]);
         assert_eq!(
             context.current().unwrap().1,
-            [current_text, reset, Arc::new(Item::ResponseEnd), fresh]
+            [current_text, reset, Arc::new(ModelItem::ResponseEnd), fresh]
         );
-        assert!(matches!(historical.as_ref(), Item::Continuation(_)));
+        assert!(matches!(historical.as_ref(), ModelItem::Continuation(_)));
     }
 
     #[test]
@@ -518,7 +572,7 @@ mod tests {
         context.push("previous".into(), vec![Arc::new(continuation())]);
         let before = context.clone();
         assert!(context
-            .append_current([Arc::new(Item::ContinuationReset)])
+            .append_current([Arc::new(ModelItem::ContinuationReset)])
             .is_err());
         assert_eq!(context, before);
     }
@@ -541,19 +595,19 @@ mod tests {
         latest.text = "legacy frozen instruction body".into();
         latest.model_text = "legacy frozen update body".into();
         let revoked: crate::ContextRecord = original.update.revoked().unwrap().into();
-        let answer = Arc::new(Item::Text("retained answer".into()));
+        let answer = Arc::new(ModelItem::Text("retained answer".into()));
         let mut context = ModelContext::default()
             .with_baseline(vec![original], "previous frozen system".into())
             .with_current(
                 Input::user("current"),
                 vec![
-                    Arc::new(Item::Text("covered answer".into())),
-                    Arc::new(Item::Context(latest.clone())),
-                    Arc::new(Item::Context(revoked.clone())),
+                    Arc::new(ModelItem::Text("covered answer".into())),
+                    Arc::new(ModelItem::Context(latest.clone())),
+                    Arc::new(ModelItem::Context(revoked.clone())),
                     Arc::new(continuation()),
-                    Arc::new(Item::ContinuationReset),
+                    Arc::new(ModelItem::ContinuationReset),
                     answer.clone(),
-                    Arc::new(Item::ResponseEnd),
+                    Arc::new(ModelItem::ResponseEnd),
                 ],
             );
         context.push("covered history".into(), vec![Arc::new(continuation())]);
@@ -575,7 +629,7 @@ mod tests {
         );
         assert_eq!(
             context.current().unwrap().1,
-            [answer, Arc::new(Item::ResponseEnd)]
+            [answer, Arc::new(ModelItem::ResponseEnd)]
         );
         assert_eq!(context.summary(), Some("execution summary"));
     }
@@ -602,10 +656,10 @@ mod tests {
         context.push(
             "previous".into(),
             vec![
-                Arc::new(Item::Context(record)),
-                Arc::new(Item::ContinuationReset),
-                Arc::new(Item::ResponseEnd),
-                Arc::new(Item::Text("answer".into())),
+                Arc::new(ModelItem::Context(record)),
+                Arc::new(ModelItem::ContinuationReset),
+                Arc::new(ModelItem::ResponseEnd),
+                Arc::new(ModelItem::Text("answer".into())),
             ],
         );
         let prompt = context.compact_prompt().unwrap().unwrap();
@@ -688,8 +742,8 @@ mod tests {
         assert_eq!(mixed.clone().into_text(), mixed.text());
     }
 
-    fn continuation() -> Item {
-        Item::Continuation(Continuation {
+    fn continuation() -> ModelItem {
+        ModelItem::Continuation(Continuation {
             tools_hash: None,
             protocol: "test".into(),
             model: "model".into(),
@@ -700,7 +754,7 @@ mod tests {
     #[test]
     fn a_changed_summary_preserves_exchanges_but_invalidates_provider_continuations() {
         let items = vec![
-            Arc::new(Item::Text("retained answer".into())),
+            Arc::new(ModelItem::Text("retained answer".into())),
             Arc::new(continuation()),
         ];
         let mut context =
@@ -727,7 +781,7 @@ mod tests {
             },
             vec![
                 Arc::new(continuation()),
-                Arc::new(Item::ToolCall(ToolCall {
+                Arc::new(ModelItem::ToolCall(ToolCall {
                     id: ToolCallId::from_provider("call"),
                     name: "read".into(),
                     arguments: serde_json::json!({"path":"picture.png"}),

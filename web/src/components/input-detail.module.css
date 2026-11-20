@@ -1,3 +1,7 @@
+.message {
+  max-height: 6lh;
+  padding-right: 12px;
+}
 .tag {
   color: var(--muted);
   font-size: var(--font-size-caption);

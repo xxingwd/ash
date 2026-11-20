@@ -16,6 +16,6 @@ export function creationOrder(a: Pick<Session, 'id' | 'created_at'>, b: Pick<Ses
 
 /** Running sessions come first; reading a result never changes its position. */
 export function sessionOrder(a: Session, b: Session) {
-  const rank = (s: Session) => (s.active_message_id || s.stopping ? 0 : 1);
+  const rank = (s: Session) => (s.active_turn_id || s.stopping ? 0 : 1);
   return rank(a) - rank(b) || recentActivityOrder(a, b);
 }

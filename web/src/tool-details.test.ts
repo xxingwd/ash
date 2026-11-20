@@ -1,159 +1,129 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { ToolDetails } from './tool-details';
+import { Projection } from './state';
+import { Subscriptions } from './subscriptions';
 import type { RpcClient } from './rpc';
-import type { ToolInputResponse, ToolResultResponse } from './protocol';
-const identity = (part_id = 'p') => ({ session_id: 's', message_id: 'm', part_id });
+import type { Change, ItemDetail, ReadPage, Scope, Snapshot } from './protocol';
+
 class Client {
   connected = true;
-  instanceId = 'one';
-  requests: {
-    method: string;
-    id: ReturnType<typeof identity>;
-    resolve: (value: ToolResultResponse | ToolInputResponse) => void;
-  }[] = [];
-  call(method: string, id: ReturnType<typeof identity>) {
-    return new Promise<ToolResultResponse | ToolInputResponse>((resolve) =>
-      this.requests.push({ method, id, resolve }),
-    );
+  page?: (id: string, page: ReadPage) => void;
+  reads: { method: string; params: Record<string, string> }[] = [];
+  async subscribe(
+    _scope: Scope,
+    _snapshot: (value: Snapshot) => void,
+    _change: (value: Change) => void,
+    page: (id: string, value: ReadPage) => void,
+  ) {
+    this.page = page;
+    return 'observation';
+  }
+  async unsubscribe() {}
+  async call(method: string, params: Record<string, string>) {
+    this.reads.push({ method, params });
   }
 }
-const response = (
-  part_id = 'p',
-  durability: 'temporary' | 'confirmed' = 'temporary',
-): ToolResultResponse => ({
-  kind: 'available',
-  part_id,
-  durability,
-  content: { kind: 'ok', text: 'full output', attachments: [] },
+const detail = (id: string): ItemDetail => ({
+  id,
+  turn_id: 'turn',
+  position: 0,
+  durability: 'confirmed',
+  body: { kind: 'tool', call_id: 'call', name: 'bash', input: { command: 'pwd' }, result: { success: true } },
 });
 const settle = async () => {
-  for (let i = 0; i < 6; i++) await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 };
-describe('shared tool results', () => {
-  it('deduplicates panes and promotes an in-flight temporary result without fetching twice', async () => {
-    const client = new Client(),
-      cache = new ToolDetails(client as unknown as RpcClient);
-    cache.validate('p');
-    const first = cache.retainResult(identity()),
-      second = cache.retainResult(identity());
-    expect(client.requests).toHaveLength(1);
-    cache.confirm('p');
-    client.requests[0].resolve(response());
-    await settle();
-    expect(first.state()).toMatchObject({ kind: 'loaded', durability: 'confirmed' });
-    expect(second.state()).toBe(first.state());
-    first.release();
-    second.release();
-    const reopened = cache.retainResult(identity());
-    expect(reopened.state().kind).toBe('loaded');
-    expect(client.requests).toHaveLength(1);
-    reopened.release();
-  });
-  it('shares limits and invalidation across input and output while keeping their content separate', async () => {
-    const client = new Client(),
-      cache = new ToolDetails(client as unknown as RpcClient);
-    for (const id of ['a', 'b', 'c']) cache.validate(id);
-    const a = cache.retainResult(identity('a')),
-      input = cache.retainInput(identity('a')),
-      b = cache.retainResult(identity('b')),
-      c = cache.retainInput(identity('c'));
-    const queued = cache.retainInput(identity('b'));
-    expect(client.requests).toHaveLength(4);
-    expect(client.requests.map((request) => request.method)).toEqual([
-      'session/toolResult',
-      'session/toolInput',
-      'session/toolResult',
-      'session/toolInput',
-    ]);
-    cache.invalidate('a');
-    for (const request of client.requests.slice(0, 2)) request.resolve(response('a'));
-    await settle();
-    expect(a.state().kind).toBe('failed');
-    expect(input.state().kind).toBe('failed');
-    expect(client.requests).toHaveLength(5);
-    for (const lease of [a, input, b, c, queued]) lease.release();
-    for (const request of client.requests.slice(2)) request.resolve(response(request.id.part_id));
-    await settle();
-  });
-  it('applies one byte budget to parameters and output and retries after releasing demand', async () => {
-    const client = new Client(),
-      cache = new ToolDetails(client as unknown as RpcClient, 2000);
-    cache.validate('p');
-    const result = cache.retainResult(identity()),
-      input = cache.retainInput(identity());
-    const output = response();
-    if (output.kind === 'available' && output.content.kind === 'ok') output.content.text = 'x'.repeat(500);
-    const argumentsResponse: ToolInputResponse = {
-      kind: 'available',
-      part_id: 'p',
-      durability: 'confirmed',
-      content: { command: 'y'.repeat(500) },
-    };
-    client.requests[0].resolve(output);
-    await settle();
-    client.requests[1].resolve(argumentsResponse);
-    await settle();
-    expect(result.state().kind).toBe('loaded');
-    expect(input.state().kind).toBe('failed');
-    result.release();
-    input.retry();
-    expect(client.requests).toHaveLength(3);
-    client.requests[2].resolve(argumentsResponse);
-    await settle();
-    expect(input.state()).toMatchObject({ kind: 'loaded', content: { command: 'y'.repeat(500) } });
-    input.release();
-  });
-  it('does not revive a revoked result when its old request completes', async () => {
-    const client = new Client(),
-      cache = new ToolDetails(client as unknown as RpcClient);
-    cache.validate('p');
-    const lease = cache.retainResult(identity());
-    cache.invalidate('p');
-    client.requests[0].resolve(response());
-    await settle();
-    expect(lease.state().kind).toBe('failed');
-    lease.release();
-  });
-  it('reuses confirmed content only after a baseline validates it and separates host instances', async () => {
-    const client = new Client(),
-      cache = new ToolDetails(client as unknown as RpcClient);
-    cache.validate('p');
-    let lease = cache.retainResult(identity());
-    client.requests[0].resolve(response('p', 'confirmed'));
-    await settle();
-    lease.release();
-    cache.reset();
-    lease = cache.retainResult(identity());
-    expect(lease.state().kind).toBe('idle');
-    expect(client.requests).toHaveLength(1);
-    cache.validate('p');
-    expect(lease.state().kind).toBe('loaded');
-    lease.release();
-    client.instanceId = 'two';
-    cache.reset(true);
-    cache.validate('p');
-    lease = cache.retainResult(identity());
-    expect(client.requests).toHaveLength(2);
-    lease.release();
-    client.requests[1].resolve(response());
-    await settle();
-  });
-  it('bounds concurrent reads and leaves undemanded results unread', async () => {
-    const client = new Client(),
-      cache = new ToolDetails(client as unknown as RpcClient);
-    const leases = Array.from({ length: 9 }, (_, i) => {
-      const id = String(i);
-      cache.validate(id);
-      return cache.retainResult(identity(id));
+async function fixture() {
+  const client = new Client(),
+    facts = new Projection(),
+    subscriptions = new Subscriptions(client as unknown as RpcClient);
+  subscriptions.page = (session, page) => facts.page(session, page);
+  subscriptions.detailReleased = (range) => facts.releaseDetail(range);
+  const observation = subscriptions.retain({ kind: 'session', session_id: 's' });
+  await observation.ready;
+  const respond = (index: number, value: ItemDetail) =>
+    client.page?.(client.reads[index].params.request_id, {
+      kind: 'item_detail',
+      range_id: `lease-${index}`,
+      detail: value,
     });
-    expect(client.requests).toHaveLength(4);
-    leases[8].release();
-    client.requests[0].resolve(response('0'));
+  return { client, facts, subscriptions, observation, respond };
+}
+describe('shared tool item details', () => {
+  it('deduplicates in-flight reads and holds the result until the last pane releases', async () => {
+    const { client, facts, subscriptions, observation, respond } = await fixture();
+    const a = subscriptions.retainDetail('s', 's', 'tool'),
+      b = subscriptions.retainDetail('s', 's', 'tool');
+    const loads = Promise.all([a.load(), b.load()]);
     await settle();
-    expect(client.requests).toHaveLength(5);
-    for (const lease of leases) lease.release();
-    for (const request of client.requests.slice(1)) request.resolve(response(request.id.part_id));
+    expect(client.reads).toHaveLength(1);
+    respond(0, detail('tool'));
+    await loads;
+    a.release();
+    expect(facts.details.get('tool')).toEqual(detail('tool'));
+    b.release();
+    expect(facts.details.has('tool')).toBe(false);
+    observation.release();
+  });
+  it('keeps tool input and result together in one public item detail', async () => {
+    const { facts, subscriptions, observation, respond } = await fixture();
+    const lease = subscriptions.retainDetail('s', 's', 'tool'),
+      pending = lease.load();
     await settle();
-    expect(client.requests).toHaveLength(5);
+    respond(0, detail('tool'));
+    await pending;
+    expect(facts.details.get('tool')?.body).toEqual(detail('tool').body);
+    lease.release();
+    observation.release();
+  });
+  it('retries a rejected oversized item only on explicit retry', async () => {
+    const { client, subscriptions, observation, respond } = await fixture();
+    const lease = subscriptions.retainDetail('s', 's', 'tool'),
+      pending = lease.load();
+    const rejected = expect(pending).rejects.toThrow('too large');
+    await settle();
+    client.page?.(client.reads[0].params.request_id, {
+      kind: 'error',
+      error: { kind: 'ItemTooLarge', message: 'too large', item_id: 'tool' },
+    });
+    await rejected;
+    expect(client.reads).toHaveLength(1);
+    const retry = lease.load();
+    await settle();
+    respond(1, detail('tool'));
+    await retry;
+    lease.release();
+    observation.release();
+  });
+  it('does not retain an in-flight result after its last reader closes', async () => {
+    const { facts, subscriptions, observation, respond } = await fixture();
+    const lease = subscriptions.retainDetail('s', 's', 'tool'),
+      pending = lease.load();
+    await settle();
+    lease.release();
+    respond(0, detail('tool'));
+    await pending;
+    expect(facts.details.has('tool')).toBe(false);
+    observation.release();
+  });
+  it('discards old instance responses and rereads after reset', async () => {
+    const { client, subscriptions, observation, respond } = await fixture();
+    const lease = subscriptions.retainDetail('s', 's', 'tool'),
+      pending = lease.load();
+    const rejected = expect(pending).rejects.toThrow();
+    await settle();
+    subscriptions.reset();
+    await rejected;
+    respond(0, detail('tool'));
+    expect(client.reads.filter((read) => read.method === 'session/itemDetail')).toHaveLength(1);
+    lease.release();
+    observation.release();
+  });
+  it('does not read tool details until requested', async () => {
+    const { client, subscriptions, observation } = await fixture();
+    const lease = subscriptions.retainDetail('s', 's', 'tool');
+    expect(client.reads).toEqual([]);
+    lease.release();
+    observation.release();
   });
 });

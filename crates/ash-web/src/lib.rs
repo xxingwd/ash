@@ -4,6 +4,7 @@ mod attachments;
 mod bots;
 mod channels;
 mod dto;
+mod feishu_ws;
 mod qq;
 mod rpc;
 mod settings;
@@ -11,6 +12,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod weixin;
+mod weixin_login;
 mod workspace;
 use anyhow::Context;
 use ash_app::{App, Project};
@@ -19,7 +21,7 @@ use axum::{
     http::{header, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post},
     serve::ListenerExt,
     Json, Router,
 };
@@ -35,6 +37,8 @@ struct WebState {
     terminal_slots: Arc<tokio::sync::Semaphore>,
     read_slots: Arc<tokio::sync::Semaphore>,
     outbox: Arc<Notify>,
+    inbound: Arc<Notify>,
+    weixin_login: Arc<weixin_login::Flows>,
 }
 impl WebState {
     fn new(app: Arc<App>, shutdown: CancellationToken) -> Self {
@@ -44,6 +48,8 @@ impl WebState {
             terminal_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             read_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             outbox: Arc::new(Notify::new()),
+            inbound: Arc::new(Notify::new()),
+            weixin_login: Arc::default(),
         }
     }
 }
@@ -72,7 +78,7 @@ impl From<ash_core::AshError> for ApiError {
             ash_core::AshError::App(ash_core::AppError::NotFound) => Self::NotFound(message),
             ash_core::AshError::App(ash_core::AppError::Forbidden) => Self::Forbidden(message),
             ash_core::AshError::App(
-                ash_core::AppError::PayloadTooLarge | ash_core::AppError::MessageTooLarge { .. },
+                ash_core::AppError::PayloadTooLarge | ash_core::AppError::ItemTooLarge { .. },
             ) => Self::PayloadTooLarge(message),
             ash_core::AshError::App(
                 ash_core::AppError::Overloaded | ash_core::AppError::StorageUnavailable,
@@ -122,6 +128,7 @@ fn router_with_state(state: WebState) -> Router {
         )
         .route("/rpc", get(rpc::upgrade))
         .route("/api/session/attachment", get(attachments::read))
+        .route("/api/profiles", get(settings::profiles))
         .route("/api/bots", get(bots::bots).post(bots::create_bot))
         .route("/api/bots/resources", get(bots::bot_resources))
         .route(
@@ -133,14 +140,22 @@ fn router_with_state(state: WebState) -> Router {
         .route("/api/bots/{id}/pause", post(bots::pause_bot))
         .route("/api/bots/{id}/resume", post(bots::resume_bot))
         .route("/api/bots/{id}/deliveries", get(bots::bot_deliveries))
-        .route("/api/channels", get(bots::channels))
+        .route("/api/bot-sessions/{id}/bot", get(bots::bot_for_session))
         .route(
-            "/api/channels/{id}",
-            put(bots::save_channel).delete(bots::delete_channel),
+            "/api/bots/{id}/accounts",
+            get(bots::accounts).post(bots::save_account),
         )
-        .route("/api/channels/{id}/input", post(bots::channel_input))
+        .route(
+            "/api/bots/{id}/accounts/{account_id}",
+            delete(bots::delete_account),
+        )
+        .route("/api/bots/{id}/weixin-login", post(weixin_login::start))
+        .route(
+            "/api/bots/{id}/weixin-login/{flow_id}",
+            get(weixin_login::poll).delete(weixin_login::cancel),
+        )
+        .route("/api/channels", get(bots::channels))
         .route("/api/deliveries/{id}/retry", post(bots::retry_delivery))
-        .route("/channels/feishu/{id}", post(channels::feishu_webhook))
         .route(
             "/api/settings/models",
             get(settings::models).put(settings::save_models),
@@ -231,12 +246,14 @@ async fn registered_project(app: &App, directory: PathBuf) -> Result<Project, Ap
     let directory = tokio::fs::canonicalize(directory)
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    app.projects()
+    app.registered_workspace(directory)
         .await
-        .map_err(ApiError::from)?
-        .into_iter()
-        .find(|p| p.directory == directory)
-        .ok_or_else(|| ApiError::NotFound("project is not registered".into()))
+        .map_err(|error| match error {
+            ash_core::AshError::App(ash_core::AppError::NotFound) => {
+                ApiError::NotFound("project is not registered".into())
+            }
+            other => ApiError::from(other),
+        })
 }
 /// Parse an IPv4 or IPv6 bind address (IP literals only).
 pub fn local_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {

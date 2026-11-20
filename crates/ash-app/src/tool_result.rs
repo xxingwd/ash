@@ -49,11 +49,12 @@ pub(crate) fn metadata(result: &Result<ToolOutput, String>) -> ResultMetadata<'_
     }
 }
 
+#[cfg(test)]
 pub(crate) fn check_size(result: &Result<ToolOutput, String>) -> Result<(), ash_core::AshError> {
     let mut size = ash_core::ByteCount(0);
     serde_json::to_writer(&mut size, &metadata(result))
         .map_err(|error| ash_core::AshError::Storage(error.into()))?;
-    if size.0 > crate::MESSAGE_BYTES {
+    if size.0 > crate::DETAIL_BYTES {
         return Err(ash_core::AppError::PayloadTooLarge.into());
     }
     Ok(())

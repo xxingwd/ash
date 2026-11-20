@@ -1,12 +1,71 @@
+.groupTrigger {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: var(--space-1);
+  min-height: var(--transcript-row-height);
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+  text-align: start;
+  cursor: pointer;
+}
+.groupTrigger:hover {
+  color: var(--text);
+}
+.groupLabels {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.groupIcon {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  transition: transform var(--motion-fast) var(--motion-ease-standard);
+}
+.groupTrigger[aria-expanded='true'] .groupIcon {
+  transform: rotate(90deg);
+}
+.groupFailure {
+  color: var(--danger);
+}
+@media (prefers-reduced-motion: reduce) {
+  .groupIcon {
+    transition: none;
+  }
+}
+.itemBoundary {
+  block-size: 0;
+}
+.afterInput {
+  margin-block-start: var(--step-gap);
+}
+.directory:not([hidden]) {
+  display: contents;
+}
+.loadingRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--transcript-row-height);
+  color: var(--muted);
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+}
 .transcript {
   display: flex;
   flex-direction: column;
   gap: var(--step-gap);
   width: 100%;
   min-width: 0;
-}
-.transcript[data-motion] {
-  overflow: clip;
 }
 .processFrame {
   position: relative;
@@ -18,24 +77,21 @@
   gap: var(--step-gap);
   width: 100%;
   min-width: 0;
-  line-height: 1.6;
-  max-height: max(min(18lh, 54dvh), var(--retained-height, 0px));
+  line-height: var(--transcript-row-height);
+  --process-slot: calc(var(--transcript-row-height) + var(--step-gap));
+  max-height: min(calc(18 * var(--process-slot) - var(--step-gap)), 54dvh);
   /* Overlay-thumb clearance scales with text, not fixed control spacing. */
   padding-right: 0.5rem;
   overflow-y: auto;
   overflow-anchor: none;
   scrollbar-width: none;
 }
-/* Folding hides only the completed prefix; retained work keeps natural height. */
-.processFrame[data-collapsed='true'] .processWindow {
-  max-height: none;
-  overflow: visible;
-}
-/* Placement owns each Step's external layout and remembered intrinsic height. */
-.processWindow > :global(.conversation-step) {
-  flex-shrink: 0;
-}
-.processWindow > :global(.conversation-step[data-process][data-measured]) {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto var(--step-height);
+@supports (max-height: round(down, 1px, 1px)) {
+  .processWindow {
+    /* Round the cap, not the scroll position. Expanded items keep their natural height. */
+    max-height: calc(
+      round(down, min(calc(18 * var(--process-slot)), calc(54dvh + var(--step-gap))), var(--process-slot)) -
+        var(--step-gap)
+    );
+  }
 }

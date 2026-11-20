@@ -1,8 +1,8 @@
 //! Compaction policy and pure transformations. The runner owns model calls and confirmation.
 
 use ash_core::{
-    AshError, Content, Input, Item, MessageId, ModelContext, ModelId, ModelRequest, PartId,
-    SessionId,
+    AshError, Content, Input, MessageId, ModelContext, ModelId, ModelItem, ModelRequest, PartId,
+    SessionId, TurnCursor,
 };
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ pub fn history_prefix_len(
 }
 
 /// Choose a response boundary retaining approximately R tokens from this execution.
-/// The caller must map the returned item count to its confirmed durable PartId.
+/// The caller maps the returned item count to its confirmed execution-local Part endpoint.
 pub(crate) fn execution_prefix_len(
     context: &ModelContext,
     budget: usize,
@@ -109,7 +109,8 @@ pub(crate) fn execution_prefix_len(
         return Ok(None);
     };
     let boundaries = items.iter().enumerate().filter_map(|(index, item)| {
-        (index + 1 < items.len() && matches!(item.as_ref(), Item::ResponseEnd)).then_some(index + 1)
+        (index + 1 < items.len() && matches!(item.as_ref(), ModelItem::ResponseEnd))
+            .then_some(index + 1)
     });
     let mut selected = None;
     for count in boundaries {
@@ -123,7 +124,7 @@ pub(crate) fn execution_prefix_len(
     // A single long response is indivisible. Keep its latest block even above R.
     if selected.is_none() {
         selected = items.iter().enumerate().find_map(|(index, item)| {
-            (index + 1 < items.len() && matches!(item.as_ref(), Item::ResponseEnd))
+            (index + 1 < items.len() && matches!(item.as_ref(), ModelItem::ResponseEnd))
                 .then_some(index + 1)
         });
     }
@@ -162,11 +163,14 @@ pub(crate) fn pressure(tokens: usize, max_context_tokens: usize) -> CompactionPr
     }
 }
 
-/// A confirmed prefix to summarize, with its durable coverage cursor.
+/// A confirmed prefix to summarize. Execution-local marker identities are
+/// resolved by the host when its Summary becomes a durable Item.
 pub struct CompactionPlan {
-    pub covered_through: MessageId,
-    pub covered_part: Option<PartId>,
+    pub covered: TurnCursor,
     pub prefix: ModelContext,
+    /// Whether applying this plan removes a prefix of the current exchange.
+    /// A historical slice may also end at ThroughItem without being current.
+    pub execution: bool,
 }
 
 impl CompactionPlan {
@@ -181,8 +185,11 @@ impl CompactionPlan {
             return None;
         }
         Some(Self {
-            covered_through: message_id,
-            covered_part: Some(part),
+            covered: TurnCursor::ThroughItem {
+                turn_id: uuid::Uuid::from(message_id).into(),
+                item_id: uuid::Uuid::from(part).into(),
+            },
+            execution: true,
             prefix: context.clone().finish_current(),
         })
     }
@@ -196,13 +203,16 @@ impl CompactionPlan {
         let (input, items) = context.current()?;
         if item_count == 0
             || item_count > items.len()
-            || !matches!(items[item_count - 1].as_ref(), Item::ResponseEnd)
+            || !matches!(items[item_count - 1].as_ref(), ModelItem::ResponseEnd)
         {
             return None;
         }
         Some(Self {
-            covered_through: message_id,
-            covered_part: Some(covered_part),
+            covered: TurnCursor::ThroughItem {
+                turn_id: uuid::Uuid::from(message_id).into(),
+                item_id: uuid::Uuid::from(covered_part).into(),
+            },
+            execution: true,
             prefix: context
                 .clone()
                 .with_current(input.clone(), items[..item_count].to_vec())
@@ -284,12 +294,12 @@ impl CompactionPlan {
             let items = items
                 .iter()
                 .map(|item| {
-                    if let Item::Input(input) = item.as_ref() {
-                        return Arc::new(Item::Input(Arc::new(Input {
+                    if let ModelItem::Input(input) = item.as_ref() {
+                        return Arc::new(ModelItem::Input(Arc::new(Input {
                             content: summary_content(&input.content, &mut images),
                         })));
                     }
-                    let Item::ToolCall(call) = item.as_ref() else {
+                    let ModelItem::ToolCall(call) = item.as_ref() else {
                         return item.clone();
                     };
                     let mut call = call.clone();
@@ -305,7 +315,7 @@ impl CompactionPlan {
                         }
                         Err(error) => *error = clip_body(error, body_bytes),
                     }
-                    Arc::new(Item::ToolCall(call))
+                    Arc::new(ModelItem::ToolCall(call))
                 })
                 .collect();
             prefix.push(input, items);
@@ -325,7 +335,7 @@ impl CompactionPlan {
         mut context: ModelContext,
         summary: String,
     ) -> Result<ModelContext, AshError> {
-        if self.covered_part.is_some() {
+        if self.execution {
             let count = self
                 .prefix
                 .history()
@@ -378,7 +388,7 @@ fn clip_body(text: &str, budget: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{Item, Part, ToolCall, ToolCallId, ToolOutput};
+    use ash_core::{ModelItem, Part, ToolCall, ToolCallId, ToolOutput};
 
     fn raw_tokens(context: &ModelContext) -> Result<usize, AshError> {
         Ok(context
@@ -391,7 +401,7 @@ mod tests {
                     + items
                         .iter()
                         .map(|item| match item.as_ref() {
-                            Item::Text(text) => text.len(),
+                            ModelItem::Text(text) => text.len(),
                             _ => 0,
                         })
                         .sum::<usize>()
@@ -465,8 +475,8 @@ mod tests {
                 .into_iter()
                 .flat_map(|len| {
                     [
-                        Arc::new(Item::Text("x".repeat(len))),
-                        Arc::new(Item::ResponseEnd),
+                        Arc::new(ModelItem::Text("x".repeat(len))),
+                        Arc::new(ModelItem::ResponseEnd),
                     ]
                 })
                 .collect(),
@@ -490,10 +500,10 @@ mod tests {
         let mut context = ModelContext::default().with_current(
             Input::user("hard constraint"),
             vec![
-                Arc::new(Item::Text("covered".into())),
-                Arc::new(Item::ResponseEnd),
-                Arc::new(Item::Text("retain".into())),
-                Arc::new(Item::ResponseEnd),
+                Arc::new(ModelItem::Text("covered".into())),
+                Arc::new(ModelItem::ResponseEnd),
+                Arc::new(ModelItem::Text("retain".into())),
+                Arc::new(ModelItem::ResponseEnd),
             ],
         );
         let cursor = Part::text("confirmed response boundary").id;
@@ -503,7 +513,7 @@ mod tests {
             CompactionPlan::for_execution_prefix(&context, MessageId::new(), cursor, 1).is_none()
         );
         context
-            .append_current([Arc::new(Item::Text("appended".into()))])
+            .append_current([Arc::new(ModelItem::Text("appended".into()))])
             .unwrap();
         let candidate = plan
             .apply(context.clone(), "handoff hard constraint".into())
@@ -512,7 +522,9 @@ mod tests {
             candidate.current().unwrap().1,
             &context.current().unwrap().1[2..]
         );
-        assert_eq!(plan.covered_part, Some(cursor));
+        assert!(
+            matches!(plan.covered, TurnCursor::ThroughItem { item_id, .. } if item_id == uuid::Uuid::from(cursor).into())
+        );
         assert_eq!(context.current().unwrap().0.text(), "hard constraint");
     }
 
@@ -577,11 +589,13 @@ mod tests {
         let mut prefix = ModelContext::default().with_summary("old hard constraint".into());
         prefix.push(
             Input::user("new hard constraint"),
-            vec![Arc::new(Item::ToolCall(call))],
+            vec![Arc::new(ModelItem::ToolCall(call))],
         );
         CompactionPlan {
-            covered_through: MessageId::new(),
-            covered_part: None,
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix,
         }
     }
@@ -637,14 +651,14 @@ mod tests {
         let mut items = items.clone();
         items.insert(
             0,
-            Arc::new(Item::Input(Arc::new(Input {
+            Arc::new(ModelItem::Input(Arc::new(Input {
                 content: vec![Content::Text("received constraint".into()), image(2)],
             }))),
         );
         let mut call = items[1].tool_call().unwrap().clone();
         call.result.as_mut().unwrap().attachments =
             vec![Content::Text("tool attachment text".repeat(1000)), image(3)];
-        items[1] = Arc::new(Item::ToolCall(call));
+        items[1] = Arc::new(ModelItem::ToolCall(call));
         let mut prefix = ModelContext::default().with_summary("old hard constraint".into());
         prefix.push(input, items);
         plan.prefix = prefix;
@@ -678,8 +692,10 @@ mod tests {
         let mut prefix = ModelContext::default();
         prefix.push(Input::user("old task"), Vec::new());
         Arc::new(CompactionPlan {
-            covered_through: MessageId::new(),
-            covered_part: None,
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix,
         })
     }
@@ -687,7 +703,7 @@ mod tests {
     fn execution_plan() -> Arc<CompactionPlan> {
         let context = ModelContext::default().with_current(
             Input::user("task"),
-            vec![Arc::new(Item::Text("done".into()))],
+            vec![Arc::new(ModelItem::Text("done".into()))],
         );
         Arc::new(
             CompactionPlan::for_execution(
@@ -763,7 +779,7 @@ mod tests {
         let tail = Part::text("confirmed").id;
         let context = ModelContext::default().with_current(
             Input::user("task"),
-            vec![Arc::new(Item::Text("done".into()))],
+            vec![Arc::new(ModelItem::Text("done".into()))],
         );
         assert!(CompactionPlan::for_execution(&context, message_id, None).is_none());
         assert!(
@@ -783,15 +799,17 @@ mod tests {
         let tail = Part::text("confirmed").id;
         let mut context = ModelContext::default().with_current(
             Input::user("task"),
-            vec![Arc::new(Item::Text("done".into()))],
+            vec![Arc::new(ModelItem::Text("done".into()))],
         );
         let plan = CompactionPlan::for_execution(&context, MessageId::new(), Some(tail)).unwrap();
-        let later = Arc::new(Item::Text("later".into()));
+        let later = Arc::new(ModelItem::Text("later".into()));
         context.append_current([later.clone()]).unwrap();
 
         let candidate = plan.apply(context.clone(), "summary".into()).unwrap();
 
-        assert_eq!(plan.covered_part, Some(tail));
+        assert!(
+            matches!(plan.covered, TurnCursor::ThroughItem { item_id, .. } if item_id == uuid::Uuid::from(tail).into())
+        );
         assert_eq!(candidate.summary(), Some("summary"));
         assert_eq!(candidate.current().unwrap().1, &[later]);
         assert_eq!(context.current().unwrap().1.len(), 2);
@@ -813,11 +831,13 @@ mod tests {
         let mut prefix = ModelContext::default();
         prefix.push(
             Input::user("old task"),
-            vec![Arc::new(Item::Text("done".into()))],
+            vec![Arc::new(ModelItem::Text("done".into()))],
         );
         let plan = CompactionPlan {
-            covered_through: MessageId::new(),
-            covered_part: None,
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix: prefix.clone(),
         };
         let context = prefix.with_current(Input::user("new task"), Vec::new());
@@ -834,11 +854,13 @@ mod tests {
         let mut prefix = ModelContext::default().with_summary("previous".into());
         prefix.push(
             Input::user("old task"),
-            vec![Arc::new(Item::Text("done".into()))],
+            vec![Arc::new(ModelItem::Text("done".into()))],
         );
         let plan = CompactionPlan {
-            covered_through: MessageId::new(),
-            covered_part: None,
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix,
         };
         let session = SessionId::new();
@@ -861,8 +883,10 @@ mod tests {
     #[test]
     fn summary_request_rejects_an_empty_prefix() {
         let plan = CompactionPlan {
-            covered_through: MessageId::new(),
-            covered_part: None,
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix: ModelContext::default(),
         };
 
@@ -870,5 +894,38 @@ mod tests {
             plan.summary_request(ModelId::new("model"), SessionId::new()),
             Err(AshError::Config(error)) if error.to_string() == "no history to compact"
         ));
+    }
+    #[test]
+    fn a_historical_item_cursor_does_not_compact_the_current_exchange() {
+        let mut context = ModelContext::default();
+        context.push(
+            Input::user("old"),
+            vec![Arc::new(ModelItem::Text("old output".into()))],
+        );
+        context.push(
+            Input::user("retained"),
+            vec![Arc::new(ModelItem::Text("retained output".into()))],
+        );
+        context = context.with_current(
+            Input::user("current"),
+            vec![Arc::new(ModelItem::Text("current output".into()))],
+        );
+        let mut prefix = ModelContext::default();
+        prefix.push(
+            Input::user("old"),
+            vec![Arc::new(ModelItem::Text("old output".into()))],
+        );
+        let plan = CompactionPlan {
+            covered: TurnCursor::ThroughItem {
+                turn_id: ash_core::TurnId::new(),
+                item_id: ash_core::ItemId::new(),
+            },
+            prefix,
+            execution: false,
+        };
+        let compacted = plan.apply(context.clone(), "summary".into()).unwrap();
+        assert_eq!(compacted.history(), &context.history()[1..]);
+        assert_eq!(compacted.current(), context.current());
+        assert_eq!(compacted.summary(), Some("summary"));
     }
 }

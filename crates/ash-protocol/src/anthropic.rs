@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use ash_core::{Item, ProtocolError, StopReason};
-use serde_json::{json, Value};
+use ash_core::{ModelItem, ProtocolError, StopReason};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 use crate::{
@@ -24,7 +24,7 @@ fn anthropic_image_block(media_type: &str, data: &[u8]) -> Value {
     })
 }
 
-pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
+pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Map<String, Value> {
     let mut messages = Vec::new();
     if let Some(summary) = req.context.summary() {
         messages.push(json!({
@@ -52,18 +52,21 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
         })
         .collect();
 
-    let mut body = json!({
-        "model": req.model.as_str(),
-        "messages": messages,
-        "stream": true,
-        "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-        "cache_control": {"type": "ephemeral"},
-    });
+    let mut body = Map::from_iter([
+        ("model".into(), req.model.as_str().into()),
+        ("messages".into(), Value::Array(messages)),
+        ("stream".into(), true.into()),
+        (
+            "max_tokens".into(),
+            req.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS).into(),
+        ),
+        ("cache_control".into(), json!({"type": "ephemeral"})),
+    ]);
     if let Some(system) = &req.system {
-        body["system"] = json!(system);
+        body.insert("system".into(), json!(system));
     }
     if !tools.is_empty() {
-        body["tools"] = json!(tools);
+        body.insert("tools".into(), Value::Array(tools));
     }
     body
 }
@@ -89,11 +92,11 @@ fn append_json_string(value: &mut Value, field: &str, extra: &str) {
     }
 }
 
-fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
+fn push_items(messages: &mut Vec<Value>, items: &[Arc<ModelItem>], model: &str) {
     let mut assistant = Vec::new();
     for item in items {
         match item.as_ref() {
-            Item::Input(value) => {
+            ModelItem::Input(value) => {
                 if !assistant.is_empty() {
                     messages.push(
                         json!({"role":"assistant", "content":std::mem::take(&mut assistant)}),
@@ -101,7 +104,7 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
                 }
                 messages.push(json!({"role":"user", "content":anthropic_blocks(&value.content)}));
             }
-            Item::Context(update) => {
+            ModelItem::Context(update) => {
                 if !assistant.is_empty() {
                     messages.push(
                         json!({"role":"assistant", "content":std::mem::take(&mut assistant)}),
@@ -109,21 +112,21 @@ fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
                 }
                 messages.push(json!({"role":"user", "content":anthropic_blocks(&update.model_input().content)}));
             }
-            Item::ResponseEnd | Item::ContinuationReset => {
+            ModelItem::ResponseEnd | ModelItem::ContinuationReset => {
                 if !assistant.is_empty() {
                     messages.push(
                         json!({"role":"assistant", "content":std::mem::take(&mut assistant)}),
                     );
                 }
             }
-            Item::Text(text) => assistant.push(json!({"type": "text", "text": text})),
-            Item::Continuation(data)
+            ModelItem::Text(text) => assistant.push(json!({"type": "text", "text": text})),
+            ModelItem::Continuation(data)
                 if data.protocol == CONTINUATION_PROTOCOL && data.model == model =>
             {
                 assistant.push(data.data.clone())
             }
-            Item::Thought { .. } | Item::Continuation(_) => {}
-            Item::ToolCall(call) => {
+            ModelItem::Thought { .. } | ModelItem::Continuation(_) => {}
+            ModelItem::ToolCall(call) => {
                 assistant.push(json!({
                     "type": "tool_use", "id": call.id.as_str(),
                     "name": call.name, "input": call.arguments,
@@ -393,7 +396,7 @@ impl AnthropicDecoder {
 mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
-    use ash_core::{Content, Item, ToolCallId};
+    use ash_core::{Content, ModelItem, ToolCallId};
 
     #[test]
     fn preserves_signed_and_redacted_thinking_from_streamed_blocks() {
@@ -682,23 +685,23 @@ mod tests {
         let thinking = json!({"type": "thinking", "thinking": "private reasoning", "signature": "opaque-signature"});
         let redacted = json!({"type": "redacted_thinking", "data": "opaque-data"});
         let request = test_support::request(vec![
-            Item::Thought {
+            ModelItem::Thought {
                 text: "private reasoning".into(),
                 elapsed_seconds: 2,
             },
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: thinking.clone(),
             }),
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: redacted.clone(),
             }),
-            Item::Text("visible answer".into()),
+            ModelItem::Text("visible answer".into()),
         ]);
         let body = build_request(request.view());
         let content = &body["messages"][1]["content"];

@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Content, Item, ModelRequestRef};
+use crate::{Content, ModelItem, ModelRequestRef};
 
 /// Version 3 includes Anthropic structured-output schemas in protocol input estimates.
 pub const REQUEST_ESTIMATE_VERSION: u32 = 3;
@@ -167,21 +167,21 @@ pub fn estimate_request_tokens(request: ModelRequestRef<'_>) -> usize {
         .chain(request.context.current())
         .map(|(input, items)| {
             let has_reasoning = items.iter().any(
-                |item| matches!(item.as_ref(), Item::Continuation(data) if data.model == model),
+                |item| matches!(item.as_ref(), ModelItem::Continuation(data) if data.model == model),
             );
             items
                 .iter()
                 .map(|item| match item.as_ref() {
-                    Item::Input(input) => content_tokens(&input.content, model).saturating_add(8),
-                    Item::Context(update) => {
+                    ModelItem::Input(input) => content_tokens(&input.content, model).saturating_add(8),
+                    ModelItem::Context(update) => {
                         content_tokens(&update.model_input().content, model).saturating_add(8)
                     }
-                    Item::Text(text) => text.len().div_ceil(4).saturating_add(4),
-                    Item::Thought { text, .. } if !has_reasoning => text.len().div_ceil(4),
-                    Item::Continuation(data) if data.model == model => {
+                    ModelItem::Text(text) => text.len().div_ceil(4).saturating_add(4),
+                    ModelItem::Thought { text, .. } if !has_reasoning => text.len().div_ceil(4),
+                    ModelItem::Continuation(data) if data.model == model => {
                         data.data.to_string().len().div_ceil(4)
                     }
-                    Item::ToolCall(call) => {
+                    ModelItem::ToolCall(call) => {
                         let output = match &call.result {
                             Ok(output) => content_tokens(&output.model_input().content, model),
                             Err(error) => error.len().div_ceil(4),
@@ -352,7 +352,7 @@ mod tests {
             tools_hash: None,
             data: json!({"type": "image", "source": {"data": "x".repeat(8192)}}),
         };
-        let request = |items: Vec<Item>| ModelRequest {
+        let request = |items: Vec<ModelItem>| ModelRequest {
             model: ModelId::new("unknown"),
             session_id: None,
             system: None,
@@ -362,7 +362,7 @@ mod tests {
             max_tokens: None,
         };
         let opaque_tokens = continuation.data.to_string().len().div_ceil(4);
-        let compatible = Item::Continuation(continuation.clone());
+        let compatible = ModelItem::Continuation(continuation.clone());
         assert_eq!(
             estimate_request_tokens(request(vec![compatible.clone()]).view()),
             8 + opaque_tokens
@@ -371,7 +371,7 @@ mod tests {
             estimate_request_tokens(
                 request(vec![
                     compatible,
-                    Item::Thought {
+                    ModelItem::Thought {
                         text: "x".repeat(8192),
                         elapsed_seconds: 1
                     }
@@ -380,7 +380,7 @@ mod tests {
             ),
             8 + opaque_tokens
         );
-        let incompatible = Item::Continuation(crate::Continuation {
+        let incompatible = ModelItem::Continuation(crate::Continuation {
             model: "other".into(),
             ..continuation
         });
@@ -388,7 +388,7 @@ mod tests {
             estimate_request_tokens(
                 request(vec![
                     incompatible,
-                    Item::Thought {
+                    ModelItem::Thought {
                         text: "abcd".into(),
                         elapsed_seconds: 1
                     }

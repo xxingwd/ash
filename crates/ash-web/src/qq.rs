@@ -1,40 +1,43 @@
-//! Native QQ official bot gateway ingress and passive outbound delivery.
+//! Native QQ official bot gateway ingress and passive replies for private chats.
 //!
 //! Ingress uses the official WebSocket gateway rather than a signed Webhook:
 //! the access token comes from the official token endpoint, `/gateway` returns
 //! the single platform WebSocket URL, and the connection identifies with
-//! `GROUP_AND_C2C_EVENT`. The gateway sequence is advanced only after an
-//! inbound request is durable in the App, so a live reconnect can resume from
-//! the last handled event. The platform does not promise durable event
-//! history, so the sequence intentionally stays in memory and a process
-//! restart starts a fresh session instead of pretending it can replay.
+//! the shared `GROUP_AND_C2C_EVENT` intent. Only C2C text reaches the App.
+//! The gateway sequence advances after accepted events are persisted or
+//! unwanted events are skipped. A live reconnect resumes from the last handled
+//! event. The platform does not promise durable event history, so a process
+//! restart starts a fresh gateway session.
 //!
 //! Outbound delivery claims one durable attempt per explicit retry. The inbound
 //! message id and stored per-request reply sequence preserve the passive reply
 //! identity; ambiguous outcomes stay Unknown, and manually retrying them can
 //! still duplicate delivery outside the platform's deduplication guarantees.
+use crate::channels::Ingress;
 use ash_app::{
     App, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelTransport, DeliveryOutcome,
 };
 use ash_core::{AppError, AshError, Input};
 use chrono::{DateTime, Utc};
 use futures::{stream::SplitSink, stream::SplitStream, SinkExt, StreamExt};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{header::HeaderValue, Client, StatusCode, Url};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::watch};
+use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
+use tracing::instrument::WithSubscriber;
 
 /// Current official token endpoint used by the official SDKs.
 const TOKEN_URL: &str = "https://api.bot.qq.com/app/getAppAccessToken";
 /// Current official OpenAPI base; the gateway endpoint is `/gateway`.
 const API_BASE: &str = "https://api.bot.qq.com";
-/// `GROUP_AND_C2C_EVENT`: `GROUP_AT_MESSAGE_CREATE` and `C2C_MESSAGE_CREATE`.
+/// Tencent shares this intent between group mentions and private C2C messages.
 const INTENTS: u64 = 1 << 25;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 const TOKEN_DEFAULT_TTL: Duration = Duration::from_secs(7200);
@@ -46,8 +49,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_FLOOR: Duration = Duration::from_secs(1);
 const HEARTBEAT_CEIL: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const GROUP_PASSIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const C2C_PASSIVE_WINDOW: Duration = Duration::from_secs(60 * 60);
+const C2C_REPLY_LIMIT: u32 = 4;
+const C2C_PREFIX: &str = "c2c:";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Writer = SplitSink<Socket, Message>;
@@ -115,7 +119,7 @@ impl Qq {
             .json(&json!({ "appId": app_id, "clientSecret": app_secret }))
             .send()
             .await
-            .map_err(|error| QqError::Token(format!("无法连接令牌服务：{error}")))?;
+            .map_err(|_| QqError::Token("无法连接令牌服务".into()))?;
         let status = response.status();
         if !status.is_success() {
             return Err(QqError::Token(format!("令牌服务返回 HTTP {status}")));
@@ -145,14 +149,16 @@ impl Qq {
 
     async fn gateway(&self, token: &str) -> Result<Url, QqError> {
         let url = endpoint(&self.api, &["gateway"])?;
+        let authorization =
+            authorization(token).map_err(|_| QqError::Gateway("访问令牌格式无效".into()))?;
         let response = self
             .client
             .get(url)
             .timeout(REQUEST_TIMEOUT)
-            .header("Authorization", format!("QQBot {token}"))
+            .header("Authorization", authorization)
             .send()
             .await
-            .map_err(|error| QqError::Gateway(format!("无法连接网关服务：{error}")))?;
+            .map_err(|_| QqError::Gateway("无法连接网关服务".into()))?;
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(QqError::Auth);
@@ -178,45 +184,41 @@ impl Qq {
         &self,
         delivery: &ChannelDelivery,
         channel: &ChannelConfiguration,
+        credential: &SecretString,
     ) -> DeliveryOutcome {
-        let ChannelTransport::Qq {
-            app_id,
-            app_secret_env,
-        } = &channel.transport
-        else {
+        let ChannelTransport::Qq { app_id } = &channel.transport else {
             return failed("渠道不是 QQ 渠道");
         };
-        let Ok(peer) = Peer::parse(&delivery.conversation) else {
+        let Some(user) = private_recipient(&delivery.conversation) else {
             return failed("QQ 回复目标会话无效");
         };
-        if let Some(error) = expired(delivery.reply_context.as_deref(), peer.kind(), Utc::now()) {
+        if let Some(error) = expired(delivery.reply_context.as_deref(), Utc::now()) {
             return failed(error);
         }
-        let limit = peer.reply_limit();
-        if delivery.sequence == 0 || delivery.sequence > limit {
+        if !(1..=C2C_REPLY_LIMIT).contains(&delivery.sequence) {
             return failed(format!(
-                "QQ 回复序号 {} 超出该会话允许的 1..={limit}",
+                "QQ 回复序号 {} 超出私聊允许的 1..={C2C_REPLY_LIMIT}",
                 delivery.sequence
             ));
         }
-        let Ok(app_secret) = std::env::var(app_secret_env) else {
-            return failed("QQ 应用密钥环境变量未设置");
-        };
-        let token = match self.token(app_id, &app_secret).await {
+        let token = match self.token(app_id, credential.expose_secret()).await {
             Ok(token) => token.value,
             // No send was attempted, so a token failure is a definite failure,
             // not an ambiguous delivery.
             Err(error) => return failed(error.to_string()),
         };
-        let url = match message_url(&self.api, peer) {
+        let url = match message_url(&self.api, user) {
             Ok(url) => url,
             Err(error) => return failed(error.to_string()),
+        };
+        let Ok(authorization) = authorization(&token) else {
+            return failed("QQ 访问令牌格式无效");
         };
         let response = self
             .client
             .post(url)
             .timeout(REQUEST_TIMEOUT)
-            .header("Authorization", format!("QQBot {token}"))
+            .header("Authorization", authorization)
             .json(&json!({
                 "content": delivery.text,
                 "msg_type": 0,
@@ -238,20 +240,20 @@ impl Qq {
             return classify_send(status, payload.as_ref());
         }
         match payload {
-            Some(payload) if payload.code.is_some_and(|code| code != 0) => failed(api_error(
-                "QQ 拒绝回复",
-                payload.code,
-                payload
-                    .message
-                    .as_deref()
-                    .or(payload.msg.as_deref())
-                    .unwrap_or(""),
-            )),
+            Some(SendResponse {
+                code: Some(code), ..
+            }) if code != 0 => failed(reply_error(code)),
             Some(SendResponse { id: Some(id), .. }) if !id.is_empty() => DeliveryOutcome::sent(id),
             Some(_) => unknown("QQ 未返回消息标识，发送结果未知"),
             None => unknown("QQ 回复响应无法识别，发送结果未知"),
         }
     }
+}
+
+fn authorization(token: &str) -> Result<HeaderValue, reqwest::header::InvalidHeaderValue> {
+    let mut authorization = HeaderValue::from_str(&format!("QQBot {token}"))?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
 }
 
 struct Token {
@@ -285,10 +287,6 @@ struct SendResponse {
     id: Option<String>,
     #[serde(default)]
     code: Option<i64>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    msg: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -297,54 +295,10 @@ struct ReplyContext {
     created_at: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Group,
-    C2c,
-}
-
-impl Kind {
-    fn passive_window(self) -> Duration {
-        match self {
-            Self::Group => GROUP_PASSIVE_WINDOW,
-            Self::C2c => C2C_PASSIVE_WINDOW,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Peer<'a> {
-    Group(&'a str),
-    C2c(&'a str),
-}
-
-impl<'a> Peer<'a> {
-    /// Routing is exact: `group:<group_openid>` or `c2c:<user_openid>`.
-    fn parse(conversation: &'a str) -> Result<Self, ()> {
-        if let Some(id) = conversation.strip_prefix("group:") {
-            return (!id.is_empty()).then_some(Self::Group(id)).ok_or(());
-        }
-        if let Some(id) = conversation.strip_prefix("c2c:") {
-            return (!id.is_empty()).then_some(Self::C2c(id)).ok_or(());
-        }
-        Err(())
-    }
-
-    fn kind(self) -> Kind {
-        match self {
-            Self::Group(_) => Kind::Group,
-            Self::C2c(_) => Kind::C2c,
-        }
-    }
-
-    /// The platform allows at most five passive replies per group message and
-    /// four per C2C message. `msg_seq` is the index within that quota.
-    fn reply_limit(self) -> u32 {
-        match self {
-            Self::Group(_) => 5,
-            Self::C2c(_) => 4,
-        }
-    }
+fn private_recipient(conversation: &str) -> Option<&str> {
+    conversation
+        .strip_prefix(C2C_PREFIX)
+        .filter(|id| !id.is_empty())
 }
 
 fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, QqError> {
@@ -355,25 +309,8 @@ fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, QqError> {
     Ok(url)
 }
 
-fn message_url(base: &Url, peer: Peer<'_>) -> Result<Url, QqError> {
-    let mut url = endpoint(base, &["v2"])?;
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| QqError::Protocol("QQ API 地址不能作为基础地址".into()))?;
-        match peer {
-            Peer::Group(id) => {
-                segments.push("groups");
-                segments.push(id);
-            }
-            Peer::C2c(id) => {
-                segments.push("users");
-                segments.push(id);
-            }
-        }
-        segments.push("messages");
-    }
-    Ok(url)
+fn message_url(base: &Url, user: &str) -> Result<Url, QqError> {
+    endpoint(base, &["v2", "users", user, "messages"])
 }
 
 /// The platform returns the gateway URL; production trusts only WSS on an
@@ -393,9 +330,7 @@ fn validate_gateway(url: &Url) -> Result<(), QqError> {
         .host_str()
         .ok_or_else(|| QqError::Gateway("网关地址缺少主机".into()))?;
     if host != "qq.com" && !host.ends_with(".qq.com") {
-        return Err(QqError::Gateway(format!(
-            "网关地址主机 {host} 不是官方 QQ 域名"
-        )));
+        return Err(QqError::Gateway("网关地址不是官方 QQ 域名".into()));
     }
     Ok(())
 }
@@ -423,13 +358,8 @@ fn seconds(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
 }
 
-fn api_error(prefix: &str, code: Option<i64>, message: &str) -> String {
-    match (code, message.trim().is_empty()) {
-        (Some(code), false) => format!("{prefix}（{code}: {message}）"),
-        (Some(code), true) => format!("{prefix}（{code}）"),
-        (None, false) => format!("{prefix}（{message}）"),
-        (None, true) => prefix.to_owned(),
-    }
+fn reply_error(code: i64) -> String {
+    format!("QQ 拒绝回复（{code}）")
 }
 
 fn failed(error: impl Into<String>) -> DeliveryOutcome {
@@ -441,17 +371,7 @@ fn unknown(error: impl Into<String>) -> DeliveryOutcome {
 }
 
 fn classify_send(status: StatusCode, payload: Option<&SendResponse>) -> DeliveryOutcome {
-    let detail = payload.map(|payload| {
-        api_error(
-            "QQ 拒绝回复",
-            payload.code,
-            payload
-                .message
-                .as_deref()
-                .or(payload.msg.as_deref())
-                .unwrap_or(""),
-        )
-    });
+    let detail = payload.and_then(|payload| payload.code).map(reply_error);
     // A known rejection is not retried automatically. 5xx and timeouts may have
     // been accepted before the connection failed, so they stay Unknown.
     if status.as_u16() == 408 {
@@ -463,7 +383,7 @@ fn classify_send(status: StatusCode, payload: Option<&SendResponse>) -> Delivery
     unknown(detail.unwrap_or_else(|| format!("QQ 回复服务异常（HTTP {status}），发送结果未知")))
 }
 
-fn expired(context: Option<&str>, kind: Kind, now: DateTime<Utc>) -> Option<String> {
+fn expired(context: Option<&str>, now: DateTime<Utc>) -> Option<String> {
     let context = context?;
     let created_at = serde_json::from_str::<ReplyContext>(context)
         .ok()?
@@ -472,7 +392,7 @@ fn expired(context: Option<&str>, kind: Kind, now: DateTime<Utc>) -> Option<Stri
         .ok()?
         .with_timezone(&Utc);
     let age = now.signed_duration_since(created_at);
-    let limit = kind.passive_window();
+    let limit = C2C_PASSIVE_WINDOW;
     (age.num_seconds() > limit.as_secs() as i64).then(|| {
         format!(
             "QQ 被动回复窗口已过期（{} 秒 > {} 秒）",
@@ -482,15 +402,13 @@ fn expired(context: Option<&str>, kind: Kind, now: DateTime<Utc>) -> Option<Stri
     })
 }
 
-/// Start one official QQ gateway worker for all enabled routes of an account.
-///
-/// Storage enforces identical credentials for this account's bindings. Route
-/// updates preserve the live connection and its last durable session sequence;
-/// only a transport change or removing every route makes the host stop it.
+/// Start one official QQ gateway worker for a persisted account. Changes to
+/// admission policy preserve the live connection and its handled sequence.
 pub(crate) async fn receive(
     app: Arc<App>,
-    routes: watch::Receiver<Vec<ChannelConfiguration>>,
+    ingress: Ingress,
     stop: CancellationToken,
+    credential: SecretString,
 ) {
     let qq = crate::channels::production_client()
         .map_err(|_| QqError::Protocol("无法创建 HTTP 客户端".into()))
@@ -503,7 +421,7 @@ pub(crate) async fn receive(
             return;
         }
     };
-    run_worker(app, routes, stop, qq).await;
+    run_worker(app, ingress, stop, qq, credential).await;
 }
 
 /// Send one claimed delivery to QQ. 5xx and ambiguous network failures remain
@@ -513,32 +431,25 @@ pub(crate) async fn deliver(
     client: &Client,
     delivery: &ChannelDelivery,
     channel: &ChannelConfiguration,
+    credential: &SecretString,
 ) -> DeliveryOutcome {
     let qq = match Qq::production(client.clone()) {
         Ok(qq) => qq,
         Err(error) => return failed(error.to_string()),
     };
-    qq.deliver(delivery, channel).await
+    qq.deliver(delivery, channel, credential).await
 }
 
 async fn run_worker(
     app: Arc<App>,
-    routes: watch::Receiver<Vec<ChannelConfiguration>>,
+    ingress: Ingress,
     stop: CancellationToken,
     qq: Qq,
+    credential: SecretString,
 ) {
-    let Some(channel) = routes.borrow().first().cloned() else {
+    let ChannelTransport::Qq { app_id } = ingress.transport() else {
         return;
     };
-    let ChannelTransport::Qq {
-        app_id,
-        app_secret_env,
-    } = &channel.transport
-    else {
-        return;
-    };
-    let app_id = app_id.clone();
-    let app_secret_env = app_secret_env.clone();
     let mut token: Option<Token> = None;
     let mut session: Option<Session> = None;
     let mut backoff = Backoff::new();
@@ -546,25 +457,15 @@ async fn run_worker(
         if stop.is_cancelled() {
             return;
         }
-        let app_secret = match std::env::var(&app_secret_env) {
-            Ok(secret) if !secret.is_empty() => secret,
-            _ => {
-                tracing::warn!(channel = %channel.id, variable = %app_secret_env, "QQ 应用密钥环境变量未设置");
-                if !backoff.wait(&stop).await {
-                    return;
-                }
-                continue;
-            }
-        };
         if token.as_ref().is_none_or(Token::expired) {
             let token_result = tokio::select! {
                 _ = stop.cancelled() => return,
-                result = qq.token(&app_id, &app_secret) => result,
+                result = qq.token(app_id, credential.expose_secret()) => result,
             };
             match token_result {
                 Ok(value) => token = Some(value),
                 Err(error) => {
-                    tracing::warn!(channel = %channel.id, %error, "无法获取 QQ 访问令牌");
+                    tracing::warn!(%app_id, %error, "无法获取 QQ 访问令牌");
                     if !backoff.wait(&stop).await {
                         return;
                     }
@@ -582,7 +483,7 @@ async fn run_worker(
         let gateway = match gateway_result {
             Ok(url) => url,
             Err(QqError::Auth) => {
-                tracing::warn!(channel = %channel.id, "QQ 网关拒绝访问令牌，重新获取");
+                tracing::warn!(%app_id, "QQ 网关拒绝访问令牌，重新获取");
                 token = None;
                 if !backoff.wait(&stop).await {
                     return;
@@ -590,7 +491,7 @@ async fn run_worker(
                 continue;
             }
             Err(error) => {
-                tracing::warn!(channel = %channel.id, %error, "无法获取 QQ 网关地址");
+                tracing::warn!(%app_id, %error, "无法获取 QQ 网关地址");
                 if !backoff.wait(&stop).await {
                     return;
                 }
@@ -599,7 +500,7 @@ async fn run_worker(
         };
         match connect(
             &app,
-            &routes,
+            &ingress,
             &gateway,
             &access_token,
             &mut session,
@@ -662,7 +563,7 @@ impl Backoff {
 
 async fn connect(
     app: &App,
-    routes: &watch::Receiver<Vec<ChannelConfiguration>>,
+    ingress: &Ingress,
     gateway: &Url,
     token: &str,
     session: &mut Option<Session>,
@@ -671,10 +572,13 @@ async fn connect(
 ) -> End {
     let socket = tokio::select! {
         _ = stop.cancelled() => return End::Stopped,
-        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(gateway.as_str())) => match result {
+        result = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async(gateway.as_str()).with_subscriber(tracing::Dispatch::none()),
+        ) => match result {
             Ok(Ok((socket, _))) => socket,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "无法连接 QQ 网关");
+            Ok(Err(_)) => {
+                tracing::warn!("无法连接 QQ 网关");
                 return End::Reconnect;
             }
             Err(_) => {
@@ -683,14 +587,14 @@ async fn connect(
             }
         },
     };
-    let Some(channel) = routes.borrow().first().cloned() else {
+    let ChannelTransport::Qq { app_id } = ingress.transport() else {
         return End::Stopped;
     };
     let (mut sink, mut stream) = socket.split();
     let mut context = StreamContext {
         app,
-        channel: &channel.id,
-        routes,
+        app_id,
+        ingress,
         token,
         session,
         backoff,
@@ -703,8 +607,8 @@ async fn connect(
 
 struct StreamContext<'a> {
     app: &'a App,
-    channel: &'a str,
-    routes: &'a watch::Receiver<Vec<ChannelConfiguration>>,
+    app_id: &'a str,
+    ingress: &'a Ingress,
     token: &'a str,
     session: &'a mut Option<Session>,
     backoff: &'a mut Backoff,
@@ -726,20 +630,20 @@ async fn stream_loop(
     let hello = tokio::select! {
         _ = context.stop.cancelled() => return End::Stopped,
         _ = tokio::time::sleep(HELLO_TIMEOUT) => {
-            tracing::warn!(channel = context.channel, "QQ 网关 Hello 超时");
+            tracing::warn!(app_id = context.app_id, "QQ 网关 Hello 超时");
             return End::Reconnect;
         }
         message = stream.next() => match message {
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<Payload>(text.as_str()) {
                 Ok(payload) => payload,
                 Err(error) => {
-                    tracing::warn!(channel = context.channel, %error, "QQ 网关首帧无法解析");
+                    tracing::warn!(app_id = context.app_id, %error, "QQ 网关首帧无法解析");
                     return End::Reconnect;
                 }
             },
             Some(Ok(Message::Close(_))) | None => return End::Reconnect,
             Some(Err(error)) => {
-                tracing::warn!(channel = context.channel, %error, "QQ 网关首帧读取失败");
+                tracing::warn!(app_id = context.app_id, %error, "QQ 网关首帧读取失败");
                 return End::Reconnect;
             }
             _ => return End::Reconnect,
@@ -747,14 +651,14 @@ async fn stream_loop(
     };
     if hello.op != 10 {
         tracing::warn!(
-            channel = context.channel,
+            app_id = context.app_id,
             op = hello.op,
             "QQ 网关首帧不是 Hello"
         );
         return End::Reconnect;
     }
     let Some(interval) = heartbeat_interval(&hello.d) else {
-        tracing::warn!(channel = context.channel, "QQ Hello 缺少有效心跳周期");
+        tracing::warn!(app_id = context.app_id, "QQ Hello 缺少有效心跳周期");
         return End::Reconnect;
     };
     let mut phase = if context.session.is_some() {
@@ -796,7 +700,7 @@ async fn stream_loop(
         tokio::select! {
             _ = context.stop.cancelled() => break End::Stopped,
             _ = tokio::time::sleep_until(deadline), if phase != Phase::Ready => {
-                tracing::warn!(channel = context.channel, "QQ 网关鉴权超时");
+                tracing::warn!(app_id = context.app_id, "QQ 网关鉴权超时");
                 break End::Reconnect;
             }
             _ = tick.tick() => {
@@ -804,7 +708,7 @@ async fn stream_loop(
                     continue;
                 }
                 if awaiting_ack {
-                    tracing::warn!(channel = context.channel, "QQ 网关心跳未收到 ACK");
+                    tracing::warn!(app_id = context.app_id, "QQ 网关心跳未收到 ACK");
                     break End::Reconnect;
                 }
                 let seq = context.session
@@ -821,7 +725,7 @@ async fn stream_loop(
                 let message = match message {
                     Some(Ok(message)) => message,
                     Some(Err(error)) => {
-                        tracing::warn!(channel = context.channel, %error, "QQ 网关读取失败");
+                        tracing::warn!(app_id = context.app_id, %error, "QQ 网关读取失败");
                         break End::Reconnect;
                     }
                     None => break End::Reconnect,
@@ -831,7 +735,7 @@ async fn stream_loop(
                         let payload: Payload = match serde_json::from_str(text.as_str()) {
                             Ok(payload) => payload,
                             Err(error) => {
-                                tracing::warn!(channel = context.channel, %error, "QQ 网关消息无法解析");
+                                tracing::warn!(app_id = context.app_id, %error, "QQ 网关消息无法解析");
                                 continue;
                             }
                         };
@@ -851,21 +755,21 @@ async fn stream_loop(
                                             .and_then(Value::as_str)
                                             .filter(|id| !id.is_empty())
                                         else {
-                                            tracing::warn!(channel = context.channel, "QQ READY 缺少 session_id");
+                                            tracing::warn!(app_id = context.app_id, "QQ READY 缺少 session_id");
                                             break End::Reconnect;
                                         };
                                         *context.session = Some(Session { id: id.to_owned(), seq: payload.s });
                                         phase = Phase::Ready;
                                         awaiting_ack = false;
                                         context.backoff.reset();
-                                        tracing::info!(channel = context.channel, "QQ 机器人网关已就绪");
+                                        tracing::info!(app_id = context.app_id, "QQ 机器人网关已就绪");
                                     }
                                     "RESUMED" => {
                                         if phase != Phase::Resuming {
                                             break End::InvalidSession;
                                         }
                                         let Some(current) = context.session.as_mut() else {
-                                            tracing::warn!(channel = context.channel, "QQ RESUMED 没有可恢复的会话");
+                                            tracing::warn!(app_id = context.app_id, "QQ RESUMED 没有可恢复的会话");
                                             break End::Reconnect;
                                         };
                                         if let Some(seq) = payload.s {
@@ -874,33 +778,34 @@ async fn stream_loop(
                                         phase = Phase::Ready;
                                         awaiting_ack = false;
                                         context.backoff.reset();
-                                        tracing::info!(channel = context.channel, "QQ 机器人网关已恢复");
+                                        tracing::info!(app_id = context.app_id, "QQ 机器人网关已恢复");
                                     }
-                                    "GROUP_AT_MESSAGE_CREATE" | "C2C_MESSAGE_CREATE" => {
+                                    "C2C_MESSAGE_CREATE" => {
                                         if phase == Phase::Identifying {
-                                            tracing::debug!(channel = context.channel, event, "QQ 事件早于 READY，跳过");
+                                            tracing::debug!(app_id = context.app_id, event, "QQ 事件早于 READY，跳过");
                                             continue;
                                         }
-                                        let Some(input) = message_input(event, &payload.d) else {
-                                            tracing::debug!(channel = context.channel, event, "QQ 消息不含可接收的文本");
+                                        let Some(input) = message_input(&payload.d) else {
+                                            let message_type = payload.d.get("message_type").and_then(Value::as_u64);
+                                            let has_user_openid = payload.d.pointer("/author/user_openid").and_then(Value::as_str).is_some_and(|id| !id.is_empty());
+                                            tracing::debug!(
+                                                app_id = context.app_id,
+                                                ?message_type,
+                                                has_user_openid,
+                                                "QQ 私聊事件跳过：缺少必要字段或不是支持的文本"
+                                            );
                                             advance(context.session, payload.s);
                                             continue;
                                         };
-                                        let channel = context.routes.borrow().iter().find(|channel| {
-                                            channel.conversation == input.conversation
-                                        }).cloned();
-                                        let Some(channel) = channel else {
-                                            tracing::debug!(conversation = %input.conversation, "QQ 会话没有绑定，跳过");
-                                            advance(context.session, payload.s);
-                                            continue;
-                                        };
-                                        match context.app.receive_channel(channel.id.clone(), input).await {
-                                            Ok(_) => {}
+                                        let display_name = payload.d.pointer("/author/username").and_then(Value::as_str);
+                                        match context.ingress.receive(context.app, input, display_name).await {
+                                            Ok(Some(receipt)) => tracing::debug!(app_id = context.app_id, fresh = receipt.fresh, "QQ 私聊消息已入库"),
+                                            Ok(None) => tracing::debug!(app_id = context.app_id, "QQ 私聊消息未通过当前渠道授权"),
                                             Err(error) if rejected(&error) => {
-                                                tracing::warn!(channel = %channel.id, %error, "QQ 入站消息被拒绝，跳过");
+                                                tracing::debug!(app_id = context.app_id, %error, "跳过无法接收的 QQ 入站消息");
                                             }
                                             Err(error) => {
-                                                tracing::warn!(channel = %channel.id, %error, "QQ 入站消息暂未持久化，保留序号并重连");
+                                                tracing::warn!(app_id = context.app_id, %error, "QQ 入站消息暂未持久化，保留序号并重连");
                                                 break End::Reconnect;
                                             }
                                         }
@@ -921,16 +826,16 @@ async fn stream_loop(
                                 }
                             }
                             7 => {
-                                tracing::info!(channel = context.channel, "QQ 网关要求重连");
+                                tracing::info!(app_id = context.app_id, "QQ 网关要求重连");
                                 break End::Reconnect;
                             }
                             9 => {
-                                tracing::warn!(channel = context.channel, "QQ 网关会话无效，重新鉴权");
+                                tracing::warn!(app_id = context.app_id, "QQ 网关会话无效，重新鉴权");
                                 break End::InvalidSession;
                             }
                             10 => {}
                             11 => awaiting_ack = false,
-                            op => tracing::debug!(channel = context.channel, op, "忽略 QQ 网关 opcode"),
+                            op => tracing::debug!(app_id = context.app_id, op, "忽略 QQ 网关 opcode"),
                         }
                     }
                     Message::Close(frame) => {
@@ -946,7 +851,7 @@ async fn stream_loop(
             }
         }
     };
-    tracing::debug!(channel = context.channel, "QQ 网关连接结束");
+    tracing::debug!(app_id = context.app_id, "QQ 网关连接结束");
     end
 }
 
@@ -971,7 +876,9 @@ async fn send_json(sink: &mut Writer, payload: Value, stop: &CancellationToken) 
         _ = stop.cancelled() => Err(()),
         result = tokio::time::timeout(
             WRITE_TIMEOUT,
-            sink.send(Message::Text(payload.to_string().into())),
+            // Tungstenite can trace frame payloads, including Identify/Resume tokens.
+            sink.send(Message::Text(payload.to_string().into()))
+                .with_subscriber(tracing::Dispatch::none()),
         ) => result.map_err(|_| ())?.map_err(|_| ()),
     }
 }
@@ -1000,17 +907,23 @@ fn rejected(error: &AshError) -> bool {
     )
 }
 
-/// Translate one official group/C2C create event into a trusted input.
-///
-/// Routing and sender identity come only from the platform payload: group
-/// messages use `member_openid`, C2C messages use `user_openid`. The configured
-/// conversation and exact sender allowlist are enforced when the App persists
-/// the request, not here.
-fn message_input(event: &str, data: &Value) -> Option<ChannelInput> {
+/// Translate C2C text, using its platform `user_openid` as both route and sender.
+fn message_input(data: &Value) -> Option<ChannelInput> {
     if data.pointer("/author/bot").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    if !is_text_message(data) {
+    // Tencent's C2C text event can omit `message_type`, and attachments are
+    // independent of its value. Only accept a plain text body.
+    if data
+        .get("message_type")
+        .is_some_and(|value| value.as_u64() != Some(0))
+        || ["attachments", "msg_elements"].iter().any(|key| {
+            data.get(*key).is_some_and(|value| {
+                !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+            })
+        })
+        || data.get("ark_data").is_some_and(|value| !value.is_null())
+    {
         return None;
     }
     let content = data.get("content")?.as_str()?.trim();
@@ -1026,27 +939,10 @@ fn message_input(event: &str, data: &Value) -> Option<ChannelInput> {
         .get("timestamp")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (conversation, sender) = match event {
-        "GROUP_AT_MESSAGE_CREATE" => {
-            let group = data
-                .get("group_openid")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())?;
-            let sender = data
-                .pointer("/author/member_openid")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())?;
-            (format!("group:{group}"), sender.to_owned())
-        }
-        "C2C_MESSAGE_CREATE" => {
-            let sender = data
-                .pointer("/author/user_openid")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())?;
-            (format!("c2c:{sender}"), sender.to_owned())
-        }
-        _ => return None,
-    };
+    let sender = data
+        .pointer("/author/user_openid")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
     let reply_context = Some(
         serde_json::to_string(&ReplyContext {
             created_at: Some(timestamp.to_owned()),
@@ -1055,38 +951,16 @@ fn message_input(event: &str, data: &Value) -> Option<ChannelInput> {
     );
     Some(ChannelInput {
         external_id,
-        conversation,
-        sender,
+        conversation: format!("{C2C_PREFIX}{sender}"),
+        sender: sender.to_owned(),
         reply_context,
         input: Input::user(content),
     })
 }
 
-/// Current official examples carry `message_type: 0` for text. Older gateway
-/// payloads may omit it; only treat that as text when no attachment, ARK or
-/// referenced-message element could hide non-text content behind `content`.
-fn is_text_message(data: &Value) -> bool {
-    match data.get("message_type") {
-        Some(value) => seconds(value) == Some(0),
-        None => {
-            let no_attachments = data
-                .get("attachments")
-                .and_then(Value::as_array)
-                .is_none_or(|attachments| attachments.is_empty());
-            let no_ark = data.get("ark_data").is_none_or(Value::is_null);
-            let no_elements = data
-                .get("msg_elements")
-                .and_then(Value::as_array)
-                .is_none_or(|elements| elements.is_empty());
-            no_attachments && no_ark && no_elements
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_agent::Profile;
     use ash_app::{BotConfiguration, CreateBot, DeliveryState};
     use ash_core::{
         ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId, StopReason,
@@ -1107,30 +981,17 @@ mod tests {
     };
     use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
 
-    fn group_event(id: &str) -> Value {
-        json!({
-            "id": id,
-            "author": {
-                "id": "member-1",
-                "member_openid": "member-1",
-                "member_role": "member",
-                "username": "小明",
-                "bot": false
-            },
-            "content": " /今日天气 ",
-            "group_openid": "g1",
-            "message_type": 0,
-            "timestamp": "2026-07-21T10:00:00+08:00"
-        })
+    fn c2c_event(id: &str) -> Value {
+        c2c_event_from(id, "user-1")
     }
 
-    fn c2c_event(id: &str) -> Value {
+    fn c2c_event_from(id: &str, sender: &str) -> Value {
         json!({
             "id": id,
             "author": {
-                "id": "user-1",
-                "user_openid": "user-1",
-                "username": "Alice",
+                "id": sender,
+                "user_openid": sender,
+                "username": if sender == "user-1" { "  Alice  " } else { "" },
                 "bot": false
             },
             "content": "你好",
@@ -1144,22 +1005,8 @@ mod tests {
     }
 
     #[test]
-    fn group_events_use_member_openid_and_group_conversation() {
-        let input = message_input("GROUP_AT_MESSAGE_CREATE", &group_event("m1")).unwrap();
-        assert_eq!(input.external_id, "m1");
-        assert_eq!(input.conversation, "group:g1");
-        assert_eq!(input.sender, "member-1");
-        assert_eq!(input.input.text(), "/今日天气");
-        let context = reply_context(&input);
-        assert_eq!(
-            context,
-            json!({ "created_at": "2026-07-21T10:00:00+08:00" })
-        );
-    }
-
-    #[test]
     fn c2c_events_use_user_openid_for_route_and_sender() {
-        let input = message_input("C2C_MESSAGE_CREATE", &c2c_event("m2")).unwrap();
+        let input = message_input(&c2c_event("m2")).unwrap();
         assert_eq!(input.external_id, "m2");
         assert_eq!(input.conversation, "c2c:user-1");
         assert_eq!(input.sender, "user-1");
@@ -1172,51 +1019,61 @@ mod tests {
 
     #[test]
     fn reply_context_is_derived_from_the_event_so_duplicates_fingerprint_identically() {
-        let event = group_event("m1");
-        let first = message_input("GROUP_AT_MESSAGE_CREATE", &event).unwrap();
-        let second = message_input("GROUP_AT_MESSAGE_CREATE", &event).unwrap();
+        let event = c2c_event("m1");
+        let first = message_input(&event).unwrap();
+        let second = message_input(&event).unwrap();
         assert_eq!(first.reply_context, second.reply_context);
     }
 
     #[test]
     fn only_user_text_events_with_identity_become_input() {
-        let mut bot = group_event("m1");
+        let mut bot = c2c_event("m1");
         bot["author"]["bot"] = json!(true);
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &bot).is_none());
+        assert!(message_input(&bot).is_none());
 
-        let mut media = group_event("m1");
+        let mut media = c2c_event("m1");
         media["message_type"] = json!(3);
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &media).is_none());
+        assert!(message_input(&media).is_none());
 
-        let mut string_type = group_event("m1");
-        string_type["message_type"] = json!("0");
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &string_type).is_some());
-
-        let mut legacy_text = group_event("m1");
-        legacy_text.as_object_mut().unwrap().remove("message_type");
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &legacy_text).is_some());
-
-        let mut legacy_attachment = group_event("m1");
-        legacy_attachment
-            .as_object_mut()
-            .unwrap()
-            .remove("message_type");
-        legacy_attachment["attachments"] = json!([{ "content_type": "image/png" }]);
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &legacy_attachment).is_none());
-
-        let mut empty = group_event("m1");
+        let mut empty = c2c_event("m1");
         empty["content"] = json!("   ");
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &empty).is_none());
+        assert!(message_input(&empty).is_none());
 
-        let mut missing_group = group_event("m1");
-        missing_group
+        let mut missing_openid = c2c_event("m1");
+        missing_openid["author"]
             .as_object_mut()
             .unwrap()
-            .remove("group_openid");
-        assert!(message_input("GROUP_AT_MESSAGE_CREATE", &missing_group).is_none());
+            .remove("user_openid");
+        assert!(message_input(&missing_openid).is_none());
+    }
 
-        assert!(message_input("AT_MESSAGE_CREATE", &group_event("m1")).is_none());
-        assert!(message_input("C2C_MESSAGE_CREATE", &group_event("m1")).is_none());
+    #[test]
+    fn official_c2c_text_without_message_type_is_accepted() {
+        let event = json!({
+            "author": {"user_openid": "user-1"},
+            "content": "你好",
+            "id": "m1",
+            "message_scene": {},
+            "timestamp": "2026-07-21T10:00:00+08:00"
+        });
+        let input = message_input(&event).unwrap();
+        assert_eq!(input.conversation, "c2c:user-1");
+        assert_eq!(input.input.text(), "你好");
+    }
+
+    #[test]
+    fn c2c_text_does_not_accept_attachment_cards_or_quote_payloads() {
+        for (key, value) in [
+            ("attachments", json!([{"content_type": "image/png"}])),
+            ("msg_elements", json!([{"type": 1}])),
+            ("ark_data", json!({"template_id": 23})),
+            ("message_type", json!(103)),
+            ("message_type", json!("0")),
+        ] {
+            let mut event = c2c_event("m1");
+            event[key] = value;
+            assert!(message_input(&event).is_none(), "{key}");
+        }
     }
 
     #[test]
@@ -1256,48 +1113,23 @@ mod tests {
     }
 
     #[test]
-    fn routing_accepts_only_exact_group_and_c2c_conversations() {
-        assert!(matches!(Peer::parse("group:g1"), Ok(Peer::Group("g1"))));
-        assert!(matches!(Peer::parse("c2c:u1"), Ok(Peer::C2c("u1"))));
-        assert!(Peer::parse("g1").is_err());
-        assert!(Peer::parse("group:").is_err());
-        assert!(Peer::parse("c2c:").is_err());
-        assert!(Peer::parse("group:g1/extra").is_ok());
+    fn replies_accept_only_the_existing_c2c_conversation_format() {
+        assert_eq!(private_recipient("c2c:u1"), Some("u1"));
+        for invalid in ["group:g1", "u1", "c2c:"] {
+            assert_eq!(private_recipient(invalid), None);
+        }
     }
 
     #[test]
-    fn passive_windows_match_the_official_group_and_c2c_limits() {
+    fn private_passive_reply_window_is_one_hour() {
         let now = DateTime::parse_from_rfc3339("2026-07-21T10:06:00+00:00")
             .unwrap()
             .with_timezone(&Utc);
-        let context =
-            |timestamp: &str| Some(json!({ "created_at": timestamp, "kind": "group" }).to_string());
-        assert!(expired(
-            context("2026-07-21T10:00:00+00:00").as_deref(),
-            Kind::Group,
-            now
-        )
-        .is_some());
-        assert!(expired(
-            context("2026-07-21T10:02:00+00:00").as_deref(),
-            Kind::Group,
-            now
-        )
-        .is_none());
-        assert!(expired(
-            context("2026-07-21T09:06:00+00:00").as_deref(),
-            Kind::C2c,
-            now
-        )
-        .is_none());
-        assert!(expired(
-            context("2026-07-21T09:00:00+00:00").as_deref(),
-            Kind::C2c,
-            now
-        )
-        .is_some());
-        assert!(expired(Some("not-json"), Kind::Group, now).is_none());
-        assert!(expired(None, Kind::Group, now).is_none());
+        let context = |timestamp: &str| json!({ "created_at": timestamp }).to_string();
+        assert!(expired(Some(&context("2026-07-21T09:06:00+00:00")), now).is_none());
+        assert!(expired(Some(&context("2026-07-21T09:00:00+00:00")), now).is_some());
+        assert!(expired(Some("not-json"), now).is_none());
+        assert!(expired(None, now).is_none());
     }
 
     #[test]
@@ -1328,12 +1160,8 @@ mod tests {
     fn openids_are_percent_encoded_in_message_paths() {
         let api = Url::parse("https://api.sgroup.qq.com").unwrap();
         assert_eq!(
-            message_url(&api, Peer::Group("g/1")).unwrap().as_str(),
-            "https://api.sgroup.qq.com/v2/groups/g%2F1/messages"
-        );
-        assert_eq!(
-            message_url(&api, Peer::C2c("u 1")).unwrap().as_str(),
-            "https://api.sgroup.qq.com/v2/users/u%201/messages"
+            message_url(&api, "u/1 2").unwrap().as_str(),
+            "https://api.sgroup.qq.com/v2/users/u%2F1%202/messages"
         );
     }
 
@@ -1341,12 +1169,10 @@ mod tests {
         ChannelDelivery {
             id: "delivery-1".into(),
             channel_id: "qq".into(),
-            input_id: ash_core::MessageId::new(),
+            input_id: ash_core::ItemId::new(),
             external_id: external_id.into(),
             conversation: conversation.into(),
-            reply_context: Some(
-                json!({ "created_at": Utc::now().to_rfc3339(), "kind": "group" }).to_string(),
-            ),
+            reply_context: Some(json!({ "created_at": Utc::now().to_rfc3339() }).to_string()),
             sequence,
             text: "answer".into(),
             state: DeliveryState::Sending,
@@ -1363,10 +1189,8 @@ mod tests {
             bot_id: SessionId::new(),
             transport: ChannelTransport::Qq {
                 app_id: "app".into(),
-                app_secret_env: "ASH_TEST_QQ_SECRET".into(),
             },
-            conversation: "group:g1".into(),
-            allowed_senders: vec!["member-1".into()],
+            conversation: "c2c:user-1".into(),
             enabled: true,
         }
     }
@@ -1447,52 +1271,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_reply_uses_the_inbound_message_id_and_stored_sequence() {
-        std::env::set_var("ASH_TEST_QQ_SECRET", "secret");
+    async fn c2c_reply_uses_the_inbound_message_id_and_stored_sequence() {
         let (api, server, state) = fake_api(StatusCode::OK, json!({ "id": "sent-1" })).await;
+        let credential = SecretString::from("saved-secret");
         let outcome = qq_at(&api)
-            .deliver(&delivery("group:g1", "m1", 2), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m1", 4),
+                &configuration(),
+                &credential,
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Sent);
         assert_eq!(outcome.receipt(), Some("sent-1"));
         let seen = state.seen.lock().unwrap();
         assert_eq!(seen[0].path, "token");
         assert_eq!(seen[0].body["appId"], "app");
-        assert_eq!(seen[0].body["clientSecret"], "secret");
-        assert_eq!(seen[1].path, "groups/g1");
+        assert_eq!(seen[0].body["clientSecret"], "saved-secret");
+        assert_eq!(seen[1].path, "users/user-1");
         assert_eq!(seen[1].authorization, "QQBot token");
         assert_eq!(seen[1].body["content"], "answer");
         assert_eq!(seen[1].body["msg_type"], 0);
         assert_eq!(seen[1].body["msg_id"], "m1");
-        assert_eq!(seen[1].body["msg_seq"], 2);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn c2c_replies_use_the_user_message_endpoint() {
-        std::env::set_var("ASH_TEST_QQ_SECRET", "secret");
-        let (api, server, state) = fake_api(StatusCode::OK, json!({ "id": "sent-2" })).await;
-        let outcome = qq_at(&api)
-            .deliver(&delivery("c2c:user-1", "m2", 4), &configuration())
-            .await;
-        assert_eq!(outcome.state(), DeliveryState::Sent);
-        let seen = state.seen.lock().unwrap();
-        assert_eq!(seen[1].path, "users/user-1");
         assert_eq!(seen[1].body["msg_seq"], 4);
         server.abort();
     }
 
     #[tokio::test]
-    async fn definite_rejections_and_ambiguous_failures_are_classified_without_resend() {
-        std::env::set_var("ASH_TEST_QQ_SECRET", "secret");
+    async fn queued_legacy_group_replies_fail_without_contacting_qq() {
+        let (api, server, state) = fake_api(StatusCode::OK, json!({ "id": "sent-2" })).await;
+        let outcome = qq_at(&api)
+            .deliver(
+                &delivery("group:g1", "m2", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
+            .await;
+        assert_eq!(outcome.state(), DeliveryState::Failed);
+        assert!(state.seen.lock().unwrap().is_empty());
+        server.abort();
+    }
 
+    #[tokio::test]
+    async fn definite_rejections_and_ambiguous_failures_are_classified_without_resend() {
         let (api, server, _) = fake_api(
             StatusCode::BAD_REQUEST,
             json!({ "code": 40034, "message": "bad request" }),
         )
         .await;
         let outcome = qq_at(&api)
-            .deliver(&delivery("group:g1", "m1", 1), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m1", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         assert!(outcome.error().unwrap().contains("40034"));
@@ -1504,7 +1335,11 @@ mod tests {
         )
         .await;
         let outcome = qq_at(&api)
-            .deliver(&delivery("group:g1", "m1", 1), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m1", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Unknown);
         server.abort();
@@ -1515,7 +1350,11 @@ mod tests {
         )
         .await;
         let outcome = qq_at(&api)
-            .deliver(&delivery("group:g1", "m1", 1), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m1", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         assert!(outcome.error().unwrap().contains("40054"));
@@ -1523,7 +1362,11 @@ mod tests {
 
         let (api, server, _) = fake_api(StatusCode::OK, json!({})).await;
         let outcome = qq_at(&api)
-            .deliver(&delivery("group:g1", "m1", 1), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m1", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Unknown);
         server.abort();
@@ -1535,7 +1378,11 @@ mod tests {
             closed_api().await,
         );
         let outcome = qq
-            .deliver(&delivery("group:g1", "m1", 1), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m1", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Unknown);
         server.abort();
@@ -1543,25 +1390,34 @@ mod tests {
 
     #[tokio::test]
     async fn expired_or_out_of_quota_replies_do_not_reach_the_platform() {
-        std::env::set_var("ASH_TEST_QQ_SECRET", "secret");
         let (api, server, state) = fake_api(StatusCode::OK, json!({ "id": "sent" })).await;
         let qq = qq_at(&api);
 
-        let mut expired = delivery("group:g1", "m1", 1);
+        let mut expired = delivery("c2c:user-1", "m1", 1);
         expired.reply_context =
-            Some(json!({ "created_at": "2020-01-01T00:00:00+00:00", "kind": "group" }).to_string());
-        let outcome = qq.deliver(&expired, &configuration()).await;
+            Some(json!({ "created_at": "2020-01-01T00:00:00+00:00" }).to_string());
+        let outcome = qq
+            .deliver(&expired, &configuration(), &SecretString::from("secret"))
+            .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         assert!(outcome.error().unwrap().contains("过期"));
 
         let outcome = qq
-            .deliver(&delivery("c2c:user-1", "m2", 5), &configuration())
+            .deliver(
+                &delivery("c2c:user-1", "m2", 5),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         assert!(outcome.error().unwrap().contains("1..=4"));
 
         let outcome = qq
-            .deliver(&delivery("chat:unknown", "m3", 1), &configuration())
+            .deliver(
+                &delivery("chat:unknown", "m3", 1),
+                &configuration(),
+                &SecretString::from("secret"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         assert!(state.seen.lock().unwrap().is_empty());
@@ -1579,7 +1435,9 @@ mod tests {
         }
     }
 
-    async fn fixture_app(directory: &std::path::Path) -> (Arc<App>, ChannelConfiguration) {
+    async fn fixture_app(
+        directory: &std::path::Path,
+    ) -> (Arc<App>, ash_app::BotAutoAccount, String) {
         let models = ash_app::Models::from_config(
             serde_json::from_value(json!({
                 "providers": { "test": { "api_key": "fixture", "models": { "model": { "protocol": "openai" } } } }
@@ -1600,55 +1458,27 @@ mod tests {
             .await
             .unwrap(),
         );
-        let project = app
-            .create_project(directory.into(), Some("qq".into()))
-            .await
-            .unwrap();
         let bot = SessionId::new();
         app.create_bot(CreateBot {
             id: bot,
-            project_id: project.id,
             config: BotConfiguration {
                 name: "QQ".into(),
-                profile: Profile::builtin("bot").unwrap(),
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
                 model: None,
                 enabled: false,
             },
         })
         .await
         .unwrap();
-        let channel = ChannelConfiguration {
-            id: "qq".into(),
-            name: "QQ".into(),
-            bot_id: bot,
-            transport: ChannelTransport::Qq {
-                app_id: "app".into(),
-                app_secret_env: "ASH_TEST_QQ_SECRET".into(),
-            },
-            conversation: "group:g1".into(),
-            allowed_senders: vec!["member-1".into()],
-            enabled: true,
-        };
-        app.save_channel(channel.clone()).await.unwrap();
-        (app, channel)
-    }
-
-    async fn create_route_bot(app: &App, template: SessionId) -> SessionId {
-        let project_id = app.session(template).await.unwrap().session.project_id;
-        let id = SessionId::new();
-        app.create_bot(CreateBot {
-            id,
-            project_id,
-            config: BotConfiguration {
-                name: "QQ route".into(),
-                profile: Profile::builtin("bot").unwrap(),
-                model: None,
-                enabled: false,
-            },
-        })
-        .await
-        .unwrap();
-        id
+        let (account, version) = crate::channels::save_test_account(
+            &app,
+            bot,
+            configuration().transport,
+            "saved-gateway-secret",
+        )
+        .await;
+        (app, account, version)
     }
 
     struct GatewayState {
@@ -1682,8 +1512,8 @@ mod tests {
             let event = json!({
                 "op": 0,
                 "s": 2,
-                "t": "GROUP_AT_MESSAGE_CREATE",
-                "d": group_event("m1"),
+                "t": "C2C_MESSAGE_CREATE",
+                "d": c2c_event("m1"),
             });
             let _ = socket.send(WsMessage::Text(event.to_string().into())).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1699,39 +1529,18 @@ mod tests {
             return;
         };
         permit.forget();
-        let replay = json!({
-            "op": 0,
-            "s": 3,
-            "t": "GROUP_AT_MESSAGE_CREATE",
-            "d": group_event("m2"),
-        });
-        let _ = socket
-            .send(WsMessage::Text(replay.to_string().into()))
-            .await;
-        let c2c = json!({
-            "op": 0,
-            "s": 4,
-            "t": "C2C_MESSAGE_CREATE",
-            "d": c2c_event("m3"),
-        });
-        let _ = socket.send(WsMessage::Text(c2c.to_string().into())).await;
-        let mut unbound = group_event("unbound");
-        unbound["group_openid"] = json!("unbound");
-        let unbound = json!({
-            "op": 0, "s": 5, "t": "GROUP_AT_MESSAGE_CREATE", "d": unbound,
-        });
-        let _ = socket
-            .send(WsMessage::Text(unbound.to_string().into()))
-            .await;
-        let mut added_route = group_event("m4");
-        added_route["group_openid"] = json!("g2");
-        let added_route = json!({
-            "op": 0, "s": 6, "t": "GROUP_AT_MESSAGE_CREATE", "d": added_route,
-        });
-        let _ = socket
-            .send(WsMessage::Text(added_route.to_string().into()))
-            .await;
-        let resumed = json!({ "op": 0, "s": 7, "t": "RESUMED", "d": "" });
+        for event in [
+            json!({"op": 0, "s": 3, "t": "C2C_MESSAGE_CREATE", "d": c2c_event("m2")}),
+            json!({"op": 0, "s": 4, "t": "C2C_MESSAGE_CREATE", "d": c2c_event_from("m3", "user-2")}),
+            json!({"op": 0, "s": 5, "t": "C2C_MESSAGE_CREATE", "d": c2c_event_from("m4", "user-3")}),
+            json!({"op": 0, "s": 6, "t": "GROUP_AT_MESSAGE_CREATE", "d": {
+                "id": "group-m1", "group_openid": "g1", "author": {"member_openid": "user-1"},
+                "content": "Group text from a private sender", "message_type": 0
+            }}),
+        ] {
+            let _ = socket.send(WsMessage::Text(event.to_string().into())).await;
+        }
+        let resumed = json!({ "op": 0, "t": "RESUMED", "d": "" });
         let _ = socket
             .send(WsMessage::Text(resumed.to_string().into()))
             .await;
@@ -1743,7 +1552,7 @@ mod tests {
         while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
             let payload: Value = serde_json::from_str(text.as_str()).unwrap();
             if payload["op"] == 1 {
-                if payload["d"] == 7 {
+                if payload["d"] == 6 {
                     state.resumed.add_permits(1);
                 }
                 let ack = json!({ "op": 11 });
@@ -1757,19 +1566,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_replay_keeps_the_sequence_across_another_routes_metadata_update() {
+    async fn failed_persistence_keeps_the_same_resume_sequence_on_retry() {
         let directory = tempfile::tempdir().unwrap();
-        let (app, channel) = fixture_app(directory.path()).await;
-        let mut c2c_channel = ChannelConfiguration {
-            id: "qq-c2c".into(),
-            bot_id: create_route_bot(&app, channel.bot_id).await,
-            conversation: "c2c:user-1".into(),
-            allowed_senders: vec!["user-1".into()],
-            ..channel.clone()
-        };
-        app.save_channel(c2c_channel.clone()).await.unwrap();
+        let (app, account, version) = fixture_app(directory.path()).await;
         app.shutdown().await.unwrap();
-        let (routes_tx, routes) = watch::channel(vec![channel.clone(), c2c_channel.clone()]);
+        let routes = Ingress::new(account, version);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(GatewayState {
@@ -1807,8 +1608,6 @@ mod tests {
         assert!(matches!(end, End::Reconnect));
         assert_eq!(session.as_ref().unwrap().seq, Some(2));
 
-        c2c_channel.name = "Renamed while group replay is pending".into();
-        routes_tx.send(vec![channel, c2c_channel]).unwrap();
         let end = tokio::time::timeout(
             Duration::from_secs(5),
             connect(
@@ -1834,7 +1633,7 @@ mod tests {
     #[tokio::test]
     async fn identify_deadline_does_not_wait_for_the_next_heartbeat() {
         let directory = tempfile::tempdir().unwrap();
-        let (app, channel) = fixture_app(directory.path()).await;
+        let (app, account, version) = fixture_app(directory.path()).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = Router::new().route(
@@ -1853,7 +1652,7 @@ mod tests {
         let mut backoff = Backoff::new();
         let stop = CancellationToken::new();
         let started = Instant::now();
-        let (_routes_tx, routes) = watch::channel(vec![channel]);
+        let routes = Ingress::new(account, version);
         let end = tokio::time::timeout(
             IDENTIFY_TIMEOUT + Duration::from_secs(5),
             connect(
@@ -1875,18 +1674,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_keeps_its_session_and_hot_routes_replays_before_resumed() {
-        std::env::set_var("ASH_TEST_QQ_SECRET", "secret");
+    async fn gateway_resumes_open_private_chats_skips_groups_and_uses_sender_names() {
         let directory = tempfile::tempdir().unwrap();
-        let (app, channel) = fixture_app(directory.path()).await;
-        let c2c_channel = ChannelConfiguration {
-            id: "qq-c2c".into(),
-            bot_id: create_route_bot(&app, channel.bot_id).await,
-            conversation: "c2c:user-1".into(),
-            allowed_senders: vec!["user-1".into()],
-            ..channel.clone()
-        };
-        app.save_channel(c2c_channel.clone()).await.unwrap();
+        let (app, account, version) = fixture_app(directory.path()).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(GatewayState {
@@ -1900,7 +1690,10 @@ mod tests {
         let router = Router::new()
             .route(
                 "/app/getAppAccessToken",
-                post(|| async { Json(json!({ "access_token": "token", "expires_in": "7200" })) }),
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["clientSecret"], "saved-gateway-secret");
+                    Json(json!({ "access_token": "token", "expires_in": "7200" }))
+                }),
             )
             .route(
                 "/gateway",
@@ -1922,29 +1715,20 @@ mod tests {
             api,
         );
         let stop = CancellationToken::new();
-        let (routes_tx, routes) = watch::channel(vec![channel.clone(), c2c_channel.clone()]);
-        let worker = tokio::spawn(run_worker(app.clone(), routes, stop.clone(), qq));
+        let routes = Ingress::new(account.clone(), version.clone());
+        let worker = tokio::spawn(run_worker(
+            app.clone(),
+            routes,
+            stop.clone(),
+            qq,
+            SecretString::from("saved-gateway-secret"),
+        ));
 
         let permit = tokio::time::timeout(Duration::from_secs(10), state.resume_seen.acquire())
             .await
             .unwrap()
             .unwrap();
         permit.forget();
-        let c2c_channel = ChannelConfiguration {
-            name: "Renamed during Resume".into(),
-            ..c2c_channel
-        };
-        app.save_channel(c2c_channel.clone()).await.unwrap();
-        let added_channel = ChannelConfiguration {
-            id: "qq-added".into(),
-            bot_id: create_route_bot(&app, channel.bot_id).await,
-            conversation: "group:g2".into(),
-            ..channel.clone()
-        };
-        app.save_channel(added_channel.clone()).await.unwrap();
-        routes_tx
-            .send(vec![channel, c2c_channel, added_channel])
-            .unwrap();
         state.allow_replay.add_permits(1);
 
         let _ = tokio::time::timeout(Duration::from_secs(10), state.resumed.acquire())
@@ -1954,32 +1738,35 @@ mod tests {
         assert_eq!(*state.resumed_seq.lock().unwrap(), Some(2));
         assert_eq!(state.connections.load(Ordering::SeqCst), 2);
 
-        let expected = message_input("GROUP_AT_MESSAGE_CREATE", &group_event("m1")).unwrap();
-        let receipt = app.receive_channel("qq".into(), expected).await.unwrap();
-        assert!(!receipt.fresh);
-        let replay = message_input("GROUP_AT_MESSAGE_CREATE", &group_event("m2")).unwrap();
-        assert!(
-            !app.receive_channel("qq".into(), replay)
+        for event in [
+            c2c_event("m1"),
+            c2c_event("m2"),
+            c2c_event_from("m3", "user-2"),
+            c2c_event_from("m4", "user-3"),
+        ] {
+            let input = message_input(&event).unwrap();
+            let duplicate = app
+                .receive_from_account(account.clone(), Some(version.clone()), input, "QQ".into())
                 .await
                 .unwrap()
-                .fresh
-        );
-        let c2c = message_input("C2C_MESSAGE_CREATE", &c2c_event("m3")).unwrap();
-        assert!(
-            !app.receive_channel("qq-c2c".into(), c2c)
-                .await
-                .unwrap()
-                .fresh
-        );
-
-        let mut added = group_event("m4");
-        added["group_openid"] = json!("g2");
-        let added = message_input("GROUP_AT_MESSAGE_CREATE", &added).unwrap();
-        assert!(
-            !app.receive_channel("qq-added".into(), added)
-                .await
-                .unwrap()
-                .fresh
+                .unwrap();
+            assert!(!duplicate.fresh);
+        }
+        let mut conversations: Vec<_> = app
+            .channels()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|channel| (channel.conversation, channel.name))
+            .collect();
+        conversations.sort_unstable();
+        assert_eq!(
+            conversations,
+            [
+                ("c2c:user-1".into(), "Alice".into()),
+                ("c2c:user-2".into(), "user-2".into()),
+                ("c2c:user-3".into(), "user-3".into()),
+            ]
         );
 
         stop.cancel();

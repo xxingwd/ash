@@ -1,19 +1,24 @@
+#[cfg(test)]
+use crate::AppConfig;
 use crate::{
-    context,
     domain::{BranchAction, BranchPreparation},
-    observation::{Observed, ReadRange, Watcher},
+    harness::{
+        ExecutionEnvironment, ExecutionHistory, ExecutionRole, PreparedExecution, Resources,
+    },
+    observation::{payload_charge, Observed, ReadRange, Watcher},
+    progression::{self, Eligibility, InputCause, Intent},
     storage::{self, Result, Store},
-    AppConfig, BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session,
-    SessionView, Snapshot,
+    BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session, SessionView,
+    Snapshot,
 };
 use ash_agent::{
     engine::{self, CommitRequest, Committer, EngineEvent, Events},
-    Agent, AgentConfig, Profile, BASE_INSTRUCTIONS,
+    AgentConfig, Profile, BASE_INSTRUCTIONS,
 };
 use ash_core::{
-    AppError, AshError, BranchId, CancellationToken, Input, Message, MessageExecution, MessageId,
-    MessageKind, MessageResult, MessageState, Part, PartBody, PartId, ProjectId, SessionId,
-    ToolContext, ToolOutput, Usage,
+    AppError, AshError, BranchId, CancellationToken, Input, Item, ItemId, MessageId, MessageResult,
+    Part, PartBody, PartId, ProjectId, SessionId, ToolContext, ToolOutput, Turn, TurnCursor,
+    TurnId, TurnKind, TurnState, Usage,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -34,8 +39,14 @@ pub(crate) struct Queued {
 }
 pub(crate) enum Command {
     Bot(Box<crate::bots::BotCommand>),
+    Goal(Box<crate::goals::GoalCommand>),
+    GoalContinuation(Box<crate::goal_driver::GoalContinuationCommand>),
     Projects {
         reply: Reply<Vec<Project>>,
+    },
+    RegisteredWorkspace {
+        directory: PathBuf,
+        reply: Reply<Project>,
     },
     RegisterProject {
         directory: PathBuf,
@@ -65,66 +76,93 @@ pub(crate) enum Command {
         model: Option<String>,
         reply: Reply<()>,
     },
+    CreateConfiguredSession {
+        id: SessionId,
+        project_id: ProjectId,
+        config: AgentConfig,
+        workspace: Option<ProjectId>,
+        reply: Reply<()>,
+    },
+    PrepareConfiguredWorkspace {
+        id: SessionId,
+        project_id: ProjectId,
+        config: AgentConfig,
+        workspace: ProjectId,
+        reply: Reply<Option<Project>>,
+    },
+    PrepareToolWorkspace {
+        context: ToolContext,
+        workspace: ProjectId,
+        reply: Reply<Option<Project>>,
+    },
+    Workspace {
+        session: SessionId,
+        reply: Reply<Project>,
+    },
     Session {
         id: SessionId,
         reply: Reply<SessionView>,
     },
-    Message {
-        id: MessageId,
-        reply: Reply<Arc<Message>>,
+    Item {
+        id: ItemId,
+        reply: Reply<Arc<Item>>,
     },
-    DebugMessages {
-        session_id: SessionId,
-        branch_id: Option<BranchId>,
-        before: Option<MessageId>,
-        reply: Reply<crate::DebugPage>,
+    Turn {
+        id: TurnId,
+        reply: Reply<Turn>,
     },
     ConfirmedText {
-        id: MessageId,
-        part_ids: Vec<PartId>,
-        reply: Reply<Vec<(PartId, String)>>,
+        turn_id: TurnId,
+        item_ids: Vec<ItemId>,
+        reply: Reply<Vec<(ItemId, String)>>,
     },
-    PublicMessage {
+    PublicItem {
         session_id: SessionId,
-        message_id: MessageId,
-        reply: Reply<Arc<crate::MessageView>>,
-    },
-    ToolInput {
-        session_id: SessionId,
-        message_id: MessageId,
-        part_id: PartId,
-        reply: Reply<crate::ToolInputResponse>,
-    },
-    ToolResult {
-        session_id: SessionId,
-        message_id: MessageId,
-        part_id: PartId,
-        reply: Reply<crate::ToolResultResponse>,
+        item_id: ItemId,
+        reply: Reply<crate::ItemDetail>,
     },
     Attachment {
         session_id: SessionId,
-        message_id: MessageId,
-        part_id: PartId,
-        position: u32,
+        item_id: ItemId,
+        content_index: u64,
         reply: Reply<crate::Attachment>,
+    },
+    DebugTurns {
+        session_id: SessionId,
+        branch_id: Option<BranchId>,
+        before: Option<TurnId>,
+        reply: Reply<crate::DebugTurnPage>,
+    },
+    DebugItems {
+        session_id: SessionId,
+        branch_id: Option<BranchId>,
+        turn_id: TurnId,
+        position: crate::ItemPosition,
+        reply: Reply<crate::ItemPage>,
+    },
+    DebugItemDetail {
+        session_id: SessionId,
+        branch_id: Option<BranchId>,
+        item_id: ItemId,
+        reply: Reply<crate::ItemDetail>,
     },
     Inputs {
         session_id: SessionId,
-        input_ids: Vec<MessageId>,
-        reply: Reply<Vec<Arc<crate::MessageView>>>,
+        input_ids: Vec<ItemId>,
+        reply: Reply<Vec<crate::ItemOverview>>,
     },
     Send {
         branch_id: BranchId,
-        message_id: MessageId,
+        item_id: ItemId,
         input: Input,
-        in_reply_to: Option<MessageId>,
+        in_reply_to: Option<ItemId>,
         mode: ash_core::InputMode,
         reply: Reply<()>,
     },
     PromoteInput {
         branch_id: BranchId,
-        message_id: MessageId,
-        execution_id: MessageId,
+        item_id: ItemId,
+        turn_id: TurnId,
         reply: Reply<()>,
     },
     ReadSession {
@@ -133,7 +171,7 @@ pub(crate) enum Command {
     },
     ExportHistory {
         session_id: SessionId,
-        reply: Reply<Vec<Arc<Message>>>,
+        reply: Reply<Vec<(Turn, Vec<Item>)>>,
     },
     CopySession {
         source: SessionId,
@@ -148,12 +186,17 @@ pub(crate) enum Command {
     },
     Withdraw {
         session_id: SessionId,
-        message_id: MessageId,
+        item_id: ItemId,
         reply: Reply<()>,
     },
     Cancel {
         session_id: SessionId,
-        message_id: MessageId,
+        item_id: ItemId,
+        reply: Reply<()>,
+    },
+    CancelTurn {
+        session_id: SessionId,
+        turn_id: TurnId,
         reply: Reply<()>,
     },
     Stop {
@@ -276,260 +319,66 @@ pub(crate) enum Command {
         reply: Reply<ToolOutput>,
     },
 }
-impl Command {
-    fn reject(self) {
-        macro_rules! reject {
-            ($r:expr) => {{
-                let _ = $r.send(Err(AppError::StorageUnavailable.into()));
-            }};
-        }
-        match self {
-            Self::Collaboration(command) => command.reject(),
-            Self::Bot(command) => command.reject(),
-            Self::Projects { reply } => {
-                reject!(reply)
-            }
-            Self::RegisterProject { reply, .. } | Self::UpdateProject { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ReorderProject { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Sessions { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Session { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Message { reply, .. } => {
-                reject!(reply)
-            }
-            Self::DebugMessages { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ConfirmedText { reply, .. } => {
-                reject!(reply)
-            }
-            Self::PublicMessage { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ToolInput { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ToolResult { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Attachment { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Branch { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ReadSession { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ExportHistory { reply, .. } => {
-                reject!(reply)
-            }
-            Self::ModelDefaults { reply } => {
-                reject!(reply)
-            }
-            Self::Models { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Observer { reply } => {
-                reject!(reply)
-            }
-            Self::Tool { reply, .. } => {
-                reject!(reply)
-            }
-            Self::Inputs { reply, .. } => {
-                reject!(reply)
-            }
-            Self::CreateSession { reply, .. }
-            | Self::Send { reply, .. }
-            | Self::PromoteInput { reply, .. }
-            | Self::Withdraw { reply, .. }
-            | Self::CopySession { reply, .. }
-            | Self::Cancel { reply, .. }
-            | Self::Stop { reply, .. }
-            | Self::InterruptAgent { reply, .. }
-            | Self::Resume { reply, .. }
-            | Self::Compact { reply, .. }
-            | Self::SetModel { reply, .. }
-            | Self::DeleteSession { reply, .. }
-            | Self::RenameSession { reply, .. }
-            | Self::SetArchived { reply, .. }
-            | Self::DefaultModel { reply, .. }
-            | Self::ChildDefaultModel { reply, .. }
-            | Self::SaveModels { reply, .. }
-            | Self::SaveExtensions { reply, .. }
-            | Self::RefreshSkills { reply }
-            | Self::Subscribe { reply, .. }
-            | Self::Read { reply, .. }
-            | Self::CancelRead { reply, .. }
-            | Self::ReleaseRange { reply, .. }
-            | Self::Unsubscribe { reply, .. }
-            | Self::ReleaseObserver { reply, .. }
-            | Self::Drain { reply, .. }
-            | Self::Shutdown { reply } => {
-                reject!(reply)
-            }
-        }
-    }
-}
 
-struct PreparedExecution {
-    agent: Agent,
-    context: engine::ExecutionContext,
-}
-
-pub(crate) struct Resources {
-    pub config: Arc<AppConfig>,
-    pub sender: mpsc::WeakSender<Queued>,
-    pub bytes: Arc<Semaphore>,
-    pub(crate) mcp: Arc<crate::extensions::Mcp>,
-    pub(crate) skills: Arc<crate::extensions::Skills>,
-    instructions: Arc<ash_agent::Instructions>,
-}
-impl Resources {
-    pub fn new(
-        config: Arc<AppConfig>,
-        sender: mpsc::WeakSender<Queued>,
-        bytes: Arc<Semaphore>,
-    ) -> Self {
-        Self {
-            mcp: Arc::new(crate::extensions::Mcp::new(config.clone())),
-            skills: Arc::new(crate::extensions::Skills::new(config.clone())),
-            instructions: Arc::new(ash_agent::Instructions::new(ash_core::user_agents_dir())),
-            config,
-            sender,
-            bytes,
-        }
-    }
-    async fn agent(
-        &self,
-        session: Session,
-        project: Project,
-        models: &Models,
-        bot: bool,
-    ) -> Result<Agent> {
-        models
-            .prepare(session.config.model.as_str())
-            .map_err(|error| AshError::Config(error.into()))?;
-        let limit = models
-            .context_window(session.config.model.as_str())
-            .map_err(|error| AshError::Config(error.into()))?;
-        let extensions: Vec<Arc<dyn ash_core::Extension>> = vec![
-            self.instructions.clone(),
-            Arc::new(self.skills.with_profile(session.config.profile.as_ref())),
-            Arc::new(self.mcp.with_profile(session.config.profile.as_ref())),
-            Arc::new(crate::collaboration::Collaboration::new(
-                self.sender.clone(),
-                self.bytes.clone(),
-                &session,
-                bot,
-            )),
-        ];
-        tokio::task::spawn_blocking(move || {
-            let agent = Agent::new(
-                session.config.model.clone(),
-                ash_tools::tools(project.directory.clone())?,
-            )
-            .configure(&session.config)?;
-            Ok(agent
-                .with_prompt_context(ash_agent::PromptContext::load(&project.directory)?)
-                .with_max_context_tokens(limit)
-                .with_extensions(extensions))
-        })
-        .await
-        .map_err(|error| AshError::Config(error.into()))?
-    }
-    async fn prepare_execution(
-        &self,
-        store: &Store,
-        session: Session,
-        models: &Models,
-        message: &Message,
-    ) -> Result<PreparedExecution> {
-        let route = session.config.model.as_str().to_owned();
-        let project = store.project(session.project_id).await?;
-        let bot = store.bot_enabled(session.id).await?.is_some();
-        let agent = self.agent(session, project, models, bot).await?;
-        let protocol = models
-            .continuation_protocol(&route)
-            .map_err(|e| AshError::Config(e.into()))?;
-        let model = models
-            .api_model(&route)
-            .map_err(|e| AshError::Config(e.into()))?;
-        let context = context::load(
-            store,
-            message.branch_id,
-            (message.kind() == MessageKind::Normal).then_some(message.id),
-            &route,
-            protocol,
-            &model,
-            models
-                .input_budget(&route)
-                .map_err(|error| AshError::Config(error.into()))?,
-        )
-        .await?;
-        Ok(PreparedExecution { agent, context })
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Receiving {
     Open,
     Closing,
 }
 
+fn item_has_output(item: &Item) -> bool {
+    match &item.body {
+        ash_core::ItemBody::Tool { .. } => true,
+        ash_core::ItemBody::Message {
+            source: ash_core::MessageSource::Assistant,
+            content,
+            ..
+        } => content.iter().any(|part| match part {
+            ash_core::MessageContent::Text { text } => !text.trim().is_empty(),
+            ash_core::MessageContent::Image { .. } => true,
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) struct ActiveExecution {
-    pub message: Message,
+    pub turn: Turn,
+    pub confirmed: Vec<Item>,
     pub temporary_parts: crate::active_parts::ActiveParts,
     pub live_usage: Usage,
+    published_usage: Usage,
+    confirmed_stats: crate::StatsAccumulator,
+    confirmed_output: bool,
+    published_output: bool,
+    update_pending: bool,
     pub session: Session,
+    role: ExecutionRole,
     pub cancellation: CancellationToken,
     pub task_id: tokio::task::Id,
     pub compact_reply: Option<Reply<()>>,
-    pub reservations: HashMap<MessageId, Reservation>,
-    user_inputs: HashSet<MessageId>,
+    pub reservations: HashMap<ItemId, Reservation>,
+    pub(crate) promoted: HashSet<ItemId>,
+    receipt_endpoints: HashMap<PartId, ItemId>,
     receiving: Receiving,
     staged: Option<Arc<[Part]>>,
 }
 impl ActiveExecution {
-    fn part(&self, id: PartId) -> Option<(&Part, crate::PartDurability)> {
-        self.temporary_parts
-            .parts
-            .iter()
-            .map(|part| (part, crate::PartDurability::Temporary))
-            .chain(
-                self.message
-                    .parts
-                    .iter()
-                    .map(|part| (part, crate::PartDurability::Confirmed)),
-            )
-            .find(|(part, _)| part.id == id)
-    }
-    fn tool(&self, id: PartId) -> Result<(&ash_core::ToolProgress, crate::PartDurability)> {
-        match self.part(id) {
-            Some((
-                Part {
-                    body: PartBody::Tool { progress, .. },
-                    ..
-                },
-                durability,
-            )) => Ok((progress, durability)),
-            Some(_) => Err(AppError::Conflict.into()),
-            None => Err(AppError::NotFound.into()),
-        }
+    pub(crate) fn stats(&self) -> crate::TurnStats {
+        self.confirmed_stats
+            .snapshot(crate::StatsCoverage::Complete)
     }
     fn current_step(&self) -> Option<crate::StepPreview> {
         self.temporary_parts
             .parts
             .iter()
             .rev()
-            .chain(self.message.parts.iter().rev())
             .find_map(crate::StepPreview::from_part)
+            .or_else(|| {
+                self.confirmed
+                    .iter()
+                    .rev()
+                    .find_map(crate::StepPreview::from_item)
+            })
     }
 }
 
@@ -552,10 +401,107 @@ fn step_changed(previous: Option<&Part>, current: Option<&Part>) -> bool {
     )
 }
 
+/// Build the durable batch from engine-local Parts without persisting receipt markers.
+/// Receipt IDs denote input Items; output Part IDs denote independent output Items.
+fn confirmation_batch(
+    turn: &Turn,
+    confirmed: &[Item],
+    parts: &[Part],
+    usage: Usage,
+    reservations: &HashMap<ItemId, Reservation>,
+    promoted: &HashSet<ItemId>,
+    receipt_endpoints: &HashMap<PartId, ItemId>,
+) -> Result<(
+    storage::transactions::Confirmation,
+    HashSet<ItemId>,
+    HashMap<PartId, ItemId>,
+)> {
+    let expected_next_position = confirmed.last().map_or(0, |item| item.position + 1);
+    let mut consume = Vec::new();
+    let mut seen = HashSet::new();
+    let mut endpoints = receipt_endpoints.clone();
+    for part in parts {
+        if let PartBody::Received { input_ids } = &part.body {
+            for id in input_ids {
+                let id = ItemId::from(uuid::Uuid::from(*id));
+                let reservation = reservations.get(&id).ok_or(AppError::Conflict)?;
+                if reservation.part_id != part.id || reservation.input.id != id || !seen.insert(id)
+                {
+                    return Err(AppError::Conflict.into());
+                }
+                consume.push(id);
+            }
+            let last = consume
+                .last()
+                .copied()
+                .filter(|_| !input_ids.is_empty())
+                .ok_or(AppError::Conflict)?;
+            if endpoints.insert(part.id, last).is_some() {
+                return Err(AppError::Conflict.into());
+            }
+        }
+    }
+    if !consume.is_empty() && consume.len() != reservations.len() {
+        return Err(AppError::Conflict.into());
+    }
+    let output_start = expected_next_position
+        .checked_add(consume.len() as u64)
+        .ok_or(AppError::Conflict)?;
+    let mut items = Vec::new();
+    for part in parts {
+        let body = crate::turn_parts::body(part, |owner, endpoint| {
+            let turn_id = TurnId::from(uuid::Uuid::from(owner));
+            Ok(match endpoint {
+                Some(id) => TurnCursor::ThroughItem {
+                    turn_id,
+                    item_id: if turn_id == turn.id {
+                        endpoints
+                            .get(&id)
+                            .copied()
+                            .unwrap_or_else(|| ItemId::from(uuid::Uuid::from(id)))
+                    } else {
+                        ItemId::from(uuid::Uuid::from(id))
+                    },
+                },
+                None => TurnCursor::EndOfTurn { turn_id },
+            })
+        })?;
+        if let Some(body) = body {
+            let position = output_start
+                .checked_add(items.len() as u64)
+                .ok_or(AppError::Conflict)?;
+            items.push(Item {
+                id: ItemId::from(uuid::Uuid::from(part.id)),
+                session_id: turn.session_id,
+                turn_id: turn.id,
+                position,
+                body,
+                provider: part.provider.clone(),
+            });
+        }
+    }
+    let pinned = consume
+        .iter()
+        .copied()
+        .filter(|id| promoted.contains(id))
+        .collect();
+    Ok((
+        storage::transactions::Confirmation {
+            expected_next_position,
+            items,
+            consume,
+            accept_initial: false,
+            usage,
+        },
+        pinned,
+        endpoints,
+    ))
+}
+
 /// An input reserved by the ActiveExecution that owns this record.
 pub(crate) struct Reservation {
     pub part_id: PartId,
-    pub input: Arc<Message>,
+    pub input: Arc<Item>,
 }
 struct BranchPending {
     action: BranchAction,
@@ -653,6 +599,7 @@ pub(crate) struct Runtime {
     pub(crate) models: Arc<Models>,
     pub active: HashMap<SessionId, ActiveExecution>,
     pub(crate) scheduler: Scheduler,
+    pub(crate) goal_drivers: crate::goal_driver::GoalDrivers,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
     pub host_waits: Vec<crate::waiting::HostWait>,
     pub agent_waits: Vec<crate::waiting::AgentWait>,
@@ -664,7 +611,6 @@ pub(crate) struct Runtime {
     tasks: JoinSet<engine::ExecutionOutcome>,
     events: engine::Sender,
     event_receiver: engine::Receiver,
-    dirty_messages: HashSet<MessageId>,
     next_message_update: Option<Instant>,
     branch_pending: HashMap<SessionId, BranchPending>,
     limits: engine::Limits,
@@ -687,6 +633,7 @@ impl Runtime {
             models,
             active: HashMap::new(),
             scheduler: Scheduler::default(),
+            goal_drivers: crate::goal_driver::GoalDrivers::default(),
             stopping: HashMap::new(),
             host_waits: Vec::new(),
             agent_waits: Vec::new(),
@@ -698,7 +645,6 @@ impl Runtime {
             tasks: JoinSet::new(),
             events,
             event_receiver,
-            dirty_messages: HashSet::new(),
             next_message_update: None,
             branch_pending: HashMap::new(),
             limits: engine::Limits {
@@ -715,16 +661,21 @@ impl Runtime {
         mut commands: mpsc::Receiver<Queued>,
         mut controls: mpsc::Receiver<Queued>,
     ) -> Result<()> {
-        let result = self.drive(&mut commands, &mut controls).await;
+        let result = async {
+            if !self.shutting_down {
+                for id in self.store.startable_bots().await? {
+                    self.scheduler.enable(id);
+                }
+            }
+            self.drive(&mut commands, &mut controls).await
+        }
+        .await;
         self.begin_shutdown(None);
         commands.close();
         controls.close();
-        while let Ok(queued) = commands.try_recv() {
-            queued.command.reject();
-        }
-        while let Ok(queued) = controls.try_recv() {
-            queued.command.reject();
-        }
+        // Drop undispatched payloads; request maps their closed replies to StorageUnavailable.
+        drop(commands);
+        drop(controls);
         while !self.tasks.is_empty() {
             tokio::select! {
                 _ = self.tasks.join_next() => {},
@@ -736,7 +687,7 @@ impl Runtime {
             }
         }
         self.watchers.clear();
-        self.resources.mcp.close().await;
+        self.resources.close().await;
         let closed = self.store.close().await;
         if let Some(reply) = self.shutdown_reply.take() {
             let _ = reply.send(if result.is_ok() && closed.is_ok() {
@@ -754,10 +705,26 @@ impl Runtime {
         controls: &mut mpsc::Receiver<Queued>,
     ) -> Result<()> {
         loop {
+            // Expiration never waits for a quiet input channel. Only new automatic
+            // admission yields to already buffered user/control commands below.
+            if self.goal_drivers.expire() {
+                self.settle_pending = true;
+            }
             if !self.shutting_down && self.scheduler.take_pending() {
                 self.dispatch().await?;
             }
             if self.settle_pending {
+                self.settle_pending = false;
+                self.settle().await?;
+            }
+            if !self.shutting_down
+                && commands.is_empty()
+                && controls.is_empty()
+                && self.goal_drivers.take_pending()
+            {
+                self.drive_goals(commands, controls).await?;
+                // The driver can revoke its final grant while awaiting the Store.
+                // Settle now, before entering select without any remaining timer.
                 self.settle_pending = false;
                 self.settle().await?;
             }
@@ -769,6 +736,7 @@ impl Runtime {
                 .into_iter()
                 .chain(self.agent_waits.iter().map(|wait| wait.deadline))
                 .chain(self.host_waits.iter().map(|wait| wait.deadline))
+                .chain(self.goal_drivers.next_deadline())
                 .min();
             tokio::select! {
                 queued = controls.recv(), if !self.shutting_down => match queued {
@@ -814,11 +782,35 @@ impl Runtime {
     }
     async fn handle(&mut self, command: Command) -> Result<()> {
         self.settle_pending = true;
+        self.goal_drivers.wake();
+        if matches!(
+            &command,
+            Command::Session { .. }
+                | Command::Sessions { .. }
+                | Command::Item { .. }
+                | Command::Turn { .. }
+                | Command::PublicItem { .. }
+                | Command::ConfirmedText { .. }
+                | Command::Attachment { .. }
+                | Command::Inputs { .. }
+                | Command::DebugTurns { .. }
+                | Command::DebugItems { .. }
+                | Command::DebugItemDetail { .. }
+                | Command::ReadSession { .. }
+                | Command::ExportHistory { .. }
+        ) {
+            self.flush_messages();
+        }
         match command {
             Command::Collaboration(command) => command.handle(self).await,
             Command::Bot(command) => command.handle(self).await?,
+            Command::Goal(command) => command.process(self).await,
+            Command::GoalContinuation(command) => command.process(self).await,
             Command::Projects { reply } => {
                 let _ = reply.send(self.store.projects().await);
+            }
+            Command::RegisteredWorkspace { directory, reply } => {
+                let _ = reply.send(self.store.registered_workspace(&directory).await);
             }
             Command::RegisterProject {
                 directory,
@@ -844,6 +836,9 @@ impl Runtime {
             } => {
                 let result = self.store.update_project(id, name, archived).await;
                 if let Ok(project) = &result {
+                    if project.archived {
+                        self.disarm_project_goals(project.id).await?;
+                    }
                     self.publish(
                         Change::Project {
                             project: project.clone(),
@@ -878,153 +873,76 @@ impl Runtime {
                 let result = self.create_session(id, project_id, profile, model).await;
                 let _ = reply.send(result);
             }
+            Command::CreateConfiguredSession {
+                id,
+                project_id,
+                config,
+                workspace,
+                reply,
+            } => {
+                let result = self
+                    .create_configured_session(id, project_id, config, workspace)
+                    .await;
+                let _ = reply.send(result);
+            }
+            Command::PrepareConfiguredWorkspace {
+                id,
+                project_id,
+                config,
+                workspace,
+                reply,
+            } => {
+                let result = async {
+                    let session = self
+                        .session_with_config(id, project_id, None, "root".into(), config)
+                        .await?;
+                    self.store
+                        .prepare_creation_workspace(session, workspace)
+                        .await
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            Command::PrepareToolWorkspace {
+                context,
+                workspace,
+                reply,
+            } => {
+                let _ = reply.send(self.prepare_tool_workspace(&context, workspace).await);
+            }
+            Command::Workspace { session, reply } => {
+                let _ = reply.send(self.store.workspace(session).await);
+            }
             Command::Session { id, reply } => {
                 let _ = reply.send(self.view(id).await);
             }
-            Command::Message { id, reply } => {
-                let _ = reply.send(self.store.message(id).await);
+            Command::Item { id, reply } => {
+                let _ = reply.send(self.store.item(id).await);
             }
-            Command::DebugMessages {
-                session_id,
-                branch_id,
-                before,
-                reply,
-            } => {
-                let _ = reply.send(
-                    self.store
-                        .debug_messages(session_id, branch_id, before)
-                        .await,
-                );
+            Command::Turn { id, reply } => {
+                let _ = reply.send(self.store.turn(id).await);
             }
             Command::ConfirmedText {
-                id,
-                part_ids,
+                turn_id,
+                item_ids,
                 reply,
             } => {
-                let _ = reply.send(self.store.confirmed_text(id, part_ids).await);
+                let _ = reply.send(self.store.confirmed_text(turn_id, item_ids).await);
             }
-            Command::PublicMessage {
+            Command::PublicItem {
                 session_id,
-                message_id,
+                item_id,
                 reply,
             } => {
-                let result = if let Some(active) = self
-                    .active
-                    .get(&session_id)
-                    .filter(|active| active.message.id == message_id)
-                {
-                    Self::active_view(active)
-                } else {
-                    self.store.public_message(session_id, message_id).await
-                };
-                let _ = reply.send(result);
-            }
-            Command::ToolInput {
-                session_id,
-                message_id,
-                part_id,
-                reply,
-            } => {
-                let result = if let Some(active) = self
-                    .active
-                    .get(&session_id)
-                    .filter(|a| a.message.id == message_id)
-                {
-                    active.tool(part_id).and_then(|(progress, durability)| {
-                        if progress.input_byte_len() > crate::MESSAGE_BYTES {
-                            return Err(AppError::PayloadTooLarge.into());
-                        }
-                        match progress {
-                            ash_core::ToolProgress::Preparing { .. } => {
-                                Ok(crate::ToolInputResponse::NotReady)
-                            }
-                            ash_core::ToolProgress::Running { input }
-                            | ash_core::ToolProgress::Finished { input, .. } => {
-                                Ok(crate::ToolInputResponse::Available {
-                                    part_id,
-                                    durability,
-                                    content: input.clone(),
-                                })
-                            }
-                        }
-                    })
-                } else {
-                    self.store
-                        .tool_input(session_id, message_id, part_id)
-                        .await
-                        .map(|content| crate::ToolInputResponse::Available {
-                            part_id,
-                            durability: crate::PartDurability::Confirmed,
-                            content,
-                        })
-                };
-                let _ = reply.send(result);
-            }
-            Command::ToolResult {
-                session_id,
-                message_id,
-                part_id,
-                reply,
-            } => {
-                let result = if let Some(active) = self
-                    .active
-                    .get(&session_id)
-                    .filter(|active| active.message.id == message_id)
-                {
-                    active
-                        .tool(part_id)
-                        .and_then(|(progress, durability)| match progress {
-                            ash_core::ToolProgress::Finished { result, .. } => {
-                                crate::tool_result::check_size(result)?;
-                                Ok(crate::ToolResultResponse::Available {
-                                    part_id,
-                                    durability,
-                                    content: Arc::new(result.clone()),
-                                })
-                            }
-                            _ => Ok(crate::ToolResultResponse::NotReady),
-                        })
-                } else {
-                    self.store
-                        .tool_result(session_id, message_id, part_id)
-                        .await
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(self.item_detail(session_id, item_id).await);
             }
             Command::Attachment {
                 session_id,
-                message_id,
-                part_id,
-                position,
+                item_id,
+                content_index,
                 reply,
             } => {
-                let result = if let Some(active) = self
-                    .active
-                    .get(&session_id)
-                    .filter(|active| active.message.id == message_id)
-                {
-                    active
-                        .part(part_id)
-                        .and_then(|(part, _)| {
-                            crate::read_model::images(&part.body).nth(position as usize)
-                        })
-                        .ok_or(AppError::NotFound)
-                        .and_then(|(media_type, data)| {
-                            if data.len() > 16 * 1024 * 1024 {
-                                return Err(AppError::PayloadTooLarge);
-                            }
-                            Ok(crate::Attachment {
-                                media_type: media_type.to_owned(),
-                                data: data.clone(),
-                            })
-                        })
-                        .map_err(Into::into)
-                } else {
-                    self.store
-                        .attachment(session_id, message_id, part_id, position)
-                        .await
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(self.attachment(session_id, item_id, content_index).await);
             }
             Command::ReadSession { id, reply } => {
                 let _ = reply.send(self.snapshot(Scope::Session { session_id: id }).await);
@@ -1032,7 +950,7 @@ impl Runtime {
             Command::ExportHistory { session_id, reply } => {
                 let result = async {
                     let session = self.store.session(session_id).await?;
-                    self.store.history(session.selected_branch_id).await
+                    self.store.context(session.selected_branch_id, None).await
                 }
                 .await;
                 let _ = reply.send(result);
@@ -1042,8 +960,16 @@ impl Runtime {
                 destination,
                 reply,
             } => {
-                let result = self.store.copy_session(source, destination).await;
+                let result = match self.store.bot_thread_owner(source).await {
+                    Ok(None) => self.store.copy_session(source, destination).await,
+                    Ok(Some(_)) => Err(AppError::Forbidden.into()),
+                    Err(error) => Err(error),
+                };
                 let result = if result.is_ok() {
+                    let session = self.store.session(destination).await?;
+                    if self.store.internal_workspace(session.project_id).await? {
+                        self.refresh_project_navigation().await?;
+                    }
                     self.publish_session(destination).await
                 } else {
                     result
@@ -1059,6 +985,39 @@ impl Runtime {
                 self.begin_branch(session_id, expected_revision, action, reply)
                     .await
             }
+            Command::DebugTurns {
+                session_id,
+                branch_id,
+                before,
+                reply,
+            } => {
+                let _ = reply.send(self.store.debug_turns(session_id, branch_id, before).await);
+            }
+            Command::DebugItems {
+                session_id,
+                branch_id,
+                turn_id,
+                position,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.store
+                        .debug_items(session_id, branch_id, turn_id, position)
+                        .await,
+                );
+            }
+            Command::DebugItemDetail {
+                session_id,
+                branch_id,
+                item_id,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.store
+                        .debug_item_detail(session_id, branch_id, item_id)
+                        .await,
+                );
+            }
             Command::Inputs {
                 session_id,
                 input_ids,
@@ -1069,42 +1028,48 @@ impl Runtime {
             }
             Command::Send {
                 branch_id,
-                message_id,
+                item_id,
                 input,
                 in_reply_to,
                 mode,
                 reply,
             } => {
                 let result = self
-                    .send_user_input(branch_id, message_id, input, in_reply_to, mode)
+                    .send_user_input(branch_id, item_id, input, in_reply_to, mode)
                     .await;
                 let _ = reply.send(result);
             }
             Command::PromoteInput {
                 branch_id,
-                message_id,
-                execution_id,
+                item_id,
+                turn_id,
                 reply,
             } => {
-                let result = self
-                    .promote_input(branch_id, message_id, execution_id)
-                    .await;
+                let result = self.promote_input(branch_id, item_id, turn_id).await;
                 let _ = reply.send(result);
             }
             Command::Withdraw {
                 session_id,
-                message_id,
+                item_id,
                 reply,
             } => {
-                let result = self.withdraw(session_id, message_id).await;
+                let result = self.withdraw(session_id, item_id).await;
                 let _ = reply.send(result);
             }
             Command::Cancel {
                 session_id,
-                message_id,
+                item_id,
                 reply,
             } => {
-                let result = self.cancel(session_id, message_id).await;
+                let result = self.cancel(session_id, item_id).await;
+                let _ = reply.send(result);
+            }
+            Command::CancelTurn {
+                session_id,
+                turn_id,
+                reply,
+            } => {
+                let result = self.cancel_turn(session_id, turn_id).await;
                 let _ = reply.send(result);
             }
             Command::Stop { root_id, reply } => {
@@ -1113,7 +1078,11 @@ impl Runtime {
                 }
             }
             Command::Resume { root_id, reply } => {
-                let result = self.resume(root_id).await;
+                let result = async {
+                    self.resume(root_id).await?;
+                    self.apply_bot_threads_enabled(root_id, true).await
+                }
+                .await;
                 let _ = reply.send(result);
             }
             Command::Compact {
@@ -1177,7 +1146,7 @@ impl Runtime {
                 let _ = reply.send(result);
             }
             Command::RefreshSkills { reply } => {
-                self.resources.skills.refresh();
+                self.resources.refresh_skills();
                 let _ = reply.send(Ok(()));
             }
             Command::Models { current, reply } => {
@@ -1335,11 +1304,16 @@ impl Runtime {
                 target,
                 reply,
             } => {
+                let owner = context.session_id;
                 let authorized = self
                     .authorize_interrupt(&crate::operations::Invocation::Tool(context), target)
                     .await;
                 match authorized {
-                    Ok(()) => self.stop_scope(target, Some(reply)),
+                    Ok(()) => {
+                        self.goal_drivers
+                            .disarm(owner, crate::GoalDisarmReason::Stop);
+                        self.stop_scope(target, Some(reply));
+                    }
                     Err(error) => {
                         let _ = reply.send(Err(error));
                     }
@@ -1348,32 +1322,69 @@ impl Runtime {
         }
         Ok(())
     }
+    async fn refresh_project_navigation(&self) -> Result<()> {
+        let snapshot = self.snapshot(Scope::Projects).await?;
+        for watcher in self.watchers.values() {
+            for (registration, (scope, _, _)) in &watcher.scopes {
+                if *scope == Scope::Projects {
+                    let _ = watcher.send(Observed::Snapshot {
+                        registration: *registration,
+                        snapshot: snapshot.clone(),
+                        budget: None,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn view(&self, id: SessionId) -> Result<SessionView> {
-        let session = self.store.session(id).await?;
+        self.session_view(self.store.session(id).await?).await
+    }
+    pub(crate) async fn session_view(&self, session: Session) -> Result<SessionView> {
+        let id = session.id;
         let active = self.active.get(&id);
-        let active_message_id = active.map(|v| v.message.id);
-        let active_started_at =
-            active
-                .and_then(|v| v.message.execution())
-                .map(|execution| match execution {
-                    ash_core::MessageExecution::Running { started_at, .. }
-                    | ash_core::MessageExecution::Finished { started_at, .. } => started_at.clone(),
-                });
+        let active_turn_id = active.map(|v| v.turn.id);
+        let active_started_at = active.and_then(|v| match &v.turn.state {
+            ash_core::TurnState::Running { started_at, .. }
+            | ash_core::TurnState::Finished { started_at, .. } => Some(started_at.clone()),
+            _ => None,
+        });
         let stopping = self.is_stopping(&session);
         let current_step = match active {
             Some(active) => active.current_step(),
             None => self.store.head_preview(id).await?,
         };
+        let mut total_usage = self.store.usage(id).await?;
+        if let Some(active) = active {
+            if let ash_core::TurnState::Running { usage: durable, .. } = &active.turn.state {
+                total_usage = total_usage.saturating_add(Usage {
+                    input_tokens: active
+                        .live_usage
+                        .input_tokens
+                        .saturating_sub(durable.input_tokens),
+                    output_tokens: active
+                        .live_usage
+                        .output_tokens
+                        .saturating_sub(durable.output_tokens),
+                    generation_ms: active
+                        .live_usage
+                        .generation_ms
+                        .saturating_sub(durable.generation_ms),
+                });
+            }
+        }
         Ok(SessionView {
+            workspace_id: self.store.workspace_id(id).await?,
             session,
-            active_message_id,
+            active_turn_id,
             active_started_at,
             last_result: self.store.last_result(id).await?,
             queued: self.store.queued_count(id).await?,
             dispatch_enabled: self.scheduler.is_enabled(&id),
             bot_enabled: self.store.bot_enabled(id).await?,
             stopping,
-            usage: self.store.usage(id).await?,
+            usage: total_usage,
             current_step,
         })
     }
@@ -1385,7 +1396,7 @@ impl Runtime {
         let sessions = self.store.sessions(project, root).await?;
         let mut result = Vec::new();
         for session in sessions {
-            result.push(self.view(session.id).await?);
+            result.push(self.session_view(session).await?);
         }
         Ok(result)
     }
@@ -1408,6 +1419,22 @@ impl Runtime {
         self.store.create_session(session).await?;
         self.publish_session(id).await
     }
+    async fn create_configured_session(
+        &mut self,
+        id: SessionId,
+        project_id: ProjectId,
+        config: AgentConfig,
+        workspace: Option<ProjectId>,
+    ) -> Result<()> {
+        let session = self
+            .session_with_config(id, project_id, None, "root".into(), config)
+            .await?;
+        self.store
+            .create_session_with_workspace(session, workspace)
+            .await?;
+        self.publish_session(id).await
+    }
+
     pub(crate) async fn new_session(
         &self,
         id: SessionId,
@@ -1432,6 +1459,18 @@ impl Runtime {
             )?),
             Some(BASE_INSTRUCTIONS.into()),
         );
+        self.session_with_config(id, project_id, parent, name, config)
+            .await
+    }
+
+    async fn session_with_config(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        parent: Option<SessionId>,
+        name: String,
+        config: AgentConfig,
+    ) -> Result<Session> {
         self.models
             .context_window(config.model.as_str())
             .map_err(|e| AshError::Config(e.into()))?;
@@ -1464,34 +1503,58 @@ impl Runtime {
     async fn send_user_input(
         &mut self,
         branch_id: BranchId,
-        message_id: MessageId,
+        item_id: ItemId,
         input: Input,
-        in_reply_to: Option<MessageId>,
+        in_reply_to: Option<ItemId>,
         mode: ash_core::InputMode,
     ) -> Result<()> {
         input.validate()?;
         let branch = self.store.branch(branch_id).await?;
         let session = self.store.session(branch.session_id).await?;
+        if self
+            .store
+            .bot_thread_owner(session.root_id)
+            .await?
+            .is_some()
+        {
+            return Err(AppError::Forbidden.into());
+        }
+        let existing = self.store.item_exists(item_id).await?;
+        if self.is_stopping(&session) && !existing {
+            return Err(AppError::Busy.into());
+        }
+        if mode != ash_core::InputMode::Inject
+            && !existing
+            && !self
+                .store
+                .bot_workspace_allowed(session.root_id, self.store.workspace(session.id).await?.id)
+                .await?
+        {
+            return Err(AppError::Forbidden.into());
+        }
         let reply_to = if let Some(id) = in_reply_to {
-            Some(self.store.message(id).await?.reference(None))
+            let item = self.store.item(id).await?;
+            Some(ash_core::Reference::Item {
+                target: ash_core::ItemRef {
+                    session_id: item.session_id,
+                    item_id: item.id,
+                    content_index: None,
+                },
+            })
         } else {
             None
         };
-        if self.is_stopping(&session) && !self.store.message_exists(message_id).await? {
-            return Err(AppError::Busy.into());
-        }
-        let (message, fresh) = self
+        let (item, fresh) = self
             .store
-            .send_mode(branch_id, message_id, input, None, reply_to, mode)
+            .send_mode(branch_id, item_id, input, None, reply_to, mode)
             .await?;
         if fresh {
-            if mode != ash_core::InputMode::Inject {
-                self.scheduler.enable(session.id);
-            }
+            tracing::debug!(target: "ash_app::execution", phase = "queued", session_id = %session.id, %branch_id, turn_id = %item.turn_id, %item_id);
+            self.request_progression(&session, InputCause::User(mode))
+                .await?;
             self.publish(
-                Change::MessageBaseline {
-                    range_id: uuid::Uuid::new_v4().to_string(),
-                    message: Arc::new(crate::MessageView::new(&message)),
+                Change::QueueChanged {
+                    session_id: session.id,
                 },
                 Some(&session),
             );
@@ -1502,38 +1565,54 @@ impl Runtime {
     async fn promote_input(
         &mut self,
         branch_id: BranchId,
-        message_id: MessageId,
-        execution_id: MessageId,
+        item_id: ItemId,
+        turn_id: TurnId,
     ) -> Result<()> {
         let branch = self.store.branch(branch_id).await?;
         let active = self
             .active
             .get(&branch.session_id)
             .ok_or(AppError::Conflict)?;
-        if active.message.id != execution_id
+        if active.turn.id != turn_id
+            || active.turn.branch_id != branch_id
             || active.receiving != Receiving::Open
             || active.cancellation.is_cancelled()
             || self.is_stopping(&active.session)
-            || active.reservations.contains_key(&message_id)
+            || active.reservations.contains_key(&item_id)
         {
             return Err(AppError::Conflict.into());
         }
-        let session = active.session.clone();
-        let storage::InputPromotion::Changed(message) = self
-            .store
-            .promote_input(branch_id, message_id, execution_id)
-            .await?
-        else {
-            return Ok(());
-        };
-        self.publish(
-            Change::MessageBaseline {
-                range_id: uuid::Uuid::new_v4().to_string(),
-                message: Arc::new(crate::MessageView::new(&message)),
-            },
-            Some(&session),
-        );
-        self.publish_session(session.id).await
+        if branch.head != Some(ash_core::TurnHead::Running { turn_id }) {
+            return Err(AppError::Conflict.into());
+        }
+        let item = self.store.item(item_id).await?;
+        let owner = self.store.turn(item.turn_id).await?;
+        if owner.branch_id != branch_id
+            || owner.state
+                != (ash_core::TurnState::Pending {
+                    first_item: item_id,
+                })
+            || !matches!(
+                &item.body,
+                ash_core::ItemBody::Message {
+                    source: ash_core::MessageSource::User,
+                    submission: Some(ash_core::Submission {
+                        original_mode: ash_core::InputMode::Followup,
+                        ..
+                    }),
+                    ..
+                }
+            )
+        {
+            return Err(AppError::Conflict.into());
+        }
+        self.active
+            .get_mut(&branch.session_id)
+            .ok_or(AppError::Conflict)?
+            .promoted
+            .insert(item_id);
+        self.settle_pending = true;
+        Ok(())
     }
     async fn pause_after_claim() {
         if std::env::var("ASH_FAULT_AT").ok().as_deref() != Some("after_claim") {
@@ -1548,8 +1627,12 @@ impl Runtime {
         })
         .await;
     }
-    async fn resolve_model(&mut self, mut session: Session) -> Result<Session> {
-        let desired = if self.store.bot_enabled(session.id).await?.is_some() {
+    pub(crate) async fn resolve_model(
+        &mut self,
+        mut session: Session,
+        is_bot: bool,
+    ) -> Result<Session> {
+        let desired = if is_bot {
             self.store
                 .bot_model_override(session.id)
                 .await?
@@ -1574,7 +1657,7 @@ impl Runtime {
         }
         Ok(session)
     }
-    fn at_capacity(&self) -> bool {
+    pub(crate) fn at_capacity(&self) -> bool {
         let waiting = self
             .agent_waits
             .iter()
@@ -1596,12 +1679,36 @@ impl Runtime {
                 continue;
             }
             let session = self.store.session(id).await?;
-            if self.is_stopping(&session) || self.store.bot_enabled(id).await? == Some(false) {
+            let stopping = self.is_stopping(&session);
+            let bot = if stopping {
+                None
+            } else {
+                self.store.bot_enabled(id).await?
+            };
+            let eligibility = Eligibility {
+                bot_enabled: bot,
+                paused: self.scheduler.is_paused(&id),
+                stopping,
+            };
+            if !eligibility.dispatchable() {
                 self.scheduler.pause(id);
                 continue;
             }
-            let session = self.resolve_model(session).await?;
-            let Some((input, message)) = self
+            let role = match bot {
+                Some(_) => ExecutionRole::Bot,
+                None => ExecutionRole::Ordinary,
+            };
+            let workspace = self.store.workspace(id).await?;
+            if !self
+                .store
+                .bot_workspace_allowed(session.root_id, workspace.id)
+                .await?
+            {
+                self.scheduler.pause(id);
+                continue;
+            }
+            let session = self.resolve_model(session, role.is_bot()).await?;
+            let Some((input, turn)) = self
                 .store
                 .claim_authorized(
                     session.selected_branch_id,
@@ -1621,27 +1728,23 @@ impl Runtime {
                 continue;
             };
             self.scheduler.started(id);
+            tracing::debug!(target: "ash_app::execution", phase = "admitted", session_id = %id, branch_id = %turn.branch_id, turn_id = %turn.id, item_id = %input.id);
             // The claim transaction is already durable. This pause exists only so a
             // fault-injection subprocess can be killed before the turn task is spawned.
             Self::pause_after_claim().await;
-            self.start(session.clone(), message.clone(), None).await;
-            self.publish(
-                Change::MessageBaseline {
-                    range_id: uuid::Uuid::new_v4().to_string(),
-                    message: Arc::new(crate::MessageView::new(&input)),
-                },
-                Some(&session),
+            self.start(
+                &session,
+                &turn,
+                vec![input.as_ref().clone()],
+                ExecutionEnvironment { workspace, role },
+                None,
             );
-            self.publish(
-                Change::MessageBaseline {
-                    range_id: uuid::Uuid::new_v4().to_string(),
-                    message: Arc::new(crate::MessageView::new(&message)),
-                },
-                Some(&session),
-            );
+            self.publish_started_turn(&session, &turn);
+            self.publish_input_item(&session, &input)?;
+            self.publish(Change::QueueChanged { session_id: id }, Some(&session));
             self.publish(
                 Change::Branch {
-                    branch: self.store.branch(session.selected_branch_id).await?,
+                    branch: (&self.store.branch(session.selected_branch_id).await?).into(),
                 },
                 Some(&session),
             );
@@ -1649,12 +1752,32 @@ impl Runtime {
         }
         Ok(())
     }
-    async fn start(
+    pub(crate) fn start(
         &mut self,
-        session: Session,
-        message: Arc<Message>,
+        session: &Session,
+        turn: &Turn,
+        confirmed: Vec<Item>,
+        environment: ExecutionEnvironment,
         compact_reply: Option<Reply<()>>,
     ) {
+        let TurnState::Running {
+            execution,
+            usage: durable_usage,
+            ..
+        } = turn.state
+        else {
+            return;
+        };
+        let (kind, current) = match execution {
+            TurnKind::Conversation => (ash_core::MessageKind::Normal, Some(turn.id)),
+            TurnKind::Compaction => (ash_core::MessageKind::Compaction, None),
+        };
+        let history = ExecutionHistory {
+            branch_id: turn.branch_id,
+            current,
+        };
+        let session_id = turn.session_id;
+        let message_id = MessageId::from(uuid::Uuid::from(turn.id));
         let resources = self.resources.clone();
         let models = self.models.clone();
         let store = self.store.clone();
@@ -1663,26 +1786,34 @@ impl Runtime {
         let cancellation = CancellationToken::new();
         let cancel = cancellation.clone();
         let saved = session.clone();
-        let running = message.clone();
+        let role = environment.role;
+        let mut confirmed_stats = crate::StatsAccumulator::new(
+            environment.workspace.id,
+            &environment.workspace.directory,
+        );
         let handle = self.tasks.spawn(async move {
-            let committer = Committer::new(running.id, events.clone());
-            let route = saved.config.model.as_str().to_owned();
-            let setup = resources.prepare_execution(&store, saved, &models, &running);
+            let committer = Committer::new(message_id, events.clone());
+            let setup = resources.prepare_execution(&store, saved, environment, &models, history);
             let setup = tokio::select! {
                 result = setup => result,
                 _ = cancel.cancelled() => Err(AshError::Cancelled),
             };
             match setup {
-                Ok(PreparedExecution { agent, context }) if !cancel.is_cancelled() => {
+                Ok(PreparedExecution {
+                    route,
+                    client,
+                    agent,
+                    context,
+                }) if !cancel.is_cancelled() => {
                     engine::run(
-                        models,
+                        client,
                         agent,
                         context,
                         engine::Execution {
-                            session_id: running.session_id,
-                            kind: running.kind(),
+                            session_id,
+                            kind,
                             committer,
-                            events: Events::new(running.id, route, events).with_inbox(),
+                            events: Events::new(message_id, route, events).with_inbox(),
                             cancellation: cancel,
                             limits,
                         },
@@ -1690,25 +1821,39 @@ impl Runtime {
                     .await
                 }
                 Ok(_) | Err(AshError::Cancelled) => {
-                    committer.finish(MessageResult::Cancelled, Usage::default())
+                    committer.finish(MessageResult::Cancelled, durable_usage)
                 }
                 Err(error) => {
-                    committer.finish(MessageResult::Failed(error.to_string()), Usage::default())
+                    committer.finish(MessageResult::Failed(error.to_string()), durable_usage)
                 }
             }
         });
+        let mut temporary_parts = crate::active_parts::ActiveParts::default();
+        temporary_parts.start_position = confirmed.last().map_or(0, |item| item.position + 1);
+        for item in &confirmed {
+            confirmed_stats.confirmed_item(item);
+        }
+        let confirmed_output = confirmed.iter().any(item_has_output);
         self.active.insert(
             session.id,
             ActiveExecution {
-                live_usage: message.usage(),
-                message: message.as_ref().clone(),
-                temporary_parts: crate::active_parts::ActiveParts::default(),
-                session,
+                live_usage: durable_usage,
+                published_usage: durable_usage,
+                confirmed_stats,
+                confirmed_output,
+                published_output: confirmed_output,
+                update_pending: false,
+                turn: turn.clone(),
+                confirmed,
+                temporary_parts,
+                session: session.clone(),
+                role,
                 cancellation,
                 task_id: handle.id(),
                 compact_reply,
                 reservations: HashMap::new(),
-                user_inputs: HashSet::new(),
+                promoted: HashSet::new(),
+                receipt_endpoints: HashMap::new(),
                 receiving: Receiving::Open,
                 staged: None,
             },
@@ -1718,7 +1863,7 @@ impl Runtime {
         let active = self
             .active
             .values_mut()
-            .find(|active| active.message.id == message_id)
+            .find(|active| active.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
             .ok_or(AppError::Conflict)?;
         active.receiving = Receiving::Closing;
         Ok(())
@@ -1730,7 +1875,7 @@ impl Runtime {
         let active = self
             .active
             .values()
-            .find(|a| a.message.id == message_id)
+            .find(|a| a.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
             .ok_or(AppError::Conflict)?;
         if active.receiving != Receiving::Open
             || active.cancellation.is_cancelled()
@@ -1740,46 +1885,123 @@ impl Runtime {
             return Err(AppError::Conflict.into());
         }
         let session_id = active.session.id;
-        let messages = self.store.inbox(active.message.branch_id).await?;
-        let active = self.active.get_mut(&session_id).ok_or(AppError::Conflict)?;
-        active.user_inputs.extend(
-            messages
-                .iter()
-                .filter(|message| message.origin() == Some(&ash_core::InputOrigin::User))
-                .map(|message| message.id),
-        );
-        if messages.is_empty() {
+        let branch_id = active.turn.branch_id;
+        let promoted = active.promoted.clone();
+        let mut items = self.store.inbox(branch_id).await?;
+        for id in &promoted {
+            if !items.iter().any(|item| item.id == *id) {
+                items.push(self.store.item(*id).await.map_err(|error| match error {
+                    AshError::App(AppError::NotFound) => AshError::App(AppError::Conflict),
+                    other => other,
+                })?);
+            }
+        }
+        let mut ordered = Vec::with_capacity(items.len());
+        for item in items {
+            let ash_core::ItemBody::Message {
+                source,
+                content,
+                submission: Some(submission),
+                ..
+            } = &item.body
+            else {
+                return Err(AppError::Conflict.into());
+            };
+            if submission.original_mode == ash_core::InputMode::Followup
+                && !promoted.contains(&item.id)
+            {
+                continue;
+            }
+            let input = crate::turn_parts::input(item.id, source, content)?;
+            ordered.push((submission.queue_order, item, input));
+        }
+        ordered.sort_by_key(|(order, _, _)| *order);
+        if ordered.is_empty() {
             return Ok(None);
         }
+        let active = self.active.get_mut(&session_id).ok_or(AppError::Conflict)?;
         let part_id = PartId::new();
-        let inputs = messages
-            .into_iter()
-            .map(|message| {
-                let input = engine::InboxInput {
-                    id: message.id,
-                    content: Arc::new(message.model_input()),
-                };
-                active.reservations.insert(
-                    message.id,
+        let mut inputs = Vec::with_capacity(ordered.len());
+        for (_, item, input) in ordered {
+            inputs.push(engine::InboxInput {
+                id: MessageId::from(uuid::Uuid::from(item.id)),
+                content: Arc::new(input),
+            });
+            if active
+                .reservations
+                .insert(
+                    item.id,
                     Reservation {
                         part_id,
-                        input: message,
+                        input: item,
                     },
-                );
-                input
-            })
-            .collect();
+                )
+                .is_some()
+            {
+                return Err(AppError::Conflict.into());
+            }
+        }
         Ok(Some(engine::InputBatch { part_id, inputs }))
+    }
+    pub(crate) async fn collaboration_input_available(
+        &self,
+        session_id: SessionId,
+    ) -> Result<bool> {
+        let active = self.active.get(&session_id).ok_or(AppError::Conflict)?;
+        if active.receiving != Receiving::Open
+            || active.cancellation.is_cancelled()
+            || self.is_stopping(&active.session)
+        {
+            return Ok(false);
+        }
+        self.store
+            .input_available(
+                active.turn.branch_id,
+                active.turn.id,
+                active.promoted.clone(),
+                active.reservations.keys().copied().collect(),
+            )
+            .await
+    }
+    async fn accept_initial(&mut self, message_id: MessageId) -> Result<()> {
+        let turn_id = TurnId::from(uuid::Uuid::from(message_id));
+        let active = self
+            .active
+            .values()
+            .find(|active| active.turn.id == turn_id)
+            .ok_or(AppError::Conflict)?;
+        if active.cancellation.is_cancelled() || self.is_stopping(&active.session) {
+            return Err(AshError::Cancelled);
+        }
+        let ash_core::TurnState::Running { usage, .. } = &active.turn.state else {
+            return Err(AppError::Conflict.into());
+        };
+        let session_id = active.session.id;
+        let expected_next_position = active.confirmed.last().map_or(0, |item| item.position + 1);
+        let batch = storage::transactions::Confirmation {
+            expected_next_position,
+            items: Vec::new(),
+            consume: Vec::new(),
+            accept_initial: true,
+            usage: *usage,
+        };
+        let (turn, confirmed) = self.store.confirm(turn_id, batch, HashSet::new()).await?;
+        let active = self.active.get_mut(&session_id).ok_or(AppError::Conflict)?;
+        active.turn = turn;
+        active.confirmed = confirmed;
+        tracing::debug!(target: "ash_app::execution", phase = "input_accepted", %session_id, %turn_id);
+        Ok(())
     }
     async fn engine_event(&mut self, event: EngineEvent) -> Result<()> {
         let observed = |id: MessageId| {
             self.watchers
                 .values()
-                .any(|watcher| watcher.active.contains(&id))
+                .any(|watcher| watcher.active.contains(&TurnId::from(uuid::Uuid::from(id))))
         };
         let message_id = match &event {
             EngineEvent::Commit(request) => request.message_id,
-            EngineEvent::Inbox { message_id, .. }
+            EngineEvent::AcceptInput { message_id, .. }
+            | EngineEvent::Inbox { message_id, .. }
             | EngineEvent::CloseInbox { message_id, .. }
             | EngineEvent::Stage { message_id, .. }
             | EngineEvent::Inspect { message_id, .. }
@@ -1787,85 +2009,89 @@ impl Runtime {
             | EngineEvent::Tool { message_id, .. } => *message_id,
         };
         let observed = observed(message_id);
-        let changed_session = match event {
-            EngineEvent::Inbox { message_id, reply } => {
-                let result = self.receive_inputs(message_id).await;
-                let _ = reply.send(result);
-                return Ok(());
-            }
-            EngineEvent::CloseInbox { message_id, reply } => {
-                let _ = reply.send(self.close_inbox(message_id));
-                return Ok(());
-            }
-            EngineEvent::Commit(request) => return self.commit(request).await,
-            EngineEvent::Stage { message_id, parts } => {
-                let active = self
-                    .active
-                    .values_mut()
-                    .find(|active| active.message.id == message_id)
-                    .ok_or(AppError::Conflict)?;
-                if parts.iter().any(|part| {
-                    active
-                        .message
-                        .parts
-                        .iter()
-                        .any(|confirmed| confirmed.id == part.id)
-                }) {
-                    return Err(AppError::Conflict.into());
-                }
-                active.temporary_parts.stage(&parts, observed)?;
-                active.staged = Some(parts);
-                self.dirty_messages.insert(message_id);
-                None
-            }
-            EngineEvent::Inspect { message_id, reply } => {
-                let result = self
-                    .active
-                    .values()
-                    .find(|active| active.message.id == message_id)
-                    .map(|active| active.temporary_parts.parts.clone())
-                    .ok_or_else(|| AppError::NotFound.into());
-                let _ = reply.send(result);
-                return Ok(());
-            }
-            EngineEvent::Change {
-                message_id,
-                changes,
-                usage,
-            } => {
-                let Some(active) = self
-                    .active
-                    .values_mut()
-                    .find(|a| a.message.id == message_id)
-                else {
+        let changed_session =
+            match event {
+                EngineEvent::AcceptInput { message_id, reply } => {
+                    let result = self.accept_initial(message_id).await;
+                    let _ = reply.send(result);
                     return Ok(());
-                };
-                let old = active.current_step();
-                for change in changes {
-                    active.temporary_parts.apply(change, observed)?;
                 }
-                active.live_usage = usage;
-                let current = active.current_step();
-                let changed = activity_changed(old.as_ref(), current.as_ref());
-                self.dirty_messages.insert(message_id);
-                changed.then_some(active.session.id)
-            }
-            EngineEvent::Tool { message_id, part } => {
-                let Some(active) = self
-                    .active
-                    .values_mut()
-                    .find(|a| a.message.id == message_id)
-                else {
+                EngineEvent::Inbox { message_id, reply } => {
+                    let result = self.receive_inputs(message_id).await;
+                    let _ = reply.send(result);
                     return Ok(());
-                };
-                let old = active.current_step();
-                active.temporary_parts.put(*part, observed)?;
-                let current = active.current_step();
-                let changed = activity_changed(old.as_ref(), current.as_ref());
-                self.dirty_messages.insert(message_id);
-                changed.then_some(active.session.id)
-            }
-        };
+                }
+                EngineEvent::CloseInbox { message_id, reply } => {
+                    let _ = reply.send(self.close_inbox(message_id));
+                    return Ok(());
+                }
+                EngineEvent::Commit(request) => return self.commit(request).await,
+                EngineEvent::Stage { message_id, parts } => {
+                    let Some(active) = self.active.values_mut().find(|active| {
+                        active.turn.id == TurnId::from(uuid::Uuid::from(message_id))
+                    }) else {
+                        return Ok(());
+                    };
+                    if parts.iter().any(|part| {
+                        active.confirmed.iter().any(|confirmed| {
+                            confirmed.id == ItemId::from(uuid::Uuid::from(part.id))
+                        })
+                    }) {
+                        return Err(AppError::Conflict.into());
+                    }
+                    active.temporary_parts.stage(&parts, observed)?;
+                    active.staged = Some(parts);
+                    active.update_pending = true;
+                    None
+                }
+                EngineEvent::Inspect { message_id, reply } => {
+                    let result = self
+                        .active
+                        .values()
+                        .find(|active| active.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
+                        .map(|active| active.temporary_parts.parts.clone())
+                        .ok_or_else(|| AppError::NotFound.into());
+                    let _ = reply.send(result);
+                    return Ok(());
+                }
+                EngineEvent::Change {
+                    message_id,
+                    changes,
+                    usage,
+                } => {
+                    let Some(active) = self
+                        .active
+                        .values_mut()
+                        .find(|a| a.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
+                    else {
+                        return Ok(());
+                    };
+                    let old = active.current_step();
+                    for change in changes {
+                        active.temporary_parts.apply(change, observed)?;
+                    }
+                    active.live_usage = usage;
+                    let current = active.current_step();
+                    let changed = activity_changed(old.as_ref(), current.as_ref());
+                    active.update_pending = true;
+                    changed.then_some(active.session.id)
+                }
+                EngineEvent::Tool { message_id, part } => {
+                    let Some(active) = self
+                        .active
+                        .values_mut()
+                        .find(|a| a.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
+                    else {
+                        return Ok(());
+                    };
+                    let old = active.current_step();
+                    active.temporary_parts.put(*part, observed)?;
+                    let current = active.current_step();
+                    let changed = activity_changed(old.as_ref(), current.as_ref());
+                    active.update_pending = true;
+                    changed.then_some(active.session.id)
+                }
+            };
         if self
             .active
             .values()
@@ -1882,119 +2108,203 @@ impl Runtime {
     }
     async fn commit(&mut self, request: CommitRequest) -> Result<()> {
         self.settle_pending = true;
+        let turn_id = TurnId::from(uuid::Uuid::from(request.message_id));
         let Some(session) = self
             .active
             .values()
-            .find(|a| a.message.id == request.message_id)
-            .map(|a| a.session.clone())
+            .find(|active| active.turn.id == turn_id)
+            .map(|active| active.session.clone())
         else {
             let _ = request.reply.send(Err(AppError::Conflict.into()));
             return Ok(());
         };
-        let part_ids: HashSet<_> = request.part_ids.iter().copied().collect();
-        let parts = self
-            .active
-            .get_mut(&session.id)
-            .and_then(|active| active.staged.take());
-        let Some(parts) = parts else {
+        let active = self.active.get_mut(&session.id).ok_or(AppError::Conflict)?;
+        let Some(parts) = active.staged.take() else {
             let _ = request.reply.send(Err(AppError::Conflict.into()));
             return Ok(());
         };
-        let valid = part_ids.len() == request.part_ids.len()
-            && parts
+        let part_ids: HashSet<_> = request.part_ids.iter().copied().collect();
+        if part_ids.len() != request.part_ids.len()
+            || !parts
                 .iter()
                 .map(|part| part.id)
                 .eq(request.part_ids.iter().copied())
-            && self
-                .active
-                .get(&session.id)
-                .is_some_and(|active| request.usage.covers(active.live_usage));
-        if !valid {
-            let _ = request.reply.send(Err(AppError::Conflict.into()));
-            return Ok(());
-        }
-        let consumed = parts
-            .iter()
-            .flat_map(|part| match &part.body {
-                PartBody::Received { input_ids } => input_ids
-                    .iter()
-                    .map(|id| (*id, part.id))
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        if (!consumed.is_empty() && consumed.len() != self.active[&session.id].reservations.len())
-            || consumed.iter().any(|(id, part)| {
-                self.active[&session.id]
-                    .reservations
-                    .get(id)
-                    .is_none_or(|r| r.part_id != *part)
-            })
+            || !request.usage.covers(active.live_usage)
         {
             let _ = request.reply.send(Err(AppError::Conflict.into()));
             return Ok(());
         }
-        let mut candidate = self.active[&session.id].message.clone();
-        if let Err(error) = candidate.confirm(parts.as_ref().to_vec(), request.usage) {
-            let _ = request.reply.send(Err(error));
-            return Ok(());
-        }
-        let mut received_inputs = Vec::new();
-        for (id, part) in &consumed {
-            let mut input = self.active[&session.id].reservations[id]
-                .input
-                .as_ref()
-                .clone();
-            if let Err(error) = input.consume(candidate.part_reference(*part)) {
+        let (batch, promoted, endpoints) = match confirmation_batch(
+            &active.turn,
+            &active.confirmed,
+            &parts,
+            request.usage,
+            &active.reservations,
+            &active.promoted,
+            &active.receipt_endpoints,
+        ) {
+            Ok(batch) => batch,
+            Err(error) => {
                 let _ = request.reply.send(Err(error));
                 return Ok(());
             }
-            received_inputs.push(input);
-        }
+        };
+        let consumed = batch.consume.clone();
+        let changed: HashSet<_> = consumed
+            .iter()
+            .copied()
+            .chain(batch.items.iter().map(|item| item.id))
+            .collect();
         self.flush_messages();
-        match self
-            .store
-            .confirm(request.message_id, parts, request.usage, consumed.clone())
-            .await
-        {
-            Ok(parts) => {
+        let timeline_before = self
+            .active
+            .get(&session.id)
+            .map(|active| {
+                active
+                    .temporary_parts
+                    .timeline_facts(turn_id)
+                    .into_iter()
+                    .filter(|fact| changed.contains(&fact.cursor.item_id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        match self.store.confirm(turn_id, batch, promoted).await {
+            Ok((turn, confirmed)) => {
+                tracing::debug!(target: "ash_app::execution", phase = "confirmed", session_id = %session.id, %turn_id, items = changed.len(), consumed = consumed.len());
+                for item_id in &changed {
+                    tracing::debug!(target: "ash_app::execution", phase = "item_confirmed", session_id = %session.id, %turn_id, %item_id);
+                }
+                let mut budget = crate::PAGE_BYTES;
+                let updates: Vec<_> = confirmed
+                    .iter()
+                    .filter(|item| changed.contains(&item.id))
+                    .filter_map(|item| {
+                        crate::ItemOverview::new(
+                            item,
+                            crate::ItemDurability::Confirmed,
+                            &mut budget,
+                        )
+                    })
+                    .collect();
+                let timeline_after = updates
+                    .iter()
+                    .filter_map(crate::storage::timeline::from_live)
+                    .collect::<Vec<_>>();
+                let timeline_changed = timeline_before != timeline_after;
+                let mut output_change = None;
+                let mut stats_change = None;
                 if let Some(active) = self.active.get_mut(&session.id) {
-                    active
-                        .reservations
-                        .retain(|_, reservation| !part_ids.contains(&reservation.part_id));
-                    active.message = candidate;
+                    for id in &consumed {
+                        active.reservations.remove(id);
+                        active.promoted.remove(id);
+                    }
+                    active.turn = turn.clone();
+                    active.receipt_endpoints = endpoints;
+                    let previous_stats = active.stats();
+                    // Confirmation appends immutable Items; temporary parts never enter this tally.
+                    for item in confirmed.iter().skip(active.confirmed.len()) {
+                        active.confirmed_output |= item_has_output(item);
+                        active.confirmed_stats.confirmed_item(item);
+                    }
+                    let stats = active.stats();
+                    stats_change = (stats != previous_stats).then_some(stats);
+                    active.confirmed = confirmed;
                     active.temporary_parts.discard_confirmed();
+                    if active.published_output != active.confirmed_output {
+                        active.published_output = active.confirmed_output;
+                        output_change = Some(active.confirmed_output);
+                    }
+                    active.temporary_parts.start_position =
+                        active.confirmed.last().map_or(0, |item| item.position + 1);
                     active.live_usage = request.usage;
                 }
-                let visible = parts
-                    .iter()
-                    .filter(|part| !part.body.is_internal())
-                    .map(|part| part.id)
-                    .collect();
-                self.publish(
-                    Change::MessageUpdate {
-                        update: crate::MessageUpdate {
+                if timeline_changed {
+                    self.publish(
+                        Change::TimelineChanged {
                             session_id: session.id,
-                            message_id: request.message_id,
-                            state: self
-                                .active
-                                .get(&session.id)
-                                .map(|active| active.message.state.clone()),
-                            overview: self.active.get(&session.id).map(Self::active_overview),
-                            parts: Vec::new(),
-                            operations: vec![crate::PartOperation::Confirm { part_ids: visible }],
+                            turn_id,
+                        },
+                        Some(&session),
+                    );
+                }
+                for item in updates {
+                    self.publish(
+                        Change::ItemUpdate {
+                            update: crate::ItemUpdate {
+                                session_id: session.id,
+                                turn_id,
+                                item,
+                            },
+                        },
+                        Some(&session),
+                    );
+                }
+                for item_id in changed
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.watchers
+                            .values()
+                            .any(|watcher| watcher.wants_detail(*id))
+                    })
+                    .collect::<Vec<_>>()
+                {
+                    match self.store.item_detail(session.id, item_id).await {
+                        Ok(detail) => self.publish(
+                            Change::ItemDetailUpdate {
+                                session_id: session.id,
+                                turn_id,
+                                item_id,
+                                operation: crate::ItemDetailOperation::Replace {
+                                    detail: Box::new(detail),
+                                },
+                            },
+                            Some(&session),
+                        ),
+                        Err(AshError::App(reason @ AppError::ItemTooLarge { .. })) => {
+                            self.watchers.retain(|_, watcher| {
+                                if watcher.wants_detail(item_id) {
+                                    watcher.close(reason);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        Err(_) => {
+                            tracing::error!(session_id = %session.id, %turn_id, %item_id, "cannot publish confirmed item detail")
+                        }
+                    }
+                }
+                self.publish(
+                    Change::TurnUpdate {
+                        update: crate::TurnUpdate {
+                            session_id: session.id,
+                            turn_id,
+                            state: Some(turn.state),
+                            has_output: output_change,
+                            stats: stats_change,
+                            copy_item_id: None,
                         },
                     },
                     Some(&session),
                 );
-                for input in received_inputs {
-                    self.publish_metadata(&input, &session);
+                if !consumed.is_empty() {
+                    self.publish(
+                        Change::QueueChanged {
+                            session_id: session.id,
+                        },
+                        Some(&session),
+                    );
                 }
                 let _ = request.reply.send(Ok(parts));
                 self.publish_session(session.id).await?;
                 self.scheduler.wake();
             }
             Err(error) => {
+                // No successful confirmation was acknowledged; diagnostics cannot
+                // establish whether an external or storage effect took place.
+                tracing::warn!(target: "ash_app::execution", phase = "confirmation_failed", session_id = %session.id, %turn_id, acknowledged = false);
                 let _ = request.reply.send(Err(error));
             }
         }
@@ -2008,6 +2318,7 @@ impl Runtime {
         >,
     ) -> Result<()> {
         self.settle_pending = true;
+        self.goal_drivers.wake();
         let (task_id, outcome) = match result {
             Ok(completed) => completed,
             Err(error) => {
@@ -2019,7 +2330,7 @@ impl Runtime {
                 (
                     error.id(),
                     engine::ExecutionOutcome {
-                        message_id: active.message.id,
+                        message_id: MessageId::from(uuid::Uuid::from(active.turn.id)),
                         result: MessageResult::Failed(format!("execution task failed: {error}")),
                         usage: active.live_usage,
                     },
@@ -2033,65 +2344,75 @@ impl Runtime {
             }
         }
         self.flush_messages();
+        let turn_id = TurnId::from(uuid::Uuid::from(outcome.message_id));
         let id = self
             .active
             .iter()
-            .find(|(_, a)| a.task_id == task_id && a.message.id == outcome.message_id)
+            .find(|(_, a)| a.task_id == task_id && a.turn.id == turn_id)
             .map(|(id, _)| *id)
             .ok_or(AppError::Conflict)?;
-        let mut active = self.active.remove(&id).ok_or(AppError::Conflict)?;
-        let (message, notification) = self
-            .store
-            .finish_execution(outcome.message_id, outcome.result, outcome.usage)
-            .await?;
-        if message.result().is_some_and(MessageResult::pauses_queue)
-            || (matches!(message.result(), Some(MessageResult::Cancelled))
-                && self.store.bot_enabled(id).await?.is_some())
-        {
-            self.pause_session(id).await?;
-        }
-        self.dirty_messages.remove(&message.id);
-        active.temporary_parts.clear(true);
-        active.message.state = message.state.clone();
-        let update = crate::MessageUpdate {
-            session_id: id,
-            message_id: message.id,
-            state: Some(message.state.clone()),
-            overview: None,
-            parts: Vec::new(),
-            operations: active.temporary_parts.drain(),
+        let live = self.active[&id].live_usage;
+        let usage = Usage {
+            input_tokens: outcome.usage.input_tokens.max(live.input_tokens),
+            output_tokens: outcome.usage.output_tokens.max(live.output_tokens),
+            generation_ms: outcome.usage.generation_ms.max(live.generation_ms),
         };
-        match Self::active_view(&active) {
-            Ok(visible) => self.publish(
-                Change::MessageUpdate {
-                    update: crate::MessageUpdate {
-                        overview: Some(visible.overview.clone()),
-                        parts: visible.parts.clone(),
-                        ..update
-                    },
-                },
-                Some(&active.session),
-            ),
-            Err(AshError::App(reason @ AppError::MessageTooLarge { .. })) => {
-                // A public read limit must not interrupt committed execution cleanup.
-                let change = Change::MessageUpdate { update };
-                self.watchers.retain(|_, watcher| {
-                    let matches = !watcher
-                        .matching(
-                            &change,
-                            Some(active.session.project_id),
-                            Some(id),
-                            Some(active.session.root_id),
-                        )
-                        .is_empty();
-                    if matches {
-                        watcher.close(reason);
-                    }
-                    !matches
-                });
+        let result = match outcome.result {
+            MessageResult::Yielded => ash_core::TurnResult::Yielded,
+            MessageResult::Stopped(reason) => ash_core::TurnResult::Stopped(reason),
+            MessageResult::Cancelled => ash_core::TurnResult::Cancelled,
+            MessageResult::Interrupted => ash_core::TurnResult::Interrupted,
+            MessageResult::Truncated => ash_core::TurnResult::Truncated,
+            MessageResult::Failed(error) => ash_core::TurnResult::Failed(error),
+            MessageResult::Preserved => {
+                ash_core::TurnResult::Failed("engine returned a non-execution result".into())
             }
-            Err(error) => return Err(error),
+        };
+        let (turn, notification) = self
+            .store
+            .finish_execution(turn_id, result.clone(), usage)
+            .await?;
+        let outcome = match &result {
+            ash_core::TurnResult::Yielded => "yielded",
+            ash_core::TurnResult::Stopped(_) => "stopped",
+            ash_core::TurnResult::Cancelled => "cancelled",
+            ash_core::TurnResult::Interrupted => "interrupted",
+            ash_core::TurnResult::Truncated => "truncated",
+            ash_core::TurnResult::Failed(_) => "failed",
+        };
+        tracing::debug!(target: "ash_app::execution", phase = "finished", session_id = %id, %turn_id, outcome);
+        let mut active = self.active.remove(&id).ok_or(AppError::Conflict)?;
+        self.goal_round_finished(&turn).await?;
+        if progression::pause_after_completion(&result, active.role.is_bot()) {
+            self.scheduler.pause(id);
         }
+        active.temporary_parts.clear(true);
+        for change in active.temporary_parts.take_changes(turn_id) {
+            if let crate::active_parts::ActiveChange::Remove(item_ids) = change {
+                self.publish(
+                    Change::ItemsRemoved {
+                        session_id: id,
+                        turn_id,
+                        item_ids,
+                    },
+                    Some(&active.session),
+                );
+            }
+        }
+        self.publish(
+            Change::TurnUpdate {
+                update: crate::TurnUpdate {
+                    session_id: id,
+                    turn_id,
+                    state: Some(turn.state.clone()),
+                    has_output: (active.published_output != active.confirmed_output)
+                        .then_some(active.confirmed_output),
+                    stats: Some(active.stats()),
+                    copy_item_id: crate::confirmed_copy_item(&active.confirmed),
+                },
+            },
+            Some(&active.session),
+        );
         self.publish(
             Change::QueueChanged { session_id: id },
             Some(&active.session),
@@ -2102,9 +2423,9 @@ impl Runtime {
             self.publish_agent_input(&parent, input, true).await?;
         }
         if let Some(reply) = active.compact_reply {
-            let result = match message.result() {
-                Some(MessageResult::Failed(error)) => Err(AshError::Config(error.clone().into())),
-                Some(MessageResult::Cancelled) => Err(AshError::Cancelled),
+            let result = match result {
+                ash_core::TurnResult::Failed(error) => Err(AshError::Config(error.into())),
+                ash_core::TurnResult::Cancelled => Err(AshError::Cancelled),
                 _ => Ok(()),
             };
             let _ = reply.send(result);
@@ -2113,342 +2434,365 @@ impl Runtime {
         Ok(())
     }
     fn schedule_update(&mut self) {
-        if self.next_message_update.is_none() && !self.dirty_messages.is_empty() {
+        if self.next_message_update.is_none()
+            && self.active.values().any(|active| active.update_pending)
+        {
             self.next_message_update = Some(Instant::now() + Duration::from_millis(50));
         }
     }
-    fn active_view(active: &ActiveExecution) -> Result<Arc<crate::MessageView>> {
-        let overview = Self::active_overview(active);
-        let parts = active
-            .message
-            .parts
+    fn materialize_temporary(
+        active: Option<&ActiveExecution>,
+        turn_id: TurnId,
+        slots: Vec<crate::storage::turn_reads::SelectedItem>,
+    ) -> Result<Vec<crate::ItemOverview>> {
+        use crate::storage::turn_reads::SelectedItem;
+        let wanted = slots
             .iter()
-            .enumerate()
-            .filter(|(_, part)| overview.outside.contains(&part.id))
-            .filter_map(|(position, part)| {
-                crate::PartView::new(part, crate::PartDurability::Confirmed, position as u64)
+            .filter_map(|slot| match slot {
+                SelectedItem::Temporary(cursor) => Some(cursor.item_id),
+                _ => None,
             })
-            .chain(
+            .collect::<HashSet<_>>();
+        let mut views = active
+            .filter(|active| active.turn.id == turn_id)
+            .map(|active| {
                 active
                     .temporary_parts
-                    .parts
-                    .iter()
-                    .filter(|part| overview.outside.contains(&part.id))
-                    .filter_map(|part| active.temporary_parts.view(part)),
-            )
-            .collect();
-        let mut message = crate::MessageView::with_parts(&active.message, parts, overview);
-        match &mut message.state {
-            MessageState::Assistant {
-                execution: MessageExecution::Running { usage, .. },
-            }
-            | MessageState::Compaction {
-                execution: MessageExecution::Running { usage, .. },
-            } => *usage = active.live_usage,
-            _ => {}
-        }
-        let mut bytes = ash_core::ByteCount(0);
-        serde_json::to_writer(&mut bytes, &message)
-            .map_err(|error| AshError::Storage(error.into()))?;
-        if bytes.0 > crate::MESSAGE_BYTES {
-            return Err(AppError::MessageTooLarge {
-                message_id: active.message.id,
-            }
-            .into());
-        }
-        Ok(Arc::new(message))
-    }
-    fn active_overview(active: &ActiveExecution) -> crate::MessageOverview {
-        let mut overview = crate::MessageOverview::from_parts(
-            &active.message,
-            active.message.parts.iter().map(|part| (part, false)).chain(
-                active
-                    .temporary_parts
-                    .parts
-                    .iter()
-                    .map(|part| (part, active.temporary_parts.is_active(part))),
-            ),
-            active
-                .message
-                .parts
-                .iter()
-                .rev()
-                .find(|part| !part.body.is_internal())
-                .map(|part| part.id),
-        );
-        overview.user_receipts = active
-            .message
-            .parts
-            .iter()
+                    .views_for(turn_id, &wanted)
+                    .into_iter()
+                    .map(|item| (item.id, item))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        let mut remaining = crate::PAGE_BYTES;
+        let count = slots.len();
+        slots
+            .into_iter()
             .enumerate()
-            .map(|(position, part)| (position as u64, part))
-            .chain(
-                active
-                    .temporary_parts
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, part)| {
-                        (active.temporary_parts.start_position + offset as u64, part)
-                    }),
-            )
-            .filter_map(|(position, part)| {
-                let PartBody::Received { input_ids } = &part.body else {
-                    return None;
+            .map(|(index, slot)| {
+                let mut item = match slot {
+                    SelectedItem::Stored(item) => *item,
+                    SelectedItem::Temporary(cursor) => views
+                        .remove(&cursor.item_id)
+                        .filter(|item| item.position == cursor.position)
+                        .ok_or(AppError::Conflict)?,
                 };
-                let input_ids: Vec<_> = input_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| active.user_inputs.contains(id))
-                    .collect();
-                (!input_ids.is_empty()).then_some(crate::UserReceipt {
-                    part_id: part.id,
-                    position,
-                    input_ids,
-                })
+                let allotted = (remaining / (count - index)).min(crate::MESSAGE_TEXT_BYTES);
+                let mut allocation = allotted;
+                if let crate::ItemPreview::Message {
+                    content,
+                    has_detail,
+                    ..
+                } = &mut item.body
+                {
+                    for entry in content {
+                        if let crate::MessageContentView::Text { text, truncated } = entry {
+                            if text.len() > allocation {
+                                let mut end = allocation;
+                                while !text.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                text.truncate(end);
+                                *truncated = true;
+                                *has_detail = true;
+                            }
+                            allocation -= text.len();
+                        }
+                    }
+                }
+                remaining -= allotted - allocation;
+                Ok(item)
             })
-            .collect();
-        let mut outside: HashSet<_> = overview.outside.iter().copied().collect();
-        for receipt in &overview.user_receipts {
-            if outside.insert(receipt.part_id) {
-                overview.process_count -= 1;
+            .collect()
+    }
+    fn materialize_timeline(
+        active: Option<&ActiveExecution>,
+        turn_id: TurnId,
+        page: crate::storage::timeline::SelectedTimeline,
+    ) -> Result<crate::ReadPage> {
+        use crate::storage::timeline::SelectedRow;
+        let mut slots = Vec::new();
+        let mut groups = Vec::new();
+        for row in page.rows {
+            match row {
+                SelectedRow::Item(item) => {
+                    slots.push(item);
+                    groups.push(None);
+                }
+                SelectedRow::Group {
+                    start,
+                    end,
+                    item_count,
+                    stats,
+                    active,
+                    failed,
+                } => groups.push(Some(crate::TimelineRow::Group {
+                    start,
+                    end,
+                    item_count,
+                    stats,
+                    active,
+                    failed,
+                })),
             }
         }
-        overview.outside = active
-            .message
-            .parts
-            .iter()
-            .chain(&active.temporary_parts.parts)
-            .filter(|part| outside.contains(&part.id))
-            .map(|part| part.id)
-            .collect();
-        overview
+        let mut items = Self::materialize_temporary(active, turn_id, slots)?.into_iter();
+        let rows = groups
+            .into_iter()
+            .map(|group| match group {
+                Some(row) => Ok(row),
+                None => Ok(crate::TimelineRow::Item {
+                    item: items.next().ok_or(AppError::Conflict)?,
+                }),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(crate::ReadPage::Timeline {
+            page: crate::TimelinePage {
+                range: page.range,
+                rows,
+            },
+        })
+    }
+    fn temporary_identities(facts: &[crate::storage::timeline::Fact]) -> Vec<crate::ItemCursor> {
+        facts.iter().map(|fact| fact.cursor).collect()
+    }
+    fn overlay_history(page: &mut crate::TurnHistoryPage, active: &ActiveExecution) {
+        let Some(view) = page.turns.iter_mut().find(|view| view.id == active.turn.id) else {
+            return;
+        };
+        if view
+            .stats
+            .as_ref()
+            .is_some_and(|stats| stats.coverage == crate::StatsCoverage::Loaded)
+        {
+            return;
+        }
+        let mut turn = active.turn.clone();
+        if let ash_core::TurnState::Running { usage, .. } = &mut turn.state {
+            *usage = active.live_usage;
+        }
+        let view = Arc::make_mut(view);
+        view.state = turn.state;
+        view.has_output = active.confirmed_output || active.temporary_parts.has_output();
+        if let Some(part) = active.temporary_parts.parts.iter().rev().find(|part| {
+            !part.body.is_internal() && !matches!(part.body, PartBody::Received { .. })
+        }) {
+            page.range.messages_complete = false;
+            page.items.retain(|item| {
+                item.turn_id != turn.id
+                    || (item.position == 0
+                        && matches!(
+                            &item.body,
+                            crate::ItemPreview::Message {
+                                submission: Some(_),
+                                ..
+                            }
+                        ))
+            });
+            if matches!(part.body, PartBody::Text { .. } | PartBody::Image { .. }) {
+                if let Some(item) = active.temporary_parts.view(part, turn.id) {
+                    page.items.push(item);
+                }
+            }
+        }
+        let max = crate::PAGE_BYTES / 1024;
+        if page.items.len() > max {
+            page.range.messages_complete = false;
+            page.items.drain(..page.items.len() - max);
+        }
+        let per_item = (crate::PAGE_BYTES / page.items.len().max(1)).min(crate::MESSAGE_TEXT_BYTES);
+        for item in &mut page.items {
+            if let crate::ItemPreview::Message {
+                content,
+                has_detail,
+                ..
+            } = &mut item.body
+            {
+                let mut remaining = per_item;
+                for content in content {
+                    if let crate::MessageContentView::Text { text, truncated } = content {
+                        if text.len() > remaining {
+                            let mut end = remaining;
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            text.truncate(end);
+                            *truncated = true;
+                            *has_detail = true;
+                        }
+                        remaining = remaining.saturating_sub(text.len());
+                    }
+                }
+            }
+        }
     }
     fn flush_messages(&mut self) {
         self.next_message_update = None;
-        for id in std::mem::take(&mut self.dirty_messages) {
-            if let Some((update, session)) = self
-                .active
-                .values_mut()
-                .find(|a| a.message.id == id)
-                .map(|active| {
-                    let mut state = active.message.state.clone();
-                    match &mut state {
-                        MessageState::Assistant {
-                            execution: MessageExecution::Running { usage, .. },
-                        }
-                        | MessageState::Compaction {
-                            execution: MessageExecution::Running { usage, .. },
-                        } => *usage = active.live_usage,
-                        _ => {}
-                    }
-                    (
-                        crate::MessageUpdate {
-                            session_id: active.session.id,
-                            message_id: id,
-                            state: Some(state),
-                            overview: Some(Self::active_overview(active)),
-                            parts: Vec::new(),
-                            operations: active.temporary_parts.drain(),
-                        },
-                        active.session.clone(),
-                    )
-                })
-            {
-                self.publish(Change::MessageUpdate { update }, Some(&session));
+        let timeline_turns = self
+            .watchers
+            .values()
+            .flat_map(|watcher| watcher.ranges.values())
+            .flat_map(|ranges| ranges.values())
+            .filter_map(|range| match range {
+                ReadRange::Timeline { turn_id, .. } => Some(*turn_id),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let mut publications = Vec::new();
+        let mut oversized = HashSet::new();
+        for active in self.active.values_mut() {
+            if !std::mem::take(&mut active.update_pending) {
+                continue;
             }
+            let turn_id = active.turn.id;
+            let session = active.session.clone();
+            if timeline_turns.contains(&turn_id) && active.temporary_parts.timeline_changed(turn_id)
+            {
+                publications.push((
+                    Change::TimelineChanged {
+                        session_id: session.id,
+                        turn_id,
+                    },
+                    session.clone(),
+                ));
+            }
+            for change in active.temporary_parts.take_changes(turn_id) {
+                let change = match change {
+                    crate::active_parts::ActiveChange::Upsert(item) => Change::ItemUpdate {
+                        update: crate::ItemUpdate {
+                            session_id: session.id,
+                            turn_id,
+                            item: *item,
+                        },
+                    },
+                    crate::active_parts::ActiveChange::Remove(item_ids) => Change::ItemsRemoved {
+                        session_id: session.id,
+                        turn_id,
+                        item_ids,
+                    },
+                    crate::active_parts::ActiveChange::RefreshDetail { item_id } => {
+                        if !self
+                            .watchers
+                            .values()
+                            .any(|watcher| watcher.wants_detail(item_id))
+                        {
+                            continue;
+                        }
+                        match Self::active_detail(active, item_id) {
+                            Ok(Some(detail)) => Change::ItemDetailUpdate {
+                                session_id: session.id,
+                                turn_id,
+                                item_id,
+                                operation: crate::ItemDetailOperation::Replace {
+                                    detail: Box::new(detail),
+                                },
+                            },
+                            Ok(None) => continue,
+                            Err(AshError::App(AppError::ItemTooLarge { .. })) => {
+                                oversized.insert(item_id);
+                                continue;
+                            }
+                            Err(_) => {
+                                tracing::error!(session_id = %session.id, %turn_id, %item_id, "cannot project active item detail");
+                                continue;
+                            }
+                        }
+                    }
+                    crate::active_parts::ActiveChange::Detail { item_id, operation } => {
+                        Change::ItemDetailUpdate {
+                            session_id: session.id,
+                            turn_id,
+                            item_id,
+                            operation,
+                        }
+                    }
+                };
+                publications.push((change, session.clone()));
+            }
+            let output = active.confirmed_output || active.temporary_parts.has_output();
+            let changed_output = (active.published_output != output).then_some(output);
+            let state = if active.published_usage != active.live_usage {
+                active.published_usage = active.live_usage;
+                let mut state = active.turn.state.clone();
+                if let ash_core::TurnState::Running { usage, .. } = &mut state {
+                    *usage = active.live_usage;
+                }
+                Some(state)
+            } else {
+                None
+            };
+            if changed_output.is_some() || state.is_some() {
+                active.published_output = output;
+                publications.push((
+                    Change::TurnUpdate {
+                        update: crate::TurnUpdate {
+                            session_id: session.id,
+                            turn_id,
+                            state,
+                            has_output: changed_output,
+                            stats: None,
+                            copy_item_id: None,
+                        },
+                    },
+                    session,
+                ));
+            }
+        }
+        if !oversized.is_empty() {
+            self.watchers.retain(|_, watcher| {
+                if let Some(item_id) = oversized.iter().find(|id| watcher.wants_detail(**id)) {
+                    watcher.close(AppError::ItemTooLarge { item_id: *item_id });
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for (change, session) in publications {
+            self.publish(change, Some(&session));
         }
     }
     pub fn publish(&mut self, change: Change, session: Option<&Session>) {
-        if let Change::MessageBaseline { message, .. } = &change {
-            if message.delivery().is_some() {
-                self.publish(
-                    Change::QueueChanged {
-                        session_id: message.session_id,
-                    },
-                    session,
-                );
-            }
-            if let (Some(source), Some(delivery)) = (message.source(), message.delivery()) {
-                let text = message
-                    .parts
-                    .iter()
-                    .find_map(|part| match &part.body {
-                        crate::PartContent::Text { text } => Some(text.chars().take(160).collect()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                self.publish(
-                    Change::Communication {
-                        preview: crate::CommunicationPreview {
-                            id: message.id,
-                            session_id: message.session_id,
-                            source: source.clone(),
-                            delivery: delivery.clone(),
-                            created_at: message.created_at.clone(),
-                            text,
-                        },
-                    },
-                    session,
-                );
-            }
-        }
         let change = Arc::new(change);
-        let source = match change.as_ref() {
-            Change::MessageUpdate { update } => self
-                .active
-                .values()
-                .find(|active| active.message.id == update.message_id),
-            _ => None,
-        };
-        let oversized: Vec<_> = source
-            .into_iter()
-            .flat_map(|active| active.temporary_parts.metadata())
-            .filter(|part| part.bytes > crate::MESSAGE_BYTES)
-            .collect();
+        let mut charge = None;
         self.watchers.retain(|_, watcher| {
-            if watcher.sender.is_closed() {
-                return false;
+            if watcher.sender.is_closed() { return false; }
+            if let Change::TurnBaseline { turn, .. } = change.as_ref() {
+                if turn.is_running() && watcher.scopes.values().any(|(scope, _, _)|
+                    matches!(scope, Scope::Session { session_id } if *session_id == turn.session_id)) {
+                    watcher.active.insert(turn.id);
+                }
             }
-            let registrations = watcher.matching(
-                &change,
-                session.map(|s| s.project_id),
-                session.map(|s| s.id),
-                session.map(|s| s.root_id),
-            );
-            if !registrations.is_empty() {
-                if let Change::MessageUpdate { update } = change.as_ref() {
-                    if oversized.iter().any(|part| {
-                        watcher.wants_part(update.message_id, part, update.overview.as_ref())
-                    }) {
-                        watcher.close(AppError::MessageTooLarge {
-                            message_id: update.message_id,
-                        });
+            let registrations = watcher.matching(&change, session.map(|s| s.project_id), session.map(|s| s.id), session.map(|s| s.root_id));
+            if registrations.is_empty() { return true; }
+            if let Change::TurnBaseline { range_id, turn } = change.as_ref() {
+                for registration in &registrations {
+                    let ranges = watcher.ranges.entry(*registration).or_default();
+                    if ranges.len() >= 128 && !ranges.contains_key(range_id) {
+                        watcher.close(AppError::Overloaded);
                         return false;
                     }
+                    ranges.insert(range_id.clone(), ReadRange::Turns(HashSet::from([turn.id])));
                 }
             }
-            if let Change::MessageBaseline { range_id, message } = change.as_ref() {
-                if registrations.iter().any(|registration| {
-                    watcher
-                        .ranges
-                        .get(registration)
-                        .is_some_and(|ranges| ranges.len() >= 128 && !ranges.contains_key(range_id))
-                }) {
-                    watcher.close(AppError::Overloaded);
-                    return false;
-                }
-                if !registrations.is_empty() && message.is_running() {
-                    watcher.active.insert(message.id);
-                }
-                for registration in &registrations {
-                    watcher.ranges.entry(*registration).or_default().insert(
-                        range_id.clone(),
-                        ReadRange::Messages(HashSet::from([message.id])),
-                    );
-                }
-                if !registrations.is_empty() {
-                    watcher.remember_message(message);
-                }
+            if let Change::TurnUpdate { update } = change.as_ref() {
+                if matches!(update.state, Some(ash_core::TurnState::Finished { .. })) { watcher.active.remove(&update.turn_id); }
             }
-            if let Change::MessageUpdate { update } = change.as_ref() {
-                if update.state.as_ref().is_some_and(|state| {
-                    matches!(
-                        state,
-                        MessageState::Assistant {
-                            execution: MessageExecution::Finished { .. }
-                        } | MessageState::Compaction {
-                            execution: MessageExecution::Finished { .. }
-                        }
-                    )
-                }) {
-                    watcher.active.remove(&update.message_id);
-                }
-            }
-            let publication = if registrations.is_empty() {
-                change.clone()
-            } else if let Change::MessageUpdate { update } = change.as_ref() {
-                Arc::new(Change::MessageUpdate {
-                    update: watcher.project_update(update, |id| {
-                        source.and_then(|active| {
-                            active
-                                .temporary_parts
-                                .parts
-                                .iter()
-                                .find(|part| part.id == id)
-                                .and_then(|part| active.temporary_parts.view(part))
-                                .or_else(|| {
-                                    active
-                                        .message
-                                        .parts
-                                        .iter()
-                                        .enumerate()
-                                        .find(|(_, part)| part.id == id)
-                                        .and_then(|(position, part)| {
-                                            crate::PartView::new(
-                                                part,
-                                                crate::PartDurability::Confirmed,
-                                                position as u64,
-                                            )
-                                        })
-                                })
-                        })
-                    }),
-                })
-            } else {
-                change.clone()
-            };
-            registrations.is_empty()
-                || watcher
-                    .send(Observed::Change {
-                        registrations,
-                        change: publication,
-                        budget: None,
-                    })
-                    .is_ok()
+            charge.get_or_insert_with(|| payload_charge(change.as_ref())).as_ref().is_ok_and(|&charge| {
+                watcher.send_charged(Observed::Change { registrations, change: change.clone(), budget: None }, charge).is_ok()
+            })
         });
     }
-    fn publish_metadata(&mut self, message: &Message, session: &Session) {
-        self.publish(
-            Change::MessageUpdate {
-                update: crate::MessageUpdate {
-                    session_id: message.session_id,
-                    message_id: message.id,
-                    state: Some(message.state.clone()),
-                    overview: None,
-                    parts: Vec::new(),
-                    operations: Vec::new(),
-                },
-            },
-            Some(session),
-        );
-        if let (Some(source), Some(delivery)) = (message.source(), message.delivery()) {
-            let text = message
-                .parts
-                .iter()
-                .find_map(|part| match &part.body {
-                    PartBody::Text { text } => Some(text.chars().take(160).collect()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            self.publish(
-                Change::Communication {
-                    preview: crate::CommunicationPreview {
-                        id: message.id,
-                        session_id: message.session_id,
-                        source: source.clone(),
-                        delivery: delivery.clone(),
-                        created_at: message.created_at.clone(),
-                        text,
-                    },
-                },
-                Some(session),
-            );
-        }
-    }
     pub async fn publish_session(&mut self, id: SessionId) -> Result<()> {
-        let view = self.view(id).await?;
-        let session = view.session.clone();
+        let session = self.store.session(id).await?;
+        if !self
+            .watchers
+            .values()
+            .any(|watcher| watcher.observes_session(&session))
+        {
+            return Ok(());
+        }
+        let view = self.session_view(session.clone()).await?;
         self.publish(
             Change::Session {
                 view: Box::new(view),
@@ -2485,33 +2829,25 @@ impl Runtime {
         if let Some(range) = &snapshot.history {
             ranges.insert(
                 range.range_id.clone(),
-                ReadRange::Messages(range.message_ids.iter().copied().collect()),
+                ReadRange::Turns(range.turn_ids.iter().copied().collect()),
             );
         }
-        let extra = snapshot
-            .messages
-            .iter()
-            .filter(|message| {
-                snapshot
-                    .history
-                    .as_ref()
-                    .is_none_or(|range| !range.message_ids.contains(&message.id))
-            })
-            .map(|message| message.id)
-            .collect();
         if let Some(range_id) = &snapshot.queue_range_id {
-            ranges.insert(range_id.clone(), ReadRange::Messages(extra));
+            let ids = snapshot
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn.state, ash_core::TurnState::Pending { .. }))
+                .map(|turn| turn.id)
+                .collect();
+            ranges.insert(range_id.clone(), ReadRange::Turns(ids));
         }
         watcher.ranges.insert(registration, ranges);
-        for message in &snapshot.messages {
-            watcher.remember_message(message);
-        }
         watcher.active.extend(
             snapshot
-                .messages
+                .turns
                 .iter()
-                .filter(|message| message.is_running())
-                .map(|message| message.id),
+                .filter(|turn| turn.is_running())
+                .map(|turn| turn.id),
         );
         if let Err(error) = watcher.send(Observed::Snapshot {
             registration,
@@ -2525,8 +2861,8 @@ impl Runtime {
     }
     fn prune_observer(&mut self, observer: u64) {
         if let Some(watcher) = self.watchers.get_mut(&observer) {
-            watcher.active.retain(|id| watcher.ranges.values().any(|ranges| ranges.values().any(|ids| ids.contains(id))) || self.active.values().any(|active| active.message.id == *id && watcher.scopes.values().any(|(scope, _, _)| matches!(scope, Scope::Session { session_id } if *session_id == active.session.id))));
-            watcher.prune_parts();
+            watcher.active.retain(|id| watcher.ranges.values().any(|ranges| ranges.values().any(|range| range.contains(id)))
+                || self.active.values().any(|active| active.turn.id == *id && watcher.scopes.values().any(|(scope, _, _)| matches!(scope, Scope::Session { session_id } if *session_id == active.session.id))));
         }
     }
     fn queue_read(&mut self, read: PendingRead) -> Result<()> {
@@ -2553,6 +2889,133 @@ impl Runtime {
         }
         self.reads.push_back(read);
         Ok(())
+    }
+    fn active_detail(
+        active: &ActiveExecution,
+        item_id: ItemId,
+    ) -> Result<Option<crate::ItemDetail>> {
+        let Some(part) = active
+            .temporary_parts
+            .parts
+            .iter()
+            .find(|part| ItemId::from(uuid::Uuid::from(part.id)) == item_id)
+        else {
+            return Ok(None);
+        };
+        if let Some(detail) = active.temporary_parts.detail(part, active.turn.id)? {
+            return Ok(Some(detail));
+        }
+        if let PartBody::Summary {
+            progress:
+                ash_core::SummaryProgress::Finished {
+                    covered_through,
+                    covered_part: Some(endpoint),
+                    ..
+                },
+        } = &part.body
+        {
+            if TurnId::from(uuid::Uuid::from(*covered_through)) == active.turn.id
+                && !active.receipt_endpoints.contains_key(endpoint)
+                && active.temporary_parts.parts.iter().any(|part| {
+                    part.id == *endpoint && matches!(part.body, PartBody::Received { .. })
+                })
+            {
+                return Ok(None);
+            }
+        }
+        let body = crate::turn_parts::body(part, |owner, endpoint| {
+            let turn_id = TurnId::from(uuid::Uuid::from(owner));
+            Ok(match endpoint {
+                None => TurnCursor::EndOfTurn { turn_id },
+                Some(id) => TurnCursor::ThroughItem {
+                    turn_id,
+                    item_id: if turn_id == active.turn.id {
+                        active
+                            .receipt_endpoints
+                            .get(&id)
+                            .copied()
+                            .unwrap_or_else(|| ItemId::from(uuid::Uuid::from(id)))
+                    } else {
+                        ItemId::from(uuid::Uuid::from(id))
+                    },
+                },
+            })
+        })?;
+        if let Some(ash_core::ItemBody::Summary { progress }) = body {
+            let overview = active
+                .temporary_parts
+                .view(part, active.turn.id)
+                .ok_or(AppError::NotFound)?;
+            let detail = crate::ItemDetail {
+                id: item_id,
+                turn_id: active.turn.id,
+                position: overview.position,
+                durability: crate::ItemDurability::Temporary,
+                body: crate::ItemDetailBody::Summary { progress },
+            };
+            crate::storage::check_detail_size(&detail)?;
+            return Ok(Some(detail));
+        }
+        Ok(None)
+    }
+    async fn item_detail(
+        &self,
+        session_id: SessionId,
+        item_id: ItemId,
+    ) -> Result<crate::ItemDetail> {
+        if let Some(active) = self.active.get(&session_id) {
+            if let Some(detail) = Self::active_detail(active, item_id)? {
+                return Ok(detail);
+            }
+        }
+        self.store.item_detail(session_id, item_id).await
+    }
+    async fn attachment(
+        &self,
+        session_id: SessionId,
+        item_id: ItemId,
+        content_index: u64,
+    ) -> Result<crate::Attachment> {
+        if let Some(active) = self.active.get(&session_id) {
+            if let Some(part) = active
+                .temporary_parts
+                .parts
+                .iter()
+                .find(|part| ItemId::from(uuid::Uuid::from(part.id)) == item_id)
+            {
+                let image = match &part.body {
+                    PartBody::Image {
+                        media_type, data, ..
+                    } if content_index == 0 => Some((media_type, data)),
+                    PartBody::Tool {
+                        progress:
+                            ash_core::ToolProgress::Finished {
+                                result: Ok(output), ..
+                            },
+                        ..
+                    } => {
+                        match usize::try_from(content_index)
+                            .ok()
+                            .and_then(|index| output.attachments.get(index))
+                        {
+                            Some(ash_core::Content::Image { media_type, data }) => {
+                                Some((media_type, data))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+                .ok_or(AppError::NotFound)?;
+                return Ok(crate::Attachment {
+                    media_type: image.0.clone(),
+                    data: image.1.clone(),
+                });
+            }
+        }
+        self.store
+            .attachment(session_id, item_id, content_index)
+            .await
     }
     async fn read(
         &mut self,
@@ -2582,43 +3045,59 @@ impl Runtime {
             return Err(AppError::Overloaded.into());
         }
         self.flush_messages();
+        if let crate::ReadRequest::Timeline {
+            session_id,
+            turn_id,
+            ..
+        } = &request
+        {
+            if let Some(active) = self
+                .active
+                .get_mut(session_id)
+                .filter(|active| active.turn.id == *turn_id)
+            {
+                active.temporary_parts.timeline_changed(*turn_id);
+            }
+        }
+        let mut item_lease = None;
         let result = match request {
-            crate::ReadRequest::Process {
+            crate::ReadRequest::DebugTurns {
                 session_id,
-                message_id,
+                branch_id,
+                before,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => self
+                    .store
+                    .debug_turns(session_id, branch_id, before)
+                    .await
+                    .map(|page| crate::ReadPage::DebugTurns { page }),
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
+            crate::ReadRequest::DebugItems {
+                session_id,
+                branch_id,
+                turn_id,
                 position,
             } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => {
-                    let active = self
-                        .active
-                        .get(&session_id)
-                        .filter(|active| active.message.id == message_id);
-                    let temporary = active
-                        .map(|active| active.temporary_parts.metadata().collect())
-                        .unwrap_or_default();
-                    self.store
-                        .process_page(session_id, message_id, position, temporary)
-                        .await
-                        .map(|mut page| {
-                            if let Some(active) = active {
-                                page.parts.extend(
-                                    active
-                                        .temporary_parts
-                                        .parts
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(index, _)| {
-                                            let position = active.temporary_parts.start_position
-                                                + *index as u64;
-                                            position >= page.range.start
-                                                && position < page.range.end
-                                        })
-                                        .filter_map(|(_, part)| active.temporary_parts.view(part)),
-                                );
-                            }
-                            crate::ReadPage::Process { page }
-                        })
-                }
+                Ok(target) if target.root_id == root => self
+                    .store
+                    .debug_items(session_id, branch_id, turn_id, position)
+                    .await
+                    .map(|page| crate::ReadPage::DebugItems { page }),
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
+            crate::ReadRequest::DebugItemDetail {
+                session_id,
+                branch_id,
+                item_id,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => self
+                    .store
+                    .debug_item_detail(session_id, branch_id, item_id)
+                    .await
+                    .map(|detail| crate::ReadPage::DebugItemDetail { detail }),
                 Ok(_) => Err(AppError::Forbidden.into()),
                 Err(error) => Err(error),
             },
@@ -2630,21 +3109,115 @@ impl Runtime {
                 .store
                 .history_page(session, branch_id, position, limit)
                 .await
-                .and_then(|mut page| {
-                    for message in &mut page.messages {
-                        if let Some(active) = self
-                            .active
-                            .get(&session)
-                            .filter(|active| active.message.id == message.id)
-                        {
-                            *message = Self::active_view(active)?;
-                        }
+                .map(|mut page| {
+                    if let Some(active) = self.active.get(&session) {
+                        Self::overlay_history(&mut page, active);
                     }
-                    Ok(crate::ReadPage::History {
-                        range: page.range(),
-                        messages: page.messages,
-                    })
+                    crate::ReadPage::History { page }
                 }),
+            crate::ReadRequest::Items {
+                session_id,
+                turn_id,
+                position,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => {
+                    let temporary = self
+                        .active
+                        .get(&session_id)
+                        .filter(|active| active.turn.id == turn_id)
+                        .map(|active| {
+                            active
+                                .temporary_parts
+                                .parts
+                                .iter()
+                                .filter_map(|part| active.temporary_parts.view(part, turn_id))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.store
+                        .item_page(session_id, turn_id, position, temporary)
+                        .await
+                        .map(|page| {
+                            item_lease = Some(ReadRange::Items(page.range.clone()));
+                            crate::ReadPage::Items { page }
+                        })
+                }
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
+            crate::ReadRequest::Timeline {
+                session_id,
+                turn_id,
+                position,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => {
+                    let live_facts = self
+                        .active
+                        .get(&session_id)
+                        .filter(|a| a.turn.id == turn_id)
+                        .map(|a| a.temporary_parts.timeline_facts(turn_id))
+                        .unwrap_or_default();
+                    let temporary = Self::temporary_identities(&live_facts);
+                    self.store
+                        .timeline_page(session_id, turn_id, position, temporary, live_facts)
+                        .await
+                        .and_then(|page| {
+                            Self::materialize_timeline(self.active.get(&session_id), turn_id, page)
+                        })
+                }
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
+            crate::ReadRequest::GroupItems {
+                session_id,
+                turn_id,
+                group,
+                position,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => {
+                    let live_facts = self
+                        .active
+                        .get(&session_id)
+                        .filter(|a| a.turn.id == turn_id)
+                        .map(|a| a.temporary_parts.timeline_facts(turn_id))
+                        .unwrap_or_default();
+                    let temporary = Self::temporary_identities(&live_facts);
+                    self.store
+                        .group_items_page(
+                            session_id, turn_id, group, position, temporary, live_facts,
+                        )
+                        .await
+                        .and_then(|page| {
+                            let items = Self::materialize_temporary(
+                                self.active.get(&session_id),
+                                turn_id,
+                                page.items,
+                            )?;
+                            let page = crate::ItemPage {
+                                range: page.range,
+                                items,
+                            };
+                            item_lease = Some(ReadRange::GroupItems(page.range.clone()));
+                            Ok(crate::ReadPage::Items { page })
+                        })
+                }
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
+            crate::ReadRequest::ItemDetail {
+                session_id,
+                item_id,
+            } => match self.store.session(session_id).await {
+                Ok(target) if target.root_id == root => self
+                    .item_detail(session_id, item_id)
+                    .await
+                    .map(|detail| crate::ReadPage::ItemDetail {
+                        range_id: uuid::Uuid::new_v4().to_string(),
+                        detail,
+                    }),
+                Ok(_) => Err(AppError::Forbidden.into()),
+                Err(error) => Err(error),
+            },
             crate::ReadRequest::Queue { branch_id, after } => self
                 .store
                 .queue_page(session, branch_id, after)
@@ -2658,28 +3231,6 @@ impl Runtime {
                 .communication_page(root, before)
                 .await
                 .map(|page| crate::ReadPage::Communications { page }),
-            crate::ReadRequest::Message {
-                session_id,
-                message_id,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => {
-                    let result = if let Some(active) = self
-                        .active
-                        .get(&session_id)
-                        .filter(|active| active.message.id == message_id)
-                    {
-                        Self::active_view(active)
-                    } else {
-                        self.store.public_message(session_id, message_id).await
-                    };
-                    result.map(|message| crate::ReadPage::Message {
-                        range_id: uuid::Uuid::new_v4().to_string(),
-                        message,
-                    })
-                }
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
         };
         let page = result.unwrap_or_else(|error| crate::ReadPage::Error {
             error: crate::ReadError {
@@ -2690,49 +3241,58 @@ impl Runtime {
                 message: error.to_string(),
             },
         });
-        let (range_id, range) = match &page {
-            crate::ReadPage::Process { page } => (
-                Some(page.range.range_id.clone()),
-                ReadRange::Process(page.range.clone()),
-            ),
-            crate::ReadPage::History { range, messages } => (
-                Some(range.range_id.clone()),
-                ReadRange::Messages(messages.iter().map(|message| message.id).collect()),
-            ),
-            crate::ReadPage::Queue { range_id, page } => (
-                Some(range_id.clone()),
-                ReadRange::Messages(page.messages.iter().map(|message| message.id).collect()),
-            ),
-            crate::ReadPage::Message { range_id, message } => (
-                Some(range_id.clone()),
-                ReadRange::Messages(HashSet::from([message.id])),
-            ),
-            _ => (None, ReadRange::Messages(HashSet::new())),
+        let range = match &page {
+            crate::ReadPage::History { page } => Some((
+                page.range.range_id.clone(),
+                ReadRange::Turns(page.range.turn_ids.iter().copied().collect()),
+            )),
+            crate::ReadPage::Timeline { page } => Some((
+                page.range.range_id.clone(),
+                ReadRange::Timeline {
+                    turn_id: page.range.turn_id,
+                    direct: page
+                        .rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            crate::TimelineRow::Item { item } => Some(item.id),
+                            _ => None,
+                        })
+                        .collect(),
+                },
+            )),
+            crate::ReadPage::Items { page } => {
+                item_lease.map(|lease| (page.range.range_id.clone(), lease))
+            }
+            crate::ReadPage::ItemDetail { range_id, detail } => Some((
+                range_id.clone(),
+                ReadRange::Detail {
+                    turn_id: detail.turn_id,
+                    item_id: detail.id,
+                },
+            )),
+            crate::ReadPage::Queue { range_id, page } => Some((
+                range_id.clone(),
+                ReadRange::Turns(page.turns.iter().map(|turn| turn.id).collect()),
+            )),
+            // Debug reads are durable snapshots, not live leases; a branch prefix
+            // must not acquire updates from the active tail beyond that prefix.
+            crate::ReadPage::DebugTurns { .. }
+            | crate::ReadPage::DebugItems { .. }
+            | crate::ReadPage::DebugItemDetail { .. }
+            | crate::ReadPage::Communications { .. }
+            | crate::ReadPage::Error { .. } => None,
         };
-        let active_ids = self
-            .active
-            .values()
-            .map(|active| active.message.id)
-            .filter(|id| range.contains(id))
-            .collect::<Vec<_>>();
+        let active_ids = range
+            .as_ref()
+            .map(|(_, range)| {
+                self.active
+                    .values()
+                    .map(|active| active.turn.id)
+                    .filter(|id| range.contains(id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let watcher = self.watchers.get_mut(&observer).ok_or(AppError::NotFound)?;
-        match &page {
-            crate::ReadPage::Process { page } => {
-                watcher.remember_parts(page.range.message_id, &page.parts)
-            }
-            crate::ReadPage::History { messages, .. } => {
-                for message in messages {
-                    watcher.remember_message(message);
-                }
-            }
-            crate::ReadPage::Queue { page, .. } => {
-                for message in &page.messages {
-                    watcher.remember_message(message);
-                }
-            }
-            crate::ReadPage::Message { message, .. } => watcher.remember_message(message),
-            crate::ReadPage::Communications { .. } | crate::ReadPage::Error { .. } => {}
-        }
         watcher.send(Observed::Page {
             registration,
             request_id,
@@ -2740,7 +3300,7 @@ impl Runtime {
             budget: None,
         })?;
         watcher.active.extend(active_ids);
-        if let Some(range_id) = range_id {
+        if let Some((range_id, range)) = range {
             watcher
                 .ranges
                 .entry(registration)
@@ -2763,7 +3323,8 @@ impl Runtime {
             projects: Vec::new(),
             sessions: Vec::new(),
             branches: Vec::new(),
-            messages: Vec::new(),
+            turns: Vec::new(),
+            items: Vec::new(),
             history: None,
             queue_next: None,
             queue_range_id: None,
@@ -2783,8 +3344,14 @@ impl Runtime {
             Scope::Session { session_id } => {
                 let session = self.store.session(session_id).await?;
                 snapshot.sessions = self.views(None, Some(session.root_id)).await?;
-                snapshot.branches = self.store.branches(session_id).await?;
-                let page = self
+                snapshot.branches = self
+                    .store
+                    .branches(session_id)
+                    .await?
+                    .iter()
+                    .map(Into::into)
+                    .collect();
+                let mut page = self
                     .store
                     .history_page(
                         session_id,
@@ -2793,74 +3360,93 @@ impl Runtime {
                         history_limit,
                     )
                     .await?;
-                snapshot.history = Some(page.range());
-                snapshot.messages = page.messages;
+                if let Some(active) = self.active.get(&session_id) {
+                    Self::overlay_history(&mut page, active);
+                }
+                snapshot.history = Some(page.range);
+                snapshot.turns = page.turns;
+                snapshot.items = page.items;
                 let queue = self
                     .store
                     .queue_page(session_id, session.selected_branch_id, None)
                     .await?;
                 snapshot.queue_next = queue.next;
                 snapshot.queue_range_id = Some(uuid::Uuid::new_v4().to_string());
-                snapshot.messages.extend(queue.messages);
+                snapshot.turns.extend(queue.turns);
+                snapshot.items.extend(queue.items);
                 snapshot.communications =
                     self.store.communication_page(session.root_id, None).await?;
-                for message in &mut snapshot.messages {
-                    if let Some(active) = self
-                        .active
-                        .get(&message.session_id)
-                        .filter(|a| a.message.id == message.id)
-                    {
-                        *message = Self::active_view(active)?;
-                    }
-                }
-                if let Some(active) = self.active.get(&session_id) {
-                    if !snapshot
-                        .messages
-                        .iter()
-                        .any(|message| message.id == active.message.id)
-                    {
-                        snapshot.messages.push(Self::active_view(active)?);
-                    }
-                }
             }
         }
         Ok(snapshot)
     }
-    async fn withdraw(&mut self, session_id: SessionId, message_id: MessageId) -> Result<()> {
+    async fn withdraw(&mut self, session_id: SessionId, item_id: ItemId) -> Result<()> {
         if self
             .active
             .values()
-            .any(|active| active.reservations.contains_key(&message_id))
+            .any(|active| active.reservations.contains_key(&item_id))
             || self.branch_pending.contains_key(&session_id)
         {
             return Err(AppError::Busy.into());
         }
-        let message = self.store.withdraw(session_id, message_id).await?;
+        self.store.withdraw(session_id, item_id).await?;
+        if let Some(active) = self.active.get_mut(&session_id) {
+            active.promoted.remove(&item_id);
+        }
         let session = self.store.session(session_id).await?;
-        self.publish(
-            Change::MessageBaseline {
-                range_id: uuid::Uuid::new_v4().to_string(),
-                message: Arc::new(crate::MessageView::new(&message)),
-            },
-            Some(&session),
-        );
+        self.publish(Change::QueueChanged { session_id }, Some(&session));
         self.publish_session(session_id).await?;
         self.scheduler.wake();
         Ok(())
     }
-    async fn cancel(&mut self, session_id: SessionId, message_id: MessageId) -> Result<()> {
-        let message = self.store.message(message_id).await?;
-        if message.session_id != session_id {
+    async fn cancel(&mut self, session_id: SessionId, item_id: ItemId) -> Result<()> {
+        let item = self.store.item(item_id).await?;
+        if item.session_id != session_id {
             return Err(AppError::NotFound.into());
+        }
+        if !matches!(
+            &item.body,
+            ash_core::ItemBody::Message {
+                source: ash_core::MessageSource::User,
+                submission: Some(_),
+                ..
+            }
+        ) {
+            return Err(AppError::Conflict.into());
         }
         if let Some(active) = self
             .active
             .get(&session_id)
-            .filter(|a| a.message.id == message_id)
+            .filter(|a| a.turn.id == item.turn_id)
         {
+            self.goal_drivers
+                .disarm(active.session.root_id, crate::GoalDisarmReason::Stop);
             active.cancellation.cancel();
         }
         Ok(())
+    }
+    async fn cancel_turn(&mut self, session_id: SessionId, turn_id: TurnId) -> Result<()> {
+        let turn = self.store.turn(turn_id).await?;
+        if turn.session_id != session_id {
+            return Err(AppError::NotFound.into());
+        }
+        match turn.state {
+            ash_core::TurnState::Finished { .. } => Ok(()),
+            ash_core::TurnState::Running { .. } => {
+                let active = self
+                    .active
+                    .get(&session_id)
+                    .filter(|active| active.turn.id == turn_id)
+                    .ok_or(AppError::Conflict)?;
+                self.goal_drivers
+                    .disarm(active.session.root_id, crate::GoalDisarmReason::Stop);
+                active.cancellation.cancel();
+                Ok(())
+            }
+            ash_core::TurnState::Pending { .. } | ash_core::TurnState::Withdrawn { .. } => {
+                Err(AppError::Conflict.into())
+            }
+        }
     }
     async fn begin_branch(
         &mut self,
@@ -2881,15 +3467,25 @@ impl Runtime {
         .await;
         match prepared {
             Ok(BranchPreparation::Replay) => {
-                let result = if let BranchAction::Edit { user, .. } = action {
-                    match self.store.message(user).await {
-                        Ok(user) => {
-                            self.snapshot(Scope::Session { session_id })
-                                .await
-                                .map(|snapshot| BranchChange {
-                                    snapshot,
-                                    draft: Some(user.input_content()),
-                                })
+                let result = if let BranchAction::Edit { item_id, .. } = action {
+                    match self.store.item(item_id).await {
+                        Ok(item) => {
+                            let draft = match &item.body {
+                                ash_core::ItemBody::Message { content, .. } => {
+                                    Ok(crate::turn_parts::content(content))
+                                }
+                                _ => Err(AppError::Conflict.into()),
+                            };
+                            match draft {
+                                Ok(draft) => self
+                                    .snapshot(Scope::Session { session_id })
+                                    .await
+                                    .map(|snapshot| BranchChange {
+                                        snapshot,
+                                        draft: Some(draft),
+                                    }),
+                                Err(error) => Err(error),
+                            }
                         }
                         Err(error) => Err(error),
                     }
@@ -2904,6 +3500,16 @@ impl Runtime {
                 let _ = reply.send(result);
             }
             Ok(BranchPreparation::Apply) => {
+                let root = self.store.session(session_id).await;
+                match root {
+                    Ok(session) => self
+                        .goal_drivers
+                        .disarm(session.root_id, crate::GoalDisarmReason::Branch),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                }
                 self.scheduler.pause(session_id);
                 self.branch_pending
                     .insert(session_id, BranchPending { action, reply });
@@ -2939,20 +3545,20 @@ impl Runtime {
                     }
                     BranchAction::Regenerate {
                         branch_id,
-                        assistant,
-                        input,
+                        turn_id,
+                        input_item_id,
                     } => {
                         let (_, _, fresh) = self
                             .store
-                            .regenerate(assistant, branch_id, input, revision)
+                            .regenerate(turn_id, branch_id, input_item_id, revision)
                             .await?;
                         if fresh {
                             self.scheduler.enable(session_id);
                         }
                         None
                     }
-                    BranchAction::Edit { branch_id, user } => {
-                        let (_, draft) = self.store.edit(user, branch_id, revision).await?;
+                    BranchAction::Edit { branch_id, item_id } => {
+                        let (_, draft) = self.store.edit(item_id, branch_id, revision).await?;
                         Some(draft)
                     }
                     BranchAction::Select { branch_id } => {
@@ -2982,15 +3588,53 @@ impl Runtime {
                     snapshots.insert(limit, page);
                 }
                 // Existing subscriptions receive an authoritative path replacement at the same boundary.
-                for watcher in self.watchers.values() {
-                    for (registration, (scope, _, limit)) in &watcher.scopes {
-                        if *scope == snapshot.scope {
-                            let _ = watcher.send(Observed::Snapshot {
-                                registration: *registration,
-                                snapshot: snapshots[limit].clone(),
-                                budget: None,
-                            });
+                for watcher in self.watchers.values_mut() {
+                    let registrations: Vec<_> = watcher
+                        .scopes
+                        .iter()
+                        .filter(|(_, (scope, _, _))| *scope == snapshot.scope)
+                        .map(|(registration, (_, _, limit))| (*registration, *limit))
+                        .collect();
+                    for (registration, limit) in registrations {
+                        let replacement = &snapshots[&limit];
+                        let mut ranges = BTreeMap::new();
+                        if let Some(range) = &replacement.history {
+                            ranges.insert(
+                                range.range_id.clone(),
+                                ReadRange::Turns(range.turn_ids.iter().copied().collect()),
+                            );
                         }
+                        if let Some(range_id) = &replacement.queue_range_id {
+                            ranges.insert(
+                                range_id.clone(),
+                                ReadRange::Turns(
+                                    replacement
+                                        .turns
+                                        .iter()
+                                        .filter(|turn| {
+                                            matches!(
+                                                turn.state,
+                                                ash_core::TurnState::Pending { .. }
+                                            )
+                                        })
+                                        .map(|turn| turn.id)
+                                        .collect(),
+                                ),
+                            );
+                        }
+                        watcher.ranges.insert(registration, ranges);
+                        watcher.active.extend(
+                            replacement
+                                .turns
+                                .iter()
+                                .filter(|turn| turn.is_running())
+                                .map(|turn| turn.id),
+                        );
+                        let _ = watcher.send(Observed::Snapshot {
+                            registration,
+                            snapshot: replacement.clone(),
+                            budget: None,
+                        });
                     }
                 }
                 Ok(BranchChange { snapshot, draft })
@@ -3001,13 +3645,30 @@ impl Runtime {
         Ok(())
     }
 
-    // Automatic inputs may wake an idle Bot, but never lift a pause or Stop barrier.
-    pub(crate) async fn wake_bot(&mut self, session: &Session) -> Result<()> {
-        if self.store.bot_enabled(session.id).await? == Some(true)
-            && !self.scheduler.is_paused(&session.id)
-            && !self.is_stopping(session)
-        {
-            self.scheduler.enable(session.id);
+    /// Policy proposes an intent; only Runtime grants a Scheduler permission.
+    /// Called for fresh accepted inputs, never for observations or request replays.
+    pub(crate) async fn request_progression(
+        &mut self,
+        session: &Session,
+        cause: InputCause,
+    ) -> Result<()> {
+        if matches!(cause, InputCause::User(_)) {
+            self.goal_drivers
+                .disarm(session.root_id, crate::GoalDisarmReason::Input);
+        }
+        match progression::input_intent(cause) {
+            Intent::QueueOnly => {}
+            Intent::StartQueued => self.scheduler.enable(session.id),
+            Intent::WakeEnabledBot => {
+                let eligibility = Eligibility {
+                    bot_enabled: self.store.bot_enabled(session.id).await?,
+                    paused: self.scheduler.is_paused(&session.id),
+                    stopping: self.is_stopping(session),
+                };
+                if eligibility.automatically_wakeable() {
+                    self.scheduler.enable(session.id);
+                }
+            }
         }
         Ok(())
     }
@@ -3031,6 +3692,9 @@ impl Runtime {
                 if let Err(error) = self.pause_session(root_id).await {
                     return Err((error, reply));
                 }
+                if let Err(error) = self.apply_bot_threads_enabled(root_id, false).await {
+                    return Err((error, reply));
+                }
                 self.stop_scope(root_id, Some(reply));
                 Ok(())
             }
@@ -3039,6 +3703,7 @@ impl Runtime {
         }
     }
     pub(crate) fn stop_scope(&mut self, id: SessionId, reply: Option<Reply<()>>) {
+        self.goal_drivers.disarm(id, crate::GoalDisarmReason::Stop);
         self.stopping.entry(id).or_default().extend(reply);
         let affected = self
             .active
@@ -3061,6 +3726,11 @@ impl Runtime {
         }
         if self.is_stopping(&root) {
             return Err(AppError::Busy.into());
+        }
+        if let Some(owner) = self.store.bot_thread_owner(root_id).await? {
+            if self.store.bot_enabled(owner).await? != Some(true) {
+                return Err(AppError::Forbidden.into());
+            }
         }
         if self.store.bot_enabled(root_id).await? == Some(false) {
             self.store.set_bot_enabled(root_id, true).await?;
@@ -3087,6 +3757,14 @@ impl Runtime {
     ) -> std::result::Result<(), (AshError, Reply<()>)> {
         let result = async {
             let session = self.store.session(session_id).await?;
+            if self.store.bot_thread_owner(session_id).await?.is_some() {
+                return Err(AppError::Forbidden.into());
+            }
+            let role = if self.store.bot_enabled(session_id).await?.is_some() {
+                ExecutionRole::Bot
+            } else {
+                ExecutionRole::Ordinary
+            };
             if session.revision != revision {
                 return Err(AppError::Conflict.into());
             }
@@ -3098,26 +3776,38 @@ impl Runtime {
             {
                 return Err(AppError::Busy.into());
             }
-            let session = self.resolve_model(session).await?;
+            let workspace = self.store.workspace(session_id).await?;
+            if !self
+                .store
+                .bot_workspace_allowed(session.root_id, workspace.id)
+                .await?
+            {
+                return Err(AppError::Forbidden.into());
+            }
+            let session = self.resolve_model(session, role.is_bot()).await?;
             let mut branch = self.store.branch(session.selected_branch_id).await?;
-            let message = self.store.compact(session.selected_branch_id).await?;
-            branch.head_message_id = Some(message.id);
-            Ok((session, message, branch))
+            let turn = self.store.compact(session.selected_branch_id).await?;
+            branch.head = Some(ash_core::TurnHead::Running { turn_id: turn.id });
+            Ok((
+                session,
+                turn,
+                branch,
+                ExecutionEnvironment { workspace, role },
+            ))
         }
         .await;
         match result {
-            Ok((session, message, branch)) => {
+            Ok((session, turn, branch, environment)) => {
+                self.start(&session, &turn, Vec::new(), environment, Some(reply));
+                self.publish_started_turn(&session, &turn);
                 self.publish(
-                    Change::MessageBaseline {
-                        range_id: uuid::Uuid::new_v4().to_string(),
-                        message: Arc::new(crate::MessageView::new(&message)),
+                    Change::Branch {
+                        branch: (&branch).into(),
                     },
                     Some(&session),
                 );
-                self.publish(Change::Branch { branch }, Some(&session));
-                self.start(session, message, Some(reply)).await;
-                if let Err(error) = self.publish_session(session_id).await {
-                    tracing::error!(%error,"cannot publish compaction state");
+                if self.publish_session(session_id).await.is_err() {
+                    tracing::error!(%session_id, turn_id = %turn.id, "cannot publish compaction state");
                 }
                 Ok(())
             }
@@ -3149,6 +3839,11 @@ impl Runtime {
     ) {
         let result = async {
             let session = self.store.session(id).await?;
+            if !self.store.bot_threads(id).await?.is_empty() {
+                return Err(AshError::Config(
+                    "请先删除已接入的外部会话，再删除 Bot".into(),
+                ));
+            }
             if session.revision != expected {
                 return Err(AppError::Conflict.into());
             }
@@ -3197,7 +3892,12 @@ impl Runtime {
         }
         let mut session = self.store.session(session_id).await?;
         session.archived = value;
+        let root = session.root_id;
         self.store.update_session(session, expected).await?;
+        if value {
+            self.goal_drivers
+                .disarm(root, crate::GoalDisarmReason::Inactive);
+        }
         self.publish_session(session_id).await
     }
     async fn save_extensions(&mut self, config: crate::ExtensionConfiguration) -> Result<()> {
@@ -3207,10 +3907,10 @@ impl Runtime {
                 .await
                 .map_err(|error| AshError::Config(error.into()))??;
         if skills {
-            self.resources.skills.refresh();
+            self.resources.refresh_skills();
         }
         if mcp {
-            self.resources.mcp.refresh();
+            self.resources.refresh_mcp();
         }
         Ok(())
     }
@@ -3224,8 +3924,13 @@ impl Runtime {
         let selected = models
             .select(None, Some(&self.selected))
             .map_err(|error| AshError::Config(error.into()))?;
+        // YAML is already replaced; keep the live pair unchanged if this write fails.
+        self.store
+            .set_preference("model".into(), selected.clone())
+            .await?;
         self.models = Arc::new(models);
-        self.set_default(selected).await
+        self.selected = selected;
+        Ok(())
     }
     async fn set_child_default(&mut self, model: Option<String>) -> Result<()> {
         if let Some(model) = model.as_deref() {
@@ -3268,13 +3973,20 @@ impl Runtime {
                     let result = self.store.delete_session(scope).await;
                     match result {
                         Ok(deleted) => {
+                            let mut internal_owner = false;
                             for session in deleted {
+                                self.goal_drivers.forget(session.id);
+                                internal_owner |=
+                                    self.store.internal_workspace(session.project_id).await?;
                                 self.publish(
                                     Change::SessionDeleted {
                                         session_id: session.id,
                                     },
                                     Some(&session),
                                 );
+                            }
+                            if internal_owner {
+                                self.refresh_project_navigation().await?;
                             }
                             reply.send(Ok(()));
                         }
@@ -3293,7 +4005,8 @@ impl Runtime {
             if reply.is_closed() {
                 continue;
             }
-            let busy = self.active.values().any(|v| v.session.root_id == root)
+            let busy = self.goal_drivers.armed(root)
+                || self.active.values().any(|v| v.session.root_id == root)
                 || self
                     .store
                     .sessions(None, Some(root))
@@ -3314,6 +4027,7 @@ impl Runtime {
             self.shutdown_reply = reply;
         }
         self.scheduler.clear();
+        self.goal_drivers.clear();
         for active in self.active.values() {
             active.cancellation.cancel();
         }
@@ -3330,1436 +4044,13 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod step_tests {
-    use super::*;
-    use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
+#[path = "runtime_goal_tests.rs"]
+mod goal_tests;
 
-    #[test]
-    fn scheduler_wake_does_not_authorize_a_paused_queue() {
-        let mut scheduler = Scheduler::default();
-        let id = SessionId::new();
-        scheduler.enable(id);
-        scheduler.pause(id);
+#[cfg(test)]
+#[path = "runtime_publication_tests.rs"]
+mod publication_tests;
 
-        scheduler.wake();
-
-        assert!(scheduler.take_pending());
-        assert!(scheduler.is_paused(&id));
-        assert!(scheduler.permission(id).is_none());
-        assert_eq!(scheduler.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn process_baseline_and_later_operations_share_the_runtime_order() {
-        use ash_agent::engine::PartChange;
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let (watcher, mut receiver, _) = Watcher::new();
-        runtime.watchers.insert(1, watcher);
-        runtime
-            .subscribe(
-                1,
-                1,
-                Scope::Session {
-                    session_id: context.session_id,
-                },
-                crate::HistoryLimit::default(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            receiver.recv().await,
-            Some(Observed::Snapshot { .. })
-        ));
-        let message_id = context.message_id;
-        let mut text = Part::text("first");
-        let call_id = ToolCallId::new();
-        let mut tool = Part::new(PartBody::Tool {
-            preview: Default::default(),
-            call_id: call_id.clone(),
-            name: "bash".into(),
-            progress: ToolProgress::Running {
-                input: serde_json::json!({"command":"true"}),
-            },
-        });
-        let answer = Part::text("answer");
-        runtime
-            .engine_event(EngineEvent::Change {
-                message_id,
-                changes: vec![
-                    PartChange::Put(Box::new(text.clone())),
-                    PartChange::Put(Box::new(tool.clone())),
-                    PartChange::Put(Box::new(answer.clone())),
-                ],
-                usage: Usage::default(),
-            })
-            .await
-            .unwrap();
-        runtime.flush_messages();
-        while receiver.try_recv().is_ok() {}
-        runtime
-            .queue_read(PendingRead {
-                observer: 1,
-                registration: 1,
-                request_id: "process".into(),
-                request: crate::ReadRequest::Process {
-                    session_id: context.session_id,
-                    message_id,
-                    position: crate::ProcessPosition::Latest,
-                },
-            })
-            .unwrap();
-        // Events accepted while the request is queued belong in its baseline.
-        runtime
-            .engine_event(EngineEvent::Change {
-                message_id,
-                changes: vec![PartChange::Append {
-                    part_id: text.id,
-                    text: " before baseline".into(),
-                }],
-                usage: Usage::default(),
-            })
-            .await
-            .unwrap();
-        tool.body = PartBody::Tool {
-            preview: Default::default(),
-            call_id,
-            name: "bash".into(),
-            progress: ToolProgress::Finished {
-                input: serde_json::json!({"command":"true"}),
-                result: Ok(ToolOutput::from("done")),
-            },
-        };
-        runtime
-            .engine_event(EngineEvent::Tool {
-                message_id,
-                part: Box::new(tool.clone()),
-            })
-            .await
-            .unwrap();
-        let read = runtime.reads.pop_front().unwrap();
-        runtime
-            .read(
-                read.observer,
-                read.registration,
-                read.request_id,
-                read.request,
-            )
-            .await
-            .unwrap();
-        // Do not consume the baseline yet: subsequent events must remain behind it.
-        runtime
-            .engine_event(EngineEvent::Change {
-                message_id,
-                changes: vec![PartChange::Append {
-                    part_id: text.id,
-                    text: " after baseline".into(),
-                }],
-                usage: Usage::default(),
-            })
-            .await
-            .unwrap();
-        runtime.flush_messages();
-        if let PartBody::Text { text } = &mut text.body {
-            *text = "first before baseline after baseline".into();
-        }
-        let parts: Arc<[Part]> = vec![text.clone(), tool.clone(), answer.clone()].into();
-        runtime
-            .engine_event(EngineEvent::Stage {
-                message_id,
-                parts: parts.clone(),
-            })
-            .await
-            .unwrap();
-        let (reply, committed) = oneshot::channel();
-        runtime
-            .commit(CommitRequest {
-                message_id,
-                part_ids: parts.iter().map(|part| part.id).collect(),
-                usage: Usage::default(),
-                reply,
-            })
-            .await
-            .unwrap();
-        committed.await.unwrap().unwrap();
-        let revoked = Part::text("must not survive cancellation");
-        runtime
-            .engine_event(EngineEvent::Change {
-                message_id,
-                changes: vec![PartChange::Put(Box::new(revoked.clone()))],
-                usage: Usage::default(),
-            })
-            .await
-            .unwrap();
-        runtime.flush_messages();
-        let task_id = runtime.active[&context.session_id].task_id;
-        runtime
-            .completed(Ok((
-                task_id,
-                engine::ExecutionOutcome {
-                    message_id,
-                    result: MessageResult::Cancelled,
-                    usage: Usage::default(),
-                },
-            )))
-            .await
-            .unwrap();
-        #[derive(Debug, PartialEq, Eq)]
-        enum ProcessEvent {
-            Baseline,
-            Append,
-            Confirmed,
-            Removed,
-            Finished,
-        }
-        let mut events = Vec::new();
-        while let Ok(event) = receiver.try_recv() {
-            match event {
-                Observed::Page {
-                    page: crate::ReadPage::Process { page },
-                    ..
-                } => {
-                    assert!(
-                        matches!(&page.parts.iter().find(|part|part.id == text.id).unwrap().body, crate::PartContent::Text { text } if text == "first before baseline")
-                    );
-                    assert!(matches!(
-                        &page
-                            .parts
-                            .iter()
-                            .find(|part| part.id == tool.id)
-                            .unwrap()
-                            .body,
-                        crate::PartContent::Tool {
-                            progress: crate::ToolProgressView::Finished { .. },
-                            ..
-                        }
-                    ));
-                    events.push(ProcessEvent::Baseline);
-                }
-                Observed::Change { change, .. } => {
-                    if let Change::MessageUpdate { update } = change.as_ref() {
-                        for operation in &update.operations {
-                            match operation {
-                                crate::PartOperation::Append {
-                                    part_id,
-                                    text: delta,
-                                    ..
-                                } if *part_id == text.id => {
-                                    assert_eq!(delta, " after baseline");
-                                    events.push(ProcessEvent::Append);
-                                }
-                                crate::PartOperation::Confirm { part_ids } => {
-                                    assert_eq!(
-                                        part_ids,
-                                        &parts.iter().map(|part| part.id).collect::<Vec<_>>()
-                                    );
-                                    assert!(
-                                        update.parts.is_empty(),
-                                        "Confirm does not resend loaded bodies"
-                                    );
-                                    events.push(ProcessEvent::Confirmed);
-                                }
-                                crate::PartOperation::Remove { part_ids }
-                                    if part_ids.contains(&revoked.id) =>
-                                {
-                                    events.push(ProcessEvent::Removed);
-                                }
-                                _ => {}
-                            }
-                        }
-                        if matches!(
-                            &update.state,
-                            Some(MessageState::Assistant {
-                                execution: MessageExecution::Finished { .. }
-                            })
-                        ) {
-                            assert_eq!(update.overview.as_ref().unwrap().outside, vec![answer.id]);
-                            events.push(ProcessEvent::Finished);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(
-            events,
-            [
-                ProcessEvent::Baseline,
-                ProcessEvent::Append,
-                ProcessEvent::Confirmed,
-                ProcessEvent::Removed,
-                ProcessEvent::Finished
-            ]
-        );
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn resume_authorizes_one_injected_execution_and_preserves_future_followups() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let active = runtime.active.remove(&context.session_id).unwrap();
-        active.cancellation.cancel();
-        runtime
-            .store
-            .finish_execution(
-                context.message_id,
-                MessageResult::Stopped(ash_core::StopReason::EndTurn),
-                Usage::default(),
-            )
-            .await
-            .unwrap();
-        let branch = active.session.selected_branch_id;
-        let (first, _) = runtime
-            .store
-            .send_mode(
-                branch,
-                MessageId::new(),
-                "report to resume".into(),
-                None,
-                None,
-                ash_core::InputMode::Inject,
-            )
-            .await
-            .unwrap();
-        runtime
-            .scheduler
-            .authorize(context.session_id, storage::StartPermission::Resume);
-        runtime.scheduler.enable(context.session_id);
-        runtime.dispatch().await.unwrap();
-        let execution = runtime.active[&context.session_id].message.id;
-        assert!(matches!(
-            runtime.store.message(first.id).await.unwrap().delivery(),
-            Some(ash_core::Delivery::Claimed { .. })
-        ));
-        runtime.close_inbox(execution).unwrap();
-        let (later, _) = runtime
-            .store
-            .send_mode(
-                branch,
-                MessageId::new(),
-                "report during final response".into(),
-                None,
-                None,
-                ash_core::InputMode::Inject,
-            )
-            .await
-            .unwrap();
-        runtime
-            .store
-            .finish_execution(
-                execution,
-                MessageResult::Stopped(ash_core::StopReason::EndTurn),
-                Usage::default(),
-            )
-            .await
-            .unwrap();
-        assert!(runtime
-            .store
-            .claim_authorized(
-                branch,
-                runtime.scheduler.permission(context.session_id).unwrap()
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert!(runtime.store.message(later.id).await.unwrap().is_pending());
-        let (task, _) = runtime
-            .store
-            .send(
-                branch,
-                MessageId::new(),
-                "next active task".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (claimed, _) = runtime
-            .store
-            .claim_authorized(
-                branch,
-                runtime.scheduler.permission(context.session_id).unwrap(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(claimed.id, task.id);
-        assert!(runtime.store.message(later.id).await.unwrap().is_pending());
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext, Session) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).await.unwrap();
-        let root = crate::tests::store_root(&store, dir.path()).await;
-        let session = store.session(root).await.unwrap();
-        let mut child = session.clone();
-        child.id = SessionId::new();
-        child.parent_id = Some(root);
-        child.selected_branch_id = BranchId::new();
-        store.create_session(child.clone()).await.unwrap();
-        store
-            .send(
-                session.selected_branch_id,
-                MessageId::new(),
-                "start".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (_, execution) = store
-            .claim(session.selected_branch_id)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .send(
-                child.selected_branch_id,
-                MessageId::new(),
-                "child work".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (sender, _) = mpsc::channel(1);
-        let resources = Arc::new(Resources::new(
-            Arc::new(AppConfig {
-                data_dir: dir.path().into(),
-                ..Default::default()
-            }),
-            sender.downgrade(),
-            Arc::new(Semaphore::new(1024)),
-        ));
-        let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"p":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap());
-        let mut runtime = Runtime::new(store, resources, "p/m".into(), models);
-        let task = runtime.tasks.spawn(std::future::pending());
-        let cancellation = CancellationToken::new();
-        let context = ToolContext {
-            session_id: root,
-            message_id: execution.id,
-            part_id: PartId::new(),
-            cancellation: cancellation.clone(),
-            deadline: None,
-        };
-        runtime.active.insert(
-            root,
-            ActiveExecution {
-                message: execution.as_ref().clone(),
-                temporary_parts: Default::default(),
-                live_usage: Usage::default(),
-                session,
-                cancellation,
-                task_id: task.id(),
-                compact_reply: None,
-                reservations: Default::default(),
-                user_inputs: Default::default(),
-                receiving: Receiving::Open,
-                staged: None,
-            },
-        );
-        runtime.scheduler.enable(root);
-        runtime.scheduler.enable(child.id);
-        (dir, runtime, context, child)
-    }
-    #[tokio::test]
-    async fn host_waits_reclaim_closed_receivers_before_checking_capacity() {
-        let (_dir, mut runtime, context, child) = inbox_fixture().await;
-        let owner = context.session_id;
-        let source_id: MessageId = runtime
-            .store
-            .call(move |c| {
-                c.query_row(
-                    "SELECT id FROM messages WHERE session_id=?1 AND role='user' LIMIT 1",
-                    [owner.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(|error| AshError::Storage(error.into()))
-            })
-            .await
-            .unwrap()
-            .parse()
-            .unwrap();
-        let source = ash_core::MessageRef {
-            session_id: owner,
-            message_id: source_id,
-            part_id: None,
-        };
-        let request = crate::WaitAgents {
-            agent_ids: Some(vec![child.id]),
-            timeout: Some(300),
-        };
-        let mut receivers = Vec::new();
-        for _ in 0..128 {
-            let (reply, receiver) = oneshot::channel();
-            runtime
-                .wait_host(
-                    uuid::Uuid::new_v4(),
-                    source.clone(),
-                    request.clone(),
-                    CancellationToken::new(),
-                    reply,
-                )
-                .await;
-            receivers.push(receiver);
-        }
-        assert_eq!(runtime.host_waits.len(), 128);
-        drop(receivers);
-        // A dropped future closes its reply without going through CancelWait or settle.
-        let (reply, mut receiver) = oneshot::channel();
-        runtime
-            .wait_host(
-                uuid::Uuid::new_v4(),
-                source,
-                request,
-                CancellationToken::new(),
-                reply,
-            )
-            .await;
-        assert!(
-            matches!(
-                receiver.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ),
-            "a live wait must be registered instead of receiving Overloaded for abandoned waits"
-        );
-        assert_eq!(runtime.host_waits.len(), 1);
-        drop(receiver);
-        runtime.settle_agent_waits().await;
-        assert!(runtime.host_waits.is_empty());
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn host_waits_are_bounded_release_on_cancel_and_never_discount_execution_capacity() {
-        let (_dir, mut runtime, context, child) = inbox_fixture().await;
-        let owner = context.session_id;
-        let source_id: MessageId = runtime
-            .store
-            .call(move |c| {
-                c.query_row(
-                    "SELECT id FROM messages WHERE session_id=?1 AND role='user' LIMIT 1",
-                    [owner.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(|error| AshError::Storage(error.into()))
-            })
-            .await
-            .unwrap()
-            .parse()
-            .unwrap();
-        let source = ash_core::MessageRef {
-            session_id: owner,
-            message_id: source_id,
-            part_id: None,
-        };
-        for _ in 1..32 {
-            let mut session = child.clone();
-            session.id = SessionId::new();
-            session.selected_branch_id = BranchId::new();
-            runtime.store.create_session(session.clone()).await.unwrap();
-            runtime
-                .store
-                .send(
-                    session.selected_branch_id,
-                    MessageId::new(),
-                    "held".into(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-            let (_, message) = runtime
-                .store
-                .claim(session.selected_branch_id)
-                .await
-                .unwrap()
-                .unwrap();
-            let task = runtime.tasks.spawn(std::future::pending());
-            runtime.active.insert(
-                session.id,
-                ActiveExecution {
-                    message: message.as_ref().clone(),
-                    session,
-                    task_id: task.id(),
-                    cancellation: CancellationToken::new(),
-                    temporary_parts: Default::default(),
-                    live_usage: Usage::default(),
-                    compact_reply: None,
-                    reservations: Default::default(),
-                    user_inputs: Default::default(),
-                    receiving: Receiving::Open,
-                    staged: None,
-                },
-            );
-        }
-        assert!(runtime.at_capacity());
-        let permits = (
-            runtime.limits.models.available_permits(),
-            runtime.limits.tools.available_permits(),
-        );
-        let cancellation = CancellationToken::new();
-        let mut receivers = Vec::new();
-        for _ in 0..128 {
-            let (reply, receiver) = oneshot::channel();
-            runtime
-                .wait_host(
-                    uuid::Uuid::new_v4(),
-                    source.clone(),
-                    crate::WaitAgents {
-                        agent_ids: Some(vec![child.id]),
-                        timeout: Some(300),
-                    },
-                    cancellation.clone(),
-                    reply,
-                )
-                .await;
-            receivers.push(receiver);
-        }
-        assert_eq!(runtime.host_waits.len(), 128);
-        assert!(runtime.agent_waits.is_empty());
-        assert!(runtime.at_capacity());
-        assert_eq!(
-            (
-                runtime.limits.models.available_permits(),
-                runtime.limits.tools.available_permits()
-            ),
-            permits
-        );
-        let (reply, receiver) = oneshot::channel();
-        runtime
-            .wait_host(
-                uuid::Uuid::new_v4(),
-                source,
-                crate::WaitAgents {
-                    agent_ids: Some(vec![child.id]),
-                    timeout: None,
-                },
-                CancellationToken::new(),
-                reply,
-            )
-            .await;
-        assert!(matches!(
-            receiver.await.unwrap(),
-            Err(AshError::App(AppError::Overloaded))
-        ));
-        cancellation.cancel();
-        runtime.settle_agent_waits().await;
-        assert!(runtime.host_waits.is_empty());
-        for receiver in receivers {
-            assert!(matches!(receiver.await.unwrap(), Err(AshError::Cancelled)));
-        }
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn extension_save_invalidates_sources_even_when_the_caller_drops_its_reply() {
-        use ash_core::Extension;
-        let (dir, mut runtime, _, _) = inbox_fixture().await;
-        let skill = dir.path().join(".agents/skills/review");
-        std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: review\ndescription: review fixture\n---\nReview carefully.",
-        )
-        .unwrap();
-        let cancellation = CancellationToken::new();
-        let preparation = ash_core::PrepareContext {
-            session_id: SessionId::new(),
-            message_id: MessageId::new(),
-            working_directory: dir.path(),
-            cancellation: &cancellation,
-            boundary: ash_core::PrepareBoundary::ModelRequest,
-        };
-        let before = runtime
-            .resources
-            .skills
-            .prepare(&preparation)
-            .await
-            .unwrap();
-        assert!(before.sections.iter().any(|section| matches!(section,
-            ash_core::ContextUpdate::SkillCatalog { entries } if entries.iter().any(|skill| skill.name == "review"))));
-        let config = crate::ExtensionConfiguration {
-            disabled_skills: ["review".to_owned()].into(),
-            ..Default::default()
-        };
-        let (reply, response) = oneshot::channel();
-        drop(response);
-        runtime
-            .handle(Command::SaveExtensions { config, reply })
-            .await
-            .unwrap();
-        let after = runtime
-            .resources
-            .skills
-            .prepare(&preparation)
-            .await
-            .unwrap();
-        assert!(after.sections.iter().all(|section| !matches!(section,
-            ash_core::ContextUpdate::SkillCatalog { entries } if entries.iter().any(|skill| skill.name == "review"))));
-        assert!(
-            crate::settings::read_extensions(&dir.path().join("extensions.json"))
-                .unwrap()
-                .disabled_skills
-                .contains("review")
-        );
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    async fn register_wait(
-        runtime: &mut Runtime,
-        context: ToolContext,
-        target: SessionId,
-    ) -> oneshot::Receiver<Result<ToolOutput>> {
-        let (reply, receiver) = oneshot::channel();
-        runtime
-            .wait_agent(
-                context,
-                crate::waiting::WaitArgs {
-                    agent_ids: Some(vec![target]),
-                    timeout: Some(1),
-                },
-                reply,
-            )
-            .await;
-        receiver
-    }
-    fn wait_reason(output: ToolOutput) -> String {
-        let value: serde_json::Value = serde_json::from_str(&output.text).unwrap();
-        assert!(!value.as_object().unwrap().contains_key("messages"));
-        value["reason"].as_str().unwrap().to_owned()
-    }
-    #[tokio::test]
-    async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let active = runtime.active.get_mut(&context.session_id).unwrap();
-        let text = Part::text("latest answer");
-        let receipt = Part::new(PartBody::Received {
-            input_ids: vec![MessageId::new()],
-        });
-        active
-            .message
-            .confirm(vec![text.clone(), receipt.clone()], Usage::default())
-            .unwrap();
-        assert_eq!(active.current_step().unwrap().id, text.id);
-        active.temporary_parts.put(receipt, true).unwrap();
-        active
-            .temporary_parts
-            .put(
-                Part::new(PartBody::ContextBaseline {
-                    values: vec![],
-                    system: String::new(),
-                }),
-                true,
-            )
-            .unwrap();
-        assert_eq!(active.current_step().unwrap().id, text.id);
-        let later = Part::text("later temporary output");
-        active.temporary_parts.put(later.clone(), true).unwrap();
-        assert_eq!(active.current_step().unwrap().id, later.id);
-        active.temporary_parts.clear(true);
-        assert_eq!(active.current_step().unwrap().id, text.id);
-    }
-    #[tokio::test(start_paused = true)]
-    async fn followup_waits_while_steer_and_inject_are_received_in_queue_order() {
-        let (_dir, mut runtime, context, child) = inbox_fixture().await;
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let mut waiting = register_wait(&mut runtime, context.clone(), child.id).await;
-        let followup = MessageId::new();
-        runtime
-            .send_user_input(
-                branch,
-                followup,
-                "next task".into(),
-                None,
-                ash_core::InputMode::Followup,
-            )
-            .await
-            .unwrap();
-        runtime.settle_agent_waits().await;
-        let result = waiting.try_recv();
-        assert!(
-            matches!(result, Err(oneshot::error::TryRecvError::Empty)),
-            "followup unexpectedly released the wait: {result:?}"
-        );
-        assert!(runtime
-            .receive_inputs(context.message_id)
-            .await
-            .unwrap()
-            .is_none());
-
-        let steer = MessageId::new();
-        let inject = MessageId::new();
-        for (id, mode) in [
-            (steer, ash_core::InputMode::Steer),
-            (inject, ash_core::InputMode::Inject),
-        ] {
-            runtime
-                .send_user_input(branch, id, "current context".into(), None, mode)
-                .await
-                .unwrap();
-        }
-        runtime.settle_agent_waits().await;
-        assert_eq!(
-            wait_reason(waiting.await.unwrap().unwrap()),
-            "input_available"
-        );
-        let batch = runtime
-            .receive_inputs(context.message_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            batch
-                .inputs
-                .iter()
-                .map(|input| input.id)
-                .collect::<Vec<_>>(),
-            [steer, inject]
-        );
-        assert!(runtime.store.message(followup).await.unwrap().is_pending());
-        let receipt = batch.part();
-        let active = runtime.active.get_mut(&context.session_id).unwrap();
-        active
-            .temporary_parts
-            .stage(std::slice::from_ref(&receipt), false)
-            .unwrap();
-        let overview = Runtime::active_overview(active);
-        assert_eq!(
-            overview.user_receipts,
-            [crate::UserReceipt {
-                part_id: receipt.id,
-                position: 0,
-                input_ids: vec![steer, inject]
-            }]
-        );
-        assert!(overview.outside.contains(&receipt.id));
-        assert_eq!(overview.process_count, 0);
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-    #[tokio::test]
-    async fn stopping_accepts_original_promoted_submission_retry_but_rejects_conflicts_and_new_inputs(
-    ) {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let input = MessageId::new();
-        runtime
-            .send_user_input(
-                branch,
-                input,
-                "next task".into(),
-                None,
-                ash_core::InputMode::Followup,
-            )
-            .await
-            .unwrap();
-        runtime
-            .promote_input(branch, input, context.message_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            runtime.store.message(input).await.unwrap().input_mode(),
-            Some(ash_core::InputMode::Steer)
-        );
-
-        runtime.stop_scope(context.session_id, None);
-        assert!(runtime.is_stopping(&runtime.active[&context.session_id].session));
-        runtime
-            .send_user_input(
-                branch,
-                input,
-                "next task".into(),
-                None,
-                ash_core::InputMode::Followup,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            runtime
-                .send_user_input(
-                    branch,
-                    input,
-                    "next task".into(),
-                    None,
-                    ash_core::InputMode::Steer
-                )
-                .await,
-            Err(AshError::App(AppError::Conflict))
-        ));
-        assert!(matches!(
-            runtime
-                .send_user_input(
-                    branch,
-                    input,
-                    "changed".into(),
-                    None,
-                    ash_core::InputMode::Followup
-                )
-                .await,
-            Err(AshError::App(AppError::Conflict))
-        ));
-        let new_input = MessageId::new();
-        assert!(matches!(
-            runtime
-                .send_user_input(
-                    branch,
-                    new_input,
-                    "new task".into(),
-                    None,
-                    ash_core::InputMode::Followup
-                )
-                .await,
-            Err(AshError::App(AppError::Busy))
-        ));
-        assert!(matches!(
-            runtime.store.message(new_input).await,
-            Err(AshError::App(AppError::NotFound))
-        ));
-        assert!(runtime.store.message(input).await.unwrap().is_pending());
-        assert!(!runtime.scheduler.is_enabled(&context.session_id));
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn repeated_promotion_does_not_publish_or_advance_revision() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let input = MessageId::new();
-        runtime
-            .send_user_input(
-                branch,
-                input,
-                "next task".into(),
-                None,
-                ash_core::InputMode::Followup,
-            )
-            .await
-            .unwrap();
-        let (watcher, mut receiver, _) = Watcher::new();
-        runtime.watchers.insert(1, watcher);
-        runtime
-            .subscribe(
-                1,
-                1,
-                Scope::Session {
-                    session_id: context.session_id,
-                },
-                crate::HistoryLimit::default(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            receiver.recv().await,
-            Some(Observed::Snapshot { .. })
-        ));
-        // Model a client that has loaded this queued input.
-        runtime
-            .watchers
-            .get_mut(&1)
-            .unwrap()
-            .ranges
-            .entry(1)
-            .or_default()
-            .insert("queue".into(), ReadRange::Messages(HashSet::from([input])));
-        let before = runtime
-            .store
-            .session(context.session_id)
-            .await
-            .unwrap()
-            .revision;
-        runtime
-            .promote_input(branch, input, context.message_id)
-            .await
-            .unwrap();
-        assert!(matches!(
-            receiver.recv().await,
-            Some(Observed::Change { change, .. })
-                if matches!(change.as_ref(), Change::QueueChanged { session_id } if *session_id == context.session_id)
-        ));
-        assert!(matches!(
-            receiver.recv().await,
-            Some(Observed::Change { change, .. })
-                if matches!(change.as_ref(), Change::MessageBaseline { message, .. } if message.id == input)
-        ));
-        assert!(matches!(
-            receiver.recv().await,
-            Some(Observed::Change { change, .. })
-                if matches!(change.as_ref(), Change::Session { view } if view.session.revision == before + 1)
-        ));
-        runtime
-            .promote_input(branch, input, context.message_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            runtime
-                .store
-                .session(context.session_id)
-                .await
-                .unwrap()
-                .revision,
-            before + 1
-        );
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn stopping_rejects_submission_header_conflicts_without_loading_parts() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let input = MessageId::new();
-        runtime
-            .send_user_input(
-                branch,
-                input,
-                "next task".into(),
-                None,
-                ash_core::InputMode::Followup,
-            )
-            .await
-            .unwrap();
-        runtime
-            .store
-            .call(move |c| {
-                c.execute_batch("DROP TRIGGER message_part_update;")
-                    .map_err(|error| AshError::Storage(error.into()))?;
-                c.execute(
-                    "UPDATE message_parts SET payload='broken' WHERE message_id=?1",
-                    [input.to_string()],
-                )
-                .map_err(|error| AshError::Storage(error.into()))?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        runtime.stop_scope(context.session_id, None);
-        assert!(matches!(
-            runtime
-                .send_user_input(
-                    branch,
-                    input,
-                    "next task".into(),
-                    None,
-                    ash_core::InputMode::Steer
-                )
-                .await,
-            Err(AshError::App(AppError::Conflict))
-        ));
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn promotion_rejects_a_closed_or_different_execution_without_changing_the_input() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let input = MessageId::new();
-        runtime
-            .send_user_input(
-                branch,
-                input,
-                "next task".into(),
-                None,
-                ash_core::InputMode::Followup,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            runtime.promote_input(branch, input, MessageId::new()).await,
-            Err(AshError::App(AppError::Conflict))
-        ));
-        runtime.close_inbox(context.message_id).unwrap();
-        assert!(matches!(
-            runtime
-                .promote_input(branch, input, context.message_id)
-                .await,
-            Err(AshError::App(AppError::Conflict))
-        ));
-        assert_eq!(
-            runtime.store.message(input).await.unwrap().input_mode(),
-            Some(ash_core::InputMode::Followup)
-        );
-        runtime.tasks.abort_all();
-        runtime.store.close().await.unwrap();
-    }
-    #[tokio::test(start_paused = true)]
-    async fn one_local_input_releases_all_waits_and_late_waits_without_consuming_it() {
-        let (_dir, mut runtime, context, child) = inbox_fixture().await;
-        let first = register_wait(&mut runtime, context.clone(), child.id).await;
-        let mut other = child.clone();
-        other.id = SessionId::new();
-        other.selected_branch_id = BranchId::new();
-        runtime.store.create_session(other.clone()).await.unwrap();
-        runtime
-            .store
-            .send(
-                other.selected_branch_id,
-                MessageId::new(),
-                "other work".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        runtime.scheduler.enable(other.id);
-        let second = register_wait(
-            &mut runtime,
-            ToolContext {
-                part_id: PartId::new(),
-                ..context.clone()
-            },
-            other.id,
-        )
-        .await;
-        assert_eq!(runtime.agent_waits.len(), 2);
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let (input, _) = runtime
-            .store
-            .send_mode(
-                branch,
-                MessageId::new(),
-                "question body".into(),
-                Some(ash_core::MessageRef {
-                    session_id: child.id,
-                    message_id: MessageId::new(),
-                    part_id: Some(PartId::new()),
-                }),
-                None,
-                ash_core::InputMode::Inject,
-            )
-            .await
-            .unwrap();
-        runtime.settle_agent_waits().await;
-        assert_eq!(
-            wait_reason(first.await.unwrap().unwrap()),
-            "input_available"
-        );
-        assert_eq!(
-            wait_reason(second.await.unwrap().unwrap()),
-            "input_available"
-        );
-        let late = register_wait(&mut runtime, context, other.id).await;
-        assert_eq!(wait_reason(late.await.unwrap().unwrap()), "input_available");
-        assert!(runtime.agent_waits.is_empty());
-        assert!(runtime.store.message(input.id).await.unwrap().is_pending());
-        runtime.store.close().await.unwrap();
-    }
-    #[tokio::test(start_paused = true)]
-    async fn wait_timeout_and_cancellation_do_not_cancel_the_target_or_keep_registrations() {
-        let (_dir, mut runtime, context, child) = inbox_fixture().await;
-        let timed = register_wait(&mut runtime, context.clone(), child.id).await;
-        runtime.agent_waits[0].deadline = Instant::now();
-        runtime.settle_agent_waits().await;
-        assert_eq!(wait_reason(timed.await.unwrap().unwrap()), "timed_out");
-        let abandoned = register_wait(&mut runtime, context.clone(), child.id).await;
-        drop(abandoned);
-        runtime.settle_agent_waits().await;
-        assert!(runtime.agent_waits.is_empty());
-        let cancelled = register_wait(&mut runtime, context.clone(), child.id).await;
-        context.cancellation.cancel();
-        runtime.settle_agent_waits().await;
-        assert!(matches!(cancelled.await.unwrap(), Err(AshError::Cancelled)));
-        assert!(runtime.agent_waits.is_empty());
-        assert_eq!(
-            runtime
-                .store
-                .pending(child.selected_branch_id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(runtime.scheduler.is_enabled(&child.id));
-        runtime.store.close().await.unwrap();
-    }
-    #[tokio::test]
-    async fn closing_receiving_preserves_reports_and_followups_on_both_sides_of_the_boundary() {
-        for task_before_close in [true, false] {
-            let (_dir, mut runtime, context, _) = inbox_fixture().await;
-            let branch = runtime.active[&context.session_id].message.branch_id;
-            let (report, _) = runtime
-                .store
-                .send_mode(
-                    branch,
-                    MessageId::new(),
-                    "report during final response".into(),
-                    None,
-                    None,
-                    ash_core::InputMode::Inject,
-                )
-                .await
-                .unwrap();
-            let task_id = MessageId::new();
-            if task_before_close {
-                runtime
-                    .send_user_input(
-                        branch,
-                        task_id,
-                        "next task".into(),
-                        None,
-                        ash_core::InputMode::Followup,
-                    )
-                    .await
-                    .unwrap();
-            }
-            runtime.close_inbox(context.message_id).unwrap();
-            if !task_before_close {
-                runtime
-                    .send_user_input(
-                        branch,
-                        task_id,
-                        "next task".into(),
-                        None,
-                        ash_core::InputMode::Followup,
-                    )
-                    .await
-                    .unwrap();
-            }
-            assert!(runtime.scheduler.is_enabled(&context.session_id));
-            assert!(runtime.receive_inputs(context.message_id).await.is_err());
-            assert!(runtime.active[&context.session_id].reservations.is_empty());
-            assert!(runtime.store.message(report.id).await.unwrap().is_pending());
-            assert!(runtime.store.message(task_id).await.unwrap().is_pending());
-            runtime.store.close().await.unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_it() {
-        let (_dir, mut runtime, context, _) = inbox_fixture().await;
-        let branch = runtime.active[&context.session_id].message.branch_id;
-        let id = MessageId::new();
-        runtime
-            .store
-            .send_mode(
-                branch,
-                id,
-                "later input".into(),
-                None,
-                None,
-                ash_core::InputMode::Steer,
-            )
-            .await
-            .unwrap();
-        let second = MessageId::new();
-        runtime
-            .store
-            .send_mode(
-                branch,
-                second,
-                "another input".into(),
-                None,
-                None,
-                ash_core::InputMode::Steer,
-            )
-            .await
-            .unwrap();
-        let batch = runtime
-            .receive_inputs(context.message_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            runtime.withdraw(context.session_id, id).await,
-            Err(AshError::App(AppError::Busy))
-        ));
-        let receipt = batch.part();
-        let mut partial = receipt.clone();
-        partial.body = PartBody::Received {
-            input_ids: vec![id],
-        };
-        runtime.active.get_mut(&context.session_id).unwrap().staged = Some(vec![partial].into());
-        let (reply, response) = oneshot::channel();
-        runtime
-            .commit(CommitRequest {
-                message_id: context.message_id,
-                part_ids: vec![receipt.id],
-                usage: Usage::default(),
-                reply,
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            response.await.unwrap(),
-            Err(AshError::App(AppError::Conflict))
-        ));
-        assert_eq!(runtime.active[&context.session_id].reservations.len(), 2);
-        assert!(runtime.store.message(id).await.unwrap().is_pending());
-        assert!(runtime.store.message(second).await.unwrap().is_pending());
-        runtime.active.get_mut(&context.session_id).unwrap().staged =
-            Some(vec![receipt.clone()].into());
-        let (reply, response) = oneshot::channel();
-        runtime
-            .commit(CommitRequest {
-                message_id: context.message_id,
-                part_ids: vec![receipt.id],
-                usage: Usage::default(),
-                reply,
-            })
-            .await
-            .unwrap();
-        response.await.unwrap().unwrap();
-        assert!(runtime.active[&context.session_id].reservations.is_empty());
-        assert!(
-            matches!(runtime.store.message(id).await.unwrap().delivery(), Some(ash_core::Delivery::Consumed { by }) if by.part_id == receipt.id)
-        );
-        runtime.store.close().await.unwrap();
-    }
-    #[tokio::test]
-    async fn cancelling_a_queued_read_publishes_one_error_and_never_registers_its_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).await.unwrap();
-        let config = Arc::new(AppConfig {
-            data_dir: dir.path().into(),
-            ..Default::default()
-        });
-        let (sender, _) = mpsc::channel(1);
-        let resources = Arc::new(Resources::new(
-            config,
-            sender.downgrade(),
-            Arc::new(Semaphore::new(1024)),
-        ));
-        let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"fixture":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap());
-        let mut runtime = Runtime::new(store, resources, String::new(), models);
-        let (mut watcher, mut receiver, _) = Watcher::new();
-        watcher.scopes.insert(
-            7,
-            (
-                Scope::Session {
-                    session_id: SessionId::new(),
-                },
-                None,
-                crate::HistoryLimit::default(),
-            ),
-        );
-        runtime.watchers.insert(1, watcher);
-        runtime
-            .queue_read(PendingRead {
-                observer: 1,
-                registration: 7,
-                request_id: "cancelled".into(),
-                request: crate::ReadRequest::Communications { before: None },
-            })
-            .unwrap();
-        for _ in 0..2 {
-            let (reply, result) = oneshot::channel();
-            runtime
-                .handle(Command::CancelRead {
-                    observer: 1,
-                    registration: 7,
-                    request_id: "cancelled".into(),
-                    reply,
-                })
-                .await
-                .unwrap();
-            result.await.unwrap().unwrap();
-        }
-        assert!(runtime.reads.is_empty());
-        assert!(runtime.watchers[&1].ranges.is_empty());
-        assert!(matches!(
-            receiver.recv().await,
-            Some(Observed::Page {
-                page: crate::ReadPage::Error {
-                    error: crate::ReadError {
-                        kind: AppError::ReadCancelled,
-                        ..
-                    }
-                },
-                ..
-            })
-        ));
-        assert!(receiver.try_recv().is_err());
-        runtime.store.close().await.unwrap();
-    }
-
-    #[test]
-    fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
-        let mut part = Part::new(PartBody::Tool {
-            preview: Default::default(),
-            call_id: ToolCallId::new(),
-            name: "wait_agent".into(),
-            progress: ToolProgress::Preparing {
-                input_text: "{".into(),
-            },
-        });
-        for (progress, changed) in [
-            (
-                ToolProgress::Preparing {
-                    input_text: "{}".into(),
-                },
-                false,
-            ),
-            (
-                ToolProgress::Running {
-                    input: serde_json::json!({}),
-                },
-                true,
-            ),
-            (
-                ToolProgress::Finished {
-                    input: serde_json::json!({}),
-                    result: Ok(ToolOutput::default()),
-                },
-                true,
-            ),
-        ] {
-            let previous = part.clone();
-            if let PartBody::Tool {
-                progress: current, ..
-            } = &mut part.body
-            {
-                *current = progress;
-            }
-            assert_eq!(step_changed(Some(&previous), Some(&part)), changed);
-        }
-    }
-
-    #[test]
-    fn summary_completion_publishes_the_result_with_the_same_part_identity() {
-        let part = Part::new(PartBody::Summary {
-            progress: SummaryProgress::Running {
-                started_at: "now".into(),
-            },
-        });
-        let completed = Part {
-            body: PartBody::Summary {
-                progress: SummaryProgress::Finished {
-                    text: "summary".into(),
-                    covered_part: None,
-                    covered_through: MessageId::new(),
-                    elapsed_seconds: 1,
-                },
-            },
-            ..part.clone()
-        };
-        assert!(step_changed(Some(&part), Some(&completed)));
-    }
-
-    #[test]
-    fn reasoning_duration_and_text_do_not_publish_steps_but_rollback_does() {
-        let part = Part::new(PartBody::Reasoning {
-            text: "first".into(),
-            elapsed_seconds: 0,
-        });
-        let updated = Part {
-            body: PartBody::Reasoning {
-                text: "first second".into(),
-                elapsed_seconds: 2,
-            },
-            ..part.clone()
-        };
-        assert!(!step_changed(Some(&part), Some(&updated)));
-        assert!(step_changed(Some(&updated), None));
-        assert!(!step_changed(None, None));
-    }
-}
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod step_tests;

@@ -64,7 +64,14 @@ function PanelBody(props: {
         />
       );
     case 'agent':
-      return <Panel sessionId={spec.sessionId} active={props.active} select={props.selectAgent} />;
+      return (
+        <Panel
+          sessionId={spec.sessionId}
+          active={props.active}
+          select={props.selectAgent}
+          showBotInfo={props.panel.id === 'info'}
+        />
+      );
     case 'web':
       return <Panel target={{ kind: 'url', url: spec.url }} />;
     case 'diff':

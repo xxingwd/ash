@@ -1,0 +1,1477 @@
+// Real App + isolated Vite; only JSON-RPC is mocked. No external service is contacted.
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { mkdir } from 'node:fs/promises';
+import { chromium } from 'playwright';
+import { createServer } from 'vite-plus';
+import { waitForApp } from './test-helpers.js';
+
+const session = 'timeline-session',
+  branch = 'timeline-branch',
+  turnId = 'timeline-turn';
+const project = { id: 'timeline-project', directory: '/fixture/timeline', name: 'Timeline', archived: false };
+const usage = { input_tokens: 1234, output_tokens: 567, generation_ms: 500 };
+const started = '2026-01-01T00:00:00Z';
+const stats = (tool_calls, edited_files = 0) => ({ tool_calls, edited_files, coverage: 'complete' });
+const state = (running) => ({
+  kind: running ? 'running' : 'finished',
+  execution: 'conversation',
+  parent: null,
+  started_at: started,
+  ...(running
+    ? {}
+    : { finished_at: '2026-01-01T00:00:01Z', result: { kind: 'stopped', reason: 'end_turn' } }),
+  usage,
+  consumed_through: null,
+});
+const turn = (running, stats) => ({
+  id: turnId,
+  session_id: session,
+  branch_id: branch,
+  created_at: started,
+  state: state(running),
+  has_output: true,
+  stats,
+});
+const message = (id, position, text, source, mode = null) => ({
+  id,
+  turn_id: turnId,
+  position,
+  durability: 'confirmed',
+  body: {
+    kind: 'message',
+    source: { kind: source },
+    content: [{ kind: 'text', text, truncated: false }],
+    submission: mode
+      ? {
+          original_branch_id: branch,
+          original_mode: mode,
+          queue_order: String(position),
+          created_at: started,
+        }
+      : null,
+    reply_to: null,
+    has_detail: false,
+  },
+});
+const tool = (id, position, phase = 'finished') => ({
+  id,
+  turn_id: turnId,
+  position,
+  durability: phase === 'finished' ? 'confirmed' : 'temporary',
+  body: {
+    kind: 'tool',
+    call_id: `call-${id}`,
+    name: 'read',
+    phase,
+    description: `fixture ${id}`,
+    resource: null,
+    waiting_for_agent: false,
+  },
+});
+const reasoning = (id, position) => ({
+  id,
+  turn_id: turnId,
+  position,
+  durability: 'confirmed',
+  body: { kind: 'reasoning', text: `Reasoning ${id}`, elapsed_seconds: 1, finished: true },
+});
+const input = message('input', 0, 'Initial user request', 'user', 'followup');
+// A private position 2 is deliberately absent; it must not split the first group.
+const first = Array.from({ length: 25 }, (_, i) =>
+  i < 4 ? tool(i ? `first-tool-${i}` : 'first-tool', i ? i + 2 : 1) : reasoning(`first-thought-${i}`, i + 2),
+);
+first[0].body.resource = { kind: 'edit', path: '/fixture/one' };
+first[1].body.resource = { kind: 'edit', path: '/fixture/two' };
+const text = message('answer', 27, 'Visible answer between groups', 'assistant');
+const second = Array.from({ length: 12 }, (_, i) =>
+  i < 2 ? tool(i ? 'second-tool-1' : 'second-tool', i + 28) : reasoning(`second-thought-${i}`, i + 28),
+);
+second[0].body.resource = { kind: 'edit', path: '/fixture/three' };
+const steer = message('steer', 40, 'User steering boundary', 'user', 'steer');
+const third = [tool('live-tool', 41, 'running'), reasoning('live-thought', 42)];
+const copyText = `完整助手回复\n${'正文'.repeat(10000)}\n尾部`;
+const finalAnswer = message('final-answer', 44, 'Final assistant answer', 'assistant');
+const virtualGroup = Array.from({ length: 150 }, (_, i) => tool(`virtual-${i}`, i + 1));
+const readingGroup = Array.from({ length: 25 }, (_, i) => tool(`reading-${i}`, i + 28));
+const readingAnswer = { ...finalAnswer, position: 53 };
+const cursor = (item) => ({ turn_id: turnId, item_id: item.id, position: item.position });
+const group = (items, count, calls, edited, active = false) => ({
+  kind: 'group',
+  start: cursor(items[0]),
+  end: cursor(items.at(-1)),
+  item_count: count,
+  stats: stats(calls, edited),
+  active,
+  failed: false,
+});
+const itemRow = (item) => ({ kind: 'item', item });
+const groups = (running) => [
+  group(first, 25, 4, 2),
+  group(second, 12, 2, 1),
+  group(third, third.length, third.filter((item) => item.body.kind === 'tool').length, 0, running),
+];
+const rows = (running) => [
+  itemRow(input),
+  groups(running)[0],
+  itemRow(text),
+  groups(running)[1],
+  itemRow(steer),
+  groups(running)[2],
+  ...(running ? [] : [itemRow(finalAnswer)]),
+];
+const range = (id, start, end) => ({
+  range_id: id,
+  session_id: session,
+  turn_id: turnId,
+  start,
+  end,
+  before: null,
+  after: null,
+});
+
+function snapshot(scope, running, turnStats) {
+  const view = {
+    id: session,
+    project_id: project.id,
+    workspace_id: project.id,
+    parent_id: null,
+    root_id: session,
+    selected_branch_id: branch,
+    name: 'root',
+    title: 'Timeline fixture',
+    model: 'fixture/model',
+    profile: null,
+    archived: false,
+    revision: '1',
+    origin: null,
+    created_at: started,
+    updated_at: started,
+    active_turn_id: running ? turnId : null,
+    active_started_at: running ? started : null,
+    last_result: null,
+    queued: 0,
+    dispatch_enabled: true,
+    bot_enabled: null,
+    stopping: false,
+    usage,
+    current_step: null,
+  };
+  return {
+    scope,
+    projects: scope.kind === 'projects' ? [project] : [],
+    sessions: scope.kind === 'projects' ? [] : [view],
+    branches:
+      scope.kind === 'session'
+        ? [
+            {
+              id: branch,
+              session_id: session,
+              fork: null,
+              head: running
+                ? { kind: 'running', turn_id: turnId }
+                : { kind: 'fixed', cursor: { kind: 'end_of_turn', turn_id: turnId } },
+            },
+          ]
+        : [],
+    turns: scope.kind === 'session' ? [turn(running, turnStats)] : [],
+    items: scope.kind === 'session' ? (running ? [input] : [input, finalAnswer]) : [],
+    history:
+      scope.kind === 'session'
+        ? {
+            range_id: 'history',
+            branch_id: branch,
+            visible_cursor: { kind: 'end_of_turn', turn_id: turnId },
+            visible_ends: [{ kind: 'end_of_turn', turn_id: turnId }],
+            messages_complete: true,
+            turn_ids: [turnId],
+            before: null,
+            after: null,
+          }
+        : null,
+    queue_next: null,
+    queue_range_id: null,
+    communications: { entries: [], before: null },
+  };
+}
+
+async function fixture(page, running, scenario = '') {
+  third.splice(2);
+  third[0] = tool('live-tool', 41, running ? 'running' : 'finished');
+  const calls = [],
+    subscriptions = new Map();
+  let socket,
+    serial = 0,
+    merged = false,
+    prefixSelected = false,
+    failNext = false,
+    copyResponse;
+  let copyCount = 0;
+  const delayedMembers = new Map();
+  const historyFailures = new Map();
+  const direct = {
+    ...message('live-text', 44, '[Selectable direct text](https://example.org)', 'assistant'),
+    durability: 'temporary',
+  };
+  let streamPreview = {
+    ...text,
+    durability: 'temporary',
+    body: { ...text.body, has_detail: true, content: [{ ...text.body.content[0], truncated: true }] },
+  };
+  const detailText = `${text.body.content[0].text}, updated preview, with leased detail`;
+  let deliverDetail;
+  const currentRows = () => {
+    if (scenario === 'stream-body')
+      return rows(running).map((row) => (row.item?.id === text.id ? itemRow(streamPreview) : row));
+    if (prefixSelected) return [itemRow(input)];
+    if (scenario === 'plain') return [itemRow(input), itemRow(finalAnswer)];
+    if (scenario === 'virtual-tail') return [itemRow(input), group(virtualGroup, 150, 150, 0)];
+    if (scenario === 'group-reading')
+      return [
+        itemRow(input),
+        groups(false)[0],
+        itemRow(text),
+        group(readingGroup, 25, 25, 0),
+        itemRow(readingAnswer),
+      ];
+    if (scenario === 'atomic')
+      return running
+        ? [itemRow(input), groups(true)[2]]
+        : [itemRow(input), group(third, third.length, 1, 0, false), itemRow(finalAnswer)];
+    if (scenario === 'merge' && merged)
+      return [itemRow(input), group([...first, ...second], 37, 6, 3), itemRow(steer), groups(running)[2]];
+    if (scenario === 'direct')
+      return [
+        ...rows(running).filter((row) => row.kind !== 'item' || row.item.id !== 'final-answer'),
+        itemRow(running ? direct : { ...direct, durability: 'confirmed' }),
+      ];
+    return rows(running);
+  };
+  const send = (packet) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...packet }));
+  const notify = (method, params) => send({ method, params });
+  await page.routeWebSocket('**/rpc', (route) => {
+    socket = route;
+    route.onMessage((raw) => {
+      for (const call of Array.isArray(JSON.parse(String(raw)))
+        ? JSON.parse(String(raw))
+        : [JSON.parse(String(raw))]) {
+        calls.push(call);
+        const { method, params = {}, id } = call;
+        let result = null,
+          post;
+        if (method === 'initialize')
+          result = { protocol_version: params.protocol_version, instance_id: 'timeline-fixture' };
+        else if (method === 'subscription/subscribe') {
+          const subscription_id = String(++serial);
+          subscriptions.set(subscription_id, params.scope);
+          result = { subscription_id };
+          post = () => {
+            const confirmed = scenario === 'plain' ? stats(0) : stats(running ? 6 : 7, 3);
+            const value = snapshot(params.scope, running, confirmed);
+            if (scenario === 'group-reading' && params.scope.kind === 'session')
+              value.items = [input, readingAnswer];
+            if (scenario === 'stream-body' && running && value.history) value.items = [input, streamPreview];
+            if (scenario === 'history-target' && value.history) value.history.before = turnId;
+            if (scenario.startsWith('turn-copy') && value.history) {
+              value.items = [input];
+              value.history.messages_complete = false;
+              if (scenario === 'turn-copy') value.history.copy_items = { [turnId]: text.id };
+            }
+            notify('snapshot', { subscription_id, snapshot: value });
+          };
+        } else if (method === 'session/history' && scenario === 'history-target') {
+          post = () =>
+            historyFailures.set(params.branch_id, (message) =>
+              notify('page', {
+                subscription_id: params.subscription_id,
+                request_id: params.request_id,
+                page: { kind: 'error', error: { kind: 'Conflict', message, item_id: null } },
+              }),
+            );
+        } else if (method === 'session/itemDetail' && scenario === 'stream-body') {
+          assert.equal(params.item_id, text.id);
+          const detail = message(text.id, text.position, detailText, 'assistant');
+          const { has_detail: _hasDetail, ...body } = detail.body;
+          post = () => {
+            deliverDetail = () =>
+              notify('page', {
+                subscription_id: params.subscription_id,
+                request_id: params.request_id,
+                page: {
+                  kind: 'item_detail',
+                  range_id: 'stream-detail',
+                  detail: { ...detail, durability: streamPreview.durability, body },
+                },
+              });
+          };
+        } else if (method === 'session/itemDetail' && scenario === 'turn-copy') {
+          assert.equal(params.item_id, text.id);
+          const attempt = ++copyCount;
+          const deliver = () =>
+            notify('page', {
+              subscription_id: params.subscription_id,
+              request_id: params.request_id,
+              page: {
+                kind: 'item_detail',
+                range_id: `copy-detail-${attempt}`,
+                detail: message(
+                  text.id,
+                  text.position,
+                  attempt === 1 ? copyText : 'Stale clipboard text',
+                  'assistant',
+                ),
+              },
+            });
+          post =
+            attempt === 1
+              ? deliver
+              : () => {
+                  copyResponse = deliver;
+                };
+        } else if (method === 'session/timeline') {
+          if (failNext && params.position.kind === 'latest') {
+            failNext = false;
+            post = () =>
+              notify('page', {
+                subscription_id: params.subscription_id,
+                request_id: params.request_id,
+                page: {
+                  kind: 'error',
+                  error: { kind: 'Conflict', message: 'Injected latest failure', item_id: null },
+                },
+              });
+          } else {
+            const partial = scenario === 'partial';
+            const anchored = scenario === 'refresh-failure';
+            const selected = anchored ? currentRows().slice(3) : currentRows();
+            const page = {
+              range: {
+                ...range(
+                  `timeline-${++serial}`,
+                  anchored ? 28 : 0,
+                  partial ? 28 : scenario === 'group-reading' ? 54 : 45,
+                ),
+                before: anchored ? cursor(text) : null,
+                after: partial ? cursor(text) : null,
+              },
+              rows: partial ? [itemRow(input), groups(false)[0], itemRow(text)] : selected,
+            };
+            post = () =>
+              notify('page', {
+                subscription_id: params.subscription_id,
+                request_id: params.request_id,
+                page: { kind: 'timeline', page },
+              });
+          }
+        } else if (method === 'session/groupItems') {
+          const all = [
+            first,
+            second,
+            third,
+            virtualGroup,
+            readingGroup,
+            ...(merged ? [[...first, ...second]] : []),
+          ];
+          const items = all.find(
+            (set) => set[0].id === params.group.start.item_id && set.at(-1).id === params.group.end.item_id,
+          );
+          assert.ok(items, `unexpected group ${JSON.stringify(params.group)}`);
+          const current = group(items, 0, 0, 0);
+          assert.deepEqual(
+            params.group,
+            { start: current.start, end: current.end },
+            'read uses the exact directory group boundaries',
+          );
+          const paging = scenario === 'group-tail';
+          const position = params.position.kind;
+          const tail = items.slice(5);
+          const end = position === 'latest' ? items.length : params.position.cursor.position - 1;
+          const start = Math.max(0, end - 50);
+          const virtual = scenario === 'virtual-tail';
+          const selected = virtual
+            ? items.slice(start, end)
+            : !paging
+              ? items
+              : position === 'before'
+                ? items.slice(0, 5)
+                : tail;
+          const page = {
+            range: {
+              ...range(`group-${++serial}`, selected[0].position, selected.at(-1).position + 1),
+              before:
+                (virtual && start > 0) || (paging && position === 'latest') ? cursor(selected[0]) : null,
+              after: position === 'before' && (paging || virtual) ? params.position.cursor : null,
+            },
+            items: selected,
+          };
+          const deliver = () =>
+            notify('page', {
+              subscription_id: params.subscription_id,
+              request_id: params.request_id,
+              page: { kind: 'items', page },
+            });
+          post = paging ? () => delayedMembers.set(position, deliver) : deliver;
+        } else if (method === 'model/list') result = { current: 'fixture/model', choices: [] };
+        else if (method === 'model/defaults') result = { model: 'fixture/model', child_model: null };
+        else if (method === 'terminal/list') result = [];
+        else if (!['subscription/unsubscribe', 'subscription/releaseRange'].includes(method)) {
+          send({
+            id,
+            error: { code: -32000, message: `Unexpected fixture RPC: ${method}`, data: { kind: 'Conflict' } },
+          });
+          continue;
+        }
+        send({ id, result });
+        post?.();
+      }
+    });
+  });
+  const event = (change) => {
+    for (const [id, scope] of subscriptions)
+      if (scope.kind === 'session' && scope.session_id === session)
+        notify('event', { subscription_id: id, event: change });
+  };
+  return {
+    calls,
+    streamPreview() {
+      const part = streamPreview.body.content[0];
+      const text = `${part.text}, updated preview`;
+      streamPreview = { ...streamPreview, body: { ...streamPreview.body, content: [{ ...part, text }] } };
+      event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item: streamPreview } });
+      return text;
+    },
+    deliverStreamDetail() {
+      assert.ok(deliverDetail, 'assistant has a pending detail lease');
+      deliverDetail();
+      return detailText;
+    },
+    appendStreamDetail() {
+      const suffix = ', then appended content';
+      event({
+        kind: 'item_detail_update',
+        session_id: session,
+        turn_id: turnId,
+        item_id: text.id,
+        operation: { kind: 'text_append', content_index: 0, utf16_offset: detailText.length, text: suffix },
+      });
+      return detailText + suffix;
+    },
+    deliverCopy() {
+      assert.ok(copyResponse, 'a copy read is pending');
+      copyResponse();
+    },
+    deliverMembers(position) {
+      const deliver = delayedMembers.get(position);
+      assert.ok(deliver, `pending member page: ${position}`);
+      delayedMembers.delete(position);
+      deliver();
+    },
+    confirmLiveTool() {
+      third[0] = tool('live-tool', 41, 'finished');
+      event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item: third[0] } });
+      event({
+        kind: 'turn_update',
+        update: {
+          session_id: session,
+          turn_id: turnId,
+          state: null,
+          has_output: null,
+          stats: { ...stats(7, null), coverage: 'loaded' },
+        },
+      });
+    },
+    failRefresh() {
+      failNext = true;
+    },
+    merge() {
+      merged = true;
+      event({ kind: 'items_removed', session_id: session, turn_id: turnId, item_ids: ['answer'] });
+      event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
+    },
+    finishAtomic() {
+      running = false;
+      const changes = [
+        { kind: 'item_update', update: { session_id: session, turn_id: turnId, item: finalAnswer } },
+        {
+          kind: 'turn_update',
+          update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
+        },
+        { kind: 'timeline_changed', session_id: session, turn_id: turnId },
+      ];
+      for (const [id, scope] of subscriptions)
+        if (scope.kind === 'session' && scope.session_id === session)
+          socket.send(
+            JSON.stringify(
+              changes.map((change) => ({
+                jsonrpc: '2.0',
+                method: 'event',
+                params: { subscription_id: id, event: change },
+              })),
+            ),
+          );
+    },
+    finishDirect() {
+      running = false;
+      event({
+        kind: 'turn_update',
+        update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
+      });
+      event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
+    },
+    failHistory(branchId, message) {
+      assert.ok(historyFailures.has(branchId), `pending history page: ${branchId}`);
+      historyFailures.get(branchId)(message);
+      historyFailures.delete(branchId);
+    },
+    switchHistory(branchId) {
+      for (const [id, scope] of subscriptions) {
+        if (scope.kind !== 'session') continue;
+        const next = snapshot(scope, false, stats(0));
+        next.sessions[0].selected_branch_id = branchId;
+        next.branches[0].id = branchId;
+        Object.assign(next.history, { range_id: `history-${branchId}`, branch_id: branchId, before: turnId });
+        notify('snapshot', { subscription_id: id, snapshot: next });
+      }
+    },
+    switchPrefix() {
+      prefixSelected = true;
+      for (const [id, scope] of subscriptions) {
+        if (scope.kind !== 'session') continue;
+        const next = snapshot(scope, false, stats(0));
+        const end = { kind: 'through_item', turn_id: turnId, item_id: input.id };
+        next.sessions[0].selected_branch_id = 'fork';
+        next.branches = [
+          { id: 'fork', session_id: session, fork: end, head: { kind: 'fixed', cursor: end } },
+        ];
+        next.items = [input];
+        Object.assign(next.history, {
+          range_id: 'prefix-history',
+          branch_id: 'fork',
+          visible_cursor: end,
+          visible_ends: [end],
+        });
+        notify('snapshot', { subscription_id: id, snapshot: next });
+      }
+    },
+    grow() {
+      third.push(tool('live-added', 43, 'running'));
+      event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
+    },
+    finish() {
+      running = false;
+      third[0] = tool('live-tool', 41, 'finished');
+      third[2] = tool('live-added', 43, 'finished');
+      for (const item of [third[0], third[2]])
+        event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item } });
+      event({
+        kind: 'turn_update',
+        update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
+      });
+      event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
+    },
+  };
+}
+
+async function expectMemberRead(requests, position) {
+  for (let frame = 0; frame < 120; frame++) {
+    if (requests().at(-1)?.params.position.kind === position) return;
+    await new Promise((resolve) => setTimeout(resolve, 16));
+  }
+  assert.fail(`expected process members ${position}`);
+}
+
+async function checkProcessHeight(viewport) {
+  const sizes = await viewport.evaluate((node) => {
+    const style = getComputedStyle(node);
+    const row = Number.parseFloat(style.lineHeight);
+    const gap = Number.parseFloat(style.rowGap);
+    const lines = 18 * (row + gap) - gap;
+    const screen = 0.54 * window.innerHeight;
+    return {
+      lines,
+      screen,
+      row,
+      gap,
+      cap: Number.parseFloat(style.maxHeight),
+      height: node.getBoundingClientRect().height,
+      overflows: node.scrollHeight > node.clientHeight,
+    };
+  });
+  const { lines, screen, row, gap } = sizes;
+  const expected = Math.floor((Math.min(lines, screen) + gap) / (row + gap)) * (row + gap) - gap;
+  assert.ok(Math.abs(sizes.cap - expected) < 1, `computed process cap: ${JSON.stringify(sizes)}`);
+  assert.ok(Math.abs(sizes.height - expected) < 1 && sizes.overflows, 'the long group scrolls at its cap');
+  return sizes;
+}
+
+const server = await createServer({
+  root: fileURLToPath(new URL('.', import.meta.url)),
+  configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
+  server: { host: '127.0.0.1', port: 0, open: false },
+});
+let browser;
+try {
+  await server.listen();
+  browser = await chromium.launch({
+    executablePath: process.env.ASH_WEB_BROWSER_PATH,
+    args: ['--no-sandbox'],
+  });
+  const screenshots = '/tmp/ash-timeline-review';
+  await mkdir(screenshots, { recursive: true });
+  for (const width of [1440, 375])
+    for (const colorScheme of ['light', 'dark']) {
+      // Separate contexts make finished, collapsed and running behavior independent.
+      for (const running of [false, true]) {
+        const context = await browser.newContext({
+          viewport: { width, height: width === 375 ? 812 : 960 },
+          colorScheme,
+        });
+        const page = await context.newPage();
+        page.setDefaultTimeout(15000);
+        const errors = [];
+        page.on('pageerror', (error) => errors.push(error.stack || error.message));
+        const streamBody = running && width === 1440 && colorScheme === 'light';
+        const mock = await fixture(page, running, streamBody ? 'stream-body' : '');
+        try {
+          await page.goto(`${server.resolvedUrls.local[0]}sessions/${session}`, { waitUntil: 'commit' });
+          await waitForApp(page);
+          await page.evaluate((theme) => {
+            document.documentElement.dataset.theme = theme;
+            window.dispatchEvent(new Event('ash-theme-change'));
+          }, colorScheme);
+          const entry = page.locator(`[data-turn="${turnId}"]`).first();
+          const timelineCalls = () => mock.calls.filter((call) => call.method === 'session/timeline');
+          const groupCalls = () => mock.calls.filter((call) => call.method === 'session/groupItems');
+          const detailCalls = () => mock.calls.filter((call) => call.method === 'session/itemDetail');
+          const headings = entry.locator('[data-process-group] > button');
+          if (!running) {
+            await entry.getByText('Initial user request', { exact: true }).waitFor();
+            await entry.getByText('Final assistant answer', { exact: true }).waitFor();
+            const outer = entry.getByRole('button', { name: '展开执行过程', exact: true });
+            await outer.waitFor();
+            const count = entry.locator('.message-status').getByText('7 次工具调用', { exact: true });
+            await count.waitFor();
+            assert.match(await outer.innerText(), /编辑 3 个文件/);
+            assert.equal(await outer.locator('svg').getAttribute('aria-hidden'), 'true');
+            assert.equal(
+              await outer.locator('svg').evaluate((node) => getComputedStyle(node).transform),
+              'none',
+            );
+            assert.equal(timelineCalls().length, 0, 'folded Turn does not load its directory');
+            assert.equal(groupCalls().length, 0, 'folded Turn does not load members');
+            assert.equal(detailCalls().length, 0, 'folded Turn does not load private details');
+            assert.equal(await headings.count(), 0, 'folded Turn has no group headers');
+            await outer.press('Enter');
+          }
+          await entry.getByText('Visible answer between groups', { exact: true }).waitFor();
+          await entry
+            .locator('[data-item="steer"]')
+            .getByText('User steering boundary', { exact: false })
+            .waitFor();
+          await page.waitForFunction(
+            () => document.querySelectorAll('[data-turn="timeline-turn"] [data-process-group]').length === 3,
+          );
+          assert.ok(timelineCalls().length > 0, 'opening the Turn requests its directory');
+          const outerStatus = entry.locator('.message-status').first();
+          assert.equal(await outerStatus.getAttribute('aria-expanded'), 'true');
+          assert.match(
+            await outerStatus.innerText(),
+            running ? /Working.*6 次工具调用/s : /Worked.*7 次工具调用/s,
+          );
+          assert.equal(await outerStatus.getByRole('timer').count(), 1);
+          const chevron = await outerStatus.evaluate((node) => {
+            const icon = node.querySelector('svg');
+            return {
+              trailing: node.lastElementChild?.lastElementChild === icon,
+              rotated: getComputedStyle(icon).transform !== 'none',
+              width: icon.getBoundingClientRect().width,
+              overflows: node.scrollWidth > node.clientWidth,
+            };
+          });
+          assert.ok(chevron.trailing && chevron.rotated && chevron.width <= 16 && !chevron.overflows);
+          assert.doesNotMatch(
+            await outerStatus.innerText(),
+            /执行过程|\bin\b|\bout\b|1.2k|567/,
+            'the status does not add tokens or a repeated process title',
+          );
+          for (const heading of await headings.all()) {
+            assert.doesNotMatch(
+              await heading.innerText(),
+              /执行过程|0 个文件/,
+              'group summaries omit repeated labels and zero counts',
+            );
+            const shape = await heading.evaluate((node) => ({
+              border: getComputedStyle(node).borderBottomWidth,
+              width: node.getBoundingClientRect().width,
+              parent: node.parentElement.getBoundingClientRect().width,
+            }));
+            assert.equal(shape.border, '0px', 'a compact group is not a second bordered status bar');
+            assert.ok(
+              shape.width < shape.parent,
+              'the disclosure stays next to its text instead of spanning the row',
+            );
+          }
+          if (!running) {
+            const mixedRows = await entry.evaluate((node) => {
+              const groups = [...node.querySelectorAll('[data-process-group] > button')];
+              const step = (id) => node.querySelector(`[data-item="${id}"]`).closest('.conversation-step');
+              const rows = [
+                node.querySelector('.message-status'),
+                groups[0],
+                step('answer'),
+                groups[1],
+                step('steer'),
+                groups[2],
+                step('final-answer'),
+              ].map((item) => item.getBoundingClientRect());
+              return {
+                row: Number.parseFloat(getComputedStyle(groups[0]).minHeight),
+                gap: Number.parseFloat(getComputedStyle(node.querySelector('.assistant-message')).rowGap),
+                heights: rows.map(({ height }) => height),
+                gaps: rows.slice(1).map((item, index) => item.top - rows[index].bottom),
+              };
+            });
+            assert.ok(
+              mixedRows.gaps.every((gap) => Math.abs(gap - mixedRows.gap) <= 0.5),
+              `mixed directory spacing: ${JSON.stringify(mixedRows)}`,
+            );
+            assert.ok(
+              mixedRows.heights.every(
+                (height, index) => index === 4 || Math.abs(height - mixedRows.row) <= 0.5,
+              ),
+              `mixed compact rows: ${JSON.stringify(mixedRows)}`,
+            );
+            assert.equal(groupCalls().length, 0, 'folded groups do not load members');
+            assert.equal(detailCalls().length, 0, 'folded groups do not load private detail');
+            const order = await entry.evaluate((node) =>
+              [...node.querySelectorAll('[data-process-group], [data-item]')].map((el) =>
+                el.hasAttribute('data-process-group') ? 'group' : el.getAttribute('data-item'),
+              ),
+            );
+            assert.deepEqual(
+              order,
+              ['input', 'group', 'answer', 'group', 'steer', 'group', 'final-answer'],
+              'Text and Steer split separate process groups',
+            );
+            assert.match(
+              await headings.nth(0).innerText(),
+              /4 次工具调用/,
+              'summary comes from directory stats before members are loaded',
+            );
+            assert.match(await headings.nth(1).innerText(), /2 次工具调用/);
+            await entry.getByRole('button', { name: '展开过程分组', exact: true }).first().click();
+            const viewport = entry.locator('.process-window').first();
+            await viewport.locator('[data-item="first-thought-24"]').waitFor();
+            const portrait = await checkProcessHeight(viewport);
+            if (width === 375 && colorScheme === 'light') {
+              await page.setViewportSize({ width: 812, height: 375 });
+              const landscape = await checkProcessHeight(viewport);
+              assert.ok(landscape.screen < landscape.lines, 'short viewport exercises the 54dvh cap');
+              console.log('process viewport height', { portrait, landscape });
+              await page.setViewportSize({ width, height: 812 });
+            }
+            assert.ok(groupCalls().length > 0, 'opening a group loads its members');
+            assert.ok(
+              groupCalls().every((call) => call.params.group.start.item_id === 'first-tool'),
+              'only the chosen group is read',
+            );
+            assert.equal(detailCalls().length, 0, 'group overview does not fetch tool detail');
+            assert.match(
+              await headings.nth(0).innerText(),
+              /4 次工具调用/,
+              'summary does not shrink to the loaded subset',
+            );
+          } else {
+            const live = entry.locator('[data-item="live-tool"]');
+            await live.waitFor();
+            if (width === 375 && colorScheme === 'light') {
+              const reads = () => [timelineCalls().length, groupCalls().length, detailCalls().length];
+              const beforeStats = reads();
+              await outerStatus.focus();
+              const status = await outerStatus.elementHandle();
+              mock.confirmLiveTool();
+              await outerStatus.getByText('编辑文件数未知', { exact: true }).waitFor();
+              const loaded = outerStatus.getByText('已加载', { exact: true });
+              await loaded.waitFor();
+              assert.ok(
+                await loaded.evaluate((label) => {
+                  const icon = label.nextElementSibling;
+                  if (!icon?.matches('svg')) return false;
+                  const text = label.getBoundingClientRect();
+                  const arrow = icon.getBoundingClientRect();
+                  return arrow.top < text.bottom && arrow.bottom > text.top;
+                }),
+                'on narrow screens the chevron stays with the last label',
+              );
+              assert.match(await outerStatus.getAttribute('aria-description'), /7 次工具调用.*已加载/);
+              assert.ok(await status.evaluate((node) => node.isConnected && node === document.activeElement));
+              assert.deepEqual(reads(), beforeStats, 'stat updates do not refetch process content');
+              assert.ok(!mock.calls.some((call) => call.method.startsWith('session/debug')));
+            }
+            const identity = await live.elementHandle();
+            assert.ok(identity);
+            await live.evaluate((node) => {
+              const button = node.querySelector('button');
+              if (!button) throw new Error('live item requires a focusable control');
+              button.focus();
+              const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+              let text;
+              while ((text = walker.nextNode()) && !text.textContent.trim()) {}
+              if (!text) throw new Error('live item requires selectable text');
+              const selection = getSelection();
+              selection.setBaseAndExtent(text, 0, text, Math.min(3, text.length));
+              const saved = {
+                node,
+                button,
+                anchor: selection.anchorNode,
+                focus: selection.focusNode,
+                start: selection.anchorOffset,
+                end: selection.focusOffset,
+                text: selection.toString(),
+                removed: false,
+              };
+              saved.observer = new MutationObserver((records) => {
+                for (const record of records)
+                  for (const removed of record.removedNodes)
+                    if ((removed === node || removed.contains(node)) && !node.isConnected)
+                      saved.removed = true;
+              });
+              saved.observer.observe(document.querySelector('.conversation'), {
+                subtree: true,
+                childList: true,
+              });
+              window.__timelineIdentity = saved;
+            });
+            const check = async (label) => {
+              const actual = await page.evaluate(() => {
+                const s = window.__timelineIdentity,
+                  selection = getSelection();
+                return {
+                  connected: s.node.isConnected,
+                  removed: s.removed,
+                  focus: document.activeElement === s.button,
+                  selection: selection.toString(),
+                  expected: s.text,
+                  anchor: selection.anchorNode === s.anchor,
+                  focusNode: selection.focusNode === s.focus,
+                  start: selection.anchorOffset === s.start,
+                  end: selection.focusOffset === s.end,
+                };
+              });
+              assert.ok(actual.expected, 'fixture selection is nonempty');
+              assert.deepEqual(
+                actual,
+                {
+                  connected: true,
+                  removed: false,
+                  focus: true,
+                  selection: actual.expected,
+                  expected: actual.expected,
+                  anchor: true,
+                  focusNode: true,
+                  start: true,
+                  end: true,
+                },
+                label,
+              );
+            };
+            const takeComputations = () => page.evaluate(() => window.__timelineComputations());
+            if (streamBody) {
+              const assistant = entry.locator('[data-item="answer"]');
+              await assistant.getByText('Visible answer between groups', { exact: true }).waitFor();
+              await page.evaluate(async () => {
+                const url = performance
+                  .getEntriesByType('resource')
+                  .find((entry) => new URL(entry.name).pathname === '/src/store.ts').name;
+                const { facts } = await import(url);
+                let counts = { timelineRows: 0, visibleItemsFor: 0 };
+                for (const name of Object.keys(counts)) {
+                  const method = facts[name].bind(facts);
+                  facts[name] = (...args) => {
+                    counts[name]++;
+                    return method(...args);
+                  };
+                }
+                window.__timelineComputations = () => {
+                  const result = counts;
+                  counts = { timelineRows: 0, visibleItemsFor: 0 };
+                  return result;
+                };
+              });
+              const reads = () => [timelineCalls().length, groupCalls().length, detailCalls().length];
+              const before = reads();
+              assert.equal(before[2], 1, 'assistant requests one detail lease');
+              await assistant.getByText(mock.streamPreview(), { exact: true }).waitFor();
+              const preview = await takeComputations();
+              assert.deepEqual(
+                reads(),
+                before,
+                'a preview change does not refetch directory, groups or detail',
+              );
+              await check('assistant preview preserves protected Item DOM, selection, and focus');
+
+              await assistant.getByText(mock.deliverStreamDetail(), { exact: true }).waitFor();
+              await takeComputations(); // Exclude the first detail page install from the append measurement.
+              await assistant.getByText(mock.appendStreamDetail(), { exact: true }).waitFor();
+              const append = await takeComputations();
+              assert.deepEqual(
+                reads(),
+                before,
+                'a detail append does not refetch directory, groups or detail',
+              );
+              await check('assistant detail append preserves protected Item DOM, selection, and focus');
+              const unchanged = { timelineRows: 0, visibleItemsFor: 0 };
+              assert.deepEqual(
+                { preview, append },
+                { preview: unchanged, append: unchanged },
+                'body-only packets do not recompute directory rows or visible membership',
+              );
+            }
+            const before = timelineCalls().length;
+            mock.grow();
+            await page.waitForFunction(() => document.querySelector('[data-item="live-added"]'));
+            assert.ok(timelineCalls().length > before, 'directory is re-read after its change notification');
+            await entry.locator('[data-item="live-added"]').waitFor();
+            await check('live group growth preserves Item DOM, selection, and focus');
+            if (streamBody) {
+              const growth = await takeComputations();
+              assert.ok(growth.timelineRows && growth.visibleItemsFor, 'topology growth exercises the probe');
+            }
+            mock.finish();
+            await page.waitForFunction(
+              () =>
+                document.querySelector('[data-turn="timeline-turn"]')?.getAttribute('aria-busy') === 'false',
+            );
+            await check('completion preserves protected Item DOM, selection, and focus');
+            await page.evaluate(() => window.__timelineIdentity.observer.disconnect());
+          }
+          await page.screenshot({
+            path: `${screenshots}/${width}-${colorScheme}-${running ? 'running' : 'finished'}.png`,
+            fullPage: true,
+          });
+          assert.deepEqual(errors, [], 'no uncaught browser errors');
+        } catch (error) {
+          await page
+            .screenshot({
+              path: `${screenshots}/${width}-${colorScheme}-${running ? 'running' : 'finished'}-failure.png`,
+              fullPage: true,
+            })
+            .catch(() => {});
+          console.error(
+            'Timeline failure',
+            JSON.stringify({
+              width,
+              colorScheme,
+              running,
+              errors,
+              calls: mock.calls.map(({ method, params }) => ({ method, params })),
+            }),
+          );
+          console.error(
+            'Turn DOM',
+            await page
+              .locator(`[data-turn="${turnId}"]`)
+              .first()
+              .evaluate((node) => node.outerHTML)
+              .catch(() => 'missing'),
+          );
+          throw error;
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  for (const scenario of [
+    'partial',
+    'group-tail',
+    'group-reading',
+    'virtual-tail',
+    'merge',
+    'direct',
+    'atomic',
+    'plain',
+    'refresh-failure',
+    'completion-failure',
+    'branch-prefix',
+    'history-target',
+    'turn-copy',
+    'turn-copy-blank',
+  ]) {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 960 },
+      colorScheme: 'light',
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.stack || error.message));
+    const mock = await fixture(
+      page,
+      ![
+        'partial',
+        'plain',
+        'group-tail',
+        'group-reading',
+        'virtual-tail',
+        'history-target',
+        'turn-copy',
+        'turn-copy-blank',
+      ].includes(scenario),
+      scenario,
+    );
+    try {
+      if (scenario === 'refresh-failure' || scenario === 'completion-failure') {
+        // Isolate refresh recovery from automatic boundary paging; all requests still use real readers.
+        await page.addInitScript(() => {
+          const Original = window.IntersectionObserver;
+          window.IntersectionObserver = class extends Original {
+            observe(target) {
+              if (!target.className.includes('itemBoundary')) super.observe(target);
+            }
+          };
+        });
+      }
+      if (scenario === 'turn-copy') {
+        await page.addInitScript(() => {
+          Object.defineProperty(navigator, 'clipboard', {
+            value: {
+              writeText: (text) => {
+                window.copiedTurnText = text;
+              },
+            },
+          });
+        });
+      }
+      await page.goto(`${server.resolvedUrls.local[0]}sessions/${session}`, { waitUntil: 'commit' });
+      await waitForApp(page);
+      const entry = page.locator(`[data-turn="${turnId}"]`).first();
+      if (scenario.startsWith('turn-copy')) {
+        const status = entry.getByRole('button', { name: '展开执行过程', exact: true });
+        await status.waitFor();
+        const copy = entry.locator('.message-actions').getByRole('button', { name: '复制', exact: true });
+        const details = () => mock.calls.filter(({ method }) => method === 'session/itemDetail');
+        const processReads = () =>
+          mock.calls.filter(({ method }) => ['session/timeline', 'session/groupItems'].includes(method));
+        assert.equal(details().length, 0);
+        assert.equal(processReads().length, 0);
+        if (scenario === 'turn-copy') {
+          await status.hover();
+          await copy.click({ timeout: 3000 });
+          await page.waitForFunction((full) => window.copiedTurnText === full, copyText);
+          assert.equal(details().length, 1);
+          assert.equal(processReads().length, 0);
+          assert.equal(await entry.locator(`[data-item="${text.id}"]`).count(), 0);
+          const released = async (rangeId) => {
+            for (let frame = 0; frame < 120; frame++) {
+              if (
+                mock.calls.some(
+                  ({ method, params }) =>
+                    method === 'subscription/releaseRange' && params.range_id === rangeId,
+                )
+              )
+                return;
+              await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+            }
+            assert.fail(`detail lease not released: ${rangeId}`);
+          };
+          await released('copy-detail-1');
+          await copy.press('Enter');
+          for (let frame = 0; details().length < 2 && frame < 120; frame++)
+            await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+          assert.equal(details().length, 2);
+          mock.switchPrefix();
+          await copy.waitFor({ state: 'detached' });
+          mock.deliverCopy();
+          await released('copy-detail-2');
+          assert.equal(await page.evaluate(() => window.copiedTurnText), copyText);
+        } else {
+          assert.equal(await copy.count(), 0);
+        }
+      } else if (scenario === 'history-target') {
+        const transcript = page.locator('#conversation');
+        const waitRead = async (branchId) => {
+          for (let attempt = 0; attempt < 100; attempt++) {
+            if (
+              mock.calls.some(
+                ({ method, params }) => method === 'session/history' && params.branch_id === branchId,
+              )
+            )
+              return;
+            await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+          }
+          assert.fail(`no automatic history read for ${branchId}`);
+        };
+        await waitRead(branch);
+        mock.failHistory(branch, 'Old branch history failed');
+        await transcript.getByRole('alert').getByText('Old branch history failed').waitFor();
+        mock.switchHistory('history-b');
+        await transcript.getByText('Old branch history failed').waitFor({ state: 'hidden', timeout: 3000 });
+        await waitRead('history-b');
+        mock.switchHistory('history-c');
+        await waitRead('history-c');
+        mock.failHistory('history-b', 'Obsolete history failure');
+        await page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+        );
+        assert.equal(await transcript.getByText('Obsolete history failure').count(), 0);
+        assert.ok(await transcript.getByText('正在加载…', { exact: true }).isVisible());
+        mock.failHistory('history-c', 'Current history failure');
+        await transcript.getByRole('alert').getByText('Current history failure').waitFor();
+      } else if (scenario === 'branch-prefix') {
+        await entry.locator('[data-item="live-tool"]').waitFor();
+        mock.switchPrefix();
+        await entry.locator('[data-item="live-tool"]').waitFor({ state: 'detached' });
+        await page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+        );
+        await entry.getByText('Initial user request', { exact: true }).waitFor();
+        assert.deepEqual(
+          errors,
+          [],
+          'switching to an Item prefix disposes hidden Item owners without dereferencing missing facts',
+        );
+      } else if (scenario === 'refresh-failure' || scenario === 'completion-failure') {
+        await entry.locator('[data-item="live-tool"]').waitFor();
+        const count = () => mock.calls.filter((call) => call.method === 'session/timeline').length;
+        const initial = count();
+        mock.failRefresh();
+        if (scenario === 'completion-failure') mock.finishAtomic();
+        else mock.grow();
+        const failure = entry.locator('.read-error:visible');
+        await failure.getByText('Injected latest failure', { exact: false }).waitFor();
+        assert.equal(count(), initial + 1, 'failed latest must not issue an anchor read or auto-retry');
+        if (scenario === 'completion-failure')
+          await entry.getByRole('button', { name: '展开执行过程', exact: true }).waitFor();
+        await failure.getByRole('button', { name: '重试', exact: true }).click();
+        await failure.waitFor({ state: 'hidden' });
+        if (scenario === 'completion-failure')
+          await entry.getByText('Final assistant answer', { exact: true }).waitFor();
+        assert.ok(count() > initial + 1, 'explicit retry rereads the failed tail');
+        const positions = mock.calls
+          .filter((call) => call.method === 'session/timeline')
+          .slice(initial)
+          .map((call) => call.params.position.kind);
+        assert.equal(positions[0], 'latest');
+        assert.equal(positions[1], 'latest', 'retry starts with failed latest, not its optional anchor');
+      } else if (scenario === 'plain') {
+        await entry.getByText('Final assistant answer', { exact: true }).waitFor();
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
+        await page.waitForFunction(() =>
+          document.querySelector('[data-turn="timeline-turn"] .message-status')?.hasAttribute('disabled'),
+        );
+        const status = entry.locator('.message-status').first();
+        assert.equal(
+          await status.getAttribute('aria-expanded'),
+          null,
+          'known empty process has no disclosure',
+        );
+        assert.equal(await status.locator('svg').count(), 0);
+        assert.doesNotMatch(await status.innerText(), /执行过程|工具调用|文件|已加载/);
+        assert.equal(await entry.locator('[data-process-group]').count(), 0);
+        assert.equal(mock.calls.filter((call) => call.method === 'session/groupItems').length, 0);
+      } else if (scenario === 'group-reading') {
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
+        const groups = entry.locator('[data-process-group]');
+        const first = groups.nth(0);
+        const second = groups.nth(1);
+        const read = async (group, tail, top) => {
+          await group.getByRole('button', { name: '展开过程分组' }).click();
+          const viewport = group.locator('.process-window');
+          await viewport.locator(`[data-item="${tail}"]`).waitFor();
+          await viewport.waitFor();
+          await viewport.evaluate((node) => {
+            if (Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop) > 1)
+              throw Error('the initial process page should start at its tail');
+          });
+          return viewport.evaluate(
+            (node, top) =>
+              new Promise((resolve) => {
+                node.addEventListener(
+                  'scroll',
+                  () =>
+                    requestAnimationFrame(() => {
+                      const bounds = node.getBoundingClientRect();
+                      const item = [...node.querySelectorAll('[data-item]')].find(
+                        (el) => el.getBoundingClientRect().bottom > bounds.top,
+                      );
+                      resolve({
+                        id: item.dataset.item,
+                        offset: item.getBoundingClientRect().top - bounds.top,
+                      });
+                    }),
+                  { once: true },
+                );
+                node.scrollTop = top;
+              }),
+            top,
+          );
+        };
+        const a = await read(first, 'first-thought-24', 65);
+        const b = await read(second, 'reading-24', 140);
+        for (const [group, saved] of [
+          [first, a],
+          [second, b],
+        ]) {
+          await group.getByRole('button', { name: '收起过程分组' }).click();
+          const viewport = group.locator('.process-window');
+          await viewport.waitFor({ state: 'hidden' });
+          await group.getByRole('button', { name: '展开过程分组' }).click();
+          await page.waitForFunction(({ id, offset }) => {
+            const item = document.querySelector(`[data-item="${id}"]`);
+            const viewport = item?.closest('.process-window');
+            return (
+              viewport?.clientHeight > 0 &&
+              Math.abs(item.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset) <= 1
+            );
+          }, saved);
+        }
+      } else if (scenario === 'virtual-tail') {
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
+        await entry.getByRole('button', { name: '展开过程分组' }).click();
+        const viewport = entry.locator('.process-window');
+        const requests = () => mock.calls.filter((call) => call.method === 'session/groupItems');
+        const tail = viewport.locator('[data-item="virtual-149"]');
+        await tail.waitFor({ state: 'attached' });
+        const virtualHost = await tail.evaluateHandle((node) => node.closest('[data-index]').parentElement);
+        assert.ok(
+          await virtualHost.evaluate((node) => node.isConnected),
+          'the first page is already virtual',
+        );
+        for (const oldest of [50, 0]) {
+          await viewport.focus();
+          await page.keyboard.press('Home');
+          await viewport.locator(`[data-item="virtual-${oldest + 50}"]`).waitFor({ state: 'attached' });
+          await page.waitForFunction(
+            (min) => document.querySelector('.process-window').scrollHeight >= min,
+            (150 - oldest) * 32 - 8,
+          );
+        }
+        assert.deepEqual(
+          requests().map((call) => call.params.position.kind),
+          ['latest', 'before', 'before'],
+        );
+        const geometry = await viewport.evaluate((node) => ({
+          height: node.scrollHeight,
+          spacer: parseFloat(node.querySelector('[class*="virtualList"]').style.height),
+          mounted: node.querySelectorAll('[data-item]').length,
+        }));
+        assert.equal(geometry.height, geometry.spacer);
+        assert.ok(
+          await virtualHost.evaluate((node) => node.isConnected && node.querySelector('[data-index]')),
+          'prepending pages keeps the same virtual host',
+        );
+        assert.ok(geometry.mounted < 60, 'the viewport does not mount all 150 Items');
+        await viewport.evaluate((node) => {
+          node.scrollTop = node.scrollHeight;
+        });
+        await viewport.locator('[data-item="virtual-149"]').waitFor({ state: 'attached' });
+      } else if (scenario === 'group-tail') {
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
+        const group = entry.locator('[data-process-group]').first();
+        const header = group.getByRole('button', { name: '展开过程分组' });
+        const headingHeight = (await header.boundingBox()).height;
+        await header.click();
+        const viewport = group.locator('.process-window');
+        const loading = viewport.getByRole('status', { name: '' }).filter({ hasText: '正在加载' });
+        await loading.waitFor();
+        assert.equal((await loading.boundingBox()).height, headingHeight);
+        const requests = () => mock.calls.filter((call) => call.method === 'session/groupItems');
+        assert.deepEqual(
+          requests().map((call) => call.params.position.kind),
+          ['latest'],
+        );
+        mock.deliverMembers('latest');
+        await loading.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => {
+          const node = document.querySelector('.process-window');
+          return node?.scrollTop > 0 && node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+        });
+        assert.equal(requests().length, 1, 'landing at the tail does not request older members');
+        const firstLoaded = viewport.locator('[data-item="first-thought-5"]');
+        await viewport.hover();
+        await page.mouse.wheel(0, -10000);
+        await page.waitForFunction(() => document.querySelector('.process-window')?.scrollTop === 0);
+        await expectMemberRead(requests, 'before');
+        assert.deepEqual(requests().at(-1).params.position.cursor, cursor(first[5]));
+        const original = await firstLoaded.elementHandle();
+        const relativeTop = (await firstLoaded.boundingBox()).y - (await viewport.boundingBox()).y;
+        mock.deliverMembers('before');
+        const firstTool = viewport.locator('[data-item="first-tool"]');
+        await firstTool.waitFor({ state: 'attached' });
+        assert.ok(
+          await original.evaluate(
+            (node) => node.isConnected && node === document.querySelector('[data-item="first-thought-5"]'),
+          ),
+        );
+        assert.ok(
+          Math.abs((await firstLoaded.boundingBox()).y - (await viewport.boundingBox()).y - relativeTop) <= 1,
+          'prepending a cursor page preserves the same visible row and its offset',
+        );
+        assert.equal(
+          (await firstTool.boundingBox()).height,
+          headingHeight,
+          'tool and group heading share the row unit',
+        );
+      } else if (scenario === 'partial') {
+        await entry.getByText('Final assistant answer', { exact: true }).waitFor();
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
+        await entry.getByText('Visible answer between groups', { exact: true }).waitFor();
+        await entry.getByText('Final assistant answer', { exact: true }).waitFor();
+        assert.equal(
+          await entry.locator('[data-item="final-answer"]').count(),
+          1,
+          'partial directory cannot hide or duplicate the known final answer',
+        );
+      } else if (scenario === 'atomic') {
+        await entry.locator('[data-item="live-tool"]').waitFor();
+        assert.equal(
+          await entry.locator('[data-item="final-answer"]').count(),
+          0,
+          'final text has not appeared in the running directory',
+        );
+        const count = (method) => mock.calls.filter((call) => call.method === method).length;
+        const initial = {
+          timeline: count('session/timeline'),
+          groups: count('session/groupItems'),
+          detail: count('session/itemDetail'),
+        };
+        assert.ok(initial.timeline > 0 && initial.groups > 0);
+        mock.finishAtomic();
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).waitFor();
+        await entry.getByText('Final assistant answer', { exact: true }).waitFor();
+        await page.waitForFunction(
+          () => document.querySelector('[data-turn="timeline-turn"]')?.getAttribute('aria-busy') === 'false',
+        );
+        await page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+        );
+        assert.ok(
+          count('session/timeline') > initial.timeline,
+          'completion refreshes observed directory metadata',
+        );
+        assert.equal(
+          count('session/groupItems'),
+          initial.groups,
+          'completion does not re-open group members',
+        );
+        assert.equal(count('session/itemDetail'), initial.detail, 'completion does not read private detail');
+        assert.equal(await entry.locator('[data-item="final-answer"]').count(), 1);
+      } else {
+        const item = entry.locator(
+          scenario === 'merge' ? '[data-item="second-tool"]' : '[data-item="live-text"]',
+        );
+        if (scenario === 'merge') {
+          await page.waitForFunction(() => document.querySelectorAll('[data-process-group]').length === 3);
+          await entry
+            .locator('[data-process-group]')
+            .nth(1)
+            .getByRole('button', { name: '展开过程分组' })
+            .click();
+        }
+        await item.waitFor();
+        await item.evaluate((node) => {
+          const focus = node.querySelector('a, button');
+          if (!focus) throw new Error('protected item needs a focusable descendant');
+          focus.focus();
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          let text;
+          while ((text = walker.nextNode()) && !text.textContent.trim()) {}
+          const selection = getSelection();
+          selection.setBaseAndExtent(text, 0, text, Math.min(3, text.length));
+          const saved = {
+            node,
+            focus,
+            anchor: selection.anchorNode,
+            focusNode: selection.focusNode,
+            start: selection.anchorOffset,
+            end: selection.focusOffset,
+            text: selection.toString(),
+            removed: false,
+            focusLost: false,
+          };
+          focus.addEventListener('focusout', () => {
+            saved.focusLost = true;
+          });
+          saved.observer = new MutationObserver((records) => {
+            for (const record of records)
+              for (const removed of record.removedNodes)
+                if ((removed === node || removed.contains(node)) && !node.isConnected) saved.removed = true;
+          });
+          saved.observer.observe(document.querySelector('.conversation'), { subtree: true, childList: true });
+          window.__regression = saved;
+        });
+        if (scenario === 'merge') {
+          mock.merge();
+          await page.waitForFunction(() => document.querySelectorAll('[data-process-group]').length === 2);
+        } else {
+          mock.finishDirect();
+          await page.waitForFunction(
+            () =>
+              document.querySelector('[data-turn="timeline-turn"]')?.getAttribute('aria-busy') === 'false',
+          );
+        }
+        await page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+        );
+        const actual = await page.evaluate(() => {
+          const s = window.__regression,
+            selection = getSelection();
+          return {
+            connected: s.node.isConnected,
+            removed: s.removed,
+            focusLost: s.focusLost,
+            focused: document.activeElement === s.focus,
+            anchor: selection.anchorNode === s.anchor,
+            focus: selection.focusNode === s.focusNode,
+            start: selection.anchorOffset === s.start,
+            end: selection.focusOffset === s.end,
+            text: selection.toString(),
+            expected: s.text,
+          };
+        });
+        assert.ok(actual.expected);
+        assert.deepEqual(
+          actual,
+          {
+            connected: true,
+            removed: false,
+            focusLost: false,
+            focused: true,
+            anchor: true,
+            focus: true,
+            start: true,
+            end: true,
+            text: actual.expected,
+            expected: actual.expected,
+          },
+          `${scenario} preserves the same connected Item, focus and selection`,
+        );
+      }
+      assert.deepEqual(errors, []);
+      await page.screenshot({ path: `${screenshots}/${scenario}.png`, fullPage: true });
+    } catch (error) {
+      await page
+        .screenshot({ path: `${screenshots}/${scenario}-failure.png`, fullPage: true })
+        .catch(() => {});
+      console.error(
+        'Scenario failure',
+        scenario,
+        JSON.stringify({ errors, calls: mock.calls.map(({ method, params }) => ({ method, params })) }),
+      );
+      console.error(
+        'Turn DOM',
+        await page
+          .locator(`[data-turn="${turnId}"]`)
+          .first()
+          .evaluate((node) => node.outerHTML)
+          .catch(() => 'missing'),
+      );
+      throw error;
+    } finally {
+      await context.close();
+    }
+  }
+} finally {
+  await browser?.close();
+  await server.close();
+}

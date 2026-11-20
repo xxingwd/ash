@@ -61,51 +61,41 @@ impl ModelConfig {
         &self,
         protocol: crate::Protocol,
         request_max_tokens: Option<u32>,
-        body: &mut Value,
-    ) -> Result<(), ProtocolError> {
+        body: &mut Map<String, Value>,
+    ) {
         if protocol == crate::Protocol::Completions && self.output_field(protocol) == "max_tokens" {
             // Legacy-only routes must not acquire an additional modern cap.
-            if let Some(body) = body.as_object_mut() {
-                body.remove("max_completion_tokens");
-            }
+            body.remove("max_completion_tokens");
         }
-        self.apply(body)?;
+        body.extend(self.options.clone());
         if protocol == crate::Protocol::AnthropicMessages
             && !self.options.contains_key("max_tokens")
-            && body["thinking"]["type"] == "enabled"
         {
+            let thinking = body
+                .get("thinking")
+                .filter(|thinking| thinking["type"] == "enabled");
             let ordinary_cap = crate::anthropic::DEFAULT_MAX_OUTPUT_TOKENS;
             if let (Some(preferred), Some(thinking)) = (
                 request_max_tokens,
-                body["thinking"]["budget_tokens"].as_u64(),
+                thinking.and_then(|thinking| thinking["budget_tokens"].as_u64()),
             ) {
                 // Keep a valid ordinary thinking configuration rather than shrinking its
                 // reasoning budget or leaving only one token for the visible summary.
                 if u64::from(preferred) <= thinking && thinking < u64::from(ordinary_cap) {
-                    body["max_tokens"] = ordinary_cap.into();
+                    body.insert("max_tokens".into(), ordinary_cap.into());
                 }
             }
         }
-        Ok(())
     }
 
     pub(crate) fn prepared_output_reserve(
         &self,
         protocol: crate::Protocol,
-        body: &Value,
+        body: &Map<String, Value>,
     ) -> Option<u32> {
-        let field = self.output_field(protocol);
-        body[field]
-            .as_u64()
+        body.get(self.output_field(protocol))
+            .and_then(Value::as_u64)
             .and_then(|value| u32::try_from(value).ok())
-    }
-
-    pub(crate) fn apply(&self, body: &mut Value) -> Result<(), ProtocolError> {
-        let object = body.as_object_mut().ok_or_else(|| {
-            ProtocolError::InvalidRequest("request body must be a JSON object".into())
-        })?;
-        object.extend(self.options.clone());
-        Ok(())
     }
 }
 
@@ -128,8 +118,12 @@ mod tests {
             "max_tokens": 4096,
             "note": null,
         });
-        let mut body = json!({"model": "actual", "messages": [], "max_tokens": 8192});
-        config(options.clone()).apply(&mut body).unwrap();
+        let mut body = Map::from_iter([
+            ("model".into(), json!("actual")),
+            ("messages".into(), json!([])),
+            ("max_tokens".into(), json!(8192)),
+        ]);
+        config(options.clone()).apply_request(crate::Protocol::AnthropicMessages, None, &mut body);
         for (key, value) in options.as_object().unwrap() {
             assert_eq!(&body[key], value);
         }
@@ -141,25 +135,24 @@ mod tests {
     fn configurations_are_reusable_and_independent() {
         let first = config(json!({"temperature": 0.2}));
         let second = config(json!({"temperature": 0.9}));
-        let mut first_body = json!({});
-        let mut second_body = json!({});
-        first.apply(&mut first_body).unwrap();
-        second.apply(&mut second_body).unwrap();
+        let mut first_body = Map::new();
+        let mut second_body = Map::new();
+        first.apply_request(crate::Protocol::Responses, None, &mut first_body);
+        second.apply_request(crate::Protocol::Responses, None, &mut second_body);
         assert_eq!(first_body["temperature"], 0.2);
         assert_eq!(second_body["temperature"], 0.9);
-        let mut repeated = json!({});
-        first.apply(&mut repeated).unwrap();
+        let mut repeated = Map::new();
+        first.apply_request(crate::Protocol::Responses, None, &mut repeated);
         assert_eq!(first_body, repeated);
     }
 
     #[test]
-    fn rejects_structural_request_fields_and_non_object_requests() {
+    fn rejects_structural_request_fields() {
         for key in RESERVED_ROOTS {
             assert!(
                 ModelConfig::from_options(Map::from_iter([(key.to_string(), json!(null))]))
                     .is_err()
             );
         }
-        assert!(ModelConfig::default().apply(&mut json!([])).is_err());
     }
 }

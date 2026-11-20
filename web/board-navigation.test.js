@@ -46,7 +46,7 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 12, instance_id: 'board-navigation-fixture' };
+        return { protocol_version: 15, instance_id: 'board-navigation-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -210,7 +210,7 @@ const scenarios = [
       await page.locator('#message-input').fill(text);
       await page.locator('#message-input').press('Enter');
       const request = await create.started.promise;
-      await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+      await page.getByRole('link', { name: '看板', exact: true }).click();
       const add = page
         .locator('.board-scroll')
         .getByRole('button', { name: `在 ${project.name} 中新建会话`, exact: true });

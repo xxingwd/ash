@@ -1,0 +1,204 @@
+import { batch, createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from 'solid-js';
+import type { ItemCursor, ItemPosition, ReadPage } from './protocol';
+import { facts, conversation } from './store';
+import { subscriptions } from './subscriptions';
+import { sameTimeline, timelineStart } from './timeline';
+
+type Target = { observed: string; session: string; turn: string };
+type ReadState =
+  | { kind: 'idle' }
+  | { kind: 'loading'; position: ItemPosition }
+  | { kind: 'failed'; position: ItemPosition; message: string };
+type ReadOutcome = 'loaded' | 'failed' | 'skipped';
+
+function createPageRead(
+  target: Accessor<Target | undefined>,
+  request: (target: Target, position: ItemPosition) => Promise<ReadPage>,
+) {
+  const [state, setState] = createSignal<ReadState>({ kind: 'idle' });
+  let serial = 0;
+  let disposed = false;
+  const key = createMemo(() => {
+    conversation.version();
+    const value = target();
+    return (
+      value &&
+      `${subscriptions.identity(value.observed)}/${value.observed}/${value.session}/${value.turn}/${facts.sessions.get(value.session)?.selected_branch_id}`
+    );
+  });
+  const ready = createMemo(() => {
+    conversation.version();
+    const value = target();
+    return !!value && !!subscriptions.identity(value.observed) && !facts.historyRecovering(value.observed);
+  });
+  createEffect(() => {
+    key();
+    serial++;
+    setState({ kind: 'idle' });
+  });
+  onCleanup(() => {
+    disposed = true;
+    serial++;
+  });
+  const load = async (position: ItemPosition): Promise<ReadOutcome> => {
+    const value = target();
+    if (disposed || !value || !ready() || state().kind === 'loading') return 'skipped';
+    const identity = key();
+    const ticket = ++serial;
+    const current = () => serial === ticket && key() === identity;
+    setState({ kind: 'loading', position });
+    try {
+      await request(value, position);
+      if (!current()) return 'skipped';
+      // Publish the installed page and unlock its reader together; otherwise an open
+      // group can observe idle with a stale empty range and request latest again.
+      batch(() => {
+        conversation.publish();
+        setState({ kind: 'idle' });
+      });
+      return 'loaded';
+    } catch (failure) {
+      if (!current()) return 'skipped';
+      setState({
+        kind: 'failed',
+        position,
+        message: failure instanceof Error ? failure.message : String(failure),
+      });
+      return 'failed';
+    }
+  };
+  return {
+    state,
+    load,
+    loading: () => state().kind === 'loading',
+    error: () => {
+      const value = state();
+      return value.kind === 'failed' ? value.message : '';
+    },
+    key,
+    ready,
+  };
+}
+
+/** Owns directory IO and recovery, independently of disclosure and DOM placement. */
+export function createTimelineReader(options: {
+  target: Accessor<Target | undefined>;
+  open: Accessor<boolean>;
+  running: Accessor<boolean>;
+}) {
+  const read = createPageRead(options.target, (target, position) =>
+    subscriptions.timeline(target.observed, target.session, target.turn, position),
+  );
+  const pages = createMemo(() => {
+    conversation.version();
+    const target = options.target();
+    return target ? facts.timelinePages(target.observed, target.turn) : [];
+  });
+  const rows = createMemo(
+    () => {
+      conversation.version();
+      const target = options.target();
+      return target ? facts.timelineRows(target.observed, target.turn) : [];
+    },
+    [],
+    { equals: sameTimeline },
+  );
+  let attempted = '';
+  const revision = () => {
+    conversation.version();
+    const target = options.target();
+    return `${read.key()}/${target && (facts.timelineVersions.get(target.turn) ?? 0)}`;
+  };
+  const refresh = async () => {
+    attempted = revision();
+    const oldest = pages()[0]?.rows[0];
+    const result = await read.load({ kind: 'latest' });
+    if (result !== 'loaded') return;
+    if (oldest && pages()[0]?.range.before)
+      await read.load({ kind: 'anchor', cursor: timelineStart(oldest) });
+  };
+  createEffect(() => {
+    const target = options.target();
+    const key = revision();
+    const completed = !options.running() && pages().length > 0;
+    if (
+      !target ||
+      !read.ready() ||
+      pages().some((entry) => entry.cached) ||
+      (!options.open() && !completed) ||
+      attempted === key ||
+      read.state().kind !== 'idle'
+    )
+      return;
+    void untrack(refresh);
+  });
+  return {
+    pages,
+    rows,
+    load: read.load,
+    loading: read.loading,
+    error: read.error,
+    retry: () => {
+      const state = read.state();
+      if (state.kind !== 'failed') return;
+      if (state.position.kind === 'latest') void refresh();
+      else void read.load(state.position);
+    },
+  };
+}
+
+/** Members are paged within validated server group boundaries; no directory/body cache is added. */
+export function createGroupReader(options: {
+  target: Accessor<Target | undefined>;
+  group: Accessor<{ start: ItemCursor; end: ItemCursor }>;
+  open: Accessor<boolean>;
+  active: Accessor<boolean>;
+}) {
+  const read = createPageRead(options.target, (target, position) =>
+    subscriptions.groupItems(target.observed, target.session, target.turn, options.group(), position),
+  );
+  const ranges = createMemo(() => {
+    conversation.version();
+    const target = options.target();
+    const group = options.group();
+    const branch = target && facts.sessions.get(target.observed)?.selected_branch_id;
+    return [...facts.itemRanges.values()]
+      .filter(
+        (entry) =>
+          target &&
+          entry.sessionId === target.observed &&
+          entry.branchId === branch &&
+          entry.range.turn_id === target.turn &&
+          entry.range.start <= group.end.position &&
+          entry.range.end > group.start.position,
+      )
+      .sort((a, b) => a.range.start - b.range.start);
+  });
+  let attempted = '';
+  createEffect(() => {
+    const group = options.group();
+    const key = `${read.key()}/${group.start.item_id}/${group.end.item_id}`;
+    if (
+      !options.active() ||
+      !options.open() ||
+      !read.ready() ||
+      ranges().some((entry) => entry.cached) ||
+      read.state().kind !== 'idle' ||
+      (attempted === key && ranges().length)
+    )
+      return;
+    attempted = key;
+    void untrack(() => read.load({ kind: 'latest' }));
+  });
+  return {
+    load: read.load,
+    loading: read.loading,
+    error: read.error,
+    before: () => ranges()[0]?.range.before,
+    after: () => ranges().at(-1)?.range.after,
+    retry: () => {
+      const state = read.state();
+      if (state.kind === 'failed') void read.load(state.position);
+    },
+  };
+}

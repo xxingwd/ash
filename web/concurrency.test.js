@@ -40,7 +40,7 @@ async function connect() {
       pending.set(id, { resolve, reject });
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
-  await call('initialize', { protocol_version: 12 });
+  await call('initialize', { protocol_version: 15 });
   return {
     call,
     end: (id) =>

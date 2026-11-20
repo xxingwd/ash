@@ -3,8 +3,8 @@ import type { Session } from './protocol';
 /** Unread receipts also apply to child agents; branch changes and compaction stay quiet. */
 export function hasNewResult(previous: Session | undefined, next: Session) {
   return (
-    !!previous?.active_message_id &&
-    !next.active_message_id &&
+    !!previous?.active_turn_id &&
+    !next.active_turn_id &&
     !!next.last_result &&
     previous.selected_branch_id === next.selected_branch_id &&
     previous.current_step?.body.kind !== 'summary'
@@ -14,9 +14,9 @@ export function hasNewResult(previous: Session | undefined, next: Session) {
 /** Compare canonical facts, so overlapping subscriptions and reconnect snapshots deduplicate naturally. */
 export function completionText(previous: Session | undefined, next: Session) {
   if (
-    !previous?.active_message_id ||
+    !previous?.active_turn_id ||
     previous.selected_branch_id !== next.selected_branch_id ||
-    next.active_message_id ||
+    next.active_turn_id ||
     next.parent_id ||
     next.archived ||
     (next.queued > 0 && next.dispatch_enabled)
@@ -32,7 +32,6 @@ export function completionText(previous: Session | undefined, next: Session) {
       return '任务已中断，请查看会话';
     case 'cancelled':
     case 'yielded':
-    case 'preserved':
       return;
   }
 }

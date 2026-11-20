@@ -45,7 +45,7 @@ async fn withdrawal_reads_the_header_parts_and_images_once_and_preserves_mode() 
     let (input, _) = store
         .send_mode(
             branch,
-            MessageId::new(),
+            ItemId::new(),
             Input {
                 content: vec![
                     ash_core::Content::Text("withdraw me".into()),
@@ -64,16 +64,21 @@ async fn withdrawal_reads_the_header_parts_and_images_once_and_preserves_mode() 
     start_reads(&store).await;
     let withdrawn = store.withdraw(session, input.id).await.unwrap();
     let reads = finish_reads(&store).await;
-    assert_eq!(reads.len(), 3, "{reads:#?}");
-    assert!(reads[0].contains("FROM messages WHERE id="), "{reads:#?}");
-    assert!(reads[1].contains("JOIN part_images"), "{reads:#?}");
-    assert!(reads[2].contains("JOIN message_parts"), "{reads:#?}");
-    assert_eq!(withdrawn.parts, input.parts);
-    assert_eq!(withdrawn.input_mode(), Some(ash_core::InputMode::Steer));
-    assert!(matches!(
-        withdrawn.delivery(),
-        Some(Delivery::Withdrawn { .. })
-    ));
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|sql| sql.contains("FROM item_images WHERE item_id="))
+            .count(),
+        1,
+        "{reads:#?}"
+    );
+    assert_eq!(withdrawn.as_ref(), input.as_ref());
+    assert!(
+        matches!(&withdrawn.body, ItemBody::Message { submission: Some(submission), .. } if submission.original_mode == ash_core::InputMode::Steer)
+    );
+    assert!(
+        matches!(store.turn(input.turn_id).await.unwrap().state, ash_core::TurnState::Withdrawn { first_item, .. } if first_item == input.id)
+    );
     store.close().await.unwrap();
 }
 
@@ -84,13 +89,20 @@ async fn withdrawal_rejects_a_wrong_session_before_loading_payloads() {
     let session = store_root(&store, dir.path()).await;
     let branch = store.session(session).await.unwrap().selected_branch_id;
     let (input, _) = store
-        .send(branch, MessageId::new(), "queued".into(), None, None)
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "queued".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
         .await
         .unwrap();
     store
         .call(|c| {
             c.execute_batch(
-                "DROP TRIGGER message_part_update; UPDATE message_parts SET payload='broken';",
+                "DROP TRIGGER items_immutable; UPDATE items SET body='{\"kind\":\"message\"}';",
             )
             .unwrap();
             Ok(())
@@ -104,9 +116,9 @@ async fn withdrawal_rejects_a_wrong_session_before_loading_payloads() {
     ));
     let reads = finish_reads(&store).await;
     assert_eq!(reads.len(), 1, "{reads:#?}");
-    assert!(reads[0].contains("FROM messages WHERE id="));
+    assert!(reads[0].contains("FROM items WHERE id="));
     assert!(matches!(
-        store.withdraw(session, MessageId::new()).await,
+        store.withdraw(session, ItemId::new()).await,
         Err(AshError::App(AppError::NotFound))
     ));
     assert!(matches!(

@@ -1,7 +1,9 @@
 use crate::{dto, WebState};
 use ash_app::{App, Observed};
-use ash_core::ByteCount as Count;
-use ash_core::{AppError, AshError, BranchId, MessageId, ProjectId, SessionId, TerminalId};
+use ash_core::{
+    AppError, AshError, BranchId, ByteCount as Count, ItemId, ProjectId, SessionId, TerminalId,
+    TurnId,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -23,7 +25,14 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+use ts_rs::TS;
 type RpcResult = Result<Value, Error>;
+#[cfg(test)]
+#[path = "rpc_lifecycle_tests.rs"]
+mod lifecycle_tests;
+#[cfg(test)]
+#[path = "rpc_read_params_tests.rs"]
+mod read_params_tests;
 type Barrier = Arc<Mutex<Option<oneshot::Receiver<Value>>>>;
 struct Pending {
     reply: oneshot::Sender<RpcResult>,
@@ -156,8 +165,8 @@ async fn serve(socket: WebSocket, state: WebState) {
         };
         if let Some(reason) = reason {
             let mut params = json!({"kind":app_error_kind(reason),"message":reason.to_string()});
-            if let AppError::MessageTooLarge { message_id } = reason {
-                params["message_id"] = json!(message_id);
+            if let AppError::ItemTooLarge { item_id } = reason {
+                params["item_id"] = json!(item_id);
             }
             let text =
                 json!({"jsonrpc":"2.0","method":"observation/closed","params":params}).to_string();
@@ -329,14 +338,6 @@ async fn serve(socket: WebSocket, state: WebState) {
 fn value(v: impl Serialize) -> RpcResult {
     serde_json::to_value(v).map_err(|_| Error::internal_error())
 }
-fn bounded_value(response: impl Serialize, limit: usize) -> RpcResult {
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, &response).map_err(|_| Error::internal_error())?;
-    if count.0 > limit {
-        return Err(business(AppError::PayloadTooLarge.into()));
-    }
-    value(response)
-}
 fn business(error: AshError) -> Error {
     let kind = match &error {
         AshError::App(kind) => app_error_kind(*kind),
@@ -360,7 +361,7 @@ pub(crate) const fn app_error_kind(kind: ash_core::AppError) -> &'static str {
         ash_core::AppError::Forbidden => "Forbidden",
         ash_core::AppError::Overloaded => "Overloaded",
         ash_core::AppError::PayloadTooLarge => "PayloadTooLarge",
-        ash_core::AppError::MessageTooLarge { .. } => "MessageTooLarge",
+        ash_core::AppError::ItemTooLarge { .. } => "ItemTooLarge",
         ash_core::AppError::StorageUnavailable => "StorageUnavailable",
         ash_core::AppError::OutcomeUnknown => "OutcomeUnknown",
         ash_core::AppError::ReadCancelled => "ReadCancelled",
@@ -400,13 +401,12 @@ parameters! {
     ProjectReorder {project_id:ProjectId,before_project_id:Option<ProjectId>}
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
     SessionParam {session_id:SessionId}
-    ReadMessage {session_id:SessionId,message_id:MessageId}
-    ReadInputs {session_id:SessionId,input_ids:Vec<MessageId>}
-    PromoteInput {branch_id:BranchId,message_id:MessageId,execution_id:MessageId}
-    DebugMessages {session_id:SessionId,branch_id:Option<BranchId>,before:Option<MessageId>}
-    ReadToolResult {session_id:SessionId,message_id:MessageId,part_id:ash_core::PartId}
-    Send {branch_id:BranchId,message_id:MessageId,input:dto::Input,in_reply_to:Option<MessageId>,mode:ash_core::InputMode}
-    MessageTarget {session_id:SessionId,message_id:MessageId}
+    GoalUpdate {session_id:SessionId,expected_revision:String,action:ash_app::GoalAction}
+    GoalArm {session_id:SessionId,expected_revision:String,policy:ash_app::GoalPolicy}
+    PromoteInput {branch_id:BranchId,input_item_id:ItemId,turn_id:TurnId}
+    Send {branch_id:BranchId,input_item_id:ItemId,input:dto::Input,in_reply_to:Option<ItemId>,mode:ash_core::InputMode}
+    InputTarget {session_id:SessionId,input_item_id:ItemId}
+    TurnTarget {session_id:SessionId,turn_id:TurnId}
 
     Root {root_id:SessionId}
     Revision {session_id:SessionId,expected_revision:String}
@@ -417,27 +417,130 @@ parameters! {
     Archive {session_id:SessionId,archived:bool,expected_revision:String}
     Subscribe {scope:dto::Scope,history_limit:Option<ash_app::HistoryLimit>}
     Unsubscribe {subscription_id:String}
-    History {subscription_id:String,request_id:String,branch_id:BranchId,position:dto::HistoryPosition,limit:Option<ash_app::HistoryLimit>}
-    QueuePage {subscription_id:String,request_id:String,branch_id:BranchId,after:Option<String>}
-    CommunicationPage {subscription_id:String,request_id:String,before:Option<MessageId>}
-    MessagePage {subscription_id:String,request_id:String,session_id:SessionId,message_id:MessageId}
-    ProcessPage {subscription_id:String,request_id:String,session_id:SessionId,message_id:MessageId,position:dto::ProcessPosition}
     ReleaseRange {subscription_id:String,range_id:String}
     CancelRead {subscription_id:String,request_id:String}
     CopySession {source_session_id:SessionId,session_id:SessionId}
-    Fork {session_id:SessionId,branch_id:BranchId,after_message_id:Option<MessageId>,expected_revision:String}
-    Regenerate {session_id:SessionId,assistant_message_id:MessageId,branch_id:BranchId,input_message_id:MessageId,expected_revision:String}
-    Edit {session_id:SessionId,user_message_id:MessageId,branch_id:BranchId,expected_revision:String}
+    Fork {session_id:SessionId,branch_id:BranchId,after_cursor:Option<ash_core::TurnCursor>,expected_revision:String}
+    Regenerate {session_id:SessionId,turn_id:TurnId,branch_id:BranchId,input_item_id:ItemId,expected_revision:String}
+    Edit {session_id:SessionId,item_id:ItemId,branch_id:BranchId,expected_revision:String}
     SelectBranch {session_id:SessionId,branch_id:BranchId,expected_revision:String}
 }
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DebugTurnsParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(as = "Option<String>", optional = nullable)]
+    branch_id: Option<BranchId>,
+    #[ts(as = "Option<String>", optional = nullable)]
+    before: Option<TurnId>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DebugItemsParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(as = "Option<String>", optional = nullable)]
+    branch_id: Option<BranchId>,
+    #[ts(type = "string")]
+    turn_id: TurnId,
+    position: ash_app::ItemPosition,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DebugItemDetailParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(as = "Option<String>", optional = nullable)]
+    branch_id: Option<BranchId>,
+    #[ts(type = "string")]
+    item_id: ItemId,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    branch_id: BranchId,
+    position: ash_app::HistoryPosition,
+    #[ts(as = "Option<u8>", optional = nullable)]
+    limit: Option<ash_app::HistoryLimit>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueueParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    branch_id: BranchId,
+    #[ts(optional = nullable)]
+    after: Option<String>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CommunicationsParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(as = "Option<String>", optional = nullable)]
+    before: Option<ItemId>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ItemDetailParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(type = "string")]
+    item_id: ItemId,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GroupItemsParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(type = "string")]
+    turn_id: TurnId,
+    group: ash_app::ItemGroup,
+    position: ash_app::ItemPosition,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimelineParams {
+    subscription_id: String,
+    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(type = "string")]
+    turn_id: TurnId,
+    position: ash_app::ItemPosition,
+}
+
 async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
-        if p.protocol_version != 12 {
+        if p.protocol_version != 15 {
             return Err(Error::invalid_params("unsupported protocol version"));
         }
         c.initialized.store(true, Ordering::Release);
-        return Ok(json!({"protocol_version":12,"instance_id":c.app.instance_id().to_string()}));
+        return Ok(json!({"protocol_version":15,"instance_id":c.app.instance_id().to_string()}));
     }
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
@@ -562,64 +665,68 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 .map_err(business)?;
             Ok(Value::Null)
         }
+        "goal/read" => {
+            let p: SessionParam = parse(params)?;
+            value(dto::GoalRecord::from(
+                &app.goal(p.session_id).await.map_err(business)?,
+            ))
+        }
+        "goal/update" => {
+            let p: GoalUpdate = parse(params)?;
+            value(dto::GoalRecord::from(
+                &app.update_goal(p.session_id, revision(&p.expected_revision)?, p.action)
+                    .await
+                    .map_err(business)?,
+            ))
+        }
+        "goal/arm" => {
+            let p: GoalArm = parse(params)?;
+            value(dto::GoalContinuation::from(
+                &app.arm_goal(p.session_id, revision(&p.expected_revision)?, p.policy)
+                    .await
+                    .map_err(business)?,
+            ))
+        }
+        "goal/disarm" => {
+            let p: SessionParam = parse(params)?;
+            value(
+                app.disarm_goal(p.session_id)
+                    .await
+                    .map_err(business)?
+                    .as_ref()
+                    .map(dto::GoalContinuation::from),
+            )
+        }
+        "goal/continuation" => {
+            let p: SessionParam = parse(params)?;
+            value(
+                app.goal_continuation(p.session_id)
+                    .await
+                    .map_err(business)?
+                    .as_ref()
+                    .map(dto::GoalContinuation::from),
+            )
+        }
         "session/read" => {
             let p: SessionParam = parse(params)?;
             value(dto::Snapshot::from(
                 &app.read_session(p.session_id).await.map_err(business)?,
             ))
         }
-        "session/message" => {
-            let p: ReadMessage = parse(params)?;
-            value(dto::Message::from(
-                app.public_message(p.session_id, p.message_id)
-                    .await
-                    .map_err(business)?
-                    .as_ref(),
-            ))
-        }
-        "session/debugMessages" => {
-            let p: DebugMessages = parse(params)?;
-            let response = dto::DebugPage::from(
-                app.debug_messages(p.session_id, p.branch_id, p.before)
-                    .await
-                    .map_err(business)?,
-            );
-            bounded_value(response, ash_app::PAGE_BYTES)
-        }
-        "session/toolInput" => {
-            let p: ReadToolResult = parse(params)?;
-            let response = dto::ToolInputResponse::from(
-                app.tool_input(p.session_id, p.message_id, p.part_id)
-                    .await
-                    .map_err(business)?,
-            );
-            bounded_value(response, ash_app::MESSAGE_BYTES)
-        }
-        "session/toolResult" => {
-            let p: ReadToolResult = parse(params)?;
-            let response = dto::ToolResultResponse::from_app(
-                &app.tool_result(p.session_id, p.message_id, p.part_id)
-                    .await
-                    .map_err(business)?,
-                p.session_id,
-                p.message_id,
-            );
-            bounded_value(response, ash_app::MESSAGE_BYTES)
-        }
         "session/send" => {
             let p: Send = parse(params)?;
             let input = p.input.try_into().map_err(business)?;
             match p.mode {
                 ash_core::InputMode::Followup => {
-                    app.followup(p.branch_id, p.message_id, input, p.in_reply_to)
+                    app.followup(p.branch_id, p.input_item_id, input, p.in_reply_to)
                         .await
                 }
                 ash_core::InputMode::Steer => {
-                    app.steer(p.branch_id, p.message_id, input, p.in_reply_to)
+                    app.steer(p.branch_id, p.input_item_id, input, p.in_reply_to)
                         .await
                 }
                 ash_core::InputMode::Inject => {
-                    app.inject(p.branch_id, p.message_id, input, p.in_reply_to)
+                    app.inject(p.branch_id, p.input_item_id, input, p.in_reply_to)
                         .await
                 }
             }
@@ -628,28 +735,14 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
         }
         "session/promote" => {
             let p: PromoteInput = parse(params)?;
-            app.promote_input(p.branch_id, p.message_id, p.execution_id)
+            app.promote_input(p.branch_id, p.input_item_id, p.turn_id)
                 .await
                 .map_err(business)?;
             Ok(Value::Null)
         }
-        "session/inputs" => {
-            let p: ReadInputs = parse(params)?;
-            let messages = app
-                .inputs(p.session_id, p.input_ids)
-                .await
-                .map_err(business)?;
-            bounded_value(
-                messages
-                    .iter()
-                    .map(|message| dto::Message::from(message.as_ref()))
-                    .collect::<Vec<_>>(),
-                ash_app::PAGE_BYTES,
-            )
-        }
         "session/withdraw" => {
-            let p: MessageTarget = parse(params)?;
-            app.withdraw(p.session_id, p.message_id)
+            let p: InputTarget = parse(params)?;
+            app.withdraw(p.session_id, p.input_item_id)
                 .await
                 .map_err(business)?;
             Ok(Value::Null)
@@ -667,7 +760,7 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
                 &app.fork(
                     p.session_id,
                     p.branch_id,
-                    p.after_message_id,
+                    p.after_cursor,
                     revision(&p.expected_revision)?,
                 )
                 .await
@@ -679,9 +772,9 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             value(dto::BranchChange::from(
                 &app.regenerate(
                     p.session_id,
-                    p.assistant_message_id,
+                    p.turn_id,
                     p.branch_id,
-                    p.input_message_id,
+                    p.input_item_id,
                     revision(&p.expected_revision)?,
                 )
                 .await
@@ -693,7 +786,7 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             value(dto::BranchChange::from(
                 &app.edit(
                     p.session_id,
-                    p.user_message_id,
+                    p.item_id,
                     p.branch_id,
                     revision(&p.expected_revision)?,
                 )
@@ -710,8 +803,15 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             ))
         }
         "session/cancel" => {
-            let p: MessageTarget = parse(params)?;
-            app.cancel(p.session_id, p.message_id)
+            let p: TurnTarget = parse(params)?;
+            app.cancel(p.session_id, p.turn_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/cancelInput" => {
+            let p: InputTarget = parse(params)?;
+            app.cancel_input(p.session_id, p.input_item_id)
                 .await
                 .map_err(business)?;
             Ok(Value::Null)
@@ -780,15 +880,64 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             }
             result.await.map_err(|_| Error::internal_error())?
         }
+        "session/debugTurns" => {
+            let p: DebugTurnsParams = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::DebugTurns {
+                    session_id: p.session_id,
+                    branch_id: p.branch_id,
+                    before: p.before,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/debugItems" => {
+            let p: DebugItemsParams = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::DebugItems {
+                    session_id: p.session_id,
+                    branch_id: p.branch_id,
+                    turn_id: p.turn_id,
+                    position: p.position,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/debugItemDetail" => {
+            let p: DebugItemDetailParams = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::DebugItemDetail {
+                    session_id: p.session_id,
+                    branch_id: p.branch_id,
+                    item_id: p.item_id,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
         "session/history" => {
-            let p: History = parse(params)?;
+            let p: HistoryParams = parse(params)?;
             app.read(
                 c.observer,
                 revision(&p.subscription_id)?,
                 p.request_id,
                 ash_app::ReadRequest::History {
                     branch_id: p.branch_id,
-                    position: p.position.into(),
+                    position: p.position,
                     limit: p.limit.unwrap_or_default(),
                 },
             )
@@ -797,7 +946,7 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             Ok(Value::Null)
         }
         "session/queue" => {
-            let p: QueuePage = parse(params)?;
+            let p: QueueParams = parse(params)?;
             app.read(
                 c.observer,
                 revision(&p.subscription_id)?,
@@ -815,7 +964,7 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             Ok(Value::Null)
         }
         "session/communications" => {
-            let p: CommunicationPage = parse(params)?;
+            let p: CommunicationsParams = parse(params)?;
             app.read(
                 c.observer,
                 revision(&p.subscription_id)?,
@@ -826,31 +975,64 @@ async fn dispatch(c: &Connection, method: &str, params: Params, barrier: Barrier
             .map_err(business)?;
             Ok(Value::Null)
         }
-        "session/process" => {
-            let p: ProcessPage = parse(params)?;
+        "session/timeline" => {
+            let p: TimelineParams = parse(params)?;
             app.read(
                 c.observer,
                 revision(&p.subscription_id)?,
                 p.request_id,
-                ash_app::ReadRequest::Process {
+                ash_app::ReadRequest::Timeline {
                     session_id: p.session_id,
-                    message_id: p.message_id,
-                    position: p.position.into(),
+                    turn_id: p.turn_id,
+                    position: p.position,
                 },
             )
             .await
             .map_err(business)?;
             Ok(Value::Null)
         }
-        "session/detail" => {
-            let p: MessagePage = parse(params)?;
+        "session/groupItems" => {
+            let p: GroupItemsParams = parse(params)?;
             app.read(
                 c.observer,
                 revision(&p.subscription_id)?,
                 p.request_id,
-                ash_app::ReadRequest::Message {
+                ash_app::ReadRequest::GroupItems {
                     session_id: p.session_id,
-                    message_id: p.message_id,
+                    turn_id: p.turn_id,
+                    group: p.group,
+                    position: p.position,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/items" => {
+            let p: TimelineParams = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::Items {
+                    session_id: p.session_id,
+                    turn_id: p.turn_id,
+                    position: p.position,
+                },
+            )
+            .await
+            .map_err(business)?;
+            Ok(Value::Null)
+        }
+        "session/itemDetail" => {
+            let p: ItemDetailParams = parse(params)?;
+            app.read(
+                c.observer,
+                revision(&p.subscription_id)?,
+                p.request_id,
+                ash_app::ReadRequest::ItemDetail {
+                    session_id: p.session_id,
+                    item_id: p.item_id,
                 },
             )
             .await

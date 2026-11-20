@@ -1,23 +1,27 @@
 # Ash architecture
 
-The Message/Part cutover is the production architecture. [PROTOCOL.md](PROTOCOL.md) is the
-wire contract. This is a breaking schema/API replacement; [MIGRATING.md](MIGRATING.md)
-describes the data boundary.
-
-The [Agent SDK, Harness and workflow specification](docs/agent-sdk-harness.md) defines the
-migration target discussed on 2026-11-13; the [unified TODO](todo.md) tracks its
-implementation and acceptance checks. Those target capabilities are not all implemented. This
-document continues to describe the production architecture until each migration is delivered.
+The default App uses schema 35 and RPC 15: Session and Branch own Turn history, and each Turn
+contains ordered canonical Items. [PROTOCOL.md](PROTOCOL.md) is the wire contract and
+[MIGRATING.md](MIGRATING.md) describes the offline data boundary. This is a breaking cutover;
+remaining integration and acceptance work is tracked separately, not implied complete by this design.
 
 One host owns a data directory. SQLite owns durable facts, one private Runtime orders mutations
-and scheduling, and App exposes operations. Sessions have no resident actors. An Agent and its
-model context exist only while an assistant or compaction Message executes.
+and scheduling, and the existing Store and Scheduler serve the same execution engine. There is no
+dual write, second queue or parallel execution lifecycle. Sessions have no resident actors; an Agent
+and model context exist while a conversation or compaction Turn executes. The engine SDK's MessageId
+and Part are execution-local projections at the boundary, not durable Message entities.
+
+Schema 27 is frozen as an offline source; `ash-migrate` privately decodes its historical Message/Part
+facts only for explicit scripts and conversion. Conversion preserves original input identity,
+provenance and operation fingerprints, with deterministic collision mappings rather than aliases.
+Startup migrates supported older schemas under the data directory lock before recovery. Trusted Rust App
+export can access complete durable facts; public RPC exposes filtered, bounded projections instead.
 
 ## Boundaries
 
 | Crate | Responsibility |
 | --- | --- |
-| ash-core | Message, Part, Branch, typed IDs, model/tool contracts and errors |
+| ash-core | Turn, Item, Branch, typed IDs, model/tool contracts and errors |
 | ash-protocol | Provider request translation and streaming parsers |
 | ash-tools | Cancellable filesystem, shell, search and web tools |
 | ash-agent | Agent configuration, prompts, skills, MCP and execution loop |
@@ -42,63 +46,178 @@ MCP translates ordered text, images and resources into the existing ToolOutput c
 results are JSON text, while unsupported binary/audio content fails explicitly. Tool result text and
 text attachments share one 64 KiB head/tail budget without reordering images or content blocks.
 
-## Messages and branches
+## Harness assembly
 
-A Session owns project/configuration, parent/root Agent relationships, selected Branch and revision.
-A Branch is a cursor into a shared parent tree, plus the scope of its pending queue. A Message has
-stable identity and ordered Parts. Its internal MessageState has User (queue order and Delivery),
-Assistant (Execution), or Compaction (Execution) variants; role and kind are derived. Public DTOs
-keep their flat role, kind, queue_order, queue and execution fields. Part array order is the
-only public content order. No Turn, Entry, response group, history sequence or per-Part status is
-exposed. Private SQL depth and Part position support indexed queries and array reconstruction.
+A Session's AgentConfig is its complete durable definition snapshot: a resolved model, optional
+validated Profile and fixed system instructions. `App::create_session_with_config` exposes that
+existing shape to trusted Rust consumers; it does not persist resource handles or change RPC.
+Profile selection is always strict. Snapshots still serialize `strict_tools: true`; omitting the
+marker also selects strict behavior, and `false` is rejected.
+The original builtin-profile create_session API and Bot/child defaults remain unchanged.
 
-User input is a Message before execution. Delivery is Queued, Claimed by an assistant Message,
-Consumed by a confirmed Received Part, or Withdrawn. Its FIFO queue_order is immutable in every state.
-Consumed carries a PartRef with a mandatory PartId; general MessageRef may still identify a whole message.
-Queued/consumed/withdrawn messages have no parent; claiming attaches a user Message to the selected
-head and creates its assistant child in one transaction. A session has at most one running Message.
-Assistant and manual compaction messages have Running/Finished execution with usage and a terminal
-result. Preserved is a terminal result for materialized edit history, not an execution; it carries
-zero usage and a zero-length time span. These are facts; transient preparation and model calls do
-not add message phases.
+`App::open_with_harness` accepts App-scoped Tool/Extension capabilities separately from Models and
+Session definitions. Harness::default preserves the built-in tools, Instructions, Skills, MCP and
+Collaboration sources. Harness::custom installs only explicit resources, retaining the project's
+working-directory Environment without constructing optional product sources or reading their files.
+Resources must be reinjected on reopen; missing strict selections fail preparation rather than
+silently selecting a different definition. Role-specific collaboration omissions are only exempt
+when the source declares the role's legal vocabulary and has actually contributed a tool snapshot.
 
-Parts contain Text, Image, Reasoning, Tool, Summary, host-generated Context, or internal
-ContextBaseline, ResponseEnd and ContinuationReset markers. A ContextRecord stores the typed update
-and the model-facing paragraph body frozen at confirmation. ContextBaseline stores the complete
-ordered records and the exact rendered system string for a window; replay uses that stored string,
-never today's environment, source files or renderer. Initial context enters the system prefix once;
-later Context updates append chronologically as `<context_update kind="...">` without rewriting it.
-The internal baseline and response/continuation markers are hidden from public DTOs, process counts
-and final-answer selection. Tool progress distinguishes complete raw arguments awaiting execution,
-parsed running input and a finished result. Tool call IDs belong to provider exchanges; PartId is
-the durable application identity. Tool results preserve ordered text and images; host-generated
-Received Parts reference original input Messages without copying their bodies.
-Message overviews identify user-origin Received boundaries by PartId, position and user input IDs;
-they derive from execution reservations while live and from confirmed Received Parts on the selected
-path in history reads. A canonical input keeps its original Delivery owner even when another
-preserved receipt references it. Web batches those user inputs into the existing shared fact cache
-and places them chronologically in the Message's single process window using stable receipt identity.
-Receipts fold with a collapsible process; without process content they remain visible. Reading and
-follow state belong to the pane, not to individual receipts. Agent-only receipts remain lazy process
-content; Received itself retains all input identities and never duplicates their bodies.
-Summary progress is Running, Finished, Failed or Cancelled. Manual and automatic triggers use the
-same engine operation and stable PartId from live preview to durable result. Running summaries are
-temporary; terminal summaries are confirmed. Only Finished summaries replace model context and
-invalidate covered provider continuations; only that variant carries text, covered_through,
-optional covered_part and elapsed time.
-Summary never stores context. Successful compaction atomically confirms the Summary and a baseline
-of the full latest effective context, including retained tail updates, with a newly assembled system
-string built from frozen paragraph bodies. Replay then restores those exact saved system bytes.
-Previous-window updates are removed from model projection, not persisted history. Summary coverage
-references a Message on the selected path and optionally a confirmed Part within it, inclusive; it is
-not insertion time or a numeric public sequence. Without covered_part it covers the whole Message.
-Failed and cancelled summaries preserve the original context.
-Agent's compaction module owns the pressure decision, confirmed-prefix plan, summary request
-construction and candidate context transformation. Request estimation stays in the context/protocol
-layers; App selects the completed history prefix from the selected path. Runner alone owns model
-calls, cancellation, retries, budget validation and confirmation, installing a candidate only after
-confirmation succeeds. These are stateless policy/transform boundaries, not a separate service or
-execution state owner.
+Runtime passes the selected workspace and execution role from admission into the task. Bot admission
+reads effective enablement and the external-thread marker together; Harness does not rediscover
+those facts. Harness reads the selected history once. Ordinary sessions and local Bots revalidate
+the directory and assemble tools and PromptContext on the same blocking worker. External Bot
+threads retain a workspace reference for host metadata, but do not resolve or load it for model
+execution. Setup still races cancellation outside Runtime dispatch; all roles use the same
+engine::run and confirmation path. Injected Arc extensions are shared and must honor per-execution PrepareContext;
+Capabilities and confirmed context still belong to Runner. See [Harness](docs/harness.md) for API,
+resource lifetime, compatibility and the public two-definition example. No schema or protocol bump
+is required, and no alternate backend or persistent Workflow is introduced.
+
+## Execution workspaces
+
+Session.project_id remains product ownership for lists, snapshots, subscriptions and navigation;
+parent/root remain the collaboration control domain. Schema 24 stores one session_workspaces row
+per Session, referencing an existing Project resource. Project.directory is the sole durable path.
+Defaults preserve owner-project roots and snapshot inheritance from the parent's bound workspace;
+a trusted App/Collaboration caller can explicitly select another registered resource without changing
+topology or permissions. Model tools may select the current workspace; Bot roots may also select
+explicitly granted Projects. Children do not inherit their parent's extra grants or acquire spawn rights.
+
+Explicit creation preflight compares prior identities/replays in Runtime, resolves files outside
+dispatch in the App caller, then revalidates and atomically accepts. Precise retries do not reread
+a deleted directory. Execution preparation resolves the fixed reference again and passes the same
+directory to file/search/shell tools, PromptContext, Instructions, Skills, MCP and Environment.
+Missing or redirected canonical directories fail, with no owner-project fallback. Copy preserves
+only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
+
+The Store holds the data directory lock from version detection and migration through shutdown. `ash-migrate` upgrades supported sources before recovery, publishing a backup before replacement. Runtime readers only see schema 35; missing or invalid migration paths abort startup.
+Earlier schema 26 added Goal facts and schema 25 Bot-owned markers/grants.
+Older migrations remain versioned and are applied offline. RPC 15 retains typed Goal continuation origin
+and finite-grant methods; workspace_id remains separate from project_id without changing durable
+Session or Scope shapes.
+Managed Git resources, repository-generation validation and automatic resource collection remain
+unimplemented. See [Workspaces](docs/workspaces.md) for the D03 audit and remaining ENV boundaries.
+
+New Bots use a stable data/bots/<id>/workspace registered as an internal Project, with ownership
+marked rather than a second durable cwd. Bot configuration contains name, model intent, skill/MCP
+selection, extra Project grants and enablement, not arbitrary Profile text. An empty extra list grants
+nothing beyond self. Existing Bot directories and bindings do not move during offline conversion;
+custom constraints that cannot be expressed are rejected. Increasing the old coordinator's local-tool
+capabilities requires explicit policy acceptance. Internal owners are hidden from business navigation
+unless independently referenced by a non-Bot root/Copy.
+
+Bot-tree create/followup and queued admission check the current root's grants, including final
+acceptance after filesystem preflight. Revocation leaves active work able to finish and report but
+blocks new work; interrupt and original request routing remain available. Workspace summaries are
+bounded metadata, not cross-root control authority or filesystem isolation. Deletion releases SQL
+relationships but retains owned directories/markers and external resources; automatic GC is not
+claimed. A separate explicit offline cleanup uses the existing data-directory lock and a checked
+SQLite transaction to reclaim only an empty, retired owned workspace with no ownership, execution,
+grant or live terminal references. It refuses symlink components and observed directory identity
+changes, never removes files or parent folders, and retains metadata on failure for retry. This is
+not Git resource leasing or recursive artifact disposal. See [cleanup](docs/bot-workspace-cleanup.md),
+[Bots](docs/bots.md) and [migration](MIGRATING.md).
+
+## Progression and admission
+
+The private progression module contains pure decisions for input intent, automatic Bot eligibility,
+completion-report mode and terminal pause. User/Agent/terminal-report causes are distinct from input
+mode. Fresh accepted inputs propose an intent; Runtime alone mutates Scheduler permissions and
+rechecks stop barriers and durable Bot enablement before atomic Store claim. Reads, reconnects and
+operation replays never grant permission. The module owns no tasks, queue, storage or resource permits.
+
+Completion and required reports stay in one Store transaction, including the parent's current Branch
+and original Bot request routes. Runtime publishes committed facts, not a second event-sourced finish.
+Bot enablement, process-local permission and stopping barriers remain independent. The extraction
+preserves admission short-circuit reads, terminal handling and existing Resume/Closing behavior;
+it is not an automatic retry or persistent Workflow implementation. See [Progression](docs/progression.md)
+for the policy matrix, authority boundaries, regression evidence and limits.
+
+## Goal facts, not continuation authority
+
+Schema26 adds one optional Goal record per root Session, revisioned independently from Session.
+App, goal/read and goal/update RPC methods, and selected root tools share a Store CAS transaction.
+Clear leaves a revision tombstone; changing content resets derived progress/state, while an identical
+edit preserves them. Completion is an attributed claim with checked confirmed Item/Turn references
+inside the root/direct-child control domain, never an independently verified result.
+
+Goal state does not enqueue, enable Scheduler, cancel work or override Stop. Active survives as data
+but has no automatic run authority. Fork/Edit/Regenerate/select keep the current Session Goal; Copy
+omits Goal rows and current preparation revokes the copied historical projection. Session deletion
+cascades Goal data, not evidence-retention leases. Default Harness contributes the goal/current
+Section and root read_goal/update_goal tools under normal strict selection; custom harnesses do not
+implicitly construct this source. Preparation only observes; final mutations still check revision
+and trusted ToolContext. The business transaction may precede engine ToolResult confirmation;
+updated_by is operation provenance, not proof a referenced tool Item is confirmed. Same-batch tools may continue
+and external side effects cannot be rolled back by Goal Pause or Clear.
+
+RPC 15 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
+this Runtime process and one ordinary non-Bot root/current Branch. Explicit arm requires Active and
+a matching Goal revision; state reads, Resume, restart and Copy never recreate a grant. It sets
+bounded root-round, stalled-progress and time allowances, not shared token/cost reservations.
+
+Runtime processes ordinary work first and checks buffered commands for each automatic admission.
+Store rechecks Goal/Branch/role/archive/tree-idle/queue/deadline and atomically enqueues a typed Goal
+input plus claims its running assistant. Failed or expired admission rolls back both; there is no
+queued continuation to revive on restart. A successful claim counts one root execution, not its
+provider attempts, summaries or child calls. Only progress from the exact in-flight automatic
+input Item can advance the grant's revision. Human input in any Session of the tree, Stop/cancel,
+actual Branch operations, external Goal edits, archive/delete and shutdown revoke future permission.
+Deadline processing is independent of channel quietness, and driver-side revocation always settles
+drains even when no future deadline remains. Old callbacks cannot mutate a rearmed grant.
+
+Round/no-progress/deadline limits disarm with an explicit reason for human action; they do not
+silently change Goal facts to Blocked/Completed or cancel admitted effects. A disarmed grant with
+an execution still in flight cannot be replaced before it finishes. No grant/counter is persistent,
+and there is still no cross-scope cost ledger, extra observer scope or Goal editor UI.
+See [Goal](docs/goals.md) for D08, policy scope, evidence and actual public consumers. Compression
+re-observes structured Goal facts before candidate confirmation; editing during summary generation
+revokes future grant authority, while admitted work may finish. Summary calls are not new root rounds,
+and restart never restores permission from the resulting prose or baseline.
+
+## Turns, Items and branches
+
+A Session owns project/configuration, parent/root relationships, selected Branch and revision. A
+Branch is a cursor into a shared Turn parent path and scopes its own FIFO pending queue. A Turn is
+Pending, Withdrawn, Running or Finished; a conversation Turn has an initial Item and a compaction
+Turn may be empty. Item order, not an SDK Part array, is durable. `ItemBody::Message` represents
+user, channel and agent inputs as well as assistant text or images, with typed source, submission
+and optional reply reference. Reasoning, Tool, Context and Summary are Items; frozen baselines,
+response boundaries and continuation resets are internal Items, never public process facts.
+Provider continuation belongs to its owning Item and stays private.
+
+A submitted Item has stable `ItemId`, immutable original mode and QueueOrder; the Pending Turn
+initially owns it. Admission promotes the original Pending Turn to Running. Later accepted inbox
+Items move canonically into the running Turn in the same transaction that removes their now-empty
+Pending Turns, records `consumed_through`, confirms output bodies/provider data and usage. No second
+receipt body or durable Received entity is created. Admission is not acceptance: initial acceptance
+and later consumption become facts only on confirmation. Precise provenance uses Item, Turn,
+Invocation, Selection and Slice references; no identity or authority is inferred from text.
+
+A ContextRecord freezes both typed update and its model-facing text; a baseline freezes the effective
+records and exact system bytes. Replays use those bytes, not today's renderer or environment. Summary
+progress is Running, Finished, Failed or Cancelled; only Finished replaces model context and resets
+covered continuations. Coverage is an exact `EndOfTurn` or inclusive `ThroughItem` cursor on the
+selected path, not insertion time. Empty compaction has its own Turn even without a Summary Item.
+Failed/cancelled compaction preserves the original context. Agent policy selects prefixes and builds
+candidates; Runner validates and installs them only after Store confirmation.
+
+### Model capacity and local counters
+
+Each model permit acquisition has its own cancellable 120-second deadline. Request payload checks
+run before waiting; cancellation wins simultaneous readiness, and the runner rechecks it after
+acquisition. Expiry does not invoke an adapter, spend an attempt, infer provider usage, or retry
+admission. This is not a whole-execution, provider-stream or Goal deadline. Model permits are still
+released before transport retry backoff; summary calls share the same admission path.
+
+Runner owns ModelCallStats separately from Usage: local preparations/failures, rejected request
+checks, timed capacity requests/wait/expiry, and actual PreparedModelRequest::stream calls. Even a
+synchronous adapter error counts as an attempt. ExecutionReport and the memory host's RunResult
+return final statistics; Observer and persistent App outcomes do not acquire a parallel metrics
+store. These counters are not delivery receipts, billing facts, or shared budget reservations.
+The timeout itself changes no schema or wire data; the current host is schema 35/RPC 15.
+See [engine verification](docs/engine-verification.md) and [SDK](docs/embedded-agent.md).
 
 ### Request budgeting and compaction
 
@@ -142,11 +261,16 @@ reads and export can inspect this source; public DTOs hide it and no budget UI i
 
 Automatic pressure begins at 80% of B. Prefix selection retains approximately 16% of B in raw recent
 exchanges, rather than a fixed number of turns; response boundaries support confirmed prefixes of a
-long execution and map to durable PartId coverage, not in-memory item indices. An indivisible latest
+long execution and map to durable TurnCursor coverage, not in-memory item indices. An indivisible latest
 exchange can exceed the retention target. Explicit manual compaction may cover the only completed
-exchange, including images. Manual candidate validation includes the actual effective tool schemas, while retaining
-frozen Instructions and the same atomic Summary/baseline commit; it does not run a normal reply.
-A replacement must fit B, reach at most 70%
+exchange, including images. After the summary succeeds, apply its saved coverage cursor first,
+then re-observe dynamic sources using ModelRequest against the candidate. Merge pending context and
+refresh capabilities before validating the complete replacement request. Summary and baseline share
+one confirmation: no source failure becomes a silent revocation, and no candidate tools/context are
+installed early. Core/Profile remain fixed; manual compaction cannot adopt a changed definition or
+recover Goal authority from summary prose. Unchanged typed records retain their frozen text, while
+new observations enter the new window without rewriting old Items. Manual compaction does not run a
+normal reply. A replacement must fit B, reach at most 70%
 of B and save at least 10% of the pre-compaction full request estimate. Summary generation has at
 most three actual attempts, with bounded, explicit reductions of supplied tool bodies for recoverable
 size/overflow errors; it does not silently discard a different history range. Protocol normalizes
@@ -164,21 +288,14 @@ lossless image copy; original images remain in durable history without a new gen
 Inbox token-budget failures report the estimate and input budget separately from payload byte limits.
 These are policy and fixture-tested contracts, not a completed live-provider benchmark.
 
-SQLite stores projects, preferences, sessions, branches, messages, message_parts and part_images. Agent creation metadata supports creation idempotency; communication content remains in Messages.
-InputOrigin is the single persisted input provenance; communication sources are derived from it rather
-than mirrored in a second column. Public byte budgets are computed from each selected projection,
-not maintained as a full-message byte counter.
-All typed images, including tool attachments and received Agent inputs, use BLOBs. Headers and
-indexed parent traversal are loaded before a batch of selected Parts. Public reads use only payload;
-finished tool results live in nullable result_payload on the same row, provider data in provider, and image
-metadata references part_images(media_type,data). There is no duplicate full/light JSON. Optional
-ResponseEnd budget data uses the existing internal Part payload; it adds no table, column or schema
-version. A missing budget field decodes as None and None is omitted on write, preserving old
-`{"kind":"response_end"}` JSON. Existing history is neither deleted nor backfilled. Internal model,
-copy and export reads restore the complete typed result and selected images in batches;
-other branches' payloads are not read. Summary coverage stops model-context traversal before covered
-images. Foreign keys, immutable-content triggers, CHECKs and uniqueness constraints protect the
-model. WAL, FULL synchronization and a canonical-directory OS lock protect local durability.
+SQLite stores projects, preferences, sessions, branches, Turns, Items and image BLOBs, together
+with Goal, operation, creation, Bot and channel facts. Public reads select bounded fields without
+provider continuation or image bytes; explicit authorized detail and attachment reads resolve the
+owning Item. Internal trusted model, copy and export reads can restore complete facts. Immutable
+content, ownership, queue, cursor and relation constraints are enforced transactionally. WAL, FULL
+synchronization and the canonical-directory lock protect local durability. Branch rowid-order
+metadata and indexes are private read optimizations, never authorization or dispatch flags: ordinary
+ordered segments use bounded indexes, while non-monotonic paths require a complete correct path read.
 
 ## Execution preparation
 
@@ -221,57 +338,66 @@ confirmation succeeds; no fallible local state transition happens after the dura
 Skill loaders return ToolEffect::SkillLoaded with explicit skill and tool names. Runner applies these
 typed effects to the candidate before confirmation, without interpreting tool names or raw arguments.
 Effects are runtime-only: serialization omits them and historical tool results never reactivate them.
-New Profiles use strict selection: local and collaboration tools follow `tools`, while `skills` and
-`mcp_servers` scope their resource catalogs before assembly. Selection rules come from the contribution's
-explicit policy, never inferred from source identifiers or special tool names: `ToolPolicy::Selected`
-and `Always` follow `tools`; `Skill` enables loaders when `skills` is inherited or nonempty; `Mcp` selects
-assembled remote executors when `mcp_servers` is inherited or nonempty. Skill effects cannot install an
-executor outside that selection. Existing stored Profiles without the strict marker retain legacy
-semantics: `Always` contributions and `Skill` loaders are automatically enabled, including custom
-sources, while `Mcp` contributions still follow the tool-name selection. Resource scopes share
+Profiles use one capability-selection rule: `Selected` tools follow `tools`, `Skill` loaders follow
+`skills`, and `Mcp` executors follow the assembled `mcp_servers` scope. These policies are explicit,
+not inferred from source identifiers or tool names. Skill effects validate against selected executors
+and record the loaded Skill for later refreshes; they do not install executors. Resource scopes share
 invalidation, not cached snapshots or selected capability state.
+
+An Extension may declare its fixed local vocabulary through the default-empty `tool_names` method.
+Only an assembled source that has contributed a tool snapshot can validate role-unavailable names
+in a strict Profile. A declaration is not an executor: absent tools never enter model definitions,
+cannot be called or enabled by Skill effects, and `Some(empty)` revokes the source's actual tools.
+`None` remains unobserved rather than revocation. App Collaboration owns its original seven-name
+vocabulary; ash-agent contains no collaboration-name allowlist or source-ID privilege. Custom SDK
+sources use the same generic path. No vocabulary or executors are serialized into historical context. See
+[source vocabularies](docs/context-updates.md#来源词汇与角色可用性).
+
 Runner caps the combined effective Skill/MCP catalog text at 64 KiB after rendering, including
 retained categories. Oversized catalogs fail before context commit or tool application; entries and
 tool schemas are never silently discarded. This is separate from history/request token budgeting.
 
-Context is a Part on the current execution, never a separate queued Message. Typed categories are
+Context is an Item on the current Turn, never a separate queued input. Typed categories are
 Instructions, SkillCatalog, ActiveSkill, McpCatalog and Environment; extensible Section values use
 (source, key) identity. Environment records cwd, date, UTC offset, OS and architecture as observed
 facts, not a live browser/host lookup during replay. Categories replace complete values; omission
 preserves state and an explicit empty value revokes it (Section uses None, while Some("") is an
 explicit empty body). Core/Profile sections stay fixed inside a window; source ownership is validated
-before confirmation. Providers share one model-text projection and preserve Item order. One renderer
+before confirmation. A changed fixed definition may start a new execution window by confirming a
+new ContextBaseline; reset_baseline invalidates old continuations and calibration without rewriting
+historical Items. Within an execution, changed Core/Profile observations are rejected. Unchanged
+typed definitions retain the old frozen bytes, not today's rendering. Providers share one model-text projection and preserve Item order. One renderer
 assembles initial and post-compaction system prefixes in Core, Profile, Environment, Instructions,
 Collaboration, Skills, MCP and then custom-source order. Dynamic changes append frozen Context records;
 provider adapters do not separately assemble prompts. Instructions use only the global configuration
 and current working directory; tool targets never change that scope or trigger another rule read.
 ResponseEnd preserves model-response boundaries without introducing model text. ContinuationReset
 clears earlier private continuations across history and current output during replay, while retaining
-the reset boundary; neither marker has a public Part or model-text representation.
+the reset boundary; neither marker has a public Item preview or model-text representation.
 Prompt metadata shares XML escaping across Context, environment and Skill results; Markdown bodies
-remain verbatim. These tags are presentation, while Rust enums and host Parts carry identity.
+remain verbatim. These tags are presentation, while Rust enums and host Items carry identity.
 
 Finished summaries preserve effective Context independently of generated prose. Replay restores
 covered categories unless retained Items update them, including explicit revocation. Fork follows
 only its prefix; Copy remaps structured internal identities without cloning resources or control.
-Skills and MCP invalidate independently; MCP connections are shared by working directory/config.
-Live execution snapshots retain the managers; the resource registry holds only weak references.
-Unchanged refreshes reuse them, and the last scope dropping or replacing a configuration releases
-its manager. Tools already in flight retain their own connections until they finish.
+Skills and MCP invalidate independently. Executions with the same working-directory identity
+and selected MCP configuration share an immutable catalog, tool adapters and connections. Each
+execution adopts updates at its own preparation boundary; the resource registry holds only weak
+references. Unchanged refreshes reuse the snapshot, and tools already in flight retain their own
+connections until they finish.
 See [context-updates.md](docs/context-updates.md) and [COLLABORATION.md](COLLABORATION.md).
 
 ## Bots and channels
 
 A Bot is a registered root Session, not another execution host. Runtime owns its enablement,
-request/task association and stop barriers; the existing Message queue owns input and child reports.
-Schema 21 adds registration, channel routing and durable delivery facts without rewriting schema 20's
-frozen context or project ordering. Each Bot has at most one exact channel binding. Validated channel
+request/task association and stop barriers; the existing Turn queue owns input and child reports.
+Registration, channel routing and delivery facts are retained in schema 35. Each Bot has at most one exact channel binding. Validated channel
 inputs retain their trusted origin and request identity; `bot_reply` persists an explicit reply intent
 for that original request rather than accepting a model-provided destination. Final assistant text
 is not implicitly sent to a platform. The transactional `(channel_id, external_id)` receipt mapping
-owns inbound deduplication; a genuinely new receipt gets a fresh MessageId. Deleting a channel removes
+owns inbound deduplication; a genuinely new receipt gets a fresh input ItemId. Deleting a channel removes
 its routing receipts, not conversation history. Recreating its textual ID never reuses a historical
-Message or redirects an old request's replies to the new binding.
+Item or redirects an old request's replies to the new binding.
 
 Web adapters perform platform IO outside Runtime and report bounded outcomes through App. Unknown
 send results require explicit retry; restart pauses Bots and never silently resends interrupted work.
@@ -281,7 +407,7 @@ session view, subscriptions and history. See [bots.md](docs/bots.md) for channel
 
 ## Execution and queue
 
-send(branch_id, message_id, input, mode) returns after durable enqueue. Same ID and immutable request
+send(branch_id, item_id, input, mode) returns after durable enqueue. Same ID and immutable request
 confirms the original fact, even after branch selection, archival or stopping; changed content
 conflicts. Only a new genuine submission enables dispatch. Browser identity and exact input are
 saved before transport; unknown results reuse that identity. Reconnection never creates or replays work;
@@ -294,13 +420,13 @@ Only Steer and Inject are received at safe boundaries in a running execution; Fo
 the next execution. A queued user Followup may be promoted to Steer for the exact current execution;
 its original mode remains immutable for submission retries, and an unconsumed promotion is cleared on
 finish or recovery. Inject never starts another task. Agent and human inputs share the same queue.
-Single-message
+Single-execution
 cancel releases reservations and continues eligible queued work; Failed/Interrupted pause it.
 Runtime keeps scheduling eligibility, round-robin order and wakeups together in Scheduler.
 Root stop disables scheduling, cancels and joins its scope, preserving queued inputs. Pending branch
 operations settle before the stop barrier is released, so regenerated input also remains paused. Resume or a
 new genuine input enables work. No read, subscription, reconnect or unarchive activates execution.
-Startup marks running Messages Interrupted and starts all queues disabled; it never replays tools.
+Startup marks running Turns Interrupted and starts all queues disabled; it never replays tools.
 
 | Execution state | Followup | Steer | Inject |
 | --- | --- | --- | --- |
@@ -315,23 +441,39 @@ An identical existing submission remains idempotent in every state and never cha
 An execution-pinned promotion is different from a general Steer: if its execution finishes before receipt,
 the queued input reverts to Followup instead of being received by a different execution.
 
-The engine owns a non-Clone Committer. Confirmed Parts, received inputs and cumulative usage
-commit in one transaction before the next model request. Projection append, capability validation,
-effective catalog budgets, output/context size checks and continuation filtering run on a candidate
-before this commit. A rejected commit leaves the previous execution State intact. Compaction follows
-the same order, validating the replacement projection before atomically confirming the Finished Summary
-and its baseline. Runtime is the only mutable owner of streamed Parts. Engine sends domain inserts,
-text fragments and phase endings, then hands off one immutable completed batch and requests confirmation
-by PartId. Store returns that same batch after its transaction; neither it nor Runtime rebuilds the entire
-message as a commit receipt. Engine installs its prevalidated context/capabilities only after acknowledgement.
-Runtime emits typed MessageUpdate operations, including UTF-16 append offsets, confirmation and removal.
-Confirmed tool effects survive cancellation; unconfirmed attempts are discarded. CLI reads durable Parts
-and prints each PartId once. Event arrival drives dispatch; one Runtime publisher batches at 50 ms.
-Execution, observation and transport channels have item and byte bounds; slow observers cannot block execution.
+The engine owns a non-Clone Committer and builds candidate context, capabilities and inputs before
+confirmation. First acceptance requires successful preparation and an acquired owned model permit.
+On the ordinary path that same permit covers the first reply stream. If inbox pressure triggers
+compaction first, Runner releases the held permit before the summary and reacquires one for the
+reply. There is no synthetic provider receipt. Failure
+before confirmation does not mark the initial input consumed, and reserved queued inputs remain queued;
+successful confirmation atomically moves canonical inbox
+Items, removes empty Pending Turns, writes bodies/provider data, consumed checkpoint and usage.
+Engine installs the candidate only after Store acknowledgement. Confirmed tool effects survive
+cancellation; unconfirmed attempts are discarded. Runtime alone owns live temporary output and
+publishes Item updates, including UTF-16 append offsets and confirmations. CLI drains confirmed
+Items and can use trusted full-fact export to recover missed observations; diagnostics stay on stderr.
+The publisher coalesces live updates, and flushes before commit, completion and read baselines.
 
-ModelContext is an execution-local projection of user inputs and ordered Items, with no persisted
-execution boundaries. Providers emit each tool call and result before the next Item; tool execution
-can still run in parallel. Private provider continuation data lives on its owning Part with route,
+Execution, observation and transport channels have item and byte bounds; slow observers cannot block execution.
+App's observation FIFO holds at most 128 items / 64 MiB. Explicit terminal closure takes precedence
+over undelivered events: discard queued payloads and release their permits before returning Closed
+once, including when recv was already waiting. Delivered events remain owned by their consumer until
+dropped. Cancelling a pending recv does not consume its next event. Normal observer release/sender
+shutdown with no terminal reason still permits draining queued facts before None; neither release,
+overload, reconnect nor subscription changes cancel or authorize execution. Confirmed facts remain in
+Store and a fresh subscription reads a new snapshot, not a command to Resume or re-arm a Goal.
+WebSocket connection teardown cancels and joins its RPC/observer/writer tasks, then releases the App
+observer. Losing a reply does not revoke an operation already accepted by Runtime, and closing a
+connection cannot cancel its parent Web scope. Cancelling the Web scope closes its child connections
+but is not App Stop/Shutdown. Tests use real TCP upgrades and wait for the actual serve future to
+finish while a model-gated accepted compaction remains active; reopening reads its eventual fact,
+not an instruction to replay it.
+
+ModelContext is an execution-local projection of user inputs and ordered ModelItems, with no persisted
+execution boundaries. ModelItem has no durable identity, queue ownership or lifecycle; it is not a
+persistent Turn content Item. Providers emit each tool call and result before the next ModelItem; tool execution
+can still run in parallel. Private provider continuation data lives on its owning Item with route,
 protocol, model identity and a hash of the effective tool definitions. Preparation retains only compatible
 continuations, including across execution recreation and restart. It never enters public DTOs. Summary prefix changes invalidate old
 continuations; switching models invalidates existing branch prefixes even after switching back.
@@ -344,49 +486,29 @@ counts; workspace Git panels read changes only when explicitly requested by the 
 
 ## Fork, regenerate, edit and copy
 
-Fork creates a new Branch in the same Session after an ancestor whole Message (or at the empty
-root). It stores no copied history. The original suffix, IDs, statistics and queued inputs remain
-on their original branch. New branch queues start empty. Selection and Fork pause dispatch; they
-cancel and join current execution before switching the cursor. Revision and target checks happen
-before cancellation. Other clients observing the session receive an authoritative path Snapshot.
+Fork creates a Branch in the same Session at an exact `EndOfTurn` or `ThroughItem` cursor, or at
+the empty root. It shares immutable facts rather than copying history. Original suffix and queue
+remain on the original Branch; the new queue is empty. Selection and Fork validate the revision and
+target, cancel and join active execution, then pause dispatch before switching.
 
-Regenerate forks before the assistant's triggering user Message and enqueues a fresh input in that
-new branch. Editing a claimed human input forks before that input. Editing a consumed human input
-forks after its execution's parent and materializes exactly the confirmed Parts through that
-input's receipt; the receipt keeps only input IDs before the edited input and is omitted when none
-remain, and an empty prefix materializes no assistant Message. The prefix has fresh Message/Part
-IDs, no provider continuation state, zero usage and terminal result Preserved; its started_at and
-finished_at are equal, so no execution duration is invented. In-message summary cursors are
-remapped. Earlier received inputs retain their canonical identities and original Delivery owners;
-the new receipt identities on the selected path determine their visible placement. Editing returns
-the selected input's exact Input, including images, as a local draft, without enqueueing it.
-Original executions, suffixes and queued inputs remain on the old branch with their actual timing
-and usage. No schema change or migration rewrites existing Delivery or execution records.
-Withdrawing pending user input does not require a fork. Fork, edit and selection do not roll back
-file effects, commands or messages already delivered to other Agents.
+Regenerate forks before the original user trigger and enqueues a new input; later received inputs
+are not replayed. Editing an accepted input returns its exact draft and uses a ThroughItem boundary
+immediately before it to retain only the confirmed prefix. It does not synthesize a preserved
+execution, duplicate input, rewrite old usage, or enqueue the draft. Original execution, suffix and
+queue remain intact. Summary coverage and provider projection follow the exact selected boundary.
+External effects are never rolled back by history navigation.
 
-Copy creates an independent root Session and copies all persisted branches/messages/parts, including
-queued, consumed, withdrawn and summarized data. It requires an idle source, starts unarchived and
-disabled, and does not clone live Agent children. Internal Message/Part/Branch references, summary
-coverage and structured received-input references are remapped; arbitrary tool JSON/prose strings
-are not. External references remain historical provenance and do not authorize tools. The complete
-copy is one transaction. Store accepts each complete Message in parent-depth order, writes its
-content while the database row is writable, then restores Delivery or seals Execution. These
-storage phases do not change the supplied Message or require temporary domain copies.
-An origin SessionId makes destination identity retries idempotent after
-the source changes. Fork/regenerate/edit similarly retain their immutable request fingerprint on
-the destination Branch; replay never reselects or enqueues again.
+Copy is one transaction creating an independent root with remapped Branch/Turn/Item identities,
+internal references, summary cursors and image facts. It preserves historical token usage and
+calibration, but does not copy Goal facts, Goal grants, Bot execution eligibility, live children,
+control authority or waits; it starts disabled. External references remain provenance only.
+Copies do not rewrite arbitrary tool JSON or prose. Replays of Copy/Fork/Edit/Regenerate use stored
+request fingerprints, not current defaults; they neither reselect nor schedule again.
 
-Session usage counts each actual assistant execution once across all branches. Shared prefixes do
-not duplicate usage. Branch history and context follow the selected parent path. There is no part
-fork, token-offset fork or partial-message usage reconstruction.
-
-`host_operations` in schema 23 durably binds trusted App caller OperationIds to complete requests and
-receipts until the owner Session is deleted. Tool and host invocations authenticate separately, then
-share typed domain operations; host provenance references real inputs without fabricating ToolContext
-or tool Parts. Replays return accepted facts before resolving current defaults or Branches, do not
-recreate deleted targets and do not authorize scheduling. Host waits remain bounded process-local
-registrations outside the active-execution concurrency discount. See
+Session usage counts each actual execution once across shared prefixes. `host_operations` binds
+trusted owner-scoped OperationIds to complete requests and receipts. Tool and host authentication
+are separate; both use the same domain transactions. Replays return accepted facts without creating
+new work, and interruption targets the originally accepted Turn. See
 [programmatic collaboration](docs/programmatic-collaboration.md).
 
 ## Model defaults and resolved execution choices
@@ -451,95 +573,52 @@ A bound panel can observe another session without changing its owner. Shared sco
 reconnect and obsolete callback rejection belong to the subscription manager. New view/panel state
 has no persistence layer; existing command identities and draft storage retain their contracts.
 
-Projects/project/session scopes share one bounded observation FIFO. Session snapshots contain the latest
-history page, FIFO queue head, an active public baseline, branch cursors, related Agent summaries and bounded
-communication previews. Public MessageView preserves complete loaded text and bounded tool previews; it excludes provider
-state, tool arguments, tool result content and image bytes. Pages select at most 20 headers before one batch of public Parts;
-8 MiB per-message and 12 MiB per-page budgets shorten contiguous pages or return an identified error.
+Projects/project/session scopes share one bounded observation FIFO. Public reads progress from
+Turn overview to bounded Item pages and explicit Item detail (at most 8 MiB); previews of sources,
+references and text are bounded. Public overviews exclude provider continuation, raw tool arguments,
+results and image bytes. Authorized detail and image reads are scoped to the owning Session and Item;
+they cannot schedule, consume queues or mutate context. Trusted App export is not public RPC.
 
-The browser requests five history messages initially, then fills a short viewport with serial five-message
-pages after content mounts. Near-top prefetch keeps the visible anchor stable; filling stops once the
-viewport is full. Client page sizes remain within the host's 20-message and byte limits.
+Read acceptance and its baseline share the observation stream with later updates. Runtime flushes
+pending updates, captures a page and registers its range at one serial boundary. Cancellation yields
+an error without a range; releasing a range does not release overlapping leases. Item-detail leases
+receive UTF-16 append offsets and confirmation/replacement; a gap, revocation or reconnect requires
+a fresh baseline rather than applying a guessed patch. Shared clients keep canonical Item identities,
+while each pane owns reading position and disclosure. Unknown submission retries use the original
+ItemId and immutable input/mode; observation, not a possibly stale response, installs facts.
 
-History/queue/communication/detail RPCs acknowledge acceptance; their baselines arrive only through the
-same observation stream as subsequent updates. Runtime flushes pending updates, captures a page and registers
-its explicit range at one serial boundary. Cancelling a queued read yields one error and no range. Range
-release is idempotent and does not release overlapping or independently active baselines. Branch changes
-send bounded replacement snapshots. Page positions follow ancestry, including inherited Fork prefixes.
-
-SessionView carries a 160-character StepPreview, never a full Part. Cards render plain text; full Markdown,
-arguments and explicit result disclosures belong to the conversation. Overview publication follows step,
-phase, confirmation and lifecycle changes, not text/usage tokens. No overview timer or per-card history scope
-exists. Tool summaries are derived by one App rule, including navigation destinations; Web only translates.
-
-Clients share message/page facts, observation ownership and a bounded tool-result cache. Panes independently
-own visibility, scroll, focus, selections and disclosure state. Confirmed Part identities and unchanged input
-objects remain stable. Offscreen pages can be evicted with range release while mounted/selected content and
-active messages remain protected. Reconnect validates service identity and fresh baselines; anchor pages
-restore reading and explicit gap reads reconnect retained segments. Unknown-submit verification retries
-the idempotent `session/send` with its saved branch, message ID, input and original mode; it never infers
-the submitted mode from later promotion. Only observation updates install message facts, so a potentially
-older command response cannot replace the live projection.
-
-Tool results are requested only for expanded near-visible disclosures, shared across panes, and promoted
-on Part confirmation without rereading. Retractions invalidate late responses. Attachments and file patches
-use session/message/part-or-position ownership, never arbitrary resource paths. These read paths cannot
-activate execution, select branches, consume queues or alter model context. No replay log, ACK window,
-generic JSON patch or second mutable execution mirror is introduced.
+The outer Turn summary counts confirmed tool calls and deduplicates successful edits/writes across
+its branch-visible range, independently of directory reads. Active statistics advance on confirmation
+using the execution's working-directory root; temporary tool items do not contribute. History
+aggregates the returned Turns' tool metadata, not their detail payloads. Paths are normalized
+lexically, not deduplicated by inode. A branch prefix reports `Loaded` coverage and is not an
+untruncated total. Process-group and Debug statistics retain their own ranges.
 
 Archive affects navigation only. Permanent deletion cancels/joins the selected Agent scope and
-atomically deletes its sessions, branches and messages. Other sessions keep independent copies
+atomically deletes its sessions, branches, Turns and Items. Other sessions keep independent copies
 and delivered messages, whose provenance may refer to deleted records. Shutdown cancels/joins,
 drains necessary commits, closes resources and Store, then releases the directory lock.
 
 Agent display status is a coarse hint derived by the shared Web agent-status module from Session
 facts. Sidebar, Agent summaries and board filters use the same idle/running/waiting judgment.
-The latest Part supplies a useful hint; parallel tools do not require an exact aggregate state.
+The latest Item supplies a useful hint; parallel tools do not require an exact aggregate state.
 
-### 会话概览读取
+### Session preview and detail boundaries
 
-`SessionView.current_step` 使用 App 层的 `StepPreview`，从活动 Part 或所选分支头派生，不新增持久事实。
-各字符串最多 160 个 Unicode 字符，工具仅公开名称、阶段及既有 Agent 请求等待提示。
-Store 在 SQL 中选择有界字段，不读取 Provider 列或恢复图片；结果正文与公开 payload 已物理分列，
-预览 JSON 提取不再解析工具结果。
-Web DTO 机械转换预览；卡片使用纯文本，完整 Markdown、工具参数与输出在会话面板展示。
-
-### 消息正文与过程范围
-
-公开 MessageView 由消息概览和 outside Parts 组成；完整执行事实只在模型/持久化边界还原。
-存储先选择消息及过程位置和字节预算，再按选中身份读取公开 payload；不以全量公开 Parts 再切片。
-ProcessCursor 绑定会话、消息和确认边界；ProcessRange 表示已加载区间，沿用现有观察注册和 FIFO。
-Runtime 对观察者按概览与过程范围投影增量，释放后清理身份跟踪，Confirm 不重读正文。
-前端共用 Projection 中唯一 Part 事实；每个面板的 reader 声明过程需求，关闭后卸载重组件和嵌套详情。
-已确认过程页复用字节缓存，临时内容在失去需求或断线后失效；阅读锚点、跟随与折叠状态属于面板。
-
-### 工具预览与详情边界
-
-Tool::preview 提供有界的 ToolPreview；Tool::finish_preview 只在成功后补充执行事实。
-内置工具在各自模块定义资源和摘要，MCP 使用通用有界摘要；instructions 包装器转发两个钩子。
-Edit 的实际增删行数在文件工作线程生成，不在 Runtime 或浏览器重算。
-前端只按 file/edit/url/session 能力渲染与跳转，不维护内置工具名分支。
-
-message_parts.payload 只含预览，input_payload 和 result_payload 分别保存完整输入和输出；
-内部读取还原完整 Part。公开 SQLite 投影不选择这两列、Provider 或图片 BLOB，读取预算按预览计量。
-活动参数仅在 Engine/Runtime 私有状态中组装，生成参数的片段不作为公开 Append 发布。
-session/toolInput 与 session/toolResult 分别校验 SessionId/MessageId/PartId，正文可见且展开才读取。
-两类读取共享四并发和 32 MiB 缓存，按 Part 身份确认、撤回与重连；已加载内容在本次展开期间
-保持节点和高度，收起释放需求。Read 合并保持调用顺序，按各行可见性激活，避免一次展开读取整组。
+`SessionView.current_step` is a bounded App `StepPreview`, derived from the active Item or selected
+branch head, not another durable fact. Tool previews expose bounded name, phase and resource; full
+arguments/results require an authorized Item detail lease. Public metadata never contains provider
+continuations or image bytes. Attached images are fetched separately by SessionId, ItemId and
+content index. See [COLLABORATION.md](COLLABORATION.md) for input and report semantics.
 
 ## Unified execution input
 
-InputMode controls scheduling; InputOrigin records trusted provenance. Neither is inferred from text.
-The Runtime grants bounded inbox batches to an Open execution and owns its unconfirmed reservations.
-The engine builds and validates a candidate State, commits an independent Received Part with local
-input identities, then installs the candidate. SQLite atomically confirms Parts, consumption and usage.
-ToolOutput carries only the tool's own output. Normal completion closes receiving through the same
-serialized Runtime; Inject input never authorizes idle dispatch. See [COLLABORATION.md](COLLABORATION.md).
-
-A Summary can cover a complete historical execution or a confirmed Part prefix of the current one.
-The latter records both MessageId and PartId; restoration replaces the covered prefix with summary
-and a continuation input, restores the effective Context baseline, and replays the uncovered tail.
-Copy remaps both cursor identities. Unconfirmed received inputs are never included in a summary.
+InputMode controls scheduling; typed MessageSource records trusted provenance. Runtime reserves
+bounded inbox batches for an Open execution. Engine prepares and validates the candidate, and Store
+atomically confirms canonical Item movement, `consumed_through`, output and usage before the next
+model stream. ToolOutput contains only its own output. Closing does not receive late input, and Inject
+never grants idle dispatch. A Summary covers an exact Turn/Item cursor; unconfirmed inputs cannot
+enter that prefix.
 
 ## Project terminals
 

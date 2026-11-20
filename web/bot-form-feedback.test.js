@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
-import { makeSession, mockConversation, waitForApp } from './test-helpers.js';
+import { botRestView, makeSession, mockRpc, waitForApp } from './test-helpers.js';
 
 // Every HTTP request is intercepted. Saves exercise real handlers but can never reach a backend.
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5301';
@@ -9,25 +9,29 @@ const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
 });
-const profile = {
-  name: 'bot',
-  description: 'Feedback fixture',
-  instructions: 'Only use the intercepted feedback fixture.',
-  tools: [],
-  skills: [],
-  mcp_servers: [],
-};
 const session = makeSession('feedback-bot', 'render-project', {
   title: 'Feedback Bot',
   bot_enabled: true,
+  workspace_id: 'render-project',
   revision: '1',
   profile: 'bot',
   model: 'fixture/coding',
 });
 const bot = {
-  session: { ...session, config: { profile, model: 'fixture/coding' } },
-  enabled: true,
-  model_override: 'fixture/coding',
+  session,
+  configuration: {
+    name: 'Feedback Bot',
+    model: 'fixture/coding',
+    profile: { description: '', instructions: '', tools: [], skills: [], mcp_servers: [] },
+    allowed_projects: [],
+    enabled: true,
+  },
+  workspace: {
+    id: 'render-project',
+    name: 'Render fixture',
+    directory: '/fixture/render',
+    archived: false,
+  },
 };
 const errors = [];
 
@@ -76,10 +80,10 @@ async function restoreViewport(page) {
   await page.waitForFunction(() => !document.documentElement.hasAttribute('data-keyboard'));
 }
 
-async function assertFeedback(page, dialog, name, touch, viewport, writes) {
-  const label = name === 'Bot' ? 'Bot 名称' : '频道名称';
+async function assertFeedback(page, dialog, touch, viewport, writes) {
+  const label = 'Bot 名称';
   const input = dialog.getByRole('textbox', { name: label, exact: true });
-  const save = dialog.getByRole('button', { name: `保存${name === 'Bot' ? ' Bot' : name}`, exact: true });
+  const save = dialog.getByRole('button', { name: '保存 Bot', exact: true });
   const fieldNode = await input.elementHandle();
   const saveNode = await save.elementHandle();
   const before = writes.length;
@@ -119,10 +123,6 @@ async function assertFeedback(page, dialog, name, touch, viewport, writes) {
     node.scrollTop = 0;
   });
   // A rejected HTTP save also reports its result without moving focus or replacing the draft.
-  if (name === '频道') {
-    await dialog.getByRole('textbox', { name: '会话标识', exact: true }).fill('feedback-room');
-    await dialog.getByRole('textbox', { name: '允许的发送者', exact: true }).fill('fixture-user');
-  }
   await input.fill('Retained feedback draft');
   const response = page.waitForResponse((response) => response.request().method() === 'PUT');
   if (touch) await save.tap();
@@ -151,15 +151,49 @@ try {
       const page = await context.newPage();
       page.on('pageerror', (error) => errors.push(error.message));
       const writes = [];
-      const fixture = await mockConversation(page, 'Bot form feedback');
+      let subscription = 0;
+      await mockRpc(page, (call) => {
+        switch (call.method) {
+          case 'initialize':
+            return { protocol_version: 15, instance_id: 'bot-feedback-fixture' };
+          case 'model/list':
+            return { current: session.model, choices: [] };
+          case 'terminal/list':
+            return [];
+          case 'subscription/unsubscribe':
+            return null;
+          case 'subscription/subscribe': {
+            const scope = call.params.scope;
+            return {
+              subscription_id: String(++subscription),
+              snapshot: {
+                scope,
+                projects: [],
+                sessions: scope.kind === 'projects' ? [] : [session],
+                turns: [],
+                items: [],
+                history: null,
+                queue_range_id: null,
+                queue_next: null,
+                communications: { entries: [], before: null },
+                branches:
+                  scope.kind === 'session'
+                    ? [{ id: `${session.id}-branch`, session_id: session.id, fork: null, head: null }]
+                    : [],
+              },
+            };
+          }
+          default:
+            throw new Error(`Unexpected feedback RPC: ${call.method}`);
+        }
+      });
       await page.route('**/api/**', async (route) => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
         if (request.method() !== 'GET') {
-          writes.push({ path, method: request.method(), data: request.postDataJSON() });
-          assert.ok(
-            path === '/api/bots' || path === '/api/bots/feedback-bot' || path.startsWith('/api/channels/'),
-          );
+          const data = request.postDataJSON();
+          writes.push({ path, method: request.method(), data });
+          assert.ok(path === '/api/bots' || path === '/api/bots/feedback-bot');
           return route.fulfill({
             status: request.method() === 'POST' ? 500 : 422,
             json: { error: 'Fixture save rejected' },
@@ -167,42 +201,34 @@ try {
         }
         const json =
           path === '/api/bots'
-            ? { bots: [bot], profiles: [profile] }
-            : path === '/api/channels'
-              ? []
-              : path === '/api/bots/resources'
-                ? { tools: [], skills: [], mcp_servers: [] }
-                : path.includes('/deliveries')
-                  ? { items: [], next: null }
-                  : {};
+            ? { bots: [botRestView(bot)] }
+            : path.endsWith('/accounts')
+              ? { accounts: [] }
+              : path === '/api/channels'
+                ? []
+                : {};
         return route.fulfill({ json });
       });
-      await page.goto(base);
+      await page.goto(`${base}/bots`);
       await waitForApp(page);
-      for (const socket of fixture.sockets)
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'event',
-            params: { subscription_id: '2', event: { kind: 'session', view: session } },
-          }),
-        );
       if (viewport.width <= 700) await page.locator('#toggle-projects').click();
-      await page.getByRole('link', { name: 'Bots', exact: true }).click();
-      for (const kind of ['Bot', '频道']) {
-        await page.getByRole('button', { name: kind === 'Bot' ? '编辑 Bot 配置' : /添加频道/ }).click();
-        const dialog = page.locator(kind === 'Bot' ? '#bot-dialog' : '#channel-dialog');
-        await dialog.waitFor();
-        await dialog.evaluate((node) =>
-          Promise.all(node.getAnimations().map((animation) => animation.finished)),
-        );
-        await assertFeedback(page, dialog, kind, touch, viewport, writes);
-        await page.screenshot({
-          path: `../tmp/ui-review/form-feedback-${kind === 'Bot' ? 'bot' : 'channel'}-${viewport.width}-${theme}.png`,
-        });
-        await dialog.getByRole('button', { name: '取消', exact: true }).click();
-        await dialog.waitFor({ state: 'hidden' });
-      }
+      await page.locator(`[data-bot="${session.id}"]`).click();
+      if (viewport.width <= 1050) await page.locator('#toggle-agents').click();
+      await page.getByRole('tab', { name: '信息', exact: true }).click();
+      const detail = page.getByRole('region', { name: 'Bot 详情', exact: true });
+      await detail.getByRole('button', { name: '编辑 Bot 配置' }).click();
+      const dialog = page.locator('#bot-dialog');
+      await dialog.waitFor();
+      await dialog.evaluate((node) =>
+        Promise.all(node.getAnimations().map((animation) => animation.finished)),
+      );
+      await assertFeedback(page, dialog, touch, viewport, writes);
+      await page.screenshot({ path: `../tmp/ui-review/form-feedback-bot-${viewport.width}-${theme}.png` });
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.goto(`${base}/bots`);
+      await waitForApp(page);
+      if (viewport.width <= 700) await page.locator('#toggle-projects').click();
       // An unconfirmed creation must keep its recovery explanation visible alongside Retry.
       await page.getByRole('button', { name: '新建 Bot', exact: true }).click();
       const creation = page.locator('#bot-dialog');
@@ -216,9 +242,7 @@ try {
     }
   }
   assert.deepEqual(errors, []);
-  console.log(
-    'Bot/channel form feedback: first keyboard tap, native submission count, visible validation/HTTP errors, retained drafts and creation recovery pass in both themes and four layouts',
-  );
+  console.log('Bot configuration form feedback passed');
 } finally {
   await browser.close();
 }

@@ -1,3 +1,7 @@
+mod bot_accounts;
+mod goals;
+mod model_discovery;
+
 use super::*;
 use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, StopReason};
 use axum::{
@@ -700,7 +704,7 @@ async fn model_default_rpcs_require_method_specific_parameters_and_preserve_erro
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -815,7 +819,7 @@ async fn project_order_and_model_preferences_persist_without_broadcasting() {
             socket,
             "init",
             "initialize",
-            object!({"protocol_version":12}),
+            object!({"protocol_version":15}),
         )
         .await;
         assert!(response(socket, "init").await.get("error").is_none());
@@ -933,12 +937,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":12}),
+        object!({ "protocol_version":15}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        12
+        15
     );
     send_rpc(
         &mut socket,
@@ -952,8 +956,8 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     assert!(reply["result"].get("snapshot").is_none());
     let snapshot = subscription_snapshot(&mut socket, &subscription).await;
     assert_eq!(snapshot["sessions"][0]["revision"], "0");
-    let input = ash_core::MessageId::new();
-    let params = object!({ "mode":"followup", "branch_id":app.session(id).await.unwrap().session.selected_branch_id,"message_id":input,"input":{ "content":[{ "kind":"text","text":"hello"} ]} });
+    let input = ash_core::ItemId::new();
+    let params = object!({ "mode":"followup", "branch_id":app.session(id).await.unwrap().session.selected_branch_id,"input_item_id":input,"input":{ "content":[{ "kind":"text","text":"hello"} ]} });
     send_rpc(&mut socket, "send", "session/send", params.clone()).await;
     let sent = response(&mut socket, "send").await;
     assert_eq!(sent["result"], Value::Null);
@@ -970,7 +974,7 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
     .await;
     let reply = response(&mut socket, "sub2").await;
     let snapshot = subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
-    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(snapshot["turns"].as_array().unwrap().len(), 1);
     assert_ne!(reply["result"]["subscription_id"], subscription);
     socket.close(None).await.unwrap();
     server.abort();
@@ -996,12 +1000,12 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     response(&mut socket, "init").await;
-    let input = ash_core::MessageId::new();
-    let mut params = object!({"branch_id":branch,"message_id":input,"input":{"content":[{"kind":"text","text":"background"}]}});
+    let input = ash_core::ItemId::new();
+    let mut params = object!({"branch_id":branch,"input_item_id":input,"input":{"content":[{"kind":"text","text":"background"}]}});
     send_rpc(&mut socket, "missing", "session/send", params.clone()).await;
     assert_eq!(
         response(&mut socket, "missing").await["error"]["code"],
@@ -1010,12 +1014,7 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
     params["mode"] = object!("inject");
     send_rpc(&mut socket, "inject", "session/send", params.clone()).await;
     assert_eq!(response(&mut socket, "inject").await["result"], Value::Null);
-    assert!(app
-        .session(session)
-        .await
-        .unwrap()
-        .active_message_id
-        .is_none());
+    assert!(app.session(session).await.unwrap().active_turn_id.is_none());
     params["mode"] = object!("followup");
     send_rpc(&mut socket, "conflict", "session/send", params).await;
     assert_eq!(
@@ -1024,40 +1023,44 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
     );
     send_rpc(
         &mut socket,
-        "read",
-        "session/inputs",
-        object!({"session_id":session,"input_ids":[input]}),
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"session","session_id":session}}),
     )
     .await;
-    let messages = response(&mut socket, "read").await["result"].clone();
-    assert_eq!(messages[0]["id"], input.to_string());
-    assert_eq!(messages[0]["mode"], "inject");
-    assert_eq!(messages[0]["parts"][0]["body"]["text"], "background");
+    let subscription = response(&mut socket, "sub").await["result"]["subscription_id"].clone();
+    let snapshot = subscription_snapshot(&mut socket, &subscription).await;
+    let queued = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == input.to_string())
+        .unwrap();
+    assert_eq!(queued["body"]["submission"]["original_mode"], "inject");
+    assert_eq!(queued["body"]["content"][0]["text"], "background");
     let other = ash_core::SessionId::new();
     app.create_session(other, project, None, None)
         .await
         .unwrap();
+    send_rpc(&mut socket,"foreign","session/itemDetail",object!({"subscription_id":subscription,"request_id":"foreign","session_id":other,"item_id":input})).await;
+    let page = loop {
+        let packet = next_json(&mut socket).await;
+        if packet["method"] == "page" && packet["params"]["request_id"] == "foreign" {
+            break packet["params"]["page"].clone();
+        }
+    };
+    assert_eq!(page["kind"], "error");
+    assert_eq!(page["error"]["kind"], "Forbidden");
     send_rpc(
         &mut socket,
-        "foreign",
+        "retired",
         "session/inputs",
-        object!({"session_id":other,"input_ids":[input]}),
+        object!({"session_id":session,"input_ids":[input]}),
     )
     .await;
     assert_eq!(
-        response(&mut socket, "foreign").await["error"]["data"]["kind"],
-        "Forbidden"
-    );
-    send_rpc(
-        &mut socket,
-        "oversized",
-        "session/inputs",
-        object!({"session_id":session,"input_ids":vec![input;33]}),
-    )
-    .await;
-    assert_eq!(
-        response(&mut socket, "oversized").await["error"]["data"]["kind"],
-        "Conflict"
+        response(&mut socket, "retired").await["error"]["code"],
+        -32601
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1077,7 +1080,7 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     assert!(response(&mut socket, "init").await["error"].is_null());
@@ -1144,7 +1147,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         .session
         .selected_branch_id;
     for _ in 0..6 {
-        app.followup(branch, ash_core::MessageId::new(), "hello".into(), None)
+        app.followup(branch, ash_core::ItemId::new(), "hello".into(), None)
             .await
             .unwrap();
         app.drain(session).await.unwrap();
@@ -1154,7 +1157,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1184,10 +1187,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
     .await;
     let subscription = response(&mut socket, "sub").await["result"]["subscription_id"].clone();
     let snapshot = subscription_snapshot(&mut socket, &subscription).await;
-    assert_eq!(
-        snapshot["history"]["message_ids"].as_array().unwrap().len(),
-        5
-    );
+    assert_eq!(snapshot["history"]["turn_ids"].as_array().unwrap().len(), 5);
     for limit in [0, 21] {
         send_rpc(
             &mut socket,
@@ -1210,7 +1210,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         "session/history",
         object!({
             "subscription_id":subscription, "request_id":"older", "branch_id":branch,
-            "position":{"kind":"before","message_id":snapshot["history"]["before"]}, "limit":2
+            "position":{"kind":"before","turn_id":snapshot["history"]["before"]}, "limit":2
         }),
     )
     .await;
@@ -1227,23 +1227,20 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         }
     }
     let page = page.unwrap();
-    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["page"]["turns"].as_array().unwrap().len(), 1);
     assert_eq!(
-        snapshot["messages"][0]["parent_id"],
-        page["messages"][1]["id"]
+        snapshot["turns"][0]["state"]["parent"]["turn_id"],
+        page["page"]["turns"][0]["id"]
     );
 
-    let head = serde_json::from_value(snapshot["history"]["path_head"].clone()).unwrap();
+    let head = serde_json::from_value(snapshot["history"]["visible_cursor"].clone()).unwrap();
     let revision = app.session(session).await.unwrap().session.revision;
     app.fork(session, ash_core::BranchId::new(), Some(head), revision)
         .await
         .unwrap();
     let replacement = subscription_snapshot(&mut socket, &subscription).await;
     assert_eq!(
-        replacement["history"]["message_ids"]
-            .as_array()
-            .unwrap()
-            .len(),
+        replacement["history"]["turn_ids"].as_array().unwrap().len(),
         5
     );
     assert_ne!(
@@ -1269,7 +1266,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":12}),
+        object!({ "protocol_version":15}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1469,12 +1466,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 12}),
+        object!({"protocol_version": 15}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        12
+        15
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1511,7 +1508,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         .unwrap();
     app.followup(
         app.session(id).await.unwrap().session.selected_branch_id,
-        ash_core::MessageId::new(),
+        ash_core::ItemId::new(),
         "input".into(),
         None,
     )
@@ -1524,10 +1521,19 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":12}),
+        object!({ "protocol_version":15}),
     )
     .await;
     response(&mut socket, "init").await;
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"session","session_id":id}}),
+    )
+    .await;
+    let subscription = response(&mut socket, "sub").await["result"]["subscription_id"].clone();
+    subscription_snapshot(&mut socket, &subscription).await;
     send_rpc(
         &mut socket,
         "compact",
@@ -1538,15 +1544,24 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     tokio::time::timeout(Duration::from_secs(5), model.started.notified())
         .await
         .unwrap();
-    let live = app.read_session(id).await.unwrap();
-    let live_part = live.messages.last().unwrap().parts.last().unwrap();
-    assert!(matches!(
-        live_part.body,
-        ash_app::PartContent::Summary {
-            progress: ash_core::SummaryProgress::Running { .. },
-            ..
+    let execution = app.session(id).await.unwrap().active_turn_id.unwrap();
+    send_rpc(&mut socket,"items","session/items",object!({"subscription_id":subscription,"request_id":"summary-live","session_id":id,"turn_id":execution,"position":{"kind":"latest"}})).await;
+    let page = loop {
+        let packet = next_json(&mut socket).await;
+        if packet["method"] == "page" && packet["params"]["request_id"] == "summary-live" {
+            break packet["params"]["page"].clone();
         }
-    ));
+    };
+    let live_part = page["page"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["body"]["kind"] == "summary" && item["body"]["phase"] == "running")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<ash_core::ItemId>()
+        .unwrap();
     send_rpc(
         &mut socket,
         "stop",
@@ -1557,22 +1572,26 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     let mut responses = std::collections::HashMap::new();
     while responses.len() < 2 {
         let value = next_json(&mut socket).await;
-        responses.insert(value["id"].as_str().unwrap().to_owned(), value);
+        if let Some(id @ ("stop" | "compact")) = value["id"].as_str() {
+            responses.insert(id.to_owned(), value);
+        }
     }
     assert_eq!(responses["stop"]["result"], Value::Null);
     assert!(responses["compact"].get("error").is_some());
     assert_eq!(
         app.session(id).await.unwrap().last_result,
-        Some(ash_core::MessageResult::Cancelled)
+        Some(ash_core::TurnResult::Cancelled)
     );
-    let finished = app.read_session(id).await.unwrap();
-    let part = finished.messages.last().unwrap().parts.last().unwrap();
-    assert_eq!(part.id, live_part.id);
+    let history = app.export_history(id).await.unwrap();
+    let part = history
+        .iter()
+        .flat_map(|(_, items)| items)
+        .find(|item| item.id == live_part)
+        .unwrap();
     assert!(matches!(
         part.body,
-        ash_app::PartContent::Summary {
-            progress: ash_core::SummaryProgress::Cancelled { .. },
-            ..
+        ash_core::ItemBody::Summary {
+            progress: ash_core::ItemSummary::Cancelled { .. }
         }
     ));
     socket.close(None).await.unwrap();
@@ -1596,14 +1615,15 @@ impl ModelClient for BarrierTerminalModel {
         }
         let release = self.release.clone();
         Ok(Box::pin(
-            futures::stream::once(async move {
-                release.notified().await;
-                // JSON escaping makes the public message exceed its 8 MiB budget.
-                Ok(ModelEvent::Text("\"".repeat(5 * 1024 * 1024)))
-            })
-            .chain(futures::stream::iter([Ok(ModelEvent::Stop(
-                StopReason::EndTurn,
-            ))])),
+            futures::stream::iter([Ok(ModelEvent::Text("start".into()))])
+                .chain(futures::stream::once(async move {
+                    release.notified().await;
+                    // JSON escaping makes the public message exceed its 8 MiB budget.
+                    Ok(ModelEvent::Text("\"".repeat(5 * 1024 * 1024)))
+                }))
+                .chain(futures::stream::iter([Ok(ModelEvent::Stop(
+                    StopReason::EndTurn,
+                ))])),
         ))
     }
 }
@@ -1632,7 +1652,7 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
             .unwrap()
             .session
             .selected_branch_id,
-        ash_core::MessageId::new(),
+        ash_core::ItemId::new(),
         "compact this".into(),
         None,
     )
@@ -1645,7 +1665,7 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1658,18 +1678,36 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
     .await;
     let reply = response(&mut socket, "affected").await;
     subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
+    let subscription = reply["result"]["subscription_id"].clone();
     app.followup(
         app.session(affected)
             .await
             .unwrap()
             .session
             .selected_branch_id,
-        ash_core::MessageId::new(),
+        ash_core::ItemId::new(),
         "oversized answer".into(),
         None,
     )
     .await
     .unwrap();
+    let execution = app.session(affected).await.unwrap().active_turn_id.unwrap();
+    let item_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            send_rpc(&mut socket,"probe","session/items",object!({"subscription_id":subscription,"request_id":"probe","session_id":affected,"turn_id":execution,"position":{"kind":"latest"}})).await;
+            let page=loop { let packet=next_json(&mut socket).await; if packet["method"]=="page" && packet["params"]["request_id"]=="probe" { break packet["params"]["page"].clone(); } };
+            if let Some(item) = page["page"]["items"].as_array().unwrap().iter().find(|item| item["body"]["kind"] == "message" && item["body"]["source"]["kind"] == "assistant") { break item["id"].clone(); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    send_rpc(&mut socket,"detail","session/itemDetail",object!({"subscription_id":subscription,"request_id":"watch-detail","session_id":affected,"item_id":item_id})).await;
+    loop {
+        let packet = next_json(&mut socket).await;
+        if packet["method"] == "page" && packet["params"]["request_id"] == "watch-detail" {
+            assert_eq!(packet["params"]["page"]["kind"], "item_detail");
+            break;
+        }
+    }
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
             object!([
@@ -1686,12 +1724,11 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
     tokio::time::timeout(Duration::from_secs(5), model.compact.started.notified())
         .await
         .unwrap();
-    let execution = app
-        .session(affected)
-        .await
-        .unwrap()
-        .active_message_id
-        .unwrap();
+    let execution = app.session(affected).await.unwrap().active_turn_id.unwrap();
+    assert!(matches!(
+        app.turn(execution).await.unwrap().state,
+        ash_core::TurnState::Running { .. }
+    ));
     model.release.notify_one();
     let terminal = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1705,14 +1742,21 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
     // Clean up the intentionally pending compact even when the terminal regresses.
     app.stop(compacting).await.unwrap();
     let terminal = terminal.expect("terminal notification was blocked by the batch response");
-    assert_eq!(terminal["params"]["kind"], "MessageTooLarge");
-    assert_eq!(terminal["params"]["message_id"], execution.to_string());
+    assert_eq!(terminal["params"]["kind"], "ItemTooLarge");
+    let item_id: ash_core::ItemId = terminal["params"]["item_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        item_id,
+        "00000000-0000-0000-0000-000000000000"
+            .parse::<ash_core::ItemId>()
+            .unwrap()
+    );
     assert_eq!(
         terminal["params"]["message"],
-        ash_core::AppError::MessageTooLarge {
-            message_id: execution
-        }
-        .to_string()
+        ash_core::AppError::ItemTooLarge { item_id }.to_string()
     );
     let close = tokio::time::timeout(Duration::from_secs(5), socket.next())
         .await
@@ -1763,7 +1807,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         .unwrap();
     app.followup(
         app.session(id).await.unwrap().session.selected_branch_id,
-        ash_core::MessageId::new(),
+        ash_core::ItemId::new(),
         "write".into(),
         None,
     )
@@ -1775,7 +1819,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1788,95 +1832,82 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
     .await;
     let reply = response(&mut socket, "sub").await;
     let snapshot = subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
-    let output = snapshot["messages"]
-        .as_array()
-        .unwrap()
+    assert!(!snapshot.to_string().contains("context_baseline"));
+    let history = app.export_history(id).await.unwrap();
+    let (turn, items) = history.last().unwrap();
+    assert!(items.iter().any(|item| matches!(&item.body,
+        ash_core::ItemBody::ContextBaseline { values, .. } if values.iter().any(|value| matches!(&value.update,
+            ash_core::ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Local instructions"))))));
+    let tool = items
         .iter()
-        .find(|message| message["role"] == "assistant")
+        .find(|item| matches!(&item.body, ash_core::ItemBody::Tool { .. }))
         .unwrap();
-    assert!(output["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(
-            |part| part["body"]["kind"] != "context" && part["body"]["kind"] != "context_baseline"
-        ));
-    let stored = app
-        .message(output["id"].as_str().unwrap().parse().unwrap())
-        .await
-        .unwrap();
-    assert!(stored.parts.iter().any(|part| matches!(&part.body,
-        ash_core::PartBody::ContextBaseline { values, .. } if values.iter().any(|value| matches!(&value.update,
-            ash_core::ContextUpdate::Instructions { files } if files.iter().any(|file| file.body == "Local instructions")
-        ))
-    )));
-    assert_eq!(output["overview"]["tool_count"], 1);
     send_rpc(
         &mut socket,
-        "process",
-        "session/process",
+        "items",
+        "session/items",
         object!({
-            "subscription_id": reply["result"]["subscription_id"], "request_id":"process-page",
-            "session_id":id, "message_id":output["id"], "position":{"kind":"latest"}
+            "subscription_id":reply["result"]["subscription_id"],"request_id":"items-page",
+            "session_id":id,"turn_id":turn.id,"position":{"kind":"latest"}
         }),
     )
     .await;
     let page = loop {
         let packet = next_json(&mut socket).await;
-        if packet["method"] == "page" && packet["params"]["request_id"] == "process-page" {
+        if packet["method"] == "page" && packet["params"]["request_id"] == "items-page" {
             break packet["params"]["page"].clone();
         }
     };
-    assert_eq!(page["kind"], "process");
-    assert!(page["parts"]
+    assert_eq!(page["kind"], "items");
+    assert!(!page.to_string().contains("context_baseline"));
+    let visible = page["page"]["items"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|part| part["body"]["kind"] != "context_baseline"));
-    let tool = page["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|part| part["body"]["kind"] == "tool")
+        .find(|item| item["id"] == tool.id.to_string())
         .unwrap();
-    let progress = &tool["body"]["progress"];
-    assert!(progress.get("input").is_none());
-    assert!(progress.get("input_text").is_none());
-    assert_eq!(progress["preview"]["resource"]["kind"], "file");
-    assert_eq!(progress["preview"]["resource"]["path"], "result.txt");
-    for method in ["session/toolInput", "session/toolResult"] {
+    assert_eq!(visible["body"]["kind"], "tool");
+    assert_eq!(visible["body"]["resource"]["kind"], "file");
+    assert_eq!(visible["body"]["resource"]["path"], "result.txt");
+    assert!(visible["body"].get("input").is_none());
+    assert!(visible["body"].get("result").is_none());
+    for (request_id, session) in [
+        ("detail-page", id),
+        ("foreign-detail", ash_core::SessionId::new()),
+    ] {
         send_rpc(
             &mut socket,
-            "detail",
-            method,
-            object!({"session_id":id,"message_id":output["id"],"part_id":tool["id"]}),
+            request_id,
+            "session/itemDetail",
+            object!({
+                "subscription_id":reply["result"]["subscription_id"], "request_id":request_id,
+                "session_id":session, "item_id":tool.id
+            }),
         )
         .await;
-        let detail = response(&mut socket, "detail").await;
-        assert_eq!(detail["result"]["kind"], "available");
-        assert_eq!(detail["result"]["durability"], "confirmed");
-        if method == "session/toolInput" {
+        let page = loop {
+            let packet = next_json(&mut socket).await;
+            if packet["method"] == "page" && packet["params"]["request_id"] == request_id {
+                break packet["params"]["page"].clone();
+            }
+        };
+        if request_id == "foreign-detail" {
+            assert_eq!(page["kind"], "error");
+        } else {
+            assert_eq!(page["kind"], "item_detail");
+            let body = &page["detail"]["body"];
             assert_eq!(
-                detail["result"]["content"],
+                body["input"],
                 object!({"path":"result.txt","content":"recorded line\n"})
             );
-        } else {
-            assert!(detail["result"]["content"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("result.txt"));
+            assert!(body["result"].to_string().contains("result.txt"));
         }
-        send_rpc(&mut socket,"foreign-detail",method,object!({"session_id":ash_core::SessionId::new(),"message_id":output["id"],"part_id":tool["id"]})).await;
-        assert_eq!(
-            response(&mut socket, "foreign-detail").await["error"]["data"]["kind"],
-            "Forbidden"
-        );
     }
     send_rpc(
         &mut socket,
         "patch",
         "session/fileChange",
-        object!({"session_id":id,"message_id":output["id"],"position":0}),
+        object!({"session_id":id,"turn_id":turn.id,"position":0}),
     )
     .await;
     assert_eq!(
@@ -1898,7 +1929,7 @@ impl ModelClient for LargeModel {
     }
 }
 #[tokio::test]
-async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
+async fn large_utf8_bodies_use_bounded_previews_and_lossless_item_details() {
     let dir = tempfile::tempdir().unwrap();
     let app = embedded_model(dir.path(), Arc::new(LargeModel)).await;
     let id = ash_core::SessionId::new();
@@ -1908,7 +1939,7 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
     for _ in 0..4 {
         app.followup(
             app.session(id).await.unwrap().session.selected_branch_id,
-            ash_core::MessageId::new(),
+            ash_core::ItemId::new(),
             "input".into(),
             None,
         )
@@ -1921,12 +1952,12 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":12}),
+        object!({"protocol_version":15}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        12
+        15
     );
     send_rpc(
         &mut socket,
@@ -1937,21 +1968,32 @@ async fn full_snapshot_includes_large_utf8_bodies_without_content_fetches() {
     .await;
     let reply = response(&mut socket, "sub").await;
     let snapshot = subscription_snapshot(&mut socket, &reply["result"]["subscription_id"]).await;
-    assert!(serde_json::to_vec(&snapshot).unwrap().len() > 256 * 1024);
-    assert!(snapshot.get("next_cursor").is_none());
-    let outputs = snapshot["messages"]
+    assert_eq!(snapshot["turns"].as_array().unwrap().len(), 4);
+    let outputs = snapshot["items"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["role"] == "assistant")
+        .filter(|item| {
+            item["body"]["kind"] == "message" && item["body"]["source"]["kind"] == "assistant"
+        })
         .collect::<Vec<_>>();
     assert_eq!(outputs.len(), 4);
-    assert!(outputs.iter().all(|e| e["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|part| part["body"]["kind"] == "text" && part["body"]["text"] == "界".repeat(30000))
-        && e.get("content_ref").is_none()));
+    for (index, output) in outputs.iter().enumerate() {
+        assert_eq!(output["body"]["has_detail"], true);
+        assert_eq!(output["body"]["content"][0]["truncated"], true);
+        let request_id = format!("large-{index}");
+        send_rpc(&mut socket,"detail","session/itemDetail",object!({"subscription_id":reply["result"]["subscription_id"],"request_id":request_id,"session_id":id,"item_id":output["id"]})).await;
+        let page = loop {
+            let packet = next_json(&mut socket).await;
+            if packet["method"] == "page" && packet["params"]["request_id"] == request_id {
+                break packet["params"]["page"].clone();
+            }
+        };
+        assert_eq!(
+            page["detail"]["body"]["content"][0]["text"],
+            "界".repeat(30000)
+        );
+    }
     socket.close(None).await.unwrap();
     server.abort();
     app.shutdown().await.unwrap();
@@ -1997,7 +2039,7 @@ async fn saved_models_route_the_next_turn_through_the_new_connection_without_a_r
             .unwrap()
             .session
             .selected_branch_id,
-        ash_core::MessageId::new(),
+        ash_core::ItemId::new(),
         "check the new connection".into(),
         None,
     )
@@ -2030,114 +2072,501 @@ async fn saved_models_route_the_next_turn_through_the_new_connection_without_a_r
 
 #[test]
 fn consumed_delivery_preserves_its_required_part_reference() {
-    let receipt = ash_core::Delivery::Consumed {
-        by: ash_core::PartRef {
-            session_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
-            message_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
-            part_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
-        },
+    let item: ash_core::ItemId = "00000000-0000-0000-0000-000000000003".parse().unwrap();
+    let state = ash_core::TurnState::Finished {
+        execution: ash_core::TurnKind::Conversation,
+        parent: None,
+        started_at: "start".into(),
+        finished_at: "end".into(),
+        result: ash_core::TurnResult::Stopped(StopReason::EndTurn),
+        usage: Default::default(),
+        consumed_through: Some(item),
     };
-    let public = crate::dto::Delivery::from(&receipt);
-    let crate::dto::Delivery::Consumed { by } = &public else {
-        panic!("consumed receipt must remain consumed");
-    };
-    let _: &String = &by.part_id;
-    insta::assert_json_snapshot!(public, @r#"
-    {
-      "kind": "consumed",
-      "by": {
-        "session_id": "00000000-0000-0000-0000-000000000001",
-        "message_id": "00000000-0000-0000-0000-000000000002",
-        "part_id": "00000000-0000-0000-0000-000000000003"
-      }
-    }
-    "#);
+    let public = serde_json::to_value(crate::dto::TurnState::from(&state)).unwrap();
+    assert_eq!(public["consumed_through"], item.to_string());
+    assert_eq!(public["kind"], "finished");
 }
 
-#[test]
-fn public_message_parts_preserve_images_and_never_expose_provider_continuation() {
-    use ash_core::{
-        Branch, BranchId, Message, MessageId, Part, PartBody, ProviderData, QueueOrder, SessionId,
-    };
-    let session = SessionId::new();
-    let branch_id = BranchId::new();
-    let mut branch = Branch::root(branch_id, session);
-    let mut input = Message::input(
-        MessageId::new(),
-        session,
-        branch_id,
-        "image input".into(),
-        QueueOrder(1),
-        String::new(),
-    );
-    let mut message = branch
-        .claim(&mut input, MessageId::new(), String::new())
+#[tokio::test]
+async fn public_message_parts_preserve_images_and_never_expose_provider_continuation() {
+    struct PrivateModel;
+    impl ModelClient for PrivateModel {
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Reasoning("visible thought".into())),
+                Ok(ModelEvent::Continuation(ash_core::Continuation {
+                    tools_hash: None,
+                    protocol: "openai".into(),
+                    model: "model".into(),
+                    data: object!({"signature":"provider-private-secret"}),
+                })),
+                Ok(ModelEvent::Text("answer".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded_model(dir.path(), Arc::new(PrivateModel)).await;
+    let session = ash_core::SessionId::new();
+    app.create_session(session, app.projects().await.unwrap()[0].id, None, None)
+        .await
         .unwrap();
-    let mut thought = Part::new(PartBody::Reasoning {
-        text: "visible thought".into(),
-        elapsed_seconds: 1,
-    });
-    thought.provider = Some(ProviderData {
-        tools_hash: None,
-        route: "p/m".into(),
-        protocol: "anthropic".into(),
-        model: "m".into(),
-        data: serde_json::json!({"signature":"provider-private-secret"}),
-    });
-    message
-        .confirm(
-            vec![
-                thought,
-                Part::new(PartBody::Image {
-                    media_type: "image/png".into(),
-                    data: vec![1, 2, 3].into(),
-                    alt: Some("image".into()),
-                }),
-            ],
-            Default::default(),
-        )
-        .unwrap();
-    let public = serde_json::to_value(crate::dto::Message::from(&ash_app::MessageView::new(
-        &message,
-    )))
-    .unwrap();
-    assert!(public["parts"].as_array().unwrap().is_empty());
-    assert_eq!(public["overview"]["process_count"], 2);
-    let page = ash_app::ReadPage::Process {
-        page: ash_app::ProcessPage {
-            range: ash_app::ProcessRange {
-                range_id: "page".into(),
-                session_id: session,
-                message_id: message.id,
-                start: 0,
-                end: 2,
-                before: None,
-                after: None,
-            },
-            parts: message
-                .parts
-                .iter()
-                .enumerate()
-                .filter_map(|(position, part)| {
-                    ash_app::PartView::new(
-                        part,
-                        ash_app::PartDurability::Confirmed,
-                        position as u64,
-                    )
-                })
-                .collect(),
-        },
-    };
-    let public = serde_json::to_value(crate::dto::ReadPage::from(&page)).unwrap();
-    assert_eq!(public["parts"][0]["body"]["text"], "visible thought");
-    assert!(public["parts"][1]["body"].get("data").is_none());
-    assert!(public["parts"][1]["body"]["url"]
-        .as_str()
+    let branch = app
+        .session(session)
+        .await
         .unwrap()
-        .starts_with("/api/session/attachment?"));
-    assert_eq!(public["parts"][1]["body"]["alt"], "image");
-    assert!(public["parts"][0].get("provider").is_none());
-    assert!(!public.to_string().contains("provider-private-secret"));
+        .session
+        .selected_branch_id;
+    let input = ash_core::ItemId::new();
+    app.followup(
+        branch,
+        input,
+        ash_core::Input {
+            content: vec![ash_core::Content::Image {
+                media_type: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    app.drain(session).await.unwrap();
+    let history = app.export_history(session).await.unwrap();
+    let (turn, items) = history.last().unwrap();
+    assert!(items.iter().any(|item| item
+        .provider
+        .as_ref()
+        .is_some_and(|p| p.data.to_string().contains("provider-private-secret"))));
+    assert!(items.iter().any(|item| matches!(&item.body, ash_core::ItemBody::Message { content, .. } if content.iter().any(|value| matches!(value, ash_core::MessageContent::Image { data, .. } if data.as_ref() == [1,2,3])))));
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":15}),
+    )
+    .await;
+    response(&mut socket, "init").await;
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"session","session_id":session}}),
+    )
+    .await;
+    let sub = response(&mut socket, "sub").await;
+    let snapshot = subscription_snapshot(&mut socket, &sub["result"]["subscription_id"]).await;
+    assert!(!snapshot.to_string().contains("provider-private-secret"));
+    send_rpc(&mut socket,"items","session/items",object!({"subscription_id":sub["result"]["subscription_id"],"request_id":"private-page","session_id":session,"turn_id":turn.id,"position":{"kind":"latest"}})).await;
+    let page = loop {
+        let packet = next_json(&mut socket).await;
+        if packet["method"] == "page" && packet["params"]["request_id"] == "private-page" {
+            break packet["params"]["page"].clone();
+        }
+    };
+    assert!(!page.to_string().contains("provider-private-secret"));
+    let items = page["page"]["items"].as_array().unwrap();
+    assert!(items.iter().any(
+        |item| item["body"]["kind"] == "reasoning" && item["body"]["text"] == "visible thought"
+    ));
+    let image = items
+        .iter()
+        .find(|item| item["id"] == input.to_string())
+        .unwrap();
+    assert!(image["body"]["content"][0].get("data").is_none());
+    assert_eq!(image["body"]["content"][0]["media_type"], "image/png");
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
+struct ThreadReplyModel;
+impl ModelClient for ThreadReplyModel {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let (input, _) = request.context.current().unwrap();
+        let text = input.text();
+        assert!(!text.contains("unapproved-discovery-content"));
+        let system = request.system.as_deref().unwrap();
+        assert!(system.contains("shared Bot workspace instructions"));
+        let target = if text.contains("secret-private-content") {
+            assert!(!format!("{:?}", request.context).contains("other-private-content"));
+            "private reply"
+        } else {
+            assert!(text.contains("other-private-content"));
+            assert!(!format!("{:?}", request.context).contains("secret-private-content"));
+            "other reply"
+        };
+        Ok(Box::pin(futures::stream::iter([
+            Ok(ModelEvent::Text(target.into())),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn bot_threads_share_workspace_but_keep_history_and_replies_separate() {
+    use ash_app::{BotConfiguration, ChannelInput, ChannelTransport, CreateBot};
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded_model(directory.path(), Arc::new(ThreadReplyModel)).await;
+    let router = router(app.clone());
+    let owner = ash_core::SessionId::new();
+    let bot = app
+        .create_bot(CreateBot {
+            id: owner,
+            config: BotConfiguration {
+                name: "Multi-conversation Bot".into(),
+                model: None,
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
+                enabled: true,
+            },
+        })
+        .await
+        .unwrap();
+    std::fs::write(
+        bot.workspace.directory.join("AGENTS.md"),
+        "shared Bot workspace instructions",
+    )
+    .unwrap();
+    let transport = ChannelTransport::Qq {
+        app_id: "fixture-account".into(),
+    };
+    let (account, version) =
+        channels::save_test_account(&app, owner, transport, "test-credential").await;
+    app.set_bot_enabled(owner, false).await.unwrap();
+    for (conversation, sender, text) in [
+        (
+            "c2c:private-member",
+            "private-member",
+            "secret-private-content",
+        ),
+        ("c2c:other-member", "other-member", "other-private-content"),
+    ] {
+        let mut input = ChannelInput {
+            external_id: "same-platform-message-id".into(),
+            conversation: conversation.into(),
+            sender: "unauthorized-sender".into(),
+            reply_context: None,
+            input: ash_core::Input::user(text),
+        };
+        assert!(app
+            .receive_from_account(
+                account.clone(),
+                Some(version.clone()),
+                input.clone(),
+                "Channel Chat".into()
+            )
+            .await
+            .unwrap()
+            .is_none());
+        input.sender = sender.into();
+        assert!(
+            app.receive_from_account(
+                account.clone(),
+                Some(version.clone()),
+                input,
+                "Channel Chat".into()
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .fresh
+        );
+    }
+    let bindings = app.channels().await.unwrap();
+    let private = bindings
+        .iter()
+        .find(|binding| binding.conversation == "c2c:private-member")
+        .unwrap();
+    let other = bindings
+        .iter()
+        .find(|binding| binding.conversation == "c2c:other-member")
+        .unwrap();
+    assert_ne!(private.bot_id, other.bot_id);
+    assert_eq!(app.bots().await.unwrap().len(), 1);
+    assert_eq!(app.bot(owner).await.unwrap().threads.len(), 2);
+    assert!(app.bot(other.bot_id).await.is_err());
+    assert_eq!(
+        app.workspace(private.bot_id).await.unwrap().id,
+        bot.workspace.id
+    );
+    assert_eq!(
+        app.workspace(other.bot_id).await.unwrap().id,
+        bot.workspace.id
+    );
+    let other_owner = json(
+        request(
+            &router,
+            "GET",
+            &format!("/api/bot-sessions/{}/bot", other.bot_id),
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(other_owner["session"]["id"], owner.to_string());
+    assert!(app.claim_delivery().await.unwrap().is_none());
+    assert!(app
+        .bot(owner)
+        .await
+        .unwrap()
+        .threads
+        .iter()
+        .all(|thread| thread.last_received_at.is_some()));
+    app.set_bot_enabled(owner, true).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.deliveries(None).await.unwrap().len() != 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("each conversation produced a queued reply");
+    let outgoing = app.deliveries(None).await.unwrap();
+    assert!(outgoing.iter().any(|reply| reply.channel_id == private.id
+        && reply.conversation == "c2c:private-member"
+        && reply.text == "private reply"));
+    assert!(outgoing.iter().any(|reply| reply.channel_id == other.id
+        && reply.conversation == "c2c:other-member"
+        && reply.text == "other reply"));
+    app.shutdown().await.unwrap();
+    let reopened = embedded(directory.path()).await;
+    let owner_after_restart = reopened.bot_for_thread(other.bot_id).await.unwrap();
+    assert_eq!(owner_after_restart.workspace.id, bot.workspace.id);
+    assert_eq!(owner_after_restart.threads.len(), 2);
+    assert!(owner_after_restart.configuration.enabled);
+    assert_eq!(reopened.deliveries(None).await.unwrap().len(), 2);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_files_are_browsable_without_showing_the_workspace_in_business_navigation() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let routes = router(app.clone());
+    let id = ash_core::SessionId::new();
+    let config =
+        object!({"name":"Workspace Bot","model":null,"allowed_projects":[],"enabled":false});
+    assert_eq!(
+        request(
+            &routes,
+            "POST",
+            "/api/bots",
+            object!({"id":id,"config":config})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let bot = app.bot(id).await.unwrap();
+    let workspace = bot.workspace.directory.display();
+    std::fs::write(bot.workspace.directory.join("notes.md"), "Workspace notes").unwrap();
+    assert!(app
+        .projects()
+        .await
+        .unwrap()
+        .iter()
+        .all(|project| project.id != bot.workspace.id));
+    let tree = format!("/api/workspace/tree?directory={workspace}");
+    let response = request(&routes, "GET", &tree, Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(json(response).await["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["name"] == "notes.md"));
+    let file = request(
+        &routes,
+        "GET",
+        &format!("/api/workspace/file?directory={workspace}&path=notes.md"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(file.into_body(), 1024).await.unwrap(),
+        "Workspace notes"
+    );
+
+    app.delete_bot(id, bot.session.session.revision)
+        .await
+        .unwrap();
+    assert!(bot.workspace.directory.join("notes.md").is_file());
+    assert_eq!(
+        request(&routes, "GET", &tree, Value::Null).await.status(),
+        StatusCode::NOT_FOUND,
+        "an orphaned workspace without any ordinary session is still hidden"
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_catalog_lists_builtin_definitions_and_does_not_accept_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let routes = router(app.clone());
+    let response = request(&routes, "GET", "/api/profiles", Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalog = json(response).await;
+    let names = catalog["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["bot", "default", "explore", "review"]);
+    assert_eq!(
+        catalog["profiles"][0],
+        serde_json::to_value(ash_agent::Profile::builtin("bot").unwrap()).unwrap()
+    );
+    assert_eq!(
+        request(&routes, "PUT", "/api/profiles", Value::Null)
+            .await
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_rest_uses_owned_workspaces_and_rejects_retired_profile_and_project_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let projects = app.projects().await.unwrap();
+    let routes = router(app.clone());
+    let id = ash_core::SessionId::new();
+    let config = serde_json::json!({"name":"Generic assistant","model":null,"allowed_projects":[],"enabled":false});
+    for retired in [
+        serde_json::json!({"id":id,"project_id":projects[0].id,"config":config}),
+        serde_json::json!({"id":id,"config":{"name":"legacy","profile":{},"model":null,"enabled":false}}),
+    ] {
+        assert_eq!(
+            request(&routes, "POST", "/api/bots", retired)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(app.bots().await.unwrap().is_empty());
+    }
+    let mut default_enabled = config.clone();
+    default_enabled.as_object_mut().unwrap().remove("enabled");
+    let default_id = ash_core::SessionId::new();
+    let default_created = request(
+        &routes,
+        "POST",
+        "/api/bots",
+        serde_json::json!({"id":default_id,"config":default_enabled}),
+    )
+    .await;
+    assert_eq!(default_created.status(), StatusCode::OK);
+    assert_eq!(
+        json(default_created).await["configuration"]["enabled"],
+        true
+    );
+    let mut custom = config.clone();
+    custom["profile"] = serde_json::json!({"tools":[]});
+    let rejected = request(
+        &routes,
+        "POST",
+        "/api/bots",
+        serde_json::json!({"id":id,"config":custom}),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let create = serde_json::json!({"id":id,"config":config});
+    let response = request(&routes, "POST", "/api/bots", create.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = json(response).await;
+    let mut expected = config.clone();
+    expected["profile"] = serde_json::to_value(ash_app::BotProfile::builtin().unwrap()).unwrap();
+    assert_eq!(created["configuration"], expected);
+    assert_eq!(
+        created["session"]["workspace_id"],
+        created["workspace"]["id"]
+    );
+    assert_eq!(created["session"]["project_id"], created["workspace"]["id"]);
+    assert!(created.get("enabled").is_none());
+    assert!(created.get("model_override").is_none());
+    assert_eq!(
+        app.projects().await.unwrap(),
+        projects,
+        "internal Bot owners must not enter business navigation"
+    );
+    let repeated = json(request(&routes, "POST", "/api/bots", create).await).await;
+    assert_eq!(repeated, created);
+    let resources = request(
+        &routes,
+        "GET",
+        "/api/bots/resources",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(
+        resources.status(),
+        StatusCode::OK,
+        "new Bot resource discovery cannot require a business project"
+    );
+    assert_eq!(
+        json(resources).await["default_profile"],
+        expected["profile"]
+    );
+    let version = created["session"]["revision"].as_u64().unwrap();
+    let old_update = serde_json::json!({"expected_revision":version,"config":{"name":"old","profile":{},"model":null,"enabled":false}});
+    assert_eq!(
+        request(&routes, "PUT", &format!("/api/bots/{id}"), old_update)
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(app.bot(id).await.unwrap().session.session.revision, version);
+    let uri = format!("/api/bots/{id}");
+    let mut selected = config;
+    selected["name"] = serde_json::json!("Renamed assistant");
+    let updated = request(
+        &routes,
+        "PUT",
+        &uri,
+        serde_json::json!({
+            "expected_revision":version,"config":selected
+        }),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let reloaded = json(request(&routes, "GET", &uri, serde_json::Value::Null).await).await;
+    assert_eq!(reloaded["configuration"]["name"], "Renamed assistant");
+    assert_eq!(reloaded["configuration"]["profile"], expected["profile"]);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn protocol_fifteen_rejects_obsolete_versions_before_exposing_turns() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = embedded(directory.path()).await;
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    for version in [0, 13, 14] {
+        send_rpc(
+            &mut socket,
+            "old",
+            "initialize",
+            object!({"protocol_version":version}),
+        )
+        .await;
+        assert_eq!(response(&mut socket, "old").await["error"]["code"], -32602);
+    }
+    send_rpc(
+        &mut socket,
+        "new",
+        "initialize",
+        object!({"protocol_version":15}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "new").await["result"]["protocol_version"],
+        15
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2149,10 +2578,10 @@ async fn bot_detail_returns_current_config_and_rejects_non_bots_and_deleted_sess
     let created = app
         .create_bot(ash_app::CreateBot {
             id,
-            project_id: project,
             config: ash_app::BotConfiguration {
                 name: "Detail Bot".into(),
-                profile: ash_agent::Profile::builtin("bot").unwrap(),
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
                 model: None,
                 enabled: false,
             },
@@ -2164,18 +2593,14 @@ async fn bot_detail_returns_current_config_and_rejects_non_bots_and_deleted_sess
     let detail = json(request(&routes, "GET", &uri, serde_json::Value::Null).await).await;
     assert_eq!(detail, serde_json::to_value(&created).unwrap());
 
-    // The returned Profile must be the owned config, not today's built-in template.
-    let profile = ash_agent::Profile::parse(
-        "bot",
-        "---\ndescription: Updated Bot\n---\nUpdated Bot instructions",
-    )
-    .unwrap();
+    // Configuration comes from the owned current settings, not a mutable template.
     let updated = app
         .update_bot(
             id,
             ash_app::BotConfiguration {
                 name: "Updated Bot".into(),
-                profile,
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![project],
                 model: None,
                 enabled: false,
             },
@@ -2191,7 +2616,15 @@ async fn bot_detail_returns_current_config_and_rejects_non_bots_and_deleted_sess
         expected["session"]["revision"]
     );
     assert_eq!(detail["session"]["title"], "Updated Bot");
-    assert_eq!(detail["enabled"], false);
+    assert_eq!(detail["configuration"]["enabled"], false);
+    assert_eq!(
+        detail["configuration"]["allowed_projects"],
+        serde_json::json!([project])
+    );
+    assert_eq!(
+        detail["configuration"]["profile"]["skills"],
+        serde_json::json!([])
+    );
 
     let ordinary = ash_core::SessionId::new();
     app.create_session(ordinary, project, None, None)
@@ -2259,15 +2692,14 @@ async fn bot_delete_rejects_non_bots_without_deleting_the_session() {
 async fn bot_delete_requires_the_current_revision_and_rejects_missing_bots() {
     let directory = tempfile::tempdir().unwrap();
     let app = embedded(directory.path()).await;
-    let project = app.projects().await.unwrap()[0].id;
     let id = ash_core::SessionId::new();
     let created = app
         .create_bot(ash_app::CreateBot {
             id,
-            project_id: project,
             config: ash_app::BotConfiguration {
                 name: "Delete Bot".into(),
-                profile: ash_agent::Profile::builtin("bot").unwrap(),
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
                 model: None,
                 enabled: false,
             },
@@ -2319,73 +2751,40 @@ async fn bot_delete_requires_the_current_revision_and_rejects_missing_bots() {
 }
 
 #[tokio::test]
-async fn channel_rest_and_feishu_webhook_enforce_local_origin_and_token_boundaries() {
+async fn channel_rest_and_feishu_ingress_keep_platform_messages_off_http() {
     let directory = tempfile::tempdir().unwrap();
     let app = embedded(directory.path()).await;
     let project = app.projects().await.unwrap()[0].id;
     let bot = ash_core::SessionId::new();
     app.create_bot(ash_app::CreateBot {
         id: bot,
-        project_id: project,
         config: ash_app::BotConfiguration {
             name: "Boundary Bot".into(),
-            profile: ash_agent::Profile::builtin("bot").unwrap(),
+            profile: ash_app::BotProfile::builtin().unwrap(),
+            allowed_projects: vec![],
             model: None,
             enabled: false,
         },
     })
     .await
     .unwrap();
-    let local_bot = ash_core::SessionId::new();
-    app.create_bot(ash_app::CreateBot {
-        id: local_bot,
-        project_id: project,
-        config: ash_app::BotConfiguration {
-            name: "Local Bot".into(),
-            profile: ash_agent::Profile::builtin("bot").unwrap(),
-            model: None,
-            enabled: false,
-        },
-    })
-    .await
-    .unwrap();
-    app.save_channel(ash_app::ChannelConfiguration {
-        id: "local".into(),
-        name: "Local".into(),
-        bot_id: local_bot,
-        transport: ash_app::ChannelTransport::Local,
-        conversation: "local".into(),
-        allowed_senders: vec!["local-user".into()],
-        enabled: true,
-    })
-    .await
-    .unwrap();
-    let token_env = format!("ASH_WEB_TEST_FEISHU_TOKEN_{}", ash_core::SessionId::new());
-    std::env::set_var(&token_env, "verify-token");
-    app.save_channel(ash_app::ChannelConfiguration {
-        id: "feishu".into(),
-        name: "Feishu".into(),
-        bot_id: bot,
-        transport: ash_app::ChannelTransport::Feishu {
+    let (account, version) = channels::save_test_account(
+        &app,
+        bot,
+        ash_app::ChannelTransport::Feishu {
             app_id: "app-id".into(),
-            app_secret_env: "ASH_WEB_TEST_FEISHU_SECRET_UNUSED".into(),
-            verification_token_env: token_env.clone(),
-            bot_open_id: "ou_bot".into(),
         },
-        conversation: "oc_1".into(),
-        allowed_senders: vec!["ou_sender".into()],
-        enabled: true,
-    })
-    .await
-    .unwrap();
-    let routes = router(app.clone());
+        "feishu-fixture-secret",
+    )
+    .await;
+    let state = WebState::new(app.clone(), CancellationToken::new());
+    let ingress = channels::Ingress::new(account.clone(), version);
+    let routes = router_with_state(state.clone());
     let bots = json(request(&routes, "GET", "/api/bots", serde_json::Value::Null).await).await;
-    assert_eq!(bots["bots"].as_array().unwrap().len(), 2);
-    assert!(bots["profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|profile| profile["name"] == "bot"));
+    assert_eq!(bots["bots"].as_array().unwrap().len(), 1);
+    assert!(bots.get("profiles").is_none());
+    assert!(bots["bots"][0]["configuration"].is_object());
+    assert!(bots["bots"][0]["workspace"]["directory"].is_string());
     assert!(bots["bots"][0]["session"]["revision"].is_number());
     let resources = json(
         request(
@@ -2400,162 +2799,88 @@ async fn channel_rest_and_feishu_webhook_enforce_local_origin_and_token_boundari
     assert!(resources["tools"].is_array());
     assert!(resources["skills"].is_array());
 
-    let local = serde_json::json!({
-        "external_id": "local-1",
-        "conversation": "local",
-        "sender": "local-user",
-        "input": { "content": [{ "Text": "local hello" }] }
-    });
-    let first =
-        json(request(&routes, "POST", "/api/channels/local/input", local.clone()).await).await;
-    assert_eq!(first["fresh"], true);
-    let duplicate = json(request(&routes, "POST", "/api/channels/local/input", local).await).await;
-    assert_eq!(duplicate["fresh"], false);
-    assert_eq!(duplicate["message_id"], first["message_id"]);
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/api/channels/feishu/input",
-            serde_json::json!({
-                "external_id": "local-2",
-                "conversation": "oc_1",
-                "sender": "ou_sender",
-                "input": { "content": [{ "Text": "wrong boundary" }] }
-            }),
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
-    );
-
-    let challenge = serde_json::json!({
-        "type": "url_verification",
-        "challenge": "challenge-value",
-        "token": "verify-token"
-    });
-    let accepted = json(request(&routes, "POST", "/channels/feishu/feishu", challenge).await).await;
-    assert_eq!(accepted["challenge"], "challenge-value");
+    for (method, path) in [
+        ("PUT", "/api/channels/feishu"),
+        ("DELETE", "/api/channels/feishu"),
+        ("POST", "/api/channels/feishu/input"),
+    ] {
+        assert_eq!(
+            request(&routes, method, path, Value::Null).await.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
     assert_eq!(
         request(
             &routes,
             "POST",
             "/channels/feishu/feishu",
-            serde_json::json!({
-                "type": "url_verification",
-                "challenge": "challenge-value",
-                "token": "wrong"
-            }),
+            serde_json::json!({"type": "url_verification", "challenge": "c", "token": "old-token"}),
         )
         .await
         .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/channels/feishu/feishu",
-            serde_json::json!({ "encrypt": "ciphertext" }),
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::METHOD_NOT_ALLOWED,
     );
 
-    let event = |sender_type: &str, mention: bool, message_id: &str| {
-        let mentions = if mention {
-            serde_json::json!([
-                { "key": "@_user_1", "id": { "open_id": "ou_bot" }, "name": "Bot" }
-            ])
-        } else {
-            serde_json::json!([
-                { "key": "@_user_1", "id": { "open_id": "ou_other" }, "name": "Other" }
-            ])
-        };
+    let event = |sender_type: &str, sender: &str, chat: &str, chat_type: &str, message_id: &str| {
         serde_json::json!({
-            "header": {
-                "event_type": "im.message.receive_v1",
-                "token": "verify-token"
-            },
+            "header": { "event_type": "im.message.receive_v1" },
             "event": {
-                "sender": {
-                    "sender_type": sender_type,
-                    "sender_id": { "open_id": "ou_sender" }
-                },
+                "sender": { "sender_type": sender_type, "sender_id": { "open_id": sender } },
                 "message": {
                     "message_id": message_id,
-                    "chat_id": "oc_1",
-                    "chat_type": "group",
+                    "chat_id": chat,
+                    "chat_type": chat_type,
                     "message_type": "text",
-                    "content": serde_json::json!({ "text": "@_user_1 hello" }).to_string(),
-                    "mentions": mentions
+                    "content": serde_json::json!({ "text": "hello" }).to_string()
                 }
             }
         })
     };
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/channels/feishu/feishu",
-            event("user", false, "om_ignored"),
+    for ignored in [
+        event("user", "ou_sender", "oc_group", "group", "om_group"),
+        event("app", "ou_sender", "oc_1", "p2p", "om_bot"),
+    ] {
+        assert!(channels::ingest_feishu_authenticated(&state, &ingress, ignored).await);
+    }
+    assert!(app.channels().await.unwrap().is_empty());
+    let accepted = event("user", "ou_sender", "oc_1", "p2p", "om_accepted");
+    assert!(channels::ingest_feishu_authenticated(&state, &ingress, accepted.clone()).await);
+    assert!(channels::ingest_feishu_authenticated(&state, &ingress, accepted).await);
+    assert!(
+        channels::ingest_feishu_authenticated(
+            &state,
+            &ingress,
+            event("user", "ou_sender", "oc_new", "p2p", "om_next")
         )
         .await
-        .status(),
-        StatusCode::OK
     );
-    assert_eq!(app.session(bot).await.unwrap().queued, 0);
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/channels/feishu/feishu",
-            event("app", true, "om_bot"),
+    let binding = app.channels().await.unwrap().remove(0);
+    assert_eq!(app.session(binding.bot_id).await.unwrap().queued, 2);
+    let listing = json(request(&routes, "GET", "/api/channels", Value::Null).await).await;
+    assert_eq!(listing[0]["conversation"], "p2p:ou_sender");
+    assert!(listing[0].get("allowed_senders").is_none());
+    assert!(
+        channels::ingest_feishu_authenticated(
+            &state,
+            &ingress,
+            event("user", "ou_second", "oc_1", "p2p", "om_second")
         )
         .await
-        .status(),
-        StatusCode::OK
     );
-    assert_eq!(app.session(bot).await.unwrap().queued, 0);
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/channels/feishu/feishu",
-            event("user", true, "om_accepted"),
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(app.session(bot).await.unwrap().queued, 1);
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/channels/feishu/feishu",
-            event("user", true, "om_accepted"),
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(app.session(bot).await.unwrap().queued, 1);
+    assert_eq!(app.bot(bot).await.unwrap().threads.len(), 2);
 
-    std::env::set_var(&token_env, "   ");
-    assert_eq!(
-        request(
-            &routes,
-            "POST",
-            "/channels/feishu/feishu",
-            serde_json::json!({
-                "header": { "event_type": "im.message.receive_v1" },
-                "event": {}
-            }),
+    app.delete_bot_auto_account(bot, account.transport.account_id().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        channels::ingest_feishu_authenticated(
+            &state,
+            &ingress,
+            event("user", "ou_sender", "oc_stale", "p2p", "om_stale")
         )
         .await
-        .status(),
-        StatusCode::SERVICE_UNAVAILABLE
     );
+    assert_eq!(app.session(binding.bot_id).await.unwrap().queued, 2);
+    assert_eq!(app.bot(bot).await.unwrap().threads.len(), 2);
+    app.shutdown().await.unwrap();
 }

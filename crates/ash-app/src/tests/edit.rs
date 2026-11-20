@@ -1,5 +1,5 @@
 use super::*;
-use ash_core::{Item, ModelContext};
+use ash_core::{ModelContext, ModelItem};
 use futures::StreamExt;
 use std::{sync::Mutex, time::Duration};
 
@@ -60,9 +60,9 @@ fn conversation_items(context: &ModelContext) -> Vec<String> {
         .flat_map(|(input, items)| {
             std::iter::once(format!("input: {}", input.text())).chain(items.iter().filter_map(
                 |item| match item.as_ref() {
-                    Item::Input(input) => Some(format!("input: {}", input.text())),
-                    Item::Text(text) => Some(format!("text: {text}")),
-                    Item::ToolCall(call) => Some(format!("tool: {}", call.name)),
+                    ModelItem::Input(input) => Some(format!("input: {}", input.text())),
+                    ModelItem::Text(text) => Some(format!("text: {text}")),
+                    ModelItem::ToolCall(call) => Some(format!("tool: {}", call.name)),
                     _ => None,
                 },
             ))
@@ -88,149 +88,67 @@ async fn editing_a_live_received_input_preserves_its_prefix_in_reads_context_and
             .unwrap()
             .session
             .selected_branch_id;
-        let first = MessageId::new();
-        app.followup(original, first, "A".into(), None)
-            .await
-            .unwrap();
+        let first = ItemId::new();
+        app.followup(original, first, "A".into(), None).await.unwrap();
         model.started.notified().await;
-        let execution = app
-            .session(session)
-            .await
-            .unwrap()
-            .active_message_id
-            .unwrap();
-        let later = MessageId::new();
+        let execution = app.session(session).await.unwrap().active_turn_id.unwrap();
+        let later = ItemId::new();
         app.steer(original, later, "B".into(), None).await.unwrap();
         model.release.notify_one();
         model.resumed.notified().await;
-        // Starting the request precedes delivery of its streamed text to the runtime.
         loop {
             let snapshot = app.read_session(session).await.unwrap();
-            if snapshot.messages.iter().any(|message| {
-                message.id == execution
-                    && message.parts.iter().any(|part| {
-                        matches!(&part.body, crate::PartContent::Text { text } if text == "after B")
-                    })
-            }) {
+            if snapshot.items.iter().any(|item| item.turn_id == execution && matches!(&item.body,
+                crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. }
+                if content.iter().any(|content| matches!(content, crate::MessageContentView::Text { text, .. } if text == "after B")))) {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(matches!(
-            app.message(later).await.unwrap().delivery(),
-            Some(Delivery::Consumed { .. })
-        ));
-        assert_eq!(
-            app.session(session).await.unwrap().active_message_id,
-            Some(execution)
-        );
-
-        let confirmed_execution = app.message(execution).await.unwrap();
-        let confirmed_input = app.message(later).await.unwrap();
+        let confirmed_input = app.item(later).await.unwrap();
+        assert_eq!(confirmed_input.turn_id, execution);
+        assert_eq!(app.session(session).await.unwrap().active_turn_id, Some(execution));
         let fork = BranchId::new();
         let revision = app.session(session).await.unwrap().session.revision;
         let changed = app.edit(session, later, fork, revision).await.unwrap();
         assert_eq!(changed.draft.unwrap().text(), "B");
-        assert_eq!(app.session(session).await.unwrap().active_message_id, None);
+        assert_eq!(app.session(session).await.unwrap().active_turn_id, None);
         let preserved = app.export_history(session).await.unwrap();
-        assert_eq!(preserved.len(), 2);
-        assert_eq!(preserved[0].id, first);
-        assert_eq!(preserved[0].input_content().text(), "A");
-        let prefix = &preserved[1];
-        assert_ne!(prefix.id, execution);
-        assert_eq!(prefix.parent_id, Some(first));
-        assert_eq!(prefix.branch_id, fork);
-        assert_eq!(
-            prefix
-                .parts
-                .iter()
-                .filter_map(|part| match &part.body {
-                    PartBody::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            ["before B"]
-        );
-        assert!(prefix.parts.iter().any(|part| matches!(
-            &part.body,
-            PartBody::Tool { name, progress: ToolProgress::Finished { result: Ok(_), .. }, .. }
-                if name == "list_agents"
-        )));
-        assert!(!prefix.parts.iter().any(|part| matches!(
-            &part.body, PartBody::Received { input_ids } if input_ids.contains(&later)
-        )));
-        assert!(!prefix.is_running());
-        assert_eq!(prefix.result(), Some(&MessageResult::Preserved));
-        assert_eq!(
-            app.session(session).await.unwrap().last_result,
-            Some(MessageResult::Preserved)
-        );
-
+        assert_eq!(preserved.len(), 1);
+        let (turn, prefix) = &preserved[0];
+        assert_eq!(turn.id, execution);
+        assert_eq!(turn.branch_id, original);
+        assert!(matches!(&turn.state, ash_core::TurnState::Finished { result: TurnResult::Cancelled, .. }));
+        assert_eq!(prefix.first().unwrap().id, first);
+        assert!(!prefix.iter().any(|item| item.id == later));
+        assert!(prefix.iter().any(|item| matches!(&item.body,
+            ItemBody::Message { source: ash_core::MessageSource::Assistant, content, .. }
+            if content.iter().any(|part| matches!(part, ash_core::MessageContent::Text { text } if text == "before B")))));
+        assert!(prefix.iter().any(|item| matches!(&item.body,
+            ItemBody::Tool { name, progress: ToolProgress::Finished { result: Ok(_), .. }, .. } if name == "list_agents")));
+        assert_eq!(app.session(session).await.unwrap().last_result, Some(TurnResult::Cancelled));
         let snapshot = app.read_session(session).await.unwrap();
-        assert_eq!(snapshot.messages, changed.snapshot.messages);
-        assert_eq!(
-            snapshot
-                .messages
-                .iter()
-                .map(|message| message.id)
-                .collect::<Vec<_>>(),
-            [first, prefix.id]
-        );
-        let public_prefix = snapshot.messages.last().unwrap();
-        assert_eq!(public_prefix.as_ref(), &crate::MessageView::new(prefix));
-        assert_eq!(public_prefix.overview.tool_count, 1);
-        assert!(public_prefix.overview.user_receipts.is_empty());
-        assert_eq!(
-            public_prefix.overview.copy.as_ref().unwrap().part_id,
-            prefix
-                .parts
-                .iter()
-                .find(|part| matches!(
-                    &part.body, PartBody::Text { text } if text == "before B"
-                ))
-                .unwrap()
-                .id
-        );
-        assert!(public_prefix.overview.has_output);
-
+        assert_eq!(snapshot.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(), changed.snapshot.turns.iter().map(|turn| turn.id).collect::<Vec<_>>());
+        assert_eq!(snapshot.items, changed.snapshot.items);
+        assert_eq!(snapshot.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(), [execution]);
+        assert!(snapshot.turns[0].has_output);
+        assert!(!snapshot.items.iter().any(|item| item.id == later));
         let revision = app.session(session).await.unwrap().session.revision;
-        app.select_branch(session, original, revision)
-            .await
-            .unwrap();
+        app.select_branch(session, original, revision).await.unwrap();
         let old_history = app.export_history(session).await.unwrap();
-        assert_eq!(old_history.last().unwrap().id, execution);
-        let old_execution = old_history.last().unwrap();
-        assert_eq!(old_execution.parts, confirmed_execution.parts);
-        assert_eq!(app.message(later).await.unwrap(), confirmed_input);
-        assert_eq!(
-            old_execution
-                .parts
-                .iter()
-                .filter_map(|part| match &part.body {
-                    PartBody::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            // Cancellation discards the unconfirmed streaming tail, but leaves all
-            // confirmed text, tool results and the received input on the source.
-            ["before B"]
-        );
-        assert!(old_execution.parts.iter().any(|part| matches!(
-            &part.body, PartBody::Received { input_ids } if input_ids == &[later]
-        )));
-        assert!(old_execution.parts.iter().any(|part| matches!(
-            &part.body, PartBody::Tool { name, .. } if name == "list_agents"
-        )));
-        assert_eq!(
-            app.message(later).await.unwrap().input_content().text(),
-            "B"
-        );
+        assert_eq!(old_history.len(), 1);
+        let (old_turn, old_items) = &old_history[0];
+        assert_eq!(old_turn.id, execution);
+        assert_eq!(app.item(later).await.unwrap(), confirmed_input);
+        assert_eq!(&old_items[..prefix.len()], prefix.as_slice());
+        assert!(old_items.iter().any(|item| item.id == later));
+        assert!(old_items.iter().any(|item| matches!(&item.body, ItemBody::Tool { name, .. } if name == "list_agents")));
+        assert!(!old_items.iter().any(|item| matches!(&item.body,
+            ItemBody::Message { source: ash_core::MessageSource::Assistant, content, .. }
+            if content.iter().any(|part| matches!(part, ash_core::MessageContent::Text { text } if text == "after B")))));
         let revision = app.session(session).await.unwrap().session.revision;
         app.select_branch(session, fork, revision).await.unwrap();
-
-        app.followup(fork, MessageId::new(), "revised B".into(), None)
-            .await
-            .unwrap();
+        app.followup(fork, ItemId::new(), "revised B".into(), None).await.unwrap();
         app.drain(session).await.unwrap();
         {
             let requests = model.requests.lock().unwrap();
@@ -268,14 +186,9 @@ async fn editing_a_live_received_input_preserves_its_prefix_in_reads_context_and
         );
         let restored = app.export_history(session).await.unwrap();
         assert_eq!(restored, before_reopen);
-        assert_eq!(&restored[..2], preserved.as_slice());
+        assert_eq!(&restored[..1], preserved.as_slice());
         let snapshot = app.read_session(session).await.unwrap();
-        let restored_prefix = snapshot
-            .messages
-            .iter()
-            .find(|message| message.id == prefix.id)
-            .unwrap();
-        assert_eq!(restored_prefix.as_ref(), public_prefix.as_ref());
+        assert!(snapshot.turns.iter().any(|turn| turn.id == execution));
         let revision = app.session(session).await.unwrap().session.revision;
         app.select_branch(session, original, revision)
             .await

@@ -1,29 +1,20 @@
 //! Native channel ingress and outbound delivery.
 //!
-//! The public Feishu callback is a plain HTTPS endpoint. It validates the
-//! configured verification token and rejects encrypted callbacks; it never
-//! authenticates a request by the bot id carried in the body. Each outbound
-//! attempt is explicit. The delivery id is passed as the Feishu `uuid`, but the
-//! platform only deduplicates within a limited window, so this is not a general
-//! at-most-once transport guarantee.
-use crate::{qq, weixin, ApiError, WebState};
+//! Platform ingress connects out from the host. Each reply attempt is explicit;
+//! Feishu's `uuid` deduplicates only within the platform's limited window.
+use crate::{feishu_ws, qq, weixin, WebState};
 #[cfg(test)]
 use ash_app::DeliveryState;
 use ash_app::{
-    App, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelTransport, DeliveryOutcome,
+    App, BotAutoAccount, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelReceipt,
+    ChannelTransport, DeliveryOutcome,
 };
-use ash_core::{CancellationToken, Input};
-use axum::{
-    body::Bytes,
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
+use ash_core::{AppError, AshError, CancellationToken, Input, SessionId};
 use reqwest::Url;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 use tokio::task::JoinHandle;
 
 const FEISHU_API: &str = "https://open.feishu.cn";
@@ -84,23 +75,15 @@ impl Feishu {
         client: &reqwest::Client,
         delivery: &ChannelDelivery,
         configuration: &ChannelConfiguration,
+        credential: &SecretString,
     ) -> DeliveryOutcome {
-        let ChannelTransport::Feishu {
-            app_id,
-            app_secret_env,
-            ..
-        } = &configuration.transport
-        else {
+        let ChannelTransport::Feishu { app_id } = &configuration.transport else {
             return failed("channel is not a Feishu channel");
         };
-        let Ok(secret) = std::env::var(app_secret_env) else {
-            return failed("应用密钥环境变量未设置");
-        };
-        let secret = secret.trim();
-        if secret.is_empty() {
-            return failed("应用密钥环境变量为空");
-        }
-        let token = match self.tenant_token(client, app_id, secret).await {
+        let token = match self
+            .tenant_token(client, app_id, credential.expose_secret())
+            .await
+        {
             Ok(token) => token,
             Err(outcome) => return outcome,
         };
@@ -133,11 +116,7 @@ impl Feishu {
                 tenant_access_token: Some(token),
                 ..
             }) if !token.is_empty() => Ok(token),
-            Some(payload) => Err(failed(api_error(
-                "获取飞书访问令牌失败",
-                payload.code,
-                &payload.msg,
-            ))),
+            Some(payload) => Err(failed(format!("获取飞书访问令牌失败（{}）", payload.code))),
             None => Err(failed("飞书访问令牌响应无法识别")),
         }
     }
@@ -179,7 +158,7 @@ impl Feishu {
                     _ => unknown("飞书未返回消息标识，发送结果未知"),
                 }
             }
-            Some(payload) => failed(api_error("飞书拒绝回复", payload.code, &payload.msg)),
+            Some(payload) => failed(format!("飞书拒绝回复（{}）", payload.code)),
             None => unknown("飞书回复响应无法识别，发送结果未知"),
         }
     }
@@ -209,8 +188,6 @@ struct TokenResponse {
     #[serde(default)]
     code: i64,
     #[serde(default)]
-    msg: String,
-    #[serde(default)]
     tenant_access_token: Option<String>,
 }
 
@@ -219,8 +196,6 @@ struct ReplyResponse {
     #[serde(default)]
     code: i64,
     #[serde(default)]
-    msg: String,
-    #[serde(default)]
     data: Option<ReplyData>,
 }
 
@@ -228,14 +203,6 @@ struct ReplyResponse {
 struct ReplyData {
     #[serde(default)]
     message_id: Option<String>,
-}
-
-fn api_error(prefix: &str, code: i64, message: &str) -> String {
-    if message.trim().is_empty() {
-        format!("{prefix}（{code}）")
-    } else {
-        format!("{prefix}（{code}: {message}）")
-    }
 }
 
 fn failed(error: impl Into<String>) -> DeliveryOutcome {
@@ -247,14 +214,13 @@ fn unknown(error: impl Into<String>) -> DeliveryOutcome {
 }
 
 fn classify_token(status: reqwest::StatusCode, payload: Option<&TokenResponse>) -> DeliveryOutcome {
-    let detail =
-        payload.map(|payload| api_error("获取飞书访问令牌失败", payload.code, &payload.msg));
+    let detail = payload.map(|payload| format!("获取飞书访问令牌失败（{}）", payload.code));
     // No reply was attempted, so every token failure is safely retryable.
     failed(detail.unwrap_or_else(|| format!("飞书拒绝访问令牌请求（HTTP {status}）")))
 }
 
 fn classify_reply(status: reqwest::StatusCode, payload: Option<&ReplyResponse>) -> DeliveryOutcome {
-    let detail = payload.map(|payload| api_error("飞书拒绝回复", payload.code, &payload.msg));
+    let detail = payload.map(|payload| format!("飞书拒绝回复（{}）", payload.code));
     if status.as_u16() == 408 {
         return unknown("飞书回复超时，发送结果未知");
     }
@@ -307,10 +273,7 @@ async fn run_outbox(state: WebState, client: reqwest::Client, feishu: Feishu) {
             attempts.spawn(async move {
                 let outcome = tokio::select! {
                     _ = state.shutdown.cancelled() => unknown("服务关闭时投递结果未知"),
-                    result = tokio::time::timeout(DELIVERY_DEADLINE, deliver(&client, &feishu, &delivery, &configuration)) => match result {
-                        Ok(outcome) => outcome,
-                        Err(_) => unknown("投递超时，发送结果未知"),
-                    },
+                    outcome = deliver(&state, &client, &feishu, &delivery, &configuration) => outcome,
                 };
                 record_outcome(&state, &delivery.id, outcome).await;
             });
@@ -348,45 +311,129 @@ async fn record_outcome(state: &WebState, id: &str, outcome: DeliveryOutcome) {
 }
 
 async fn deliver(
+    state: &WebState,
     client: &reqwest::Client,
     feishu: &Feishu,
     delivery: &ChannelDelivery,
     configuration: &ChannelConfiguration,
 ) -> DeliveryOutcome {
-    match &configuration.transport {
-        ChannelTransport::Local => DeliveryOutcome::sent(format!("local:{}", delivery.id)),
-        ChannelTransport::Feishu { .. } => feishu.deliver(client, delivery, configuration).await,
-        ChannelTransport::Qq { .. } => qq::deliver(client, delivery, configuration).await,
-        ChannelTransport::Weixin { .. } => weixin::deliver(client, delivery, configuration).await,
-    }
+    let Some(account) = configuration.transport.account_id() else {
+        return failed("非原生渠道不支持投递");
+    };
+    let credential = match state.app.channel_credential(account).await {
+        Ok(Some(credential)) => credential,
+        Ok(None) => return failed("渠道凭据未配置"),
+        Err(_) => return failed("无法读取渠道凭据"),
+    };
+    tokio::time::timeout(DELIVERY_DEADLINE, async {
+        match &configuration.transport {
+            ChannelTransport::Local => failed("非原生渠道不支持投递"),
+            ChannelTransport::Feishu { .. } => {
+                feishu
+                    .deliver(client, delivery, configuration, &credential)
+                    .await
+            }
+            ChannelTransport::Qq { .. } => {
+                qq::deliver(client, delivery, configuration, &credential).await
+            }
+            ChannelTransport::Weixin { .. } => {
+                weixin::deliver(client, delivery, configuration, &credential).await
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| unknown("投递超时，发送结果未知"))
 }
 
 struct Inbound {
-    routes: tokio::sync::watch::Sender<Vec<ChannelConfiguration>>,
+    owner: SessionId,
+    credential_version: String,
     cancellation: CancellationToken,
     task: JoinHandle<()>,
 }
 
 impl Inbound {
-    /// Route changes do not invalidate an account's protocol session.
-    fn update_routes(&self, configurations: &[ChannelConfiguration]) -> bool {
-        let same_account = self.routes.borrow().first().map(|route| &route.transport)
-            == configurations.first().map(|route| &route.transport);
-        if !same_account || self.task.is_finished() {
-            return false;
-        }
-        self.routes.send_if_modified(|routes| {
-            if routes == configurations {
-                return false;
-            }
-            *routes = configurations.to_vec();
-            true
-        });
-        true
+    fn matches(&self, account: &BotAutoAccount, credential_version: &str) -> bool {
+        !self.task.is_finished()
+            && self.credential_version == credential_version
+            && self.owner == account.bot_id
     }
 }
 
-/// Each account owns one connection and a deterministic set of conversation routes.
+pub(super) struct Ingress {
+    account: BotAutoAccount,
+    credential_version: String,
+}
+
+impl Ingress {
+    pub(super) fn new(account: BotAutoAccount, credential_version: String) -> Self {
+        Self {
+            account,
+            credential_version,
+        }
+    }
+
+    pub(super) fn transport(&self) -> &ChannelTransport {
+        &self.account.transport
+    }
+
+    pub(super) async fn receive(
+        &self,
+        app: &App,
+        input: ChannelInput,
+        display_name: Option<&str>,
+    ) -> Result<Option<ChannelReceipt>, AshError> {
+        if !self
+            .transport()
+            .is_private_conversation(&input.conversation, &input.sender)
+        {
+            return Ok(None);
+        }
+        let name = conversation_name(display_name, &input.sender);
+        app.receive_from_account(
+            self.account.clone(),
+            Some(self.credential_version.clone()),
+            input,
+            name,
+        )
+        .await
+    }
+}
+
+fn conversation_name(display_name: Option<&str>, sender: &str) -> String {
+    // Match the App's 256-byte channel name limit without splitting UTF-8.
+    const LIMIT: usize = 256;
+    for candidate in display_name.into_iter().chain([sender]) {
+        let mut name = String::new();
+        let mut space = false;
+        for ch in candidate.chars() {
+            if ch.is_whitespace() {
+                space = !name.is_empty();
+                continue;
+            }
+            // Removing directional controls keeps one label from reordering adjacent UI text.
+            if ch.is_control()
+                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                continue;
+            }
+            if name.len() + usize::from(space) + ch.len_utf8() > LIMIT {
+                break;
+            }
+            if space {
+                name.push(' ');
+                space = false;
+            }
+            name.push(ch);
+        }
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    "私聊".into()
+}
+
+/// Only persisted native accounts own platform connections.
 pub(super) fn start_inbound(state: WebState) -> JoinHandle<()> {
     tokio::spawn(reconcile(state))
 }
@@ -398,12 +445,24 @@ async fn reconcile(state: WebState) {
     loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => break,
+            _ = state.inbound.notified() => {},
             _ = poll.tick() => {},
         }
-        let Ok(channels) = state.app.channels().await else {
+        let Ok(accounts) = state.app.bot_auto_accounts().await else {
             continue;
         };
-        let accounts = inbound_accounts(channels);
+        let Ok(versions) = state.app.channel_credential_versions().await else {
+            tracing::warn!("cannot read channel credential versions");
+            continue;
+        };
+        let accounts: BTreeMap<_, _> = accounts
+            .into_iter()
+            .filter_map(|account| {
+                let id = account.transport.account_id()?;
+                let version = versions.get(&id)?;
+                Some((id, (account, version)))
+            })
+            .collect();
         let stale = workers
             .keys()
             .filter(|id| !accounts.contains_key(*id))
@@ -414,23 +473,37 @@ async fn reconcile(state: WebState) {
                 stop(worker).await;
             }
         }
-        for (id, configurations) in accounts {
+        for (id, (account, version)) in accounts {
             if workers
                 .get(&id)
-                .is_some_and(|worker| worker.update_routes(&configurations))
+                .is_some_and(|worker| worker.matches(&account, version))
             {
                 continue;
             }
             if let Some(worker) = workers.remove(&id) {
                 stop(worker).await;
             }
+            let credential = tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                result = inbound_credential(&state.app, &id, version) => result,
+            };
+            let credential = match credential {
+                Ok(Some(credential)) => credential,
+                Ok(None) => continue,
+                Err(_) => {
+                    tracing::warn!(account = %id, "cannot read channel credential");
+                    continue;
+                }
+            };
             let cancellation = CancellationToken::new();
-            let (routes, receiver) = tokio::sync::watch::channel(configurations);
-            let task = spawn_receive(state.app.clone(), receiver, cancellation.clone());
+            let owner = account.bot_id;
+            let ingress = Ingress::new(account, version.clone());
+            let task = spawn_receive(&state, ingress, cancellation.clone(), credential);
             workers.insert(
                 id,
                 Inbound {
-                    routes,
+                    owner,
+                    credential_version: version.clone(),
                     cancellation,
                     task,
                 },
@@ -442,40 +515,53 @@ async fn reconcile(state: WebState) {
     }
 }
 
-fn inbound_accounts(
-    channels: Vec<ChannelConfiguration>,
-) -> BTreeMap<String, Vec<ChannelConfiguration>> {
-    let mut accounts: BTreeMap<String, Vec<ChannelConfiguration>> = BTreeMap::new();
-    for configuration in channels {
-        // Bot pause controls execution and sending, not reception. Dropping one
-        // paused route here would acknowledge its messages through another
-        // route's shared account cursor without ever persisting them.
-        if !configuration.enabled {
-            continue;
-        }
-        if let Some(id) = configuration.transport.account_id() {
-            accounts.entry(id).or_default().push(configuration);
-        }
+/// A rotation between the lookup and version read invalidates the pairing.
+async fn inbound_credential(
+    app: &App,
+    account: &str,
+    version: &str,
+) -> Result<Option<SecretString>, AshError> {
+    let credential = app.channel_credential(account.to_owned()).await?;
+    if credential.is_some()
+        && app
+            .channel_credential_versions()
+            .await?
+            .get(account)
+            .map(String::as_str)
+            == Some(version)
+    {
+        Ok(credential)
+    } else {
+        Ok(None)
     }
-    for configurations in accounts.values_mut() {
-        configurations.sort_by(|left, right| left.id.cmp(&right.id));
-    }
-    accounts
 }
 
 fn spawn_receive(
-    app: Arc<App>,
-    configurations: tokio::sync::watch::Receiver<Vec<ChannelConfiguration>>,
+    state: &WebState,
+    ingress: Ingress,
     cancellation: CancellationToken,
+    credential: SecretString,
 ) -> JoinHandle<()> {
-    let qq_account = configurations
-        .borrow()
-        .first()
-        .is_some_and(|config| matches!(config.transport, ChannelTransport::Qq { .. }));
-    if qq_account {
-        tokio::spawn(qq::receive(app, configurations, cancellation))
-    } else {
-        tokio::spawn(weixin::receive(app, configurations, cancellation))
+    match ingress.transport() {
+        ChannelTransport::Feishu { .. } => tokio::spawn(receive_feishu(
+            state.clone(),
+            ingress,
+            cancellation,
+            credential,
+        )),
+        ChannelTransport::Qq { .. } => tokio::spawn(qq::receive(
+            state.app.clone(),
+            ingress,
+            cancellation,
+            credential,
+        )),
+        ChannelTransport::Weixin { .. } => tokio::spawn(weixin::receive(
+            state.app.clone(),
+            ingress,
+            cancellation,
+            credential,
+        )),
+        ChannelTransport::Local => unreachable!("only platform accounts own ingress workers"),
     }
 }
 
@@ -487,178 +573,162 @@ async fn stop(worker: Inbound) {
         .is_err()
     {
         task.abort();
+        let _ = task.await;
     }
 }
 
-/// Validate the URL verification challenge and event header token.
-pub(super) async fn feishu_webhook(
-    State(state): State<WebState>,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Result<Response, ApiError> {
-    let configuration = state
-        .app
-        .channel(id.clone())
-        .await
-        .map_err(ApiError::from)?;
-    let ChannelTransport::Feishu {
-        verification_token_env,
-        bot_open_id,
-        ..
-    } = &configuration.transport
-    else {
-        return Err(ApiError::NotFound("channel is not a Feishu channel".into()));
+async fn receive_feishu(
+    state: WebState,
+    ingress: Ingress,
+    stop: CancellationToken,
+    credential: SecretString,
+) {
+    let ChannelTransport::Feishu { app_id } = ingress.transport() else {
+        return;
     };
-    let expected = std::env::var(verification_token_env)
-        .map_err(|_| ApiError::internal(anyhow::anyhow!("verification token is not configured")))?;
-    let expected = expected.trim();
-    if expected.is_empty() {
-        return Err(ApiError::Unavailable(
-            "webhook verification token is not configured".into(),
-        ));
-    }
-    let body: Value = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::BadRequest("invalid Feishu callback body".into()))?;
-    if body.get("encrypt").is_some() {
-        return Err(ApiError::BadRequest(
-            "encrypted Feishu callbacks are not supported; configure plaintext HTTPS callbacks with a verification token".into(),
-        ));
-    }
-    if body.get("type").and_then(Value::as_str) == Some("url_verification") {
-        let challenge = body
-            .get("challenge")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ApiError::BadRequest("missing Feishu challenge".into()))?;
-        let token = body
-            .get("token")
-            .and_then(Value::as_str)
-            .or_else(|| body.pointer("/header/token").and_then(Value::as_str))
-            .unwrap_or("");
-        if !secure_eq(expected, token) {
-            return Err(ApiError::Forbidden(
-                "invalid Feishu verification token".into(),
-            ));
+    let client = match production_client() {
+        Ok(client) => client,
+        Err(_) => {
+            tracing::error!(%app_id, "无法创建飞书 HTTP 客户端");
+            stop.cancelled().await;
+            return;
         }
-        return Ok(Json(json!({ "challenge": challenge })).into_response());
+    };
+    reconnect_feishu(&stop, app_id, || {
+        feishu_ws::listen(&client, app_id, credential.expose_secret(), |envelope| {
+            ingest_feishu_authenticated(&state, &ingress, envelope)
+        })
+    })
+    .await;
+}
+
+async fn reconnect_feishu<F, Fut>(stop: &CancellationToken, app_id: &str, mut connect: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            result = connect() => {
+                if let Err(error) = result {
+                    tracing::warn!(%app_id, %error, "飞书长连接断开，等待重连");
+                }
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            delay = Duration::from_secs(1);
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {},
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
-    let token = body
-        .pointer("/header/token")
+}
+
+pub(super) async fn ingest_feishu_authenticated(
+    state: &WebState,
+    ingress: &Ingress,
+    envelope: Value,
+) -> bool {
+    if envelope
+        .pointer("/header/event_type")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    if !secure_eq(expected, token) {
-        return Err(ApiError::Forbidden(
-            "invalid Feishu verification token".into(),
-        ));
+        != Some("im.message.receive_v1")
+    {
+        return true;
     }
-    if body.pointer("/header/event_type").and_then(Value::as_str) != Some("im.message.receive_v1") {
-        return Ok(StatusCode::OK.into_response());
+    let Some(input) = envelope.get("event").and_then(message_input) else {
+        return true;
+    };
+    match ingress.receive(&state.app, input, None).await {
+        Ok(receipt) => {
+            if receipt.is_some() {
+                state.outbox.notify_one();
+            }
+            true
+        }
+        Err(AshError::App(
+            AppError::Forbidden
+            | AppError::NotFound
+            | AppError::Busy
+            | AppError::Conflict
+            | AppError::PayloadTooLarge
+            | AppError::ItemTooLarge { .. },
+        )) => true,
+        Err(error) => {
+            tracing::warn!(%error, "飞书入站未确认入库");
+            false
+        }
     }
-    let Some(event) = body.get("event") else {
-        return Err(ApiError::BadRequest("invalid Feishu callback body".into()));
-    };
-    let Some(input) = message_input(event, bot_open_id) else {
-        return Ok(StatusCode::OK.into_response());
-    };
-    state
-        .app
-        .receive_channel(id, input)
-        .await
-        .map_err(ApiError::from)?;
-    state.outbox.notify_one();
-    Ok(StatusCode::OK.into_response())
 }
 
-fn secure_eq(expected: &str, actual: &str) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .bytes()
-            .zip(actual.bytes())
-            .fold(0_u8, |difference, (left, right)| {
-                difference | (left ^ right)
-            })
-            == 0
-}
-
-/// Translate one official `im.message.receive_v1` payload into a trusted input.
-/// Routing is derived only from the callback path and configuration; the body
-/// cannot select a bot.
-fn message_input(event: &Value, bot_open_id: &str) -> Option<ChannelInput> {
+/// Translate private messages from a verified Feishu account. `chat_id` is
+/// deliberately not an identity; the sender's app-scoped OpenID owns the session.
+fn message_input(event: &Value) -> Option<ChannelInput> {
     if event.pointer("/sender/sender_type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let message = event.get("message")?;
+    if message.get("chat_type").and_then(Value::as_str) != Some("p2p")
+        || message.get("message_type").and_then(Value::as_str) != Some("text")
+    {
         return None;
     }
     let sender = event
         .pointer("/sender/sender_id/open_id")
         .and_then(Value::as_str)
-        .filter(|sender| !sender.is_empty() && *sender != bot_open_id)?
+        .filter(|id| !id.is_empty())?
         .to_owned();
-    let message = event.get("message")?;
-    if message.get("message_type").and_then(Value::as_str) != Some("text") {
-        return None;
-    }
     let external_id = message
         .get("message_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())?
         .to_owned();
-    let conversation = message
-        .get("chat_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())?
-        .to_owned();
     let content = message.get("content").and_then(Value::as_str)?;
     let text = serde_json::from_str::<TextContent>(content).ok()?.text;
-    let text = match message.get("chat_type").and_then(Value::as_str) {
-        Some("group") => {
-            let key = bot_mention_key(message, bot_open_id)?;
-            remove_mention(&text, &key)
-        }
-        _ => text,
-    };
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
     Some(ChannelInput {
         external_id,
-        conversation,
+        conversation: format!("p2p:{sender}"),
         sender,
         reply_context: None,
         input: Input::user(text),
     })
 }
 
-fn bot_mention_key(message: &Value, bot_open_id: &str) -> Option<String> {
-    message
-        .get("mentions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|mention| mention.pointer("/id/open_id").and_then(Value::as_str) == Some(bot_open_id))
-        .and_then(|mention| mention.get("key"))
-        .and_then(Value::as_str)
-        .filter(|key| !key.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-/// Remove the bot's own mention token together with one adjacent space so the
-/// Agent receives the message body without a synthetic placeholder.
-fn remove_mention(text: &str, key: &str) -> String {
-    let Some(index) = text.find(key) else {
-        return text.to_owned();
-    };
-    let end = index + key.len();
-    let end = if text.as_bytes().get(end) == Some(&b' ') {
-        end + 1
-    } else {
-        end
-    };
-    let mut text = text.to_owned();
-    text.replace_range(index..end, "");
-    text
-}
-
 #[derive(Deserialize)]
 struct TextContent {
     text: String,
+}
+
+#[cfg(test)]
+pub(super) async fn save_test_account(
+    app: &App,
+    bot_id: ash_core::SessionId,
+    transport: ChannelTransport,
+    secret: &str,
+) -> (BotAutoAccount, String) {
+    let account = app
+        .save_bot_auto_account(
+            BotAutoAccount { bot_id, transport },
+            Some(SecretString::from(secret)),
+        )
+        .await
+        .unwrap();
+    let version = app
+        .channel_credential_versions()
+        .await
+        .unwrap()
+        .remove(&account.transport.account_id().unwrap())
+        .unwrap();
+    (account, version)
 }
 
 #[cfg(test)]
@@ -668,16 +738,20 @@ mod regressions;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::post, Router};
+    use axum::{
+        extract::Path,
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
     use std::sync::{Arc, Mutex};
 
     fn event(value: Value) -> Option<ChannelInput> {
-        message_input(&value, "ou_bot")
+        message_input(&value)
     }
 
     fn text_event(chat_type: &str, text: &str, mentions: Value) -> Value {
         json!({
-            "header": { "event_type": "im.message.receive_v1", "token": "verify" },
             "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_sender" } },
             "message": {
                 "message_id": "om_1",
@@ -691,77 +765,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_edits_keep_the_same_account_worker_and_do_not_cancel_it() {
-        let mut first = configuration();
-        first.transport = ChannelTransport::Qq {
-            app_id: "app".into(),
-            app_secret_env: "SECRET".into(),
+    async fn only_live_workers_with_the_same_owner_and_credential_are_reused() {
+        let account = BotAutoAccount {
+            bot_id: SessionId::new(),
+            transport: configuration().transport,
         };
-        let (routes, receiver) = tokio::sync::watch::channel(vec![first.clone()]);
         let cancellation = CancellationToken::new();
         let stop_signal = cancellation.clone();
-        let task = tokio::spawn(async move { stop_signal.cancelled().await });
         let worker = Inbound {
-            routes,
-            cancellation: cancellation.clone(),
-            task,
+            owner: account.bot_id,
+            credential_version: "version-1".into(),
+            cancellation,
+            task: tokio::spawn(async move { stop_signal.cancelled().await }),
         };
-        let task_id = worker.task.id();
-        let mut second = first.clone();
-        second.id = "other-route".into();
-        second.bot_id = ash_core::SessionId::new();
-        second.conversation = "c2c:other".into();
-        first.name = "Renamed".into();
-        assert!(worker.update_routes(&[first.clone(), second.clone()]));
-        assert_eq!(*receiver.borrow(), vec![first, second]);
-        assert_eq!(worker.task.id(), task_id);
-        assert!(!cancellation.is_cancelled());
+        assert!(worker.matches(&account, "version-1"));
+        assert!(!worker.matches(&account, "version-2"));
+        assert!(!worker.matches(
+            &BotAutoAccount {
+                bot_id: SessionId::new(),
+                ..account
+            },
+            "version-1"
+        ));
         stop(worker).await;
     }
 
     #[test]
-    fn enabled_routes_share_one_account_without_consulting_bot_execution_state() {
-        let mut first = configuration();
-        first.transport = ChannelTransport::Weixin {
-            bot_id: "wx-bot".into(),
-            bot_token_env: "TOKEN".into(),
-        };
-        let mut second = first.clone();
-        second.id = "second".into();
-        second.bot_id = ash_core::SessionId::new();
-        second.conversation = "other-user".into();
-        let mut disabled = second.clone();
-        disabled.id = "disabled".into();
-        disabled.bot_id = ash_core::SessionId::new();
-        disabled.enabled = false;
-        let accounts = inbound_accounts(vec![second.clone(), disabled, first.clone()]);
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts["weixin:wx-bot"], vec![first, second]);
+    fn incoming_conversation_names_are_sanitized_with_a_sender_fallback() {
+        assert_eq!(
+            conversation_name(Some("  郑\n\t三\u{202e}\0  "), "openid"),
+            "郑 三"
+        );
+        assert_eq!(conversation_name(Some(" \u{202e} "), "openid"), "openid");
+        assert_eq!(conversation_name(None, "openid"), "openid");
+        let wide_name = "私".repeat(100);
+        assert_eq!(
+            conversation_name(Some(&wide_name), "openid"),
+            "私".repeat(85)
+        );
     }
 
     #[test]
-    fn group_messages_require_an_exact_bot_mention_and_strip_its_token() {
-        let mentions = json!([
-            { "key": "@_user_1", "id": { "open_id": "ou_other" }, "name": "Other" },
-            { "key": "@_user_2", "id": { "open_id": "ou_bot" }, "name": "Bot" }
-        ]);
-        let input = event(text_event(
+    fn group_messages_are_ignored_even_with_a_bot_mention() {
+        let group = text_event(
             "group",
-            "@_user_1 @_user_2 inspect this",
-            mentions,
-        ))
-        .unwrap();
-        assert_eq!(input.input.text(), "@_user_1 inspect this");
-        assert_eq!(input.external_id, "om_1");
-        assert_eq!(input.conversation, "oc_1");
-        assert_eq!(input.sender, "ou_sender");
-        assert!(input.reply_context.is_none());
-
-        let unrelated = json!([
-            { "key": "@_user_1", "id": { "open_id": "ou_other" }, "name": "Bot" }
-        ]);
-        assert!(event(text_event("group", "@_user_1 hello", unrelated)).is_none());
-        assert!(event(text_event("group", "@_user_1 hello", json!([]))).is_none());
+            "@_user_1 inspect this",
+            json!([
+                { "key": "@_user_1", "id": { "open_id": "ou_bot" } }
+            ]),
+        );
+        assert!(event(group).is_none());
     }
 
     #[test]
@@ -816,23 +869,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn verification_token_and_challenge_are_checked_before_event_fields() {
-        assert!(secure_eq("token", "token"));
-        assert!(!secure_eq("token", "tokens"));
-        assert!(!secure_eq("token", "Token"));
-
-        let challenge: Value =
-            json!({ "type": "url_verification", "challenge": "c", "token": "wrong" });
-        assert!(!secure_eq("verify", challenge["token"].as_str().unwrap()));
-        let challenge: Value =
-            json!({ "type": "url_verification", "challenge": "c", "token": "verify" });
-        assert!(secure_eq("verify", challenge["token"].as_str().unwrap()));
-        assert!(json!({ "encrypt": "cipher" }).get("encrypt").is_some());
-
-        // Encrypted events are explicitly unsupported rather than silently
-        // accepted as an empty event.
-        assert!(json!({ "encrypt": "cipher" }).get("event").is_none());
+    #[tokio::test]
+    async fn feishu_reconnects_after_gateway_close_and_retries_until_cancelled() {
+        let stop = CancellationToken::new();
+        let mut attempts = 0;
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            reconnect_feishu(&stop, "app", || {
+                attempts += 1;
+                if attempts == 3 {
+                    stop.cancel();
+                }
+                std::future::ready(if attempts == 2 {
+                    Err(anyhow::anyhow!("gateway unavailable"))
+                } else {
+                    Ok(())
+                })
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
     }
 
     async fn fake_feishu() -> (Url, JoinHandle<()>, Arc<Mutex<Vec<(String, Value)>>>) {
@@ -848,6 +905,15 @@ mod tests {
                         seen.lock().unwrap().push(("token".into(), body));
                         Json(json!({ "code": 0, "msg": "ok", "tenant_access_token": "tenant", "expire": 7200 }))
                     }
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|headers: axum::http::HeaderMap| async move {
+                    if headers.get("authorization").and_then(|value| value.to_str().ok()) != Some("Bearer tenant") {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 1 })));
+                    }
+                    (StatusCode::OK, Json(json!({ "code": 0, "bot": { "open_id": "ou_bot" } })))
                 }),
             )
             .route(
@@ -874,7 +940,7 @@ mod tests {
         ChannelDelivery {
             id: "delivery-id".into(),
             channel_id: "channel".into(),
-            input_id: ash_core::MessageId::new(),
+            input_id: ash_core::ItemId::new(),
             external_id: "om_original".into(),
             conversation: "oc_1".into(),
             reply_context: None,
@@ -888,59 +954,119 @@ mod tests {
     }
 
     fn configuration() -> ChannelConfiguration {
-        configuration_with_secret_env("ASH_TEST_FEISHU_SECRET")
-    }
-
-    fn configuration_with_secret_env(secret_env: &str) -> ChannelConfiguration {
         ChannelConfiguration {
             id: "channel".into(),
             name: "Feishu".into(),
             bot_id: ash_core::SessionId::new(),
             transport: ChannelTransport::Feishu {
                 app_id: "app".into(),
-                app_secret_env: secret_env.into(),
-                verification_token_env: "ASH_TEST_FEISHU_VERIFY".into(),
-                bot_open_id: "ou_bot".into(),
             },
             conversation: "oc_1".into(),
-            allowed_senders: Vec::new(),
             enabled: true,
         }
     }
 
-    #[tokio::test]
-    async fn empty_app_secret_is_a_configuration_failure_without_network_io() {
-        let (api, server, seen) = fake_feishu().await;
-        let secret_env = format!(
-            "ASH_TEST_FEISHU_SECRET_EMPTY_{}",
-            ash_core::SessionId::new()
-        );
-        std::env::set_var(&secret_env, "   ");
-        let outcome = Feishu::at(api)
-            .deliver(
-                &reqwest::Client::new(),
-                &delivery(),
-                &configuration_with_secret_env(&secret_env),
+    async fn feishu_fixture(directory: &std::path::Path) -> (Arc<App>, ChannelConfiguration) {
+        let models = ash_app::Models::from_config(
+            serde_json::from_value(json!({
+                "providers": { "test": {
+                    "api_key": "unused",
+                    "models": { "model": { "protocol": "openai", "context_window": 200000 } }
+                } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app = Arc::new(
+            ash_app::App::open(
+                ash_app::AppConfig {
+                    data_dir: directory.join("data"),
+                    ..Default::default()
+                },
+                Arc::new(models),
             )
-            .await;
-        assert_eq!(outcome.state(), DeliveryState::Failed);
-        assert!(seen.lock().unwrap().is_empty());
-        server.abort();
+            .await
+            .unwrap(),
+        );
+        let config = configuration();
+        app.create_bot(ash_app::CreateBot {
+            id: config.bot_id,
+            config: ash_app::BotConfiguration {
+                name: "Feishu fixture".into(),
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
+                model: None,
+                enabled: false,
+            },
+        })
+        .await
+        .unwrap();
+        (app, config)
+    }
+
+    #[tokio::test]
+    async fn ingress_accepts_open_private_text_only_for_the_current_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, config) = feishu_fixture(dir.path()).await;
+        let (account, previous_version) =
+            save_test_account(&app, config.bot_id, config.transport.clone(), "old-secret").await;
+        let (_, current_version) =
+            save_test_account(&app, config.bot_id, config.transport, "new-secret").await;
+        assert_ne!(previous_version, current_version);
+        let stale = Ingress::new(account.clone(), previous_version);
+        let current = Ingress::new(account, current_version);
+        let input = event(text_event("p2p", "hello", Value::Null)).unwrap();
+        assert!(stale
+            .receive(&app, input.clone(), None)
+            .await
+            .unwrap()
+            .is_none());
+        let mut group = input.clone();
+        group.conversation = "oc_group".into();
+        assert!(current.receive(&app, group, None).await.unwrap().is_none());
+        assert!(app.channels().await.unwrap().is_empty());
+        assert!(
+            current
+                .receive(&app, input, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .fresh
+        );
+        let channels = app.channels().await.unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].conversation, "p2p:ou_sender");
+        assert_eq!(channels[0].name, "ou_sender");
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn feishu_reply_uses_a_stable_uuid_and_reports_the_receipt() {
         let (api, server, seen) = fake_feishu().await;
-        std::env::set_var("ASH_TEST_FEISHU_SECRET", "secret");
-        let feishu = Feishu::at(api);
-        let outcome = feishu
-            .deliver(&reqwest::Client::new(), &delivery(), &configuration())
-            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, config) = feishu_fixture(dir.path()).await;
+        save_test_account(
+            &app,
+            config.bot_id,
+            config.transport.clone(),
+            "saved-secret",
+        )
+        .await;
+        let state = WebState::new(app, CancellationToken::new());
+        let outcome = deliver(
+            &state,
+            &reqwest::Client::new(),
+            &Feishu::at(api),
+            &delivery(),
+            &config,
+        )
+        .await;
         assert_eq!(outcome.state(), DeliveryState::Sent);
         assert_eq!(outcome.receipt(), Some("om_reply"));
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0].0, "token");
         assert_eq!(seen[0].1["app_id"], "app");
+        assert_eq!(seen[0].1["app_secret"], "saved-secret");
         assert_eq!(seen[1].0, "om_original");
         assert_eq!(seen[1].1["uuid"], "delivery-id");
         assert_eq!(seen[1].1["msg_type"], "text");
@@ -960,7 +1086,7 @@ mod tests {
             post(|| async {
                 (
                     StatusCode::UNAUTHORIZED,
-                    Json(json!({ "code": 99991663, "msg": "bad app" })),
+                    Json(json!({ "code": 99991663, "msg": "echo of the-credential" })),
                 )
             }),
         );
@@ -968,12 +1094,17 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let reject_server =
             tokio::spawn(async move { axum::serve(listener, reject).await.unwrap() });
-        std::env::set_var("ASH_TEST_FEISHU_SECRET", "secret");
         let rejected = Feishu::at(Url::parse(&format!("http://{address}")).unwrap());
         let outcome = rejected
-            .deliver(&reqwest::Client::new(), &delivery(), &configuration())
+            .deliver(
+                &reqwest::Client::new(),
+                &delivery(),
+                &configuration(),
+                &SecretString::from("the-credential"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
+        assert_eq!(outcome.error(), Some("获取飞书访问令牌失败（99991663）"));
         reject_server.abort();
 
         let ambiguous = Router::new().route(
@@ -986,7 +1117,12 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, ambiguous).await.unwrap() });
         let ambiguous = Feishu::at(Url::parse(&format!("http://{address}")).unwrap());
         let outcome = ambiguous
-            .deliver(&reqwest::Client::new(), &delivery(), &configuration())
+            .deliver(
+                &reqwest::Client::new(),
+                &delivery(),
+                &configuration(),
+                &SecretString::from("the-credential"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         ambiguous_server.abort();

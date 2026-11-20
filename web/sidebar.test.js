@@ -54,7 +54,7 @@ let registration = 0,
   navigations = 0,
   projectSubscription;
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 12, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 15, instance_id: 'fixture-instance' };
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
@@ -821,7 +821,7 @@ async function checkProjectOrder() {
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
   await cdp.detach();
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.getByRole('link', { name: '看板', exact: true }).click();
   await page.locator('[data-board-project]').first().waitFor();
   assert.deepEqual(
     await page

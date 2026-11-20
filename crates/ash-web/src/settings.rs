@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, str::FromStr, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use ash_app::{ExtensionConfiguration, ModelConfiguration, ModelDefinition};
 use ash_protocol::Protocol;
@@ -10,6 +10,17 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{ApiError, WebState};
+
+#[derive(Serialize)]
+pub(super) struct ProfilesResponse {
+    profiles: Vec<ash_agent::Profile>,
+}
+
+pub(super) async fn profiles() -> Result<Json<ProfilesResponse>, ApiError> {
+    Ok(Json(ProfilesResponse {
+        profiles: ash_agent::Profile::builtins()?,
+    }))
+}
 
 #[derive(Serialize)]
 pub(super) struct ProviderResponse {
@@ -140,7 +151,7 @@ pub(super) struct DiscoverRequest {
     provider: String,
     base_url: Option<String>,
     api_key: Option<String>,
-    protocol: String,
+    protocol: Protocol,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -159,9 +170,7 @@ pub(super) async fn discover(
     State(state): State<WebState>,
     Json(request): Json<DiscoverRequest>,
 ) -> Result<Json<Vec<RemoteModel>>, ApiError> {
-    let protocol = Protocol::from_str(&request.protocol)
-        .map_err(|_| ApiError::BadRequest("未知模型协议".into()))?;
-    let anthropic = matches!(protocol, Protocol::AnthropicMessages);
+    let protocol = request.protocol;
     let key = state
         .app
         .provider_key(&request.provider, request.api_key.as_deref())
@@ -193,7 +202,7 @@ pub(super) async fn discover(
         let mut after: Option<String> = None;
         for _ in 0..20 {
             let mut page_url = url.clone();
-            if anthropic {
+            if matches!(protocol, Protocol::AnthropicMessages) {
                 page_url.query_pairs_mut().append_pair("limit", "1000");
                 if let Some(id) = &after {
                     page_url.query_pairs_mut().append_pair("after_id", id);
@@ -216,18 +225,23 @@ pub(super) async fn discover(
                 .await
                 .map_err(|_| ApiError::BadRequest("供应商返回的模型列表格式无法识别".into()))?;
             models.extend(page.data);
-            if !anthropic || !page.has_more {
-                models.sort_by(|a, b| a.id.cmp(&b.id));
-                models.dedup_by(|a, b| a.id == b.id);
-                return Ok(Json(models));
+            match protocol {
+                Protocol::Completions | Protocol::Responses => {}
+                Protocol::AnthropicMessages if page.has_more => {
+                    let next = page
+                        .last_id
+                        .ok_or_else(|| ApiError::BadRequest("模型列表缺少分页标记".into()))?;
+                    if after.as_ref() == Some(&next) {
+                        break;
+                    }
+                    after = Some(next);
+                    continue;
+                }
+                Protocol::AnthropicMessages => {}
             }
-            let next = page
-                .last_id
-                .ok_or_else(|| ApiError::BadRequest("模型列表缺少分页标记".into()))?;
-            if after.as_ref() == Some(&next) {
-                break;
-            }
-            after = Some(next);
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            models.dedup_by(|a, b| a.id == b.id);
+            return Ok(Json(models));
         }
         Err(ApiError::BadRequest(
             "模型列表分页过多，请手动添加模型".into(),

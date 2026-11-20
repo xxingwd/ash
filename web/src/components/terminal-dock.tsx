@@ -139,8 +139,8 @@ export function TerminalDock() {
               <TerminalPanel
                 projectId={tab.project_id}
                 terminalId={tab.id}
-                autoStart
-                onExit={terminalExited}
+                visible={terminalOpen() && activeTerminal() === tab.id}
+                onDetached={terminalExited}
                 focusRequest={terminalOpen() && activeTerminal() === tab.id ? terminalFocus() : 0}
               />
             </Tabs.Content>

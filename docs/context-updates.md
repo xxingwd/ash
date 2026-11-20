@@ -6,7 +6,7 @@ App 持有 Instructions、Skills、Mcp 领域模块；协作适配器读取 Runt
 Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不读取规则文件、发现技能
 或连接 MCP；这些工作在执行任务及其阻塞工作线程中完成。
 
-来源使用稳定字符串标识：core、profile、environment、instructions、skills、mcp、collaboration，
+来源使用稳定字符串标识：core、profile、environment、instructions、skills、mcp、collaboration、goal，
 自定义来源不需要扩展中央枚举。AGENTS 的读取与准备集中在
 `ash-agent/src/instructions.rs`，直接使用共享 InstructionFile；AGENTS.md 与协作 Agent 状态无关。
 当前状态通过 list_agents / wait_agent 查询。旧 Agents Context 已退役，仅由离线迁移转为非实时历史 Text。
@@ -83,6 +83,49 @@ Runner 对完整有效值中的 SkillCatalog 和 McpCatalog 渲染文本设置�
 这是当前有效目录的文本字节限制，不是历史总量或模型 token 限制；正文及完整工具 schema 仍受
 现有请求预算约束，AGENTS 仍有每份 64 KiB 的读取上限。
 
+## 来源词汇与角色可用性
+
+`Extension::tool_names()` 是装配来源的固定本地工具词汇，默认空；实际可执行工具仍只能来自
+基础目录或已观察的 ToolContribution。只有该来源已经贡献过 `Some(ToolContribution)` 时，它的
+声明才参与严格 Profile 的完整名称检查。核心能力层不再认识协作工具常量或特判来源 ID。
+
+- 未知名称／拼写错误仍为准备失败，模型不被调用。
+- 合法但当前角色不提供的声明名称可以留在 Profile 中；没有执行器就不进入模型工具目录，
+  强行调用也只是未知工具错误，声明不提供任何授权或 Skill 扩权。
+- `tools: None` 为未观察：首次没有工具贡献时不能靠声明掩盖缺失；已观察后保留旧候选。
+- `Some` 完整替换实际工具；`Some(empty)` 可撤销全部执行器，但固定词汇仍表示这些名称合法。
+  因此“名称合法”和“当前可用”分开，已加载 Skill／历史 ToolEffect 不能复活被撤销执行器。
+- 已提供但不在 Profile 名单内的普通工具不启用；声明不会扩大工具选择或改写历史。
+
+App 的 Collaboration 来源自己声明根／子／Bot 角色共享的九个合法名称（含工作区只读查询），并仅提供当前角色的
+实际执行器；词汇从本层 ToolKind 名称导出。SDK 的自定义来源可以用其它名称做同样选择，不需要
+把产品工具名塞进 ash-agent。仅把来源 ID 命名为 `collaboration` 不再隐式获得旧名称豁免。
+来源声明是注入的运行时定义，不写入 Context、AgentConfig 或持久历史，不新增任意 JSON 效果。
+
+公开 `ash-agent/tests/tool_declarations.rs` 验证合法不可用／强行调用、来源缺失或未观察、拼写错误、
+执行器撤销；原 App 的 Bot／普通根／子角色回归保持。词汇机制自身不改持久协议；
+当前数据库为schema27／RPC14（Bot资源始于25，Goal状态始于26，typed续跑输入始于27），
+旧 Extension 实现因默认方法保持源码兼容；依赖核心对 `collaboration` 名称特判的自定义宿主须改为
+显式声明，不能继续依靠字符串冒充装配事实。
+
+## Goal 状态来源
+
+默认内置Harness的goal/current Section仅读根当前结构化目标，Start/ModelRequest及批前观察；
+清除或Copy无Goal时显式textNone撤销旧投影。更新仍经候选确认，不改旧baseline/历史，不从
+摘要猜状态。根read_goal/update_goal工具执行权限由真实角色及严格Profile选择决定，最终
+操作另做修订CAS；可见性不授权，准备钩子不调度。samebatch工具可以并发，GoalPause/Block
+不撤销已开始效果；业务状态接受和工具结果确认不是同一个事务。详见[Goal](goals.md)。
+
+## 新定义的执行窗口
+
+AgentConfig 在一次执行内不可变。若宿主明确更新持久定义（例如离线转换旧 Bot 的固定 Profile），
+后续执行 Start 观察到不同的 core/profile 时，必须先确认新的 ContextBaseline，再请求模型。
+reset_baseline 使用现有语义清除旧 context updates／opaque continuation／预算校准，不改旧 Parts、
+旧 baseline 或历史冻结正文。相同 typed 值保持旧字节，不能把今天 renderer 更新当作定义变化。
+ModelRequest 与显式 ToolBatch 观察仍拒绝固定值改变；压缩不能把第三方来源变成固定定义所有者。
+确认失败不安装新窗口、不中途调用模型。`engine/tests/definition.rs` 的四项门闩／拒绝回归与
+`ash-app/tests/bot_migration.rs` 的真实旧 baseline 迁移先红后绿回归覆盖此边界。
+
 ## 唯一事实与模型投影
 
 宿主首次准备时将有效值保存为内部 `PartBody::ContextBaseline { values, system }`。
@@ -97,7 +140,7 @@ Message，保留已有请求前缀。二者均经 Committer 持久化，不增�
 返回真实 ToolOutput。Section 使用 source/key 身份，text=None 撤销，Some("") 是显式空正文；
 Environment 保存 cwd/date/utc_offset/os/arch 的观察值。
 
-system 段落使用 `<context kind="...">`；后续 Context 变为 Item::Context，使用冻结 text 渲染为
+system 段落使用 `<context kind="...">`；后续 Context 变为 ModelItem::Context，使用冻结 text 渲染为
 `<context_update kind="...">`。三个模型协议共用文本投影，适配器只负责编码，不再各自拼接
 提示词。工具调用和结果先闭合，再写后续 Context。确认只证明输入准备已持久化，不表示远端
 模型已经处理。历史规则、正文和工具结果从不回写。
@@ -121,16 +164,23 @@ MCP 模块按工作目录及实际配置复用连接，配置替换不影响仍�
 Skill 发现保留内置、全局、当前 cwd 覆盖及错误语义，目录与加载器来自同次观察。技能重载只失效
 Skills，配置保存只失效发生变化的领域；重载不会无故重启 MCP。
 
-成功压缩将完整最新有效 Context（包括保留尾部的变化）提升为新 baseline，以冻结段落正文
-组装新 system，与 Finished Summary 原子确认；Summary 只保存摘要正文、覆盖位置和耗时，
-不再保存 context。恢复直接读取保存的 system 字节，不以新版 renderer 重新生成。
-旧窗口的 Context 更新从模型投影移除，但持久历史保持不变；摘要模型不改写 Context。
-失败、取消或提交失败保留原模型上下文及压缩计划。Fork 只取所选前缀；Copy 保留冻结正文和
-baseline system，不解析历史文本中的 Agent 身份，也不复制资源或协作权限。
+成功压缩先按已确认覆盖游标压缩原快照，之后以ModelRequest边界重新观察动态来源（包括
+Store中的结构化Goal），与候选最新effective合并、刷新capabilities，再验证完整token/payload/
+收益。新baseline与Finished Summary一次确认，成功前不安装；固定Core/Profile仍拒变，不
+借手动压缩的Start采用新定义，不把第三方动态Section当固定来源。摘要期间来源改变可以在
+这次边界被重投影，不需等下一正常模型循环；同typed值仍保留原冻结正文，旧Parts不回写。
+
+Summary只保存摘要正文、覆盖位置和耗时，不保存context，也不作为Goal恢复权威。新system
+由本次候选冻结段落组装；恢复直接读取保存的system字节，不以新版renderer重新生成。
+旧窗口的Context更新从模型投影移除，持久历史保持不变。来源观察失败、候选验证失败、取消
+或提交失败保留原模型上下文/capabilities/压缩计划；失败不伪装来源撤销，Summary不先Finished
+再刷新。先应用coverage再rebasing，避免清除Context items改变执行前缀的位置。
+Fork只取所选前缀；Copy保留冻结正文和baseline system，不解析历史文本中的Agent身份，
+也不复制资源或协作权限。
 恢复旧历史不读取今天的文件重写过去。下一次新执行才观察当前外部状态。
 
-统一 Prompt 窗口最初随 SQLite schema 20、Web 协议 v11 切换；当前 schema 为 23、协议为 v12，
-schema 22 及更早库拒绝启动，须先通过离线脚本迁移，不能用今天的环境补造缺失历史。
+统一 Prompt 窗口最初随 SQLite schema 20、Web 协议 v11 切换；当前schema为27、协议为v14，
+schema 23 及更早库拒绝启动，须先通过离线脚本迁移，不能用今天的环境补造缺失历史。
 前端 Context 默认折叠，通过原 Part 身份和展开状态
 展示，不将目录正文当成正在运行的步骤。协议与兼容边界见 [PROTOCOL.md](../PROTOCOL.md)、
 [MIGRATING.md](../MIGRATING.md)。协作结果交付见 [COLLABORATION.md](../COLLABORATION.md)。

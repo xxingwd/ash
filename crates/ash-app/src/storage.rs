@@ -1,38 +1,31 @@
 mod bots;
+mod branch_order;
+mod creation_source;
+mod debug_reads;
+pub(crate) mod foundation;
+mod goals;
+#[cfg(test)]
 mod images;
-mod messages;
+pub(crate) mod timeline;
+pub(crate) mod turn_reads;
+
+mod history_api;
 mod operations;
+mod read_api;
+pub(crate) use read_api::check_detail_size;
 mod requests;
+pub mod transactions;
+#[path = "turn_storage.rs"]
+pub(crate) mod turns;
+mod workspaces;
 use crate::{Project, Session};
-use ash_core::{
-    AppError, AshError, Branch, BranchId, Input, Message, MessageId, MessageRef, MessageResult,
-    Part, PartId, ProjectId, SessionId, Usage,
-};
+use ash_core::{AppError, AshError, BranchId, Input, ProjectId, SessionId, Usage};
 pub(crate) use requests::AgentCreation;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{fs::OpenOptions, path::Path, sync::Arc, thread};
+use std::{path::Path, sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot};
-pub(crate) enum InputPromotion {
-    Changed(Box<Message>),
-    Replay,
-}
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
-const SCHEMA: &str = r#"
-BEGIN IMMEDIATE;
-CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT,archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1)),sort_order INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE sessions(
- id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),
- parent_id TEXT REFERENCES sessions(id),root_id TEXT NOT NULL REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED,
- selected_branch_id TEXT NOT NULL,name TEXT NOT NULL,title TEXT,config TEXT NOT NULL,
- archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1)),revision INTEGER NOT NULL DEFAULT 0,origin TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
- FOREIGN KEY(selected_branch_id,id) REFERENCES branches(id,session_id) DEFERRABLE INITIALLY DEFERRED,
- CHECK((parent_id IS NULL AND id=root_id) OR (parent_id IS NOT NULL AND id!=root_id AND id!=parent_id))
-);
-CREATE INDEX sessions_project ON sessions(project_id,id);
-CREATE INDEX sessions_root ON sessions(root_id,id);
-"#;
 fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
     AshError::Storage(error.into())
 }
@@ -108,15 +101,6 @@ fn session(row: &Row<'_>) -> rusqlite::Result<Session> {
         updated_at: row.get("updated_at")?,
     })
 }
-// Closing a descriptor alone leaves flock held by a child between fork and exec.
-// Explicit unlock also releases inherited references before shutdown is acknowledged.
-struct DirectoryLock(std::fs::File);
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 type Work = Box<dyn FnOnce(&mut Connection) + Send>;
 enum Job {
     Run(Work),
@@ -138,7 +122,25 @@ pub(crate) fn update_session_in(
 ) -> Result<()> {
     let previous = get_session(tx, value.id)?;
     if previous.config.model != value.config.model {
-        tx.execute("UPDATE branches SET provider_floor=coalesce((SELECT depth FROM messages WHERE id=branches.head_message_id),-1) WHERE session_id=?1", [value.id.to_string()]).map_err(db)?;
+        for branch in branch_records(tx, value.id)? {
+            let floor = branch.head.map(|head| match head {
+                ash_core::TurnHead::Running { turn_id }
+                | ash_core::TurnHead::Fixed {
+                    cursor: ash_core::TurnCursor::EndOfTurn { turn_id },
+                } => ash_core::ProviderBoundary::ThroughTurn { turn_id },
+                ash_core::TurnHead::Fixed {
+                    cursor: ash_core::TurnCursor::ThroughItem { turn_id, item_id },
+                } => ash_core::ProviderBoundary::ThroughItem { turn_id, item_id },
+            });
+            tx.execute(
+                "UPDATE branches SET provider_floor=?2 WHERE id=?1",
+                params![
+                    branch.id.to_string(),
+                    floor.as_ref().map(encode).transpose()?
+                ],
+            )
+            .map_err(db)?;
+        }
     }
     let changed = tx.execute("UPDATE sessions SET config=?2,archived=?3,title=?4,revision=revision+1 WHERE id=?1 AND revision=?5", params![value.id.to_string(), encode(&value.config)?, value.archived, value.title, integer(expected)?]).map_err(db)?;
     if changed != 1 {
@@ -146,15 +148,30 @@ pub(crate) fn update_session_in(
     }
     Ok(())
 }
-impl Store {
-    pub async fn confirmed_text(
-        &self,
-        id: MessageId,
-        parts: Vec<PartId>,
-    ) -> Result<Vec<(PartId, String)>> {
-        self.call(move |c| messages::confirmed_text(c, id, &parts))
-            .await
+fn recover_database(mut connection: Connection) -> Result<Connection> {
+    connection
+        .busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(db)?;
+    connection
+        .execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        .map_err(db)?;
+    let tx = connection.transaction().map_err(db)?;
+    let running: Vec<ash_core::TurnId> = query(
+        &tx,
+        "SELECT id FROM turns WHERE state_kind='running'",
+        [],
+        |row| id(row, "id"),
+    )?;
+    transactions::recover_in(&tx, &now())?;
+    for id in running {
+        requests::finish_in(&tx, &transactions::get_turn(&tx, id)?)?;
     }
+    tx.commit().map_err(db)?;
+    bots::recover(&mut connection, &now())?;
+    Ok(connection)
+}
+
+impl Store {
     pub async fn open(directory: &Path) -> Result<Self> {
         let directory = directory.to_owned();
         let (sender, mut receiver) = mpsc::channel::<Job>(128);
@@ -163,38 +180,8 @@ impl Store {
             .name("ash-sqlite".into())
             .spawn(move || {
                 let opened = (|| {
-                    std::fs::create_dir_all(&directory)?;
-                    let directory = directory.canonicalize()?;
-                    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(directory.join("ash.lock"))?;
-                    lock.try_lock().map_err(|e| db(format!("data directory is already in use: {e}")))?;
-                    let lock = DirectoryLock(lock);
-                    let mut connection = Connection::open(directory.join("ash.sqlite3")).map_err(db)?;
-                    connection.busy_timeout(std::time::Duration::from_secs(2)).map_err(db)?;
-                    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(db)?;
-                    if version == 0 {
-                        let count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(db)?;
-                        if count != 0 { return Err(db("unrecognized database schema")); }
-                        connection.execute_batch(&[SCHEMA, messages::SCHEMA, bots::SCHEMA, operations::SCHEMA, "PRAGMA user_version=23; COMMIT;"].concat()).map_err(db)?;
-                    } else if version == 20 {
-                        // A web schema 20 has no Bot tables. The Bot worktree used
-                        // schema 20 for a different layout, so never pass it to the
-                        // web migration or recovery as if it were compatible.
-                        let bot_schema: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bots')", [], |r| r.get(0)).map_err(db)?;
-                        return Err(db(if bot_schema {
-                            "schema 20 with Bot tables is a Bot-worktree database, not the main web schema 20; schema 21 does not import Bot-worktree data. Keep it in a separate data directory or reconcile it manually; see MIGRATING.md"
-                        } else {
-                            "schema 20 requires migration before opening; stop Ash and run scripts/migrate-schema21.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"
-                        }));
-                    } else if version == 21 {
-                        return Err(db("schema 21 requires migration before opening; stop Ash and run scripts/migrate-schema22.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"));
-                    } else if version == 22 {
-                        return Err(db("schema 22 requires migration before opening; stop Ash and run scripts/migrate-schema23.py --data-dir <dir> (preview first, then --apply); see MIGRATING.md"));
-                    } else if version != 23 {
-                        return Err(db(format!("unsupported schema version {version}; expected 23 (upgrade in order: scripts/migrate-schema20.py for schema 19, then scripts/migrate-schema21.py for schema 20, then scripts/migrate-schema22.py for schema 21, then scripts/migrate-schema23.py for schema 22; see MIGRATING.md)")));
-                    }
-                    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").map_err(db)?;
-                    messages::recover(&mut connection, &now())?;
-                    bots::recover(&mut connection, &now())?;
+                    let lock = ash_migrate::LockedDirectory::acquire(&directory).map_err(db)?;
+                    let connection = recover_database(lock.open_database().map_err(db)?)?;
                     Ok::<_, AshError>((connection, lock))
                 })();
                 match opened {
@@ -251,8 +238,26 @@ impl Store {
         self.call(move |c| get_project(c, id)).await
     }
     pub async fn projects(&self) -> Result<Vec<Project>> {
-        self.call(|c| query(c, "SELECT * FROM projects ORDER BY sort_order", [], project))
+        self.call(|c| query(c, "SELECT p.* FROM projects p WHERE NOT EXISTS(SELECT 1 FROM bot_workspaces w WHERE w.project_id=p.id) OR EXISTS(SELECT 1 FROM sessions s WHERE s.project_id=p.id AND s.parent_id IS NULL AND NOT EXISTS(SELECT 1 FROM bots b WHERE b.session_id=s.id)) ORDER BY p.sort_order", [], project))
             .await
+    }
+    pub async fn registered_workspace(&self, directory: &Path) -> Result<Project> {
+        let directory = directory.to_string_lossy().into_owned();
+        self.call(move |c| {
+            c.query_row(
+                "SELECT p.* FROM projects p LEFT JOIN bot_workspaces w ON w.project_id=p.id
+                 WHERE p.directory=?1 AND (w.project_id IS NULL OR w.bot_id IS NOT NULL OR EXISTS (
+                     SELECT 1 FROM sessions s WHERE s.project_id=p.id AND s.parent_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.session_id=s.id)
+                 ))",
+                [directory],
+                project,
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or(AppError::NotFound.into())
+        })
+        .await
     }
     pub async fn register_project(
         &self,
@@ -279,25 +284,28 @@ impl Store {
         self.call(move |c| query(c, "SELECT * FROM sessions WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR root_id=?2) ORDER BY id", params![project.map(|v| v.to_string()), root.map(|v| v.to_string())], session)).await
     }
     pub async fn create_session(&self, value: Session) -> Result<()> {
+        self.create_session_with_workspace(value, None).await
+    }
+    pub async fn create_session_with_workspace(
+        &self,
+        value: Session,
+        workspace: Option<ProjectId>,
+    ) -> Result<()> {
         self.call(move |c| {
             match get_session(c, value.id) {
                 Ok(existing) => {
-                    return if existing.project_id == value.project_id
-                        && existing.parent_id == value.parent_id
-                        && existing.root_id == value.root_id
-                        && existing.origin == value.origin
-                        && existing.config == value.config
-                    {
+                    let selected = workspaces::selected_in(c, &value, workspace)?;
+                    return if workspaces::same_creation(c, &existing, &value, selected)? {
                         Ok(())
                     } else {
                         Err(AppError::Conflict.into())
-                    }
+                    };
                 }
                 Err(AshError::App(AppError::NotFound)) => {}
                 Err(error) => return Err(error),
             }
             let tx = c.transaction().map_err(db)?;
-            create_session_in(&tx, &value)?;
+            create_session_in(&tx, &value, workspace)?;
             tx.commit().map_err(db)?;
             Ok(())
         })
@@ -364,6 +372,9 @@ impl Store {
                 [id.to_string()],
                 session,
             )?;
+            tx.execute("DELETE FROM agent_creations WHERE session_id IN (SELECT id FROM sessions WHERE id=?1 OR root_id=?1) OR source_session IN (SELECT id FROM sessions WHERE id=?1 OR root_id=?1)",[id.to_string()]).map_err(db)?;
+            tx.execute("DELETE FROM host_operations WHERE owner_session IN (SELECT id FROM sessions WHERE id=?1 OR root_id=?1)",[id.to_string()]).map_err(db)?;
+            tx.execute("DELETE FROM goals WHERE session_id IN (SELECT id FROM sessions WHERE id=?1 OR root_id=?1)",[id.to_string()]).map_err(db)?;
             tx.execute(
                 "DELETE FROM sessions WHERE id=?1 OR root_id=?1",
                 [id.to_string()],
@@ -471,396 +482,339 @@ fn query<T, P: rusqlite::Params>(
 }
 
 impl Store {
-    pub async fn debug_messages(
-        &self,
-        session: SessionId,
-        branch: Option<BranchId>,
-        before: Option<MessageId>,
-    ) -> Result<crate::DebugPage> {
-        self.call(move |c| messages::debug_messages(c, session, branch, before))
+    pub async fn item(&self, id: ash_core::ItemId) -> Result<Arc<ash_core::Item>> {
+        self.call(move |c| transactions::get_item(c, id).map(Arc::new))
             .await
     }
-
-    pub async fn message(&self, id: MessageId) -> Result<Arc<Message>> {
-        self.call(move |c| messages::message(c, id).map(Arc::new))
-            .await
+    pub async fn turn(&self, id: ash_core::TurnId) -> Result<ash_core::Turn> {
+        self.call(move |c| transactions::get_turn(c, id)).await
     }
-    pub async fn public_message(
-        &self,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<Arc<crate::MessageView>> {
-        self.call(move |c| messages::public_message(c, session, message))
-            .await
+    #[cfg(test)]
+    pub async fn items(&self, id: ash_core::TurnId) -> Result<Vec<ash_core::Item>> {
+        self.call(move |c| transactions::items(c, id)).await
     }
-    pub async fn history_page(
-        &self,
-        session: SessionId,
-        branch: BranchId,
-        position: crate::HistoryPosition,
-        limit: crate::HistoryLimit,
-    ) -> Result<crate::HistoryPage> {
-        self.call(move |c| messages::history_page(c, session, branch, position, limit))
-            .await
-    }
-    pub async fn process_page(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        position: crate::ProcessPosition,
-        temporary: Vec<crate::PartMetadata>,
-    ) -> Result<crate::ProcessPage> {
-        self.call(move |c| messages::process_page(c, session, message, position, &temporary))
-            .await
-    }
-    pub async fn tool_input(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        part: ash_core::PartId,
-    ) -> Result<serde_json::Value> {
-        self.call(move |c| messages::tool_input(c, session, message, part))
-            .await
-    }
-    pub async fn tool_result(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        part: ash_core::PartId,
-    ) -> Result<crate::ToolResultResponse> {
-        self.call(move |c| messages::tool_result(c, session, message, part))
-            .await
-    }
-    pub async fn queue_page(
-        &self,
-        session: SessionId,
-        branch: BranchId,
-        after: Option<ash_core::QueueOrder>,
-    ) -> Result<crate::QueuePage> {
-        self.call(move |c| messages::queue_page(c, session, branch, after))
-            .await
-    }
-    pub async fn communication_page(
-        &self,
-        root: SessionId,
-        before: Option<MessageId>,
-    ) -> Result<crate::CommunicationPage> {
-        self.call(move |c| messages::communication_page(c, root, before))
-            .await
-    }
-    pub async fn attachment(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        part: PartId,
-        position: u32,
-    ) -> Result<crate::Attachment> {
-        self.call(move |c| messages::attachment(c, session, message, part, position))
-            .await
-    }
-    pub async fn startable_input_pending(&self, branch: BranchId) -> Result<bool> {
-        self.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE branch_id=?1 AND delivery_kind='queued' AND input_mode IN ('followup','steer'))", [branch.to_string()], |r| r.get(0)).map_err(db)).await
-    }
-    pub async fn message_exists(&self, id: MessageId) -> Result<bool> {
-        self.call(move |c| messages::message_exists(c, id)).await
-    }
-    pub async fn promote_input(
-        &self,
-        branch: BranchId,
-        input: MessageId,
-        execution: MessageId,
-    ) -> Result<InputPromotion> {
-        self.call(move |c| messages::promote_input(c, branch, input, execution))
-            .await
-    }
-    pub async fn input_receivable(&self, branch: BranchId, execution: MessageId) -> Result<bool> {
-        self.call(move |c| messages::input_receivable(c, branch, execution))
-            .await
-    }
-    pub async fn inbox(&self, branch: BranchId) -> Result<Vec<Arc<Message>>> {
+    pub async fn item_exists(&self, id: ash_core::ItemId) -> Result<bool> {
         self.call(move |c| {
-            Ok(messages::inbox(c, branch)?
-                .into_iter()
-                .map(Arc::new)
-                .collect())
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(db)
         })
         .await
     }
-    pub async fn public_inputs(
+    pub async fn branch(&self, id: BranchId) -> Result<ash_core::TurnBranch> {
+        self.call(move |c| transactions::get_branch(c, id)).await
+    }
+    pub async fn branches(&self, session: SessionId) -> Result<Vec<ash_core::TurnBranch>> {
+        self.call(move |c| branch_records(c, session)).await
+    }
+    pub async fn context(
         &self,
-        session: SessionId,
-        ids: Vec<MessageId>,
-    ) -> Result<Vec<Arc<crate::MessageView>>> {
-        self.call(move |c| messages::public_inputs(c, session, ids))
+        id: BranchId,
+        current: Option<ash_core::TurnId>,
+    ) -> Result<Vec<(ash_core::Turn, Vec<ash_core::Item>)>> {
+        self.call(move |c| transactions::history(c, &transactions::get_branch(c, id)?, current))
             .await
     }
-    pub async fn input_messages(&self, ids: Vec<MessageId>) -> Result<Vec<Message>> {
-        self.call(move |c| messages::input_messages(c, ids)).await
-    }
-    pub async fn branches(&self, session: SessionId) -> Result<Vec<Branch>> {
-        self.call(move |c| messages::branches(c, session)).await
-    }
-    pub async fn branch(&self, id: BranchId) -> Result<Branch> {
-        self.call(move |c| messages::branch(c, id)).await
-    }
-    pub async fn history(&self, id: BranchId) -> Result<Vec<Arc<Message>>> {
-        self.call(move |c| {
-            Ok(messages::history(c, id)?
-                .into_iter()
-                .map(Arc::new)
-                .collect())
+    pub async fn startable_bots(&self) -> Result<Vec<SessionId>> {
+        self.call(|c| {
+            let sql = format!(
+                "SELECT s.id FROM bots b
+                 JOIN sessions s ON s.id=b.session_id
+                 LEFT JOIN bot_threads thread ON thread.session_id=b.session_id
+                 LEFT JOIN bots owner ON owner.session_id=thread.owner_id
+                 WHERE b.enabled=1 AND COALESCE(owner.enabled,1)=1 AND s.archived=0
+                 AND EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id
+                     WHERE t.branch_id=s.selected_branch_id AND t.state_kind='pending'
+                     AND json_extract(i.body,'$.submission.original_mode') IN ('followup','steer')
+                     AND {}) ORDER BY s.id",
+                bots::CHANNEL_INPUT_HAS_LIVE_ROUTE
+            );
+            query(
+                c,
+                &sql,
+                rusqlite::named_params! {":fixture": cfg!(test)},
+                |r| id(r, "id"),
+            )
         })
         .await
     }
-    pub async fn context(&self, id: BranchId) -> Result<Vec<Message>> {
-        self.call(move |c| messages::context(c, id)).await
-    }
-    #[cfg(test)]
-    pub async fn pending(&self, id: BranchId) -> Result<Vec<Arc<Message>>> {
+    pub async fn startable_input_pending(&self, id: BranchId) -> Result<bool> {
         self.call(move |c| {
-            Ok(messages::pending(c, id)?
-                .into_iter()
-                .map(Arc::new)
-                .collect())
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id
+                 WHERE t.branch_id=:branch AND t.state_kind='pending'
+                 AND json_extract(i.body,'$.submission.original_mode') IN ('followup','steer')
+                 AND {})",
+                bots::CHANNEL_INPUT_HAS_LIVE_ROUTE
+            );
+            c.query_row(
+                &sql,
+                rusqlite::named_params! {":branch": id.to_string(), ":fixture": cfg!(test)},
+                |r| r.get(0),
+            )
+            .map_err(db)
         })
         .await
     }
-    #[cfg(test)]
-    pub async fn communications(&self, root: SessionId) -> Result<Vec<Arc<Message>>> {
-        self.call(move |c| messages::communications(c, root)).await
-    }
-    #[cfg(test)]
-    pub async fn send(
+    pub async fn input_available(
         &self,
-        branch_id: BranchId,
-        id: MessageId,
-        input: Input,
-        source: Option<MessageRef>,
-        reply_to: Option<MessageRef>,
-    ) -> Result<(Arc<Message>, bool)> {
-        self.send_mode(
-            branch_id,
-            id,
-            input,
-            source,
-            reply_to,
-            ash_core::InputMode::Followup,
-        )
+        branch: BranchId,
+        turn: ash_core::TurnId,
+        promoted: std::collections::HashSet<ash_core::ItemId>,
+        reserved: std::collections::HashSet<ash_core::ItemId>,
+    ) -> Result<bool> {
+        self.call(move|c| {
+            let current=transactions::get_branch(c,branch)?;
+            if current.head!=Some(ash_core::TurnHead::Running {turn_id:turn}) {return Ok(false);}
+            c.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id WHERE t.branch_id=?1 AND t.state_kind='pending' AND i.id NOT IN (SELECT value FROM json_each(?3)) AND (json_extract(i.body,'$.submission.original_mode') IN ('steer','inject') OR (json_extract(i.body,'$.submission.original_mode')='followup' AND json_extract(i.body,'$.source.kind')='user' AND i.id IN (SELECT value FROM json_each(?2)))))",params![branch.to_string(),encode(&promoted)?,encode(&reserved)?],|row|row.get(0)).map_err(db)
+        }).await
+    }
+    pub async fn inbox(&self, branch: BranchId) -> Result<Vec<Arc<ash_core::Item>>> {
+        self.call(move |c| {
+            transactions::pending(c, branch)?
+                .into_iter()
+                .map(|turn| match turn.state {
+                    ash_core::TurnState::Pending { first_item } => {
+                        transactions::get_item(c, first_item).map(Arc::new)
+                    }
+                    _ => Err(AppError::Conflict.into()),
+                })
+                .collect()
+        })
         .await
     }
-}
-pub(super) fn submit_in(
-    tx: &rusqlite::Transaction<'_>,
-    branch_id: BranchId,
-    id: MessageId,
-    input: Input,
-    origin: ash_core::InputOrigin,
-    reply_to: Option<MessageRef>,
-    mode: ash_core::InputMode,
-) -> Result<(Message, bool)> {
-    let title = input
-        .title()
-        .map(|text| text.chars().take(100).collect::<String>());
-    let submitted = messages::enqueue_in(
-        tx,
-        messages::Submission {
-            mode,
-            id,
-            branch_id,
-            input,
-            origin,
-            reply_to,
-            created_at: now(),
-        },
-    )?;
-    if submitted.inserted {
-        tx.execute(
-            "UPDATE sessions SET title=coalesce(title,?2) WHERE id=?1",
-            params![submitted.message.session_id.to_string(), title],
-        )
-        .map_err(db)?;
-    }
-    Ok((submitted.message, submitted.inserted))
-}
-impl Store {
     pub async fn send_mode(
         &self,
-        branch_id: BranchId,
-        id: MessageId,
+        branch: BranchId,
+        id: ash_core::ItemId,
         input: Input,
-        source: Option<MessageRef>,
-        reply_to: Option<MessageRef>,
+        source: Option<ash_core::Reference>,
+        reply_to: Option<ash_core::Reference>,
         mode: ash_core::InputMode,
-    ) -> Result<(Arc<Message>, bool)> {
+    ) -> Result<(Arc<ash_core::Item>, bool)> {
         self.call(move |c| {
-            if let Some(reply) = &reply_to {
-                let canonical = messages::message(c, reply.message_id)?;
-                if canonical.session_id != reply.session_id
-                    || reply
-                        .part_id
-                        .is_some_and(|id| !canonical.parts.iter().any(|p| p.id == id))
-                {
-                    return Err(AppError::Conflict.into());
-                }
-            }
             let tx = c.transaction().map_err(db)?;
-            let (message, inserted) = submit_in(
+            let value = submit_in(
                 &tx,
-                branch_id,
+                branch,
                 id,
                 input,
-                source.map_or(ash_core::InputOrigin::User, |source| {
-                    ash_core::InputOrigin::Agent { source }
+                source.map_or(ash_core::MessageSource::User, |source| {
+                    ash_core::MessageSource::Agent { source }
                 }),
                 reply_to,
                 mode,
             )?;
             tx.commit().map_err(db)?;
-            Ok((Arc::new(message), inserted))
+            Ok((Arc::new(value.0), value.1))
         })
         .await
-    }
-    #[cfg(test)]
-    pub async fn claim(&self, branch: BranchId) -> Result<Option<(Arc<Message>, Arc<Message>)>> {
-        self.claim_authorized(branch, StartPermission::Resume).await
     }
     pub async fn claim_authorized(
         &self,
         branch: BranchId,
         permission: StartPermission,
-    ) -> Result<Option<(Arc<Message>, Arc<Message>)>> {
+    ) -> Result<Option<(Arc<ash_core::Item>, ash_core::Turn)>> {
         self.call(move |c| {
-            Ok(
-                messages::claim_authorized(c, branch, MessageId::new(), now(), permission)?
-                    .map(|(i, a)| (Arc::new(i), Arc::new(a))),
-            )
+            let tx = c.transaction().map_err(db)?;
+            let turn = transactions::admit_in(
+                &tx,
+                branch,
+                match permission {
+                    StartPermission::Queued => transactions::Admission::Queued,
+                    StartPermission::Resume => transactions::Admission::Resume,
+                },
+                &now(),
+            )?;
+            let result = turn
+                .map(|turn| {
+                    let first = transactions::items(&tx, turn.id)?
+                        .into_iter()
+                        .next()
+                        .ok_or(AppError::Conflict)?;
+                    Ok::<_, AshError>((Arc::new(first), turn))
+                })
+                .transpose()?;
+            tx.commit().map_err(db)?;
+            Ok(result)
         })
         .await
-    }
-    pub async fn compact(&self, branch: BranchId) -> Result<Arc<Message>> {
-        self.call(move |c| messages::compact(c, branch).map(Arc::new))
-            .await
     }
     pub async fn confirm(
         &self,
-        id: MessageId,
-        parts: impl Into<Arc<[Part]>>,
-        usage: Usage,
-        consumed: Vec<(MessageId, PartId)>,
-    ) -> Result<Arc<[Part]>> {
-        let parts = parts.into();
+        turn: ash_core::TurnId,
+        batch: transactions::Confirmation,
+        promoted: std::collections::HashSet<ash_core::ItemId>,
+    ) -> Result<(ash_core::Turn, Vec<ash_core::Item>)> {
         self.call(move |c| {
-            messages::confirm_batch(
-                c,
-                id,
-                parts,
-                usage,
-                &consumed
-                    .into_iter()
-                    .map(|(input, part)| messages::Consumption { input, part })
-                    .collect::<Vec<_>>(),
-            )
+            let tx = c.transaction().map_err(db)?;
+            let turn = transactions::confirm_in(&tx, turn, &batch, &promoted)?;
+            let items = transactions::items(&tx, turn.id)?;
+            tx.commit().map_err(db)?;
+            Ok((turn, items))
         })
         .await
-    }
-    #[cfg(test)]
-    pub async fn finish(
-        &self,
-        id: MessageId,
-        result: MessageResult,
-        usage: Usage,
-    ) -> Result<Arc<Message>> {
-        self.finish_execution(id, result, usage)
-            .await
-            .map(|(message, _)| message)
     }
     pub async fn finish_execution(
         &self,
-        id: MessageId,
-        result: MessageResult,
+        id: ash_core::TurnId,
+        result: ash_core::TurnResult,
         usage: Usage,
-    ) -> Result<(Arc<Message>, Option<Arc<Message>>)> {
+    ) -> Result<(ash_core::Turn, Option<Arc<ash_core::Item>>)> {
         self.call(move |c| {
-            messages::finish_header(c, id, result, now(), usage)
-                .map(|(message, notice)| (Arc::new(message), notice.map(Arc::new)))
+            let tx = c.transaction().map_err(db)?;
+            let at = now();
+            let queue_reply = matches!(
+                result,
+                ash_core::TurnResult::Stopped(ash_core::StopReason::EndTurn)
+            ) && tx
+                .query_row(
+                    "SELECT state_kind='running' FROM turns WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .map_err(db)?
+                .unwrap_or(false);
+            let turn = transactions::finish_in(&tx, id, result, usage, &at)?;
+            if queue_reply {
+                bots::enqueue_finished_reply(&tx, &turn, &at)?;
+            }
+            let report = requests::finish_in(&tx, &turn)?.map(Arc::new);
+            tx.commit().map_err(db)?;
+            Ok((turn, report))
         })
         .await
     }
-    pub async fn withdraw(&self, session: SessionId, id: MessageId) -> Result<Arc<Message>> {
-        self.call(move |c| messages::withdraw(c, session, id, now()).map(Arc::new))
-            .await
-    }
-    pub async fn fork(
+    pub async fn withdraw(
         &self,
         session: SessionId,
-        id: BranchId,
-        after: Option<MessageId>,
-        revision: u64,
-    ) -> Result<Branch> {
-        self.call(move |c| messages::fork(c, session, id, after, revision))
-            .await
-    }
-    pub async fn regenerate(
-        &self,
-        assistant: MessageId,
-        branch: BranchId,
-        input: MessageId,
-        revision: u64,
-    ) -> Result<(Branch, Arc<Message>, bool)> {
+        id: ash_core::ItemId,
+    ) -> Result<Arc<ash_core::Item>> {
         self.call(move |c| {
-            let (b, v) = messages::regenerate(c, assistant, branch, input, revision, now())?;
-            Ok((b, Arc::new(v.message), v.inserted))
+            let owner: Option<SessionId> = c
+                .query_row(
+                    "SELECT session_id FROM items WHERE id=?1",
+                    [id.to_string()],
+                    |row| crate::storage::id(row, "session_id"),
+                )
+                .optional()
+                .map_err(db)?;
+            if owner != Some(session) {
+                return Err(AppError::NotFound.into());
+            }
+            transactions::withdraw(c, id, &now()).map(Arc::new)
         })
         .await
-    }
-    pub async fn edit(
-        &self,
-        user: MessageId,
-        branch: BranchId,
-        revision: u64,
-    ) -> Result<(Branch, Input)> {
-        self.call(move |c| messages::edit(c, user, branch, revision))
-            .await
-    }
-    pub async fn select_branch(
-        &self,
-        session: SessionId,
-        branch: BranchId,
-        revision: u64,
-    ) -> Result<Branch> {
-        self.call(move |c| messages::select(c, session, branch, revision))
-            .await
     }
     pub async fn queued_count(&self, session: SessionId) -> Result<usize> {
-        self.call(move|c|c.query_row("SELECT count(*) FROM messages WHERE branch_id=(SELECT selected_branch_id FROM sessions WHERE id=?1) AND delivery_kind='queued'",[session.to_string()],|r|r.get::<_,u32>(0)).map(|v|v as usize).map_err(db)).await
+        self.call(move|c|c.query_row("SELECT count(*) FROM turns WHERE branch_id=(SELECT selected_branch_id FROM sessions WHERE id=?1) AND state_kind='pending'",[session.to_string()],|r|r.get::<_,u32>(0)).map(|n|n as usize).map_err(db)).await
     }
-    pub async fn last_result(&self, session: SessionId) -> Result<Option<MessageResult>> {
-        self.call(move|c|c.query_row("SELECT result FROM messages WHERE id=(SELECT head_message_id FROM branches WHERE id=(SELECT selected_branch_id FROM sessions WHERE id=?1))",[session.to_string()],|r|r.get::<_,Option<String>>(0)?.map(decode).transpose()).optional().map(|v|v.flatten()).map_err(db)).await
+    pub async fn last_result(&self, session: SessionId) -> Result<Option<ash_core::TurnResult>> {
+        self.call(move |c| {
+            let selected: BranchId = c
+                .query_row(
+                    "SELECT selected_branch_id FROM sessions WHERE id=?1",
+                    [session.to_string()],
+                    |row| id(row, "selected_branch_id"),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or(AppError::NotFound)?;
+            let branch = transactions::get_branch(c, selected)?;
+            let Some(head) = branch.head else {
+                return Ok(None);
+            };
+            let id = match head {
+                ash_core::TurnHead::Running { turn_id }
+                | ash_core::TurnHead::Fixed {
+                    cursor: ash_core::TurnCursor::EndOfTurn { turn_id },
+                }
+                | ash_core::TurnHead::Fixed {
+                    cursor: ash_core::TurnCursor::ThroughItem { turn_id, .. },
+                } => turn_id,
+            };
+            Ok(match transactions::get_turn(c, id)?.state {
+                ash_core::TurnState::Finished { result, .. } => Some(result),
+                _ => None,
+            })
+        })
+        .await
     }
     pub async fn usage(&self, session: SessionId) -> Result<Usage> {
-        self.call(move|c|c.query_row("SELECT coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(generation_ms),0) generation_ms FROM messages WHERE session_id=?1",[session.to_string()],|r|Ok(Usage{input_tokens:natural(r,"input_tokens")?,output_tokens:natural(r,"output_tokens")?,generation_ms:natural(r,"generation_ms")?})).map_err(db)).await
-    }
-    pub async fn head_preview(&self, session: SessionId) -> Result<Option<crate::StepPreview>> {
-        self.call(move |c| messages::head_preview(c, session)).await
-    }
-    pub async fn copy_session(&self, source: SessionId, destination: SessionId) -> Result<()> {
-        self.call(move |c| messages::copy(c, source, destination))
-            .await
-    }
-}
-impl Store {
-    pub async fn prepare_branch(
-        &self,
-        session: SessionId,
-        action: crate::domain::BranchAction,
-        revision: u64,
-    ) -> Result<crate::domain::BranchPreparation> {
-        self.call(move |c| messages::prepare_branch(c, session, &action, revision))
-            .await
+        self.call(move|c|c.query_row("SELECT coalesce(sum(json_extract(state,'$.usage.input_tokens')),0) input_tokens,coalesce(sum(json_extract(state,'$.usage.output_tokens')),0) output_tokens,coalesce(sum(json_extract(state,'$.usage.generation_ms')),0) generation_ms FROM turns WHERE session_id=?1",[session.to_string()],|r|Ok(Usage {input_tokens:natural(r,"input_tokens")?,output_tokens:natural(r,"output_tokens")?,generation_ms:natural(r,"generation_ms")?})).map_err(db)).await
     }
 }
 
-fn create_session_in(tx: &rusqlite::Transaction<'_>, value: &Session) -> Result<()> {
+pub(crate) fn branch_records(
+    c: &Connection,
+    session: SessionId,
+) -> Result<Vec<ash_core::TurnBranch>> {
+    query(
+        c,
+        "SELECT id FROM branches WHERE session_id=?1 ORDER BY id",
+        [session.to_string()],
+        |row| id(row, "id"),
+    )?
+    .into_iter()
+    .map(|id| transactions::get_branch(c, id))
+    .collect()
+}
+
+pub(super) fn submit_in(
+    tx: &rusqlite::Transaction<'_>,
+    branch: BranchId,
+    id: ash_core::ItemId,
+    input: Input,
+    source: ash_core::MessageSource,
+    reply_to: Option<ash_core::Reference>,
+    mode: ash_core::InputMode,
+) -> Result<(ash_core::Item, bool)> {
+    let existing: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    let title = input
+        .title()
+        .map(|text| text.chars().take(100).collect::<String>());
+    let item = transactions::submit_in(
+        tx,
+        &transactions::SubmissionRequest {
+            branch_id: branch,
+            item_id: id,
+            turn_id: uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                format!("ash.turn/{id}").as_bytes(),
+            )
+            .into(),
+            input,
+            source,
+            mode,
+            reply_to,
+            created_at: now(),
+        },
+    )?;
+    if !existing {
+        tx.execute(
+            "UPDATE sessions SET title=coalesce(title,?2) WHERE id=?1",
+            params![item.session_id.to_string(), title],
+        )
+        .map_err(db)?;
+    }
+    Ok((item, !existing))
+}
+
+fn create_session_in(
+    tx: &rusqlite::Transaction<'_>,
+    value: &Session,
+    workspace: Option<ProjectId>,
+) -> Result<()> {
     get_project(tx, value.project_id)?;
     if let Some(parent) = value.parent_id {
         let parent = get_session(tx, parent)?;
@@ -874,8 +828,17 @@ fn create_session_in(tx: &rusqlite::Transaction<'_>, value: &Session) -> Result<
         return Err(AppError::Conflict.into());
     }
     tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,name,title,config,created_at,selected_branch_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?8)", params![value.id.to_string(), value.project_id.to_string(), value.parent_id.map(|v| v.to_string()), value.root_id.to_string(), value.name, value.title, encode(&value.config)?, value.created_at, value.selected_branch_id.to_string()]).map_err(db)?;
-    messages::create_root(tx, &Branch::root(value.selected_branch_id, value.id))?;
-    Ok(())
+    tx.execute(
+        "INSERT INTO branches(id,session_id,request,next_queue) VALUES(?1,?2,?3,1)",
+        params![
+            value.selected_branch_id.to_string(),
+            value.id.to_string(),
+            encode(&serde_json::json!({"kind":"root"}))?
+        ],
+    )
+    .map_err(db)?;
+    let workspace = workspaces::selected_in(tx, value, workspace)?;
+    workspaces::bind_in(tx, value.id, workspace)
 }
 
 #[cfg(test)]
@@ -883,7 +846,7 @@ mod schema_tests {
     use super::*;
 
     #[tokio::test]
-    async fn new_databases_use_schema_twenty_three_and_reopen() {
+    async fn new_databases_use_schema_thirty_five_and_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).await.unwrap();
         store.close().await.unwrap();
@@ -891,15 +854,15 @@ mod schema_tests {
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
-        let bots: i64 = database
+        assert_eq!(version, 35);
+        let bot_tables: i64 = database
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='bots'",
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('bots','channel_credentials')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(bots, 1);
+        assert_eq!(bot_tables, 2);
         drop(database);
         Store::open(directory.path())
             .await
@@ -910,7 +873,167 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn schema_twenty_two_requires_explicit_migration_before_recovery() {
+    async fn malformed_migration_sources_are_rejected_without_rewriting_the_database() {
+        for version in 27..=34 {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("ash.sqlite3");
+            let database = Connection::open(&path).unwrap();
+            database
+                .execute_batch(&format!(
+                    "CREATE TABLE original(value TEXT); INSERT INTO original VALUES('untouched'); PRAGMA user_version={version};"
+                ))
+                .unwrap();
+            drop(database);
+            let before = std::fs::read(&path).unwrap();
+
+            let error = Store::open(directory.path())
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            if version == 27 {
+                assert!(
+                    error.contains("expected the supported schema27 structure"),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    error.contains("could not upgrade") || error.contains("database facts"),
+                    "schema {version}: {error}"
+                );
+            }
+            assert_eq!(std::fs::read(path).unwrap(), before, "schema {version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_schema_is_rejected_without_suggesting_a_downgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ash.sqlite3");
+        let database = Connection::open(&path).unwrap();
+        database.execute_batch("PRAGMA user_version=36;").unwrap();
+        drop(database);
+        let before = std::fs::read(&path).unwrap();
+
+        let error = Store::open(directory.path())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("unsupported database schema 36; see MIGRATING.md"),
+            "{error}"
+        );
+        assert!(!error.contains("ash-migrate"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn an_unversioned_database_with_a_view_is_not_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ash.sqlite3");
+        let database = Connection::open(&path).unwrap();
+        database
+            .execute_batch("CREATE VIEW existing AS SELECT 1;")
+            .unwrap();
+        drop(database);
+        let before = std::fs::read(&path).unwrap();
+
+        let error = Store::open(directory.path())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("unrecognized unversioned database schema"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn older_goal_schemas_are_rejected_before_recovery() {
+        for version in [25, 26] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).await.unwrap();
+            store.close().await.unwrap();
+            let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+            if version == 25 {
+                database.execute_batch("DROP TABLE goals").unwrap();
+            }
+            database
+                .execute_batch(&format!("PRAGMA user_version={version};"))
+                .unwrap();
+            let before: Vec<(String, String)> = {
+                let mut statement = database
+                    .prepare(
+                        "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name",
+                    )
+                    .unwrap();
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .collect::<std::result::Result<_, _>>()
+                    .unwrap()
+            };
+            let error = match Store::open(directory.path()).await {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("schema {version} was accepted"),
+            };
+            assert!(
+                error.contains(&format!(
+                    "unsupported database schema {version}; see MIGRATING.md"
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                database
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                version
+            );
+            let mut statement = database
+                .prepare("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+                .unwrap();
+            let after: Vec<(String, String)> = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert_eq!(before, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_twenty_three_is_rejected_before_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
+        database.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('untouched'); PRAGMA user_version=23;").unwrap();
+        let error = match Store::open(directory.path()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("schema 23 was accepted"),
+        };
+        assert!(
+            error.contains("unsupported database schema 23; see MIGRATING.md"),
+            "{error}"
+        );
+        assert_eq!(
+            database
+                .query_row("SELECT value FROM original", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            database
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            23
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_twenty_two_is_rejected_before_recovery() {
         let directory = tempfile::tempdir().unwrap();
         let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
         database.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('untouched'); PRAGMA user_version=22;").unwrap();
@@ -918,7 +1041,10 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("schema 22 was accepted"),
         };
-        assert!(error.contains("migrate-schema23.py"), "{error}");
+        assert!(
+            error.contains("unsupported database schema 22; see MIGRATING.md"),
+            "{error}"
+        );
         assert_eq!(
             database
                 .query_row("SELECT value FROM original", [], |row| row
@@ -935,7 +1061,7 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn schema_twenty_one_requires_explicit_migration_before_recovery() {
+    async fn schema_twenty_one_is_rejected_before_recovery() {
         let directory = tempfile::tempdir().unwrap();
         let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
         database.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('untouched'); PRAGMA user_version=21;").unwrap();
@@ -943,7 +1069,10 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("schema 21 was accepted"),
         };
-        assert!(error.contains("migrate-schema22.py"), "{error}");
+        assert!(
+            error.contains("unsupported database schema 21; see MIGRATING.md"),
+            "{error}"
+        );
         assert_eq!(
             database
                 .query_row("SELECT value FROM original", [], |row| row
@@ -972,10 +1101,10 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("schema 20 was accepted"),
         };
-        assert!(error.contains("schema 20"), "{error}");
-        assert!(error.contains("migrate-schema21.py"), "{error}");
-        assert!(!error.contains("migrate-schema20.py"), "{error}");
-        assert!(!error.contains("Bot-worktree"), "{error}");
+        assert!(
+            error.contains("unsupported database schema 20; see MIGRATING.md"),
+            "{error}"
+        );
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
@@ -987,7 +1116,7 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn bot_worktree_schema_twenty_is_rejected_separately() {
+    async fn bot_worktree_schema_twenty_is_rejected_without_rewriting_data() {
         let directory = tempfile::tempdir().unwrap();
         let database = Connection::open(directory.path().join("ash.sqlite3")).unwrap();
         database
@@ -999,8 +1128,10 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("Bot-worktree schema 20 was accepted"),
         };
-        assert!(error.contains("Bot-worktree"), "{error}");
-        assert!(!error.contains("migrate-schema21.py"), "{error}");
+        assert!(
+            error.contains("unsupported database schema 20; see MIGRATING.md"),
+            "{error}"
+        );
         assert_eq!(
             database
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -1028,10 +1159,10 @@ mod schema_tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("schema 19 was accepted"),
         };
-        assert!(error.contains("expected 23"), "{error}");
-        assert!(error.contains("migrate-schema20.py"), "{error}");
-        assert!(error.contains("migrate-schema21.py"), "{error}");
-        assert!(!error.contains("migrate-schema19.py"), "{error}");
+        assert!(
+            error.contains("unsupported database schema 19; see MIGRATING.md"),
+            "{error}"
+        );
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();

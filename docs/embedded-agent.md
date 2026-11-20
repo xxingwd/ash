@@ -3,6 +3,12 @@
 `ash_agent::memory` 在 Tokio runtime 中直接组合现有 `Agent`、`ModelClient`、模型上下文和共享许可，
 不要求 App、Project、SQLite、Web 或全局配置。默认执行循环与持久 App 共用，不另建 Runner／调度器。
 
+执行内序列的公开 Rust 类型现为 `ash_core::ModelItem`（原 `Item`），ModelContext 与三种
+Provider 适配器直接使用它；没有旧名兼容别名。它不带持久身份／队列／执行生命周期，不是
+[Turn 模型](turn-model.md)的持久 Item。当前 App 已切换 schema28／RPC15；内存 SDK 无需
+这些持久表。外部 Rust 调用者须使用 `ModelItem` 构造模型投影，不能用持久的
+`ash_core::Item` 替代它，也不能从内存 SDK 的执行局部身份推导持久队列或权限。
+
 可运行示例与外部调用者测试：
 
 ```sh
@@ -53,6 +59,11 @@ SessionId／MessageId，也可使用 `RunRequest::new` 分配；这些身份无�
 - `RunResult.outcome` 保持原有 MessageResult／usage 形状；`error: Option<AshError>` 单独保留运行时
   原始错误类型。正常停止、Yield、取消、中断、截断仍从 outcome.result 判断，业务是否完成不能
   仅由正常终态推导。工具返回的业务错误仍是工具 Part 事实，不等于整次执行错误。
+- `RunResult.stats` 是独立的本地 `engine::ModelCallStats`：prepare次数/失败、请求准入拒绝、
+  容量请求/累计等待毫秒/超时和实际适配器attempts。包括摘要与transport retry；不加进Usage或
+  checkpoint，不证明请求已发送、Provider接受或收费。capacity_requests也含立即成功的获取，
+  request_rejections是检查失败数而不是去重用户请求。字段使用饱和累计，等待每次截去亚毫秒。
+  只有最终报告提供统计，Observer仍只提供原预览/usage，不是实时遥测或永久消耗账本。
 - 引擎 `run_with_failure` 与原 `run` 调用同一执行实现。模型协议错误、准备／预算失败、Inspect／
   Commit 等宿主确认错误不再统一字符串化后供 SDK 猜测；持久 App 仍使用既有结果序列化。
   Inspect 宿主错误展示不再带错误的 Provider `invalid upstream response` 包装。
@@ -68,6 +79,31 @@ SessionId／MessageId，也可使用 `RunRequest::new` 分配；这些身份无�
   但完成后的 JoinHandle 不可重复 poll。
 - `close_host()` 关闭确认宿主并取消执行，待应答请求明确失败，已确认事实仍保留；最终 typed 错误为
   StorageUnavailable。任务 panic／JoinError 独立返回，不伪装执行成功。
+
+## 模型容量等待
+
+共享Limits.models的每次获取有固定 `engine::MODEL_CAPACITY_TIMEOUT`（120秒）。准备/预算
+拒绝先于容量等待；同步prepare失败直接返回，正常transport retry和summary恢复沿原有限
+次数。不改变 `Limits {models,tools}` 的构造或增加未使用的配置。
+
+等待取消和超时都不扣适配器attempt额度；同刻就绪的取消优先，取得许可后调用前也再核对。
+适配器 `PreparedModelRequest::stream()` 立即报错仍计attempt，许可在退避前释放。120秒只限制
+本次获取，不是网络流、整个执行或Goal的累计期限；两次各119999ms获取可以成功，中间退避
+不计capacity_wait_ms。超时不自动retry等待，不推断任何未报告Provider用量。
+
+```rust,no_run
+use ash_agent::{engine::ModelCapacityTimeout, memory::RunResult};
+use ash_core::AshError;
+
+fn capacity_expired(result: &RunResult) -> bool {
+    matches!(&result.error, Some(AshError::Config(error))
+        if error.downcast_ref::<ModelCapacityTimeout>().is_some())
+}
+```
+
+公开typed错误在ExecutionReport.error与RunResult.error保留，持久App沿原Failed文本序列化；
+没有新增RPC错误类别、数据库字段或后台重试。此120秒默认失败边界及报告的新增stats字段是
+明确行为/SDK源码变化，完整说明见[MIGRATING](../MIGRATING.md)。
 
 ## 确认与资源边界
 

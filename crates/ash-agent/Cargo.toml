@@ -18,11 +18,13 @@ chrono = { workspace = true }
 async-trait = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 insta = { workspace = true }
 tempfile = { workspace = true }
 rmcp = { workspace = true, features = ["server"] }

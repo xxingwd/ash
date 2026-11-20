@@ -36,3 +36,16 @@ export function useSettingsRequest() {
 export async function loadProviders(signal: AbortSignal) {
   return api<Record<string, ProviderDefinition>>('/api/settings/models', { signal });
 }
+
+export type BuiltinProfile = {
+  name: string;
+  description: string;
+  instructions: string;
+  tools: string[] | null;
+  skills?: string[];
+  mcp_servers?: string[];
+};
+
+export async function loadBuiltinProfiles(signal: AbortSignal) {
+  return api<{ profiles: BuiltinProfile[] }>('/api/profiles', { signal });
+}

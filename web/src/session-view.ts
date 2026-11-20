@@ -65,6 +65,7 @@ function createSessionView(project: Project, sessionId: string | null, recovery:
       : { message: '', attachments: [] as ComposerAttachment[] };
   const [composer, setComposer] = createStore(initial);
   return {
+    project,
     projectId: project.id,
     target,
     setTarget,

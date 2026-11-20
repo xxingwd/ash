@@ -1,5 +1,5 @@
 use super::{EngineEvent, Sender};
-use ash_core::{AshError, Input, Item, MessageId, Part, PartBody, PartId};
+use ash_core::{AshError, Input, MessageId, ModelItem, Part, PartBody, PartId};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -23,10 +23,10 @@ impl InputBatch {
             provider: None,
         }
     }
-    pub fn items(&self) -> impl Iterator<Item = Arc<Item>> + '_ {
+    pub fn items(&self) -> impl Iterator<Item = Arc<ModelItem>> + '_ {
         self.inputs
             .iter()
-            .map(|input| Arc::new(Item::Input(input.content.clone())))
+            .map(|input| Arc::new(ModelItem::Input(input.content.clone())))
     }
 }
 

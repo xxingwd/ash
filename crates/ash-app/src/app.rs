@@ -1,11 +1,13 @@
 use crate::{
     domain::BranchAction,
-    runtime::{Command, Queued, Resources, Runtime},
+    harness::Resources,
+    runtime::{Command, Queued, Runtime},
     storage::{Result, Store},
-    AppConfig, BranchChange, Models, Observer, Project, Scope, SessionView,
+    AppConfig, BranchChange, Harness, Models, Observer, Project, Scope, SessionView,
 };
 use ash_core::{
-    AppError, AshError, BranchId, Input, Message, MessageId, PartId, ProjectId, SessionId,
+    AppError, AshError, BranchId, Input, Item, ItemId, ProjectId, SessionId, Turn, TurnCursor,
+    TurnId,
 };
 use std::{
     path::{Path, PathBuf},
@@ -37,6 +39,16 @@ impl App {
     }
     /// Open the same persistent host with explicitly supplied external model capabilities.
     pub async fn open(config: AppConfig, models: Arc<Models>) -> Result<Self> {
+        Self::open_with_harness(config, models, Harness::default()).await
+    }
+
+    /// Open the persistent host with explicitly supplied runtime capabilities.
+    /// Definitions are durable AgentConfig snapshots; injected resources are not persisted.
+    pub async fn open_with_harness(
+        config: AppConfig,
+        models: Arc<Models>,
+        harness: Harness,
+    ) -> Result<Self> {
         let store = Store::open(&config.data_dir).await?;
         let config = Arc::new(config);
         let selected = models
@@ -55,6 +67,7 @@ impl App {
             config.clone(),
             sender.downgrade(),
             bytes.clone(),
+            harness,
         ));
         let runtime = Runtime::new(store, resources, selected, models);
         let task = tokio::spawn(runtime.run(receiver, controls));
@@ -95,6 +108,14 @@ impl App {
     pub async fn projects(&self) -> Result<Vec<Project>> {
         self.call(false, 0, |reply| Command::Projects { reply })
             .await
+    }
+    /// Look up a registered workspace by its canonical directory, without filesystem I/O.
+    /// Unlike the navigation list, this includes workspaces owned by live Bots.
+    pub async fn registered_workspace(&self, directory: PathBuf) -> Result<Project> {
+        self.call(false, directory.as_os_str().len(), |reply| {
+            Command::RegisteredWorkspace { directory, reply }
+        })
+        .await
     }
     pub async fn create_project(
         &self,
@@ -173,6 +194,79 @@ impl App {
         })
         .await
     }
+    /// Create a root Session with a complete, fixed definition and resolved model.
+    /// This trusted Rust API never deserializes Tool/Extension executors from configuration.
+    /// Exact retries reuse the ID; a different definition under that ID conflicts.
+    pub async fn create_session_with_config(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        config: ash_agent::AgentConfig,
+    ) -> Result<()> {
+        self.create_configured_session(id, project_id, config, None)
+            .await
+    }
+
+    /// Fix a registered resource Project as the execution workspace, independently
+    /// of product ownership. This trusted API does not grant cross-Session authority.
+    pub async fn create_session_in_workspace(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        config: ash_agent::AgentConfig,
+        workspace: ProjectId,
+    ) -> Result<()> {
+        self.create_configured_session(id, project_id, config, Some(workspace))
+            .await
+    }
+
+    async fn create_configured_session(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        mut config: ash_agent::AgentConfig,
+        workspace: Option<ProjectId>,
+    ) -> Result<()> {
+        config.profile = config
+            .profile
+            .take()
+            .map(ash_agent::Profile::validate_configuration)
+            .transpose()?;
+        let weight = serde_json::to_vec(&config)
+            .map_err(|error| AshError::Config(error.into()))?
+            .len();
+        if let Some(workspace) = workspace {
+            let project = self
+                .call(false, weight, |reply| Command::PrepareConfiguredWorkspace {
+                    id,
+                    project_id,
+                    config: config.clone(),
+                    workspace,
+                    reply,
+                })
+                .await?;
+            let Some(project) = project else {
+                return Ok(());
+            };
+            crate::workspace::preflight(project.directory).await?;
+        }
+        self.call(false, weight, |reply| Command::CreateConfiguredSession {
+            id,
+            project_id,
+            config,
+            workspace,
+            reply,
+        })
+        .await
+    }
+
+    /// Inspect the fixed workspace reference without resolving files or enabling work.
+    /// The Session's project_id remains its product/list/subscription ownership.
+    pub async fn workspace(&self, session: SessionId) -> Result<Project> {
+        self.call(false, 0, |reply| Command::Workspace { session, reply })
+            .await
+    }
+
     pub async fn session(&self, id: SessionId) -> Result<SessionView> {
         self.call(false, 0, |reply| Command::Session { id, reply })
             .await
@@ -190,18 +284,14 @@ impl App {
         })
         .await
     }
-    pub async fn message(&self, id: MessageId) -> Result<Arc<Message>> {
-        self.call(false, 0, |reply| Command::Message { id, reply })
-            .await
-    }
-    /// Inspect all session records, or a branch's inherited path and detached inputs.
-    pub async fn debug_messages(
+    /// Read-only diagnostics, independent of the selected execution branch.
+    pub async fn debug_turns(
         &self,
         session_id: SessionId,
         branch_id: Option<BranchId>,
-        before: Option<MessageId>,
-    ) -> Result<crate::DebugPage> {
-        self.call(false, 0, |reply| Command::DebugMessages {
+        before: Option<TurnId>,
+    ) -> Result<crate::DebugTurnPage> {
+        self.call(false, 0, |reply| Command::DebugTurns {
             session_id,
             branch_id,
             before,
@@ -209,71 +299,80 @@ impl App {
         })
         .await
     }
-    pub async fn public_message(
+    pub async fn debug_items(
         &self,
         session_id: SessionId,
-        message_id: MessageId,
-    ) -> Result<Arc<crate::MessageView>> {
-        self.call(false, 0, |reply| Command::PublicMessage {
+        branch_id: Option<BranchId>,
+        turn_id: TurnId,
+        position: crate::ItemPosition,
+    ) -> Result<crate::ItemPage> {
+        self.call(false, 0, |reply| Command::DebugItems {
             session_id,
-            message_id,
+            branch_id,
+            turn_id,
+            position,
             reply,
         })
         .await
     }
-    /// Read only the requested durable text Parts, in execution order.
+    pub async fn debug_item_detail(
+        &self,
+        session_id: SessionId,
+        branch_id: Option<BranchId>,
+        item_id: ItemId,
+    ) -> Result<crate::ItemDetail> {
+        self.call(false, 0, |reply| Command::DebugItemDetail {
+            session_id,
+            branch_id,
+            item_id,
+            reply,
+        })
+        .await
+    }
+    /// Trusted Rust access to canonical facts; transport DTOs use filtered reads.
+    pub async fn item(&self, id: ItemId) -> Result<Arc<Item>> {
+        self.call(false, 0, |reply| Command::Item { id, reply })
+            .await
+    }
+    pub async fn turn(&self, id: TurnId) -> Result<Turn> {
+        self.call(false, 0, |reply| Command::Turn { id, reply })
+            .await
+    }
+    pub async fn public_item(
+        &self,
+        session_id: SessionId,
+        item_id: ItemId,
+    ) -> Result<crate::ItemDetail> {
+        self.call(false, 0, |reply| Command::PublicItem {
+            session_id,
+            item_id,
+            reply,
+        })
+        .await
+    }
+    /// Read requested durable message content, without fetching other item details.
     pub async fn confirmed_text(
         &self,
-        id: MessageId,
-        part_ids: Vec<PartId>,
-    ) -> Result<Vec<(PartId, String)>> {
+        turn_id: TurnId,
+        item_ids: Vec<ItemId>,
+    ) -> Result<Vec<(ItemId, String)>> {
         self.call(false, 0, |reply| Command::ConfirmedText {
-            id,
-            part_ids,
+            turn_id,
+            item_ids,
             reply,
         })
         .await
     }
-    pub async fn tool_input(
+    pub async fn item_image(
         &self,
         session_id: SessionId,
-        message_id: MessageId,
-        part_id: ash_core::PartId,
-    ) -> Result<crate::ToolInputResponse> {
-        self.call(false, 0, |reply| Command::ToolInput {
-            session_id,
-            message_id,
-            part_id,
-            reply,
-        })
-        .await
-    }
-    pub async fn tool_result(
-        &self,
-        session_id: SessionId,
-        message_id: MessageId,
-        part_id: ash_core::PartId,
-    ) -> Result<crate::ToolResultResponse> {
-        self.call(false, 0, |reply| Command::ToolResult {
-            session_id,
-            message_id,
-            part_id,
-            reply,
-        })
-        .await
-    }
-    pub async fn attachment(
-        &self,
-        session_id: SessionId,
-        message_id: MessageId,
-        part_id: ash_core::PartId,
-        position: u32,
+        item_id: ItemId,
+        content_index: u64,
     ) -> Result<crate::Attachment> {
         self.call(false, 0, |reply| Command::Attachment {
             session_id,
-            message_id,
-            part_id,
-            position,
+            item_id,
+            content_index,
             reply,
         })
         .await
@@ -325,14 +424,14 @@ impl App {
     pub async fn inputs(
         &self,
         session_id: SessionId,
-        input_ids: Vec<MessageId>,
-    ) -> Result<Vec<Arc<crate::MessageView>>> {
+        input_ids: Vec<ItemId>,
+    ) -> Result<Vec<crate::ItemOverview>> {
         if input_ids.is_empty() || input_ids.len() > 32 {
             return Err(AppError::Conflict.into());
         }
         self.call(
             false,
-            input_ids.len() * std::mem::size_of::<MessageId>(),
+            input_ids.len() * std::mem::size_of::<ItemId>(),
             |reply| Command::Inputs {
                 session_id,
                 input_ids,
@@ -345,13 +444,13 @@ impl App {
     pub async fn followup(
         &self,
         branch_id: BranchId,
-        message_id: MessageId,
+        item_id: ItemId,
         input: Input,
-        in_reply_to: Option<MessageId>,
+        in_reply_to: Option<ItemId>,
     ) -> Result<()> {
         self.submit(
             branch_id,
-            message_id,
+            item_id,
             input,
             in_reply_to,
             ash_core::InputMode::Followup,
@@ -362,13 +461,13 @@ impl App {
     pub async fn steer(
         &self,
         branch_id: BranchId,
-        message_id: MessageId,
+        item_id: ItemId,
         input: Input,
-        in_reply_to: Option<MessageId>,
+        in_reply_to: Option<ItemId>,
     ) -> Result<()> {
         self.submit(
             branch_id,
-            message_id,
+            item_id,
             input,
             in_reply_to,
             ash_core::InputMode::Steer,
@@ -379,13 +478,13 @@ impl App {
     pub async fn inject(
         &self,
         branch_id: BranchId,
-        message_id: MessageId,
+        item_id: ItemId,
         input: Input,
-        in_reply_to: Option<MessageId>,
+        in_reply_to: Option<ItemId>,
     ) -> Result<()> {
         self.submit(
             branch_id,
-            message_id,
+            item_id,
             input,
             in_reply_to,
             ash_core::InputMode::Inject,
@@ -395,16 +494,16 @@ impl App {
     async fn submit(
         &self,
         branch_id: BranchId,
-        message_id: MessageId,
+        item_id: ItemId,
         input: Input,
-        in_reply_to: Option<MessageId>,
+        in_reply_to: Option<ItemId>,
         mode: ash_core::InputMode,
     ) -> Result<()> {
         let bytes = input.byte_len();
         input.validate()?;
         self.call(false, bytes, |reply| Command::Send {
             branch_id,
-            message_id,
+            item_id,
             input,
             in_reply_to,
             mode,
@@ -416,13 +515,13 @@ impl App {
     pub async fn promote_input(
         &self,
         branch_id: BranchId,
-        message_id: MessageId,
-        execution_id: MessageId,
+        item_id: ItemId,
+        turn_id: TurnId,
     ) -> Result<()> {
         self.call(false, 0, |reply| Command::PromoteInput {
             branch_id,
-            message_id,
-            execution_id,
+            item_id,
+            turn_id,
             reply,
         })
         .await
@@ -432,7 +531,7 @@ impl App {
             .await
     }
     /// Explicit complete selected history for export and non-interactive consumers.
-    pub async fn export_history(&self, session_id: SessionId) -> Result<Vec<Arc<Message>>> {
+    pub async fn export_history(&self, session_id: SessionId) -> Result<Vec<(Turn, Vec<Item>)>> {
         self.call(false, 0, |reply| Command::ExportHistory {
             session_id,
             reply,
@@ -465,7 +564,7 @@ impl App {
         &self,
         session_id: SessionId,
         branch_id: BranchId,
-        after: Option<MessageId>,
+        after: Option<TurnCursor>,
         revision: u64,
     ) -> Result<BranchChange> {
         self.change_branch(
@@ -478,18 +577,18 @@ impl App {
     pub async fn regenerate(
         &self,
         session_id: SessionId,
-        assistant: MessageId,
+        turn_id: TurnId,
         branch_id: BranchId,
-        input: MessageId,
+        input_item_id: ItemId,
         revision: u64,
     ) -> Result<BranchChange> {
         self.change_branch(
             session_id,
             revision,
             BranchAction::Regenerate {
-                assistant,
+                turn_id,
                 branch_id,
-                input,
+                input_item_id,
             },
         )
         .await
@@ -497,12 +596,16 @@ impl App {
     pub async fn edit(
         &self,
         session_id: SessionId,
-        user: MessageId,
+        item_id: ItemId,
         branch_id: BranchId,
         revision: u64,
     ) -> Result<BranchChange> {
-        self.change_branch(session_id, revision, BranchAction::Edit { user, branch_id })
-            .await
+        self.change_branch(
+            session_id,
+            revision,
+            BranchAction::Edit { item_id, branch_id },
+        )
+        .await
     }
     pub async fn select_branch(
         &self,
@@ -513,18 +616,27 @@ impl App {
         self.change_branch(session_id, revision, BranchAction::Select { branch_id })
             .await
     }
-    pub async fn withdraw(&self, session_id: SessionId, message_id: MessageId) -> Result<()> {
+    pub async fn withdraw(&self, session_id: SessionId, item_id: ItemId) -> Result<()> {
         self.call(false, 0, |reply| Command::Withdraw {
             session_id,
-            message_id,
+            item_id,
             reply,
         })
         .await
     }
-    pub async fn cancel(&self, session_id: SessionId, message_id: MessageId) -> Result<()> {
+    pub async fn cancel(&self, session_id: SessionId, turn_id: TurnId) -> Result<()> {
+        self.call(true, 0, |reply| Command::CancelTurn {
+            session_id,
+            turn_id,
+            reply,
+        })
+        .await
+    }
+    /// Cancel the active execution owning a specific input, without confusing identities.
+    pub async fn cancel_input(&self, session_id: SessionId, item_id: ItemId) -> Result<()> {
         self.call(true, 0, |reply| Command::Cancel {
             session_id,
-            message_id,
+            item_id,
             reply,
         })
         .await

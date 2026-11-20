@@ -1,13 +1,18 @@
-# 消息摘要与上下文压缩
+# 消息摘要与上下文压缩（schema 28／RPC 15）
 
-更新日期：2026-11-14。本文描述当前源码策略；不代表运行中的服务已经更新，也不代表完成了真实
+更新日期：2026-11-17。本文描述当前 Turn／Item 源码策略；schema 27 的 Message／Part 是迁移来源，
+不是默认 App 的在线存储。本文不代表运行中的服务已经更新，也不代表完成了真实
 Provider 的摘要质量、缓存、费用或延迟基准。持久化与公开契约以 [DESIGN.md](../DESIGN.md)、
 [PROTOCOL.md](../PROTOCOL.md) 和 [MIGRATING.md](../MIGRATING.md) 为准。
 
 ## 策略与预算
 
-压缩只替换模型上下文投影，不删除原始 Message、Part、工具结果或图片，不重跑历史工具或重投
-协作消息。界面折叠不改变模型输入，累计 Usage 也不表示当前上下文占用。
+压缩只替换模型上下文投影，不删除原始 Turn、Item、工具参数／结果或图片，不重跑历史工具或重投
+协作输入。输入是具有独立 ItemId 的 canonical Message Item，执行身份是 TurnId；执行内临时 Part
+不是持久 Message／Part。`turn_context::project` 直接消费选中路径上的 `(Turn, Vec<Item>)`；
+入站 Item 由 `turn_parts::input` 保留可信来源包装和图文顺序，Channel 的 request ID 使用原
+canonical ItemId，不以 TurnId 或临时 PartId 代替。界面折叠不改变模型输入，累计 Usage 也不表示
+当前上下文占用。
 
 预算以协议翻译、过滤和最终模型配置之后的 prepared request 为依据，估算、校验和同次重试发送
 复用同一份请求。HTTP JSON 形状估算属于 `ash-protocol`；`ash-core` 提供共享类型、视觉规则及
@@ -40,16 +45,26 @@ system、工具 schema、摘要、近期原文和协议开销，不能只检查�
 
 ## 覆盖范围与交接内容
 
-模型上下文由最新有效摘要与未覆盖后缀构成。成功 Summary 的 `covered_through` 指向所选父链
-中的 Message；可选 `covered_part` 进一步表示同一 Message 内的已确认 Part 边界，覆盖包含
-该 Part。没有 `covered_part` 时覆盖整个 Message。PartId 是持久身份，不是内存 Item 下标。
+模型上下文由最新有效摘要与未覆盖后缀构成。持久 `ItemBody::Summary` 的 Finished 状态以
+`covered: TurnCursor` 指定覆盖端点：`EndOfTurn { turn_id }` 覆盖已结束 Turn 的固定末端，
+`ThroughItem { turn_id, item_id }` 覆盖到该 Item（含该项）。Item 位置只用于排序，不代替稳定身份。
+端点必须由实际加载的选中父路径证明：不能引用自身、未来 Item、旁支，或把仅加载到某 Item 的
+前缀扩大成整个 Turn；正在运行的 Turn 也不能用固定 `EndOfTurn` 代替动态头。
+
+唯一 `CompactionPlan` 保存 `covered`、`prefix` 和 `execution`：历史半轮同样可能使用
+`ThroughItem`，但不因此成为当前 exchange 的压缩。应用计划时按 `execution` 区分历史前缀与
+当前执行前缀，不凭游标形状推断。
 
 - 历史压缩按近期预算从新到旧保留连续原文后缀；超长执行还可选择已确认的回复边界，不无限
   保留整个当前 exchange。最新不可拆交互可以超过近期目标，因此 16% 不是硬截断线。
+  同 Turn 的未覆盖输入／输出及后续追加内容仍保留；遍历期间保留覆盖后的 owner，最终才移除
+  已结束且完全覆盖、没有剩余输出的 continuation exchange，不制造空的历史输入。
 - 切点不拆未闭合工具批次；计划后的保留尾部及之后追加的内容继续保留。阈值压力优先已有
   历史计划，硬超限优先可用的执行内计划，再回退历史计划。
 - 空闲 `session/compact` 与自动压缩共用摘要生成、候选校验和原子确认；仅有一个已完成的
-  exchange 时，手动压缩可以覆盖它（包括含图交换）。手动操作完成后不自动续跑正常回答。
+  exchange 时，手动压缩可以覆盖它（包括含图交换）。手动操作创建独立 Compaction Turn，不造
+  用户输入 Item，完成后不自动续跑正常回答。空 Compaction 或尚未生成 Summary 就失败的执行
+  仍保留真实 Turn、结果、父游标和用量，不伪造成功摘要或额外模型 exchange。
 - 图片不作为范围选择的屏障。原始输入、接收输入及工具附件中的图片在摘要 JSON 中用编号标记
   位置，并作为同一次请求的真实图片内容发送给当前模型；标记不是文件路径或工具回读引用。
   摘要模型须支持这些图片输入；不支持或图片仍超出请求预算时明确失败，保留原投影，不静默剥图。
@@ -69,6 +84,10 @@ system、工具 schema、摘要、近期原文和协议开销，不能只检查�
 
 ## 数据流与原子确认
 
+手动压缩先以ModelRequest观察候选工具快照，使压前完整估算也计实际schema；这不安装上下文
+或工具。摘要后仍重新观察动态来源，避免等待期间的变化被丢失；如果新工具导致最终收益不足，
+仍按原门槛拒绝，不把准备开销漏计为“压缩收益”。
+
 ```text
 选中父链的已确认事实 + 有效模型／能力配置
   → protocol 准备最终请求
@@ -76,25 +95,50 @@ system、工具 schema、摘要、近期原文和协议开销，不能只检查�
   → 无压力：发送已验证请求
   → 有压力／手动：选择安全前缀
       → 构造有限摘要输入 → 独立预算检查 → 有限调用／缩容
-      → 将交接摘要应用于最新上下文，保留未覆盖尾部
-      → 从冻结 Context 段落重建 system，校验完整正常候选及收益
+      → 将交接摘要应用于原快照，保留未覆盖尾部与正确覆盖游标
+      → ModelRequest重观察动态来源，刷新候选Context／工具声明
+      → 以候选冻结段落重建system，校验完整正常请求及收益
       → Summary + ContextBaseline + 累计用量原子确认
       → 确认成功后安装；自动执行复用同一已验证正常请求
 ```
 
-有效 Instructions、Skills、MCP 和环境由已确认的冻结 Context 恢复，不靠摘要文本重建规则。
-手动压缩也必须准备实际有效的工具声明，不能以空 schema 校验后在下一次正常请求才补入工具；
-准备能力不意味着重读并替换已冻结的 Instructions。成功 baseline 保存包括保留尾部变化的最新
-有效 Context 和完整 system 字节，重启直接恢复这些字节。
+Instructions、Skills、MCP、环境和Goal不靠摘要文本重建。摘要调用完成后，以ModelRequest边界
+从当前来源重观察动态事实，将pending Context和实际工具声明纳入**同一成功候选**；不能用旧
+schema或空schema验完后再补工具。Core/Profile仍固定并拒变；动态Instructions/Section可在
+新窗口更新，而不是要求等下一模型循环。相同 typed 值沿用原冻结正文，历史 Items 不回写。
+先按原覆盖游标应用压缩，再 rebasing，避免清除 Context 模型项改变覆盖位置；来源失败不静默
+当作撤销，不确认半个成功 Summary。新的 ContextBaseline Item 保存本候选的完整 Context/system，重开直接
+恢复保存字节、不重读今日外部环境改写过去；下一正常执行再观察来源。
 
-Summary 以同一 PartId 从临时 Running 转为已确认 Finished、Failed 或 Cancelled；只有 Finished
-携带正文和覆盖范围并替换投影。生成失败、无收益、取消或确认拒绝都不安装候选。即使原请求在
-软阈值下仍能发送，压缩失败后本次也停止并报告原因，不偷偷回退原请求。Provider 上下文拒绝由
+Goal有独立结构化Store事实：摘要即使写着旧目标，手动摘要前/期间Edit/Clear/Complete也应
+在候选观察中投影当前目标或撤销Section。已接纳自动根执行可以收尾，人工介入撤未来grant，
+摘要调用不算新根轮；无进展/轮数到限仍等待人工，重启不从摘要/baseline恢复自动资格。普通
+用户约束仍可留在原始消息，不要求全部变成Goal字段。公开组合回归见
+`crates/ash-app/tests/goal_compaction.rs`，有限授权契约见[Goal](goals.md)。
+
+Summary 在执行内以临时 Part 展示 Running 状态，由 `turn_parts::body` 转为持久 Summary Item；
+只有已确认 Finished 携带正文和 `TurnCursor`，并替换投影。引擎临时 SummaryProgress 中的旧
+MessageId／PartId 字段不是另一套持久覆盖模型，宿主在确认边界解析为真实 Turn／Item 端点。
+生成失败、无收益、取消或确认拒绝都不安装成功候选。即使原请求在软阈值下仍能发送，压缩失败后
+本次也停止并报告原因，不偷偷回退原请求。Provider 上下文拒绝由
 协议层归一为类型化错误，执行器只据此有限恢复，不把确定的容量错误当作普通网络重试。
 
-确认后的基准与输入消费沿既有事务语义处理：不消费尚未确认的 batch，不回滚已确认接收事实，
-失败和摘要调用的真实用量仍累计。重开不重发摘要或自动重试已终止执行。Fork 只读取选中父链，
-不继承分支未来摘要；Copy 重映射内部 Message／Part 覆盖引用。原始历史保持可读。
+输入消费与摘要确认各有明确边界：submit、准入、Stage 或 baseline 确认都不单独证明首输入已消费。
+普通请求的候选模型上下文通过准备、token／payload 检查并取得真实模型容量后，执行器等待宿主
+`AcceptInput` 原子确认；这表示模型投影接纳，**不是 Provider 收件或执行回执**。首次有额外输入时，
+先完成该接纳再确认批次，持同一模型许可进入首个请求，不重复等待容量，也不改变最终响应后的
+Closing 读取边界。若期间需要先做摘要，则释放所持普通请求许可，让摘要独立准入；摘要后普通
+请求重新准入，避免单槽容量自锁。摘要请求使用自身预算与容量，不冒充普通首输入接纳。
+
+执行内 `Received` 只标记已解析批次，不生成持久 Receipt Item：事务移动原 canonical 输入 Item，
+保留它的身份、来源和顺序。若 Summary 端点落在该批次，宿主通过本次执行的精确映射解析到批次
+末尾输入 Item；不能把临时 receipt ID 当作已存在的持久 Item，或根据正文猜测消费。确认拒绝不
+移动未确认输入，也不回滚先前已确认事实；失败与摘要调用的真实用量仍累计，不把累计值当作
+某次请求的输入占用。
+
+重开不重发摘要或自动重试已终止执行。Fork 只读取选中父路径及其有界端点，不继承分支未来摘要；
+Copy 重映射内部 Turn／Item 和覆盖游标。普通后续输入仍是新的 canonical Item，自动摘要不另造
+来源输入或授权。原始工具参数、结果、附件和历史保持可读。
 
 ## 用量校准、未知值与缓存
 
@@ -114,6 +158,12 @@ checkpoint 绑定路由／模型、prepared 协议及最终配置、system、sum
 纳入计费输入的本地粗估，而非输出预留。版本 1／2 checkpoint 均失效并回退完整重估，
 不改写旧记录，也不需要数据库 schema 迁移。
 
+`storage/turn_history.rs` 先按分支 `provider_floor: ProviderBoundary` 过滤不可复用的私有数据：
+`ThroughItem` 截至该 Item（含该项），`ThroughTurn` 截至该 Turn，并阻止运行中该轮后续确认数据
+跨边界复用；继承的其他分支数据、有效摘要覆盖前缀也不复用。随后 `turn_context::project` 仅在
+route／protocol／model 全部匹配时投影 continuation。过滤只作用于读取投影，不回写历史 Item。
+ContextBaseline、摘要和 continuation reset 继续使相关 continuation／预算检查点失效。
+
 保持前缀稳定有利于缓存，但完整压缩允许重建窗口。当前总结使用独立 JSON 输入，不承诺复用
 正常请求缓存；也不声称重建 system 必然使所有缓存失效。缓存、费用及延迟须真实 Provider
 实测，不能从本地 token 估算或合成摘要得出结论。
@@ -126,8 +176,10 @@ checkpoint 绑定路由／模型、prepared 协议及最终配置、system、sum
   摘要后都保留语义。真实摘要质量、缓存命中、费用和端到端延迟基准仍未运行。
 - 当前没有独立 microcompact、后台预摘要、原生 Provider compact、通用 tokenizer 或全模型
   视觉公式表；不通过只改内存或删除历史来绕过恢复语义。
-- 内部 checkpoint 使用已有 Part payload，本身不额外升级 schema／协议；当前服务端为 schema 23／v12。
-  新版可读旧的无 budget 标记，不代表旧二进制可读新 payload。降级需匹配旧备份，详见迁移说明。
+- checkpoint 保存在目标 ResponseEnd Item 的 budget 中，不是额外的输入消费或 Provider 回执。
+  历史 schema 24／RPC 12 是早期压缩基线，schema 27 的 Message／Part 是迁移来源；当前默认
+  在线模型为 schema 28／RPC 15。新二进制接受无 budget 标记的目标历史，不代表旧二进制可读
+  新模型。降级需匹配旧备份，详见迁移说明。
 
 | 入口 | 职责 |
 | --- | --- |
@@ -135,9 +187,17 @@ checkpoint 绑定路由／模型、prepared 协议及最终配置、system、sum
 | [ash-protocol/estimate.rs](../crates/ash-protocol/src/estimate.rs)、[lib.rs](../crates/ash-protocol/src/lib.rs)、[usage.rs](../crates/ash-protocol/src/usage.rs) | 最终请求估算、发送与 Provider 用量归一化 |
 | [ash-agent/compaction.rs](../crates/ash-agent/src/compaction.rs) | 压力、范围选择、交接请求及候选变换 |
 | [ash-agent/engine.rs](../crates/ash-agent/src/engine.rs) | 调用、重试、取消、校验、确认及运行中基准 |
-| [ash-app/context.rs](../crates/ash-app/src/context.rs)、[storage/messages.rs](../crates/ash-app/src/storage/messages.rs) | 选中路径投影、覆盖读取与恢复、事务存储 |
+| [ash-app/turn_context.rs](../crates/ash-app/src/turn_context.rs)、[turn_parts.rs](../crates/ash-app/src/turn_parts.rs) | 从有界 Turn／Item 路径投影模型上下文，转换执行内 Part 与 Summary 端点，不持久化 Message／Receipt |
+| [storage/turn_history.rs](../crates/ash-app/src/storage/turn_history.rs)、[transactions.rs](../crates/ash-app/src/storage/transactions.rs) | 选中父路径、provider 边界、覆盖证明与原子确认 |
 | [engine/tests/budget.rs](../crates/ash-agent/src/engine/tests/budget.rs) | 预算、收益、缩容、执行内范围及用量回归 |
 | [tests/compaction_readback.rs](../crates/ash-app/src/tests/compaction_readback.rs) | 重开／分支后的真实工具回读与失效反馈 |
+
+目标投影与转换的 12 个用例（`turn_context` 9 项、`turn_parts` 3 项），以及
+`compaction_readback` 的 3 项图片／历史回读用例已有实际通过记录；引擎最终持许可机制的
+库测试为 226／226 通过，涵盖首输入接纳成功／拒绝／取消、预排输入进入首个请求且仅一次容量
+准入，以及单槽摘要不自锁。相关入口见表内模块及 [tests/turn_engine.rs](../crates/ash-app/tests/turn_engine.rs)。
+这些是确定性本地回归，不等于全 workspace 最终验收或真实 Provider 摘要质量、缓存和计费证据，
+也不替换下列历史基线记录。
 
 实施状态、参数与历史验收记录见 [统一 TODO 的压缩基线](../todo.md#completed)，
 后续策略与真实 Provider 评估见其中的 [压缩模块](../todo.md#module-compaction)。

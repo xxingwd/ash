@@ -14,7 +14,6 @@ import { facts, header, interactionLocked, projectName, queue } from '../store';
 import { usePane } from '../session-context';
 import { projectOf, sessionIdOf, sessionOf, targetReady, viewOf, viewReady } from '../pane-target';
 import { readingFor } from '../pane-state';
-import { inputOf, inputText } from '../state';
 import { mutateSession } from '../controller';
 import { Icon, Spinner } from './icon';
 import { ComposerAttachments } from './composer-attachments';
@@ -69,7 +68,7 @@ export function ConversationHeader(props: { shell?: boolean }) {
           </Show>
         </h1>
       </div>
-      <Show when={state().branches.length > 1}>
+      <Show when={!pane.readOnly() && state().branches.length > 1}>
         <SelectField
           class={styles.branchSelect}
           variant="outlined"
@@ -104,12 +103,16 @@ function PendingInputs() {
     queue.version();
     const target = pane.target();
     const session = sessionIdOf(target);
-    const ids = session ? facts.queued(session).map((m) => m.id) : [];
+    const ids = session
+      ? facts
+          .queued(session)
+          .flatMap((turn) => (turn.state.kind === 'pending' ? [turn.state.first_item] : []))
+      : [];
     const observation = session ? subscriptions.identity(session) : undefined;
     // Observations, branch switches and queue pages install a baseline, not new live inputs.
     const scope =
       observation && session
-        ? `${session}/${observation}/${sessionOf(target)?.selected_branch_id}/${facts.queueNext.get(session)}`
+        ? `${session}/${observation}/${sessionOf(target)?.selected_branch_id}/${facts.queueNext(session)}`
         : undefined;
     motion.beforeUpdate(scope, ids);
     return ids;
@@ -118,7 +121,7 @@ function PendingInputs() {
   const next = () => {
     queue.version();
     const session = sessionIdOf(pane.target());
-    return session ? facts.queueNext.get(session) : null;
+    return session ? facts.queueNext(session) : null;
   };
   const more = async () => {
     const session = sessionIdOf(pane.target()),
@@ -163,45 +166,47 @@ function PendingInputs() {
                   {(id, index) => {
                     const [cancelling, setCancelling] = createSignal(false);
                     const [promoting, setPromoting] = createSignal(false);
-                    const message = () => {
+                    const item = () => {
                       queue.version();
-                      return facts.messages.get(id);
+                      return facts.items.get(id);
                     };
-                    const text = () => {
-                      const value = message();
-                      return value ? inputText(inputOf(value)) : '';
+                    const message = () => {
+                      const body = item()?.body;
+                      return body?.kind === 'message' ? body : undefined;
                     };
+                    const text = () =>
+                      message()
+                        ?.content.map((content) => (content.kind === 'text' ? content.text : '[图片]'))
+                        .join('\n') ?? '';
                     const canPromote = () => {
                       header.version();
-                      const value = message();
+                      const value = item();
+                      const turn = value && facts.turns.get(value.turn_id);
                       const session = sessionOf(pane.target());
                       return (
                         !promoting() &&
                         !cancelling() &&
                         targetReady(pane.target()) &&
-                        value?.origin?.kind === 'user' &&
-                        value.mode === 'followup' &&
-                        value.queue?.kind === 'queued' &&
-                        value.branch_id === session?.selected_branch_id &&
-                        !!session.active_message_id &&
+                        message()?.source.kind === 'user' &&
+                        message()?.submission?.original_mode === 'followup' &&
+                        turn?.state.kind === 'pending' &&
+                        turn.branch_id === session?.selected_branch_id &&
+                        !!session?.active_turn_id &&
                         !session.stopping
                       );
                     };
                     const promote = async () => {
                       if (!canPromote()) return;
-                      const value = message();
-                      const execution = sessionOf(pane.target())?.active_message_id;
+                      const value = item();
+                      const turn = value && facts.turns.get(value.turn_id);
+                      const execution = sessionOf(pane.target())?.active_turn_id;
                       const origin = paneOrigin(pane);
-                      if (!value || !execution || !origin) return;
+                      if (!turn || !execution || !origin) return;
                       setPromoting(true);
                       try {
                         await mutateSession(
                           'session/promote',
-                          {
-                            branch_id: value.branch_id,
-                            message_id: id,
-                            execution_id: execution,
-                          },
+                          { branch_id: turn.branch_id, input_item_id: id, turn_id: execution },
                           origin,
                         );
                       } finally {
@@ -214,7 +219,7 @@ function PendingInputs() {
                         cancelling() ||
                         promoting() ||
                         !targetReady(pane.target()) ||
-                        facts.messages.get(id)?.origin?.kind !== 'user'
+                        message()?.source.kind !== 'user'
                       );
                     };
                     const cancel = async () => {
@@ -226,7 +231,7 @@ function PendingInputs() {
                       try {
                         await mutateSession(
                           'session/withdraw',
-                          { session_id: session, message_id: id },
+                          { session_id: session, input_item_id: id },
                           origin,
                         );
                       } finally {
@@ -244,8 +249,8 @@ function PendingInputs() {
                         </span>
                         <span class="pending-mode">
                           <InputLead
-                            origin={message()?.origin ?? null}
-                            mode={message()?.mode ?? null}
+                            source={message()?.source ?? null}
+                            mode={message()?.submission?.original_mode ?? null}
                             inline
                           />
                         </span>
@@ -267,9 +272,9 @@ function PendingInputs() {
                           class="icon-button"
                           aria-label="取消待执行消息"
                           tooltip={
-                            message()?.origin?.kind === 'channel'
+                            message()?.source.kind === 'channel'
                               ? '频道输入不能在这里取消'
-                              : message()?.origin?.kind !== 'user'
+                              : message()?.source.kind !== 'user'
                                 ? 'Agent 投递不能在这里取消'
                                 : '取消待执行消息'
                           }
@@ -413,7 +418,7 @@ export function Composer() {
     const local = viewOf(target);
     if (!local) return hidden;
     const factsView = sessionOf(target);
-    const phase = factsView?.stopping ? 'cancelling' : factsView?.active_message_id ? 'running' : 'idle';
+    const phase = factsView?.stopping ? 'cancelling' : factsView?.active_turn_id ? 'running' : 'idle';
     const input = hasInput() || !!local.uncertain;
     const cancelling = local.inflight.action?.kind === 'cancel';
     const stopping = phase === 'cancelling' || cancelling;

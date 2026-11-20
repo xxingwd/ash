@@ -66,7 +66,7 @@ where
             let event = event.map_err(|error| ProtocolError::Request(error.to_string()))?;
             counts.frames += 1;
             let result = decoder.decode(&event.data).map_err(|error| {
-                tracing::warn!(%error, event_bytes = event.data.len(), "sse decode failed");
+                tracing::warn!(event_bytes = event.data.len(), "sse decode failed");
                 normalize_error(error)
             })?;
             let (items, closes_wire, error) = match result {
@@ -126,11 +126,16 @@ where
 fn log_model_event(item: &ModelEvent) {
     match item {
         ModelEvent::Text(_) | ModelEvent::Reasoning(_) | ModelEvent::Continuation(_) => {}
-        ModelEvent::ToolCall { id, name, .. } => {
-            tracing::debug!(tool_call_id = %id, tool = %name, "model tool call")
-        }
+        ModelEvent::ToolCall { .. } => tracing::debug!("model tool call"),
         ModelEvent::Usage(usage) => tracing::debug!(?usage, "model usage"),
-        ModelEvent::Stop(reason) => tracing::debug!(reason = %reason, "model stop"),
+        ModelEvent::Stop(reason) => {
+            let category = match reason {
+                StopReason::EndTurn => "end_turn",
+                StopReason::MaxTokens => "max_tokens",
+                StopReason::Other(_) => "other",
+            };
+            tracing::debug!(reason = category, "model stop");
+        }
     }
 }
 
@@ -183,6 +188,94 @@ mod tests {
     use super::*;
     use ash_core::{ModelEvent, StopReason};
     use tokio::io::AsyncWriteExt;
+
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_omit_provider_payloads_without_changing_stream_results() {
+        use tracing::instrument::WithSubscriber;
+        use tracing::level_filters::LevelFilter;
+
+        // With only one registered dispatch, tracing can cache `never` when an
+        // uncaptured test thread registers a callsite. Register a disabled
+        // dispatch first to keep the multi-dispatch path active during capture.
+        let _disabled_dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(LevelFilter::OFF)
+                .finish(),
+        );
+
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        async {
+            let errors = run_stream_results(
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"SECRET_ERROR_SENTINEL\"}}\n\n",
+                "/v1/messages",
+                crate::anthropic::AnthropicDecoder::default(),
+            )
+            .await;
+            assert!(matches!(errors.as_slice(), [Err(ProtocolError::Auth { message })] if message == "SECRET_ERROR_SENTINEL"));
+
+            let events = run_completions_stream(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"SECRET_ID_SENTINEL\",\"function\":{\"name\":\"SECRET_NAME_SENTINEL\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"SECRET_STOP_SENTINEL\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+            )
+            .await;
+            assert!(events.iter().any(|event| matches!(event, ModelEvent::ToolCall { id, name, arguments } if id.as_str() == "SECRET_ID_SENTINEL" && name == "SECRET_NAME_SENTINEL" && arguments == "{}")));
+            assert!(events.iter().any(|event| matches!(event, ModelEvent::Stop(StopReason::Other(reason)) if reason == "SECRET_STOP_SENTINEL")));
+            assert!(events.iter().any(|event| matches!(event, ModelEvent::Usage(usage) if usage.input_tokens == Some(3) && usage.output_tokens == Some(4))));
+
+            let events = run_responses_stream(
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"SECRET_KIND_SENTINEL\"},{\"type\":\"function_call\",\"name\":\"SECRET_OUTPUT_SENTINEL\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":6}}}\n\n",
+            )
+            .await;
+            assert!(events.iter().any(|event| matches!(event, ModelEvent::Stop(StopReason::EndTurn))));
+            assert!(events.iter().any(|event| matches!(event, ModelEvent::Usage(usage) if usage.input_tokens == Some(5) && usage.output_tokens == Some(6))));
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        for sentinel in [
+            "SECRET_ERROR_SENTINEL",
+            "SECRET_ID_SENTINEL",
+            "SECRET_NAME_SENTINEL",
+            "SECRET_STOP_SENTINEL",
+            "SECRET_KIND_SENTINEL",
+            "SECRET_OUTPUT_SENTINEL",
+        ] {
+            assert!(
+                !logs.contains(sentinel),
+                "sentinel leaked into logs: {logs}"
+            );
+        }
+        for expected in [
+            "sse decode failed",
+            "model tool call",
+            "model stop",
+            "Responses completion structure",
+        ] {
+            assert!(logs.contains(expected), "missing log {expected}: {logs}");
+        }
+    }
 
     /// Serve a single fixed-length SSE body over a raw TCP connection (then
     /// close it) and run `sse::stream` against it with the chat-completions

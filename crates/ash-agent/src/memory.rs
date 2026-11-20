@@ -103,6 +103,9 @@ pub struct RunResult {
     pub session_id: SessionId,
     pub outcome: engine::ExecutionOutcome,
     pub error: Option<AshError>,
+    /// Local preparation, capacity, and adapter-call counts; separate from provider Usage.
+    /// Available at completion, not through the latest-value Observer or persistent history.
+    pub stats: engine::ModelCallStats,
     /// Complete confirmed output, in confirmation order; excludes temporary output.
     pub parts: Vec<Part>,
 }
@@ -210,6 +213,7 @@ pub fn run(
             session_id: request.session_id,
             outcome: report.outcome,
             error: report.error,
+            stats: report.stats,
             parts,
         }
     });
@@ -263,7 +267,7 @@ impl Host {
                     None => break,
                 },
             };
-            if let Err(error) = self.handle(event) {
+            if let Err(error) = self.handle(event, cancellation) {
                 // Stage has no reply. Keep a sticky rejection so its Commit/Inspect
                 // gets the failure instead of acknowledging an earlier candidate.
                 self.staged = None;
@@ -293,9 +297,21 @@ impl Host {
         self.fault.map_or(Ok(()), Err)
     }
 
-    fn handle(&mut self, event: engine::EngineEvent) -> Result<(), AppError> {
+    fn handle(
+        &mut self,
+        event: engine::EngineEvent,
+        cancellation: &CancellationToken,
+    ) -> Result<(), AppError> {
         use engine::EngineEvent;
         match event {
+            EngineEvent::AcceptInput { message_id, reply } => {
+                let result = if cancellation.is_cancelled() {
+                    Err(AshError::Cancelled)
+                } else {
+                    self.check(message_id).map_err(Into::into)
+                };
+                let _ = reply.send(result);
+            }
             EngineEvent::Inbox { message_id, reply } => {
                 let _ = reply.send(self.check(message_id).map(|()| None).map_err(Into::into));
             }
@@ -581,10 +597,58 @@ mod tests {
         })
     }
     fn stage(host: &mut Host, parts: Vec<Part>) -> Result<(), AppError> {
-        host.handle(EngineEvent::Stage {
-            message_id: host.message_id,
-            parts: parts.into(),
-        })
+        host.handle(
+            EngineEvent::Stage {
+                message_id: host.message_id,
+                parts: parts.into(),
+            },
+            &CancellationToken::new(),
+        )
+    }
+
+    #[test]
+    fn initial_input_acknowledgement_checks_execution_and_cancellation() {
+        let mut host = host();
+        let cancellation = CancellationToken::new();
+        let (reply, received) = oneshot::channel();
+        host.handle(
+            EngineEvent::AcceptInput {
+                message_id: host.message_id,
+                reply,
+            },
+            &cancellation,
+        )
+        .unwrap();
+        assert!(matches!(received.blocking_recv(), Ok(Ok(()))));
+
+        let (reply, received) = oneshot::channel();
+        host.handle(
+            EngineEvent::AcceptInput {
+                message_id: MessageId::new(),
+                reply,
+            },
+            &cancellation,
+        )
+        .unwrap();
+        assert!(matches!(
+            received.blocking_recv(),
+            Ok(Err(AshError::App(AppError::Conflict)))
+        ));
+
+        cancellation.cancel();
+        let (reply, received) = oneshot::channel();
+        host.handle(
+            EngineEvent::AcceptInput {
+                message_id: host.message_id,
+                reply,
+            },
+            &cancellation,
+        )
+        .unwrap();
+        assert!(matches!(
+            received.blocking_recv(),
+            Ok(Err(AshError::Cancelled))
+        ));
     }
 
     #[test]

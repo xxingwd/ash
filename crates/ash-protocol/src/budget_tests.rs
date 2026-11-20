@@ -17,6 +17,56 @@ fn adapter(protocol: Protocol, options: Value) -> HttpAdapter {
 }
 
 #[test]
+fn provider_request_body_and_budget_key_use_the_same_native_options() {
+    let mut request = test_support::request(vec![]);
+    request.max_tokens = Some(123);
+    for (protocol, path, options, expected, reserve) in [
+        (
+            Protocol::AnthropicMessages,
+            "api.anthropic.com/v1/messages",
+            json!({"max_tokens": null, "temperature": 0.25}),
+            json!({"model": "test", "messages": [{"role": "user", "content": [{"type": "text", "text": "question"}]}], "stream": true, "max_tokens": null, "cache_control": {"type": "ephemeral"}, "temperature": 0.25}),
+            None,
+        ),
+        (
+            Protocol::Completions,
+            "api.openai.com/v1/chat/completions",
+            json!({"max_tokens": 456, "temperature": 0.25}),
+            json!({"model": "test", "messages": [{"role": "user", "content": "question"}], "stream": true, "stream_options": {"include_usage": true}, "max_tokens": 456, "temperature": 0.25}),
+            Some(456),
+        ),
+        (
+            Protocol::Responses,
+            "api.openai.com/v1/responses",
+            json!({"temperature": 0.25}),
+            json!({"model": "test", "input": [{"role": "user", "content": "question"}], "stream": true, "max_output_tokens": 123, "temperature": 0.25}),
+            Some(123),
+        ),
+    ] {
+        let (builder, estimate, key) = adapter(protocol, options).request(request.view()).unwrap();
+        let wire = builder.build().unwrap();
+        let body = wire.body().unwrap().as_bytes().unwrap();
+        assert_eq!(body, serde_json::to_vec(&expected).unwrap(), "{protocol}");
+        assert_eq!(estimate.output_reserve, reserve, "{protocol}");
+        assert_eq!(estimate.payload_bytes, Some(body.len()), "{protocol}");
+        let mut settings = expected;
+        let settings = settings.as_object_mut().unwrap();
+        settings.remove(if protocol == Protocol::Responses {
+            "input"
+        } else {
+            "messages"
+        });
+        assert_eq!(
+            key,
+            format!(
+                "{protocol}:https://{path}:{}",
+                serde_json::to_string(settings).unwrap()
+            )
+        );
+    }
+}
+
+#[test]
 fn route_output_reserve_matches_default_prepared_metadata() {
     for (protocol, options, expected) in [
         (Protocol::AnthropicMessages, json!({}), Some(8192)),
@@ -103,7 +153,7 @@ fn prepared_metadata_separates_final_output_reserve_transport_and_input() {
         (Protocol::Responses, "max_output_tokens"),
     ] {
         let adapter = adapter(protocol, json!({field: 2048}));
-        let body = adapter.body(request.view()).unwrap();
+        let body = adapter.body(request.view());
         let prepared = adapter.prepare(request.clone()).unwrap();
         let estimate = prepared.estimate().unwrap();
         assert_eq!(estimate.version, ash_core::REQUEST_ESTIMATE_VERSION);
@@ -303,7 +353,7 @@ fn budget_identity_tracks_final_configuration_but_not_appended_messages() {
     let mut appended = request.clone();
     appended
         .context
-        .append_current([Arc::new(Item::Text("answer".into()))])
+        .append_current([Arc::new(ModelItem::Text("answer".into()))])
         .unwrap();
     assert_eq!(
         before.budget_key(),
@@ -331,7 +381,7 @@ fn user_tool_attachment_and_child_message_images_ignore_encoded_size() {
                     ..ToolOutput::default()
                 }),
             ),
-            Item::Input(Arc::new(Input {
+            ModelItem::Input(Arc::new(Input {
                 content: vec![image(size)],
             })),
         ]);

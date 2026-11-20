@@ -70,7 +70,62 @@ struct Entry {
     model_id: ModelId,
     context_window: usize,
     provider: ProviderConfig,
-    client: OnceLock<Arc<dyn ModelClient>>,
+    client: OnceLock<Arc<BoundModel>>,
+}
+
+/// One prepared client and its provider model ID, independent of the catalog.
+struct BoundModel {
+    api_model: ModelId,
+    client: Arc<dyn ModelClient>,
+}
+
+impl BoundModel {
+    fn provider_request(&self, mut request: ModelRequest) -> ModelRequest {
+        request.model = self.api_model.clone();
+        request
+    }
+}
+
+impl ModelClient for BoundModel {
+    fn output_reserve(&self) -> Option<u32> {
+        self.client.output_reserve()
+    }
+
+    fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
+        self.client.prepare(self.provider_request(request))
+    }
+
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        self.client.stream(self.provider_request(request))
+    }
+}
+
+/// Execution metadata resolved from one configured route and its prepared client.
+pub(crate) struct ExecutionModel<'a> {
+    pub client: Arc<dyn ModelClient>,
+    pub api_model: &'a str,
+    pub continuation_protocol: &'static str,
+    pub context_window: usize,
+    pub input_budget: usize,
+}
+
+impl Entry {
+    fn bind(&self, client: Arc<dyn ModelClient>) -> Arc<BoundModel> {
+        Arc::new(BoundModel {
+            api_model: self.model_id.clone(),
+            client,
+        })
+    }
+
+    fn input_budget(&self, client: &dyn ModelClient) -> usize {
+        RequestEstimate {
+            input_tokens: 0,
+            output_reserve: client.output_reserve(),
+            payload_bytes: None,
+            version: REQUEST_ESTIMATE_VERSION,
+        }
+        .input_budget(self.context_window)
+    }
 }
 
 #[derive(Default)]
@@ -152,7 +207,7 @@ impl Models {
     /// Install an external model capability before opening the application host.
     pub fn with_client(mut self, id: &str, client: Arc<dyn ModelClient>) -> Result<Self> {
         let entry = self.entries.get_mut(id).context("unknown model")?;
-        entry.client = OnceLock::from(client);
+        entry.client = OnceLock::from(entry.bind(client));
         Ok(self)
     }
 
@@ -162,15 +217,35 @@ impl Models {
             .with_context(|| format!("unknown model '{id}'; use a configured provider/model"))
     }
 
-    pub fn prepare(&self, id: &str) -> Result<()> {
+    fn prepare_entry(&self, id: &str) -> Result<(&Entry, &Arc<BoundModel>)> {
         let entry = self.entry(id)?;
-        if entry.client.get().is_none() {
-            let mut provider = entry.provider.clone();
-            provider.api_key = resolve_key(provider.api_key.expose_secret())
-                .with_context(|| format!("cannot configure model '{id}'"))?;
-            let _ = entry.client.set(create_adapter(provider));
-        }
-        Ok(())
+        let client = match entry.client.get() {
+            Some(client) => client,
+            None => {
+                let mut provider = entry.provider.clone();
+                provider.api_key = resolve_key(provider.api_key.expose_secret())
+                    .with_context(|| format!("cannot configure model '{id}'"))?;
+                entry
+                    .client
+                    .get_or_init(|| entry.bind(create_adapter(provider)))
+            }
+        };
+        Ok((entry, client))
+    }
+
+    pub fn prepare(&self, id: &str) -> Result<()> {
+        self.prepare_entry(id).map(|_| ())
+    }
+
+    pub(crate) fn prepare_execution_model(&self, id: &str) -> Result<ExecutionModel<'_>> {
+        let (entry, client) = self.prepare_entry(id)?;
+        Ok(ExecutionModel {
+            client: client.clone(),
+            api_model: client.api_model.as_str(),
+            continuation_protocol: entry.provider.protocol.continuation_protocol(),
+            context_window: entry.context_window,
+            input_budget: entry.input_budget(client.as_ref()),
+        })
     }
 
     pub fn context_window(&self, id: &str) -> Result<usize> {
@@ -184,24 +259,7 @@ impl Models {
             .client
             .get()
             .context("model connection has not been prepared")?;
-        Ok(RequestEstimate {
-            input_tokens: 0,
-            output_reserve: client.output_reserve(),
-            payload_bytes: None,
-            version: REQUEST_ESTIMATE_VERSION,
-        }
-        .input_budget(entry.context_window))
-    }
-
-    pub(crate) fn api_model(&self, id: &str) -> Result<String> {
-        Ok(self.entry(id)?.model_id.as_str().to_owned())
-    }
-
-    /// Continuation tag written by the selected model's adapter.
-    ///
-    /// Responses stores `responses`, not the configuration name `openai-responses`.
-    pub(crate) fn continuation_protocol(&self, id: &str) -> Result<&'static str> {
-        Ok(self.entry(id)?.provider.protocol.continuation_protocol())
+        Ok(entry.input_budget(client.as_ref()))
     }
 
     pub fn choices(&self, current: &str, recent: &[String]) -> Vec<ModelOption> {
@@ -228,35 +286,24 @@ impl Models {
         choices
     }
 
-    fn route(&self, model: &ModelId) -> Result<(&dyn ModelClient, &ModelId), ProtocolError> {
+    fn route(&self, model: &ModelId) -> Result<&BoundModel, ProtocolError> {
         let entry = self
             .entry(model.as_str())
             .map_err(|error| ProtocolError::InvalidRequest(error.to_string()))?;
-        let client = entry.client.get().ok_or_else(|| {
+        entry.client.get().map(Arc::as_ref).ok_or_else(|| {
             ProtocolError::InvalidRequest("model connection has not been prepared".into())
-        })?;
-        Ok((client.as_ref(), &entry.model_id))
-    }
-
-    fn route_request(
-        &self,
-        mut request: ModelRequest,
-    ) -> Result<(&dyn ModelClient, ModelRequest), ProtocolError> {
-        let (client, model) = self.route(&request.model)?;
-        request.model = model.clone();
-        Ok((client, request))
+        })
     }
 }
 
+// External SDK callers can still route individual requests through the catalog.
 impl ModelClient for Models {
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
-        let (client, request) = self.route_request(request)?;
-        client.prepare(request)
+        self.route(&request.model)?.prepare(request)
     }
 
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let (client, request) = self.route_request(request)?;
-        client.stream(request)
+        self.route(&request.model)?.stream(request)
     }
 }
 
@@ -489,10 +536,6 @@ providers:
         assert_eq!(entry.name, "Coding Display");
         assert_eq!(entry.context_window, 32000);
         assert_eq!(entry.provider.protocol, Protocol::Responses);
-        assert_eq!(
-            models.continuation_protocol("gateway/coding").unwrap(),
-            "responses"
-        );
         assert_eq!(
             entry.provider.base_url.as_deref(),
             Some("https://example.test")
@@ -762,16 +805,16 @@ providers:
         }
         let a = Arc::new(Capture(Default::default()));
         let b = Arc::new(Capture(Default::default()));
-        let first = entry("actual/model", "test");
-        let second = entry("actual/model", "test");
-        assert!(first.client.set(a.clone()).is_ok());
-        assert!(second.client.set(b.clone()).is_ok());
         let models = Models {
             entries: BTreeMap::from([
-                ("a/actual/model".into(), first),
-                ("b/actual/model".into(), second),
+                ("a/actual/model".into(), entry("actual/model", "test")),
+                ("b/actual/model".into(), entry("actual/model", "test")),
             ]),
-        };
+        }
+        .with_client("a/actual/model", a.clone())
+        .unwrap()
+        .with_client("b/actual/model", b.clone())
+        .unwrap();
         for id in ["a/actual/model", "b/actual/model", "a/actual/model"] {
             let request = ModelRequest {
                 model: ModelId::new(id),
@@ -788,6 +831,51 @@ providers:
         assert_eq!(*a.0.lock().unwrap(), ["actual/model", "actual/model"]);
         assert_eq!(*b.0.lock().unwrap(), ["actual/model"]);
     }
+
+    #[test]
+    fn bound_client_keeps_its_selected_reserve_and_provider_id_without_the_catalog() {
+        struct External(u32);
+        impl ModelClient for External {
+            fn output_reserve(&self) -> Option<u32> {
+                Some(self.0)
+            }
+
+            fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                assert_eq!(request.model.as_str(), "actual/model");
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+        let route = "chosen/actual/model";
+        let models = Models {
+            entries: BTreeMap::from([
+                (route.into(), entry("actual/model", "")),
+                ("other/actual/model".into(), entry("actual/model", "")),
+            ]),
+        }
+        .with_client(route, Arc::new(External(4321)))
+        .unwrap()
+        .with_client("other/actual/model", Arc::new(External(1234)))
+        .unwrap();
+        let execution = models.prepare_execution_model(route).unwrap();
+        assert_eq!(execution.api_model, "actual/model");
+        let client = execution.client;
+        drop(models);
+
+        assert_eq!(client.output_reserve(), Some(4321));
+        let request = ModelRequest {
+            model: ModelId::new(route),
+            session_id: None,
+            system: None,
+            context: Default::default(),
+            tools: vec![],
+            max_tokens: None,
+        };
+        let prepared = client.prepare(request.clone()).unwrap();
+        assert_eq!(prepared.estimate().unwrap().output_reserve, Some(4321));
+        let _stream = prepared.stream().unwrap();
+        let _stream = client.stream(request).unwrap();
+    }
+
     #[test]
     fn input_budget_uses_the_prepared_protocol_output_cap_and_shared_margin() {
         for (protocol, options) in [
@@ -820,8 +908,15 @@ providers:
             )
             .unwrap();
             assert!(models.input_budget("p/m").is_err());
-            models.prepare("p/m").unwrap();
-            assert_eq!(models.input_budget("p/m").unwrap(), 194976);
+            let execution = models.prepare_execution_model("p/m").unwrap();
+            assert_eq!(execution.api_model, "m");
+            assert_eq!(execution.client.output_reserve(), Some(4000));
+            assert_eq!(execution.context_window, 200_000);
+            if protocol == Protocol::Responses {
+                assert_eq!(execution.continuation_protocol, "responses");
+            }
+            assert_eq!(execution.input_budget, 194976);
+            assert_eq!(models.input_budget("p/m").unwrap(), execution.input_budget);
         }
     }
 

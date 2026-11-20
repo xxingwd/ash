@@ -44,7 +44,7 @@ await mockRpc(page, async (call, socket) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 12, instance_id: 'fixture-instance' };
+      return { protocol_version: 15, instance_id: 'fixture-instance' };
     case 'model/list':
       await new Promise((resolve) => {
         finishModels = resolve;

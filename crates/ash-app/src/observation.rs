@@ -2,7 +2,7 @@ use crate::{Change, Scope, Snapshot};
 use ash_core::ByteCount;
 use ash_core::{AppError, AshError, ProjectId, SessionId};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     sync::Arc,
 };
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -39,18 +39,24 @@ impl Observer {
         if self.closed_seen {
             return None;
         }
-        if let Some(reason) = *self.closed.borrow() {
-            self.closed_seen = true;
-            self.receiver.close();
-            while self.receiver.try_recv().is_ok() {}
-            return Some(Observed::Closed { reason });
-        }
-        tokio::select! {
-            biased;
-            result=self.closed.changed()=> {
-                if result.is_ok() { self.closed_seen=true;self.receiver.close();self.closed.borrow().map(|reason|Observed::Closed { reason }) } else { self.receiver.recv().await }
+        loop {
+            if let Some(reason) = *self.closed.borrow() {
+                self.closed_seen = true;
+                self.receiver.close();
+                while self.receiver.try_recv().is_ok() {}
+                return Some(Observed::Closed { reason });
             }
-            item=self.receiver.recv()=>item,
+            tokio::select! {
+                biased;
+                result = self.closed.changed() => {
+                    if result.is_err() {
+                        return self.receiver.recv().await;
+                    }
+                    // Re-enter the same terminal path so queued payloads and their
+                    // permits are released before Closed, even after a pending recv.
+                }
+                item = self.receiver.recv() => return item,
+            }
         }
     }
     pub fn id(&self) -> u64 {
@@ -61,29 +67,68 @@ pub(crate) struct Watcher {
     pub sender: mpsc::Sender<Observed>,
     pub scopes: BTreeMap<u64, (Scope, Option<SessionId>, crate::HistoryLimit)>,
     pub ranges: BTreeMap<u64, BTreeMap<String, ReadRange>>,
-    pub active: std::collections::HashSet<ash_core::MessageId>,
-    parts: HashMap<ash_core::MessageId, HashMap<ash_core::PartId, u64>>,
-    outside: HashMap<ash_core::MessageId, HashSet<ash_core::PartId>>,
+    pub active: HashSet<ash_core::TurnId>,
     bytes: Arc<Semaphore>,
     closed: watch::Sender<Option<AppError>>,
 }
 
 pub(crate) enum ReadRange {
-    Messages(std::collections::HashSet<ash_core::MessageId>),
-    Process(crate::ProcessRange),
+    Turns(HashSet<ash_core::TurnId>),
+    Items(crate::ItemRange),
+    GroupItems(crate::ItemRange),
+    Timeline {
+        turn_id: ash_core::TurnId,
+        direct: HashSet<ash_core::ItemId>,
+    },
+    Detail {
+        turn_id: ash_core::TurnId,
+        item_id: ash_core::ItemId,
+    },
 }
 impl ReadRange {
-    pub fn contains(&self, id: &ash_core::MessageId) -> bool {
+    pub fn contains(&self, id: &ash_core::TurnId) -> bool {
         match self {
-            Self::Messages(ids) => ids.contains(id),
-            Self::Process(range) => range.message_id == *id,
+            Self::Turns(ids) => ids.contains(id),
+            Self::Items(range) | Self::GroupItems(range) => range.turn_id == *id,
+            Self::Timeline { turn_id, .. } => turn_id == id,
+            Self::Detail { turn_id, .. } => turn_id == id,
         }
     }
-    fn covers_part(&self, message: ash_core::MessageId, position: u64) -> bool {
-        matches!(self, Self::Process(range) if range.message_id == message
-            && position >= range.start && (range.after.is_none() || position < range.end))
+    fn covers_overview(
+        &self,
+        item: &crate::ItemOverview,
+        active: bool,
+        assistant_text: bool,
+    ) -> bool {
+        let covers_position = |range: &crate::ItemRange| {
+            range.turn_id == item.turn_id
+                && item.position >= range.start
+                && item.position < range.end
+        };
+        match self {
+            Self::Items(range) => {
+                covers_position(range)
+                    || (active
+                        && range.after.is_none()
+                        && range.turn_id == item.turn_id
+                        && item.position >= range.start)
+            }
+            Self::GroupItems(range) => covers_position(range),
+            Self::Detail { turn_id, item_id } => *turn_id == item.turn_id && *item_id == item.id,
+            Self::Timeline { turn_id, direct } => {
+                *turn_id == item.turn_id && direct.contains(&item.id)
+            }
+            Self::Turns(turns) => assistant_text && turns.contains(&item.turn_id),
+        }
     }
 }
+pub(crate) fn payload_charge(payload: &impl serde::Serialize) -> Result<u32, AshError> {
+    let mut counter = ByteCount(0);
+    serde_json::to_writer(&mut counter, payload)
+        .map_err(|error| AshError::Storage(error.into()))?;
+    Ok(counter.0.saturating_add(512).min(u32::MAX as usize) as u32)
+}
+
 impl Watcher {
     pub fn new() -> (
         Self,
@@ -97,9 +142,7 @@ impl Watcher {
                 sender,
                 scopes: BTreeMap::new(),
                 ranges: BTreeMap::new(),
-                active: std::collections::HashSet::new(),
-                parts: HashMap::new(),
-                outside: HashMap::new(),
+                active: HashSet::new(),
                 bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
                 closed,
             },
@@ -110,181 +153,68 @@ impl Watcher {
     pub fn close(&self, reason: AppError) {
         self.closed.send_replace(Some(reason));
     }
-    pub fn remember_message(&mut self, message: &crate::MessageView) {
-        self.outside.insert(
-            message.id,
-            message.overview.outside.iter().copied().collect(),
-        );
-        self.remember_parts(message.id, &message.parts);
-    }
-    pub fn remember_parts(&mut self, message: ash_core::MessageId, parts: &[crate::PartView]) {
-        self.parts
-            .entry(message)
-            .or_default()
-            .extend(parts.iter().map(|part| (part.id, part.position)));
-    }
-    fn wants_process(&self, message: ash_core::MessageId, position: u64) -> bool {
+    pub fn wants_detail(&self, item_id: ash_core::ItemId) -> bool {
         self.ranges
             .values()
             .flat_map(|ranges| ranges.values())
-            .any(|range| range.covers_part(message, position))
+            .any(|range| matches!(range, ReadRange::Detail { item_id: id, .. } if *id == item_id))
     }
-    pub fn wants_part(
-        &self,
-        message: ash_core::MessageId,
-        part: &crate::PartMetadata,
-        overview: Option<&crate::MessageOverview>,
-    ) -> bool {
-        overview.is_some_and(|overview| overview.outside.contains(&part.id))
-            || self.wants_process(message, part.position)
+    pub fn send(&self, item: Observed) -> Result<(), AshError> {
+        let charge = match &item {
+            Observed::Snapshot { snapshot, .. } => payload_charge(snapshot),
+            Observed::Change { change, .. } => payload_charge(change),
+            Observed::Page { page, .. } => payload_charge(page),
+            Observed::Closed { .. } => return Err(AppError::Conflict.into()),
+        }?;
+        self.send_charged(item, charge)
     }
-    pub fn prune_parts(&mut self) {
-        self.outside.retain(|message, _| {
-            self.active.contains(message)
-                || self
-                    .ranges
-                    .values()
-                    .flat_map(|ranges| ranges.values())
-                    .any(|range| range.contains(message))
-        });
-        self.parts.retain(|message, parts| {
-            parts.retain(|id, position| {
-                self.outside
-                    .get(message)
-                    .is_some_and(|ids| ids.contains(id))
-                    || self
-                        .ranges
-                        .values()
-                        .flat_map(|ranges| ranges.values())
-                        .any(|range| range.covers_part(*message, *position))
-            });
-            !parts.is_empty()
-        });
-    }
-    pub fn project_update(
-        &mut self,
-        update: &crate::MessageUpdate,
-        mut read_part: impl FnMut(ash_core::PartId) -> Option<crate::PartView>,
-    ) -> crate::MessageUpdate {
-        use crate::PartOperation;
-        let message = update.message_id;
-        let previous = self.outside.get(&message).cloned().unwrap_or_default();
-        let outside = update
-            .overview
-            .as_ref()
-            .map(|overview| overview.outside.iter().copied().collect())
-            .unwrap_or_else(|| previous.clone());
-        let mut baselines: Vec<_> = outside
-            .difference(&previous)
-            .filter(|id| {
-                !self
-                    .parts
-                    .get(&message)
-                    .is_some_and(|parts| parts.contains_key(id))
-            })
-            .filter_map(|id| {
-                update
-                    .parts
-                    .iter()
-                    .find(|part| part.id == *id)
-                    .cloned()
-                    .or_else(|| read_part(*id))
-            })
-            .collect();
-        baselines.sort_unstable_by_key(|part| part.position);
-        let baseline_ids: HashSet<_> = baselines.iter().map(|part| part.id).collect();
-        let mut operations = Vec::new();
-        for operation in &update.operations {
-            match operation {
-                PartOperation::Confirm { part_ids } | PartOperation::Remove { part_ids } => {
-                    let ids: Vec<_> = part_ids
-                        .iter()
-                        .copied()
-                        .filter(|id| {
-                            !baseline_ids.contains(id)
-                                && self
-                                    .parts
-                                    .get(&message)
-                                    .is_some_and(|parts| parts.contains_key(id))
-                        })
-                        .collect();
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    if matches!(operation, PartOperation::Remove { .. }) {
-                        if let Some(parts) = self.parts.get_mut(&message) {
-                            parts.retain(|id, _| !ids.contains(id));
-                        }
-                        operations.push(PartOperation::Remove { part_ids: ids });
-                    } else {
-                        operations.push(PartOperation::Confirm { part_ids: ids });
-                    }
-                }
-                _ => {
-                    let Some((id, position)) = operation.single_part() else {
-                        continue;
-                    };
-                    let position = position.or_else(|| {
-                        self.parts
-                            .get(&message)
-                            .and_then(|parts| parts.get(&id))
-                            .copied()
-                    });
-                    if baseline_ids.contains(&id) {
-                        continue;
-                    }
-                    if outside.contains(&id)
-                        || position.is_some_and(|position| self.wants_process(message, position))
-                    {
-                        if let Some(position) = position {
-                            self.parts.entry(message).or_default().insert(id, position);
-                        }
-                        operations.push(operation.clone());
-                    }
-                }
-            }
-        }
-        self.remember_parts(message, &baselines);
-        self.outside.insert(message, outside);
-        self.prune_parts();
-        crate::MessageUpdate {
-            session_id: update.session_id,
-            message_id: message,
-            state: update.state.clone(),
-            overview: update.overview.clone(),
-            parts: baselines,
-            operations,
-        }
-    }
-    pub fn send(&self, mut item: Observed) -> Result<(), AshError> {
-        let mut counter = ByteCount(0);
-        let (budget, result) = match &mut item {
-            Observed::Snapshot {
-                snapshot, budget, ..
-            } => (budget, serde_json::to_writer(&mut counter, snapshot)),
-            Observed::Change { change, budget, .. } => {
-                (budget, serde_json::to_writer(&mut counter, change))
-            }
-            Observed::Page { page, budget, .. } => {
-                (budget, serde_json::to_writer(&mut counter, page))
-            }
+
+    pub fn send_charged(&self, mut item: Observed, charge: u32) -> Result<(), AshError> {
+        let budget = match &mut item {
+            Observed::Snapshot { budget, .. }
+            | Observed::Change { budget, .. }
+            | Observed::Page { budget, .. } => budget,
             Observed::Closed { .. } => return Err(AppError::Conflict.into()),
         };
-        result.map_err(|error| AshError::Storage(error.into()))?;
-        let permit = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(counter.0.saturating_add(512).min(u32::MAX as usize) as u32);
-        let Ok(permit) = permit else {
-            self.closed.send_replace(Some(AppError::Overloaded));
+        let Ok(permit) = self.bytes.clone().try_acquire_many_owned(charge) else {
+            self.close(AppError::Overloaded);
             return Err(AppError::Overloaded.into());
         };
         *budget = Some(Arc::new(permit));
         self.sender.try_send(item).map_err(|_| {
-            self.closed.send_replace(Some(AppError::Overloaded));
+            self.close(AppError::Overloaded);
             AppError::Overloaded.into()
         })
     }
+    pub fn observes_session(&self, session: &crate::Session) -> bool {
+        !self.sender.is_closed()
+            && self.scopes.values().any(|(scope, root, _)| {
+                Self::session_in_scope(
+                    scope,
+                    *root,
+                    Some(session.project_id),
+                    Some(session.id),
+                    Some(session.root_id),
+                )
+            })
+    }
+
+    fn session_in_scope(
+        scope: &Scope,
+        observed_root: Option<SessionId>,
+        project: Option<ProjectId>,
+        session: Option<SessionId>,
+        root: Option<SessionId>,
+    ) -> bool {
+        match scope {
+            Scope::Projects => false,
+            Scope::Project { project_id } => Some(*project_id) == project,
+            Scope::Session { session_id } => {
+                Some(*session_id) == session || (observed_root.is_some() && observed_root == root)
+            }
+        }
+    }
+
     pub fn matching(
         &self,
         change: &Change,
@@ -292,227 +222,418 @@ impl Watcher {
         session: Option<SessionId>,
         root: Option<SessionId>,
     ) -> Vec<u64> {
-        self.scopes
-            .iter()
-            .filter_map(|(id, (scope, observed_root, _))| {
-                let related = observed_root.is_some() && *observed_root == root;
-                let matches = match scope {
-                    Scope::Projects => matches!(change, Change::Project { .. }),
-                    Scope::Project { project_id } => {
-                        Some(*project_id) == project
-                            && matches!(
-                                change,
-                                Change::Session { .. } | Change::SessionDeleted { .. }
-                            )
-                    }
-                    Scope::Session { session_id } => {
-                        let covers = |message_id| {
-                            self.ranges.get(id).is_some_and(|ranges| {
-                                ranges.values().any(|ids| ids.contains(message_id))
-                            })
-                        };
-                        let covered = match change {
-                            Change::MessageUpdate { update } => covers(&update.message_id),
-                            _ => false,
-                        };
-                        let in_scope = Some(*session_id) == session
-                            || (related && covered)
-                            || (related
-                                && matches!(
-                                    change,
-                                    Change::Session { .. }
-                                        | Change::SessionDeleted { .. }
-                                        | Change::Communication { .. }
-                                ));
-                        in_scope
-                            && match change {
-                                Change::MessageUpdate { update } => {
-                                    self.active.contains(&update.message_id) || covered
+        let (turn, item) = match change {
+            Change::TurnUpdate { update } => (Some(update.turn_id), None),
+            Change::TurnBaseline { turn, .. } => (Some(turn.id), None),
+            Change::ItemBaseline { item, .. } => (Some(item.turn_id), Some(item)),
+            Change::TimelineChanged { turn_id, .. } => (Some(*turn_id), None),
+            Change::ItemUpdate { update } => (Some(update.turn_id), Some(&update.item)),
+            Change::ItemsRemoved { turn_id, .. } => (Some(*turn_id), None),
+            Change::ItemDetailUpdate { turn_id, .. } => (Some(*turn_id), None),
+            _ => (None, None),
+        };
+        let needs_lease = item.is_some()
+            || matches!(
+                change,
+                Change::TimelineChanged { .. } | Change::ItemDetailUpdate { .. }
+            );
+        let assistant_text = item.is_some_and(|item| matches!(&item.body,
+            crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. }
+                if content.iter().any(|part| matches!(part, crate::MessageContentView::Text { .. }))));
+        self.scopes.iter().filter_map(|(id, (scope, observed_root, _))| {
+            let session_fact = matches!(change, Change::Session { .. } | Change::SessionDeleted { .. });
+            let matches = match scope {
+                Scope::Projects => matches!(change, Change::Project { .. }),
+                _ if session_fact => Self::session_in_scope(scope, *observed_root, project, session, root),
+                Scope::Project { .. } => false,
+                Scope::Session { session_id } => {
+                    let exact_session = Some(*session_id) == session;
+                    let related = observed_root.is_some() && *observed_root == root;
+                    if !exact_session && !related { return None; }
+                    match turn {
+                        None => exact_session || matches!(change, Change::Communication { .. }),
+                        Some(turn_id) => {
+                            let active = self.active.contains(&turn_id);
+                            if exact_session && active && !needs_lease { return Some(*id); }
+                            self.ranges.get(id).is_some_and(|ranges| ranges.values().any(|range| {
+                                if let Some(item) = item {
+                                    range.covers_overview(item, active, assistant_text)
+                                } else {
+                                    match change {
+                                        Change::TimelineChanged { .. } => matches!(range, ReadRange::Timeline { turn_id: owner, .. } if *owner == turn_id),
+                                        Change::ItemDetailUpdate { item_id, .. } => matches!(range, ReadRange::Detail { turn_id: owner, item_id: loaded } if *owner == turn_id && loaded == item_id),
+                                        _ => range.contains(&turn_id),
+                                    }
                                 }
-                                Change::MessageBaseline { message, .. } => {
-                                    message.is_running()
-                                        || matches!(
-                                            message.delivery(),
-                                            Some(ash_core::Delivery::Claimed { .. })
-                                        )
-                                        || self.active.contains(&message.id)
-                                        || covers(&message.id)
-                                }
-                                _ => true,
-                            }
+                            }))
+                        }
                     }
-                };
-                matches.then_some(*id)
-            })
-            .collect()
+                }
+            };
+            matches.then_some(*id)
+        }).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        MessageOverview, MessagePhase, MessageUpdate, PartDurability, PartOperation, PartView,
-        ProcessRange, Utf16Units,
-    };
-    use ash_core::{MessageId, Part, PartId};
-
-    fn update(
-        message: MessageId,
-        outside: Vec<PartId>,
-        operations: Vec<PartOperation>,
-    ) -> MessageUpdate {
-        MessageUpdate {
-            session_id: SessionId::new(),
-            message_id: message,
-            state: None,
-            overview: Some(MessageOverview {
-                user_receipts: Vec::new(),
-                outside,
-                process_count: 1,
-                tool_count: 0,
-                copy: None,
-                has_output: true,
-                phase: MessagePhase::Working,
-            }),
-            parts: vec![],
-            operations,
-        }
-    }
-    fn part(position: u64, text: &str) -> PartView {
-        PartView::new(&Part::text(text), PartDurability::Temporary, position).unwrap()
-    }
-    fn process(watcher: &mut Watcher, message: MessageId, name: &str) {
+    use ash_core::{ItemId, TurnId};
+    fn process(watcher: &mut Watcher, turn: TurnId, name: &str) {
+        let scope = watcher.scopes.entry(1).or_insert_with(|| {
+            let session_id = SessionId::new();
+            (
+                Scope::Session { session_id },
+                Some(session_id),
+                crate::HistoryLimit::default(),
+            )
+        });
+        let Scope::Session { session_id } = scope.0 else {
+            panic!("session scope");
+        };
         watcher.ranges.entry(1).or_default().insert(
             name.into(),
-            ReadRange::Process(ProcessRange {
+            ReadRange::Items(crate::ItemRange {
                 range_id: name.into(),
-                session_id: SessionId::new(),
-                message_id: message,
+                session_id,
+                turn_id: turn,
                 start: 0,
                 end: 2,
                 before: None,
-                after: None,
+                after: Some(crate::ItemCursor {
+                    turn_id: turn,
+                    item_id: ItemId::new(),
+                    position: 2,
+                }),
             }),
         );
     }
-    #[test]
-    fn folded_updates_only_load_new_visible_parts_and_release_hidden_tracking() {
-        let (mut watcher, _, _) = Watcher::new();
-        let message = MessageId::new();
-        watcher.active.insert(message);
-        let hidden = part(0, "hidden");
-        let visible = part(1, "answer");
-        let publication = update(
-            message,
-            vec![visible.id],
-            vec![
-                PartOperation::Insert {
-                    part: hidden.clone(),
+    fn receives_item(watcher: &Watcher, turn: TurnId, item: ItemId, position: u64) -> bool {
+        let (scope, root, _) = &watcher.scopes[&1];
+        let Scope::Session { session_id } = *scope else {
+            panic!("session scope");
+        };
+        let change = Change::ItemUpdate {
+            update: crate::ItemUpdate {
+                session_id,
+                turn_id: turn,
+                item: crate::ItemOverview {
+                    id: item,
+                    turn_id: turn,
+                    position,
+                    durability: crate::ItemDurability::Temporary,
+                    body: crate::ItemPreview::Reasoning {
+                        text: "test".into(),
+                        elapsed_seconds: 0,
+                        finished: false,
+                    },
                 },
-                PartOperation::Insert {
-                    part: visible.clone(),
-                },
-            ],
-        );
-        let projected = watcher.project_update(&publication, |id| {
-            assert_eq!(id, visible.id);
-            Some(visible.clone())
-        });
-        assert_eq!(projected.parts, std::slice::from_ref(&visible));
-        assert!(projected.operations.is_empty());
-        assert!(!watcher.parts[&message].contains_key(&hidden.id));
-        let mut next = publication;
-        next.operations = vec![PartOperation::Append {
-            part_id: hidden.id,
-            offset: Utf16Units(6),
-            text: " more".into(),
-        }];
-        let projected =
-            watcher.project_update(&next, |_| panic!("unchanged visible part must not reload"));
-        assert!(projected.parts.is_empty());
-        assert!(projected.operations.is_empty());
+            },
+        };
+        watcher.matching(&change, None, Some(session_id), *root) == [1]
     }
+
+    fn change() -> Arc<Change> {
+        Arc::new(Change::Project {
+            project: crate::Project {
+                id: ProjectId::new(),
+                directory: std::path::PathBuf::from("fixture"),
+                name: Some("fixture".into()),
+                archived: false,
+            },
+        })
+    }
+    fn enqueue(watcher: &Watcher, change: &Arc<Change>) {
+        watcher
+            .send(Observed::Change {
+                registrations: vec![1],
+                change: change.clone(),
+                budget: None,
+            })
+            .unwrap();
+    }
+    fn observer(
+        receiver: mpsc::Receiver<Observed>,
+        closed: watch::Receiver<Option<AppError>>,
+    ) -> Observer {
+        Observer {
+            id: 1,
+            receiver,
+            closed,
+            closed_seen: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_charge_does_not_share_permits_or_overload_between_watchers() {
+        let (mut slow, slow_rx, slow_closed) = Watcher::new();
+        let (fast, fast_rx, fast_closed) = Watcher::new();
+        let change = change();
+        let charge = payload_charge(&change).unwrap();
+        slow.bytes = Arc::new(Semaphore::new(charge as usize));
+        let mut slow_observer = observer(slow_rx, slow_closed);
+        let mut fast_observer = observer(fast_rx, fast_closed);
+        let send = |watcher: &Watcher| {
+            watcher.send_charged(
+                Observed::Change {
+                    registrations: vec![1],
+                    change: change.clone(),
+                    budget: None,
+                },
+                charge,
+            )
+        };
+        let available = fast.bytes.available_permits();
+        send(&slow).unwrap();
+        send(&fast).unwrap();
+        assert!(matches!(
+            send(&slow),
+            Err(AshError::App(AppError::Overloaded))
+        ));
+        assert!(matches!(
+            slow_observer.recv().await,
+            Some(Observed::Closed {
+                reason: AppError::Overloaded
+            })
+        ));
+        assert_eq!(fast.bytes.available_permits(), available - charge as usize);
+        assert!(matches!(
+            fast_observer.recv().await,
+            Some(Observed::Change { .. })
+        ));
+        assert_eq!(fast.bytes.available_permits(), available);
+    }
+
+    #[tokio::test]
+    async fn closing_a_pending_receive_discards_queued_events_and_releases_their_budget() {
+        let (watcher, receiver, closed) = Watcher::new();
+        let mut observer = observer(receiver, closed);
+        let change = change();
+        let available = watcher.bytes.available_permits();
+        {
+            let receive = observer.recv();
+            tokio::pin!(receive);
+            assert!(futures::poll!(&mut receive).is_pending());
+            enqueue(&watcher, &change);
+            enqueue(&watcher, &change);
+            assert!(watcher.bytes.available_permits() < available);
+            assert_eq!(Arc::strong_count(&change), 3);
+            watcher.close(AppError::Overloaded);
+            assert!(matches!(
+                receive.await,
+                Some(Observed::Closed {
+                    reason: AppError::Overloaded
+                })
+            ));
+        }
+        assert_eq!(
+            watcher.bytes.available_permits(),
+            available,
+            "Closed must release queued payload permits before the Observer is dropped"
+        );
+        assert_eq!(Arc::strong_count(&change), 1);
+        assert!(observer.receiver.is_empty());
+        assert!(
+            observer.recv().await.is_none(),
+            "Closed is delivered only once"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_before_receive_discards_only_queued_events_not_a_callers_delivered_event() {
+        let (watcher, receiver, closed) = Watcher::new();
+        let mut observer = observer(receiver, closed);
+        let available = watcher.bytes.available_permits();
+        let change = change();
+        enqueue(&watcher, &change);
+        let delivered = observer.recv().await.unwrap();
+        let held = watcher.bytes.available_permits();
+        assert!(held < available);
+        enqueue(&watcher, &change);
+        watcher.close(AppError::StorageUnavailable);
+        assert!(matches!(
+            observer.recv().await,
+            Some(Observed::Closed {
+                reason: AppError::StorageUnavailable
+            })
+        ));
+        assert_eq!(
+            watcher.bytes.available_permits(),
+            held,
+            "a consumer still owns its previously delivered payload"
+        );
+        assert_eq!(Arc::strong_count(&change), 2);
+        drop(delivered);
+        assert_eq!(watcher.bytes.available_permits(), available);
+        assert_eq!(Arc::strong_count(&change), 1);
+        assert!(observer.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_receive_preserves_the_event_and_budget_until_the_next_receive() {
+        let (watcher, receiver, closed) = Watcher::new();
+        let mut observer = observer(receiver, closed);
+        let change = change();
+        let available = watcher.bytes.available_permits();
+        {
+            let receive = observer.recv();
+            tokio::pin!(receive);
+            assert!(futures::poll!(&mut receive).is_pending());
+            enqueue(&watcher, &change);
+            // Drop the pending future without polling it again, as a cancelled select does.
+        }
+        assert!(watcher.bytes.available_permits() < available);
+        assert_eq!(Arc::strong_count(&change), 2);
+        let delivered = observer.recv().await.unwrap();
+        assert!(
+            matches!(&delivered, Observed::Change { change: actual, .. } if Arc::ptr_eq(actual, &change))
+        );
+        drop(delivered);
+        assert_eq!(watcher.bytes.available_permits(), available);
+        assert_eq!(Arc::strong_count(&change), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_watcher_delivers_its_buffered_events_before_ending_the_stream() {
+        let (watcher, receiver, closed) = Watcher::new();
+        let mut observer = observer(receiver, closed);
+        let change = change();
+        enqueue(&watcher, &change);
+        drop(watcher);
+        assert!(matches!(
+            observer.recv().await,
+            Some(Observed::Change { .. })
+        ));
+        assert!(observer.recv().await.is_none());
+        assert_eq!(Arc::strong_count(&change), 1);
+    }
+
     #[test]
-    fn process_ranges_share_deltas_and_confirmation_without_reloading_bodies() {
+    fn related_sessions_need_the_exact_timeline_lease_but_receive_session_facts() {
         let (mut watcher, _, _) = Watcher::new();
-        let message = MessageId::new();
-        watcher.active.insert(message);
-        let hidden = part(0, "hidden");
-        let visible = part(1, "answer");
-        process(&mut watcher, message, "one");
-        process(&mut watcher, message, "two");
-        watcher.remember_parts(message, &[hidden.clone(), visible.clone()]);
-        watcher.outside.insert(message, HashSet::from([visible.id]));
-        let append = update(
-            message,
-            vec![visible.id],
-            vec![PartOperation::Append {
-                part_id: hidden.id,
-                offset: Utf16Units(6),
-                text: " more".into(),
-            }],
-        );
+        let project_id = ProjectId::new();
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let turn_id = TurnId::new();
+        let limit = crate::HistoryLimit::default();
+        watcher
+            .scopes
+            .insert(1, (Scope::Session { session_id: root }, Some(root), limit));
+        watcher
+            .scopes
+            .insert(2, (Scope::Project { project_id }, None, limit));
+        watcher.scopes.insert(3, (Scope::Projects, None, limit));
+        watcher.active.insert(turn_id);
+        process(&mut watcher, turn_id, "items");
+        let deleted = Change::SessionDeleted { session_id: child };
         assert_eq!(
-            watcher
-                .project_update(&append, |_| panic!("baseline already loaded"))
-                .operations,
-            append.operations
+            watcher.matching(&deleted, Some(project_id), Some(child), Some(root)),
+            [1, 2]
         );
-        watcher.ranges.get_mut(&1).unwrap().remove("one");
-        watcher.prune_parts();
-        assert_eq!(
-            watcher.project_update(&append, |_| None).operations,
-            append.operations
-        );
-        let confirm = update(
-            message,
-            vec![hidden.id, visible.id],
-            vec![PartOperation::Confirm {
-                part_ids: vec![hidden.id, visible.id],
-            }],
-        );
-        let projected =
-            watcher.project_update(&confirm, |_| panic!("moving loaded facts must not reload"));
-        assert_eq!(projected.operations, confirm.operations);
-        assert!(projected.parts.is_empty());
-        // Releasing the final process range only leaves the current overview's identities.
-        watcher.ranges.clear();
-        watcher.project_update(&update(message, vec![visible.id], vec![]), |_| None);
-        assert!(!watcher.parts[&message].contains_key(&hidden.id));
+        let timeline = Change::TimelineChanged {
+            session_id: child,
+            turn_id,
+        };
         assert!(watcher
-            .project_update(&append, |_| None)
-            .operations
+            .matching(&timeline, Some(project_id), Some(child), Some(root))
+            .is_empty());
+        watcher.ranges.entry(1).or_default().insert(
+            "timeline".into(),
+            ReadRange::Timeline {
+                turn_id,
+                direct: HashSet::new(),
+            },
+        );
+        assert_eq!(
+            watcher.matching(&timeline, Some(project_id), Some(child), Some(root)),
+            [1]
+        );
+        assert!(watcher
+            .matching(
+                &timeline,
+                Some(project_id),
+                Some(child),
+                Some(SessionId::new())
+            )
             .is_empty());
     }
+
     #[test]
-    fn removal_revokes_a_temporary_identity_before_its_position_is_reused() {
+    fn item_ranges_only_cover_the_requested_positions_and_owner() {
         let (mut watcher, _, _) = Watcher::new();
-        let message = MessageId::new();
-        process(&mut watcher, message, "tail");
-        let old = part(0, "discard");
-        let next = part(0, "replacement");
-        watcher.remember_parts(message, std::slice::from_ref(&old));
-        let change = update(
-            message,
-            vec![],
-            vec![
-                PartOperation::Remove {
-                    part_ids: vec![old.id],
-                },
-                PartOperation::Insert { part: next.clone() },
-            ],
-        );
-        assert_eq!(
-            watcher.project_update(&change, |_| None).operations,
-            change.operations
-        );
-        assert!(!watcher.parts[&message].contains_key(&old.id));
-        assert_eq!(watcher.parts[&message][&next.id], 0);
+        let turn = TurnId::new();
+        process(&mut watcher, turn, "one");
+        let item = ItemId::new();
+        assert!(receives_item(&watcher, turn, item, 0));
+        assert!(!receives_item(&watcher, turn, item, 2));
+        assert!(!receives_item(&watcher, TurnId::new(), item, 0));
+        assert!(!watcher.wants_detail(item));
+    }
+    #[test]
+    fn ranges_share_demand_until_the_last_lease_is_released() {
+        let (mut watcher, _, _) = Watcher::new();
+        let turn = TurnId::new();
+        let item = ItemId::new();
+        process(&mut watcher, turn, "one");
+        process(&mut watcher, turn, "two");
+        watcher.ranges.get_mut(&1).unwrap().remove("one");
+        assert!(receives_item(&watcher, turn, item, 0));
         watcher.ranges.clear();
-        watcher.prune_parts();
-        assert!(watcher.parts.is_empty());
-        assert!(watcher.outside.is_empty());
-        assert!(matches!(next.body, crate::PartContent::Text { .. }));
+        assert!(!receives_item(&watcher, turn, item, 0));
+    }
+    #[test]
+    fn only_active_tail_leases_follow_new_positions_and_release_immediately() {
+        let (mut watcher, _, _) = Watcher::new();
+        let turn = TurnId::new();
+        let item = ItemId::new();
+        process(&mut watcher, turn, "anchor");
+        watcher.active.insert(turn);
+        assert!(!receives_item(&watcher, turn, item, 3));
+        if let ReadRange::Items(range) = watcher
+            .ranges
+            .get_mut(&1)
+            .unwrap()
+            .get_mut("anchor")
+            .unwrap()
+        {
+            range.after = None;
+        }
+        assert!(receives_item(&watcher, turn, item, 3));
+        watcher.ranges.clear();
+        assert!(!receives_item(&watcher, turn, item, 3));
+    }
+    #[test]
+    fn group_item_leases_never_follow_a_later_group() {
+        let (mut watcher, _, _) = Watcher::new();
+        let turn = TurnId::new();
+        let item = ItemId::new();
+        process(&mut watcher, turn, "group");
+        let ranges = watcher.ranges.get_mut(&1).unwrap();
+        let ReadRange::Items(mut range) = ranges.remove("group").unwrap() else {
+            panic!("items range")
+        };
+        range.after = None;
+        ranges.insert("group".into(), ReadRange::GroupItems(range));
+        watcher.active.insert(turn);
+        assert!(receives_item(&watcher, turn, item, 0));
+        assert!(!receives_item(&watcher, turn, item, 3));
+    }
+    #[test]
+    fn detail_demand_is_bound_to_item_identity_not_reused_position() {
+        let (mut watcher, _, _) = Watcher::new();
+        let turn = TurnId::new();
+        let old = ItemId::new();
+        let replacement = ItemId::new();
+        watcher.ranges.entry(1).or_default().insert(
+            "detail".into(),
+            ReadRange::Detail {
+                turn_id: turn,
+                item_id: old,
+            },
+        );
+        assert!(watcher.wants_detail(old));
+        assert!(!watcher.wants_detail(replacement));
+        watcher.ranges.clear();
+        assert!(!watcher.wants_detail(old));
     }
 }

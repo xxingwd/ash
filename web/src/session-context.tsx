@@ -1,8 +1,8 @@
 import { createContext, useContext } from 'solid-js';
-import { messageDomId, paneDomId, readingFor, type PaneReading } from './pane-state';
+import { itemDomId, paneDomId, readingFor, type PaneReading } from './pane-state';
 import { targetFrom, type PaneId, type PaneTarget } from './pane-target';
 import type { SessionView } from './session-view';
-import { facts, header, projectRegistry } from './store';
+import { facts, header, isExternalBotSession, projectRegistry } from './store';
 
 export type { PaneId };
 
@@ -14,9 +14,10 @@ export type PaneRefs = {
 export type PaneBinding = {
   paneId: PaneId;
   domId: (name: string) => string;
-  messageDomId: (id: string) => string;
+  itemDomId: (id: string) => string;
   target: () => PaneTarget;
   reading: () => PaneReading;
+  readOnly: () => boolean;
   refs: PaneRefs;
 };
 
@@ -38,15 +39,19 @@ export function createPaneBinding(options: {
     const view = options.current();
     return targetFrom(
       view,
-      view ? (projectRegistry.get(view.projectId) ?? null) : null,
+      view ? (projectRegistry.get(view.projectId) ?? view.project) : null,
       view && view.sessionId !== null ? (facts.sessions.get(view.sessionId) ?? null) : null,
     );
   };
   return {
     paneId: options.paneId,
     domId: (name) => paneDomId(options.paneId, name),
-    messageDomId: (id) => messageDomId(options.paneId, id),
+    itemDomId: (id) => itemDomId(options.paneId, id),
     target,
+    readOnly: () => {
+      header.version();
+      return isExternalBotSession(options.current()?.sessionId);
+    },
     reading: () => {
       const view = options.current();
       return readingFor(options.paneId, view?.key ?? '');

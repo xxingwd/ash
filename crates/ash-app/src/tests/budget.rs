@@ -25,7 +25,7 @@ fn estimate() -> RequestEstimate {
 }
 
 async fn load(store: &Store, branch: BranchId) -> ModelContext {
-    crate::context::load(store, branch, None, "p/m", "openai", "m", 32)
+    load_context(store, branch, None, "p/m", "openai", "m", 32)
         .await
         .unwrap()
         .model
@@ -34,13 +34,24 @@ async fn load(store: &Store, branch: BranchId) -> ModelContext {
 async fn checkpoint_response(
     store: &Store,
     branch: BranchId,
-) -> (MessageId, MessageId, BudgetCheckpoint) {
-    let input = MessageId::new();
+) -> (ItemId, ash_core::TurnId, BudgetCheckpoint) {
+    let input = ItemId::new();
     store
-        .send(branch, input, "measured question".into(), None, None)
+        .send_mode(
+            branch,
+            input,
+            "measured question".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
         .await
         .unwrap();
-    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    let (_, execution) = store
+        .claim_authorized(branch, crate::storage::StartPermission::Queued)
+        .await
+        .unwrap()
+        .unwrap();
     let measured = request(load(store, branch).await);
     let checkpoint = BudgetCheckpoint {
         version: REQUEST_ESTIMATE_VERSION,
@@ -48,22 +59,44 @@ async fn checkpoint_response(
         estimated_input: 100,
         observed_input: 150,
     };
+    let parts = [
+        Part::text("answer"),
+        Part::new(PartBody::ResponseEnd {
+            budget: Some(checkpoint.clone()),
+        }),
+    ];
+    let items = parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| Item {
+            id: ItemId::new(),
+            session_id: execution.session_id,
+            turn_id: execution.id,
+            position: index as u64 + 1,
+            body: crate::turn_parts::body(part, |_, _| {
+                unreachable!("no summary in checkpoint fixture")
+            })
+            .unwrap()
+            .unwrap(),
+            provider: None,
+        })
+        .collect();
     store
         .confirm(
             execution.id,
-            vec![
-                Part::text("answer"),
-                Part::new(PartBody::ResponseEnd {
-                    budget: Some(checkpoint.clone()),
-                }),
-            ],
-            Usage::default(),
-            vec![],
+            crate::storage::transactions::Confirmation {
+                expected_next_position: 1,
+                items,
+                consume: vec![],
+                accept_initial: true,
+                usage: Usage::default(),
+            },
+            Default::default(),
         )
         .await
         .unwrap();
     store
-        .finish(execution.id, MessageResult::Yielded, Usage::default())
+        .finish_execution(execution.id, TurnResult::Yielded, Usage::default())
         .await
         .unwrap();
     (input, execution.id, checkpoint)
@@ -90,7 +123,7 @@ async fn checkpoint_restores_after_reopen_and_follows_only_the_selected_fork_pat
         .fork(
             session,
             inherited,
-            Some(execution),
+            Some(ash_core::TurnCursor::EndOfTurn { turn_id: execution }),
             store.session(session).await.unwrap().revision,
         )
         .await
@@ -104,7 +137,10 @@ async fn checkpoint_restores_after_reopen_and_follows_only_the_selected_fork_pat
         .fork(
             session,
             before,
-            Some(input),
+            Some(ash_core::TurnCursor::ThroughItem {
+                turn_id: execution,
+                item_id: input,
+            }),
             store.session(session).await.unwrap().revision,
         )
         .await
@@ -148,11 +184,22 @@ async fn history_compaction_keeps_a_token_sized_tail_and_maps_its_coverage() {
         );
     }
     store
-        .send(branch, MessageId::new(), "current".into(), None, None)
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "current".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
         .await
         .unwrap();
-    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
-    let loaded = crate::context::load(
+    let (_, execution) = store
+        .claim_authorized(branch, crate::storage::StartPermission::Queued)
+        .await
+        .unwrap()
+        .unwrap();
+    let loaded = load_context(
         &store,
         branch,
         Some(execution.id),
@@ -165,7 +212,9 @@ async fn history_compaction_keeps_a_token_sized_tail_and_maps_its_coverage() {
     .unwrap();
     let plan = loaded.compaction.unwrap();
     assert_eq!(plan.prefix.history().len(), 3);
-    assert_eq!(plan.covered_through, responses[1].id);
+    assert!(
+        matches!(plan.covered, ash_core::TurnCursor::ThroughItem { turn_id, .. } if turn_id == responses[1].id)
+    );
     assert_eq!(
         loaded.model.history().len() - plan.prefix.history().len(),
         4

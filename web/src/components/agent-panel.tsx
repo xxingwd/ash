@@ -1,5 +1,5 @@
 import styles from './agent-panel.module.css';
-import { InputDetail } from './input-detail';
+import { InputDetail, sourceId } from './input-detail';
 import { useWorkspace } from '../workspace-context';
 import { ResourceHeader } from './resource-header';
 import { createEffect, createMemo, createSignal, on, onCleanup, For, Show } from 'solid-js';
@@ -10,7 +10,17 @@ import { AshLogo } from './brand';
 import { Icon, Spinner } from './icon';
 import { IconButton } from './icon-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
-import { facts, agents, messages, ui, phaseLabel } from '../store';
+import {
+  facts,
+  agents,
+  header,
+  messages,
+  openedProject,
+  projectRegistry,
+  ui,
+  phaseLabel,
+  isExternalBotSession,
+} from '../store';
 import { actions } from '../actions';
 import { creationOrder } from '../session-order';
 import { formatLocalTime } from '../time';
@@ -19,21 +29,8 @@ import { openPanel } from '../inspector';
 
 import { shortNumber } from '../format';
 import { setNotice } from '../overlays';
-import type { CommunicationPreview } from '../protocol';
 import { subscriptions } from '../subscriptions';
-
-function deliveryLabel(message: CommunicationPreview) {
-  switch (message.queue?.kind) {
-    case 'withdrawn':
-      return '已撤回';
-    case 'queued':
-      return '待处理';
-    case 'claimed':
-      return '执行中';
-    default:
-      return '已消费';
-  }
-}
+import { BotInformation } from './bots';
 
 function AgentTree(props: {
   id: string;
@@ -184,7 +181,7 @@ function CollaborationMessage(props: { id: string; observed: string; open: (id: 
     messages.version();
     return facts.communications.get(props.id) ?? initial;
   });
-  const sender = () => entry().source?.session_id;
+  const sender = () => sourceId(entry().source) ?? undefined;
   const name = (id: string | undefined) => {
     agents.version();
     return id ? facts.sessions.get(id)?.name || 'Agent' : 'Agent';
@@ -217,7 +214,7 @@ function CollaborationMessage(props: { id: string; observed: string; open: (id: 
           {name(entry().session_id)}
         </Button>
         <span class="agent-route-status" title={formatLocalTime(new Date(entry().created_at))}>
-          {deliveryLabel(entry())}
+          {formatLocalTime(new Date(entry().created_at))}
         </span>
       </div>
       <Collapsible.Trigger class="agent-preview" aria-label="查看完整消息" title={preview()}>
@@ -225,18 +222,31 @@ function CollaborationMessage(props: { id: string; observed: string; open: (id: 
       </Collapsible.Trigger>
       <Collapsible.Content>
         <Show when={expanded()}>
-          <InputDetail observed={props.observed} sessionId={entry().session_id} messageId={entry().id} />
+          <InputDetail observed={props.observed} sessionId={entry().session_id} itemId={entry().id} />
         </Show>
       </Collapsible.Content>
     </Collapsible>
   );
 }
 
-export function AgentPanel(props: { sessionId: string | null; select?: (id: string) => void }) {
+export function AgentPanel(props: {
+  sessionId: string | null;
+  select?: (id: string) => void;
+  showBotInfo?: boolean;
+}) {
   const session = createMemo(() => {
     agents.version();
     return props.sessionId === null ? undefined : facts.sessions.get(props.sessionId);
   });
+  const botId = createMemo(() => {
+    header.version();
+    if (!props.showBotInfo || ui.surface.kind !== 'bots' || !props.sessionId) return undefined;
+    return ui.surface.rootId;
+  });
+  const readOnly = () => {
+    header.version();
+    return isExternalBotSession(props.sessionId);
+  };
   const family = createMemo(() => {
     agents.version();
     const root = session()?.root_id;
@@ -261,7 +271,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
     const viewed = session()?.id;
     return [...facts.communications.values()]
       .filter((entry) => {
-        const source = entry.source?.session_id;
+        const source = sourceId(entry.source);
         return (
           !!source &&
           !!viewed &&
@@ -275,7 +285,8 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
   const sent = createMemo(() => {
     const grouped = new Map<string, string[]>();
     for (const id of entries()) {
-      const sender = facts.communications.get(id)?.source?.session_id;
+      const entry = facts.communications.get(id);
+      const sender = entry && sourceId(entry.source);
       if (!sender) continue;
       const list = grouped.get(sender);
       if (list) list.push(id);
@@ -298,8 +309,10 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
       return;
     }
     const target = facts.sessions.get(id);
-    const project = ui.projects.find((item) => item.id === target?.project_id);
-    if (target && project) actions.navigate(project, id);
+    if (!target) return;
+    const current = openedProject();
+    const project = target.project_id === current?.id ? current : projectRegistry.get(target.project_id);
+    if (project && !project.archived) actions.navigate(project, id);
   };
   let disposed = false;
   onCleanup(() => {
@@ -307,7 +320,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
   });
   const [resuming, setResuming] = createSignal(false);
   const resume = async () => {
-    if (resuming() || !session()) return;
+    if (resuming() || readOnly() || !session()) return;
     setResuming(true);
     try {
       await rpc.call('session/resume', { root_id: session()!.root_id });
@@ -362,7 +375,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
                   <span>{view().name || 'Ash'}</span>
                 </span>
                 <span class="agent-phase">
-                  <Show when={view().active_message_id}>
+                  <Show when={view().active_turn_id}>
                     <Spinner />
                   </Show>
                   {phaseLabel(view())}
@@ -373,7 +386,7 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
                   {shortNumber(view().usage.input_tokens)} 入 · {shortNumber(view().usage.output_tokens)} 出
                   <Show when={view().queued > 0}>{` · ${view().queued} 待执行`}</Show>
                 </span>
-                <Show when={view().queued > 0 && !view().active_message_id}>
+                <Show when={!readOnly() && view().queued > 0 && !view().active_turn_id}>
                   <IconButton
                     class="icon-button"
                     onClick={resume}
@@ -413,6 +426,9 @@ export function AgentPanel(props: { sessionId: string | null; select?: (id: stri
           <Button class="text-button" disabled={loadingMessages()} onClick={loadMessages}>
             {loadingMessages() ? '读取中…' : '更早的协作消息'}
           </Button>
+        </Show>
+        <Show when={botId()} keyed>
+          {(id) => <BotInformation botId={id} sessionRootId={session()?.root_id ?? props.sessionId ?? id} />}
         </Show>
       </ScrollArea>
     </div>

@@ -1,72 +1,86 @@
 import { Button } from '@kobalte/core/button';
-import { createMemo, Show } from 'solid-js';
-import { shortNumber, formatTokensPerSecond } from '../format';
-import type { Message } from '../protocol';
-import { Tooltip, TooltipTrigger } from './tooltip';
+import { For, Show, createMemo } from 'solid-js';
+import type { TurnView } from '../protocol';
+import { formatDuration } from '../format';
+import { createClock } from '../clock';
+import { turnStatsLabels } from '../turn-stats';
+import { Icon } from './icon';
 import styles from './message-status.module.css';
 
 export function MessageStatus(props: {
-  label: string;
-  running: boolean;
-  failed: boolean;
-  elapsed: string;
-  execution: NonNullable<Message['execution']>;
-  tools: number;
-  toggle: boolean;
+  turn: TurnView;
   open: boolean;
+  toggle: boolean;
   onToggle: (node: HTMLElement) => void;
 }) {
-  // Historical results mount without motion; only a locally observed execution can reveal its result.
-  const seenRunning = createMemo((seen) => seen || props.running, false);
+  const state = () => props.turn.state;
+  const running = () => state().kind === 'running';
+  const result = () => {
+    const value = state();
+    return value.kind === 'finished' ? value.result : undefined;
+  };
+  const label = () => {
+    const value = state();
+    if (value.kind === 'running') return value.execution === 'compaction' ? 'Compacting' : 'Working';
+    if (value.kind === 'pending') return '等待中';
+    if (value.kind === 'withdrawn') return '已撤回';
+    switch (value.result.kind) {
+      case 'failed':
+        return 'Failed';
+      case 'cancelled':
+        return 'Cancelled';
+      case 'interrupted':
+        return 'Interrupted';
+      case 'truncated':
+        return 'Truncated';
+      default:
+        return 'Worked';
+    }
+  };
+  const now = createClock(running);
+  const elapsed = () => {
+    const value = state();
+    if (value.kind !== 'finished' && value.kind !== 'running') return '';
+    const end = value.kind === 'finished' ? Date.parse(value.finished_at) : now();
+    return formatDuration(Math.max(0, end - Date.parse(value.started_at)));
+  };
+  const labels = createMemo(() => (props.turn.stats ? turnStatsLabels(props.turn.stats) : []));
+  const lastLabel = () => labels().at(-1);
   return (
-    <Tooltip content={props.open ? '收起过程' : '展开过程'} disabled={!props.toggle}>
-      <TooltipTrigger
-        as={Button}
-        class={`message-status ${styles.status}`}
-        classList={{ 'message-status-toggle': props.toggle, [styles.toggle]: props.toggle }}
-        disabled={!props.toggle}
-        aria-expanded={props.toggle ? props.open : undefined}
-        aria-label={props.toggle ? (props.open ? '收起过程' : '展开过程') : undefined}
-        onClick={(event) => props.toggle && props.onToggle(event.currentTarget)}
+    <Button
+      class={`message-status ${styles.status}`}
+      classList={{ 'message-status-toggle': props.toggle, [styles.toggle]: props.toggle }}
+      disabled={!props.toggle}
+      aria-expanded={props.toggle ? props.open : undefined}
+      aria-label={props.toggle ? (props.open ? '收起执行过程' : '展开执行过程') : undefined}
+      aria-description={props.toggle ? labels().join(' · ') || undefined : undefined}
+      onClick={(event) => props.onToggle(event.currentTarget)}
+    >
+      <span
+        class={`message-result ${styles.result}`}
+        classList={{
+          'text-shimmer': running(),
+          [styles.error]: result()?.kind === 'failed',
+          [styles.complete]: !running() && result()?.kind !== 'failed',
+        }}
+        role={result()?.kind === 'failed' ? 'alert' : 'status'}
       >
-        <span
-          class={`message-result ${styles.result}`}
-          classList={{
-            'text-shimmer': props.running,
-            'message-complete': props.label === 'Worked',
-            'message-error': props.failed,
-            [styles.complete]: props.label === 'Worked',
-            [styles.error]: props.failed,
-            [styles.reveal]: seenRunning() && !props.running,
-          }}
-          role={props.failed ? 'alert' : 'status'}
-        >
-          {props.label}
+        {label()}
+      </span>
+      <Show when={elapsed()}>
+        <span class={styles.meta} role="timer">
+          {elapsed()}
         </span>
-        <span class={`message-stats ${styles.stats}`} aria-label="执行统计">
-          <Show when={props.elapsed}>
-            <span role="timer">{props.elapsed}</span>
-          </Show>
-          <Show when={props.execution.usage.input_tokens > 0}>
-            <span>{shortNumber(props.execution.usage.input_tokens)} in</span>
-          </Show>
-          <Show when={props.execution.usage.output_tokens > 0}>
-            <span>{shortNumber(props.execution.usage.output_tokens)} out</span>
-          </Show>
-          <Show when={props.tools > 0}>
-            <span>{shortNumber(props.tools)} tools</span>
-          </Show>
-          <Show when={props.execution.usage.output_tokens > 0 && props.execution.usage.generation_ms > 0}>
-            <span>
-              {formatTokensPerSecond(
-                props.execution.usage.output_tokens,
-                props.execution.usage.generation_ms,
-              )}{' '}
-              tok/s
-            </span>
+      </Show>
+      <For each={labels().slice(0, -1)}>{(label) => <span class={styles.meta}>{label}</span>}</For>
+      <Show when={lastLabel() || props.toggle}>
+        <span class={styles.tail}>
+          <Show when={lastLabel()}>{(label) => <span class={styles.meta}>{label()}</span>}</Show>
+          <Show when={props.toggle}>
+            <Icon name="chevron" class={styles.chevron} />
           </Show>
         </span>
-      </TooltipTrigger>
-    </Tooltip>
+      </Show>
+    </Button>
   );
 }

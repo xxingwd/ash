@@ -1,14 +1,24 @@
-//! Isolated release profile for the current storage and RPC contracts.
-use ash_app::{App, AppConfig, Models};
+//! Isolated profile of the real Turn/Item transactions and bounded RPC reads.
+//! Run `[turns=400] [tools_per_turn=1] [argument_bytes=512]`; set
+//! ASH_PROFILE_BYTES_PER_SECOND to throttle server-to-client TCP bytes.
+//! `--copy <migrated-temporary-directory> [--serve]` never accepts a user data path.
+use ash_app::{turns, App, AppConfig, Models, DETAIL_BYTES, HISTORY_LIMIT, ITEM_LIMIT};
 use ash_core::{
-    MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
-    StopReason,
+    BranchId, InputMode, Item, ItemBody, ItemId, MessageSource, ModelClient, ModelEvent,
+    ModelRequest, ModelStream, ProtocolError, ProviderData, SessionId, StopReason, ToolCallId,
+    ToolOutput, ToolPreview, ToolProgress, TurnId, TurnResult, Usage,
 };
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -29,23 +39,91 @@ impl ModelClient for Model {
         )))
     }
 }
-fn models() -> Arc<Models> {
-    Arc::new(Models::from_config(serde_json::from_value(json!({"providers":{"fixture":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap().with_client("fixture/m", Arc::new(Model)).unwrap())
-}
-async fn open(path: &std::path::Path) -> anyhow::Result<Arc<App>> {
+async fn open(path: &Path) -> anyhow::Result<Arc<App>> {
+    let models = Models::from_config(serde_json::from_value(json!({"providers":{"fixture":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}}))?)?
+        .with_client("fixture/m", Arc::new(Model))?;
     Ok(Arc::new(
         App::open(
             AppConfig {
                 data_dir: path.into(),
                 ..Default::default()
             },
-            models(),
+            Arc::new(models),
         )
         .await?,
     ))
 }
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Tasks only listen on ports allocated by the OS and are aborted on every exit.
+struct Server {
+    address: std::net::SocketAddr,
+    socket_address: std::net::SocketAddr,
+    tasks: Vec<JoinHandle<()>>,
+}
+impl Server {
+    async fn start(app: Arc<App>, bytes_per_second: u64) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, ash_web::router(app)).await {
+                eprintln!("profile server: {error}");
+            }
+        });
+        let mut tasks = vec![server];
+        let socket_address = if bytes_per_second == 0 {
+            address
+        } else {
+            let relay = TcpListener::bind("127.0.0.1:0").await?;
+            let relay_address = relay.local_addr()?;
+            // The profile owns one WebSocket. This relay forwards its real TCP
+            // stream, including the handshake, in bounded bandwidth-sized chunks.
+            tasks.push(tokio::spawn(async move {
+                let result: std::io::Result<()> = async {
+                    let (client, _) = relay.accept().await?;
+                    let upstream = TcpStream::connect(address).await?;
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut server_read, mut server_write) = upstream.into_split();
+                    let upload = tokio::io::copy(&mut client_read, &mut server_write);
+                    let download = async {
+                        let mut buffer = [0u8; 4096];
+                        loop {
+                            let count = server_read.read(&mut buffer).await?;
+                            if count == 0 { return Ok::<_, std::io::Error>(()); }
+                            tokio::time::sleep(Duration::from_secs_f64(count as f64 / bytes_per_second as f64)).await;
+                            client_write.write_all(&buffer[..count]).await?;
+                        }
+                    };
+                    tokio::select! { result = upload => result.map(|_| ()), result = download => result }
+                }.await;
+                if let Err(error) = result { eprintln!("profile relay: {error}"); }
+            }));
+            relay_address
+        };
+        Ok(Self {
+            address,
+            socket_address,
+            tasks,
+        })
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+async fn connect(server: &Server) -> anyhow::Result<Socket> {
+    let (mut socket, _) = connect_async(format!("ws://{}/rpc", server.socket_address)).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":15})).await?;
+    let (reply, _) = receive(&mut socket).await?;
+    anyhow::ensure!(
+        reply["id"] == 1 && reply.get("error").is_none(),
+        "initialize failed: {reply}"
+    );
+    Ok(socket)
+}
 async fn send(socket: &mut Socket, id: u64, method: &str, params: Value) -> anyhow::Result<()> {
     socket
         .send(Message::Text(
@@ -57,37 +135,128 @@ async fn send(socket: &mut Socket, id: u64, method: &str, params: Value) -> anyh
     Ok(())
 }
 async fn receive(socket: &mut Socket) -> anyhow::Result<(Value, usize)> {
-    let frame = socket
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("closed"))??;
+    let frame = tokio::time::timeout(Duration::from_secs(120), socket.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("profile socket closed"))??;
     let text = frame.to_text()?;
     Ok((serde_json::from_str(text)?, text.len()))
 }
-async fn snapshot(socket: &mut Socket, id: u64, scope: Value) -> anyhow::Result<(Value, usize)> {
+struct Sample {
+    value: Value,
+    bytes: usize,
+    elapsed: Duration,
+}
+impl Sample {
+    fn metrics(&self) -> Value {
+        json!({"read_ms":self.elapsed.as_secs_f64()*1000.,"wire_bytes":self.bytes})
+    }
+}
+async fn subscribe(socket: &mut Socket, id: u64, scope: Value) -> anyhow::Result<(String, Sample)> {
+    let started = Instant::now();
     send(
         socket,
         id,
         "subscription/subscribe",
-        json!({"scope":scope,"history_limit":5}),
+        json!({"scope":scope,"history_limit":HISTORY_LIMIT}),
     )
     .await?;
     let mut bytes = 0;
+    let mut subscription = None;
+    let mut snapshot = None;
     loop {
-        let (value, size) = receive(socket).await?;
+        let (packet, size) = receive(socket).await?;
         bytes += size;
-        anyhow::ensure!(value.get("error").is_none(), "{value}");
-        if let Some(snapshot) = value
-            .pointer("/result/snapshot")
-            .or_else(|| value.pointer("/params/snapshot"))
-        {
-            return Ok((snapshot.clone(), bytes));
+        if packet["id"] == id {
+            anyhow::ensure!(packet.get("error").is_none(), "subscribe failed: {packet}");
+            subscription = packet
+                .pointer("/result/subscription_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if packet["method"] == "snapshot" {
+            snapshot = Some((
+                packet["params"]["subscription_id"].clone(),
+                packet["params"]["snapshot"].clone(),
+            ));
+        }
+        if let (Some(subscription), Some((owner, value))) = (&subscription, &snapshot) {
+            if owner == subscription {
+                return Ok((
+                    subscription.clone(),
+                    Sample {
+                        value: value.clone(),
+                        bytes,
+                        elapsed: started.elapsed(),
+                    },
+                ));
+            }
         }
     }
 }
-fn memory_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap()
+async fn page(
+    socket: &mut Socket,
+    id: u64,
+    method: &str,
+    mut params: Value,
+    subscription: &str,
+) -> anyhow::Result<Sample> {
+    let request = format!("profile-{id}");
+    params["subscription_id"] = subscription.into();
+    params["request_id"] = request.clone().into();
+    let started = Instant::now();
+    send(socket, id, method, params).await?;
+    let mut bytes = 0;
+    let mut acknowledged = false;
+    let mut result = None;
+    loop {
+        let (packet, size) = receive(socket).await?;
+        bytes += size;
+        if packet["id"] == id {
+            anyhow::ensure!(packet.get("error").is_none(), "read rejected: {packet}");
+            acknowledged = true;
+        }
+        if packet["method"] == "page"
+            && packet["params"]["request_id"] == request
+            && packet["params"]["subscription_id"] == subscription
+        {
+            result = Some(packet["params"]["page"].clone());
+        }
+        if let (true, Some(value)) = (acknowledged, &result) {
+            return Ok(Sample {
+                value: value.clone(),
+                bytes,
+                elapsed: started.elapsed(),
+            });
+        }
+    }
+}
+fn public_overviews(value: &Value) -> anyhow::Result<()> {
+    let text = value.to_string();
+    anyhow::ensure!(
+        !text.contains("PRIVATE_TOOL_OUTPUT") && !text.contains("PRIVATE_PROVIDER"),
+        "private payload leaked into overview"
+    );
+    if let Some(items) = value.get("items").and_then(Value::as_array) {
+        for item in items {
+            anyhow::ensure!(
+                item.get("provider").is_none(),
+                "provider metadata in overview"
+            );
+            if item["body"]["kind"] == "tool" {
+                for field in ["input", "result", "progress"] {
+                    anyhow::ensure!(
+                        item["body"].get(field).is_none(),
+                        "private tool {field} in overview"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn memory_mib() -> anyhow::Result<f64> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let kib: u64 = status
         .lines()
         .find_map(|line| {
             line.strip_prefix("VmRSS:")?
@@ -96,36 +265,18 @@ fn memory_kib() -> u64 {
                 .parse()
                 .ok()
         })
-        .unwrap_or(0)
+        .ok_or_else(|| anyhow::anyhow!("VmRSS missing"))?;
+    Ok(kib as f64 / 1024.)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--copy") {
-        let path = std::path::PathBuf::from(
-            std::env::args()
-                .nth(2)
-                .ok_or_else(|| anyhow::anyhow!("expected a migrated temporary data copy"))?,
-        );
-        return profile_copy(&path).await;
-    }
-    let count: usize = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "400".into())
-        .parse()?;
-    let parts_per_message: usize = std::env::args()
-        .nth(2)
-        .unwrap_or_else(|| "1".into())
-        .parse()?;
-    let argument_bytes: usize = std::env::args()
-        .nth(3)
-        .unwrap_or_else(|| "256".into())
-        .parse()?;
-    let temp = tempfile::Builder::new()
-        .prefix("ash-read-profile-")
-        .tempdir()?;
-    let app = open(temp.path()).await?;
-    let project = app.create_project(temp.path().into(), None).await?;
+async fn seed(
+    path: &Path,
+    count: usize,
+    tools: usize,
+    argument_bytes: usize,
+) -> anyhow::Result<(SessionId, BranchId, SessionId, BranchId, i64)> {
+    let app = open(path).await?;
+    let project = app.create_project(path.into(), None).await?;
     let mut sessions = Vec::new();
     for _ in 0..32 {
         let session = SessionId::new();
@@ -145,111 +296,215 @@ async fn main() -> anyhow::Result<()> {
         .selected_branch_id;
     app.shutdown().await?;
     drop(app);
-    let mut connection = rusqlite::Connection::open(temp.path().join("ash.sqlite3"))?;
-    let schema: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let tx = connection.transaction()?;
-    let at = "2026-11-01T00:00:00.000000000Z";
-    let mut result_identity = None;
+    let mut connection = rusqlite::Connection::open(path.join("ash.sqlite3"))?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    let schema = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let at = "2026-11-01T00:00:00Z";
     for (index, (session, branch)) in sessions.iter().enumerate() {
-        let mut parent: Option<String> = None;
         for depth in 0..if index == 0 { count } else { 1 } {
-            let message = MessageId::new();
-            tx.execute("INSERT INTO messages(id,session_id,branch_id,parent_id,depth,role,kind,execution_kind,started_at,created_at) VALUES(?1,?2,?3,?4,?5,'assistant','normal','running',?6,?6)", rusqlite::params![message.to_string(),session.to_string(),branch.to_string(),parent,depth as i64,at])?;
-            for position in 0..parts_per_message {
-                let part = ash_core::PartId::new();
-                let output = json!({"Ok":{"text":"output中🙂".repeat(512),"attachments":[]}});
-                let body = json!({"kind":"tool","call_id":format!("call-{depth}-{position}"),"name":"bash","progress":{"kind":"finished","preview":{"description":"printf fixture","resource":null,"changes":null,"waiting_for_agent":false},"result":{"success":true}}});
-                let input =
-                    json!({"command":"printf fixture","argument":"x".repeat(argument_bytes)});
-                tx.execute("INSERT INTO message_parts(id,message_id,position,kind,payload,result_payload,input_payload) VALUES(?1,?2,?3,'tool',?4,?5,?6)",rusqlite::params![part.to_string(),message.to_string(),position as i64,body.to_string(),output.to_string(),input.to_string()])?;
-                if index == 0 {
-                    result_identity = Some((message, part));
-                }
-            }
-            tx.execute("UPDATE messages SET execution_kind='finished',finished_at=?1,result=?2 WHERE id=?3",rusqlite::params![at,json!({"kind":"yielded"}).to_string(),message.to_string()])?;
-            parent = Some(message.to_string());
+            let turn_id = TurnId::new();
+            turns::submit(
+                &mut connection,
+                &turns::SubmissionRequest {
+                    branch_id: *branch,
+                    item_id: ItemId::new(),
+                    turn_id,
+                    input: format!("fixture input {depth}").into(),
+                    source: MessageSource::User,
+                    mode: InputMode::Followup,
+                    reply_to: None,
+                    created_at: at.into(),
+                },
+            )?;
+            let admitted = turns::admit(&mut connection, *branch, turns::Admission::Queued, at)?
+                .ok_or_else(|| anyhow::anyhow!("fixture admission missing"))?;
+            anyhow::ensure!(admitted.id == turn_id, "fixture admitted a different Turn");
+            let items = (0..tools).map(|position| Item {
+                id: ItemId::new(), session_id: *session, turn_id, position: position as u64 + 1,
+                body: ItemBody::Tool { call_id: ToolCallId::from(format!("fixture-{depth}-{position}")), name: "bash".into(), preview: Box::new(ToolPreview { description: "printf fixture".into(), ..Default::default() }), progress: ToolProgress::Finished { input: json!({"command":"printf fixture","argument":"x".repeat(argument_bytes)}), result: Ok(ToolOutput { text: format!("PRIVATE_TOOL_OUTPUT:{}", "output中🙂".repeat(512)), ..Default::default() }) } },
+                provider: Some(ProviderData { route: "fixture".into(), protocol: "openai".into(), model: "m".into(), tools_hash: None, data: json!({"fixture":"PRIVATE_PROVIDER"}) }),
+            }).collect();
+            // This is explicitly synthetic history, not a real tool/model run.
+            // Zero usage and no initial acknowledgement make no billing/delivery claim.
+            turns::confirm(
+                &mut connection,
+                turn_id,
+                &turns::Confirmation {
+                    expected_next_position: 1,
+                    items,
+                    consume: vec![],
+                    accept_initial: false,
+                    usage: Usage::default(),
+                },
+            )?;
+            turns::finish(
+                &mut connection,
+                turn_id,
+                TurnResult::Stopped(StopReason::EndTurn),
+                Usage::default(),
+                at,
+            )?;
         }
-        tx.execute(
-            "UPDATE branches SET head_message_id=?1 WHERE id=?2",
-            rusqlite::params![parent, branch.to_string()],
-        )?;
     }
-    tx.commit()?;
-    drop(connection);
-    let open_at = Instant::now();
-    let app = open(temp.path()).await?;
-    let open_ms = open_at.elapsed().as_secs_f64() * 1000.;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let serving = app.clone();
-    let server = tokio::spawn(async move { ash_web::serve(serving, listener).await });
-    let (mut socket, _) = connect_async(format!("ws://{address}/rpc")).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":12})).await?;
-    let (initialized, _) = receive(&mut socket).await?;
-    anyhow::ensure!(initialized.get("error").is_none(), "{initialized}");
-    let (_, project_bytes) = snapshot(
-        &mut socket,
-        2,
-        json!({"kind":"project","project_id":project.id}),
-    )
-    .await?;
-    let before = memory_kib();
-    let started = Instant::now();
-    let (history, history_bytes) = snapshot(
-        &mut socket,
+    let legacy: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('messages','message_parts'))", [], |row| row.get(0))?;
+    anyhow::ensure!(!legacy, "profile must use target-only storage");
+    Ok((
+        sessions[0].0,
+        sessions[0].1,
+        stream_session,
+        stream_branch,
+        schema,
+    ))
+}
+
+async fn read_profile(
+    socket: &mut Socket,
+    session: SessionId,
+    branch: BranchId,
+) -> anyhow::Result<Value> {
+    let (subscription, snapshot) =
+        subscribe(socket, 2, json!({"kind":"session","session_id":session})).await?;
+    public_overviews(&snapshot.value)?;
+    let history = page(
+        socket,
         3,
-        json!({"kind":"session","session_id":sessions[0].0}),
+        "session/history",
+        json!({"branch_id":branch,"position":{"kind":"latest"},"limit":HISTORY_LIMIT}),
+        &subscription,
     )
     .await?;
-    let history_ms = started.elapsed().as_secs_f64() * 1000.;
-    let after = memory_kib();
-    let result_bytes;
-    let input_bytes;
-    {
-        let (message, part) = result_identity.unwrap();
-        send(
-            &mut socket,
-            4,
-            "session/toolResult",
-            json!({"session_id":sessions[0].0,"message_id":message,"part_id":part}),
-        )
-        .await?;
-        result_bytes = receive(&mut socket).await?.1;
-    }
-    {
-        let (message, part) = result_identity.unwrap();
-        send(
-            &mut socket,
-            40,
-            "session/toolInput",
-            json!({"session_id":sessions[0].0,"message_id":message,"part_id":part}),
-        )
-        .await?;
-        let (response, bytes) = receive(&mut socket).await?;
-        anyhow::ensure!(response.get("error").is_none(), "{response}");
-        input_bytes = bytes;
-    }
-    snapshot(
-        &mut socket,
+    anyhow::ensure!(
+        history.value["kind"] == "history",
+        "history failed: {}",
+        history.value
+    );
+    let turns = history.value["page"]["turns"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("history turns missing"))?;
+    anyhow::ensure!(turns.len() <= HISTORY_LIMIT, "history limit exceeded");
+    public_overviews(&history.value["page"])?;
+    let turn = turns
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("profile requires confirmed history"))?["id"]
+        .clone();
+    let items = page(
+        socket,
+        4,
+        "session/items",
+        json!({"session_id":session,"turn_id":turn,"position":{"kind":"latest"}}),
+        &subscription,
+    )
+    .await?;
+    anyhow::ensure!(
+        items.value["kind"] == "items",
+        "items failed: {}",
+        items.value
+    );
+    let overviews = items.value["page"]["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("item page missing"))?;
+    anyhow::ensure!(overviews.len() <= ITEM_LIMIT, "item limit exceeded");
+    public_overviews(&items.value["page"])?;
+    let tool = overviews
+        .iter()
+        .find(|item| item["body"]["kind"] == "tool")
+        .ok_or_else(|| anyhow::anyhow!("profile requires a visible Tool Item"))?;
+    let detail = page(
+        socket,
         5,
+        "session/itemDetail",
+        json!({"session_id":session,"item_id":tool["id"]}),
+        &subscription,
+    )
+    .await?;
+    let detail_value = match detail.value["kind"].as_str() {
+        Some("item_detail") => {
+            anyhow::ensure!(
+                detail.value["detail"]["id"] == tool["id"],
+                "detail identity changed"
+            );
+            anyhow::ensure!(
+                serde_json::to_vec(&detail.value["detail"])?.len() <= DETAIL_BYTES,
+                "detail budget exceeded"
+            );
+            anyhow::ensure!(
+                !detail.value.to_string().contains("PRIVATE_PROVIDER"),
+                "provider metadata leaked into detail"
+            );
+            json!({"kind":"item_detail","input_bytes":serde_json::to_vec(&detail.value["detail"]["body"]["input"] )?.len()})
+        }
+        Some("error") => {
+            anyhow::ensure!(
+                detail.value["error"]["kind"] == "item_too_large",
+                "unexpected detail error: {}",
+                detail.value
+            );
+            detail.value.clone()
+        }
+        _ => anyhow::bail!("unexpected detail page: {}", detail.value),
+    };
+    Ok(
+        json!({"snapshot":snapshot.metrics(),"history":history.metrics(),"loaded_turns":turns.len(),"items":items.metrics(),"loaded_items":overviews.len(),"detail":detail.metrics(),"detail_result":detail_value}),
+    )
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let bandwidth = std::env::var("ASH_PROFILE_BYTES_PER_SECOND")
+        .ok()
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(0);
+    if args.first().map(String::as_str) == Some("--copy") {
+        let path = args
+            .get(1)
+            .ok_or_else(|| anyhow::anyhow!("expected a migrated temporary data copy"))?;
+        return profile_copy(
+            Path::new(path),
+            args.get(2).map(String::as_str) == Some("--serve"),
+            bandwidth,
+        )
+        .await;
+    }
+    let count: usize = args.first().map(String::as_str).unwrap_or("400").parse()?;
+    let tools: usize = args.get(1).map(String::as_str).unwrap_or("1").parse()?;
+    let argument_bytes: usize = args.get(2).map(String::as_str).unwrap_or("512").parse()?;
+    anyhow::ensure!(
+        count > 0 && tools > 0,
+        "turn and tool counts must be positive"
+    );
+    let temp = tempfile::Builder::new()
+        .prefix("ash-read-profile-")
+        .tempdir()?;
+    let (session, branch, stream_session, stream_branch, schema) =
+        seed(temp.path(), count, tools, argument_bytes).await?;
+    let app = open(temp.path()).await?;
+    let server = Server::start(app.clone(), bandwidth).await?;
+    let mut socket = connect(&server).await?;
+    let rss_before = memory_mib()?;
+    let reads = read_profile(&mut socket, session, branch).await?;
+    let rss_after = memory_mib()?;
+    let (subscription, _) = subscribe(
+        &mut socket,
+        6,
         json!({"kind":"session","session_id":stream_session}),
     )
     .await?;
     let started = Instant::now();
-    app.followup(stream_branch, MessageId::new(), "stream".into(), None)
+    app.followup(stream_branch, ItemId::new(), "stream".into(), None)
         .await?;
-    let mut stream_bytes = 0;
+    let mut bytes = 0;
     let mut publications = 0;
     loop {
-        let (value, bytes) = receive(&mut socket).await?;
-        stream_bytes += bytes;
+        let (packet, size) = receive(&mut socket).await?;
+        bytes += size;
+        if packet["params"]["subscription_id"] != subscription {
+            continue;
+        }
         publications += 1;
-        let event = value.pointer("/params/event");
-        if event
-            .and_then(|e| {
-                e.pointer("/message/execution/kind")
-                    .or_else(|| e.pointer("/update/state/execution/kind"))
-            })
+        if packet
+            .pointer("/params/event/update/state/kind")
             .and_then(Value::as_str)
             == Some("finished")
         {
@@ -258,85 +513,51 @@ async fn main() -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        json!({"schema":schema,"history_count":count,"parts_per_message":parts_per_message,"argument_bytes":argument_bytes,"loaded_messages":history["messages"].as_array().map(Vec::len),"open_ms":open_ms,"history_ms":history_ms,"history_wire_bytes":history_bytes,"project_wire_bytes":project_bytes,"one_result_wire_bytes":result_bytes,"one_input_wire_bytes":input_bytes,"rss_before_kib":before,"rss_after_kib":after,"stream_wire_bytes":stream_bytes,"stream_publications":publications,"stream_ms":started.elapsed().as_secs_f64()*1000.})
+        json!({"source":"synthetic-target-transactions","fixture_usage":"zero; no provider billing or delivery claim","schema":schema,"history_turns":count,"tools_per_turn":tools,"argument_bytes":argument_bytes,"bytes_per_second":bandwidth,"limits":{"history":HISTORY_LIMIT,"items":ITEM_LIMIT,"detail_bytes":DETAIL_BYTES},"reads":reads,"rss_before_mib":rss_before,"rss_after_mib":rss_after,"stream":{"elapsed_ms":started.elapsed().as_secs_f64()*1000.,"wire_bytes":bytes,"publications":publications}})
     );
     socket.close(None).await?;
-    server.abort();
     app.shutdown().await?;
+    drop(server);
     Ok(())
 }
 
-/// Read a migrated temporary copy; never open a live user database here.
-async fn profile_copy(path: &std::path::Path) -> anyhow::Result<()> {
+async fn profile_copy(path: &Path, serve: bool, bandwidth: u64) -> anyhow::Result<()> {
     let path = path.canonicalize()?;
     anyhow::ensure!(
-        path.starts_with(std::env::temp_dir()),
+        path.starts_with(std::env::temp_dir().canonicalize()?),
         "--copy requires a temporary data directory"
     );
     let connection = rusqlite::Connection::open_with_flags(
         path.join("ash.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let (session, project): (String, String) = connection.query_row(
-        "SELECT s.id,s.project_id FROM sessions s JOIN messages m ON m.session_id=s.id JOIN message_parts p ON p.message_id=m.id GROUP BY s.id ORDER BY sum(length(p.payload)+coalesce(length(p.input_payload),0)+coalesce(length(p.result_payload),0)) DESC LIMIT 1",
-        [], |row| Ok((row.get(0)?,row.get(1)?)),
-    )?;
+    let schema: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    anyhow::ensure!(
+        schema == 28,
+        "--copy requires an already migrated schema-28 temporary copy"
+    );
+    let (session, project, branch): (String, String, String) = connection.query_row("SELECT s.id,s.project_id,s.selected_branch_id FROM sessions s JOIN items i ON i.session_id=s.id WHERE i.kind='tool' GROUP BY s.id ORDER BY sum(length(i.body)) DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
     drop(connection);
     let started = Instant::now();
     let app = open(&path).await?;
     let open_ms = started.elapsed().as_secs_f64() * 1000.;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let serving = app.clone();
-    let server = tokio::spawn(async move { ash_web::serve(serving, listener).await });
-    if std::env::args().nth(3).as_deref() == Some("--serve") {
+    let server = Server::start(app.clone(), if serve { 0 } else { bandwidth }).await?;
+    if serve {
         println!(
             "{}",
-            json!({"url":format!("http://{address}"),"project_id":project,"session_id":session})
+            json!({"url":format!("http://{}",server.address),"project_id":project,"session_id":session})
         );
         tokio::signal::ctrl_c().await?;
-        server.abort();
-        app.shutdown().await?;
-        return Ok(());
+    } else {
+        let mut socket = connect(&server).await?;
+        let reads = read_profile(&mut socket, session.parse()?, branch.parse()?).await?;
+        println!(
+            "{}",
+            json!({"source":"migrated-temporary-copy","schema":schema,"open_ms":open_ms,"bytes_per_second":bandwidth,"reads":reads,"rss_mib":memory_mib()?})
+        );
+        socket.close(None).await?;
     }
-    let (mut socket, _) = connect_async(format!("ws://{address}/rpc")).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":12})).await?;
-    let (initialized, _) = receive(&mut socket).await?;
-    anyhow::ensure!(initialized.get("error").is_none(), "initialize failed");
-    let mut samples = Vec::new();
-    for iteration in 0..6 {
-        let started = Instant::now();
-        let (history, bytes) = snapshot(
-            &mut socket,
-            2 + iteration,
-            json!({"kind":"session","session_id":session}),
-        )
-        .await?;
-        samples.push(json!({"read_ms":started.elapsed().as_secs_f64()*1000.,"wire_bytes":bytes,"messages":history["messages"].as_array().map(Vec::len)}));
-        for message in history["messages"].as_array().unwrap() {
-            for part in message["parts"].as_array().unwrap() {
-                if part["body"]["kind"] == "tool" {
-                    let progress = &part["body"]["progress"];
-                    anyhow::ensure!(
-                        progress.get("input").is_none() && progress.get("input_text").is_none(),
-                        "private parameters in history"
-                    );
-                    if progress["kind"] == "finished" {
-                        anyhow::ensure!(
-                            progress["result"].as_object().unwrap().len() == 1,
-                            "private result in history"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    println!(
-        "{}",
-        json!({"source":"migrated-copy","project_id":project,"session_id":session,"open_ms":open_ms,"samples":samples,"rss_kib":memory_kib()})
-    );
-    socket.close(None).await?;
-    server.abort();
     app.shutdown().await?;
+    drop(server);
     Ok(())
 }

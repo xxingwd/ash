@@ -1,0 +1,10 @@
+/* Markdown owns compact detail typography; callers select the semantic variant.
+   Code blocks consume these inherited properties, not ancestor business selectors. */
+.detail {
+  --markdown-code-max-height: none;
+  --markdown-code-padding: 0.5rem 0.625rem;
+  --markdown-code-margin: 0.25rem 0;
+}
+.detail > :global(.markdown) > :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote) {
+  margin-block: 0.25rem;
+}

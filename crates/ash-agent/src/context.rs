@@ -1,6 +1,6 @@
 //! Payload byte admission, deliberately separate from model token estimates.
 
-use ash_core::{Content, Input, Item, ModelContext};
+use ash_core::{Content, Input, ModelContext, ModelItem};
 use std::sync::Arc;
 
 pub(crate) fn context_bytes(context: &ModelContext) -> usize {
@@ -34,16 +34,16 @@ fn content_bytes(content: &Content) -> usize {
     }
 }
 
-fn items_bytes(items: &[Arc<Item>]) -> usize {
+fn items_bytes(items: &[Arc<ModelItem>]) -> usize {
     items
         .iter()
         .map(|item| match item.as_ref() {
-            Item::ResponseEnd | Item::ContinuationReset => 0,
-            Item::Context(update) => update.model_input().byte_len(),
-            Item::Input(input) => input.byte_len(),
-            Item::Continuation(data) => data.data.to_string().len(),
-            Item::Text(text) | Item::Thought { text, .. } => text.len(),
-            Item::ToolCall(call) => {
+            ModelItem::ResponseEnd | ModelItem::ContinuationReset => 0,
+            ModelItem::Context(update) => update.model_input().byte_len(),
+            ModelItem::Input(input) => input.byte_len(),
+            ModelItem::Continuation(data) => data.data.to_string().len(),
+            ModelItem::Text(text) | ModelItem::Thought { text, .. } => text.len(),
+            ModelItem::ToolCall(call) => {
                 let result = match &call.result {
                     Ok(output) => input_bytes(&output.model_input()),
                     Err(error) => error.len(),

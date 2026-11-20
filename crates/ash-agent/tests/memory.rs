@@ -46,7 +46,7 @@ impl ModelClient for Roundtrip {
                 arguments: "{}".into(),
             }
         } else {
-            assert!(request.context.current().unwrap().1.iter().any(|item| matches!(item.as_ref(), ash_core::Item::ToolCall(call) if call.result.is_ok())));
+            assert!(request.context.current().unwrap().1.iter().any(|item| matches!(item.as_ref(), ash_core::ModelItem::ToolCall(call) if call.result.is_ok())));
             ModelEvent::Text("finished".into())
         };
         Ok(Box::pin(futures::stream::iter([
@@ -612,12 +612,20 @@ async fn inspect_rejection_retains_host_error_and_usage_without_confirming_respo
             let mut inspected = false;
             while let Some(event) = receiver.recv().await {
                 match event {
+                    EngineEvent::AcceptInput { reply, .. } => {
+                        reply.send(Ok(())).unwrap();
+                    }
                     EngineEvent::Change { .. } => {}
                     EngineEvent::Inspect { reply, .. } if !inspected => {
                         inspected = true;
                         reply.send(Err(failure.into())).unwrap();
                     }
-                    _ => panic!(
+                    EngineEvent::Inspect { .. }
+                    | EngineEvent::Inbox { .. }
+                    | EngineEvent::CloseInbox { .. }
+                    | EngineEvent::Stage { .. }
+                    | EngineEvent::Commit(_)
+                    | EngineEvent::Tool { .. } => panic!(
                         "response must not be confirmed or retried after inspection rejection"
                     ),
                 }

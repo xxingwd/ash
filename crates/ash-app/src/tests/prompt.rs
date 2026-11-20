@@ -1,5 +1,5 @@
 use super::*;
-use ash_core::{ContextUpdate, Item};
+use ash_core::{ContextUpdate, ModelItem};
 use std::{path::PathBuf, sync::Mutex};
 
 fn old_continuation() -> ModelEvent {
@@ -35,7 +35,7 @@ fn has_old_continuation(request: &ModelRequest) -> bool {
                 .flat_map(|(_, items)| items),
         )
         .any(|item| {
-            matches!(item.as_ref(), Item::Continuation(data)
+            matches!(item.as_ref(), ModelItem::Continuation(data)
                 if data.data["opaque"] == "before-reset")
         })
 }
@@ -51,13 +51,13 @@ fn fixture_skill(directory: &std::path::Path) {
 }
 
 async fn execute(app: &App, session: SessionId, text: &str) {
-    send(app, session, MessageId::new(), text.into(), None)
+    send(app, session, ItemId::new(), text.into(), None)
         .await
         .unwrap();
     app.drain(session).await.unwrap();
     assert_eq!(
         app.session(session).await.unwrap().last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
 }
 
@@ -107,15 +107,12 @@ async fn restoring_a_tool_set_after_restart_does_not_revive_reset_continuations(
     let history = app.export_history(session).await.unwrap();
     assert!(history
         .iter()
-        .flat_map(|message| &message.parts)
-        .any(|part| matches!(part.body, PartBody::ContinuationReset)));
-    assert!(history
-        .iter()
-        .flat_map(|message| &message.parts)
-        .any(|part| part
-            .provider
-            .as_ref()
-            .is_some_and(|provider| { provider.data["opaque"] == "before-reset" })));
+        .flat_map(|(_, items)| items)
+        .any(|part| matches!(part.body, ItemBody::ContinuationReset)));
+    assert!(history.iter().flat_map(|(_, items)| items).any(|part| part
+        .provider
+        .as_ref()
+        .is_some_and(|provider| { provider.data["opaque"] == "before-reset" })));
     app.save_extension_configuration(crate::ExtensionConfiguration::default())
         .await
         .unwrap();
@@ -207,7 +204,7 @@ async fn rejected_tool_batches_keep_the_system_fixed_and_reset_continuations_aft
     let history = app.export_history(session).await.unwrap();
     let parts = history
         .iter()
-        .flat_map(|message| &message.parts)
+        .flat_map(|(_, items)| items)
         .collect::<Vec<_>>();
     let private = parts
         .iter()
@@ -219,19 +216,15 @@ async fn rejected_tool_batches_keep_the_system_fixed_and_reset_continuations_aft
         .unwrap();
     let reset = parts
         .iter()
-        .position(|part| matches!(part.body, PartBody::ContinuationReset))
+        .position(|part| matches!(part.body, ItemBody::ContinuationReset))
         .unwrap();
     assert!(
         private < reset,
         "Reset follows the response's opaque provider Part"
     );
-    assert!(parts
-        .iter()
-        .any(|part| part.tool_call().is_some_and(|call| {
-            call.result
-                .as_ref()
-                .is_err_and(|error| error.contains("Not executed"))
-        })));
+    assert!(parts.iter().any(|part| matches!(&part.body,
+        ItemBody::Tool { progress: ToolProgress::Finished { result: Err(error), .. }, .. }
+            if error.contains("Not executed"))));
     execute(&app, session, "next execution after the rejected batch").await;
     app.shutdown().await.unwrap();
 

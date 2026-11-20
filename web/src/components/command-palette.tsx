@@ -53,7 +53,7 @@ export function CommandPalette() {
     const hasProject = !!project;
     const session = openedSession();
     const canAct =
-      !!session && openedReady() && !session.active_message_id && !session.queued && !interactionLocked();
+      !!session && openedReady() && !session.active_turn_id && !session.queued && !interactionLocked();
     return [
       {
         id: 'new-session',
@@ -108,7 +108,7 @@ export function CommandPalette() {
       },
       {
         id: 'bots',
-        label: '管理 Bots',
+        label: '管理 Bot',
         detail: 'Bot 配置、频道与投递',
         keywords: 'bots channels delivery',
         run: () => actions.showBots(),

@@ -4,8 +4,8 @@ use ash_app::{
     AgentProfile, AgentTask, App, AppConfig, CreateAgent, Models, OperationId, WaitAgents,
 };
 use ash_core::{
-    CancellationToken, MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream,
-    ProtocolError, SessionId, StopReason,
+    CancellationToken, ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError,
+    SessionId, StopReason,
 };
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let owner = SessionId::new();
     app.create_session(owner, project.id, None, None).await?;
-    let source = MessageId::new();
+    let source = ItemId::new();
     let branch = app.session(owner).await?.session.selected_branch_id;
     // A real persisted user input supplies provenance without starting a coordinator execution.
     app.inject(branch, source, "Compare two approaches".into(), None)
@@ -98,11 +98,7 @@ async fn main() -> anyhow::Result<()> {
         .create(OperationId::new(), request("held", "hold"))
         .await?;
     host.interrupt(OperationId::new(), held.agent_id).await?;
-    assert!(app
-        .session(held.agent_id)
-        .await?
-        .active_message_id
-        .is_none());
+    assert!(app.session(held.agent_id).await?.active_turn_id.is_none());
     app.shutdown().await?;
     Ok(())
 }

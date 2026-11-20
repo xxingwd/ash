@@ -1,308 +1,246 @@
 import type {
   Branch,
   Change,
-  Input,
-  Message,
+  CommunicationPreview,
+  ItemDetail,
+  ItemDetailOperation,
+  ItemOverview,
+  ItemRange,
+  ReadPage,
   Session,
   Snapshot,
-  ResultInput,
-  HistoryRange,
-  ReadPage,
-  CommunicationPreview,
-  ProcessRange,
-  Part,
+  TurnHistoryRange,
+  TimelinePage,
+  TimelineRange,
+  TurnView,
 } from './protocol';
-import { updateMessage } from './message-update';
+import {
+  isAssistantText,
+  itemCursor,
+  timelineStart,
+  timelineEnd,
+  timelineId,
+  type DirectoryRow,
+} from './timeline';
 
-/** Optional cache lifecycle belongs to the frontend that consumes these framework-free facts. */
-export type PartLifecycle = {
-  forget(id: string): void;
-  confirm(id: string): void;
-  invalidate(id: string): void;
-  validate(id: string): void;
+type QueueRange = {
+  sessionId: string;
+  branchId: string;
+  after: string | null;
+  next: string | null;
+  ids: string[];
 };
 
-/** Shared facts. A page declares a loaded range; absence from a page is not deletion. */
+function sameStreamingPlacement(previous: ItemOverview, next: ItemOverview): boolean {
+  if (
+    previous.turn_id !== next.turn_id ||
+    previous.position !== next.position ||
+    previous.durability !== next.durability
+  )
+    return false;
+  const a = previous.body,
+    b = next.body;
+  if (a.kind === 'reasoning' && b.kind === 'reasoning') return a.finished === b.finished;
+  return (
+    a.kind === 'message' &&
+    b.kind === 'message' &&
+    a.source.kind === 'assistant' &&
+    b.source.kind === 'assistant' &&
+    isAssistantText(previous) === isAssistantText(next)
+  );
+}
+
+/** Canonical public facts and their observation leases. UI reading state stays in each pane. */
 export class Projection {
-  constructor(private readonly details?: PartLifecycle) {}
+  readonly sessions = new Map<string, Session>();
+  readonly branches = new Map<string, Branch>();
+  readonly turns = new Map<string, TurnView>();
+  readonly items = new Map<string, ItemOverview>();
+  readonly details = new Map<string, ItemDetail>();
+  readonly communications = new Map<string, CommunicationPreview>();
+  readonly ranges = new Map<
+    string,
+    { sessionId: string; range: TurnHistoryRange; ids: Set<string>; live?: boolean; offline?: true }
+  >();
+  readonly timelineRanges = new Map<
+    string,
+    { sessionId: string; branchId: string; range: TimelineRange; rows: DirectoryRow[]; cached?: true }
+  >();
+  readonly timelineVersions = new Map<string, number>();
+  readonly itemRanges = new Map<
+    string,
+    { sessionId: string; branchId: string | undefined; range: ItemRange; ids: Set<string>; cached?: true }
+  >();
+  readonly queueRanges = new Map<string, QueueRange>();
+  readonly detailRanges = new Map<string, { sessionId: string; itemId: string }>();
+  readonly communicationBefore = new Map<string, string | null>();
+  private readonly deletedSessions = new Set<string>();
+  private readonly itemIds = new Map<string, Set<string>>();
+  private readonly fixedDetails = new Map<string, number>();
+  private readonly readers = new Map<symbol, { sessionId: string; ids: Set<string> }>();
   private sizes = new WeakMap<object, number>();
-  private readers = new Map<symbol, { sessionId: string; ids: Set<string>; process?: string }>();
   releaseRange: (sessionId: string, rangeId: string) => void = () => {};
   trimmed: (sessionIds: ReadonlySet<string>) => void = () => {};
+  invalid: (observed: string, sessionId: string, itemId: string) => void = () => {};
+
+  retainFixedDetail(id: string) {
+    this.fixedDetails.set(id, (this.fixedDetails.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = this.fixedDetails.get(id) ?? 0;
+      if (count > 1) this.fixedDetails.set(id, count - 1);
+      else this.fixedDetails.delete(id);
+      this.discardUnheldDetail(id);
+    };
+  }
+  discardUnheldDetail(id: string) {
+    if (!this.fixedDetails.has(id) && ![...this.detailRanges.values()].some((entry) => entry.itemId === id))
+      this.details.delete(id);
+  }
   reader() {
-    const key = Symbol();
+    const token = Symbol();
     return {
-      use: (sessionId: string, ids: readonly string[]) => {
-        const previous = this.readers.get(key)?.process;
-        this.readers.set(key, { sessionId, ids: new Set(ids) });
-        this.releaseProcesses();
-        if (previous && !this.processHeld(previous)) this.pruneParts(previous);
-      },
-      process: (sessionId: string, messageId: string) => {
-        this.readers.set(key, { sessionId, ids: new Set([messageId]), process: messageId });
-        this.releaseProcesses();
-      },
+      use: (sessionId: string, ids: readonly string[]) =>
+        this.readers.set(token, { sessionId, ids: new Set(ids) }),
       release: () => {
-        const previous = this.readers.get(key)?.process;
-        this.readers.delete(key);
-        this.releaseProcesses();
-        if (previous && !this.processHeld(previous)) this.pruneParts(previous);
+        this.readers.delete(token);
         this.trim();
       },
     };
   }
-  trim() {
-    const changed = new Set<string>();
-    const protectedIds = new Set<string>();
-    for (const reader of this.readers.values()) for (const id of reader.ids) protectedIds.add(id);
-    const candidates = [...this.ranges].filter(
-      ([, entry]) =>
-        !entry.range.message_ids.some(
-          (id) => protectedIds.has(id) || this.messages.get(id)?.execution?.kind === 'running',
-        ),
-    );
-    const messageBytes = (id: string) =>
-      this.messages.get(id)?.parts.reduce((sum, part) => {
-        let size = this.sizes.get(part);
-        if (size === undefined) {
-          size = JSON.stringify(part.body).length * 2 + 128;
-          this.sizes.set(part, size);
-        }
-        return sum + size;
-      }, 512) ?? 0;
-    let bytes = [...this.messages.keys()].reduce((sum, id) => sum + messageBytes(id), 0);
-    let count = this.messages.size;
-    for (const [id, entry] of this.processRanges) {
-      if (this.processHeld(entry.range.message_id)) continue;
-      if (
-        bytes <= 48 * 1024 * 1024 &&
-        this.ranges.size + this.queueRanges.size + this.processRanges.size <= 96
-      )
-        break;
-      const before = messageBytes(entry.range.message_id);
-      this.processRanges.delete(id);
-      if (entry.watched) this.releaseRange(entry.sessionId, id);
-      this.pruneParts(entry.range.message_id);
-      bytes -= before - messageBytes(entry.range.message_id);
-      changed.add(entry.sessionId);
-    }
-    const references = new Map<string, number>();
-    for (const entry of this.ranges.values())
-      for (const id of entry.range.message_ids) references.set(id, (references.get(id) ?? 0) + 1);
-    for (const entry of this.queueRanges.values())
-      for (const id of entry.ids) references.set(id, (references.get(id) ?? 0) + 1);
-    for (const entry of this.processRanges.values())
-      references.set(entry.range.message_id, (references.get(entry.range.message_id) ?? 0) + 1);
-    const release = (ids: readonly string[]) => {
-      for (const id of ids) {
-        const remaining = (references.get(id) ?? 1) - 1;
-        references.set(id, remaining);
-        if (!remaining && !protectedIds.has(id) && this.messages.get(id)?.execution?.kind !== 'running') {
-          bytes -= messageBytes(id);
-          count--;
-        }
-      }
-    };
-    // Retain recently read pages; active readers and selected text keep their complete ranges.
-    for (const [id, entry] of candidates) {
-      if (bytes <= 48 * 1024 * 1024 && count <= 240 && this.ranges.size + this.queueRanges.size <= 96) break;
-      this.ranges.delete(id);
-      changed.add(entry.sessionId);
-      release(entry.range.message_ids);
-      this.releaseRange(entry.sessionId, id);
-    }
-    for (const [id, entry] of this.queueRanges) {
-      const unused = entry.ids.every(
-        (id) =>
-          !protectedIds.has(id) &&
-          this.messages.get(id)?.execution?.kind !== 'running' &&
-          this.messages.get(id)?.queue?.kind !== 'queued',
-      );
-      if (
-        unused &&
-        (bytes > 48 * 1024 * 1024 || count > 240 || this.ranges.size + this.queueRanges.size > 96)
-      ) {
-        this.queueRanges.delete(id);
-        changed.add(entry.sessionId);
-        release(entry.ids);
-        this.releaseRange(entry.sessionId, id);
-      }
-    }
-    const held = new Set([...this.ranges.values()].flatMap((entry) => entry.range.message_ids));
-    for (const entry of this.queueRanges.values()) for (const id of entry.ids) held.add(id);
-    for (const entry of this.processRanges.values()) held.add(entry.range.message_id);
-    for (const [id, message] of this.messages)
-      if (!held.has(id) && !protectedIds.has(id) && message.execution?.kind !== 'running') {
-        for (const part of message.parts) this.details?.forget(part.id);
-        this.messages.delete(id);
-        changed.add(message.session_id);
-      }
-    if (changed.size) this.trimmed(changed);
-  }
-  readonly sessions = new Map<string, Session>();
-  private readonly deletedSessions = new Set<string>();
-  /** Missing facts are unknown until a deletion or replacement snapshot removes a known Session. */
   sessionPresence(id: string): 'present' | 'deleted' | 'unknown' {
-    if (this.sessions.has(id)) return 'present';
-    return this.deletedSessions.has(id) ? 'deleted' : 'unknown';
+    return this.sessions.has(id) ? 'present' : this.deletedSessions.has(id) ? 'deleted' : 'unknown';
   }
-  readonly branches = new Map<string, Branch>();
-  readonly messages = new Map<string, Message>();
-  readonly communications = new Map<string, CommunicationPreview>();
-  readonly ranges = new Map<string, { sessionId: string; range: HistoryRange }>();
-  readonly queueRanges = new Map<string, { sessionId: string; ids: string[] }>();
-  readonly processRanges = new Map<
-    string,
-    { sessionId: string; range: ProcessRange; ids: Set<string>; watched: boolean }
-  >();
-  readonly queueNext = new Map<string, string | null>();
-  readonly communicationBefore = new Map<string, string | null>();
   resetInstance() {
     this.sessions.clear();
-    this.deletedSessions.clear();
     this.branches.clear();
-    this.messages.clear();
+    this.turns.clear();
+    this.items.clear();
+    this.itemIds.clear();
+    this.details.clear();
+    this.fixedDetails.clear();
     this.communications.clear();
     this.ranges.clear();
+    this.timelineRanges.clear();
+    this.timelineVersions.clear();
+    this.itemRanges.clear();
     this.queueRanges.clear();
-    this.processRanges.clear();
-    this.queueNext.clear();
+    this.detailRanges.clear();
     this.communicationBefore.clear();
+    this.deletedSessions.clear();
     this.sizes = new WeakMap();
-  }
-  put(message: Message) {
-    const previous = this.messages.get(message.id);
-    if (previous?.execution?.kind === 'finished' && message.execution?.kind === 'running') return;
-    if (previous?.queue && previous.queue.kind !== 'queued' && message.queue?.kind === 'queued') return;
-    if (previous) {
-      const parts = new Map(previous.parts.map((p) => [p.id, p]));
-      message = {
-        ...message,
-        parts: [...new Map([...previous.parts, ...message.parts].map((part) => [part.id, part])).values()]
-          .map((part) => {
-            const old = parts.get(part.id);
-            if (part.durability === 'confirmed') this.details?.confirm(part.id);
-            return old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part;
-          })
-          .sort((a, b) => a.position - b.position),
-      };
-      const present = new Set(message.parts.map((part) => part.id));
-      for (const old of previous.parts)
-        if (!present.has(old.id) && old.durability === 'temporary') this.details?.invalidate(old.id);
-    }
-    for (const part of message.parts) {
-      this.details?.validate(part.id);
-      if (part.durability === 'confirmed') this.details?.confirm(part.id);
-    }
-    this.messages.set(message.id, message);
-    if (!this.processHeld(message.id)) this.pruneParts(message.id);
-  }
-  private pruneParts(messageId: string) {
-    const message = this.messages.get(messageId);
-    if (!message) return;
-    const kept = new Set(message.overview.outside);
-    for (const entry of this.processRanges.values())
-      if (entry.range.message_id === messageId) for (const id of entry.ids) kept.add(id);
-    const parts = message.parts.filter((part) => kept.has(part.id)).sort((a, b) => a.position - b.position);
-    for (const part of message.parts)
-      if (!kept.has(part.id) && part.durability === 'temporary') this.details?.invalidate(part.id);
-    if (parts.length !== message.parts.length) this.messages.set(messageId, { ...message, parts });
-  }
-  private processHeld(messageId: string) {
-    return [...this.readers.values()].some((reader) => reader.process === messageId);
-  }
-  private releaseProcesses() {
-    const changed = new Set<string>();
-    for (const [id, entry] of this.processRanges) {
-      if (!entry.watched || this.processHeld(entry.range.message_id)) continue;
-      entry.watched = false;
-      this.releaseRange(entry.sessionId, id);
-      const message = this.messages.get(entry.range.message_id);
-      if (message?.parts.some((part) => entry.ids.has(part.id) && part.durability === 'temporary')) {
-        this.processRanges.delete(id);
-        changed.add(entry.range.message_id);
-      }
-    }
-    for (const id of changed) this.pruneParts(id);
-  }
-  processPages(messageId: string) {
-    return [...this.processRanges.values()]
-      .filter((entry) => entry.range.message_id === messageId)
-      .sort((a, b) => a.range.start - b.range.start);
-  }
-  releaseObservation(sessionId: string) {
-    const changed = new Set<string>();
-    for (const [id, entry] of this.processRanges) {
-      if (entry.sessionId !== sessionId) continue;
-      entry.watched = false;
-      const message = this.messages.get(entry.range.message_id);
-      if (
-        message?.execution?.kind === 'running' ||
-        message?.parts.some((part) => entry.ids.has(part.id) && part.durability === 'temporary')
-      ) {
-        const confirmed = message.parts.filter(
-          (part) => entry.ids.has(part.id) && part.durability === 'confirmed',
-        );
-        if (confirmed.length) {
-          const first = confirmed[0],
-            last = confirmed.at(-1)!;
-          const cursor = (part: Part) => ({
-            session_id: message.session_id,
-            message_id: message.id,
-            part_id: part.id,
-            confirmed_through: last.id,
-          });
-          entry.ids = new Set(confirmed.map((part) => part.id));
-          entry.range = {
-            ...entry.range,
-            start: first.position,
-            end: last.position + 1,
-            before: first.position > 0 ? cursor(first) : null,
-            after: cursor(last),
-          };
-        } else this.processRanges.delete(id);
-        changed.add(entry.range.message_id);
-      }
-    }
-    for (const id of changed) this.pruneParts(id);
-  }
-  private mergeProcessParts(messageId: string, parts: Part[]) {
-    const message = this.messages.get(messageId);
-    if (!message) return;
-    const existing = new Map(message.parts.map((part) => [part.id, part]));
-    for (const part of parts) {
-      const old = existing.get(part.id);
-      existing.set(part.id, old?.durability === 'confirmed' && part.durability === 'confirmed' ? old : part);
-      this.details?.validate(part.id);
-      if (part.durability === 'confirmed') this.details?.confirm(part.id);
-    }
-    this.messages.set(messageId, {
-      ...message,
-      parts: [...existing.values()].sort((a, b) => a.position - b.position),
-    });
   }
   deleteSession(id: string) {
     this.deletedSessions.add(id);
     this.sessions.delete(id);
-    this.queueNext.delete(id);
     this.communicationBefore.delete(id);
-    for (const [key, message] of this.messages)
-      if (message.session_id === id) {
-        for (const part of message.parts) this.details?.invalidate(part.id);
-        this.messages.delete(key);
+    const turnIds = new Set(
+      [...this.turns.values()].filter((turn) => turn.session_id === id).map((turn) => turn.id),
+    );
+    for (const turnId of turnIds) {
+      this.turns.delete(turnId);
+      this.timelineVersions.delete(turnId);
+    }
+    for (const [itemId, item] of this.items)
+      if (turnIds.has(item.turn_id)) {
+        this.removeItem(itemId);
       }
     for (const [key, entry] of this.ranges) if (entry.sessionId === id) this.ranges.delete(key);
+    for (const [key, entry] of this.timelineRanges)
+      if (entry.sessionId === id || turnIds.has(entry.range.turn_id)) this.timelineRanges.delete(key);
+    for (const [key, entry] of this.itemRanges) if (entry.sessionId === id) this.itemRanges.delete(key);
     for (const [key, entry] of this.queueRanges) if (entry.sessionId === id) this.queueRanges.delete(key);
-    for (const [key, entry] of this.processRanges)
-      if (entry.range.session_id === id || entry.sessionId === id) this.processRanges.delete(key);
+    for (const [key, entry] of this.detailRanges) if (entry.sessionId === id) this.detailRanges.delete(key);
     for (const [key, entry] of this.communications)
       if (entry.session_id === id) this.communications.delete(key);
     for (const [key, branch] of this.branches) if (branch.session_id === id) this.branches.delete(key);
   }
+  private putTurn(turn: TurnView) {
+    this.turns.set(turn.id, turn);
+  }
+  private putItem(item: ItemOverview) {
+    // A promoted input keeps its ItemId but moves to the execution's Turn.
+    const previous = this.items.get(item.id);
+    if (previous && previous.turn_id !== item.turn_id) this.unindexItem(previous);
+    // An overlapping page can carry a less truncated preview even for a confirmed item.
+    this.items.set(item.id, item);
+    let ids = this.itemIds.get(item.turn_id);
+    if (!ids) this.itemIds.set(item.turn_id, (ids = new Set()));
+    ids.add(item.id);
+  }
+  private removeItem(id: string) {
+    const item = this.items.get(id);
+    this.items.delete(id);
+    this.details.delete(id);
+    if (item) this.unindexItem(item);
+  }
+  private unindexItem(item: ItemOverview) {
+    const ids = this.itemIds.get(item.turn_id);
+    ids?.delete(item.id);
+    if (!ids?.size) this.itemIds.delete(item.turn_id);
+  }
+  private installTimeline(sessionId: string, page: TimelinePage, branchId: string) {
+    const { range, rows } = page;
+    const start = range.before ? range.start : -Infinity;
+    const end = range.after ? range.end : Infinity;
+    for (const [id, entry] of this.timelineRanges) {
+      if (
+        entry.sessionId !== sessionId ||
+        entry.branchId !== branchId ||
+        entry.range.turn_id !== range.turn_id
+      )
+        continue;
+      if (!rows.length && range.after && entry.range.before?.item_id === range.after.item_id)
+        entry.range = { ...entry.range, before: null };
+      if (!rows.length && range.before && entry.range.after?.item_id === range.before.item_id)
+        entry.range = { ...entry.range, after: null };
+      entry.rows = entry.rows.filter(
+        (row) => timelineEnd(row).position < start || timelineStart(row).position >= end,
+      );
+      if (!entry.rows.length) {
+        this.timelineRanges.delete(id);
+        if (!entry.cached) this.releaseRange(sessionId, id);
+      }
+    }
+    if (!rows.length && (range.before || range.after)) {
+      this.releaseRange(sessionId, range.range_id);
+      return;
+    }
+    const directory = rows.map((row): DirectoryRow => {
+      if (row.kind === 'group') return row;
+      this.putItem(row.item);
+      return { kind: 'item', cursor: itemCursor(row.item) };
+    });
+    this.timelineRanges.set(range.range_id, { sessionId, branchId, range, rows: directory });
+  }
+  timelinePages(sessionId: string, turnId: string) {
+    const branchId = this.sessions.get(sessionId)?.selected_branch_id;
+    return [...this.timelineRanges.values()]
+      .filter(
+        (entry) =>
+          entry.sessionId === sessionId && entry.branchId === branchId && entry.range.turn_id === turnId,
+      )
+      .sort((a, b) => a.range.start - b.range.start);
+  }
+  timelineRows(sessionId: string, turnId: string): DirectoryRow[] {
+    const rows = new Map<string, DirectoryRow>();
+    for (const entry of this.timelinePages(sessionId, turnId)) {
+      for (const row of entry.rows) {
+        if (row.kind === 'item') {
+          const item = this.items.get(row.cursor.item_id);
+          if (item?.turn_id !== turnId || item.position !== row.cursor.position) continue;
+        }
+        rows.set(timelineId(row), row);
+      }
+    }
+    return [...rows.values()].sort((a, b) => timelineStart(a).position - timelineStart(b).position);
+  }
   install(snapshot: Snapshot) {
     const scope = snapshot.scope;
     if (scope.kind === 'project') {
-      const present = new Set(snapshot.sessions.map((s) => s.id));
+      const present = new Set(snapshot.sessions.map((session) => session.id));
       for (const session of this.sessions.values())
         if (session.project_id === scope.project_id && !present.has(session.id))
           this.deleteSession(session.id);
@@ -311,142 +249,112 @@ export class Projection {
       this.deletedSessions.delete(session.id);
       this.sessions.set(session.id, session);
     }
+    if (scope.kind === 'session') this.dropForeignOfflineHistory(scope.session_id);
     for (const branch of snapshot.branches) this.branches.set(branch.id, branch);
-    if (scope.kind === 'session') {
-      const selected = this.sessions.get(scope.session_id)?.selected_branch_id;
-      const present = new Set(snapshot.messages.map((message) => message.id));
-      for (const [id, message] of this.messages)
-        if (
-          message.session_id === scope.session_id &&
-          message.branch_id === selected &&
-          message.queue?.kind === 'queued' &&
-          !present.has(id)
-        )
-          this.messages.delete(id);
-
-      // Previously read history stays mounted until its anchor is validated on this observation.
-      for (const [id, entry] of this.queueRanges)
-        if (entry.sessionId === scope.session_id) this.queueRanges.delete(id);
-      if (snapshot.history) this.putHistory(scope.session_id, snapshot.history);
-      if (snapshot.queue_range_id)
-        this.queueRanges.set(snapshot.queue_range_id, {
-          sessionId: scope.session_id,
-          ids: snapshot.messages
-            .filter((message) => message.queue?.kind === 'queued')
-            .map((message) => message.id),
-        });
-      this.queueNext.set(scope.session_id, snapshot.queue_next);
-      for (const entry of snapshot.communications.entries) this.communications.set(entry.id, entry);
-      this.communicationBefore.set(scope.session_id, snapshot.communications.before);
+    for (const turn of snapshot.turns) this.putTurn(turn);
+    for (const item of snapshot.items) this.putItem(item);
+    if (scope.kind !== 'session') return;
+    const sessionId = scope.session_id;
+    for (const [id, entry] of this.queueRanges)
+      if (entry.sessionId === sessionId) this.queueRanges.delete(id);
+    if (snapshot.history) {
+      const ids = new Set(snapshot.history.turn_ids);
+      this.ranges.set(snapshot.history.range_id, {
+        sessionId,
+        range: snapshot.history,
+        ids: new Set(snapshot.items.filter((item) => ids.has(item.turn_id)).map((item) => item.id)),
+      });
     }
-    for (const message of snapshot.messages) {
-      const previous = this.messages.get(message.id);
-      if (previous) {
-        const current = new Set(message.parts.map((part) => part.id));
-        this.messages.set(message.id, {
-          ...previous,
-          parts: previous.parts.filter(
-            (part) =>
-              part.durability === 'confirmed' ||
-              current.has(part.id) ||
-              [...this.processRanges.values()].some(
-                (entry) => entry.watched && entry.range.message_id === message.id && entry.ids.has(part.id),
-              ),
-          ),
-        });
-      }
-      this.put(message);
-    }
+    const branchId = this.sessions.get(sessionId)?.selected_branch_id;
+    if (snapshot.queue_range_id && branchId)
+      this.queueRanges.set(snapshot.queue_range_id, {
+        sessionId,
+        branchId,
+        after: null,
+        next: snapshot.queue_next,
+        ids: snapshot.turns.filter((turn) => turn.state.kind === 'pending').map((turn) => turn.id),
+      });
+    for (const entry of snapshot.communications.entries) this.communications.set(entry.id, entry);
+    this.communicationBefore.set(sessionId, snapshot.communications.before);
   }
-  page(sessionId: string, page: ReadPage) {
+  // Subscriptions validates the page kind and branch synchronously before installation.
+  page(sessionId: string, page: ReadPage, branchId?: string) {
     switch (page.kind) {
-      case 'process':
-        if (!this.messages.has(page.range.message_id)) {
-          this.releaseRange(sessionId, page.range.range_id);
-          break;
-        }
-        for (const [id, entry] of this.processRanges) {
-          if (entry.range.message_id !== page.range.message_id) continue;
-          // A new page is authoritative about its endpoint, including a terminal empty page.
-          // Reconcile equal edges before sorting so old nulls cannot hide fresh continuations.
-          if (entry.range.end === page.range.end) entry.range = { ...entry.range, after: page.range.after };
-          if (entry.range.start < page.range.start || entry.range.end > page.range.end) continue;
-          this.processRanges.delete(id);
-          if (entry.watched) this.releaseRange(entry.sessionId, id);
-        }
-        this.processRanges.set(page.range.range_id, {
-          sessionId,
-          range: page.range,
-          ids: new Set(page.parts.map((part) => part.id)),
-          watched: true,
-        });
-        this.mergeProcessParts(page.range.message_id, page.parts);
-        this.releaseProcesses();
+      case 'debug_turns':
+        // Fixed index entries belong to the Debug reader's selected scope.
         break;
-      case 'history':
-        if (this.sessions.get(sessionId)?.selected_branch_id !== page.range.branch_id) return;
-        for (const message of page.messages) this.put(message);
-        this.putHistory(sessionId, page.range);
+      case 'debug_items':
+        for (const item of page.page.items)
+          if (item.durability === 'confirmed' && this.items.get(item.id)?.durability !== 'confirmed')
+            this.putItem(item);
+        break;
+      case 'debug_item_detail':
+        if (
+          page.detail.durability === 'confirmed' &&
+          this.details.get(page.detail.id)?.durability !== 'confirmed'
+        )
+          this.details.set(page.detail.id, page.detail);
+        break;
+      case 'history': {
+        const { range, turns, items } = page.page;
+        for (const turn of turns) this.putTurn(turn);
+        for (const item of items) this.putItem(item);
+        this.ranges.set(range.range_id, { sessionId, range, ids: new Set(items.map((item) => item.id)) });
+        break;
+      }
+      case 'timeline':
+        if (branchId !== undefined) this.installTimeline(sessionId, page.page, branchId);
+        break;
+      case 'items': {
+        const { range, items } = page.page;
+        if (branchId === undefined) break;
+        for (const item of items) this.putItem(item);
+        this.itemRanges.set(range.range_id, {
+          sessionId,
+          branchId,
+          range,
+          ids: new Set(items.map((item) => item.id)),
+        });
+        break;
+      }
+      case 'item_detail':
+        this.details.set(page.detail.id, page.detail);
+        this.detailRanges.set(page.range_id, { sessionId, itemId: page.detail.id });
         break;
       case 'queue':
-        if (this.sessions.get(sessionId)?.selected_branch_id !== page.branch_id) return;
-        for (const message of page.messages) this.put(message);
-        for (const [id, old] of this.queueRanges) {
-          if (
-            old.sessionId === sessionId &&
-            old.ids.every((id) => page.messages.some((message) => message.id === id))
-          ) {
-            this.queueRanges.delete(id);
-            this.releaseRange(sessionId, id);
-          }
+        for (const turn of page.page.turns) {
+          const current = this.turns.get(turn.id);
+          if (current && current.state.kind !== 'pending' && turn.state.kind === 'pending') continue;
+          this.putTurn(turn);
         }
-        this.queueRanges.set(page.range_id, { sessionId, ids: page.messages.map((message) => message.id) });
-        this.queueNext.set(sessionId, page.next);
-        break;
-      case 'message':
-        this.put(page.message);
-        this.queueRanges.set(page.range_id, { sessionId, ids: [page.message.id] });
+        for (const item of page.page.items) {
+          const current = this.items.get(item.id);
+          if (current && current.turn_id !== item.turn_id) continue;
+          this.putItem(item);
+        }
+        this.installQueueRange(page.range_id, {
+          sessionId,
+          branchId: page.page.branch_id,
+          after: page.page.after,
+          next: page.page.next,
+          ids: page.page.turns.map((turn) => turn.id),
+        });
         break;
       case 'communications':
         for (const entry of page.page.entries) this.communications.set(entry.id, entry);
         this.communicationBefore.set(sessionId, page.page.before);
         break;
+      case 'error':
+        break;
     }
   }
-  private putHistory(sessionId: string, range: HistoryRange) {
-    const end = range.start_depth + range.message_ids.length;
-    for (const [id, entry] of this.ranges) {
-      if (entry.sessionId !== sessionId || entry.range.branch_id !== range.branch_id) continue;
-      const old = entry.range;
-      if (old.start_depth < range.start_depth || old.start_depth + old.message_ids.length > end) continue;
-      this.ranges.delete(id);
-      this.releaseRange(sessionId, id);
-    }
-    this.ranges.set(range.range_id, { sessionId, range });
-  }
-  before(sessionId: string) {
-    return (
-      [...this.ranges.values()]
-        .filter(
-          (entry) =>
-            entry.sessionId === sessionId &&
-            entry.range.branch_id === this.sessions.get(sessionId)?.selected_branch_id,
-        )
-        .sort((a, b) => a.range.start_depth - b.range.start_depth)[0]?.range.before ?? null
-    );
-  }
-  gapBefore(sessionId: string, messageId: string): string | null {
-    const message = this.messages.get(messageId);
-    if (!message?.parent_id) return null;
-    const path = new Set(this.history(sessionId).map((entry) => entry.id));
-    return path.has(message.parent_id) ? null : message.id;
-  }
-  invalid: (sessionId: string, messageId: string) => void = () => {};
-  apply(change: Change) {
+  /** Return 'item-content' when readers of the transcript structure need no notification. */
+  apply(change: Change): 'item-content' | void {
     switch (change.kind) {
       case 'session':
         this.deletedSessions.delete(change.view.id);
         this.sessions.set(change.view.id, change.view);
+        this.dropForeignOfflineHistory(change.view.id);
         break;
       case 'session_deleted':
         this.deleteSession(change.session_id);
@@ -454,103 +362,541 @@ export class Projection {
       case 'branch':
         this.branches.set(change.branch.id, change.branch);
         break;
-      case 'message_update': {
-        const previous = this.messages.get(change.update.message_id);
-        if (!previous) break;
-        try {
-          const next = updateMessage(previous, change.update);
-          const present = new Set(next.parts.map((part) => part.id));
-          for (const entry of this.processRanges.values())
-            if (entry.range.message_id === next.id) {
-              for (const id of entry.ids) if (!present.has(id)) entry.ids.delete(id);
-              if (entry.watched)
-                for (const part of next.parts)
-                  if (
-                    part.position >= entry.range.start &&
-                    (entry.range.after === null || part.position < entry.range.end)
-                  ) {
-                    entry.ids.add(part.id);
-                    if (entry.range.after === null)
-                      entry.range.end = Math.max(entry.range.end, part.position + 1);
-                  }
-            }
-          for (const part of previous.parts) if (!present.has(part.id)) this.details?.invalidate(part.id);
-          for (const part of next.parts) {
-            this.details?.validate(part.id);
-            if (part.durability === 'confirmed') this.details?.confirm(part.id);
-          }
-          this.messages.set(next.id, next);
-          if (!this.processHeld(next.id)) this.pruneParts(next.id);
-        } catch {
-          this.invalid(previous.session_id, previous.id);
+      case 'turn_baseline': {
+        this.putTurn(change.turn);
+        const history = this.ranges.get(change.range_id);
+        if (!history && change.turn.state.kind === 'running') {
+          this.ranges.set(change.range_id, {
+            sessionId: change.turn.session_id,
+            range: {
+              range_id: change.range_id,
+              branch_id: change.turn.branch_id,
+              visible_cursor: null,
+              visible_ends: [null],
+              messages_complete: false,
+              turn_ids: [change.turn.id],
+              before: null,
+              after: null,
+            },
+            ids: new Set(),
+            live: true,
+          });
         }
+        if (history && !history.range.turn_ids.includes(change.turn.id))
+          history.range = {
+            ...history.range,
+            turn_ids: [...history.range.turn_ids, change.turn.id],
+            visible_ends: [...history.range.visible_ends, null],
+          };
+        const queue = this.queueRanges.get(change.range_id);
+        if (queue && !queue.ids.includes(change.turn.id)) queue.ids.push(change.turn.id);
         break;
       }
-      case 'message_baseline':
-        this.put(change.message);
-        this.queueRanges.set(change.range_id, {
-          sessionId: change.message.session_id,
-          ids: [change.message.id],
-        });
+      case 'item_baseline':
+        this.putItem(change.item);
+        this.ranges.get(change.range_id)?.ids.add(change.item.id);
+        this.itemRanges.get(change.range_id)?.ids.add(change.item.id);
+        this.noteLiveItem(change.item);
         break;
       case 'communication':
         this.communications.set(change.preview.id, change.preview);
         break;
+      case 'turn_update': {
+        const update = change.update;
+        const turn = this.turns.get(update.turn_id);
+        if (!turn) break;
+        this.turns.set(turn.id, {
+          ...turn,
+          state: update.state ?? turn.state,
+          has_output: update.has_output ?? turn.has_output,
+          ...(update.stats && { stats: update.stats }),
+        });
+        if (turn.state.kind === 'running' && update.state?.kind === 'finished') {
+          // Completion advances the execution branch, not an inherited fixed prefix.
+          for (const entry of this.ranges.values()) {
+            const { range } = entry;
+            if (entry.offline || entry.sessionId !== turn.session_id || range.branch_id !== turn.branch_id)
+              continue;
+            const index = range.turn_ids.indexOf(turn.id);
+            if (index === -1) continue;
+            const visible_ends = range.visible_ends.slice();
+            visible_ends[index] = { kind: 'end_of_turn', turn_id: turn.id };
+            entry.range = {
+              ...range,
+              visible_ends,
+              ...(update.copy_item_id && {
+                copy_items: { ...range.copy_items, [turn.id]: update.copy_item_id },
+              }),
+            };
+          }
+        }
+        break;
+      }
+      case 'item_update': {
+        const { item } = change.update;
+        const previous = this.items.get(item.id);
+        this.putItem(item);
+        const added = this.noteLiveItem(item);
+        if (!added && previous && sameStreamingPlacement(previous, item)) return 'item-content';
+        break;
+      }
+      case 'item_detail_update':
+        this.updateDetail(change.session_id, change.item_id, change.operation);
+        return 'item-content';
+      case 'items_removed':
+        for (const id of change.item_ids) this.removeItem(id);
+        break;
+      case 'timeline_changed':
+        this.timelineVersions.set(change.turn_id, (this.timelineVersions.get(change.turn_id) ?? 0) + 1);
+        break;
+      case 'project':
+      case 'queue_changed':
+        break;
     }
+  }
+  private noteLiveItem(item: ItemOverview) {
+    let added = false;
+    for (const entry of this.ranges.values()) {
+      if (entry.ids.has(item.id) || !entry.range.turn_ids.includes(item.turn_id)) continue;
+      const head = this.branches.get(entry.range.branch_id)?.head;
+      if (entry.live || (head?.kind === 'running' && head.turn_id === item.turn_id)) {
+        entry.ids.add(item.id);
+        added = true;
+      }
+    }
+    return added;
+  }
+  private updateDetail(sessionId: string, id: string, operation: ItemDetailOperation) {
+    const detail = this.details.get(id);
+    if (!detail) return;
+    if (operation.kind === 'replace') {
+      this.details.set(id, operation.detail);
+      return;
+    }
+    if (operation.kind === 'text_append' && detail.body.kind === 'message') {
+      const content = detail.body.content[operation.content_index];
+      if (content?.kind === 'text' && content.text.length === operation.utf16_offset) {
+        const next = [...detail.body.content];
+        next[operation.content_index] = { ...content, text: content.text + operation.text };
+        this.details.set(id, { ...detail, body: { ...detail.body, content: next } });
+        return;
+      }
+    }
+    if (
+      operation.kind === 'reasoning_append' &&
+      detail.body.kind === 'reasoning' &&
+      detail.body.text.length === operation.utf16_offset
+    ) {
+      this.details.set(id, { ...detail, body: { ...detail.body, text: detail.body.text + operation.text } });
+      return;
+    }
+    const observed = [...this.detailRanges.values()].find((entry) => entry.itemId === id)?.sessionId;
+    if (observed) this.invalid(observed, sessionId, id);
+  }
+  releaseDetail(rangeId: string) {
+    const entry = this.detailRanges.get(rangeId);
+    if (!entry) return;
+    this.detailRanges.delete(rangeId);
+    this.discardUnheldDetail(entry.itemId);
+  }
+  releaseObservation(sessionId: string) {
+    for (const [id, entry] of this.ranges) if (entry.sessionId === sessionId) this.ranges.delete(id);
+    this.releaseObservationPages(sessionId);
+  }
+  pauseObservation(sessionId: string) {
+    const branch = this.sessions.get(sessionId)?.selected_branch_id;
+    const alreadyOffline = this.historyRecovering(sessionId);
+    for (const [id, entry] of this.ranges) {
+      if (entry.sessionId !== sessionId || entry.offline) continue;
+      const { range } = entry;
+      const count = range.turn_ids.findIndex((turn) => this.turns.get(turn)?.state.kind !== 'finished');
+      const turnIds = count === -1 ? range.turn_ids : range.turn_ids.slice(0, count);
+      if (alreadyOffline || range.branch_id !== branch || !turnIds.length) {
+        this.ranges.delete(id);
+        continue;
+      }
+      const turns = new Set(turnIds);
+      this.ranges.set(id, {
+        ...entry,
+        offline: true,
+        range: { ...range, turn_ids: turnIds, visible_ends: range.visible_ends.slice(0, turnIds.length) },
+        ids: new Set(
+          [...entry.ids].filter((id) => {
+            const item = this.items.get(id);
+            return item?.durability === 'confirmed' && turns.has(item.turn_id);
+          }),
+        ),
+      });
+    }
+    // Fully visible completed Turns are immutable. Keep their read pages in the
+    // same bounded cache, but do not treat their old IDs as live observation leases.
+    const full = this.completedHistory(sessionId);
+    for (const [id, entry] of this.timelineRanges) {
+      if (entry.sessionId !== sessionId) continue;
+      if (
+        entry.branchId === branch &&
+        full.has(entry.range.turn_id) &&
+        entry.rows.every((row) =>
+          row.kind === 'group' ? !row.active : this.items.get(row.cursor.item_id)?.durability === 'confirmed',
+        )
+      )
+        entry.cached = true;
+      else this.timelineRanges.delete(id);
+    }
+    for (const [id, entry] of this.itemRanges) {
+      if (entry.sessionId !== sessionId) continue;
+      if (
+        entry.branchId === branch &&
+        full.has(entry.range.turn_id) &&
+        [...entry.ids].every((id) => this.items.get(id)?.durability === 'confirmed')
+      )
+        entry.cached = true;
+      else this.itemRanges.delete(id);
+    }
+    this.releaseVolatilePages(sessionId);
+    // The new observation supplies its own active facts; absence from its bounded
+    // snapshot cannot confirm or revoke a temporary item from the old connection.
+    for (const [id, item] of this.items)
+      if (item.durability === 'temporary' && this.turns.get(item.turn_id)?.session_id === sessionId)
+        this.removeItem(id);
+  }
+  private completedHistory(sessionId: string) {
+    const completed = new Set<string>();
+    for (const { range } of this.visibleHistoryRanges(sessionId))
+      for (const end of range.visible_ends)
+        if (end?.kind === 'end_of_turn' && this.turns.get(end.turn_id)?.state.kind === 'finished')
+          completed.add(end.turn_id);
+    return completed;
+  }
+  private pruneCachedProcess(sessionId: string) {
+    const branch = this.sessions.get(sessionId)?.selected_branch_id;
+    const full = this.completedHistory(sessionId);
+    for (const pages of [this.timelineRanges, this.itemRanges])
+      for (const [id, entry] of pages)
+        if (
+          entry.sessionId === sessionId &&
+          entry.cached &&
+          (entry.branchId !== branch || !full.has(entry.range.turn_id))
+        )
+          pages.delete(id);
+  }
+  private dropForeignOfflineHistory(sessionId: string) {
+    const branch = this.sessions.get(sessionId)?.selected_branch_id;
+    for (const [id, entry] of this.ranges)
+      if (entry.offline && entry.sessionId === sessionId && entry.range.branch_id !== branch)
+        this.ranges.delete(id);
+    this.pruneCachedProcess(sessionId);
+  }
+  offlineHistories() {
+    return new Set(
+      [...this.ranges.values()].filter((entry) => entry.offline).map((entry) => entry.sessionId),
+    );
+  }
+  historyRecovering(sessionId: string) {
+    return this.historyRanges(sessionId).some((entry) => entry.offline);
+  }
+  historyRecovery(sessionId: string) {
+    const branchId = this.sessions.get(sessionId)?.selected_branch_id;
+    const pages = this.historyRanges(sessionId);
+    if (!branchId || !pages.some((entry) => entry.offline)) return undefined;
+    const oldest = this.history(sessionId)[0]?.id;
+    if (!oldest) return undefined;
+    const verified = pages.filter((entry) => !entry.offline);
+    return {
+      oldest,
+      branchId,
+      before: verified.find((entry) => !entry.live && !entry.range.after)?.range.before ?? null,
+      covered: verified.some((entry) => entry.range.turn_ids.includes(oldest)),
+    };
+  }
+  finishHistoryRecovery(sessionId: string) {
+    for (const [id, entry] of this.ranges)
+      if (entry.sessionId === sessionId && entry.offline) this.ranges.delete(id);
+    this.pruneCachedProcess(sessionId);
+  }
+  private releaseObservationPages(sessionId: string) {
+    for (const [id, entry] of this.timelineRanges)
+      if (entry.sessionId === sessionId) this.timelineRanges.delete(id);
+    for (const [id, entry] of this.itemRanges) if (entry.sessionId === sessionId) this.itemRanges.delete(id);
+    this.releaseVolatilePages(sessionId);
+  }
+  private releaseVolatilePages(sessionId: string) {
+    for (const [id, entry] of this.queueRanges)
+      if (entry.sessionId === sessionId) this.queueRanges.delete(id);
+    for (const [id, entry] of this.detailRanges)
+      if (entry.sessionId === sessionId) {
+        this.detailRanges.delete(id);
+        this.discardUnheldDetail(entry.itemId);
+      }
+  }
+  private leasedItems() {
+    const ids = new Set<string>();
+    for (const entry of this.ranges.values()) for (const id of entry.ids) ids.add(id);
+    for (const entry of this.itemRanges.values()) for (const id of entry.ids) ids.add(id);
+    for (const entry of this.timelineRanges.values())
+      for (const row of entry.rows) if (row.kind === 'item') ids.add(row.cursor.item_id);
+    for (const entry of this.detailRanges.values()) ids.add(entry.itemId);
+    return ids;
+  }
+  /** Evict only unprotected ranges; release their server leases before discarding facts. */
+  trim() {
+    const protectedIds = new Set([...this.readers.values()].flatMap((reader) => [...reader.ids]));
+    const changed = new Set<string>();
+    const size = (item: object) => {
+      let bytes = this.sizes.get(item);
+      if (bytes === undefined) {
+        bytes = JSON.stringify(item).length * 2 + 128;
+        this.sizes.set(item, bytes);
+      }
+      return bytes;
+    };
+    const overLimit = () => {
+      const referenced = this.leasedItems();
+      for (const id of protectedIds) referenced.add(id);
+      const bytes =
+        [...referenced].reduce((sum, id) => {
+          const item = this.items.get(id);
+          return sum + (item ? size(item) : 0);
+        }, 0) + [...this.timelineRanges.values()].reduce((sum, entry) => sum + size(entry.rows), 0);
+      const turns = new Set([...this.ranges.values()].flatMap((entry) => entry.range.turn_ids));
+      return (
+        bytes > 48 * 1024 * 1024 ||
+        turns.size > 240 ||
+        this.itemRanges.size + this.timelineRanges.size + this.ranges.size + this.queueRanges.size > 96
+      );
+    };
+    for (const [id, entry] of this.timelineRanges) {
+      if (!overLimit()) break;
+      if (
+        protectedIds.has(entry.range.turn_id) ||
+        entry.rows.some((row) => row.kind === 'item' && protectedIds.has(row.cursor.item_id))
+      )
+        continue;
+      this.timelineRanges.delete(id);
+      if (!entry.cached) this.releaseRange(entry.sessionId, id);
+      changed.add(entry.sessionId);
+    }
+    for (const [id, entry] of this.itemRanges) {
+      if (!overLimit()) break;
+      if (
+        [...entry.ids].some(
+          (itemId) => protectedIds.has(itemId) || this.items.get(itemId)?.durability === 'temporary',
+        )
+      )
+        continue;
+      this.itemRanges.delete(id);
+      if (!entry.cached) this.releaseRange(entry.sessionId, id);
+      changed.add(entry.sessionId);
+    }
+    const recovering = this.offlineHistories();
+    for (const [id, entry] of this.ranges) {
+      if (!overLimit()) break;
+      if (
+        recovering.has(entry.sessionId) ||
+        entry.range.turn_ids.some(
+          (turnId) => protectedIds.has(turnId) || this.turns.get(turnId)?.state.kind === 'running',
+        ) ||
+        [...entry.ids].some((itemId) => protectedIds.has(itemId))
+      )
+        continue;
+      this.ranges.delete(id);
+      if (!entry.offline) this.releaseRange(entry.sessionId, id);
+      changed.add(entry.sessionId);
+    }
+    const held = this.leasedItems();
+    const queuedTurns = new Set([...this.queueRanges.values()].flatMap((entry) => entry.ids));
+    for (const [id, item] of this.items) {
+      const turn = this.turns.get(item.turn_id);
+      if (
+        !held.has(id) &&
+        !queuedTurns.has(item.turn_id) &&
+        !protectedIds.has(id) &&
+        item.durability !== 'temporary'
+      ) {
+        this.removeItem(id);
+        if (turn) changed.add(turn.session_id);
+      }
+    }
+    const heldTurns = new Set([...this.ranges.values()].flatMap((entry) => entry.range.turn_ids));
+    for (const entry of this.queueRanges.values()) for (const id of entry.ids) heldTurns.add(id);
+    for (const entry of this.itemRanges.values()) heldTurns.add(entry.range.turn_id);
+    for (const entry of this.timelineRanges.values()) heldTurns.add(entry.range.turn_id);
+    for (const item of this.items.values()) heldTurns.add(item.turn_id);
+    for (const [id, turn] of this.turns)
+      if (!heldTurns.has(id) && !protectedIds.has(id) && turn.state.kind !== 'running') {
+        this.turns.delete(id);
+        changed.add(turn.session_id);
+      }
+    if (changed.size) this.trimmed(changed);
+  }
+  private historyRanges(sessionId: string) {
+    const branchId = this.sessions.get(sessionId)?.selected_branch_id;
+    return [...this.ranges.values()].filter(
+      (entry) => entry.sessionId === sessionId && entry.range.branch_id === branchId,
+    );
+  }
+  private visibleHistoryRanges(sessionId: string) {
+    const pages = this.historyRanges(sessionId);
+    const offline = pages.some((entry) => entry.offline);
+    return pages.filter((entry) => !!entry.offline === offline);
   }
   history(sessionId: string) {
-    const session = this.sessions.get(sessionId);
-    const branch = session && this.branches.get(session.selected_branch_id);
-    const result: Message[] = [];
-    const seen = new Set<string>();
-    let id = branch?.head_message_id;
-    while (id && !seen.has(id)) {
-      seen.add(id);
-      const message = this.messages.get(id);
-      if (!message || message.session_id !== sessionId) break;
-      result.push(message);
-      id = message.parent_id;
-    }
-    const ordered = new Map<string, number>();
-    for (const { sessionId: owner, range } of this.ranges.values())
-      if (owner === sessionId && range.branch_id === session?.selected_branch_id)
-        range.message_ids.forEach((id, index) => ordered.set(id, range.start_depth + index));
-    const path = result.reverse();
-    const anchor = path.findIndex((message) => ordered.has(message.id));
-    // A cached ancestor belongs before its paged child, not after the newest page.
-    // One known depth locates this entire continuous path, including live successors.
-    const start = anchor < 0 ? Math.max(-1, ...ordered.values()) + 1 : ordered.get(path[anchor].id)! - anchor;
-    path.forEach((message, index) => {
-      if (!ordered.has(message.id)) ordered.set(message.id, start + index);
-    });
-    return [...ordered]
-      .sort((a, b) => a[1] - b[1])
-      .flatMap(([id]) => {
-        const message = this.messages.get(id);
-        return message ? [message] : [];
+    const pages = this.visibleHistoryRanges(sessionId);
+    const links = new Map<string, string>();
+    const members = new Set<string>();
+    for (const { range } of pages) {
+      range.turn_ids.forEach((id, index) => {
+        members.add(id);
+        const next = range.turn_ids[index + 1];
+        if (next) links.set(id, next);
       });
+    }
+    // Page boundaries identify the first/last item of this page, not its neighbour.
+    // Join independently loaded pages through the immutable parent cursor instead.
+    for (const id of members) {
+      const state = this.turns.get(id)?.state;
+      const parent =
+        state?.kind === 'running' || state?.kind === 'finished' ? state.parent?.turn_id : undefined;
+      if (parent && members.has(parent)) links.set(parent, id);
+    }
+    const incoming = new Set(links.values());
+    const ordered: TurnView[] = [];
+    const seen = new Set<string>();
+    const visit = (id: string) => {
+      while (members.has(id) && !seen.has(id)) {
+        seen.add(id);
+        const turn = this.turns.get(id);
+        if (turn) ordered.push(turn);
+        const next = links.get(id);
+        if (!next) break;
+        id = next;
+      }
+    };
+    const byCreation = (a: string, b: string) =>
+      (this.turns.get(a)?.created_at ?? '').localeCompare(this.turns.get(b)?.created_at ?? '') ||
+      a.localeCompare(b);
+    for (const id of [...members].filter((id) => !incoming.has(id)).sort(byCreation)) visit(id);
+    for (const id of [...members].filter((id) => !seen.has(id)).sort(byCreation)) visit(id);
+    return ordered;
+  }
+  before(sessionId: string) {
+    const first = this.history(sessionId)[0]?.id;
+    if (!first) return null;
+    return (
+      this.visibleHistoryRanges(sessionId).find(
+        ({ range, offline }) => !offline && range.turn_ids[0] === first,
+      )?.range.before ?? null
+    );
+  }
+  copyItemFor(sessionId: string, turnId: string) {
+    const range = this.visibleHistoryRanges(sessionId).findLast(
+      ({ range, offline }) => !offline && range.turn_ids.includes(turnId),
+    )?.range;
+    return range?.copy_items?.[turnId];
+  }
+  itemsFor(turnId: string) {
+    return [...(this.itemIds.get(turnId) ?? [])]
+      .flatMap((id) => {
+        const item = this.items.get(id);
+        return item ? [item] : [];
+      })
+      .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+  }
+  visibleItemsFor(sessionId: string, branchId: string, turnId: string) {
+    const histories = this.visibleHistoryRanges(sessionId).filter(
+      ({ range }) => range.branch_id === branchId && range.turn_ids.includes(turnId),
+    );
+    if (!histories.length) return [];
+    const proof = new Set(histories.flatMap((entry) => [...entry.ids]));
+    const directory = this.timelineRows(sessionId, turnId);
+    for (const row of directory) if (row.kind === 'item') proof.add(row.cursor.item_id);
+    const ends = histories.map(({ range }) => range.visible_ends[range.turn_ids.indexOf(turnId)]);
+    const full = ends.some((end) => end?.kind === 'end_of_turn');
+    const positions = ends.flatMap((end) => {
+      if (end?.kind !== 'through_item') return [];
+      const item = this.items.get(end.item_id);
+      return item?.turn_id === turnId ? [item.position] : [];
+    });
+    const maxPosition = positions.length ? Math.max(...positions) : undefined;
+    for (const entry of this.itemRanges.values()) {
+      if (entry.sessionId !== sessionId || entry.branchId !== branchId || entry.range.turn_id !== turnId)
+        continue;
+      for (const id of entry.ids) {
+        const item = this.items.get(id);
+        if (
+          item &&
+          (full ||
+            directory.some(
+              (row) =>
+                row.kind === 'group' &&
+                row.start.position <= item.position &&
+                item.position <= row.end.position,
+            ) ||
+            (maxPosition !== undefined && item.position <= maxPosition) ||
+            ends.some((end) => end?.kind === 'through_item' && end.item_id === id))
+        )
+          proof.add(id);
+      }
+    }
+    return this.itemsFor(turnId).filter((item) => proof.has(item.id));
+  }
+  private installQueueRange(id: string, page: QueueRange) {
+    this.queueRanges.set(id, page);
+    for (const [oldId, old] of this.queueRanges) {
+      if (oldId === id || old.sessionId !== page.sessionId) continue;
+      if (
+        old.branchId === page.branchId &&
+        old.after !== page.after &&
+        (page.after !== null || page.next !== null)
+      )
+        continue;
+      this.queueRanges.delete(oldId);
+      this.releaseRange(page.sessionId, oldId);
+    }
+  }
+  queueNext(sessionId: string) {
+    const session = this.sessions.get(sessionId);
+    let tail: QueueRange | undefined;
+    for (const page of this.queueRanges.values()) {
+      if (page.sessionId !== sessionId || page.branchId !== session?.selected_branch_id) continue;
+      if (!tail || (page.after !== null && (tail.after === null || BigInt(page.after) > BigInt(tail.after))))
+        tail = page;
+    }
+    if (!tail || !session) return null;
+    // A previously exhausted tail can grow without changing the first page.
+    return (
+      tail.next ?? (tail.after !== null && session.queued > this.queued(sessionId).length ? tail.after : null)
+    );
   }
   queued(sessionId: string) {
-    const selected = this.sessions.get(sessionId)?.selected_branch_id;
-    return [...this.messages.values()]
-      .filter((m) => m.session_id === sessionId && m.branch_id === selected && m.queue?.kind === 'queued')
-      .sort((a, b) => (BigInt(a.queue_order!) < BigInt(b.queue_order!) ? -1 : 1));
+    const branch = this.sessions.get(sessionId)?.selected_branch_id;
+    const ids = new Set(
+      [...this.queueRanges.values()]
+        .filter((entry) => entry.sessionId === sessionId)
+        .flatMap((entry) => entry.ids),
+    );
+    return [...this.turns.values()]
+      .filter(
+        (turn) =>
+          ids.has(turn.id) &&
+          turn.session_id === sessionId &&
+          turn.branch_id === branch &&
+          turn.state.kind === 'pending',
+      )
+      .sort((a, b) => {
+        const left = this.itemsFor(a.id).find(
+          (item) => item.body.kind === 'message' && item.body.submission,
+        )?.body;
+        const right = this.itemsFor(b.id).find(
+          (item) => item.body.kind === 'message' && item.body.submission,
+        )?.body;
+        const l = left?.kind === 'message' ? left.submission?.queue_order : undefined;
+        const r = right?.kind === 'message' ? right.submission?.queue_order : undefined;
+        if (l === undefined || r === undefined)
+          return l === r ? a.id.localeCompare(b.id) : l === undefined ? 1 : -1;
+        const leftOrder = BigInt(l),
+          rightOrder = BigInt(r);
+        return leftOrder < rightOrder ? -1 : leftOrder > rightOrder ? 1 : a.id.localeCompare(b.id);
+      });
   }
-}
-export function inputText(input: Input | ResultInput) {
-  return input.content.map((p) => (p.kind === 'text' ? p.text : '[图片]')).join('\n');
-}
-export function inputOf(message: Message): ResultInput {
-  const content: ResultInput['content'] = [];
-  for (const { body } of message.parts) {
-    if (body.kind === 'text') content.push({ kind: 'text', text: body.text });
-    else if (body.kind === 'image')
-      content.push({ kind: 'image', media_type: body.media_type, url: body.url });
-  }
-  return { content };
-}
-
-export function messageText(message: Message) {
-  const part = message.parts.find((part) => part.id === message.overview.copy?.part_id);
-  return part?.body.kind === 'text' ? part.body.text : '';
 }

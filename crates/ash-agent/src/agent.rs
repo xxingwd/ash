@@ -38,10 +38,16 @@ impl AgentConfig {
 impl Agent {
     #[must_use]
     pub fn new(model: impl Into<ModelId>, tools: Vec<Arc<dyn Tool>>) -> Self {
+        Self::from_config(AgentConfig::new(model.into(), None, None), tools)
+    }
+
+    /// Assemble a fresh definition without reloading an existing environment snapshot.
+    #[must_use]
+    pub fn from_config(config: AgentConfig, tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
             catalog: tools,
             extensions: Vec::new(),
-            config: AgentConfig::new(model.into(), None, None),
+            config,
             prompt_context: None,
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
         }
@@ -201,17 +207,18 @@ mod tests {
         std::fs::write(old.path().join("AGENTS.md"), "old rule").unwrap();
         std::fs::write(current.path().join("AGENTS.md"), "current rule").unwrap();
         std::fs::write(global.path().join("AGENTS.md"), "old global rule").unwrap();
-        let original = Agent::new(ModelId::new("test"), Vec::new())
-            .configure(&AgentConfig::new(
+        let original = Agent::from_config(
+            AgentConfig::new(
                 ModelId::new("test"),
                 None,
                 Some("fixed instructions".into()),
-            ))
-            .unwrap()
-            .with_prompt_context(PromptContext::load(old.path()).unwrap())
-            .with_extensions(vec![Arc::new(crate::Instructions::new(Some(
-                global.path().into(),
-            )))]);
+            ),
+            Vec::new(),
+        )
+        .with_prompt_context(PromptContext::load(old.path()).unwrap())
+        .with_extensions(vec![Arc::new(crate::Instructions::new(Some(
+            global.path().into(),
+        )))]);
         let snapshot = original.config();
         let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json.get("observed_instructions").is_none());
@@ -266,51 +273,6 @@ mod tests {
     }
 
     #[test]
-    fn configuration_does_not_include_runtime_skill_tools() {
-        let profile = Profile::legacy(
-            "review",
-            "---\ndescription: review\ntools: read\n---\nreview",
-        )
-        .unwrap();
-        let agent = Agent::new(
-            ModelId::new("test"),
-            vec![named_tool("read", "read"), named_tool("write", "write")],
-        )
-        .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
-        .unwrap();
-        let snapshot = agent.config();
-        let mut capabilities = crate::capabilities::Capabilities::new(&agent);
-        capabilities
-            .apply_output(
-                &agent,
-                &ash_core::ToolOutput {
-                    effects: vec![ash_core::ToolEffect::SkillLoaded {
-                        name: "example".into(),
-                        tools: vec!["write".into()],
-                    }],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(capabilities.selected_tools().count(), 2);
-        assert_eq!(
-            crate::capabilities::Capabilities::new(&agent)
-                .selected_tools()
-                .count(),
-            1
-        );
-
-        let restored = agent.configure(&snapshot).unwrap();
-        assert_eq!(
-            crate::capabilities::Capabilities::new(&restored)
-                .selected_tools()
-                .map(|tool| tool.name())
-                .collect::<Vec<_>>(),
-            ["read"]
-        );
-    }
-
-    #[test]
     fn absent_tools_cannot_return_through_capability_outputs_or_configuration() {
         let worker = Agent::new(ModelId::new("test"), vec![named_tool("read", "read")]);
         let snapshot = worker.config();
@@ -342,13 +304,16 @@ mod tests {
     }
 
     #[test]
-    fn capability_validation_does_not_install_tools_and_rejects_partial_additions() {
+    fn skill_validation_leaves_selection_unchanged_when_one_tool_is_missing() {
         let agent = Agent::new(ModelId::new("test"), vec![named_tool("read", "read")])
             .configure(&AgentConfig::new(
                 ModelId::new("test"),
                 Some(
-                    Profile::legacy("empty", "---\ndescription: empty\ntools: ''\n---\nno tools")
-                        .unwrap(),
+                    Profile::parse(
+                        "reader",
+                        "---\ndescription: Read files\ntools: read\n---\nRead only",
+                    )
+                    .unwrap(),
                 ),
                 None,
             ))
@@ -361,8 +326,9 @@ mod tests {
             }],
             ..Default::default()
         };
+        let definitions = capabilities.definitions();
         capabilities.validate_output(&agent, &output).unwrap();
-        assert!(capabilities.selected_tools().next().is_none());
+        assert_eq!(capabilities.definitions(), definitions);
 
         let ash_core::ToolEffect::SkillLoaded { tools, .. } = &mut output.effects[0];
         tools.push("missing".into());
@@ -374,7 +340,7 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         );
-        assert!(capabilities.selected_tools().next().is_none());
+        assert_eq!(capabilities.definitions(), definitions);
 
         let ash_core::ToolEffect::SkillLoaded { tools, .. } = &mut output.effects[0];
         tools.pop();

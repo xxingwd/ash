@@ -50,6 +50,7 @@ try {
   const output = (id, parts, running = false) => {
     const message = makeMessage(id, 'render-session', parts, {
       parent_id: parent,
+      reply_to: { session_id: 'render-session', message_id: 'input-entry', part_id: null },
       ...(running ? { execution: { kind: 'running', started_at: '', usage: zeroUsage } } : {}),
     });
     parent = id;
@@ -82,6 +83,10 @@ try {
   await page.locator('#message-output-entry .assistant-message').hover();
   await copyButtons('output-entry').click();
   assert.equal(await page.evaluate(() => window.copiedMessage), 'Earlier reply');
+  // A tool after the final text puts this completed reply in its process region.
+  // Read it through the public disclosure before asserting stable Part identity.
+  await latest.getByRole('button', { name: '展开过程', exact: true }).click();
+  await latest.locator('[data-part="text"] .markdown p').first().waitFor();
   const initialBox = await latest.boundingBox();
   await latest.hover();
   await copyButtons('latest').click();
@@ -94,7 +99,7 @@ try {
   await page.keyboard.press('Enter');
   assert.equal(await page.evaluate(() => window.copiedMessage), finalText);
   const focusedCopy = await copyButtons('latest').elementHandle();
-  const originalText = await latest.locator('[data-step="text"] .markdown p').first().elementHandle();
+  const originalText = await latest.locator('[data-part="text"] .markdown p').first().elementHandle();
   const live = output('live', [text('Streaming prefix', 'live-text')], true);
   await emit(live);
   await page.getByText('Streaming prefix', { exact: true }).waitFor();

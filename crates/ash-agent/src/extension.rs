@@ -38,16 +38,20 @@ pub(crate) async fn observe(
     confirmed: &EffectiveContext,
     context: &PrepareContext<'_>,
 ) -> Result<Prepared, AshError> {
+    let mut sources = BTreeSet::new();
+    if !extensions.iter().all(|extension| {
+        let source = extension.id();
+        !source.is_empty() && sources.insert(source)
+    }) {
+        return Err(AshError::Config(
+            "duplicate or empty preparation source".into(),
+        ));
+    }
+
     let mut updates = Vec::new();
     let mut tools = Vec::new();
-    let mut sources = BTreeSet::new();
     for extension in extensions {
         let source = extension.id();
-        if source.is_empty() || !sources.insert(source) {
-            return Err(AshError::Config(
-                "duplicate or empty preparation source".into(),
-            ));
-        }
         let observation = async {
             if matches!(context.boundary, PrepareBoundary::ToolBatch) {
                 extension.before_tools(context).await
@@ -71,8 +75,11 @@ pub(crate) async fn observe(
             records.push(ContextRecord::new(update));
         }
         records.extend(confirmed.missing_sections(source, &records));
-        // Core and Profile are frozen session choices, not mutable extensions.
-        if matches!(source, "core" | "profile") {
+        // A new execution may explicitly adopt a different persisted definition.
+        // Within that execution, Core/Profile remain frozen, including compaction.
+        if !matches!(context.boundary, PrepareBoundary::Start)
+            && matches!(source, "core" | "profile")
+        {
             for record in &records {
                 if confirmed
                     .iter()
@@ -115,6 +122,115 @@ pub(crate) async fn test_context(agent: &crate::Agent) -> Result<String, AshErro
 mod tests {
     use super::*;
     use ash_core::{CatalogEntry, McpServerListing, PrepareOutput, SkillEntry};
+
+    struct SnapshotSource {
+        id: &'static str,
+        sections: Vec<ContextUpdate>,
+    }
+    #[async_trait::async_trait]
+    impl Extension for SnapshotSource {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+            Ok(PrepareOutput {
+                sections: self.sections.clone(),
+                tools: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_sources_and_duplicate_section_keys_cannot_overwrite_confirmed_facts() {
+        let original = ContextRecord::new(ContextUpdate::Section {
+            source: "custom".into(),
+            key: "guidance".into(),
+            text: Some("confirmed".into()),
+        });
+        let confirmed = EffectiveContext::from_iter([&original]);
+        let cancellation = ash_core::CancellationToken::new();
+        let context = PrepareContext {
+            session_id: ash_core::SessionId::new(),
+            message_id: ash_core::MessageId::new(),
+            working_directory: std::path::Path::new("."),
+            cancellation: &cancellation,
+            boundary: PrepareBoundary::ModelRequest,
+        };
+        let section = |text: &str| ContextUpdate::Section {
+            source: "custom".into(),
+            key: "guidance".into(),
+            text: Some(text.into()),
+        };
+        let cases: [(Vec<Arc<dyn Extension>>, &str); 3] = [
+            (
+                vec![Arc::new(SnapshotSource {
+                    id: "",
+                    sections: vec![],
+                })],
+                "duplicate or empty preparation source",
+            ),
+            (
+                vec![
+                    Arc::new(SnapshotSource {
+                        id: "custom",
+                        sections: vec![section("first")],
+                    }),
+                    Arc::new(SnapshotSource {
+                        id: "custom",
+                        sections: vec![section("second")],
+                    }),
+                ],
+                "duplicate or empty preparation source",
+            ),
+            (
+                vec![Arc::new(SnapshotSource {
+                    id: "custom",
+                    sections: vec![section("first"), section("second")],
+                })],
+                "conflicting context contribution",
+            ),
+        ];
+        for (sources, expected) in cases {
+            let result = observe(&sources, &confirmed, &context).await;
+            assert!(
+                matches!(result, Err(AshError::Config(error)) if error.to_string() == expected)
+            );
+            assert_eq!(confirmed.clone().into_updates(), vec![original.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_source_ids_are_rejected_before_any_source_prepares() {
+        struct UnreachableSource(&'static str);
+        #[async_trait::async_trait]
+        impl Extension for UnreachableSource {
+            fn id(&self) -> &str {
+                self.0
+            }
+            async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+                panic!("invalid source lists must not prepare any sources");
+            }
+        }
+
+        let cancellation = ash_core::CancellationToken::new();
+        let context = PrepareContext {
+            session_id: ash_core::SessionId::new(),
+            message_id: ash_core::MessageId::new(),
+            working_directory: std::path::Path::new("."),
+            cancellation: &cancellation,
+            boundary: PrepareBoundary::Start,
+        };
+        for id in ["custom", ""] {
+            let sources: [Arc<dyn Extension>; 2] = [
+                Arc::new(UnreachableSource("custom")),
+                Arc::new(UnreachableSource(id)),
+            ];
+            assert!(
+                matches!(observe(&sources, &EffectiveContext::default(), &context).await,
+                Err(AshError::Config(error)) if error.to_string() == "duplicate or empty preparation source")
+            );
+        }
+    }
 
     #[tokio::test]
     async fn sources_cannot_contribute_another_sources_sections() {

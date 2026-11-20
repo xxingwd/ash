@@ -1,7 +1,7 @@
 use crate::{App, AppConfig, Models};
 use ash_core::{
-    MessageId, MessageResult, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError,
-    SessionId, StopReason,
+    ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
+    StopReason, TurnResult,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -45,7 +45,7 @@ async fn session(app: &App, project: &std::path::Path) -> SessionId {
 
 async fn send(app: &App, id: SessionId, text: &str) {
     let branch = app.session(id).await.unwrap().session.selected_branch_id;
-    app.followup(branch, MessageId::new(), text.into(), None)
+    app.followup(branch, ItemId::new(), text.into(), None)
         .await
         .unwrap();
 }
@@ -155,7 +155,7 @@ async fn cancellation_preserves_written_files_and_recovery_marks_interrupted_exe
     let message_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let view = app.session(id).await.unwrap();
-            if let Some(active) = view.active_message_id {
+            if let Some(active) = view.active_turn_id {
                 if std::fs::read_to_string(project.path().join("a.txt"))
                     .ok()
                     .as_deref()
@@ -171,8 +171,14 @@ async fn cancellation_preserves_written_files_and_recovery_marks_interrupted_exe
     .unwrap();
     app.cancel(id, message_id).await.unwrap();
     app.drain(id).await.unwrap();
-    let message = app.message(message_id).await.unwrap();
-    assert!(matches!(message.result(), Some(MessageResult::Cancelled)));
+    let turn = app.turn(message_id).await.unwrap();
+    assert!(matches!(
+        turn.state,
+        ash_core::TurnState::Finished {
+            result: TurnResult::Cancelled,
+            ..
+        }
+    ));
     app.shutdown().await.unwrap();
 
     let interrupted = tempfile::tempdir().unwrap();
@@ -204,17 +210,34 @@ async fn cancellation_preserves_written_files_and_recovery_marks_interrupted_exe
         .unwrap();
     let branch = store.session(session_id).await.unwrap().selected_branch_id;
     store
-        .send(branch, MessageId::new(), "running".into(), None, None)
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "running".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
         .await
         .unwrap();
-    let (_, running) = store.claim(branch).await.unwrap().unwrap();
+    let (_, running) = store
+        .claim_authorized(branch, crate::storage::StartPermission::Resume)
+        .await
+        .unwrap()
+        .unwrap();
     std::fs::write(project.path().join("late.txt"), "after crash\n").unwrap();
     store.close().await.unwrap();
     let store = crate::storage::Store::open(interrupted.path())
         .await
         .unwrap();
-    let restored = store.message(running.id).await.unwrap();
-    assert_eq!(restored.result(), Some(&MessageResult::Interrupted));
+    let restored = store.turn(running.id).await.unwrap();
+    assert!(matches!(
+        restored.state,
+        ash_core::TurnState::Finished {
+            result: TurnResult::Interrupted,
+            ..
+        }
+    ));
     assert_eq!(
         std::fs::read_to_string(project.path().join("a.txt")).unwrap(),
         "written\n"

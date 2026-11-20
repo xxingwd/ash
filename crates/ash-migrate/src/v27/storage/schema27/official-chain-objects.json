@@ -1,0 +1,14 @@
+{
+  "agent_creations": [
+    "table",
+    "CREATE TABLE \"agent_creations\" (\n    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,\n    source_session TEXT NOT NULL,\n    source_part TEXT,\n    input_id TEXT,\n    request TEXT NOT NULL,\n    source_operation TEXT,\n    CHECK((source_part IS NOT NULL AND source_operation IS NULL)\n        OR (source_part IS NULL AND source_operation IS NOT NULL)),\n    UNIQUE(source_session,source_part),\n    UNIQUE(source_session,source_operation)\n)"
+  ],
+  "bots": [
+    "table",
+    "CREATE TABLE bots(\n    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,\n    enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),\n    creation_spec TEXT NOT NULL CHECK(json_valid(creation_spec))\n, model_override TEXT)"
+  ],
+  "session_workspaces": [
+    "table",
+    "CREATE TABLE session_workspaces(\n    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,\n    project_id TEXT NOT NULL REFERENCES projects(id)\n)"
+  ]
+}

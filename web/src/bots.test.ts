@@ -1,52 +1,45 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import {
+  botEnabled,
   botModel,
   botName,
-  botProfile,
-  botProfileTemplate,
   botRevision,
+  createBot,
+  loadBots,
+  loadChannels,
+  loadBotAccounts,
+  saveBotAccount,
+  removeBotAccount,
   mergeBotFacts,
-  channelDraft,
-  channelValue,
   deliveryNeedsWarning,
   deliveryRetryable,
-  loadBots,
-  profileDraft,
-  profileValue,
+  uniqueNames,
+  updateBot,
   upsertBot,
+  type BotConfiguration,
+  type BotConfigurationInput,
   type BotView,
-  type ChannelConfiguration,
+  type BotAccount,
   type ChannelDelivery,
-  type ProfileValue,
 } from './bots-api';
-import { canRegenerateInputOrigin, isUserInputOrigin, sourceSessionId } from './message-parts';
+import type { Project, Session } from './protocol';
 
-const baseProfile: ProfileValue = {
-  name: 'bot',
-  description: 'coordinate',
-  instructions: 'delegate',
-  tools: ['read', 'send_message'],
-  skills: [],
-  mcp_servers: [],
-  strict_tools: { marker: 'keep-me' },
-};
-
-const bot = {
+const sessionBase: Omit<Session, 'revision'> = {
   id: 'bot-1',
-  project_id: 'project-1',
+  workspace_id: 'workspace-1',
+  project_id: 'workspace-1',
   parent_id: null,
   root_id: 'bot-1',
   selected_branch_id: 'branch-1',
   name: 'root',
-  title: 'Coordinator',
+  title: 'Coordinator session',
   model: 'fixture/model',
   profile: 'bot',
   archived: false,
-  revision: '42',
   origin: null,
   created_at: '2026-10-16T00:00:00Z',
   updated_at: '2026-10-16T00:00:00Z',
-  active_message_id: null,
+  active_turn_id: null,
   active_started_at: null,
   last_result: null,
   queued: 0,
@@ -55,10 +48,48 @@ const bot = {
   stopping: false,
   usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
   current_step: null,
+};
+function wireSession(revision: number) {
+  const { model, profile, ...fields } = sessionBase;
+  return { ...fields, config: { model, profile }, revision };
+}
+const configInput: BotConfigurationInput = {
+  name: 'Coordinator',
+  model: 'fixture/model',
+  allowed_projects: ['project-2'],
   enabled: true,
-  model_override: 'fixture/model',
-  config: { profile: baseProfile, model: 'fixture/model' },
-} satisfies BotView;
+};
+const configuration: BotConfiguration = {
+  ...configInput,
+  profile: {
+    description: 'Coordinator',
+    instructions: 'Coordinate work',
+    tools: ['read'],
+    skills: [],
+    mcp_servers: [],
+  },
+};
+const workspace: Project = {
+  id: 'workspace-1',
+  directory: '/fixture/bots/bot-1',
+  name: 'Bot workspace',
+  archived: false,
+};
+const bot: BotView = {
+  session: {
+    id: sessionBase.id,
+    title: sessionBase.title,
+    model: sessionBase.model,
+    revision: '42',
+    active_turn_id: null,
+    stopping: false,
+    current_step: null,
+  },
+  configRevision: 42,
+  threads: [],
+  configuration,
+  workspace,
+};
 
 const delivery: ChannelDelivery = {
   id: 'delivery-1',
@@ -75,241 +106,169 @@ const delivery: ChannelDelivery = {
 
 afterEach(() => vi.unstubAllGlobals());
 
+function jsonResponse(value: unknown) {
+  return new Response(JSON.stringify(value), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 describe('bot configuration', () => {
-  it.each([null, 'fixture/explicit'])(
-    'normalizes the nested wire shape without rewriting override %s',
-    async (model_override) => {
-      const {
-        enabled: _enabled,
-        config: _config,
-        model: _model,
-        profile: _profile,
-        model_override: _override,
-        ...session
-      } = bot;
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue(
-          new Response(
-            JSON.stringify({
-              bots: [
-                {
-                  session: {
-                    ...session,
-                    revision: 42,
-                    config: { profile: baseProfile, model: 'fixture/model' },
-                  },
-                  enabled: true,
-                  model_override,
-                },
-              ],
-              profiles: [baseProfile],
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        ),
-      );
-      const result = await loadBots(new AbortController().signal);
-      expect(result.bots[0]).toMatchObject({
-        id: 'bot-1',
-        revision: '42',
-        model: 'fixture/model',
-        profile: 'bot',
-        enabled: true,
-        model_override,
-        config: { profile: baseProfile, model: 'fixture/model' },
-      });
-    },
-  );
-
-  it('uses the direct SessionView config while preserving the Bot enabled flag', () => {
-    expect(botRevision(bot)).toBe(42);
-    expect(botModel(bot)).toBe('fixture/model');
-    expect(botName(bot)).toBe('Coordinator');
-    expect(botProfile(bot)).toEqual(baseProfile);
-    expect(botModel({ ...bot, model_override: null })).toBeNull();
-  });
-
-  it('fails explicitly when the server omits its builtin bot Profile', () => {
-    expect(() => botProfileTemplate([{ ...baseProfile, name: 'default' }])).toThrow(/内置 bot Profile/);
-  });
-
-  it.each([null, 'fixture/explicit'])(
-    'merges RPC facts without lending their revision or rewriting override %s',
-    (model_override) => {
-      const configured = { ...bot, model_override };
-      const { config: _config, enabled: _enabled, model_override: _override, ...session } = bot;
-      const live = {
-        ...session,
-        revision: '45',
-        title: 'Remote title',
-        model: 'fixture/new-model',
-        bot_enabled: false,
-      };
-      const view = mergeBotFacts(configured, live)!;
-      expect(botName(view)).toBe('Remote title');
-      expect(botModel(view)).toBe(model_override);
-      expect(view.model).toBe('fixture/new-model');
-      expect(view.enabled).toBe(false);
-      expect(view.config).toBe(bot.config);
-      expect(view.model_override).toBe(model_override);
-      expect(botRevision(view)).toBe(42);
-      expect(mergeBotFacts(configured, { ...live, revision: '41' })).toBe(configured);
-    },
-  );
-
-  it('never infers visible membership from REST when the RPC Bot is missing', () => {
-    expect(mergeBotFacts(bot, undefined)).toBeNull();
-    expect(mergeBotFacts(bot, { ...bot, revision: '45', bot_enabled: null })).toBeNull();
-  });
-
-  it('does not overwrite a newer editable config with a slow REST snapshot', () => {
-    const newer = { ...bot, revision: '45', config: { ...bot.config, model: 'fixture/new' } };
-    expect(upsertBot([newer], bot)).toEqual([newer]);
-  });
-
-  it('preserves unknown Profile markers while editing known selections', () => {
-    const draft = profileDraft(baseProfile);
-    draft.description = 'updated';
-    draft.inheritSkills = true;
-    draft.inheritMcp = false;
-    draft.mcpServers = ['github'];
-    const value = profileValue(draft);
-    expect(value).toMatchObject({
-      name: 'bot',
-      description: 'updated',
-      instructions: 'delegate',
-      tools: ['read', 'send_message'],
-      mcp_servers: ['github'],
-      strict_tools: { marker: 'keep-me' },
-    });
-    expect('skills' in value).toBe(false);
-  });
-
-  it('distinguishes inherited, empty, and explicit resource selections', () => {
-    const inherited = profileValue(
-      profileDraft({ ...baseProfile, tools: null, skills: undefined, mcp_servers: undefined }),
+  it('normalizes the REST BotView without deriving top-level config fields', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          bots: [
+            {
+              session: wireSession(42),
+              configuration: { ...configuration, enabled: false },
+              workspace,
+            },
+          ],
+        }),
+      ),
     );
-    expect(inherited.tools).toBeNull();
-    expect('skills' in inherited).toBe(false);
-    expect('mcp_servers' in inherited).toBe(false);
-
-    const none = profileDraft(baseProfile);
-    none.tools = [];
-    none.skills = [];
-    none.mcpServers = [];
-    expect(profileValue(none)).toMatchObject({
-      tools: [],
-      skills: [],
-      mcp_servers: [],
+    const result = await loadBots(new AbortController().signal);
+    expect(result.bots[0].session.model).toBe('fixture/model');
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/bots',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(result.bots[0]).toEqual({
+      session: bot.session,
+      configRevision: 42,
+      threads: [],
+      configuration: { ...configuration, enabled: false },
+      workspace,
     });
   });
 
-  it('rejects invalid profile identity and command text', () => {
-    const draft = profileDraft(baseProfile);
-    draft.name = 'Bad Name';
-    expect(() => profileValue(draft)).toThrow(/Profile 名称/);
-    draft.name = 'bot';
-    draft.instructions = '   ';
-    expect(() => profileValue(draft)).toThrow(/指令/);
+  it('reads name, model and enabled only from the configuration', () => {
+    expect(botRevision(bot.configRevision)).toBe(42);
+    expect(botModel(bot)).toBe('fixture/model');
+    expect(botEnabled(bot)).toBe(true);
+    expect(botName(bot)).toBe('Coordinator');
+    expect(botName({ ...bot, configuration: { ...configuration, name: ' ' } })).toBe('Coordinator session');
+    expect(
+      botModel({
+        ...bot,
+        configuration: { ...configuration, model: null },
+        session: { ...bot.session, model: 'other' },
+      }),
+    ).toBeNull();
   });
 
-  it('upserts by stable bot id', () => {
-    const updated = { ...bot, title: 'Renamed' };
+  it('merges RPC presentation facts without lending their revision or changing configuration', () => {
+    const live: Session = {
+      ...sessionBase,
+      revision: '45',
+      title: 'Remote title',
+      model: 'fixture/new-model',
+      bot_enabled: false,
+    };
+    const view = mergeBotFacts(bot, live)!;
+    expect(view.session.title).toBe('Remote title');
+    expect(view.session.model).toBe('fixture/new-model');
+    expect(view.session.revision).toBe('45');
+    expect(view.configuration).toBe(bot.configuration);
+    expect(view.configuration.enabled).toBe(true);
+    expect(botRevision(view.configRevision)).toBe(42);
+    expect(mergeBotFacts(bot, { ...live, revision: '41' })).toBe(bot);
+  });
+
+  it('keeps the REST Bot when RPC facts are unavailable and ignores older facts', () => {
+    expect(mergeBotFacts(bot, undefined)).toBe(bot);
+    expect(mergeBotFacts(bot, { ...sessionBase, revision: '41' })).toBe(bot);
+    expect(mergeBotFacts(bot, { ...sessionBase, revision: '45', bot_enabled: null }).configRevision).toBe(42);
+  });
+
+  it('upserts by stable session id and config revision', () => {
+    const updated = { ...bot, session: { ...bot.session, title: 'Renamed' } };
+    const newer = { ...bot, configRevision: 45, session: { ...bot.session, revision: '45', title: 'Newer' } };
     expect(upsertBot([bot], updated)).toEqual([updated]);
+    expect(upsertBot([newer], bot)).toEqual([newer]);
     expect(upsertBot([], bot)).toEqual([bot]);
   });
-});
 
-describe('channel configuration', () => {
-  const local = {
-    id: 'channel-1',
-    name: 'local',
-    bot_id: 'bot-1',
-    transport: { kind: 'local' },
-    conversation: 'room-1',
-    allowed_senders: ['sender-1'],
-    enabled: true,
-  } satisfies ChannelConfiguration;
-
-  it('round-trips local channels and parses comma or newline senders', () => {
-    const draft = channelDraft(local);
-    draft.allowedSenders = 'alice\nbob, alice';
-    expect(channelValue(draft)).toMatchObject({
-      transport: { kind: 'local' },
-      conversation: 'room-1',
-      allowed_senders: ['alice', 'bob'],
-    });
+  it('creates without writing a profile and reads the built-in profile', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        session: wireSession(1),
+        configuration,
+        workspace: { ...workspace, id: 'workspace-2' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const created = await createBot('bot-2', configInput, new AbortController().signal);
+    expect(created.configuration.profile).toEqual(configuration.profile);
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({ id: 'bot-2', config: configInput });
+    expect(JSON.parse(init.body)).not.toHaveProperty('project_id');
+    expect(JSON.parse(init.body)).not.toHaveProperty('profile');
   });
 
-  it('requires an explicit conversation and at least one sender', () => {
-    const draft = channelDraft(local);
-    draft.conversation = ' ';
-    expect(() => channelValue(draft)).toThrow(/会话标识/);
-    draft.conversation = 'room-1';
-    draft.allowedSenders = '\n, ';
-    expect(() => channelValue(draft)).toThrow(/发送者/);
+  it('updates with config and expected_revision', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        session: wireSession(43),
+        configuration,
+        workspace,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const updated = await updateBot(bot, configInput, 42, new AbortController().signal);
+    expect(updated.configuration.profile).toEqual(configuration.profile);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/bots/bot-1');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({ expected_revision: 42, config: configInput });
+    expect(JSON.parse(init.body)).not.toHaveProperty('revision');
   });
 
-  it('serializes Feishu env references without raw secrets', () => {
-    const draft = channelDraft({
-      ...local,
-      transport: {
-        kind: 'feishu',
-        app_id: 'cli_1',
-        app_secret_env: 'FEISHU_SECRET',
-        verification_token_env: 'FEISHU_TOKEN',
-        bot_open_id: 'ou_bot',
-      },
-    });
-    expect(channelValue(draft).transport).toEqual({
-      kind: 'feishu',
-      app_id: 'cli_1',
-      app_secret_env: 'FEISHU_SECRET',
-      verification_token_env: 'FEISHU_TOKEN',
-      bot_open_id: 'ou_bot',
-    });
-  });
-
-  it('validates QQ conversation addressing and Weixin credentials', () => {
-    const qq = channelDraft(local);
-    qq.kind = 'qq';
-    qq.appId = 'qq_app';
-    qq.appSecretEnv = 'QQ_SECRET';
-    qq.conversation = 'room-1';
-    expect(() => channelValue(qq)).toThrow(/c2c:OPENID/);
-    qq.conversation = 'group:OPENID';
-    expect(channelValue(qq).transport).toEqual({
-      kind: 'qq',
-      app_id: 'qq_app',
-      app_secret_env: 'QQ_SECRET',
-    });
-
-    const weixin = channelDraft(local);
-    weixin.kind = 'weixin';
-    weixin.botTokenEnv = 'WEIXIN_TOKEN';
-    weixin.botIdValue = 'bot_1';
-    weixin.conversation = 'user_1';
-    expect(channelValue(weixin).transport).toEqual({
-      kind: 'weixin',
-      bot_token_env: 'WEIXIN_TOKEN',
-      bot_id: 'bot_1',
-    });
+  it('deduplicates selected names', () => {
+    expect(uniqueNames([' read ', 'send', 'read', ''])).toEqual(['read', 'send']);
   });
 });
 
-describe('channel origin and deliveries', () => {
-  it('treats channel input as external user input rather than an Agent source', () => {
-    const origin = { kind: 'channel' as const, channel_id: 'channel-1', sender: 'alice' };
-    expect(canRegenerateInputOrigin(origin)).toBe(false);
-    expect(canRegenerateInputOrigin({ kind: 'user' })).toBe(true);
-    expect(isUserInputOrigin(origin)).toBe(true);
-    expect(
-      isUserInputOrigin({ kind: 'agent', source: { session_id: 's', message_id: 'm', part_id: null } }),
-    ).toBe(false);
-    expect(sourceSessionId(origin)).toBeUndefined();
+describe('channel accounts', () => {
+  it('round-trips QQ accounts and returns only the saved credential flag', async () => {
+    const account = {
+      transport: { kind: 'qq', app_id: 'fixture' },
+      credential_saved: true,
+    } satisfies BotAccount;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(Response.json({ accounts: [account] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json([]));
+    vi.stubGlobal('fetch', fetchMock);
+    const signal = new AbortController().signal;
+    const update = {
+      transport: account.transport,
+      credential: 'fixture-secret',
+    };
+    expect(await saveBotAccount('bot-1', update, signal)).toEqual(account);
+    expect(await loadBotAccounts('bot-1', signal)).toEqual({ accounts: [account] });
+    await removeBotAccount('bot-1', 'qq:fixture', signal);
+    expect(await loadChannels(signal)).toEqual([]);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/bots/bot-1/accounts',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(update) }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      '/api/bots/bot-1/accounts/qq%3Afixture',
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/channels', expect.objectContaining({ method: 'GET' }));
   });
+});
 
+describe('channel deliveries', () => {
   it('offers retry only for failed or unknown delivery states and warns on unknown', () => {
     expect(deliveryRetryable(delivery)).toBe(true);
     expect(deliveryNeedsWarning(delivery)).toBe(true);

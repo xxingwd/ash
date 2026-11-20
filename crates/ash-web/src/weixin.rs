@@ -1,23 +1,22 @@
 //! Native WeChat iLink Bot long polling and text delivery.
 //!
-//! The native endpoint is the fixed Tencent iLink API. No login flow, token
-//! exchange or configurable endpoint is implemented: the operator supplies an
-//! existing Bot token through an environment variable. Inbound identity is
+//! The native endpoint is the fixed Tencent iLink API. Credentials are saved
+//! by Settings or the separate QR login flow. Inbound identity is
 //! derived only from the platform message, and the App remains responsible for
 //! enforcing the configured conversation and sender.
-use crate::channels;
+use crate::channels::{self, Ingress};
 use ash_app::{
     App, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelTransport, DeliveryOutcome,
 };
 use ash_core::{AppError, AshError, CancellationToken, Input};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{StatusCode, Url};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
 
 const API: &str = "https://ilinkai.weixin.qq.com";
 const APP_ID: &str = "bot";
@@ -108,11 +107,11 @@ impl Weixin {
         let Some(payload) = payload else {
             return Err(PollFailure::retry("微信 getupdates 响应无法识别"));
         };
-        if let Some(error) = payload.error() {
-            if error.code == -14 {
+        if let Some(code) = payload.error_code() {
+            if code == -14 {
                 return Err(PollFailure::retry_after("微信账号会话暂停", SESSION_PAUSE));
             }
-            return Err(PollFailure::retry(error.message));
+            return Err(PollFailure::retry(api_error(code)));
         }
         let cursor = payload.get_updates_buf.filter(|cursor| !cursor.is_empty());
         if cursor
@@ -134,14 +133,11 @@ impl Weixin {
         &self,
         delivery: &ChannelDelivery,
         configuration: &ChannelConfiguration,
+        credential: &SecretString,
     ) -> DeliveryOutcome {
-        let ChannelTransport::Weixin { bot_token_env, .. } = &configuration.transport else {
+        if !matches!(configuration.transport, ChannelTransport::Weixin { .. }) {
             return failed("channel is not a Weixin channel");
-        };
-        let token = match token_from_env(bot_token_env) {
-            Ok(token) => token,
-            Err(error) => return failed(error),
-        };
+        }
         if let Err(error) = delivery_constraints(delivery) {
             return failed(error);
         }
@@ -168,7 +164,11 @@ impl Weixin {
             },
             base_info: base_info(),
         };
-        let response = self.signed(url, &token).json(&body).send().await;
+        let response = self
+            .signed(url, credential.expose_secret())
+            .json(&body)
+            .send()
+            .await;
         let response = match response {
             Ok(response) => response,
             Err(_) => return unknown("无法连接微信 Bot 服务，发送结果未知"),
@@ -179,8 +179,8 @@ impl Weixin {
             return classify_send(status, payload.as_ref());
         }
         match payload {
-            Some(payload) => match payload.error() {
-                Some(error) => failed(error.message),
+            Some(payload) => match payload.error_code() {
+                Some(code) => failed(api_error(code)),
                 None => {
                     DeliveryOutcome::sent(payload.receipt().unwrap_or_else(|| delivery.id.clone()))
                 }
@@ -208,7 +208,7 @@ impl Weixin {
     }
 }
 
-fn api_url() -> Url {
+pub(super) fn api_url() -> Url {
     Url::parse(API).expect("the built-in Weixin API URL is valid")
 }
 
@@ -217,26 +217,17 @@ pub(crate) async fn deliver(
     client: &reqwest::Client,
     delivery: &ChannelDelivery,
     channel: &ChannelConfiguration,
+    credential: &SecretString,
 ) -> DeliveryOutcome {
     Weixin {
         api: api_url(),
         http: client.clone(),
     }
-    .deliver(delivery, channel)
+    .deliver(delivery, channel, credential)
     .await
 }
 
-fn token_from_env(name: &str) -> Result<String, String> {
-    let value =
-        std::env::var(name).map_err(|_| format!("微信 Bot token 环境变量 {name} 未设置"))?;
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(format!("微信 Bot token 环境变量 {name} 为空"));
-    }
-    Ok(value.to_owned())
-}
-
-fn wechat_uin() -> String {
+pub(super) fn wechat_uin() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(
@@ -249,7 +240,7 @@ fn wechat_uin() -> String {
     STANDARD.encode(value.to_string())
 }
 
-fn client_version() -> String {
+pub(super) fn client_version() -> String {
     let mut parts = env!("CARGO_PKG_VERSION")
         .split('.')
         .map(|part| part.parse::<u32>().unwrap_or_default());
@@ -306,9 +297,7 @@ fn unknown(error: impl Into<String>) -> DeliveryOutcome {
 }
 
 fn classify_send(status: StatusCode, payload: Option<&SendResponse>) -> DeliveryOutcome {
-    let detail = payload
-        .and_then(SendResponse::error)
-        .map(|error| error.message);
+    let detail = payload.and_then(SendResponse::error_code).map(api_error);
     if status.as_u16() == 408 {
         return unknown("微信 sendmessage 超时，发送结果未知");
     }
@@ -322,15 +311,11 @@ fn classify_send(status: StatusCode, payload: Option<&SendResponse>) -> Delivery
 }
 
 fn classify_updates(status: StatusCode, payload: Option<&UpdatesResponse>) -> PollFailure {
-    if payload
-        .and_then(UpdatesResponse::error)
-        .is_some_and(|error| error.code == -14)
-    {
+    let code = payload.and_then(UpdatesResponse::error_code);
+    if code == Some(-14) {
         return PollFailure::retry_after("微信账号会话暂停", SESSION_PAUSE);
     }
-    let detail = payload
-        .and_then(UpdatesResponse::error)
-        .map(|error| error.message);
+    let detail = code.map(api_error);
     if status.as_u16() == 408 || status.as_u16() == 429 {
         return PollFailure::retry(
             detail.unwrap_or_else(|| format!("微信 getupdates 暂时失败（HTTP {status}）")),
@@ -394,8 +379,6 @@ struct UpdatesResponse {
     ret: Option<i64>,
     #[serde(default)]
     errcode: Option<i64>,
-    #[serde(default)]
-    errmsg: Option<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     msgs: Vec<PlatformMessage>,
     #[serde(default)]
@@ -405,8 +388,8 @@ struct UpdatesResponse {
 }
 
 impl UpdatesResponse {
-    fn error(&self) -> Option<ApiError> {
-        api_error(self.ret, self.errcode, self.errmsg.as_deref())
+    fn error_code(&self) -> Option<i64> {
+        error_code(self.ret, self.errcode)
     }
 }
 
@@ -417,14 +400,12 @@ struct SendResponse {
     #[serde(default)]
     errcode: Option<i64>,
     #[serde(default)]
-    errmsg: Option<String>,
-    #[serde(default)]
     message_id: Option<PlatformId>,
 }
 
 impl SendResponse {
-    fn error(&self) -> Option<ApiError> {
-        api_error(self.ret, self.errcode, self.errmsg.as_deref())
+    fn error_code(&self) -> Option<i64> {
+        error_code(self.ret, self.errcode)
     }
 
     fn receipt(&self) -> Option<String> {
@@ -432,26 +413,18 @@ impl SendResponse {
     }
 }
 
-struct ApiError {
-    code: i64,
-    message: String,
-}
-
-fn api_error(ret: Option<i64>, errcode: Option<i64>, errmsg: Option<&str>) -> Option<ApiError> {
+fn error_code(ret: Option<i64>, errcode: Option<i64>) -> Option<i64> {
     // Session expiry can be nested under a generic `ret: -1` failure.
-    let code = if ret == Some(-14) || errcode == Some(-14) {
-        -14
+    if ret == Some(-14) || errcode == Some(-14) {
+        Some(-14)
     } else {
         ret.filter(|code| *code != 0)
-            .or_else(|| errcode.filter(|code| *code != 0))?
-    };
-    let detail = errmsg.unwrap_or_default().trim();
-    let message = if detail.is_empty() {
-        format!("微信 Bot 服务返回错误（{code}）")
-    } else {
-        format!("微信 Bot 服务返回错误（{code}: {detail}）")
-    };
-    Some(ApiError { code, message })
+            .or_else(|| errcode.filter(|code| *code != 0))
+    }
+}
+
+fn api_error(code: i64) -> String {
+    format!("微信 Bot 服务返回错误（{code}）")
 }
 
 #[derive(Deserialize)]
@@ -663,11 +636,12 @@ async fn wait(stop: &CancellationToken, duration: Duration) -> bool {
 /// worker lifecycle; the cursor advances only after the whole batch is durable.
 pub(crate) async fn receive(
     app: Arc<App>,
-    routes: watch::Receiver<Vec<ChannelConfiguration>>,
+    ingress: Ingress,
     stop: CancellationToken,
+    credential: SecretString,
 ) {
     match Weixin::production() {
-        Ok(weixin) => run_receive(app, routes, stop, weixin).await,
+        Ok(weixin) => run_receive(app, ingress, stop, weixin, credential).await,
         Err(_) => {
             tracing::error!("cannot initialize Weixin HTTP client; receiver disabled");
             stop.cancelled().await;
@@ -677,30 +651,16 @@ pub(crate) async fn receive(
 
 async fn run_receive(
     app: Arc<App>,
-    routes: watch::Receiver<Vec<ChannelConfiguration>>,
+    ingress: Ingress,
     stop: CancellationToken,
     weixin: Weixin,
+    credential: SecretString,
 ) {
-    let Some(first) = routes.borrow().first().cloned() else {
+    let ChannelTransport::Weixin { bot_id } = ingress.transport() else {
         return;
     };
-    let ChannelTransport::Weixin {
-        bot_token_env,
-        bot_id,
-    } = &first.transport
-    else {
+    let Some(account_id) = ingress.transport().account_id() else {
         return;
-    };
-    let Some(account_id) = first.transport.account_id() else {
-        return;
-    };
-    let token = match token_from_env(bot_token_env) {
-        Ok(token) => token,
-        Err(error) => {
-            tracing::error!(account = %account_id, %error, "Weixin receiver disabled");
-            stop.cancelled().await;
-            return;
-        }
     };
     let mut backoff = Backoff::default();
     let mut cursor = loop {
@@ -722,7 +682,7 @@ async fn run_receive(
     loop {
         let result = tokio::select! {
             _ = stop.cancelled() => return,
-            result = weixin.updates(&token, cursor.as_deref(), timeout) => result,
+            result = weixin.updates(credential.expose_secret(), cursor.as_deref(), timeout) => result,
         };
         let updates = match result {
             Ok(updates) => updates,
@@ -750,22 +710,13 @@ async fn run_receive(
                 tracing::debug!(account = %account_id, "skipping unsupported Weixin update");
                 continue;
             };
-            let channel = routes
-                .borrow()
-                .iter()
-                .find(|channel| channel.conversation == input.conversation)
-                .cloned();
-            let Some(channel) = channel else {
-                tracing::debug!(account = %account_id, "skipping unbound Weixin conversation");
-                continue;
-            };
-            match app.receive_channel(channel.id.clone(), input).await {
+            match ingress.receive(&app, input, None).await {
                 Ok(_) => {}
                 Err(AshError::App(AppError::Forbidden)) => {
-                    tracing::debug!(channel = %channel.id, "skipping unauthorized Weixin input");
+                    tracing::debug!(account = %account_id, "skipping rejected Weixin input");
                 }
                 Err(error) => {
-                    tracing::warn!(channel = %channel.id, %error, "cannot persist Weixin input");
+                    tracing::warn!(account = %account_id, %error, "cannot persist Weixin input");
                     interrupted = true;
                     break;
                 }
@@ -917,17 +868,15 @@ mod tests {
             .map(ToOwned::to_owned)
     }
 
-    fn configuration(env: &str) -> ChannelConfiguration {
+    fn configuration() -> ChannelConfiguration {
         ChannelConfiguration {
             id: "channel".into(),
             name: "Weixin".into(),
             bot_id: ash_core::SessionId::new(),
             transport: ChannelTransport::Weixin {
-                bot_token_env: env.into(),
                 bot_id: "bot-user-id".into(),
             },
             conversation: "wxid_user".into(),
-            allowed_senders: vec!["wxid_user".into()],
             enabled: true,
         }
     }
@@ -936,7 +885,7 @@ mod tests {
         ChannelDelivery {
             id: "delivery-id".into(),
             channel_id: "channel".into(),
-            input_id: ash_core::MessageId::new(),
+            input_id: ash_core::ItemId::new(),
             external_id: "message-1".into(),
             conversation: "wxid_user".into(),
             reply_context: Some("context-token".into()),
@@ -1026,7 +975,6 @@ mod tests {
 
     #[tokio::test]
     async fn long_poll_uses_the_fixed_route_cursor_and_official_headers() {
-        std::env::set_var("ASH_TEST_WEIXIN_TOKEN", "server-token");
         let (api, server, seen) = fake_weixin(json!({
             "ret": 0,
             "msgs": [],
@@ -1082,21 +1030,18 @@ mod tests {
 
     #[tokio::test]
     async fn send_uses_delivery_id_as_client_id_and_reports_the_platform_receipt() {
-        std::env::set_var("ASH_TEST_WEIXIN_SEND_TOKEN", "server-token");
         let (api, server, seen) = fake_weixin(json!({ "ret": 0, "message_id": 987654321 })).await;
         let weixin = Weixin::at(api);
+        let credential = SecretString::from("saved-token");
         let outcome = weixin
-            .deliver(&delivery(), &configuration("ASH_TEST_WEIXIN_SEND_TOKEN"))
+            .deliver(&delivery(), &configuration(), &credential)
             .await;
         assert_eq!(outcome.state(), DeliveryState::Sent);
         assert_eq!(outcome.receipt(), Some("987654321"));
         let seen = seen.lock().unwrap().clone();
         let request = &seen[0];
         assert_eq!(request.path, "sendmessage");
-        assert_eq!(
-            request.authorization.as_deref(),
-            Some("Bearer server-token")
-        );
+        assert_eq!(request.authorization.as_deref(), Some("Bearer saved-token"));
         let message = &request.body["msg"];
         assert_eq!(message["from_user_id"], "");
         assert_eq!(message["to_user_id"], "wxid_user");
@@ -1111,11 +1056,14 @@ mod tests {
 
     #[tokio::test]
     async fn known_rejects_are_failed_and_ambiguous_sends_are_unknown() {
-        std::env::set_var("ASH_TEST_WEIXIN_SEND_TOKEN", "server-token");
         let (api, server, _) = fake_weixin(json!({ "ret": 40001, "errmsg": "rejected" })).await;
         let weixin = Weixin::at(api);
         let outcome = weixin
-            .deliver(&delivery(), &configuration("ASH_TEST_WEIXIN_SEND_TOKEN"))
+            .deliver(
+                &delivery(),
+                &configuration(),
+                &SecretString::from("server-token"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         server.abort();
@@ -1136,7 +1084,11 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, reject).await.unwrap() });
         let weixin = Weixin::at(Url::parse(&format!("http://{address}")).unwrap());
         let outcome = weixin
-            .deliver(&delivery(), &configuration("ASH_TEST_WEIXIN_SEND_TOKEN"))
+            .deliver(
+                &delivery(),
+                &configuration(),
+                &SecretString::from("server-token"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Failed);
         reject_server.abort();
@@ -1151,37 +1103,28 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, ambiguous).await.unwrap() });
         let weixin = Weixin::at(Url::parse(&format!("http://{address}")).unwrap());
         let outcome = weixin
-            .deliver(&delivery(), &configuration("ASH_TEST_WEIXIN_SEND_TOKEN"))
+            .deliver(
+                &delivery(),
+                &configuration(),
+                &SecretString::from("server-token"),
+            )
             .await;
         assert_eq!(outcome.state(), DeliveryState::Unknown);
         ambiguous_server.abort();
     }
 
     #[tokio::test]
-    async fn a_missing_or_empty_token_never_calls_the_platform() {
-        std::env::remove_var("ASH_TEST_WEIXIN_MISSING_TOKEN");
-        let weixin = Weixin::production().unwrap();
-        let outcome = weixin
-            .deliver(&delivery(), &configuration("ASH_TEST_WEIXIN_MISSING_TOKEN"))
-            .await;
-        assert_eq!(outcome.state(), DeliveryState::Failed);
-
-        std::env::set_var("ASH_TEST_WEIXIN_EMPTY_TOKEN", "  ");
-        let outcome = weixin
-            .deliver(&delivery(), &configuration("ASH_TEST_WEIXIN_EMPTY_TOKEN"))
-            .await;
-        assert_eq!(outcome.state(), DeliveryState::Failed);
-    }
-
-    #[tokio::test]
     async fn empty_or_oversized_text_is_rejected_without_network_io() {
-        std::env::set_var("ASH_TEST_WEIXIN_SEND_TOKEN", "server-token");
         let weixin = Weixin::production().unwrap();
         let mut empty = delivery();
         empty.text = "  ".into();
         assert_eq!(
             weixin
-                .deliver(&empty, &configuration("ASH_TEST_WEIXIN_SEND_TOKEN"))
+                .deliver(
+                    &empty,
+                    &configuration(),
+                    &SecretString::from("server-token")
+                )
                 .await
                 .state(),
             DeliveryState::Failed
@@ -1190,7 +1133,11 @@ mod tests {
         oversized.text = "x".repeat(DELIVERY_TEXT_BYTES + 1);
         assert_eq!(
             weixin
-                .deliver(&oversized, &configuration("ASH_TEST_WEIXIN_SEND_TOKEN"))
+                .deliver(
+                    &oversized,
+                    &configuration(),
+                    &SecretString::from("server-token")
+                )
                 .await
                 .state(),
             DeliveryState::Failed
@@ -1216,12 +1163,12 @@ mod tests {
     #[test]
     fn missing_ret_is_not_an_error_but_a_nonzero_code_is() {
         let success: SendResponse = serde_json::from_value(json!({ "message_id": "abc" })).unwrap();
-        assert!(success.error().is_none());
+        assert!(success.error_code().is_none());
         assert_eq!(success.receipt().as_deref(), Some("abc"));
 
         let failure: SendResponse =
             serde_json::from_value(json!({ "ret": 1, "errmsg": "no" })).unwrap();
-        assert!(failure.error().is_some());
+        assert!(failure.error_code().is_some());
     }
 
     struct TestModel;
@@ -1238,7 +1185,9 @@ mod tests {
         }
     }
 
-    async fn fixture_app(directory: &std::path::Path) -> (Arc<App>, ChannelConfiguration) {
+    async fn fixture_app(
+        directory: &std::path::Path,
+    ) -> (Arc<App>, ash_app::BotAutoAccount, String) {
         let models = ash_app::Models::from_config(
             serde_json::from_value(json!({
                 "providers": { "test": { "api_key": "fixture", "models": {
@@ -1261,40 +1210,23 @@ mod tests {
             .await
             .unwrap(),
         );
-        let project = app.create_project(directory.into(), None).await.unwrap();
-        let channel = configuration("ASH_TEST_WEIXIN_RECEIVE_TOKEN");
+        let channel = configuration();
         app.create_bot(ash_app::CreateBot {
             id: channel.bot_id,
-            project_id: project.id,
             config: ash_app::BotConfiguration {
                 name: "Weixin".into(),
-                profile: ash_agent::Profile::builtin("bot").unwrap(),
+                profile: ash_app::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
                 model: None,
                 enabled: true,
             },
         })
         .await
         .unwrap();
-        app.save_channel(channel.clone()).await.unwrap();
-        (app, channel)
-    }
-
-    async fn create_route_bot(app: &App, template: ash_core::SessionId) -> ash_core::SessionId {
-        let project_id = app.session(template).await.unwrap().session.project_id;
-        let id = ash_core::SessionId::new();
-        app.create_bot(ash_app::CreateBot {
-            id,
-            project_id,
-            config: ash_app::BotConfiguration {
-                name: "Weixin route".into(),
-                profile: ash_agent::Profile::builtin("bot").unwrap(),
-                model: None,
-                enabled: true,
-            },
-        })
-        .await
-        .unwrap();
-        id
+        let (account, version) =
+            channels::save_test_account(&app, channel.bot_id, channel.transport, "server-token")
+                .await;
+        (app, account, version)
     }
 
     async fn until(mut condition: impl AsyncFnMut() -> bool) {
@@ -1308,103 +1240,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_shared_account_routes_each_conversation_and_commits_only_the_complete_batch() {
-        std::env::set_var("ASH_TEST_WEIXIN_RECEIVE_TOKEN", "server-token");
+    async fn auto_only_weixin_poll_creates_one_thread_and_persists_its_cursor() {
         let directory = tempfile::tempdir().unwrap();
-        let (app, first) = fixture_app(directory.path()).await;
-        let account = first.transport.account_id().unwrap();
-        let mut second = first.clone();
-        second.id = "second".into();
-        second.bot_id = create_route_bot(&app, first.bot_id).await;
-        second.conversation = "wxid_second".into();
-        second.allowed_senders = vec!["wxid_second".into()];
-        // Simulate a disable racing the host's already-created route snapshot.
-        second.enabled = false;
-        app.save_channel(second.clone()).await.unwrap();
-        let mut other = text_message("second");
-        other["message_id"] = json!(2);
-        other["from_user_id"] = json!("wxid_second");
-        other["context_token"] = json!("second-context");
-        let mut unbound = text_message("unbound");
-        unbound["message_id"] = json!(3);
-        unbound["from_user_id"] = json!("wxid_unbound");
-        let (api, server, seen) = fake_weixin(json!({
-            "ret": 0,
-            "msgs": [text_message("first"), other.clone(), unbound],
-            "get_updates_buf": "complete-batch"
+        let (app, auto, version) = fixture_app(directory.path()).await;
+        let owner = auto.bot_id;
+        app.set_bot_enabled(owner, false).await.unwrap();
+        let account = auto.transport.account_id().unwrap();
+        assert!(app.channels().await.unwrap().is_empty());
+        let update = text_message("first automatic message");
+        let (api, server, _) = fake_weixin(json!({
+            "ret": 0, "msgs": [update.clone(), update], "get_updates_buf": "after-auto"
         }))
         .await;
         let stop = CancellationToken::new();
-        let (_routes_tx, routes_rx) = watch::channel(vec![first.clone(), second.clone()]);
+        let ingress = Ingress::new(auto, version);
         let worker = tokio::spawn(run_receive(
             app.clone(),
-            routes_rx,
+            ingress,
             stop.clone(),
             Weixin::at(api),
+            SecretString::from("server-token"),
         ));
-        // A second poll proves the first batch was attempted and retried.
-        until(async || seen.lock().unwrap().len() >= 2).await;
-        assert_eq!(app.account_cursor(account.clone()).await.unwrap(), None);
-        second.enabled = true;
-        app.save_channel(second.clone()).await.unwrap();
         until(async || {
             app.account_cursor(account.clone())
                 .await
                 .unwrap()
                 .as_deref()
-                == Some("complete-batch")
+                == Some("after-auto")
         })
         .await;
         stop.cancel();
         worker.await.unwrap();
-        let duplicate_first = app
-            .receive_channel(
-                first.id.clone(),
-                message(text_message("first"), "bot-user-id").unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(!duplicate_first.fresh);
-        let duplicate = app
-            .receive_channel(second.id.clone(), message(other, "bot-user-id").unwrap())
-            .await
-            .unwrap();
-        assert!(
-            !duplicate.fresh,
-            "second conversation must already be durable"
-        );
-        app.delete_channel(first.id).await.unwrap();
-        app.delete_channel(second.id).await.unwrap();
-        assert_eq!(
-            app.account_cursor(account).await.unwrap().as_deref(),
-            Some("complete-batch")
-        );
         server.abort();
+        let routes = app.channels().await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(app.session(routes[0].bot_id).await.unwrap().queued, 1);
+        assert_eq!(app.session(owner).await.unwrap().queued, 0);
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn route_updates_preserve_the_inflight_poll_and_account_cursor() {
-        std::env::set_var("ASH_TEST_WEIXIN_RECEIVE_TOKEN", "server-token");
+    async fn an_incomplete_auto_batch_does_not_advance_the_durable_cursor() {
         let directory = tempfile::tempdir().unwrap();
-        let (app, mut first) = fixture_app(directory.path()).await;
-        let account = first.transport.account_id().unwrap();
+        let (app, owner, version) = fixture_app(directory.path()).await;
+        app.set_bot_enabled(owner.bot_id, false).await.unwrap();
+        let account = owner.transport.account_id().unwrap();
+        let database =
+            rusqlite::Connection::open(directory.path().join("data/ash.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_second_update BEFORE INSERT ON channel_inputs
+             WHEN NEW.external_id='2'
+             BEGIN SELECT RAISE(FAIL,'injected second update failure'); END;",
+            )
+            .unwrap();
+        let mut second = text_message("second conversation");
+        second["message_id"] = json!(2);
+        second["from_user_id"] = json!("wxid_second");
+        let (api, server, seen) = fake_weixin(json!({
+            "ret": 0, "msgs": [text_message("first conversation"), second], "get_updates_buf": "complete"
+        })).await;
+        let stop = CancellationToken::new();
+        let ingress = Ingress::new(owner, version);
+        let worker = tokio::spawn(run_receive(
+            app.clone(),
+            ingress,
+            stop.clone(),
+            Weixin::at(api),
+            SecretString::from("server-token"),
+        ));
+        until(async || seen.lock().unwrap().len() >= 2).await;
+        assert_eq!(app.account_cursor(account.clone()).await.unwrap(), None);
+        assert_eq!(app.channels().await.unwrap().len(), 1);
+        database
+            .execute_batch("DROP TRIGGER reject_second_update")
+            .unwrap();
+        until(async || {
+            app.account_cursor(account.clone())
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("complete")
+        })
+        .await;
+        stop.cancel();
+        worker.await.unwrap();
+        server.abort();
+        let channels = app.channels().await.unwrap();
+        assert_eq!(channels.len(), 2);
+        for channel in channels {
+            assert_eq!(app.session(channel.bot_id).await.unwrap().queued, 1);
+        }
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_private_senders_use_separate_threads_and_share_the_durable_poll_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let (app, auto, version) = fixture_app(directory.path()).await;
+        let account = auto.transport.account_id().unwrap();
         app.set_account_cursor(account.clone(), None, "before-update".into())
             .await
             .unwrap();
-        let mut second = first.clone();
-        second.id = "new-route".into();
-        second.bot_id = create_route_bot(&app, first.bot_id).await;
-        second.conversation = "wxid_second".into();
-        second.allowed_senders = vec!["wxid_second".into()];
         let mut incoming = text_message("new route");
         incoming["message_id"] = json!(2);
         incoming["from_user_id"] = json!("wxid_second");
-        let mut unknown = text_message("unknown");
-        unknown["message_id"] = json!(3);
-        unknown["from_user_id"] = json!("wxid_unbound");
+        let mut third = text_message("third private sender");
+        third["message_id"] = json!(3);
+        third["from_user_id"] = json!("wxid_third");
         let payload = json!({
             "ret": 0,
-            "msgs": [text_message("removed route"), incoming.clone(), unknown],
+            "msgs": [text_message("first private sender"), incoming.clone(), third],
             "get_updates_buf": "after-update"
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1427,29 +1373,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (routes_tx, routes_rx) = watch::channel(vec![first.clone()]);
+        let ingress = Ingress::new(auto.clone(), version.clone());
         let stop = CancellationToken::new();
         let worker = tokio::spawn(run_receive(
             app.clone(),
-            routes_rx,
+            ingress,
             stop.clone(),
             Weixin::at(api),
+            SecretString::from("server-token"),
         ));
         until(async || !requests.lock().unwrap().is_empty()).await;
 
-        first.name = "Renamed without reconnecting".into();
-        app.save_channel(first.clone()).await.unwrap();
-        routes_tx.send(vec![first.clone()]).unwrap();
-        app.save_channel(second.clone()).await.unwrap();
-        app.delete_channel(first.id).await.unwrap();
-        routes_tx.send(vec![second.clone()]).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!worker.is_finished());
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            1,
-            "route updates must not restart a poll"
-        );
         release.add_permits(1);
         until(async || requests.lock().unwrap().len() == 2).await;
         stop.cancel();
@@ -1468,25 +1402,50 @@ mod tests {
             Some("after-update")
         );
         let duplicate = app
-            .receive_channel(second.id, message(incoming, "bot-user-id").unwrap())
+            .receive_from_account(
+                auto,
+                Some(version),
+                message(incoming, "bot-user-id").unwrap(),
+                "Weixin".into(),
+            )
             .await
+            .unwrap()
             .unwrap();
-        assert!(
-            !duplicate.fresh,
-            "the in-flight response must use the updated routes"
+        assert!(!duplicate.fresh);
+        let mut conversations: Vec<_> = app
+            .channels()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|channel| (channel.conversation, channel.name))
+            .collect();
+        conversations.sort_unstable();
+        assert_eq!(
+            conversations,
+            [
+                ("wxid_second".into(), "wxid_second".into()),
+                ("wxid_third".into(), "wxid_third".into()),
+                ("wxid_user".into(), "wxid_user".into()),
+            ]
         );
         server.abort();
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn fatal_authentication_waits_for_cancellation_without_repolling() {
-        std::env::set_var("ASH_TEST_WEIXIN_RECEIVE_TOKEN", "server-token");
         let directory = tempfile::tempdir().unwrap();
-        let (app, channel) = fixture_app(directory.path()).await;
+        let (app, account, version) = fixture_app(directory.path()).await;
         let (api, server, seen) = fake_response(StatusCode::UNAUTHORIZED, json!({})).await;
         let stop = CancellationToken::new();
-        let (_routes_tx, routes_rx) = watch::channel(vec![channel]);
-        let worker = tokio::spawn(run_receive(app, routes_rx, stop.clone(), Weixin::at(api)));
+        let ingress = Ingress::new(account, version);
+        let worker = tokio::spawn(run_receive(
+            app,
+            ingress,
+            stop.clone(),
+            Weixin::at(api),
+            SecretString::from("server-token"),
+        ));
         until(async || !seen.lock().unwrap().is_empty()).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!worker.is_finished());
@@ -1500,34 +1459,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_token_keeps_the_worker_disabled_until_cancelled() {
-        let directory = tempfile::tempdir().unwrap();
-        let (app, mut channel) = fixture_app(directory.path()).await;
-        channel.transport = ChannelTransport::Weixin {
-            bot_id: "bot-user-id".into(),
-            bot_token_env: "ASH_TEST_WEIXIN_RECEIVER_MISSING_TOKEN".into(),
-        };
-        std::env::remove_var("ASH_TEST_WEIXIN_RECEIVER_MISSING_TOKEN");
-        let (api, server, seen) = fake_weixin(json!({ "ret": 0 })).await;
-        let stop = CancellationToken::new();
-        let (_routes_tx, routes_rx) = watch::channel(vec![channel]);
-        let worker = tokio::spawn(run_receive(app, routes_rx, stop.clone(), Weixin::at(api)));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!worker.is_finished());
-        assert!(seen.lock().unwrap().is_empty());
-        stop.cancel();
-        tokio::time::timeout(Duration::from_secs(1), worker)
-            .await
-            .unwrap()
-            .unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn cancellation_interrupts_an_inflight_long_poll() {
-        std::env::set_var("ASH_TEST_WEIXIN_RECEIVE_TOKEN", "server-token");
         let directory = tempfile::tempdir().unwrap();
-        let (app, channel) = fixture_app(directory.path()).await;
+        let (app, account, version) = fixture_app(directory.path()).await;
         let started = Arc::new(tokio::sync::Notify::new());
         let signal = started.clone();
         let router = Router::new().route(
@@ -1545,8 +1479,14 @@ mod tests {
         let api = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let stop = CancellationToken::new();
-        let (_routes_tx, routes_rx) = watch::channel(vec![channel]);
-        let worker = tokio::spawn(run_receive(app, routes_rx, stop.clone(), Weixin::at(api)));
+        let ingress = Ingress::new(account, version);
+        let worker = tokio::spawn(run_receive(
+            app,
+            ingress,
+            stop.clone(),
+            Weixin::at(api),
+            SecretString::from("server-token"),
+        ));
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();
@@ -1579,7 +1519,7 @@ mod tests {
             (Some(-1), Some(-14)),
             (Some(-14), Some(-1)),
         ] {
-            assert_eq!(api_error(ret, errcode, None).unwrap().code, -14);
+            assert_eq!(error_code(ret, errcode), Some(-14));
         }
         let payload: UpdatesResponse = serde_json::from_value(json!({
             "ret": -1, "errcode": -14

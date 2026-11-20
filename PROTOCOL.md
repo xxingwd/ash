@@ -1,25 +1,14 @@
-# Ash Web 协议 v12
+# Ash Web 协议 v15
 
-Message/Part 是当前唯一业务模型；这次破坏性替换要求前后端同时更新，不兼容旧 Turn/Entry
-客户端。具体字段以 ash-web/src/dto.rs 和生成的 web/src/protocol.ts 为准。架构见
-[DESIGN.md](DESIGN.md)，数据起点见 [MIGRATING.md](MIGRATING.md)。
+本协议是破坏性 Turn/Item 切换；客户端与服务端必须同步升级。`initialize` 仅接受版本 15，版本 14 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
 
 ## 传输和身份
 
-应用 WebSocket 为 `/rpc`，使用标准 JSON-RPC 2.0。PTY、文件/Git/设置保留资源入口与同源检查。
-域名访问无需 Host 允许列表。Origin 存在时仅接受 HTTP(S) 且 authority 与 Host 一致，
-`Sec-Fetch-Site: cross-site` 拒绝；不信任转发 Host 头。同源检查不是身份认证，也不能防止
-DNS rebinding，远程部署仍需外部访问控制。
-request id 只关联一次网络调用，SessionId、BranchId、MessageId、PartId 是业务身份；
-subscription_id 只在当前连接有效。revision 和 queue_order 是十进制字符串，ID 为不透明 UUID。
-Part.position 是执行内的持久位置；页内按 position 升序，不以数组索引代替身份。
+应用 WebSocket 为 `/rpc`，使用 JSON-RPC 2.0；PTY、文件、Git 和设置使用独立资源。Origin 存在时仅接受 HTTP(S) 且 authority 与 Host 一致；`Sec-Fetch-Site: cross-site` 拒绝，不信任转发 Host 头。同源检查不是认证，也不能防 DNS rebinding；远程部署必须使用外部访问控制。
 
-业务方法要求具名参数和 request id；没有 id 的业务 notification 不执行。标准 parse/batch/error
-信封按 JSON-RPC 处理。不同调用可同时在途；接收循环不能因 compact/stop/copy/fork 等待结果而
-停止接收控制请求。单 writer 按序发出响应、event 和 snapshot notification。
+请求须有 id 和具名参数；无 id 的业务 notification 不执行。网络 request id 仅关联一次 RPC，`subscription_id` 仅在当前连接有效；`request_id` 关联一次订阅读取。SessionId、BranchId、TurnId、ItemId 是不同类型的不透明 UUID，不能互换；revision 和 queue_order 使用十进制字符串。Session 的 `project_id` 是产品归属，`workspace_id` 是固定资源身份，`root_id`／`parent_id` 标识协作控制域。不同请求可并发，长操作不会阻塞控制请求接收；单 writer 有序输出响应、snapshot、page 和 event。连接断开意味着在途写入结果未知，不能当作事务失败。
 
-Rust 显式转换公开 DTO，永不发送 ProviderData、凭据、运行任务、资源缓存或锁。输入提交仍使用 base64 图片；公开消息和工具结果只返回受身份校验的资源 URL。
-数据库使用原始 BLOB，消息页不恢复图片、不读取工具结果或 Provider 列。
+Rust 显式转换公开 DTO；provider continuation、私有 provider 数据、凭据、内部 prompt 和图片字节不进入公开概览或详情。输入图片提交为 base64，读取使用按 SessionId、ItemId、content_index 核验的 HTTP 资源。
 
 ## 文件预览与原始下载资源
 
@@ -41,347 +30,192 @@ Content-Disposition 使用安全 basename 和 UTF-8 filename*；预览使用 inl
 不支持目录 ZIP、Range、多选任务或前端完整文件缓存，不保证预览后零重复传输。
 
 此 HTTP 返回类型是前后端同步破坏性切换；旧前端 JSON 读取不能用于新资源，部署须一起更新。
-它不改变消息附件提交格式，不额外升级 SQLite 或 RPC 版本。
+该资源切换本身不改变输入附件格式。
+
+## Goal 状态方法
+
+`goal/read {session_id}` 返回 `{session_id,revision,goal,updated_by}`；`goal/update {session_id,expected_revision,action}` 使用字符串 revision 进行 CAS。过期修订 Conflict；子会话不能更改根 Goal。状态为 paused、active、blocked 或 completed；completed 的 claim 和 `evidence: Reference[]` 是可追溯主张，不是验证结论。Reference 是 typed `turn`、`item`、`slice`、`selection` 或 `invocation`，结构见生成协议，证据须经服务端验证；不存在 MessageRef。人／程序控制面更新的 `updated_by` 为 null。清除保留 tombstone；具体 action 和限制见 [Goal](docs/goals.md)。
+
+`goal/arm {session_id,expected_revision,policy}` 为非 Bot 根 Session 显式授予有限续跑，`policy={max_rounds,max_stalled_rounds,max_seconds}` 分别限制 1–16 轮、1–max_rounds 停滞轮、1–3600 秒。`goal/continuation {session_id}` 被动读取，`goal/disarm {session_id}` 撤销，后两者返回 `GoalContinuation|null`。continuation 的 `in_flight` 是 TurnId 或 null；status 为 armed 或 disarmed，reason 为 explicit、input、stop、branch、goal_changed、inactive、round_limit、no_progress、deadline 或 execution_ended。
+
+Goal 状态读取、修改和 active 本身不入队、不 resume、不授权执行。授权为进程内状态，重启不恢复；到期或 disarm 不强停已经开始的 Turn。宿主续跑来源是 typed `{kind:"goal",revision}`，不能由 `session/send` 伪造。Fork 保留当前 Goal；Copy 不复制 Goal 或续跑授权。
+
+## 模型发现资源
+
+`POST /api/settings/models/discover` 接受 `{provider,base_url?,api_key?,protocol}`，protocol 使用
+与配置一致的严格词汇：`openai`、`openai-responses`、`anthropic`。API key 可使用显式值或已保存
+的供应商凭据，不回传凭据。默认 host 来自协议，显式 base_url 保留路径并在去掉末尾 `/` 后
+请求 `/v1/models`；拒绝非 HTTP(S) 地址和 URL 内嵌用户名／密码，不跟随重定向。
+
+OpenAI 两协议使用 Bearer auth，不使用 Anthropic 分页字段；Anthropic 使用 `x-api-key` 和
+`anthropic-version`，以 `limit=1000`、`after_id` 遍历，最多20页。分页缺失／重复游标或超过上限
+明确失败，不返回截断成功；完成后按 id 排序去重。单请求20秒、整体30秒限制保持。
+
+协议现直接解码为 `ash_protocol::Protocol`：未知字符串返回 JSON 字段校验 **422**（原手动解析
+为400），错误正文采用 Axum 的解码提示，不再是固定“未知模型协议” JSON。协议为 null／数字
+由枚举解码器归类为 **400**，缺失字段／未知额外字段为 **422**，均在凭据查找和网络访问之前
+拒绝。有效协议下的凭据、地址、远端状态／响应格式与分页错误仍为400，错误消息不包含远端
+响应正文或API key。该历史 HTTP 校验变化当时不修改 SQLite 或 RPC v13 DTO，调用方应以失败状态而非
+固定中文文案判断无效协议。
 
 ## Bot 管理资源
 
 Bot 管理是同源 HTTP 资源，不增加另一种执行协议。聊天/历史/队列/子 Agent 仍使用上述 RPC。
-`GET /api/bots` 返回 `{bots,profiles}`；BotView 为 `{session,enabled,model_override}`，session 是含完整配置值
-的 SessionView，profiles 是内置模板，不是动态引用。`GET /api/bots/{id}` 返回单个 BotView，
+`GET /api/bots` 返回 `{bots}`；BotView 为 `{session,configuration,workspace}`，session 是含完整
+配置的原始 SessionView（Session 字段扁平），workspace 是固定资源 Project 元数据。
+configuration 为 `{name,model,profile,allowed_projects,enabled}`；model 为 null 表示
+跟随普通默认；`profile` 为 `{description,instructions,tools,skills,mcp_servers}`，三个列表均为显式选择，空数组表示不使用。额外工作区只存
+ProjectId，self 始终可用，空列表不开放其他项目。`GET /api/bots/{id}` 返回单个 BotView，
 不存在或不是 Bot 的 Session 返回 404；客户端按 Session 观察流维护成员与删除事实，仅按需
 读取新成员配置，不以迟到的管理快照恢复已删除成员。`POST /api/bots` 使用
-`{id,project_id,config:{name,profile,model,enabled}}`；`PUT /api/bots/{id}` 使用
+`{id,config:{name,model,profile,allowed_projects,enabled}}`，不再要求业务 project_id；
+新 Bot 使用 `data/bots/<id>/workspace` 的内部 Project，自有位置不加入普通项目导航（已有独立
+Copy 引用时仍可导航）。旧 `project_id`、顶层 `skills`／`mcp_servers` 或含内部字段的 Profile 按未知字段明确拒绝。
+`PUT /api/bots/{id}` 使用
 `{expected_revision,config}`。管理资源的 revision 使用原始 JSON 整数，和 RPC 的十进制字符串
 分开处理。Session 观察 DTO 的 `bot_enabled` 对 Bot 为 true/false，普通会话为 null；
-暂停、恢复、失败和重启后的事实与其它 Session 变化经同一观察流推送。
+新 Bot 默认启用；重启保留手动启停设置，只恢复尚未开始的队列工作。单轮失败不停止 Bot。
 创建请求的 id 与原始配置是不可变身份，同请求重放返回现状，不覆盖后续编辑或恢复运行资格。
 `model:null` 持久保存为跟随普通默认，每次后续执行准备时解析；显式值保存为独立覆盖。
-`model_override` 返回当前选择（string/null），`session.config.model` 是当前已解析的实际模型，不能从后者
+`configuration.model` 返回当前选择（string/null），`session.config.model` 是当前已解析的实际模型，不能从后者
 推断跟随意图；活动执行不热换。`session/setModel` 定位 Bot 时同时保存显式覆盖。
 旧 Bot 经 schema 22 离线迁移回填其当前实际模型为显式覆盖，原始 creation_spec 不变。
-当前程序协作接受记录使用 SQLite schema 23；无新增 RPC 宿主身份入口，v12 不变。
+程序协作接受记录始于 schema 23，schema 24 保存固定工作区引用；schema 25 增加 Bot 自有
+Project 标记和额外 grants。Session 持久形状及 Scope 仍不变，v13 的公开 Session DTO 增加
+workspace_id。工作区托管范围不是文件系统沙箱；旧已确认历史/Prompt 不回写。详见[工作区](docs/workspaces.md)。
 `POST /api/bots/{id}/pause|resume` 显式改变运行资格并推进 revision；DELETE 使用 expected_revision，
-只删除已注册 Bot 及其子 Agent；普通 Session、不存在或已删除的 Bot 返回 404。
-`GET /api/bots/resources?project_id=...` 返回本地工具、可发现 Skills 和全局 MCP 服务名，不返回密钥。
+只删除已注册 Bot 及其子 Agent；普通 Session、不存在或已删除的 Bot 返回 404。DELETE 不回收
+磁盘目录；退役且无引用／终端的空自有 workspace 可经[独立离线清理](docs/bot-workspace-cleanup.md)
+显式回收，不新增 HTTP／RPC 清理入口，也不授权递归删除文件。
+`GET /api/bots/resources?project_id=...` 返回 `default_profile`、可选工具、可发现 Skills 和全局 MCP 服务名，不返回密钥。`default_profile` 用于初始化新 Bot，不随全局资源变化。
+project_id 可省略，供尚无业务项目/尚未创建 Bot 的资源预览；此路径不创建目录、Project 或 Shell。
+额外项目撤权/归档后，活动执行可收尾，但新建、后续派任务与排队启动须按 Bot root 当前范围重新
+检查；取消、进度与终态报告仍可收尾。模型 workspace 查询仅返回有限元数据，不扩大控制关系。
 
-`GET /api/channels` 返回通道数组；`PUT|DELETE /api/channels/{id}` 管理精确来源绑定。
-每个 Bot 最多一个通道（停用仍占用绑定），Local、QQ、微信、飞书四选一；第二个通道返回
-409，不替换既有绑定或回复路由。需要多个渠道或会话时创建不同 Bot。
-`POST /api/channels/{id}/input` 只用于 Local，输入为原生 `{external_id,conversation,sender,input}`
-（Content 使用 Rust 的 `{"Text":"..."}` 标签格式，不是 RPC 的浏览器 Content DTO）。
-平台回调不能调用该控制入口；飞书只有 `/channels/feishu/{id}` 使用平台 token 认证。
-QQ/微信使用宿主的原生出站长连接/长轮询，无公网管理入口。
+`GET /api/channels` 只读返回独立外部会话的路由元数据；`channel.bot_id` 是执行会话 ID，
+不是拥有它的 Bot ID。外部会话的绑定不可改写，随会话删除。没有手动绑定和本地渠道输入 API。
+`GET /api/bots` 和 `GET /api/bots/{id}` 的 `threads` 可含 `{session_id,channel_id,name,last_received_at?}`，
+`GET /api/bot-sessions/{session_id}/bot` 反查外部会话的所属 Bot。外部模型仅获取本会话上下文。
+`GET /api/bots/{id}/accounts` 返回 `{accounts:[{transport,credential_saved}]}`。
+`POST` 用 `{transport,credential?}` 保存账号并返回单个账号视图。凭证只写、编辑时省略保留。
+账号只归属一个 Bot。仅接收私聊；任何能在平台上私聊该账号的人均可触发 Bot。
+同一账号下，同一平台发送者 ID 复用同一个内部会话，显示名使用事件用户名或回退为发送者 ID；历史群聊与旧飞书聊天 ID 路由不再处理新消息。
+`DELETE /api/bots/{id}/accounts/{account_id}` 停止该账号收发但保留会话历史，`account_id` 为 `kind:id`。
+第一条有效私聊消息与新会话、绑定原子入库；已有会话也必须关联当前账号的有效私聊路由。飞书及 QQ 用出站
+WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `{kind,app_id}`，微信为 `{kind:"weixin",bot_id}`。
+
+微信扫码用 `POST /api/bots/{id}/weixin-login` 返回 `{id,qr_url}`，`GET /api/bots/{id}/weixin-login/{flow_id}` 查询扫码状态，`DELETE` 取消。
+确认后服务端保存凭证并返回账号视图，不返回令牌。
 
 `GET /api/bots/{id}/deliveries` 返回最多 200 条投递；`POST /api/deliveries/{id}/retry`
 使用 `{allow_unknown:false}` 重试明确失败；Unknown 必须显式设置 true 并提示可能重复。
 投递不成功不触发模型重跑。
 
-输入新增 `origin:{kind:"channel",channel_id,sender}`，是宿主校验并持久保存的来源；
-它不是 Agent MessageRef，没有 source session，不能按正文自称授予权限。
+输入来源为 `source:{kind:"channel",channel_id,sender}`，是宿主校验并持久保存的来源；
+它不是 Agent Reference，没有 source session，不能按正文自称授予权限。
 完整约束见 [docs/bots.md](docs/bots.md)。
 
 ## 操作
 
+下表参数均为具名字段，`?` 表示可省略的 Option；revision 为十进制字符串。无结果的成功写操作返回 null。枚举及详细字段以生成 DTO 为准。
+
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| initialize | `{protocol_version:12}` → `{protocol_version:12,instance_id}` |
-| project/list、read、create、rename、remove | 项目身份/目录/名称；remove 只隐藏导航 |
-| project/reorder | project_id、before_project_id（null 表示末尾）→ null；保存项目顺序，不广播 |
-| model/list | 模型目录，不返回凭据 |
-| model/defaults | `{}` → `{model:string,child_model:string\|null}` |
-| model/setDefault | `{model:string}` → null；普通默认 |
-| model/setChildDefault | `{model:string\|null}` → null；null 跟随普通默认 |
-| session/create | session_id、project_id、model? → null |
-| session/read | session_id → Snapshot |
-| session/message | session_id、message_id → 有界公开 Message；独立核验未知提交，不安装投影 |
-| session/inputs | session_id、input_ids（1–32 个、不重复）→ 按请求顺序返回同会话输入 Message[]；不安装投影 |
-| session/debugMessages | session_id、branch_id?、before? → DebugPage；会话消息索引，包含非当前分支与撤回／消费记录 |
-| session/history | subscription_id、request_id、branch_id、position、limit? → null；页面经观察流交付 |
-| session/queue | subscription_id、request_id、branch_id、after? → null；队首或后继页 |
-| session/communications | subscription_id、request_id、before? → null；通信预览页 |
-| session/process | subscription_id、request_id、session_id、message_id、position → null；有界过程页 |
-| session/detail | subscription_id、request_id、session_id、message_id → null；同根消息基线 |
-| session/toolInput | session_id、message_id、part_id → NotReady / Available（完整 JSON 参数） |
-| session/toolResult | session_id、message_id、part_id → NotReady / Available |
-| subscription/cancelRead | subscription_id、request_id → null；取消仍在等待读取的请求 |
-| subscription/releaseRange | subscription_id、range_id → null；幂等释放基线 |
-| session/send | branch_id、message_id、input、mode、in_reply_to? → null |
-| session/promote | branch_id、message_id、execution_id → null；将排队用户 Followup 提升给确切当前执行 |
-| session/withdraw | session_id、message_id → null，仅未认领且未预留的用户输入 |
-| session/cancel | session_id、message_id → null，取消确切活动 assistant Message |
-| session/stop | root_id → null，停止根范围调度并等待执行收尾，保留队列 |
-| session/resume | root_id → null，显式继续尚未处理的输入 |
-| session/compact | session_id、expected_revision → null，等待摘要完成 |
-| session/copy | source_session_id、session_id → null，独立全量副本 |
-| session/fork | session_id、branch_id、after_message_id?、expected_revision → BranchChange |
-| session/regenerate | session_id、assistant_message_id、branch_id、input_message_id、expected_revision → BranchChange |
-| session/edit | session_id、user_message_id、branch_id、expected_revision → BranchChange |
-| branch/select | session_id、branch_id、expected_revision → BranchChange |
-| session/rename | session_id、title、expected_revision → null |
-| session/setModel | session_id、model、expected_revision → null |
-| session/setArchived | session_id、archived、expected_revision → null；不再接受 setMark |
-| session/delete | session_id、expected_revision → null，取消并永久删除会话及子 Agent |
-| subscription/subscribe | scope、history_limit? → `{subscription_id}`；初始 snapshot notification 经同一观察流安装 |
-| subscription/unsubscribe | subscription_id → null，不取消执行 |
+| `initialize` | `{protocol_version:15}` → `{protocol_version:15,instance_id}` |
+| `project/list`、`project/read` | `{}`；`{project_id}` → 项目列表／项目 |
+| `project/create`、`project/rename` | `{directory,name?}`；`{project_id,name?}` |
+| `project/reorder`、`project/remove` | `{project_id,before_project_id?}`；`{project_id}` → null |
+| `terminal/list`、`terminal/create`、`terminal/stop` | `{project_id}`；后两者另带 `terminal_id`，见下方终端资源 |
+| `model/list` | `{current?}` → 模型目录，不含凭据 |
+| `model/defaults`、`model/setDefault`、`model/setChildDefault` | `{}` → defaults；`{model}` → null；子默认可为 null |
+| `session/create`、`session/read` | `{session_id,project_id,profile?,model?}` → null；`{session_id}` → Snapshot |
+| `goal/read`、`goal/update`、`goal/arm`、`goal/disarm`、`goal/continuation` | 见 Goal 一节 |
+| `session/send` | `{branch_id,input_item_id,input,in_reply_to?,mode}` → null |
+| `session/promote` | `{branch_id,input_item_id,turn_id}` → null |
+| `session/withdraw`、`session/cancelInput` | `{session_id,input_item_id}` → null；分别撤回未领取输入、取消拥有该输入的活动执行 |
+| `session/cancel` | `{session_id,turn_id}` → null，取消确切活动 Turn |
+| `session/stop`、`session/resume` | `{root_id}` → null；停止根调度并等待收尾／显式继续 |
+| `session/compact`、`session/delete` | `{session_id,expected_revision}` → null |
+| `session/copy` | `{source_session_id,session_id}` → null，独立副本 |
+| `session/fork` | `{session_id,branch_id,after_cursor?,expected_revision}` → BranchChange |
+| `session/regenerate` | `{session_id,turn_id,branch_id,input_item_id,expected_revision}` → BranchChange |
+| `session/edit` | `{session_id,item_id,branch_id,expected_revision}` → BranchChange |
+| `branch/select` | `{session_id,branch_id,expected_revision}` → BranchChange |
+| `session/setModel`、`session/rename`、`session/setArchived` | `{session_id,model\|title\|archived,expected_revision}` → null |
+| `subscription/subscribe` | `{scope,history_limit?}` → `{subscription_id}`；随后 snapshot notification |
+| `session/history` | `{subscription_id,request_id,branch_id,position,limit?}` → null，异步 history page |
+| `session/timeline` | `{subscription_id,request_id,session_id,turn_id,position}` → null，异步 timeline 目录页 |
+| `session/groupItems` | `{subscription_id,request_id,session_id,turn_id,group:{start,end},position}` → null，异步组内 items page |
+| `session/items` | `{subscription_id,request_id,session_id,turn_id,position}` → null，异步平铺 items page |
+| `session/itemDetail` | `{subscription_id,request_id,session_id,item_id}` → null，异步 item_detail page |
+| `session/queue` | `{subscription_id,request_id,branch_id,after?}` → null，异步 queue page |
+| `session/communications` | `{subscription_id,request_id,before?}` → null，异步 communications page |
+| `session/debugTurns` | `{subscription_id,request_id,session_id,branch_id?,before?}` → null，异步 debug_turns page |
+| `session/debugItems` | `{subscription_id,request_id,session_id,branch_id?,turn_id,position}` → null，异步 debug_items page |
+| `session/debugItemDetail` | `{subscription_id,request_id,session_id,branch_id?,item_id}` → null，异步 debug_item_detail |
+| `subscription/cancelRead`、`subscription/releaseRange` | `{subscription_id,request_id}`；`{subscription_id,range_id}` → null |
+| `subscription/unsubscribe` | `{subscription_id}` → null，不取消执行 |
 
-项目列表与 projects 快照数组按持久的 `sort_order` 升序返回；新项目按首次添加顺序追加，
-同目录重新添加、重命名和移出列表不改变位置。`project/reorder` 在当前顺序上将一个未归档
-项目放到另一个未归档项目前，null 表示移至末尾，自身为锚点时无操作；不存在返回 NotFound，
-已归档返回 Conflict。保存成功后不发布排序事件；当前页面本地更新，其余客户端下次刷新或
-重连读取新顺序。多个移动按后端实际处理顺序依次生效，不上传整份过时项目列表。
+项目排序保存在服务端；`before_project_id:null` 表示末尾，保存后不广播排序事件。模型默认与子默认也不广播，其他客户端在重新读取时获取。新子 Agent 未指定模型时使用子默认，未配置则使用普通默认；修改默认不批量更改已有 Session。
 
-默认模型与模型配置同样不广播偏好事件。普通默认和可选子默认唯一持久权威为 SQLite preferences，
-模型配置文件只保存 Provider／模型目录。默认设置保存后显式读取 `model/defaults`／`model/list`；
-其他客户端在重新打开设置或模型选择器时读取，不批量更新已有普通会话或子 Agent。
-新子 Agent 未指定模型时使用子默认，未设置时用普通默认，不继承父当前模型；创建重试不重新选模型。
-新草稿选择属于客户端待创建状态，不调用全局默认接口，首次创建冻结具体模型。已有会话仍只改自身。
-保存不存在的默认／覆盖引用会拒绝；目录后来删除引用时沿用执行准备的默认回退行为，子默认／Bot
-覆盖选择不被静默改为跟随，管理界面保留不可用引用供用户核对。
+`session/send` 的 `input={content:[{kind:"text",text}|{kind:"image",media_type,data}]}`，mode 必须显式为 `followup`、`steer` 或 `inject`。返回 null 只证明入队，不证明执行。保存原 BranchId、Input ItemId、原始 mode 和输入用于重试；同身份同请求幂等，变更内容、原 mode 或分支冲突。Followup 等待下一次执行；Steer／Inject 在活动执行安全边界接收，Inject 不自动唤醒空闲会话。Promote 针对确定 Turn 的排队用户 Followup，不改原始提交身份；未消费时可回退。`withdraw` 撤回未领取且未预留的用户输入；`cancelInput` 与 `cancel` 取消执行，不等于撤回。
 
-send 结果只证明持久入队，模型尚可未运行。客户端发送前保存 MessageId、BranchId 和确切 Input；
-同身份同请求返回成功，不重复入队。改内容或原始 mode 冲突，主动再发相同正文需要新 ID。异分支请求也冲突。
-mode 为 followup、steer 或 inject；普通用户默认选择 followup，但 wire 参数必须显式提供。
-Followup 留待下次执行，Steer 与 Inject 在当前执行的安全边界接收；Inject 不自动唤醒空闲会话。
-Resume 一次性允许仅有 Inject 时启动，优先以最早非 Inject 为首输入，否则以最早 Inject 启动。
-Promote 只针对排队用户 Followup 和当前 execution_id；提升绑定该执行，未消费时在结束或恢复时
-回退为 Followup，不改变原始提交模式或其重试语义。
-传输结果未知时保留并确认原身份，读取未查到不能证明原请求以后不会提交。
+Fork 以 `after_cursor:null` 表示空前缀，否则使用固定 TurnCursor；不复制历史。Regenerate 指定 Turn 和新 Input ItemId；Edit 指定 ItemId 并返回草稿。`BranchChange={snapshot,draft:Input|null}`；Fork、Edit 和 Select 不自行启动执行。写入前核验 revision 和目标；活动执行须先收尾才能切换。Copy 创建独立 Session 和内部身份，保留历史、分支及用量，不复制 Goal、续跑授权或原 Agent 控制关系，默认不自动调度。未知写入结果须按原身份确认，不能因一次未查到就生成新身份重试。
 
-Fork 在当前 Session 的祖先 Message 后创建 Branch，不复制记录。after_message_id=null 表示空
-前缀。Regenerate 在触发用户输入前分支并重新入队；Edit 对 Claimed 输入在其之前分支，对
-Consumed 输入在执行父节点后分支，按所选路径的接收 Part 精确物化该输入之前的已确认前缀
-（同一 receipt 只保留位于其前的输入），返回草稿而不重新入队。前缀是全新身份的 Finished
-assistant Message，不携 provider、usage 为零、result 为 `preserved`，开始与结束时间相同，
-不表示一次执行。
-BranchChange 为 `{snapshot,draft:Input|null}`。客户端预先保存新 BranchId；Regenerate 还保存新
-MessageId。重试使用同一身份，不能重复入队或重新选择旧分支。Select/Fork/Edit 本身不启动执行。
-已执行历史保留在原分支；队列不跨分支移动。活动执行先取消、收尾，再原子切换。旧 revision 或
-非法目标必须在取消前拒绝。
+## Turn、Item 与分支
 
-Copy 全量复制所有分支、消息和 Part，生成独立新 Session、新内部身份，保留历史和用量，清除
-私有 continuation。副本默认未归档、调度关闭，无原 Agent 关系权限。目标 SessionId 对应 origin
-使未知结果可幂等确认。长复制允许等待，失败不留下部分副本。
+Turn 是输入排队或一次执行的身份；`state.kind` 为 `pending {first_item}`、`withdrawn {first_item,at}`、`running {execution,parent,started_at,usage,consumed_through}` 或 `finished`（增加 `finished_at,result`）。execution 为 conversation／compaction；result 的 kind 为 yielded、stopped、cancelled、interrupted、truncated、failed，精确结构见 DTO。Session 的 `active_turn_id` 和 GoalContinuation 的 `in_flight` 是 TurnId，不是输入 ItemId。
 
-## Message 和状态
+一个 canonical Item 只有一个内容事实及 ItemId。消费排队输入时其 owner Turn 可改变，但不重新创建正文或更改原始 `submission {original_branch_id,original_mode,queue_order,created_at}`；`source` 是 typed assistant、user、goal、channel、agent、agent_finished 或 request_cancelled，不能从角色或正文猜授权。Item 的持久 `position` 在所属 Turn 中排序，不是数组身份；`durability` 为 temporary 或 confirmed，已 confirmed 的原始内容不可改。Message、reasoning、tool、context 和 summary 是 Item body 的不同 kind，并非旧 Message/Part 包装。
 
-用户消息携带不可变 queue_order，以及 Queued/Claimed/Consumed/Withdrawn 的 Delivery。Consumed
-的 `by` 指向原接收 Part；编辑产生的保留前缀可再次引用同一 canonical 输入，但不改变该输入
-原有的 Delivery。机器人或压缩消息携带 Running/Finished Execution，含用量和终态。终态包括
-`yielded`、正常停止、取消、中断、截断、失败和 `preserved`；`preserved` 只标记编辑物化的历史
-前缀，不是一次执行，usage 为零且开始与结束时间相同，客户端不得据此虚构耗时。没有公开 Turn 或临时
-预览实体。模型准备、工具等待、重试都属于同一 Message。取消后可继续队列，Failed/Interrupted
-暂停。Stop 保留队列；读取、订阅、重连、取消归档和副本创建均不启用执行；重启默认关闭调度。
+`TurnCursor` 为 `{kind:"through_item",turn_id,item_id}` 或 `{kind:"end_of_turn",turn_id}`；前者固定包含指定 Item 的前缀，后者固定结束于整个 Turn。Branch 的 `head` 为 null、`{kind:"running",turn_id}` 或 `{kind:"fixed",cursor}`；running head 不是固定 EndOfTurn。公开 Branch 仅含 id、session_id、fork、head，不公开内部 request 或 provider_floor。不能用整个 Turn 的数据推断部分分支前缀。
 
-Usage 的 input_tokens / output_tokens 来自 Provider；generation_ms 是本地从首次输出到响应结束的
-累计毫秒数，包含重试与压缩调用。0 表示没有计时输出或不足 1 ms，字段不表示 Provider 报告值。
-Running Message 的推送和快照包含当前已收到的累计用量，更新频率取决于 Provider 的 Usage 事件。
-流式用量随临时内容投影，确认或结束执行时持久化；取消会保留已产生的用量。
+普通历史与运行 `TurnView` 携带可选的 `stats`，按当前分支可见范围汇总已确认的工具 Item；队列和 Debug 的共享 Turn 概览可省略。历史只汇总返回页的 Turn，不加载过程目录或完整工具详情。运行中确认批次递增统计，临时调用撤销不改变统计。`has_output` 仍独立表示可见工具或 assistant 非空 Text／Image 的存在性；用户输入、空白正文不算输出，临时输出撤销后可回落 false。`TurnUpdate` 的 `state` 与 `has_output` 独立可空，`stats` 可省略；null 或字段缺省表示未变，不得把 false 当成未更新。
 
-内部 `ModelUsage` 是单次实际模型 attempt 的累计快照，不是待累加的 delta；`None` 表示未报告，
-`Some(0)` 才是明确的零，最终事件缺少字段不擦除先前快照已报告的值。cache read/creation 是总输入
-的子集，reasoning 是总输出的子集，不能再次加到上下文占用。重试和压缩调用各自计入执行累计
-Usage，但累计 Usage 不是当前请求窗口的占用值。公开 Usage DTO 保持现有数字字段，不因内部
-未知值、cache 细节或 checkpoint 新增字段；不能从公开的零反推 Provider 明确报告了零。
+`TurnStats` 同时用于普通 Turn、过程组和按需 Debug，各自独立。`tool_calls` 是统计范围的调用数；`edited_files` 按规范化路径对成功 edit／write 去重，缺失必要元数据时为 null。`coverage` 为 `complete` 或 `loaded`，后者表示分支只含原 Turn 的一段前缀，而不是目前加载了多少目录行。组统计不能相加充当整轮统计。完整 Debug 与分支前缀可以给出不同统计，Debug 统计独立保存，不能覆盖普通 Turn 或过程组的范围事实。canonical `state.usage` 仍是整次执行用量，供预算、持久记录及按需排查使用，主会话标题不显示 Token。
 
-Part 是 Text/Image/Reasoning/Tool/Summary/Context。Tool 持有 provider call_id、名称及 Preparing、Running
-或 Finished progress。三个阶段都只带有界 preview；Finished 另带 `{success}` 概要。
-preview 包含纯文本 description、可选 resource（file/edit/url/session）和可选 changes（additions/deletions）。
-工具调用聚合完整名称与参数后才首次发布，同时生成有界 preview；Preparing 表示等待执行，而非等待参数生成。
-工具定义预览语义并在完成时补充事实；泛化工具仅提供有界摘要，不依靠前端工具名判断。
-Preparing 不推送原始参数；Running/Finished 的完整 JSON 参数通过 session/toolInput 读取，
-Preparing 返回 NotReady，展开显示“等待执行”而非“正在生成参数”。输入和输出都按 SessionId/MessageId/PartId 核验；输入 JSON、无图片字节的
-结果元数据 JSON 分别最多 8 MiB，响应封装另受 WebSocket 单帧预算约束。
-输出、完整错误、图片附件和结构化 Agent 输入通过 session/toolResult 读取，不重复返回参数。
-Available 携 part_id、durability 和 content；content.kind 为 ok（text、attachments）或 error（error）。
-空成功与 NotReady 不同；错误归属为 Forbidden，非工具为 Conflict，不存在为 NotFound。
-Part.durability 为 temporary / confirmed，与工具阶段正交；确认后公开内容不可变。
-Reasoning 携 finished 与 elapsed_seconds，结束后不能继续追加，即使结束耗时为 0。
-Summary 只有必需的 progress，为 Running（started_at）、Finished（text、covered_through、可选
-covered_part、elapsed_seconds）、Failed（elapsed_seconds、error）或 Cancelled（elapsed_seconds）。
-covered_through 指向所选路径中的 Message；covered_part 存在时覆盖到该 Message 内的已确认
-Part（含该 Part），缺省则覆盖整个 Message。边界使用持久身份，不使用内存 Item 下标。
-手动和自动压缩共用该状态；运行中
-通过 MessageUpdate 的临时 Parts 发布，结束后以同一 PartId 确认。摘要正文仅在成功后出现，
-不提供百分比进度。Failed/Cancelled 不截断上下文或替换之前的成功摘要。
-Context 是 `{kind:"context",update:ContextUpdate}`，由宿主确认，默认折叠展示。update.kind 为
-instructions、skill_catalog、active_skill、mcp_catalog，分别携带 files、entries、skill、servers；
-另有 `section {source,key,text:string|null}` 与
-`environment {environment:{cwd,date,utc_offset,os,arch}}`。每次完整替换该类别，Section 按
-(source,key) 区分；null 撤销 Section，空字符串是显式空正文，其他可撤销类别仍使用原有空值。
-Environment 展示记录中的历史环境，不从浏览器或当前宿主推断。旧 agents 类别仅由历史离线迁移
-转为 Text，不再作为实时 Context 读取。公开 update 只含类型化语义，不暴露内部冻结正文或 system。
-初始和成功压缩后的完整有效上下文保存为内部 ContextBaseline Part，包含 ContextRecord 数组
-（类型化 update 与确认时冻结的段落 text）及完整冻结 system 字符串。它不暴露为公开 Part 或
-Summary DTO。初始段落按统一顺序进入 system，后续变化追加 Context Part，不重写已有前缀。
-成功压缩将包括保留尾部变化的最新有效上下文作为 baseline，与 Finished Summary 原子确认；
-新 system 由冻结段落组装，恢复直接使用保存的 system 字节，不以新版 renderer 重写历史。
-旧窗口更新仅从模型投影移除，持久历史保留。失败或取消保留原上下文。system 段落使用
-`<context kind="...">`，后续更新使用 `<context_update kind="...">`；Summary 不保存 context。
-内部 ResponseEnd/ContinuationReset 不发送公开 Part，不计入过程数量，也不影响最终 Text 的选择。
-前者保留模型回复边界，后者使恢复投影丢弃其前的私有 continuation，并保留 reset 边界；均不产生模型正文。
-ResponseEnd 的内部 JSON 可带可选 `budget` checkpoint，包含估算版本、请求 scope/前缀指纹、估算输入
-和观察输入。字段缺省为无 checkpoint，无值时序列化仍为 `{"kind":"response_end"}`，新版可读旧记录。
-它只作为匹配前缀的预算校准；后续 baseline、成功 summary 或 continuation reset 使旧值失效，
-后续 ResponseEnd 可恢复新值。模型路由、prepared 协议/端点/最终配置、system/summary/tools 或
-已测前缀不匹配时回到完整估算，不能复用编辑覆盖的 checkpoint。估算器版本 2 曾修订视觉规则；
-当前版本 3 另将 Anthropic structured-output `output_config.format` 纳入计费输入的本地粗估，
-不计入输出预留。版本 1／2 的 checkpoint 均失效并回退完整重估；旧记录不改写，
-无需 schema 迁移或公开协议升级。
-原始 App 消息、内部调试和 export 可检查该来源；公开 Message、过程页、快照和增量均隐藏它，
-`session/debugMessages` 仍只返回索引，不加载 Parts。本次不新增 RPC、公开预算 DTO 或 Web UI。
-该字段使用现有内部 Part payload，本身不额外升级 schema 或协议（当前程序协作变更为 schema 23／v12）；这不表示旧二进制
-能读取新 payload，降级边界见 [MIGRATING.md](MIGRATING.md)。
-服务端和客户端须统一使用协议 v12，v11 及更旧版本初始化会拒绝。
-协作模型工具契约见 [COLLABORATION.md](COLLABORATION.md)。
+### 三层内容读取
 
-来源/回复使用 `{session_id,message_id,part_id:null|PartId}`，来源由 Runtime 注入。
+底层仍是 Turn／Item；目录是派生读模型，不持久化 UI 分组或复制正文。
 
-### 请求预算与压缩结果
+- history 首屏只投影初始输入，以及最后公开 Item 恰为 assistant Text／Image 时的有界概览（包括空白 Text 终止事实）；不会先读取隐藏 Agent 消息、整个执行过程或图片字节。纯图片仍归过程组，不因首屏提供元数据而直接展开。
+- 已完成 Turn 的整轮复制从 history 的可选 `copy_items`（TurnId → ItemId）取得目标。目标是分支可见前缀内最后一段助手 Text 所在的 Item，即使之后还有工具或图片；若最后一段只有空白则没有目标，不回退到更早的 Text。目标不是正文或目录租约。实时完成的 `turn_update` 可附 `copy_item_id`，只用于该执行分支，不覆盖其他分支的固定前缀。点击复制才通过现有 `session/itemDetail` 读取全文。
+- `session/timeline` 返回 `TimelinePage {range,rows}`。row 为 `item {item:ItemOverview}` 或 `group {start,end,item_count,stats,active,failed}`；初始提交、非空 assistant Text、用户 Steer 和已消费的用户 Followup 为直接行，其余相邻公开内容聚合。assistant 纯图片归组，空白消息／思考不制造边界。Followup 提升不改 `submission.original_mode`。
+- 分组先按选中分支的精确可见前缀裁切，再对整个可见 Turn 的轻量事实计算；私有位置空洞不是分组边界。目录每页最多 50 行，完整逻辑组不被目录页切碎；直接行共享概览文字预算。组标题不读取工具完整参数／结果。
+- `TimelineRange {range_id,session_id,turn_id,start,end,before,after}` 是独立目录租约，不证明成员已加载。`start/end` 是目录页的半开位置边界；游标针对完整目录行，anchor 可落在组内。空方向页保留反向边界游标，不等同整个目录为空。
+- `session/groupItems` 的 start/end 是真实公开 Item 的闭区间游标。服务端验证组首、无直接行穿插、当前分支可见性，允许活动组仍有效的旧尾前缀；不会因客户端传入区间而授予可见性。只读取该组中需要的成员页，返回既有 ItemPage。其 ItemRange 半开边界包含本次读取已证明的私有位置空洞，不能用 position 相差一推断缺页。
+- 目录租约只观察已返回直接行的正文更新，不订阅折叠组全部成员。`timeline_changed {session_id,turn_id}` 表示目录结构、可见性、组状态或统计变化，客户端刷新必要目录页；正文逐 token 追加不触发目录重读。组成员和单项详情各有独立租约。
+- `active` 表示组内存在尚未结束的工具、思考或摘要，`failed` 表示组内工具／摘要失败；不能把 active 当作 Turn 的执行状态。每组 stats 独立按其可见范围计算，不得复制整轮 stats 或把组计数相加当作去重文件总数。
 
-预算使用模型最终 prepared 请求的输入估算；从共享窗口中扣除实际输出预留和安全余量得到 B，
-不按历史 JSON 字节或累计 Usage 判断。自动压缩在 80% B 触发，近期原文按约 16% B 保留而非固定
-轮数；长执行可覆盖同一 Message 的已确认 Part 前缀，而非无限保留整个当前 exchange。
-成功候选须不超过 70% B 且相对压缩前完整请求至少节省 10%，摘要调用最多三次实际 attempt。
-完整 prepared 请求仍须满足硬预算。手动压缩也按实际有效工具 schema 验证候选，保留冻结
-Instructions，并沿用 Summary 与完整 ContextBaseline 的原子确认；手动操作不额外续跑。
-协议适配器将 Provider 上下文拒绝归一为类型化错误，执行器据此有限恢复。失败、取消或收益
-不足不替换已确认上下文，也不删除历史；软阈值下失败也停止本次执行，不隐式回退原请求。
+### 不分组的 Item 读取
 
-图片不阻挡压缩前缀选择。摘要请求在 JSON 中标记输入／接收输入／工具附件图片的位置，并随同
-发送对应原图供当前模型理解；编号不冒充工具回读引用。渐进缩容只裁剪工具正文，不静默剥图。
-模型不接受图片或受保护内容仍超预算时失败，不安装摘要；接收输入的 token 超限报告估算与预算，
-不冒充 payload 字节超限。成功摘要不保证无损保留原图所有细节，原图仍在持久历史中；没有新增
-通用持久图片回读契约。
-详细估算、校准与验收规则见 [DESIGN.md](DESIGN.md#request-budgeting-and-compaction)；这些规则
-不代表已完成真实 Provider 的效果或性能 benchmark。
+`session/items` 按持久 position 返回选中分支可见的 Turn 内公开 Item 概览，可以跨过程组分页，不需要先读取目录；完整内容仍通过 `session/itemDetail` 获取。平铺尾页的租约（`after:null`）在同一 Turn 活动时可接收新追加的 Item；组成员租约不会跟随到后续组。需要折叠和按组展开的客户端使用 `session/timeline` 与 `session/groupItems`，不要用平铺页自行推断组边界。
 
 ## 快照、分页与变化
 
-scope 是 projects、project(project_id) 或 session(session_id)。Snapshot 携
-`{scope,projects,sessions,branches,messages,history,queue_range_id,queue_next,communications}`。
-### 消息概览与过程范围
+`Scope` 为 projects、project 或 session。Snapshot 有 `projects,sessions,branches,turns,items,history,queue_next,queue_range_id,communications`；session 快照的 history 可为 null。`TurnHistoryRange` 含 `range_id,branch_id,visible_cursor,visible_ends,turn_ids,before,after,messages_complete`；visible_ends 与 turn_ids 一一对应，是每个 Turn 的精确可见边界，不能因数组已返回就假定所有正文已加载。`messages_complete` 表示相关消息概览是否完整，不代表无限正文或详情已载入。队列页有独立 range，不能因历史刷新丢弃队列。
 
-Message.overview 明确 outside、process_count、tool_count、copy、has_output、phase 和 user_receipts；parts 只携直接可见正文。
-user_receipts 是 `{part_id,position,input_ids}` 数组，仅列出实际用户输入的接收位置和身份；每项对应
-一个 Received Part，不把 Agent 来源当作用户。活动执行由预留输入的来源维护同一投影；历史读取
-直接投影所选路径的 Received Part 及其 `input_ids`，不以 canonical 输入仍指向原执行的 Delivery
-为准，因此编辑保留前缀中的早先输入也能按新 receipt 身份出现。原始 Received 仍保存完整输入身份。含用户输入的 Received 在 outside，
-Web 按会话分批通过 session/inputs 读取用户输入并复用既有消息事实缓存；纯 Agent 的 Received
-仍按需置于过程内。界面以接收 Part 的稳定身份划分过程区段，后续接收不应重建先前区段。
-用户输入完整可读，最终 Text 和失败/取消摘要保留在 outside；其他中间正文仅展开过程后读取。
-copy 是最后一个非空白末条 Text 的 ProcessCursor；末条空白不回退到前一段。未加载复制目标时读取锚点页。
+HistoryPosition 为 latest、before/anchor/after `{turn_id}`；limit 默认为 20，范围 1–20，UI 订阅可指定 5。ItemPosition 为 latest 或 before/anchor/after `{cursor:{turn_id,item_id,position}}`；ItemPage 最多 50 条，`ItemRange {start,end}` 是持久 position 的半开区间 `[start,end)`，包含可为非连续的位置，不是以 ItemId 或数组索引代替位置。before/after 是游标；页面和索引范围用于证明可见性，不应把所有其他分支事实拼入当前正文。
 
-ProcessPosition 为 latest、before、anchor、after，后三者携 cursor。游标绑定 session_id、message_id、part_id
-和 confirmed_through；临时 Part 确认后游标继续有效，撤销后失效。anchor 从目标向后取页，before 向前取页。
-每页最多 50 个公开 Part，目标 256 KiB；超目标单项独占一页，超过 8 MiB 返回 MessageTooLarge。
-SQL 先选择位置和字节预算，再读取选中公开 payload，不恢复工具参数、结果、Provider 或图片字节。
-过程页携 range（range_id、session_id、message_id、start、end、before、after）与 parts；范围为半开区间。
-after=null 的活动尾范围继续接收后续 Part；其他范围只接收区间内增量。
+ItemOverview 的 message content 最多 64 项、单条文字概览最多 16 KiB，按页共享 256 KiB 文字预算；其他预览文本通常上限 512 字符，Reference selection 限 32 项。预算是概览内容分配，不是完整 JSON 帧上限；截断文本有 `truncated`，message 需要详情时有 `has_detail`。`MessageSourcePreview` 使用 typed source 和有界 ReferencePreview／result preview，其中 selection、失败文本及 other reason 等按 DTO 明示 truncated；channel 字符串等也有界，不能假定预览等于完整 source。ItemDetail 按需读取，序列化上限 8 MiB；超过返回 `ItemTooLarge`，不是静默截断成功。图片概览只有 content_index、媒体类型和 alt，不含字节；`GET /api/session/attachment?session_id=...&item_id=...&content_index=...` 核验身份后返回图片，旧 Part URL 不存在。
 
-Runtime 顺序 flush、建立基线、登记需求、交付 page，随后投递该范围增量。无过程需求时只传概览和必要可见正文。
-新可见 Part 仅在客户端尚未持有时携基线；Confirm 只确认已持有身份，不触发正文或工具详情重读。
-多面板共享事实和读取，每个面板保留自己的过程需求；最后一个读者收起时释放范围和重组件。
-已确认过程页按字节缓存，重叠按 PartId 合并；断线冻结已确认范围、撤销临时过程内容，按锚点恢复必要范围。
+工具概览包含 `call_id,name,description,phase,resource,waiting_for_agent`。description 是工具生产者提供的摘要，最多 160 个 Unicode 字符；它不是完整参数，也不保证脱敏。概览不读取完整 input/result；无资源的命令、搜索及 MCP 调用可直接显示该摘要。`item_detail` 的工具 body 另含 `input` 与 `result`：Preparing 的两者为 null，Running 有输入、无结果，Finished 的结果为 `{Ok:{text,attachments,...}}` 或 `{Err:string}`。成功输入可以是 JSON null，不能仅以 input 为 null 判断尚未执行。图片附件仍按 ItemId 与原 attachments 索引从资源接口读取，不把图片字节塞回概览。
 
-项目 scope 不加载消息。会话 scope 包含所选路径最近一页、队首一页、轻量活动基线、分支游标和同根概览；
-通信仅携 160 Unicode 字符的预览。每类页最多 20 项；历史和队列还受 12 MiB 页面预算限制。
-会话订阅的 history_limit 和历史读取的 limit 可取 1–20，省略时为 20；非法值拒绝受理。
-history_limit 同样约束该观察后续的分支替换快照，不改变队列或活动概览。
-Web 首次请求 5 条；正文挂载后按视口补齐，每次再取 5 条，铺满即停止。
-向上翻阅进入距顶部半屏（最多 480 px）范围时提前取上一页，保持可见节点和阅读锚点。
-未出现的历史表示未加载；重连不删除已读历史缓存，也不全量下载历史或通信。
+这些读取先返回 RPC null acknowledgement；结果以 `page` notification 的 `{subscription_id,request_id,page}` 通过同一观察流有序交付。ReadPage kind 为 `history`、`timeline`、`items`、`item_detail`、`queue`、`communications`、`debug_turns`、`debug_items`、`debug_item_detail` 或 `error`。读取错误通过 `error {kind,message,item_id}` 表达。history／timeline／items／queue／item_detail 安装相应 range／详情租约以接收后续变更；使用完调用 releaseRange，取消在途读取用 cancelRead。范围不再需要时释放，不能因收到其他范围而擅自延长可见性。
 
-HistoryPosition 为互斥的 latest / before / anchor / after；后三者携 message_id。
-顺序取所选父链；游标必须仍可达，支持 Fork 继承的祖先，不按时间或 UUID 排序。
-HistoryRange 携 range_id、branch_id、path_head、start_depth、message_ids、before、after。
-范围身份仅在观察内有效，不是业务 ID 或永久事件版本。前后游标表达相邻边界；没有更多为 null。
-字节不足时返回连续较短页；单条超过 8 MiB 时返回 MessageTooLarge 并携 message_id，不截断或跳过。
-活动消息或完成发布超限只终止覆盖该消息的读取／观察，不停止执行或关闭宿主；
-已确认的终态、队列调度和协作通知仍正常完成。
+`event` notification 包含 subscription_id 和 Change：project、session、session_deleted、branch、turn_baseline、item_baseline、communication、queue_changed、turn_update、item_update、item_detail_update、items_removed、timeline_changed。活跃 Turn 的 baseline 与 Item baseline 各自有 range_id；客户端需以业务 ID 合并而不是以对象／数组身份替换整个历史。详情增量为 `text_append {content_index,utf16_offset,text}`、`reasoning_append {utf16_offset,text}` 或 `replace {detail:ItemDetail}`；Rust 的 Box 不产生 JSON 包装。offset 使用 UTF-16 code unit；出现缺口或不匹配须重新读取基线，不能盲目拼接；已 confirmed 原始内容不随迟到增量改写。连接和订阅释放不取消执行。
 
-调试索引直接返回 `{messages,before}`，每页最多 20 条，按数据库插入顺序从新到旧；before 是
-同一会话的 MessageId，不按 UUID 或时间排序。条目包含 id、session_id、branch_id、parent_id、state、
-reply_to、created_at 和最多 160 Unicode 字符的文本 preview，不加载 Parts、Provider、工具参数或图片字节。
-省略 branch_id 时覆盖会话全部记录；指定时覆盖该分支继承的父链和归属该分支的未挂接输入。
-调试索引不安装消息投影或订阅范围；展开详情复用 detail、process、toolInput 和 toolResult，
-沿既有观察流更新。新消息提示显式刷新索引，保留正在阅读的历史和位置。
+### Debug 固定读取
 
-读请求先登记 request_id，再发送 RPC；RPC null 只表示受理。Runtime 在读取前 flush 已接受的增量，
-在同一串行边界捕获页面、加入该观察 FIFO 并登记范围。page notification 为
-`{subscription_id,request_id,page}`，page.kind 为 history / queue / communications / message / process / error。
-页面可能先于 RPC 响应；晚到的受理响应不重装页面。读取错误以同 request_id 的 error 结束。
-队列页还携 branch_id、after、next；通信页携 entries、before；显式消息页携 range_id、message。
-取消仅能移除尚未开始读取的请求，以 ReadCancelled 页面结束且不登记范围；已交付时取消幂等无效。
-关闭发起面板后，只要共享观察有效，仍安装已交付页面；释放整条观察时结束全部在途请求。
+Debug 走同一订阅／异步 page 管线，但这三个读取是固定持久 confirmed 事实，不安装 live tail 或详情租约。`debugTurns` 按服务端索引顺序最新优先、每页最多 20 个，`before` 为 TurnId；客户端保留页面顺序，不按时间戳重排；每项有 Turn、独立 stats、visible_end、item_count 和可选首输入概览。`debugItems` 的 ItemPosition／50 项规则与普通 Items 一致，`debugItemDetail` 仅返回经过滤的 confirmed 详情。
 
-初始 snapshot、page、event 经同一观察 FIFO 安装。subscribe RPC 先返回注册身份，writer 屏障保证
-初始 snapshot 随后送达，客户端等到初始 snapshot 后才视为观察就绪。分支变化发送同样有界的新快照。
-重连先校验协议和服务实例 instance_id，再重新建立仍在使用的 scopes；旧连接/注册/代次回调不能写入投影。
-重访使用 anchor 页验证阅读位置；断开处显示补齐入口，避免把不连续的历史当作连续历史。
+`branch_id:null` 在该 Session 内遍历所有持久事实，包括 detached 分支；指定 BranchId 只读取该分支精确路径前缀和该分支 queued／withdrawn 首输入。读取授权不授予执行、跨会话访问或切换产品分支权限。每页 stats 属于其所请求的范围：完整 Turn 统计不可被主分支 partial stats 替代，反之亦然。范围切换后必须丢弃迟到旧页，不能替换当前 Debug 索引或主会话正文。内部 `rowid_ordered` 是查询加速元数据，不是公开身份或排序承诺；非单调数据可走慢路径，用户可见范围语义不变。
 
-Change 为 project、session、session_deleted、branch、message_baseline、message_update、
-queue_changed、communication。message_baseline 携显式 range_id，仅用于新激活等基线边界；
-普通流式输出、确认、用量与执行完成使用 message_update，不反复发送整条 Message。
-只有已持有相应范围或当前活动基线的会话观察收到消息增量；项目观察只收概览。
-queue_changed 提示重新读取队首；communication 只更新预览，查看完整消息显式请求 detail。
+### 错误与兼容性
 
-MessageUpdate 携 session_id、message_id、可选 state/overview、新可见 Part 基线 parts 和有序 operations。客户端先完整校验，
-再原子安装全部操作；失败只重建相应消息基线。操作为 insert、replace、append、start_tool、finish_tool、
-finish_reasoning、confirm、remove。append.offset 以 UTF-16 code units 计数，必须等于当前原始字符串长度；
-确认和撤销携 PartId 数组；start_tool 安装 preview，finish_tool 更新 preview 与成功/目标概要；
-工具参数不进入 append、start_tool、finish_tool，也不进入历史和活动基线。
-confirmed Part 不能再修改。重试、取消和失败撤掉未确认 Parts，保留已经确认的工具效果。
-Runtime 只有一个约 50 ms 的发布缓冲，生命周期、读取屏障和确认前会提前 flush。
+JSON-RPC 解析和参数错误使用标准错误；业务错误使用 -32000，`data.kind` 为 Busy、Conflict、NotFound、Forbidden、Overloaded、PayloadTooLarge、ItemTooLarge、StorageUnavailable、OutcomeUnknown 或 ReadCancelled。观察队列受 128 条／64 MiB 限制，过载关闭观察而非静默跳事件；入站 WebSocket 消息和帧上限为 16 MiB，单条出站编码上限为 32 MiB。没有通用 replay、ACK、JSON Patch 或公开 provider continuation。
 
-Session.active_started_at 是 active_message_id 对应执行的真实 started_at；无活动执行时两者均为 null。
-入队、重命名和进度更新不重置该值；客户端可据此计算活动执行的墙钟耗时，而不是使用 updated_at。
-
-Session.current_step 是有界 StepPreview：最多 160 Unicode 字符的纯文本、图片 alt、工具名/phase/
-waiting_for_agent 或摘要 phase。没有参数、输出、图片字节或完整错误，不根据静默时长猜测等待状态。
-卡片仅显示纯文本；会话面板才显示 Markdown 和工具详情。概览在步骤、阶段、确认及生命周期变化时发布，
-不逐 token 更新，也没有另一个概览刷新定时器。updated_at 在创建或复制时初始化，之后仅在新的
-Followup / Steer 入队时持久更新，不区分输入来源且时钟回拨不倒退。Inject（含通信和完成通知）、
-执行结束与启动恢复均不更新；子 Agent 活动不提高父会话时间。
-服务端时间固定为 9 位纳秒 UTC ISO-8601。
-
-结果只在展开时请求；缓存以 instance_id / SessionId / MessageId / PartId 共享。确认沿用已读的临时结果，
-撤销使迟到结果失效；重连保留确认结果，但先验证当前基线，实例变化清空。图片通过
-`/api/session/attachment?session_id=…&message_id=…&part_id=…&position=…` 读取；
-只能返回该历史 Part 的附件，不接受路径，不以当前文件替代历史字节。
-
-观察队列为 128 项 / 64 MiB，WebSocket 出站为 128 项 / 64 MiB，编码前计数，单帧最多 32 MiB；
-入站帧 16 MiB、并发 RPC 16、batch 32。工具结果 JSON 最大 8 MiB，单附件 16 MiB、资源并发 4。
-慢观察者以 observation/closed（明确 kind 和 message）终止；MessageTooLarge 另带 message_id 定位超限 Message。
-响应 batch 屏障不延迟终止通知。客户端展示错误，不无限重连，不影响执行或其他观察者。
-每注册最多 128 个范围，在途页面最多 64；释放范围和观察不改变执行事实。
-
-业务错误 data.kind 使用明确枚举。断线为未知结果，不等价于事务失败。永久删除发出 session_deleted，
-其他会话保留已投递通信和独立副本。没有 replay、ACK 窗口、通用 JSON Patch 或公开 Provider continuation。
-
-## 契约与验收
-
-运行 `cargo run -p ash-web --no-default-features --example export_protocol` 生成 TypeScript，不手工维护第二套字段。
-契约测试同时校验生成结果、真实 JSON、附件资源和私有数据隔离。验证大快照、长 RPC 控制、
-幂等提交、跨客户端分支同步、停止/继续、重启不执行、DOM/选区/展开状态和历史阅读位置。
-
-## 执行文件变更退役
-
-Message.changes、MessageUpdate.changes 和 session/fileChange 已删除。
-工具自身的 ToolPreview.changes 与工作区 Git 接口保留；过程按需分页已纳入下述版本契约。
-
-## v8 统一输入与按需过程
-
-输入的 wire role 仍为 user，领域来源由必需的 mode（现为 followup/steer/inject）与 origin 表达；
-origin 为 user、agent { source }、agent_finished { execution, result } 或历史 request_cancelled
-{ request }。非输入消息的这两个字段为 null。删除 Message.source 和 ToolResult.messages，
-来源引用不等于作者是用户，也不赋予工具权限。
-
-PartBody.received { input_ids } 仅保存同会话本地输入身份；用户正文通过 session/inputs 按需批量读取，Agent 正文继续按需读取。
-消费进度继续由 queue.kind=consumed 及其 by 引用表达。Received 不夹带正文或图片 URL。
-Summary.finished 增加 covered_part：null 表示完整历史覆盖；非 null 与 covered_through 一起
-指向当前执行已确认前缀，之后的 Parts 仍按顺序重放。
-
-该历史版本初始化要求 v8；当前使用 v12，不提供旧版本兼容解释，前端与服务端必须同时更新。
+`session/message`、`session/inputs`、`session/process`、`session/detail`、`session/toolInput`、`session/toolResult`、`session/debugMessages` 已退役，不存在旧方法别名或双模式。旧 Message/Part 仅作为离线迁移输入，不是在线事实模型。运行 `cargo run -p ash-web --no-default-features --example export_protocol` 生成 TypeScript，并结合 DTO、真实 JSON、附件权限、快照及流式回归验证契约。
 
 ## Project terminal resources
 
@@ -393,10 +227,18 @@ Missing projects and cross-project attach targets are rejected. tmux invocation 
 errors rather than an empty catalog; an instance with no live tmux server has an empty list.
 
 `/api/workspace/terminal?project_id=...&terminal_id=...` attaches to an existing terminal.
-The previous directory-based implicit Shell creation is removed. Binary input/output and JSON resize
-controls retain their existing framing. A WebSocket close releases only its attach client.
-An `exit` control means the attachment ended; clients refresh the live list to distinguish Shell exit
-from a detached client. Use `terminal/stop` for explicit termination, affecting every attached browser.
+The previous directory-based implicit Shell creation is removed. The first frame must be JSON
+`{"type":"resize","cols":100,"rows":30}` (2–500 columns, 1–200 rows), within 5 seconds. Only
+then does the server attach at that geometry and send `{"type":"ready"}`. Binary output uses 8 KiB
+chunks and a 64 KiB unacknowledged window; after xterm consumes bytes, the same connection sends
+`{"type":"ack","bytes":N}`. Zero/over-credit ACK is rejected. A full output window stalled for
+10 seconds or an input enqueue timeout closes only this attach client, not the tmux Shell.
+A WebSocket close releases only its attach client. `{"type":"detached"}` replaces the old `exit`
+control; refresh the live list to distinguish Shell exit from detach. Hidden panels detach, showing
+one reconnects to the existing TerminalId, and unexpected disconnects have three bounded retries.
+Old/new terminal clients and servers must be upgraded together; RPC v15 does not independently
+negotiate this WebSocket resource framing. See [terminal integration](docs/terminal-integration.md).
+Use `terminal/stop` for explicit termination, affecting every attached browser.
 Terminal list reads on panel open, project restoration, focus and RPC reconnection refresh local tabs.
 
 ### Bot delivery pages

@@ -1,41 +1,38 @@
-//! Child creation idempotency and execution completion routing.
-use super::{db, decode, encode, id, messages, optional_id, Result, Store};
+//! Child acceptance and completion reports share their caller's Turn/Item transaction.
+use super::{db, decode, encode, id, optional_id, transactions, Result, Store};
 use ash_core::{
-    AppError, Content, Input, InputMode, Message, MessageId, MessageRef, PartId, SessionId,
+    AppError, Content, Input, InputMode, Item, ItemId, Reference, SessionId, Turn, TurnId,
+    TurnKind, TurnRef, TurnState,
 };
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::sync::Arc;
 
-pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<Option<Message>> {
-    if execution.kind() != ash_core::MessageKind::Normal {
+pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Turn) -> Result<Option<Item>> {
+    let TurnState::Finished {
+        execution: TurnKind::Conversation,
+        result,
+        ..
+    } = &execution.state
+    else {
         return Ok(None);
-    }
-    let parent_id = tx
+    };
+    let parent = tx
         .query_row(
             "SELECT parent_id FROM sessions WHERE id=?1",
             [execution.session_id.to_string()],
             |row| optional_id::<SessionId>(row, "parent_id"),
         )
         .map_err(db)?;
-    let Some(parent_id) = parent_id else {
+    let Some(parent) = parent else {
         return Ok(None);
     };
-    let parent = match super::get_session(tx, parent_id) {
-        Ok(parent) => parent,
+    let parent = match super::get_session(tx, parent) {
+        Ok(value) => value,
         Err(ash_core::AshError::App(AppError::NotFound)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let Some(result) = execution.result() else {
-        return Err(AppError::Conflict.into());
-    };
+    let bot = super::bots::bot_enabled(tx, parent.id)?.is_some();
     let mut content = completion_content(tx, execution.id)?;
-    let bot = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM bots WHERE session_id=?1)",
-            [parent_id.to_string()],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(db)?;
     if bot {
         let requests = super::bots::task_sources_in(tx, execution.id)?;
         if !requests.is_empty() {
@@ -52,48 +49,39 @@ pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Message) -> Result<Opt
             );
         }
     }
-    let id = MessageId::from(uuid::Uuid::new_v5(
+    let item_id = ItemId::from(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         format!("ash.agent_finished/{}", execution.id).as_bytes(),
     ));
-    let notice = messages::enqueue_in(
+    let item = transactions::submit_in(
         tx,
-        messages::Submission {
-            mode: if bot {
-                InputMode::Followup
-            } else {
-                InputMode::Inject
-            },
-            id,
+        &transactions::SubmissionRequest {
             branch_id: parent.selected_branch_id,
+            item_id,
+            turn_id: TurnId::new(),
             input: Input { content },
-            origin: ash_core::InputOrigin::AgentFinished {
-                execution: execution.reference(None),
+            source: ash_core::MessageSource::AgentFinished {
+                execution: TurnRef {
+                    session_id: execution.session_id,
+                    turn_id: execution.id,
+                },
                 result: result.clone(),
             },
+            mode: crate::progression::completion_mode(bot),
             reply_to: None,
             created_at: super::now(),
         },
     )?;
-    Ok(Some(notice.message))
+    Ok(Some(item))
 }
 
-// These reads share the terminal transaction, but never restore tool parameters,
-// output text, Provider data or images outside the notification's remaining budget.
-fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<Content>> {
+// Read only bounded text and metadata until an attachment fits the shared input budget.
+fn completion_content(c: &Connection, turn: TurnId) -> Result<Vec<Content>> {
     const TEXT_CHARS: usize = 64 * 1024;
-    let text: Vec<u8> = tx
-        .query_row(
-            "SELECT substr(CAST(json_extract(payload,'$.text') AS BLOB),1,?2)
-         FROM message_parts WHERE message_id=?1 AND kind='text' ORDER BY position DESC LIMIT 1",
-            params![execution.to_string(), (TEXT_CHARS * 4 + 4) as u32],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db)?
-        .unwrap_or_default();
-    // The byte prefix contains at least TEXT_CHARS + 1 complete Unicode scalars
-    // when shortened. A possibly cut final scalar cannot enter the retained text.
+    let text: Vec<u8> = c.query_row(
+        "SELECT substr(CAST(json_extract(v.value,'$.text') AS BLOB),1,?2) FROM items i,json_each(i.body,'$.content') v WHERE i.turn_id=?1 AND i.kind='message' AND json_extract(i.body,'$.source.kind')='assistant' AND json_extract(v.value,'$.kind')='text' ORDER BY i.position DESC,CAST(v.key AS INTEGER) DESC LIMIT 1",
+        params![turn.to_string(),(TEXT_CHARS*4+4) as u32], |row| row.get(0)
+    ).optional().map_err(db)?.unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let mut chars = text.chars();
     let mut content = vec![Content::Text(chars.by_ref().take(TEXT_CHARS).collect())];
@@ -103,33 +91,15 @@ fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<
         ));
     }
     let mut bytes = content.iter().map(Content::byte_len).sum::<usize>();
-    let mut statement = tx
-        .prepare_cached(
-            r#"
-        WITH attachments AS (
-            SELECT p.id,p.position,0 AS ordinal,0 AS image_position,'image' AS kind,
-                json_extract(p.payload,'$.media_type') AS media_type,NULL AS text_bytes
-            FROM message_parts p WHERE p.message_id=?1 AND p.kind='image'
-            UNION ALL
-            SELECT p.id,p.position,CAST(a.key AS INTEGER),
-                sum(json_type(a.value,'$.Image') IS NOT NULL) OVER (
-                    PARTITION BY p.id ORDER BY CAST(a.key AS INTEGER)) - 1,
-                CASE WHEN json_type(a.value,'$.Image') IS NOT NULL THEN 'image' ELSE 'text' END,
-                json_extract(a.value,'$.Image.media_type'),
-                length(CAST(json_extract(a.value,'$.Text') AS BLOB))
-            FROM message_parts p,json_each(p.result_payload,'$.Ok.attachments') a
-            WHERE p.message_id=?1 AND p.kind='tool'
-        )
-        SELECT a.*,CASE WHEN a.kind='image' THEN length(i.data) ELSE a.text_bytes END AS bytes
-        FROM attachments a LEFT JOIN part_images i ON a.kind='image'
-            AND i.part_id=a.id AND i.position=a.image_position
-        ORDER BY a.position,a.ordinal
-    "#,
-        )
-        .map_err(db)?;
-    let mut rows = statement.query([execution.to_string()]).map_err(db)?;
+    let mut statement = c.prepare_cached("WITH attachments AS (
+        SELECT i.id,i.position,CAST(v.key AS INTEGER) AS ordinal,'image' AS kind,json_extract(v.value,'$.media_type') AS media_type,NULL AS text FROM items i,json_each(i.body,'$.content') v WHERE i.turn_id=?1 AND i.kind='message' AND json_extract(i.body,'$.source.kind')='assistant' AND json_extract(v.value,'$.kind')='image'
+        UNION ALL
+        SELECT i.id,i.position,CAST(v.key AS INTEGER),CASE WHEN json_type(v.value,'$.Image') IS NOT NULL THEN 'image' ELSE 'text' END,json_extract(v.value,'$.Image.media_type'),json_extract(v.value,'$.Text') FROM items i,json_each(i.body,'$.progress.result.Ok.attachments') v WHERE i.turn_id=?1 AND i.kind='tool'
+    ) SELECT a.id,a.ordinal,a.kind,a.media_type,CASE WHEN a.kind='image' THEN length(b.data) ELSE length(CAST(a.text AS BLOB)) END AS bytes FROM attachments a LEFT JOIN item_images b ON a.kind='image' AND b.item_id=a.id AND b.content_index=a.ordinal ORDER BY a.position,a.ordinal").map_err(db)?;
+    let mut rows = statement.query([turn.to_string()]).map_err(db)?;
     while let Some(row) = rows.next().map_err(db)? {
-        let part: PartId = id(row, "id").map_err(db)?;
+        let item: ItemId = id(row, "id").map_err(db)?;
+        let ordinal: i64 = row.get("ordinal").map_err(db)?;
         let kind: String = row.get("kind").map_err(db)?;
         let media_type: Option<String> = row.get("media_type").map_err(db)?;
         let size = super::natural(row, "bytes").map_err(db)? as usize
@@ -142,12 +112,11 @@ fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<
             break;
         }
         let attachment = if kind == "image" {
-            let position: i64 = row.get("image_position").map_err(db)?;
-            let data: Vec<u8> = tx
+            let data: Vec<u8> = c
                 .query_row(
-                    "SELECT data FROM part_images WHERE part_id=?1 AND position=?2",
-                    params![part.to_string(), position],
-                    |row| row.get(0),
+                    "SELECT data FROM item_images WHERE item_id=?1 AND content_index=?2",
+                    params![item.to_string(), ordinal],
+                    |r| r.get(0),
                 )
                 .map_err(db)?;
             Content::Image {
@@ -155,16 +124,7 @@ fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<
                 data: data.into(),
             }
         } else {
-            let ordinal: i64 = row.get("ordinal").map_err(db)?;
-            Content::Text(
-                tx.query_row(
-                    "SELECT json_extract(result_payload,'$.Ok.attachments[' || ?2 || '].Text')
-                 FROM message_parts WHERE id=?1",
-                    params![part.to_string(), ordinal],
-                    |row| row.get(0),
-                )
-                .map_err(db)?,
-            )
+            Content::Text(c.query_row("SELECT json_extract(body,'$.progress.result.Ok.attachments[' || ?2 || '].Text') FROM items WHERE id=?1",params![item.to_string(),ordinal],|r|r.get(0)).map_err(db)?)
         };
         bytes += size;
         content.push(attachment);
@@ -173,135 +133,136 @@ fn completion_content(tx: &Transaction<'_>, execution: MessageId) -> Result<Vec<
 }
 
 pub(crate) struct AgentCreation {
-    pub source: MessageRef,
+    pub source: Reference,
     pub spec: serde_json::Value,
-    pub initial: (MessageId, Input),
-    pub request: Option<MessageId>,
+    pub initial: (ItemId, Input),
+    pub request: Option<ItemId>,
     pub operation: Option<crate::operations::HostOperation>,
+    pub workspace: Option<ash_core::ProjectId>,
+}
+
+fn tool_creation(
+    c: &Connection,
+    source: &ash_core::InvocationRef,
+    spec: &serde_json::Value,
+) -> Result<Option<crate::AgentReceipt>> {
+    let saved = c.query_row("SELECT session_id,input_id,request,source FROM agent_creations WHERE source_session=?1 AND tool_item_id=?2",params![source.session_id.to_string(),source.tool_item_id.to_string()], |row| Ok((id::<SessionId>(row,"session_id")?,id::<ItemId>(row,"input_id")?,decode::<serde_json::Value>(row.get("request")?)?,decode::<super::creation_source::CreationSource>(row.get("source")?)?))).optional().map_err(db)?;
+    match saved {
+        Some((
+            agent_id,
+            input_item_id,
+            request,
+            super::creation_source::CreationSource::Tool { invocation },
+        )) if request == *spec && invocation == *source => Ok(Some(crate::AgentReceipt {
+            agent_id,
+            input_item_id,
+        })),
+        Some(_) => Err(AppError::Conflict.into()),
+        None => Ok(None),
+    }
 }
 impl Store {
-    #[cfg(test)]
-    pub async fn create_agent(
-        &self,
-        value: crate::Session,
-        source: MessageRef,
-        spec: serde_json::Value,
-        initial: (MessageId, Input),
-    ) -> Result<(crate::Session, Arc<Message>, bool)> {
-        self.create_agent_for_request(value, source, spec, initial, None)
-            .await
+    /// Preparation may skip filesystem resolution for an accepted invocation, not grant work.
+    pub async fn tool_creation_exists(&self, source: ash_core::InvocationRef) -> Result<bool> {
+        self.call(move |c| c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_creations WHERE source_session=?1 AND tool_item_id=?2 AND tool_turn_id=?3)",
+            params![source.session_id.to_string(),source.tool_item_id.to_string(),source.turn_id.to_string()],
+            |row|row.get(0),
+        ).map_err(db)).await
     }
-    #[cfg(test)]
-    pub async fn create_agent_for_request(
+    /// Existing tool acceptance owns its identities, including migrated v5 input mappings.
+    pub async fn replay_tool_creation(
         &self,
-        value: crate::Session,
-        source: MessageRef,
+        source: ash_core::InvocationRef,
         spec: serde_json::Value,
-        initial: (MessageId, Input),
-        request: Option<MessageId>,
-    ) -> Result<(crate::Session, Arc<Message>, bool)> {
-        self.create_agent_operation(
-            value,
-            AgentCreation {
-                source,
-                spec,
-                initial,
-                request,
-                operation: None,
-            },
-        )
-        .await
+    ) -> Result<Option<crate::AgentReceipt>> {
+        self.call(move |c| tool_creation(c, &source, &spec)).await
     }
     pub async fn create_agent_operation(
         &self,
         value: crate::Session,
         creation: AgentCreation,
-    ) -> Result<(crate::Session, Arc<Message>, bool)> {
+    ) -> Result<(crate::Session, Arc<Item>, bool)> {
         self.call(move |c| {
-            let AgentCreation { source, spec, initial, request, operation } = creation;
             let tx = c.transaction().map_err(db)?;
-            if let Some(operation) = &operation { super::operations::validate_source(&tx, &operation.source)?; }
-            let previous = tx
-                .query_row(
-                    "SELECT session_id,source_session,input_id,request FROM agent_creations
-                 WHERE session_id=?1 OR (source_session=?2 AND source_part=?3) OR (source_session=?2 AND source_operation=?4)",
-                    params![
-                        value.id.to_string(),
-                        source.session_id.to_string(),
-                        source.part_id.map(|id| id.to_string()),
-                        operation.as_ref().map(|operation| operation.id.0.to_string())
-                    ],
-                    |row| {
-                        Ok((
-                            id::<SessionId>(row, "session_id")?,
-                            id::<SessionId>(row, "source_session")?,
-                            decode::<serde_json::Value>(row.get("request")?)?,
-                            optional_id::<MessageId>(row, "input_id")?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(db)?;
-            if let Some((id, owner, request, input_id)) = previous {
-                if id != value.id
-                    || owner != source.session_id
-                    || request != spec
-                    || input_id != Some(initial.0)
-                {
-                    return Err(AppError::Conflict.into());
-                }
-                let session = super::get_session(&tx, value.id)?;
-                let input = Arc::new(messages::message(&tx, initial.0)?);
-                return Ok((session, input, false));
-            }
-            match super::get_session(&tx, value.id) {
-                Ok(_) => return Err(AppError::Conflict.into()),
-                Err(ash_core::AshError::App(AppError::NotFound)) => {}
-                Err(error) => return Err(error),
-            }
-            if let Some(request) = request {
-                super::bots::validate_request_in(&tx, source.session_id, request)?;
-            }
-            super::create_session_in(&tx, &value)?;
-            let input = Arc::new(
-                messages::enqueue_in(
-                    &tx,
-                    messages::Submission {
-                        mode: InputMode::Followup,
-                        id: initial.0,
-                        branch_id: value.selected_branch_id,
-                        input: initial.1,
-                        origin: ash_core::InputOrigin::Agent {
-                            source: source.clone(),
-                        },
-                        reply_to: None,
-                        created_at: super::now(),
-                    },
-                )?
-                .message,
-            );
-            tx.execute(
-                "INSERT INTO agent_creations(session_id,source_session,source_part,request,input_id,source_operation)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    value.id.to_string(),
-                    source.session_id.to_string(),
-                    source.part_id.map(|id| id.to_string()),
-                    encode(&spec)?,
-                    input.id.to_string(),
-                    operation.as_ref().map(|operation| operation.id.0.to_string())
-                ],
-            )
-            .map_err(db)?;
-            if let Some(request) = request {
-                super::bots::associate_task_in(&tx, input.id, request)?;
-            }
-            if let Some(operation) = &operation {
-                super::operations::record(&tx, operation, &crate::operations::OperationReceipt::Input(crate::AgentReceipt { agent_id: value.id, message_id: input.id }))?;
-            }
+            let result = create_in(&tx, value, creation)?;
             tx.commit().map_err(db)?;
-            Ok((value, input, true))
+            Ok(result)
         })
         .await
     }
+}
+
+pub(super) fn create_in(
+    tx: &Transaction<'_>,
+    value: crate::Session,
+    creation: AgentCreation,
+) -> Result<(crate::Session, Arc<Item>, bool)> {
+    let AgentCreation {
+        source,
+        spec,
+        initial,
+        request,
+        operation,
+        workspace,
+    } = creation;
+    let creation_source = match &source {
+        Reference::Invocation { target } => {
+            if let Some(receipt) = tool_creation(tx, target, &spec)? {
+                return Ok((
+                    super::get_session(tx, receipt.agent_id)?,
+                    Arc::new(transactions::get_item(tx, receipt.input_item_id)?),
+                    false,
+                ));
+            }
+            super::creation_source::CreationSource::Tool {
+                invocation: target.clone(),
+            }
+        }
+        Reference::Item { target } => {
+            let operation = operation.as_ref().ok_or(AppError::Conflict)?;
+            super::operations::validate_source(tx, target)?;
+            super::creation_source::CreationSource::Host {
+                operation_id: operation.id,
+                source: target.clone(),
+            }
+        }
+        _ => return Err(AppError::Forbidden.into()),
+    };
+    let owner = match &creation_source {
+        super::creation_source::CreationSource::Tool { invocation } => invocation.session_id,
+        super::creation_source::CreationSource::Host { source, .. } => source.session_id,
+    };
+    if let Some(request) = request {
+        super::bots::validate_request_in(tx, owner, request)?;
+    }
+    super::create_session_in(tx, &value, workspace)?;
+    let input = transactions::submit_in(
+        tx,
+        &transactions::SubmissionRequest {
+            branch_id: value.selected_branch_id,
+            item_id: initial.0,
+            turn_id: TurnId::new(),
+            input: initial.1,
+            source: ash_core::MessageSource::Agent { source },
+            mode: InputMode::Followup,
+            reply_to: None,
+            created_at: super::now(),
+        },
+    )?;
+    tx.execute("INSERT INTO agent_creations(session_id,source_session,source,input_id,request) VALUES(?1,?2,?3,?4,?5)", params![value.id.to_string(),owner.to_string(),encode(&creation_source)?,input.id.to_string(),encode(&spec)?]).map_err(db)?;
+    if let Some(request) = request {
+        super::bots::associate_task_in(tx, input.id, request)?;
+    }
+    if let Some(operation) = operation {
+        super::operations::record(
+            tx,
+            &operation,
+            &crate::operations::OperationReceipt::Input(crate::AgentReceipt {
+                agent_id: value.id,
+                input_item_id: input.id,
+            }),
+        )?;
+    }
+    Ok((value, Arc::new(input), true))
 }

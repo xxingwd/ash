@@ -4,8 +4,9 @@ use crate::{
     WaitAgents, WaitReason,
 };
 use ash_core::{
-    AppError, AshError, CancellationToken, InputMode, InputOrigin, MessageId, ModelClient,
-    ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId, StopReason,
+    AppError, AshError, CancellationToken, InputMode, ItemBody, ItemId, MessageContent,
+    MessageSource, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, Reference,
+    SessionId, StopReason,
 };
 use futures::StreamExt;
 use serde_json::json;
@@ -55,7 +56,7 @@ fn config(path: &Path) -> AppConfig {
         ..Default::default()
     }
 }
-async fn fixture() -> (tempfile::TempDir, Arc<App>, Arc<Gate>, SessionId, MessageId) {
+async fn fixture() -> (tempfile::TempDir, Arc<App>, Arc<Gate>, SessionId, ItemId) {
     let dir = tempfile::tempdir().unwrap();
     let gate = Arc::new(Gate::default());
     let app = Arc::new(
@@ -64,7 +65,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<App>, Arc<Gate>, SessionId, Messag
             .unwrap(),
     );
     let owner = root(&app, dir.path()).await;
-    let source = MessageId::new();
+    let source = ItemId::new();
     send(&app, owner, source, "original request".into(), None)
         .await
         .unwrap();
@@ -92,6 +93,24 @@ fn wait(target: SessionId) -> WaitAgents {
         timeout: Some(30),
     }
 }
+fn item_text(item: &ash_core::Item) -> String {
+    match &item.body {
+        ItemBody::Message { content, .. } => content
+            .iter()
+            .filter_map(|part| match part {
+                MessageContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => panic!("expected message item"),
+    }
+}
+
+async fn item_branch(app: &App, id: ItemId) -> ash_core::BranchId {
+    let item = app.item(id).await.unwrap();
+    app.turn(item.turn_id).await.unwrap().branch_id
+}
+
 fn db(path: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(path.join("ash.sqlite3")).unwrap()
 }
@@ -105,11 +124,12 @@ async fn host_creation_is_atomic_provenanced_and_replays_across_defaults_restart
     let request = create("review this");
     let receipt = host.create(operation, request.clone()).await.unwrap();
     app.drain(owner).await.unwrap();
-    let input = app.message(receipt.message_id).await.unwrap();
-    assert_eq!(input.input_mode(), Some(InputMode::Followup));
-    assert!(
-        matches!(input.origin(), Some(InputOrigin::Agent { source: actual }) if actual.session_id == owner && actual.message_id == source && actual.part_id.is_none())
-    );
+    let input = app.item(receipt.input_item_id).await.unwrap();
+    assert!(matches!(&input.body, ItemBody::Message {
+        source: MessageSource::Agent { source: Reference::Item { target } },
+        submission: Some(submission), ..
+    } if target.session_id == owner && target.item_id == source && target.content_index.is_none()
+        && submission.original_mode == InputMode::Followup));
     assert_eq!(
         app.session(receipt.agent_id)
             .await
@@ -129,7 +149,7 @@ async fn host_creation_is_atomic_provenanced_and_replays_across_defaults_restart
         Err(AshError::App(AppError::Conflict))
     ));
     let mut changed_route = request.clone();
-    changed_route.request_id = Some(MessageId::new());
+    changed_route.request_id = Some(ItemId::new());
     assert!(matches!(
         host.create(operation, changed_route).await,
         Err(AshError::App(AppError::Conflict))
@@ -148,14 +168,22 @@ async fn host_creation_is_atomic_provenanced_and_replays_across_defaults_restart
         host.create(operation, request.clone()).await.unwrap(),
         receipt
     );
-    let saved: (Option<String>, Option<String>) = db(dir.path())
+    let saved: (String, Option<String>, Option<String>, Option<String>) = db(dir.path())
         .query_row(
-            "SELECT source_part,source_operation FROM agent_creations WHERE session_id=?1",
+            "SELECT source_kind,tool_item_id,operation_id,host_source_item_id FROM agent_creations WHERE session_id=?1",
             [receipt.agent_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    assert_eq!(saved, (None, Some(operation.0.to_string())));
+    assert_eq!(
+        saved,
+        (
+            "host".into(),
+            None,
+            Some(operation.0.to_string()),
+            Some(source.to_string())
+        )
+    );
     let calls = gate.calls.load(Ordering::SeqCst);
     app.shutdown().await.unwrap();
     let reopened = Arc::new(
@@ -230,16 +258,11 @@ async fn host_deliveries_replay_original_branch_and_bind_source_mode_target_and_
         .inject(operation, child, "progress".into())
         .await
         .unwrap();
-    assert_eq!(
-        app.message(receipt.message_id).await.unwrap().input_mode(),
-        Some(InputMode::Inject)
+    assert!(
+        matches!(&app.item(receipt.input_item_id).await.unwrap().body,
+        ItemBody::Message { submission: Some(submission), .. } if submission.original_mode == InputMode::Inject)
     );
-    assert!(app
-        .session(child)
-        .await
-        .unwrap()
-        .active_message_id
-        .is_none());
+    assert!(app.session(child).await.unwrap().active_turn_id.is_none());
     let original = app.session(child).await.unwrap().session.selected_branch_id;
     let branch = ash_core::BranchId::new();
     let revision = app.session(child).await.unwrap().session.revision;
@@ -254,10 +277,7 @@ async fn host_deliveries_replay_original_branch_and_bind_source_mode_target_and_
             .unwrap(),
         receipt
     );
-    assert_eq!(
-        app.message(receipt.message_id).await.unwrap().branch_id,
-        original
-    );
+    assert_eq!(item_branch(&app, receipt.input_item_id).await, original);
     assert!(matches!(
         host.followup(operation, child, task("progress")).await,
         Err(AshError::App(AppError::Conflict))
@@ -266,7 +286,7 @@ async fn host_deliveries_replay_original_branch_and_bind_source_mode_target_and_
         host.inject(operation, child, "changed".into()).await,
         Err(AshError::App(AppError::Conflict))
     ));
-    let source2 = MessageId::new();
+    let source2 = ItemId::new();
     send(&app, owner, source2, "another accepted input".into(), None)
         .await
         .unwrap();
@@ -281,10 +301,7 @@ async fn host_deliveries_replay_original_branch_and_bind_source_mode_target_and_
         .await
         .unwrap();
     app.drain(owner).await.unwrap();
-    assert_eq!(
-        app.message(next.message_id).await.unwrap().branch_id,
-        branch
-    );
+    assert_eq!(item_branch(&app, next.input_item_id).await, branch);
     assert_eq!(
         db(dir.path())
             .query_row(
@@ -309,14 +326,22 @@ async fn host_sources_and_relationships_do_not_grant_tool_or_unrelated_session_p
     app.drain(owner).await.unwrap();
     let stranger = root(&app, dir.path()).await;
     assert!(app.collaboration(stranger, source).await.is_err());
-    assert!(app.collaboration(owner, MessageId::new()).await.is_err());
+    assert!(app.collaboration(owner, ItemId::new()).await.is_err());
     let assistant = app
         .read_session(owner)
         .await
         .unwrap()
-        .messages
+        .items
         .into_iter()
-        .find(|message| message.role() == ash_core::Role::Assistant)
+        .find(|item| {
+            matches!(
+                item.body,
+                crate::ItemPreview::Message {
+                    source: crate::MessageSourcePreview::Assistant,
+                    ..
+                }
+            )
+        })
         .unwrap()
         .id;
     assert!(app.collaboration(owner, assistant).await.is_err());
@@ -334,7 +359,7 @@ async fn host_sources_and_relationships_do_not_grant_tool_or_unrelated_session_p
         Err(AshError::App(AppError::Forbidden))
     ));
     let child_host = app
-        .collaboration(child.agent_id, child.message_id)
+        .collaboration(child.agent_id, child.input_item_id)
         .await
         .unwrap();
     assert!(matches!(
@@ -389,11 +414,11 @@ async fn host_interrupt_waits_for_cleanup_and_replay_does_not_cancel_a_new_execu
         .session(child.agent_id)
         .await
         .unwrap()
-        .active_message_id
+        .active_turn_id
         .is_none());
     assert_eq!(
         app.session(child.agent_id).await.unwrap().last_result,
-        Some(ash_core::MessageResult::Cancelled)
+        Some(ash_core::TurnResult::Cancelled)
     );
     host.followup(
         OperationId::new(),
@@ -403,10 +428,10 @@ async fn host_interrupt_waits_for_cleanup_and_replay_does_not_cancel_a_new_execu
     .await
     .unwrap();
     gate.started.notified().await;
-    let active = app.session(child.agent_id).await.unwrap().active_message_id;
+    let active = app.session(child.agent_id).await.unwrap().active_turn_id;
     host.interrupt(operation, child.agent_id).await.unwrap();
     assert_eq!(
-        app.session(child.agent_id).await.unwrap().active_message_id,
+        app.session(child.agent_id).await.unwrap().active_turn_id,
         active
     );
     assert!(active.is_some());
@@ -469,12 +494,7 @@ async fn host_wait_is_typed_cancellable_bounded_and_never_cancels_targets() {
     tokio::task::yield_now().await;
     cancel.cancel();
     assert!(matches!(waiting.await.unwrap(), Err(AshError::Cancelled)));
-    assert!(app
-        .session(child)
-        .await
-        .unwrap()
-        .active_message_id
-        .is_some());
+    assert!(app.session(child).await.unwrap().active_turn_id.is_some());
     let timeout = host
         .wait(
             WaitAgents {
@@ -578,7 +598,7 @@ async fn operation_ledger_failure_rolls_back_creation_input_and_delivery() {
     let before = app.session(child).await.unwrap().session.revision;
     let count = db(dir.path())
         .query_row(
-            "SELECT count(*) FROM messages WHERE session_id=?1",
+            "SELECT count(*) FROM items WHERE session_id=?1",
             [child.to_string()],
             |r| r.get::<_, i64>(0),
         )
@@ -593,7 +613,7 @@ async fn operation_ledger_failure_rolls_back_creation_input_and_delivery() {
     assert_eq!(
         db(dir.path())
             .query_row(
-                "SELECT count(*) FROM messages WHERE session_id=?1",
+                "SELECT count(*) FROM items WHERE session_id=?1",
                 [child.to_string()],
                 |r| r.get::<_, i64>(0)
             )
@@ -608,11 +628,7 @@ async fn operation_ledger_failure_rolls_back_creation_input_and_delivery() {
         .await
         .unwrap();
     assert_eq!(
-        app.message(receipt.message_id)
-            .await
-            .unwrap()
-            .input_content()
-            .text(),
+        item_text(&app.item(receipt.input_item_id).await.unwrap()),
         "atomic delivery"
     );
     app.shutdown().await.unwrap();
@@ -624,10 +640,10 @@ async fn dropped_operation_reply_keeps_committed_identity_without_starting_it_ag
     let id = OperationId::new();
     let operation = crate::operations::HostOperation {
         id,
-        source: ash_core::MessageRef {
+        source: ash_core::ItemRef {
             session_id: owner,
-            message_id: source,
-            part_id: None,
+            item_id: source,
+            content_index: None,
         },
         action: crate::operations::HostAction::Create(create("lost reply")),
     };
@@ -662,10 +678,10 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
     let bot = SessionId::new();
     app.create_bot(crate::CreateBot {
         id: bot,
-        project_id: project,
         config: crate::BotConfiguration {
             name: "host bot".into(),
-            profile: ash_agent::Profile::builtin("bot").unwrap(),
+            profile: crate::BotProfile::builtin().unwrap(),
+            allowed_projects: vec![project],
             model: None,
             enabled: true,
         },
@@ -678,7 +694,6 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
         bot_id: bot,
         transport: crate::ChannelTransport::Local,
         conversation: "chat".into(),
-        allowed_senders: vec!["trusted".into()],
         enabled: true,
     })
     .await
@@ -694,7 +709,7 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
         .receive_channel("host-local".into(), incoming("accepted"))
         .await
         .unwrap()
-        .message_id;
+        .input_item_id;
     app.drain(bot).await.unwrap();
     gate.started.notified().await;
     let host = app.collaboration(bot, source).await.unwrap();
@@ -709,7 +724,7 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
     let associated = db(dir.path())
         .query_row(
             "SELECT channel_input_id FROM bot_tasks WHERE task_input_id=?1",
-            [child.message_id.to_string()],
+            [child.input_item_id.to_string()],
             |r| r.get::<_, String>(0),
         )
         .unwrap();
@@ -730,7 +745,7 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
         db(dir.path())
             .query_row(
                 "SELECT channel_input_id FROM bot_tasks WHERE task_input_id=?1",
-                [followup.message_id.to_string()],
+                [followup.input_item_id.to_string()],
                 |r| r.get::<_, String>(0)
             )
             .unwrap(),
@@ -742,7 +757,7 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
         .unwrap();
     // Wait for a real active execution before accepting another followup-only channel input.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while app.session(bot).await.unwrap().active_message_id.is_none() {
+        while app.session(bot).await.unwrap().active_turn_id.is_none() {
             tokio::task::yield_now().await;
         }
     })
@@ -752,7 +767,7 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
         .receive_channel("host-local".into(), incoming("not-claimed"))
         .await
         .unwrap()
-        .message_id;
+        .input_item_id;
     let mut invalid = create("unaccepted route");
     invalid.request_id = Some(queued);
     assert!(host.create(OperationId::new(), invalid).await.is_err());
@@ -772,8 +787,9 @@ async fn program_creation_preserves_the_existing_root_tree_limit() {
         let child = SessionId::new();
         let branch = ash_core::BranchId::new();
         tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,selected_branch_id,name,config,created_at,updated_at) SELECT ?1,project_id,id,id,?2,'fixture',config,created_at,updated_at FROM sessions WHERE id=?3", rusqlite::params![child.to_string(),branch.to_string(),owner.to_string()]).unwrap();
+        tx.execute("INSERT INTO session_workspaces(session_id,project_id) SELECT ?1,project_id FROM session_workspaces WHERE session_id=?2", rusqlite::params![child.to_string(),owner.to_string()]).unwrap();
         tx.execute(
-            "INSERT INTO branches(id,session_id,request) VALUES(?1,?2,'{}')",
+            "INSERT INTO branches(id,session_id,request,next_queue) VALUES(?1,?2,'{}',1)",
             rusqlite::params![branch.to_string(), child.to_string()],
         )
         .unwrap();
@@ -785,58 +801,5 @@ async fn program_creation_preserves_the_existing_root_tree_limit() {
         Err(AshError::App(AppError::Overloaded))
     ));
     assert_eq!(app.sessions(None, Some(owner)).await.unwrap().len(), 200);
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn offline_schema_twenty_three_migration_reopens_in_the_real_host() {
-    let (dir, app, gate, owner, source) = fixture().await;
-    app.shutdown().await.unwrap();
-    let old_schema = include_str!("../../../../scripts/fixtures/messages-schema22.sql");
-    let old_creation = &old_schema[old_schema.find("CREATE TABLE agent_creations (").unwrap()..];
-    let c = db(dir.path());
-    c.execute_batch("DROP TABLE host_operations; DROP TABLE agent_creations;")
-        .unwrap();
-    c.execute_batch(old_creation).unwrap();
-    c.execute_batch("PRAGMA user_version=22").unwrap();
-    drop(c);
-    assert!(App::open(config(dir.path()), models(gate.clone()))
-        .await
-        .is_err());
-    let path = dir.path().to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/migrate-schema23.py"))
-            .arg("--data-dir")
-            .arg(path)
-            .arg("--apply")
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let app = App::open(config(dir.path()), models(gate)).await.unwrap();
-    assert_eq!(
-        app.message(source).await.unwrap().input_content().text(),
-        "original request"
-    );
-    let host = app.collaboration(owner, source).await.unwrap();
-    let operation = OperationId::new();
-    let receipt = host
-        .create(operation, create("post-migration child"))
-        .await
-        .unwrap();
-    app.drain(owner).await.unwrap();
-    assert_eq!(
-        host.create(operation, create("post-migration child"))
-            .await
-            .unwrap(),
-        receipt
-    );
     app.shutdown().await.unwrap();
 }

@@ -19,6 +19,7 @@ function session(id: string, extra: Partial<Session> = {}): Session {
   return {
     id,
     project_id: 'p',
+    workspace_id: 'p',
     parent_id: null,
     root_id: id,
     selected_branch_id: 'b',
@@ -31,7 +32,7 @@ function session(id: string, extra: Partial<Session> = {}): Session {
     origin: null,
     created_at: '2026-10-16T00:00:00.000000000Z',
     updated_at: '2026-10-16T00:00:00.000000000Z',
-    active_message_id: null,
+    active_turn_id: null,
     active_started_at: null,
     last_result: null,
     queued: 0,
@@ -87,14 +88,14 @@ describe('board card status', () => {
     [{ kind: 'cancelled' }, 'cancelled', '已取消', 'stop'],
     [{ kind: 'interrupted' }, 'interrupted', '已中断', 'alert'],
     [{ kind: 'yielded' }, 'yielded', '已让出', 'workflow'],
-    [{ kind: 'preserved' }, 'idle', '空闲', 'queue'],
+    [{ kind: 'stopped', reason: 'other' }, 'completed', '已完成', 'check'],
   ] as const)('maps inactive result %j', (last_result, kind, label, icon) => {
     expect(boardCardStatus(session('s', { last_result }))).toEqual({ kind, label, icon });
   });
 
   it('prioritizes stopping and active execution over the last result', () => {
     const active = session('s', {
-      active_message_id: 'run',
+      active_turn_id: 'run',
       last_result: { kind: 'failed', error: 'previous' },
       current_step: {
         id: 'wait',
@@ -112,8 +113,8 @@ describe('board card status', () => {
       label: '运行中',
       icon: 'refresh',
     });
-    expect(boardCardStatus({ ...active, active_message_id: null }).kind).toBe('failed');
-    expect(boardCardStatus({ ...active, active_message_id: null, stopping: true }).kind).toBe('stopping');
+    expect(boardCardStatus({ ...active, active_turn_id: null }).kind).toBe('failed');
+    expect(boardCardStatus({ ...active, active_turn_id: null, stopping: true }).kind).toBe('stopping');
   });
 });
 
@@ -151,7 +152,7 @@ describe('board agents', () => {
   );
   it('finds attention during an explicit synchronous agent wait', () => {
     const waiting = session('waiting', {
-      active_message_id: 'run',
+      active_turn_id: 'run',
       current_step: {
         id: 'wait',
         body: {
@@ -169,7 +170,7 @@ describe('board agents', () => {
   });
   it('clears attention when the sync request completes or the execution ends', () => {
     const waiting = session('waiting', {
-      active_message_id: 'run',
+      active_turn_id: 'run',
       current_step: {
         id: 'wait',
         body: {
@@ -181,7 +182,7 @@ describe('board agents', () => {
       },
     });
     expect(agentStatus(waiting)).toBe('running');
-    expect(agentStatus({ ...waiting, active_message_id: null })).toBe('idle');
+    expect(agentStatus({ ...waiting, active_turn_id: null })).toBe('idle');
   });
   it('rejects invalid persisted status values', () => {
     expect(boardStatus('toString')).toBe('all');
@@ -224,7 +225,7 @@ describe('board agents', () => {
     });
     const filters = { projectId: null, query: '登录', status: 'all' as const, showChildren: true };
     expect(filterAgents([child, rootB, rootA], filters)).toEqual(['c']);
-    child.active_message_id = 'run';
+    child.active_turn_id = 'run';
     expect(filterAgents([rootA, child, rootB], { ...filters, query: '' })).toEqual(['c', 'a', 'b']);
   });
 });

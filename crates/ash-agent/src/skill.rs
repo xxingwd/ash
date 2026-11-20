@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -87,16 +88,18 @@ impl Skill {
     }
 
     fn load_from_dir(dir: &Path) -> Result<Vec<Self>, ash_core::AshError> {
-        let mut skills = Vec::new();
-
-        if !dir.exists() {
-            return Ok(skills);
-        }
-
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ash_core::AshError::config(
+                    format!("cannot read skills dir {}", dir.display()),
+                    error,
+                ));
+            }
+        };
         let mut paths = Vec::new();
-        for entry in std::fs::read_dir(dir).map_err(|e| {
-            ash_core::AshError::config(format!("cannot read skills dir {}", dir.display()), e)
-        })? {
+        for entry in entries {
             let entry = entry.map_err(|e| ash_core::AshError::Config(e.into()))?;
             let path = entry.path();
             if path.is_dir() {
@@ -108,6 +111,7 @@ impl Skill {
         }
         paths.sort();
 
+        let mut skills = Vec::new();
         for path in paths {
             match Self::load_file(&path) {
                 Ok(skill) => skills.push(skill),
@@ -260,12 +264,9 @@ fn tool_with_active(
                 // Skill discovery and loading are blocking filesystem walks;
                 // run them off the async worker threads.
                 tokio::task::spawn_blocking(move || {
-                    let text = load_skill(&skills, &args.name, already_active)?;
-                    let tools = skills
-                        .iter()
-                        .find(|skill| skill.name == args.name)
-                        .and_then(|skill| skill.tools.clone())
-                        .unwrap_or_default();
+                    let skill = find_skill(&skills, &args.name)?;
+                    let text = load_skill(skill, already_active)?;
+                    let tools = skill.tools.clone().unwrap_or_default();
                     Ok::<_, ToolError>(ToolOutput {
                         text,
                         effects: vec![ash_core::ToolEffect::SkillLoaded { name: args.name, tools }],
@@ -282,8 +283,8 @@ fn tool_with_active(
     Ok(tool)
 }
 
-fn load_skill(skills: &[Skill], name: &str, already_active: bool) -> Result<String, ToolError> {
-    let skill = skills
+fn find_skill<'a>(skills: &'a [Skill], name: &str) -> Result<&'a Skill, ToolError> {
+    skills
         .iter()
         .find(|skill| skill.name == name)
         .ok_or_else(|| {
@@ -298,7 +299,10 @@ fn load_skill(skills: &[Skill], name: &str, already_active: bool) -> Result<Stri
                 format!(" Available skills: {available}")
             };
             ToolError::Execution(format!("skill not found: {name}.{suffix}"))
-        })?;
+        })
+}
+
+fn load_skill(skill: &Skill, already_active: bool) -> Result<String, ToolError> {
     let mut output = vec![
         format!(
             "<skill_content name=\"{}\">",
@@ -507,7 +511,8 @@ mod tests {
             assert_eq!(skills.len(), 1);
             assert_eq!(skills[0].instructions(), instructions);
             assert!(matches!(&skills[0].source, SkillSource::File(_)));
-            let output = load_skill(&skills, "skill-creator", false).unwrap();
+            let skill = find_skill(&skills, "skill-creator").unwrap();
+            let output = load_skill(skill, false).unwrap();
             assert!(output.contains(instructions));
             assert!(output.contains("Base directory for this skill:"));
             assert!(output.contains("<skill_files>"));
@@ -600,6 +605,18 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn discovery_reports_an_invalid_skills_directory_instead_of_treating_it_as_missing() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".agents"), "not a directory").unwrap();
+
+        let error = Skill::discover_from(root.path(), None).unwrap_err();
+
+        assert!(matches!(error, ash_core::AshError::Config(error)
+            if error.to_string().contains(".agents/skills")));
+    }
+
     #[test]
     fn discovers_only_user_and_working_directory_skills() {
         let root = tempfile::tempdir().unwrap();
@@ -641,7 +658,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["cwd-only", "global-only", "review", "skill-creator"]
         );
-        let loaded = load_skill(&skills, "review", false).unwrap();
+        let skill = find_skill(&skills, "review").unwrap();
+        let loaded = load_skill(skill, false).unwrap();
         assert!(loaded.contains("project review"));
         assert!(!loaded.contains("user review"));
     }
@@ -752,7 +770,8 @@ mod tests {
         std::fs::write(skill_dir.join("references/checklist.md"), "checklist").unwrap();
         let skills = Skill::load_from_dir(&root.path().join(".agents/skills")).unwrap();
 
-        let output = load_skill(&skills, "review", false).unwrap();
+        let skill = find_skill(&skills, "review").unwrap();
+        let output = load_skill(skill, false).unwrap();
 
         assert!(output.contains("<skill_content name=\"review\">"));
         assert!(output.contains("Review carefully."));
@@ -766,6 +785,38 @@ mod tests {
         assert!(!output.contains("SKILL.md</file>"));
     }
 
+    #[tokio::test]
+    async fn runtime_tool_uses_the_resolved_skill_for_body_and_tools() {
+        let skill = Skill {
+            name: "review".into(),
+            description: "review code".into(),
+            tools: Some(vec!["read".into(), "grep".into()]),
+            instructions: "Review carefully.".into(),
+            source: SkillSource::Embedded,
+        };
+        let (_, tools) = prepared_skills(vec![skill], None);
+        let output = tools[0]
+            .execute(
+                ash_core::ToolContext {
+                    session_id: ash_core::SessionId::new(),
+                    message_id: ash_core::MessageId::new(),
+                    part_id: ash_core::PartId::new(),
+                    cancellation: ash_core::CancellationToken::new(),
+                    deadline: None,
+                },
+                serde_json::json!({"name": "review"}),
+            )
+            .await
+            .unwrap();
+
+        assert!(output.text.contains("Review carefully."));
+        let [ash_core::ToolEffect::SkillLoaded { name, tools }] = output.effects.as_slice() else {
+            panic!("expected one skill-loaded effect");
+        };
+        assert_eq!(name, "review");
+        assert_eq!(tools, &["read".to_string(), "grep".to_string()]);
+    }
+
     #[test]
     fn skill_resource_paths_are_escaped_without_changing_markdown_instructions() {
         let root = tempfile::tempdir().unwrap();
@@ -775,7 +826,8 @@ mod tests {
         write_skill(&skills_dir, "review", body);
         std::fs::write(directory.join("notes & <metadata>.md"), "notes").unwrap();
         let skills = Skill::load_from_dir(&skills_dir).unwrap();
-        let output = load_skill(&skills, "review", false).unwrap();
+        let skill = find_skill(&skills, "review").unwrap();
+        let output = load_skill(skill, false).unwrap();
         assert!(output.contains(body));
         assert!(output.contains(&ash_core::escape_xml(&directory.to_string_lossy())));
         assert!(output.contains("notes &amp; &lt;metadata&gt;.md</file>"));
@@ -809,7 +861,7 @@ mod tests {
             source: SkillSource::File(PathBuf::from(".agents/skills/review/SKILL.md")),
         };
 
-        let error = load_skill(&[skill], "missing", false).unwrap_err();
+        let error = find_skill(&[skill], "missing").unwrap_err();
 
         assert!(error.to_string().contains("Available skills: review"));
     }

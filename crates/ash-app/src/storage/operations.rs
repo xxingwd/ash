@@ -1,23 +1,19 @@
 //! Host operation acceptance ledger, not an execution scheduler.
 use super::{db, decode, encode, Result, Store};
 use crate::operations::{HostOperation, OperationReceipt};
-use ash_core::{AppError, MessageRef};
+use ash_core::{AppError, ItemId, ItemRef, MessageSource, Reference, TurnId};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-pub(super) const SCHEMA: &str = include_str!("operations.sql");
-
-pub(super) fn validate_source(c: &Connection, source: &MessageRef) -> Result<()> {
-    if source.part_id.is_some() {
+pub(super) fn validate_source(c: &Connection, source: &ItemRef) -> Result<()> {
+    if source.content_index.is_some() {
         return Err(AppError::Forbidden.into());
     }
-    let valid = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND session_id=?2 AND role='user')",
-            params![source.message_id.to_string(), source.session_id.to_string()],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(db)?;
-    if !valid {
+    let accepted=c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND session_id=?2 AND kind='message'
+         AND json_type(body,'$.submission')='object' AND json_extract(body,'$.source.kind')!='assistant')",
+        params![source.item_id.to_string(),source.session_id.to_string()],|row|row.get::<_,bool>(0),
+    ).map_err(db)?;
+    if !accepted {
         return Err(AppError::Forbidden.into());
     }
     Ok(())
@@ -52,7 +48,7 @@ pub(super) fn record(
     Ok(())
 }
 impl Store {
-    pub async fn validate_host_source(&self, source: MessageRef) -> Result<()> {
+    pub async fn validate_host_source(&self, source: ItemRef) -> Result<()> {
         self.call(move |c| validate_source(c, &source)).await
     }
     pub async fn replay_operation(
@@ -76,42 +72,57 @@ impl Store {
     pub async fn deliver_operation(
         &self,
         branch: ash_core::BranchId,
-        id: ash_core::MessageId,
+        id: ItemId,
         task: crate::AgentTask,
-        source: MessageRef,
+        source: Reference,
         mode: ash_core::InputMode,
         operation: Option<HostOperation>,
-    ) -> Result<(std::sync::Arc<ash_core::Message>, bool)> {
+    ) -> Result<(std::sync::Arc<ash_core::Item>, bool)> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
             if let Some(operation) = &operation {
                 validate_source(&tx, &operation.source)?;
             }
-            let result = super::submit_in(
+            let fresh = !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
+                    [id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db)?;
+            let input = super::transactions::submit_in(
                 &tx,
-                branch,
-                id,
-                task.input,
-                ash_core::InputOrigin::Agent { source },
-                None,
-                mode,
+                &super::transactions::SubmissionRequest {
+                    branch_id: branch,
+                    item_id: id,
+                    turn_id: TurnId::new(),
+                    input: task.input,
+                    source: MessageSource::Agent { source },
+                    mode,
+                    reply_to: None,
+                    created_at: super::now(),
+                },
             )?;
             if let Some(request) = task.request_id {
-                super::bots::associate_task_in(&tx, result.0.id, request)?;
+                super::bots::associate_task_in(&tx, input.id, request)?;
             }
             if let Some(operation) = &operation {
                 record(
                     &tx,
                     operation,
                     &OperationReceipt::Input(crate::AgentReceipt {
-                        agent_id: result.0.session_id,
-                        message_id: result.0.id,
+                        agent_id: input.session_id,
+                        input_item_id: input.id,
                     }),
                 )?;
             }
             tx.commit().map_err(db)?;
-            Ok((std::sync::Arc::new(result.0), result.1))
+            Ok((std::sync::Arc::new(input), fresh))
         })
         .await
     }
 }
+
+#[cfg(test)]
+#[path = "target_domain_tests.rs"]
+mod target_tests;

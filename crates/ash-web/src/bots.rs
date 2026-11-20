@@ -1,34 +1,27 @@
-//! Bot management and local channel input over the trusted local REST boundary.
+//! Bot and native account management over the trusted local REST boundary.
 use crate::{ApiError, WebState};
-use ash_agent::Profile;
 use ash_app::{
-    BotConfiguration, BotView, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelReceipt,
+    BotAutoAccount, BotConfiguration, BotProfile, BotView, ChannelConfiguration, ChannelDelivery,
     ChannelTransport, CreateBot,
 };
 use ash_core::{ProjectId, SessionId};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::StatusCode,
     Json,
 };
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-
-const BUILTIN_PROFILES: [&str; 4] = ["bot", "default", "explore", "review"];
+use std::collections::BTreeMap;
 
 #[derive(Serialize)]
 pub(super) struct BotsResponse {
     bots: Vec<BotView>,
-    profiles: Vec<Profile>,
 }
 
 pub(super) async fn bots(State(state): State<WebState>) -> Result<Json<BotsResponse>, ApiError> {
     let bots = state.app.bots().await.map_err(ApiError::from)?;
-    let profiles = BUILTIN_PROFILES
-        .into_iter()
-        .map(Profile::builtin)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ApiError::internal)?;
-    Ok(Json(BotsResponse { bots, profiles }))
+    Ok(Json(BotsResponse { bots }))
 }
 
 pub(super) async fn bot(
@@ -43,13 +36,51 @@ pub(super) async fn bot(
         .map_err(ApiError::from)
 }
 
+pub(super) async fn bot_for_session(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+) -> Result<Json<BotView>, ApiError> {
+    Ok(Json(state.app.bot_for_thread(session_id(&id)?).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateBotRequest {
+    id: SessionId,
+    config: BotSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotSettings {
+    name: String,
+    model: Option<String>,
+    allowed_projects: Vec<ProjectId>,
+    enabled: Option<bool>,
+}
+
+impl BotSettings {
+    fn into_configuration(self) -> Result<BotConfiguration, ApiError> {
+        Ok(BotConfiguration {
+            name: self.name,
+            model: self.model,
+            profile: BotProfile::builtin()?,
+            allowed_projects: self.allowed_projects,
+            enabled: self.enabled.unwrap_or(true),
+        })
+    }
+}
+
 pub(super) async fn create_bot(
     State(state): State<WebState>,
-    Json(create): Json<CreateBot>,
+    Json(create): Json<CreateBotRequest>,
 ) -> Result<Json<BotView>, ApiError> {
     state
         .app
-        .create_bot(create)
+        .create_bot(CreateBot {
+            id: create.id,
+            config: create.config.into_configuration()?,
+        })
         .await
         .map(Json)
         .map_err(ApiError::from)
@@ -58,7 +89,7 @@ pub(super) async fn create_bot(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdateBotRequest {
-    config: BotConfiguration,
+    config: BotSettings,
     expected_revision: u64,
 }
 
@@ -70,7 +101,11 @@ pub(super) async fn update_bot(
     let id = session_id(&id)?;
     state
         .app
-        .update_bot(id, request.config, request.expected_revision)
+        .update_bot(
+            id,
+            request.config.into_configuration()?,
+            request.expected_revision,
+        )
         .await
         .map(Json)
         .map_err(ApiError::from)
@@ -125,7 +160,7 @@ pub(super) async fn delete_bot(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResourcesQuery {
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
 }
 
 pub(super) async fn bot_resources(
@@ -140,61 +175,162 @@ pub(super) async fn bot_resources(
         .map_err(ApiError::from)
 }
 
-pub(super) async fn channels(
-    State(state): State<WebState>,
-) -> Result<Json<Vec<ChannelConfiguration>>, ApiError> {
-    state.app.channels().await.map(Json).map_err(ApiError::from)
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ChannelTransportView {
+    Feishu { app_id: String },
+    Qq { app_id: String },
+    Weixin { bot_id: String },
 }
 
-pub(super) async fn save_channel(
+impl ChannelTransportView {
+    fn from_transport(transport: ChannelTransport) -> Option<Self> {
+        Some(match transport {
+            ChannelTransport::Local => return None,
+            ChannelTransport::Feishu { app_id } => Self::Feishu { app_id },
+            ChannelTransport::Qq { app_id } => Self::Qq { app_id },
+            ChannelTransport::Weixin { bot_id } => Self::Weixin { bot_id },
+        })
+    }
+
+    fn into_transport(self) -> ChannelTransport {
+        match self {
+            Self::Feishu { app_id } => ChannelTransport::Feishu {
+                app_id: app_id.trim().to_owned(),
+            },
+            Self::Qq { app_id } => ChannelTransport::Qq {
+                app_id: app_id.trim().to_owned(),
+            },
+            Self::Weixin { bot_id } => ChannelTransport::Weixin {
+                bot_id: bot_id.trim().to_owned(),
+            },
+        }
+    }
+}
+
+fn credential_saved(transport: &ChannelTransport, versions: &BTreeMap<String, String>) -> bool {
+    transport
+        .account_id()
+        .is_some_and(|account| versions.contains_key(&account))
+}
+
+#[derive(Serialize)]
+pub(super) struct BotAccountView {
+    transport: ChannelTransportView,
+    credential_saved: bool,
+}
+
+impl BotAccountView {
+    fn new(account: BotAutoAccount, versions: &BTreeMap<String, String>) -> Option<Self> {
+        Some(Self {
+            credential_saved: credential_saved(&account.transport, versions),
+            transport: ChannelTransportView::from_transport(account.transport)?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct AccountsResponse {
+    accounts: Vec<BotAccountView>,
+}
+
+pub(super) async fn accounts(
     State(state): State<WebState>,
     Path(id): Path<String>,
-    Json(configuration): Json<ChannelConfiguration>,
-) -> Result<Json<ChannelConfiguration>, ApiError> {
-    if configuration.id != id {
-        return Err(ApiError::BadRequest(
-            "channel id does not match the request path".into(),
-        ));
-    }
+) -> Result<Json<AccountsResponse>, ApiError> {
+    let bot_id = session_id(&id)?;
+    state.app.bot(bot_id).await?;
+    let accounts = state.app.bot_auto_accounts().await?;
+    let versions = state.app.channel_credential_versions().await?;
+    Ok(Json(AccountsResponse {
+        accounts: accounts
+            .into_iter()
+            .filter(|account| account.bot_id == bot_id)
+            .filter_map(|account| BotAccountView::new(account, &versions))
+            .collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AccountWrite {
+    transport: ChannelTransportView,
+    credential: Option<SecretString>,
+}
+
+pub(super) async fn save_account(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+    body: Result<Json<AccountWrite>, JsonRejection>,
+) -> Result<Json<BotAccountView>, ApiError> {
+    // A JSON rejection must not echo the submitted credential.
+    let Json(body) = body.map_err(|_| ApiError::BadRequest("渠道账号配置格式无效".into()))?;
+    let account = BotAutoAccount {
+        bot_id: session_id(&id)?,
+        transport: body.transport.into_transport(),
+    };
+    let account = state
+        .app
+        .save_bot_auto_account(account, body.credential)
+        .await?;
+    state.inbound.notify_one();
+    let versions = state.app.channel_credential_versions().await?;
+    BotAccountView::new(account, &versions)
+        .map(Json)
+        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("non-native account saved")))
+}
+
+pub(super) async fn delete_account(
+    State(state): State<WebState>,
+    Path((id, account_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
     state
         .app
-        .save_channel(configuration.clone())
-        .await
-        .map_err(ApiError::from)?;
-    Ok(Json(configuration))
-}
-
-pub(super) async fn delete_channel(
-    State(state): State<WebState>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state.app.delete_channel(id).await.map_err(ApiError::from)?;
+        .delete_bot_auto_account(session_id(&id)?, account_id)
+        .await?;
+    state.inbound.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Local ingress is reachable only through the native same-origin boundary and
-/// only for an explicitly local channel. Feishu traffic never uses this route.
-pub(super) async fn channel_input(
-    State(state): State<WebState>,
-    Path(id): Path<String>,
-    Json(input): Json<ChannelInput>,
-) -> Result<Json<ChannelReceipt>, ApiError> {
-    let configuration = state
-        .app
-        .channel(id.clone())
-        .await
-        .map_err(ApiError::from)?;
-    if !matches!(configuration.transport, ChannelTransport::Local) {
-        return Err(ApiError::BadRequest(
-            "only local channels accept native input".into(),
-        ));
+#[derive(Serialize)]
+pub(super) struct ChannelView {
+    id: String,
+    name: String,
+    bot_id: SessionId,
+    transport: ChannelTransportView,
+    conversation: String,
+    enabled: bool,
+    credential_saved: bool,
+}
+
+impl ChannelView {
+    fn new(
+        configuration: ChannelConfiguration,
+        versions: &BTreeMap<String, String>,
+    ) -> Option<Self> {
+        Some(Self {
+            id: configuration.id,
+            name: configuration.name,
+            bot_id: configuration.bot_id,
+            credential_saved: credential_saved(&configuration.transport, versions),
+            transport: ChannelTransportView::from_transport(configuration.transport)?,
+            conversation: configuration.conversation,
+            enabled: configuration.enabled,
+        })
     }
-    let receipt = state
-        .app
-        .receive_channel(id, input)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(Json(receipt))
+}
+
+pub(super) async fn channels(
+    State(state): State<WebState>,
+) -> Result<Json<Vec<ChannelView>>, ApiError> {
+    let configurations = state.app.channels().await?;
+    let versions = state.app.channel_credential_versions().await?;
+    Ok(Json(
+        configurations
+            .into_iter()
+            .filter_map(|configuration| ChannelView::new(configuration, &versions))
+            .collect(),
+    ))
 }
 
 pub(super) async fn bot_deliveries(
@@ -235,7 +371,7 @@ pub(super) async fn retry_delivery(
     Ok(Json(delivery))
 }
 
-fn session_id(value: &str) -> Result<SessionId, ApiError> {
+pub(super) fn session_id(value: &str) -> Result<SessionId, ApiError> {
     value
         .parse()
         .map_err(|_| ApiError::BadRequest("invalid bot id".into()))

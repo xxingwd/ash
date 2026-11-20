@@ -23,7 +23,7 @@ impl ModelClient for Mock {
                 arguments: "{}".into(),
             }
         } else {
-            assert!(request.context.current().unwrap().1.iter().any(|item| matches!(item.as_ref(), ash_core::Item::ToolCall(call) if call.result.is_ok())));
+            assert!(request.context.current().unwrap().1.iter().any(|item| matches!(item.as_ref(), ash_core::ModelItem::ToolCall(call) if call.result.is_ok())));
             ModelEvent::Text("Hello from the SDK".into())
         };
         Ok(Box::pin(futures::stream::iter([
@@ -94,6 +94,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .any(|part| matches!(&part.body, PartBody::Text { text } if text == "Hello from the SDK")));
     assert_eq!(result.outcome.usage.input_tokens, 20);
     assert_eq!(result.outcome.usage.output_tokens, 4);
+    // Local adapter/capacity counts are not provider delivery or billing evidence.
+    assert_eq!(result.stats.attempts, 2);
+    assert_eq!(result.stats.capacity_requests, 2);
+    assert_eq!(result.stats.preparations, 2);
+    assert_eq!(result.stats.preparation_failures, 0);
+    assert_eq!(result.stats.capacity_timeouts, 0);
 
     let (mut failed, _) = memory::run(
         Arc::new(Broken),

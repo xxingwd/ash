@@ -1,13 +1,42 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
-import { rpcCall, setTheme, waitForApp, selectField, makeSession, mockRpc } from './test-helpers.js';
+import {
+  rpcCall,
+  waitForApp,
+  makeSession,
+  botRestView,
+  mockRpc,
+  waitForRecoveryValue,
+} from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const api = process.env.ASH_WEB_API_URL || base;
 const directory = process.env.ASH_WEB_TEST_PROJECT;
+const emptySnapshotFacts = {
+  turns: [],
+  items: [],
+  history: null,
+  queue_range_id: null,
+  queue_next: null,
+  communications: { entries: [], before: null },
+};
+const branch = (sessionId, cursor = null) => ({
+  id: `${sessionId}-branch`,
+  session_id: sessionId,
+  fork: null,
+  head: cursor ? { kind: 'fixed', cursor } : null,
+});
+
+const botDetails = (page) => page.getByRole('region', { name: 'Bot 详情', exact: true });
+async function openBotInfo(page) {
+  await page.getByRole('tab', { name: '信息', exact: true }).click();
+  await botDetails(page).waitFor();
+}
+
 if (process.argv.includes('--mock')) {
   await mockRegression();
+  await mockDeepLink();
   process.exit(0);
 }
 assert.ok(directory?.startsWith('/tmp/'), 'Set ASH_WEB_TEST_PROJECT to an isolated browser fixture');
@@ -20,9 +49,9 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 let botId = null;
+let botWorkspaceId = null;
+let botWorkspaceDirectory = null;
 let otherBotId = null;
-let channelId = null;
-let stalePage = null;
 
 async function request(path, options) {
   const response = await page.request.fetch(`${api}${path}`, options);
@@ -44,12 +73,6 @@ try {
     (await rpcCall(api, 'project/create', { directory }));
   const before = await json('/api/bots');
   assert.equal(before.bots.length, 0, 'The Bots browser fixture must start without Bots');
-  assert.equal(
-    (await json('/api/channels')).length,
-    0,
-    'The Bots browser fixture must start without channels',
-  );
-
   await page.goto(`${base}/bots`);
   await waitForApp(page);
   await page.getByRole('button', { name: '新建 Bot', exact: true }).click();
@@ -87,43 +110,61 @@ try {
   await retryCreation.click();
   await botDialog.waitFor({ state: 'hidden' });
   assert.equal(creations.length, 2);
-  assert.deepEqual(creations[1], creations[0], 'Creation retry keeps ID, project, and complete payload');
+  assert.deepEqual(creations[1], creations[0], 'Creation retry keeps ID and complete payload');
   await page.unroute('**/api/bots');
   await page.locator('[data-bot]').filter({ hasText: 'Browser Bot' }).waitFor();
 
   let bots = (await json('/api/bots')).bots;
   assert.equal(bots.length, 1);
   botId = bots[0].session.id;
-  assert.equal(bots[0].session.title, 'Browser Bot');
-  assert.equal(bots[0].enabled, true);
-  assert.equal(bots[0].session.config.profile.name, 'bot');
-  assert.ok(Array.isArray(bots[0].session.config.profile.tools));
-  assert.equal(bots[0].session.config.profile.strict_tools, true, 'Unknown Profile markers round-trip');
+  await page.waitForURL(`**/sessions/${botId}`);
+  await openBotInfo(page);
+  botWorkspaceId = bots[0].workspace.id;
+  botWorkspaceDirectory = bots[0].workspace.directory;
+  assert.notEqual(botWorkspaceId, project.id, 'The Bot owns a hidden workspace, not the business project');
+  assert.equal(bots[0].configuration.name, 'Browser Bot');
+  assert.equal(bots[0].configuration.enabled, true);
+  assert.equal(bots[0].configuration.model, null);
+  assert.equal(Object.hasOwn(creations[0].config, 'profile'), false);
+  assert.equal(typeof bots[0].configuration.profile.description, 'string');
+  assert.deepEqual(bots[0].configuration.allowed_projects, []);
+  assert.ok(bots[0].workspace.id);
+  assert.ok(bots[0].session.workspace_id);
 
   await page.getByRole('button', { name: '暂停 Bot', exact: true }).click();
   await page.getByRole('button', { name: '恢复 Bot', exact: true }).waitFor();
   bots = (await json('/api/bots')).bots;
-  assert.equal(bots[0].enabled, false);
+  assert.equal(bots[0].configuration.enabled, false);
   await page.getByRole('button', { name: '恢复 Bot', exact: true }).click();
   await page.getByRole('button', { name: '暂停 Bot', exact: true }).waitFor();
-  assert.equal((await json('/api/bots')).bots[0].enabled, true);
+  assert.equal((await json('/api/bots')).bots[0].configuration.enabled, true);
 
   await page.getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
   await botDialog.waitFor();
-  const toolOptions = page.locator('[aria-label="工具白名单选项"]');
-  const firstTool = toolOptions.getByRole('checkbox').first();
-  await firstTool.waitFor();
-  const optionsBox = await toolOptions.boundingBox();
-  const firstToolBox = await firstTool.boundingBox();
-  assert.ok(
-    firstToolBox.x - optionsBox.x < 2,
-    'Profile grid content starts in the first cell, not below the scroll overlay',
-  );
+  await botDialog.getByRole('region', { name: '额外项目', exact: true }).waitFor();
+  assert.equal(await botDialog.getByRole('region', { name: 'Bot Profile' }).count(), 0);
   await page.getByRole('textbox', { name: 'Bot 名称', exact: true }).fill('Browser Bot Renamed');
   await page.getByRole('button', { name: '保存 Bot', exact: true }).click();
   await botDialog.waitFor({ state: 'hidden' });
   await page.locator('[data-bot]').filter({ hasText: 'Browser Bot Renamed' }).waitFor();
-  assert.equal((await json('/api/bots')).bots[0].session.title, 'Browser Bot Renamed');
+  assert.equal((await json('/api/bots')).bots[0].configuration.name, 'Browser Bot Renamed');
+
+  await page.getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
+  await botDialog.waitFor();
+  await botDialog
+    .getByRole('region', { name: '额外项目', exact: true })
+    .getByRole('checkbox', { name: project.name ?? project.directory, exact: true })
+    .locator('..')
+    .locator('label')
+    .click();
+  await page.getByRole('button', { name: '保存 Bot', exact: true }).click();
+  await botDialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(
+    (await json('/api/bots')).bots[0].configuration.allowed_projects,
+    [project.id],
+    'Extra business projects persist without replacing the Bot workspace',
+  );
+  assert.notEqual((await json('/api/bots')).bots[0].workspace.id, project.id);
 
   // A pushed update must not lend its revision to an already-open configuration draft.
   await page.getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
@@ -133,16 +174,14 @@ try {
   const row = await page.locator(`[data-bot="${botId}"]`).elementHandle();
   const snapshot = (await json('/api/bots')).bots[0];
   const remoteConfig = {
+    ...snapshot.configuration,
     name: 'Remote Bot Name',
-    profile: { ...snapshot.session.config.profile, instructions: 'Remote instructions must survive' },
-    model: snapshot.session.config.model,
     enabled: false,
   };
   await json(`/api/bots/${botId}`, {
     method: 'PUT',
     data: { expected_revision: snapshot.session.revision, config: remoteConfig },
   });
-  await page.locator('[data-bot-name]').getByText('Remote Bot Name', { exact: true }).waitFor();
   assert.equal(
     await draftInput.evaluate((node) => node.isConnected && document.activeElement === node),
     true,
@@ -159,9 +198,6 @@ try {
     await page.getByRole('textbox', { name: 'Bot 名称', exact: true }).inputValue(),
     'Browser Bot Renamed',
   );
-  await page
-    .getByRole('button', { name: '恢复 Bot', exact: true, includeHidden: true })
-    .waitFor({ state: 'attached' });
   const conflictResponse = page.waitForResponse(
     (response) => response.url().endsWith(`/api/bots/${botId}`) && response.request().method() === 'PUT',
   );
@@ -169,10 +205,7 @@ try {
   const conflict = await conflictResponse;
   assert.equal(conflict.status(), 409);
   assert.equal(conflict.request().postDataJSON().expected_revision, snapshot.session.revision);
-  assert.equal(
-    (await json('/api/bots')).bots[0].session.config.profile.instructions,
-    remoteConfig.profile.instructions,
-  );
+  assert.equal((await json('/api/bots')).bots[0].configuration.name, remoteConfig.name);
   await botDialog.getByRole('button', { name: '取消', exact: true }).click();
   await botDialog.waitFor({ state: 'hidden' });
   await page.getByRole('button', { name: '刷新 Bot 与频道', exact: true }).click();
@@ -183,256 +216,16 @@ try {
   await page.getByRole('button', { name: '恢复 Bot', exact: true }).click();
   await page.getByRole('button', { name: '暂停 Bot', exact: true }).waitFor();
 
-  await page.getByRole('button', { name: /添加频道/ }).click();
-  const channelDialog = page.locator('#channel-dialog');
-  await channelDialog.waitFor();
-  await page.getByRole('button', { name: '保存频道', exact: true }).click();
-  await channelDialog.getByText('频道名称不能为空。', { exact: true }).waitFor();
-  await channelDialog.getByRole('button', { name: '取消', exact: true }).click();
-  await channelDialog.waitFor({ state: 'hidden' });
-
-  // A second client can open a creation draft before this Bot receives its only binding.
-  stalePage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  stalePage.on('pageerror', (error) => errors.push(error.message));
-  await stalePage.goto(`${base}/bots`);
-  await waitForApp(stalePage);
-  await stalePage.getByRole('button', { name: /添加频道/ }).click();
-  const staleDialog = stalePage.locator('#channel-dialog');
-  await staleDialog.waitFor();
-  const staleName = stalePage.getByRole('textbox', { name: '频道名称', exact: true });
-  await staleName.fill('Concurrent draft');
-  await stalePage.getByRole('textbox', { name: '会话标识', exact: true }).fill('concurrent-room');
-  await stalePage.getByRole('textbox', { name: '允许的发送者', exact: true }).fill('carol');
-
-  await page.getByRole('button', { name: /添加频道/ }).click();
-  await channelDialog.waitFor();
-  assert.equal(await channelDialog.locator('button[aria-label="传输"]').innerText(), '本地');
-  await page.getByRole('textbox', { name: '频道名称', exact: true }).fill('Local browser channel');
-  await page.getByRole('textbox', { name: '会话标识', exact: true }).fill('room-browser');
-  await page.getByRole('textbox', { name: '允许的发送者', exact: true }).fill('alice\nbob');
-  await page.getByRole('button', { name: '保存频道', exact: true }).click();
-  await channelDialog.waitFor({ state: 'hidden' });
-  const channels = await json('/api/channels');
-  assert.equal(channels.length, 1);
-  channelId = channels[0].id;
-  assert.deepEqual(channels[0].transport, { kind: 'local' });
-  assert.equal(channels[0].conversation, 'room-browser');
-  assert.deepEqual(channels[0].allowed_senders, ['alice', 'bob']);
-  assert.equal(channels[0].bot_id, botId);
-  assert.equal(await page.getByRole('button', { name: /添加频道/ }).count(), 0);
-
-  const secondBinding = { ...channels[0], id: randomUUID(), name: 'Rejected second binding' };
-  const secondResponse = await request(`/api/channels/${secondBinding.id}`, {
-    method: 'PUT',
-    data: secondBinding,
-  });
-  assert.equal(secondResponse.status(), 409, 'A Bot cannot receive a second channel binding');
-  assert.deepEqual(await json('/api/channels'), channels, 'Conflict retains the existing binding');
-
-  await page.getByRole('button', { name: '编辑频道 Local browser channel', exact: true }).click();
-  await channelDialog.waitFor();
-  await channelDialog
-    .getByRole('checkbox', { name: '启用频道', exact: true })
-    .locator('..')
-    .locator('label')
-    .click();
-  assert.equal(
-    await channelDialog.getByRole('checkbox', { name: '启用频道', exact: true }).isChecked(),
-    false,
-  );
-  await page.getByRole('button', { name: '保存频道', exact: true }).click();
-  await channelDialog.waitFor({ state: 'hidden' });
-  const disabledChannels = await json('/api/channels');
-  assert.equal(disabledChannels[0].enabled, false);
-  assert.equal(await page.getByRole('button', { name: /添加频道/ }).count(), 0);
-  const disabledConflict = await request(`/api/channels/${secondBinding.id}`, {
-    method: 'PUT',
-    data: secondBinding,
-  });
-  assert.equal(disabledConflict.status(), 409, 'A disabled channel still occupies the binding');
-  assert.deepEqual(await json('/api/channels'), disabledChannels);
-
-  const staleInput = await staleName.elementHandle();
-  await staleName.focus();
-  const staleResponse = stalePage.waitForResponse(
-    (response) => response.url().includes('/api/channels/') && response.request().method() === 'PUT',
-  );
-  await stalePage.getByRole('button', { name: '保存频道', exact: true }).click();
-  assert.equal((await staleResponse).status(), 409);
-  await staleDialog.getByRole('alert').waitFor();
-  assert.equal(await staleDialog.isVisible(), true, 'Conflict keeps the old creation form open');
-  assert.equal(await staleName.inputValue(), 'Concurrent draft');
-  assert.equal(
-    await stalePage.getByRole('textbox', { name: '会话标识', exact: true }).inputValue(),
-    'concurrent-room',
-  );
-  assert.equal(
-    await stalePage.getByRole('textbox', { name: '允许的发送者', exact: true }).inputValue(),
-    'carol',
-  );
-  assert.equal(await staleInput.evaluate((node) => node.isConnected), true);
-  assert.deepEqual(await json('/api/channels'), disabledChannels);
-  await stalePage.close();
-  stalePage = null;
-
-  await page.getByRole('button', { name: '编辑频道 Local browser channel', exact: true }).click();
-  await channelDialog.waitFor();
-  await channelDialog
-    .getByRole('checkbox', { name: '启用频道', exact: true })
-    .locator('..')
-    .locator('label')
-    .click();
-  assert.equal(
-    await channelDialog.getByRole('checkbox', { name: '启用频道', exact: true }).isChecked(),
-    true,
-  );
-  await page.getByRole('button', { name: '保存频道', exact: true }).click();
-  await channelDialog.waitFor({ state: 'hidden' });
-
-  for (const theme of ['light', 'dark']) {
-    await setTheme(page, theme);
-    for (const viewport of [
-      { width: 1440, height: 960 },
-      { width: 375, height: 812 },
-    ]) {
-      await page.setViewportSize(viewport);
-      const channelSection = page.locator('section[aria-label="频道"]');
-      const heading = await channelSection.getByRole('heading', { name: '频道', exact: true }).boundingBox();
-      const section = await channelSection.boundingBox();
-      assert.ok(Math.abs(heading.x - section.x) < 1, 'Channel heading stays left-aligned without Add');
-      await page.getByRole('button', { name: '编辑频道 Local browser channel', exact: true }).click();
-      await channelDialog.waitFor();
-      assert.equal(await channelDialog.locator('button[aria-label="Bot"]').isDisabled(), true);
-      assert.equal(await channelDialog.locator('button[aria-label="传输"]').isDisabled(), true);
-      assert.equal(
-        await page.getByRole('textbox', { name: '会话标识', exact: true }).getAttribute('readonly'),
-        '',
-      );
-      assert.equal(await page.getByRole('textbox', { name: '频道名称', exact: true }).isEditable(), true);
-      const rect = await channelDialog.boundingBox();
-      assert.ok(rect.x >= 0 && rect.x + rect.width <= viewport.width, 'Channel dialog fits its viewport');
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-      await channelDialog.getByRole('button', { name: '取消', exact: true }).click();
-      await channelDialog.waitFor({ state: 'hidden' });
-    }
-    await page.setViewportSize({ width: 1440, height: 960 });
-  }
-  await setTheme(page, 'system');
-
-  // Keep delivery state and retry requests scoped to the selected Bot, including failures.
   otherBotId = randomUUID();
   await json('/api/bots', {
     method: 'POST',
     data: {
       id: otherBotId,
-      project_id: project.id,
       config: { ...remoteConfig, name: 'Other Bot', enabled: true },
     },
   });
-  await page.locator(`[data-bot="${otherBotId}"]`).waitFor();
-  const unknownDelivery = {
-    id: randomUUID(),
-    channel_id: channelId,
-    input_id: randomUUID(),
-    external_id: 'unknown-a',
-    conversation: 'room-browser',
-    text: 'Only Bot A delivery',
-    state: 'unknown',
-    attempts: 1,
-    receipt: null,
-    error: 'Unknown A delivery result',
-  };
-  let releaseRetry;
-  let retryStarted;
-  let retrySettled;
-  const retryFinished = new Promise((resolve) => {
-    retrySettled = resolve;
-  });
-  const retryReady = new Promise((resolve) => {
-    retryStarted = resolve;
-  });
-  await page.route('**/api/bots/*/deliveries*', (route) => {
-    const url = new URL(route.request().url());
-    const isA = url.pathname.includes(`/bots/${botId}/`);
-    const older = { ...unknownDelivery, id: 'older-delivery', text: 'Older unresolved delivery' };
-    const result =
-      url.searchParams.get('state') === 'sent'
-        ? { items: [], next: null }
-        : url.searchParams.has('before')
-          ? { items: [older], next: null }
-          : { items: [unknownDelivery], next: '1' };
-    return route.fulfill({
-      status: isA ? 200 : 500,
-      json: isA ? result : { error: 'Bot B deliveries unavailable' },
-    });
-  });
-  await page.route(`**/api/deliveries/${unknownDelivery.id}/retry`, async (route) => {
-    assert.deepEqual(route.request().postDataJSON(), { allow_unknown: true });
-    retryStarted();
-    await new Promise((resolve) => {
-      releaseRetry = resolve;
-    });
-    await route.fulfill({ status: 500, json: { error: 'Obsolete A retry error' } }).catch(() => {});
-    retrySettled();
-  });
   await page.getByRole('button', { name: '刷新 Bot 与频道', exact: true }).click();
-  await page.getByRole('button', { name: '刷新投递记录', exact: true }).click();
-  await page.getByText('Only Bot A delivery', { exact: true }).waitFor();
-  const deliveryNode = await page.locator(`[data-delivery="${unknownDelivery.id}"]`).elementHandle();
-  await page.getByRole('button', { name: '加载更早投递', exact: true }).click();
-  await page.getByText('Older unresolved delivery', { exact: true }).waitFor();
-  assert.ok(
-    await deliveryNode.evaluate((node) => node.isConnected),
-    'Appending history preserves existing delivery nodes',
-  );
-  assert.equal(await page.getByRole('button', { name: '加载更早投递', exact: true }).count(), 0);
-  await selectField(page, '投递状态', 'sent');
-  await page.getByText('还没有投递记录。', { exact: true }).waitFor();
-  assert.equal(await page.locator('[data-delivery]').count(), 0);
-  await selectField(page, '投递状态', 'unknown');
-  await page.getByText('Only Bot A delivery', { exact: true }).waitFor();
-
-  await page.locator(`[data-bot="${otherBotId}"]`).click();
-  await page.getByText('Bot B deliveries unavailable', { exact: true }).waitFor();
-  assert.equal(
-    await page.locator('[data-delivery]').count(),
-    0,
-    'Failed Bot B load never exposes Bot A deliveries',
-  );
-  assert.equal(await page.getByRole('button', { name: '重试投递', exact: true }).count(), 0);
-  await page.getByRole('button', { name: /添加频道/ }).click();
-  await channelDialog.waitFor();
-  await channelDialog.locator('button[aria-label="Bot"]').click();
-  await page.getByRole('option', { name: 'Other Bot', exact: true }).waitFor();
-  assert.equal(await page.getByRole('option').count(), 1, 'Only unbound Bots can be selected');
-  await page.keyboard.press('Escape');
-  await channelDialog.getByRole('button', { name: '取消', exact: true }).click();
-  await channelDialog.waitFor({ state: 'hidden' });
-  await page.locator(`[data-bot="${botId}"]`).click();
-  await page.getByText('Only Bot A delivery', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '重试投递', exact: true }).click();
-  await page.getByRole('alertdialog').waitFor();
-  // Programmatic target changes also occur through background updates; the modal cannot outlive its Bot.
-  await page.locator(`[data-bot="${otherBotId}"]`).evaluate((node) => node.click());
-  await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
-  await page.getByText('Bot B deliveries unavailable', { exact: true }).waitFor();
-  await page.locator(`[data-bot="${botId}"]`).click();
-  await page.getByText('Only Bot A delivery', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '重试投递', exact: true }).click();
-  await page.getByRole('button', { name: '重试', exact: true }).click();
-  await retryReady;
-  await page.locator(`[data-bot="${otherBotId}"]`).evaluate((node) => node.click());
-  await page.getByText('Bot B deliveries unavailable', { exact: true }).waitFor();
-  releaseRetry();
-  await retryFinished;
-  await page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-  );
-  await page.unroute('**/api/bots/*/deliveries*');
-  await page.unroute(`**/api/deliveries/${unknownDelivery.id}/retry`);
-  assert.equal(await page.getByText('Obsolete A retry error', { exact: true }).count(), 0);
-  await page.locator(`[data-bot="${botId}"]`).click();
-
+  await page.locator(`[data-bot="${otherBotId}"]`).waitFor();
   // A remote deletion closes its editor and cannot be undone by an older in-flight list read.
   await page.locator(`[data-bot="${otherBotId}"]`).click();
   await page.getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
@@ -462,7 +255,9 @@ try {
   await botDialog.waitFor({ state: 'detached' });
   await page.locator(`[data-bot="${otherBotId}"]`).waitFor({ state: 'detached' });
   assert.equal(await deletedRow.evaluate((node) => node.isConnected), false);
-  await page.getByText('选择左侧的 Bot 查看配置、频道与投递状态。', { exact: true }).waitFor();
+  await page.waitForURL('**/bots');
+  await botDetails(page).waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('[data-bot][aria-current="true"]').count(), 0);
   const oldListApplied = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/bots');
   releaseOldList();
   await oldListApplied;
@@ -476,37 +271,37 @@ try {
   otherBotId = null;
   await page.locator(`[data-bot="${botId}"]`).click();
 
-  const receipt = await request(`/api/channels/${channelId}/input`, {
-    method: 'POST',
-    data: {
-      external_id: 'browser-external-1',
-      conversation: 'room-browser',
-      sender: 'alice',
-      input: { content: [{ Text: 'Browser channel request' }] },
-    },
-  });
-  assert.equal(receipt.status(), 200);
-  await page.getByRole('button', { name: /打开 Browser Bot Renamed 的会话/ }).click();
-  const channelLead = page.locator('.user-step .input-channel').filter({ hasText: 'alice' });
-  await channelLead.waitFor({ timeout: 15000 });
-  assert.match(
-    await channelLead.locator('..').innerText(),
-    /Browser channel request/,
-    'Channel input renders as an external user message with its sender',
+  await page.locator('#message-input').fill('Bot draft survives reload');
+  await waitForRecoveryValue(
+    page,
+    `ash.input.${botWorkspaceId}/${botId}`,
+    (value) => value?.text === 'Bot draft survives reload',
   );
-  assert.equal(await page.locator('.agent-message').count(), 0, 'Channel input is not an Agent message');
+  assert.match(new URL(page.url()).pathname, new RegExp(`/sessions/${botId}$`));
+  await page.reload();
+  await waitForApp(page);
   await page.getByText('Browser Bot Renamed', { exact: true }).first().waitFor();
-  await page.locator('.message-actions').waitFor();
-  assert.equal(
-    await page.getByRole('button', { name: '重新生成', exact: true }).count(),
-    0,
-    'Channel replies cannot use the human-input regeneration action',
+  await page.waitForFunction(
+    () => document.querySelector('#message-input')?.value === 'Bot draft survives reload',
   );
+  assert.equal(
+    await page.locator(`[data-project="${botWorkspaceDirectory}"]`).count(),
+    0,
+    'The Bot workspace stays out of business project navigation',
+  );
+  assert.equal(new URL(page.url()).pathname, `/sessions/${botId}`);
+
+  const conversation = page.locator('[data-pane="primary"]');
+  await conversation.getByRole('button', { name: '发送消息', exact: true }).click();
+  const sent = conversation.locator('.user-step').getByText('Bot draft survives reload', { exact: true });
+  await sent.waitFor({ timeout: 8000 });
+  await conversation.getByText('Fixture reply: Bot draft survives reload 😀', { exact: true }).waitFor();
+  assert.equal(await sent.count(), 1, 'Web input reaches the existing hidden-workspace Bot exactly once');
+  assert.equal(await page.locator('#message-input').inputValue(), '');
 
   assert.deepEqual(errors, [], `Browser errors: ${errors.join('\n')}`);
   console.log('bots browser smoke passed');
 } finally {
-  await stalePage?.close();
   if (botId) await stopBot(botId).catch(() => {});
   if (otherBotId) {
     const other = (await json('/api/bots').catch(() => ({ bots: [] }))).bots.find(
@@ -517,7 +312,6 @@ try {
         method: 'DELETE',
       }).catch(() => {});
   }
-  if (channelId) await request(`/api/channels/${channelId}`, { method: 'DELETE' }).catch(() => {});
   if (botId) {
     const current = (await json('/api/bots').catch(() => ({ bots: [] }))).bots.find(
       (bot) => bot.session.id === botId,
@@ -530,7 +324,113 @@ try {
   await browser.close();
 }
 
-// Transport-only fixture: real Solid components consume current v12 observation snapshots/events.
+// Deep links cannot rely on the business project registry for hidden Bot workspaces.
+async function mockDeepLink() {
+  const fixtureBrowser = await chromium.launch({
+    executablePath: process.env.ASH_WEB_BROWSER_PATH,
+    args: ['--no-sandbox'],
+  });
+  const page = await fixtureBrowser.newPage({ viewport: { width: 1440, height: 960 } });
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const business = {
+    id: 'business',
+    name: 'Business',
+    directory: '/fixture/business',
+    archived: false,
+  };
+  const workspace = {
+    id: 'hidden-workspace',
+    name: 'Bot owner',
+    directory: '/fixture/bots/hidden-workspace',
+    archived: false,
+  };
+  const root = makeSession('bot-root', workspace.id, {
+    title: 'Deep link Bot',
+    bot_enabled: false,
+    workspace_id: workspace.id,
+  });
+  const child = makeSession('bot-child', workspace.id, {
+    title: 'Cross workspace child',
+    parent_id: root.id,
+    root_id: root.id,
+    bot_enabled: null,
+    workspace_id: 'cross-workspace',
+  });
+  const bot = {
+    session: { ...root, revision: 0 },
+    configuration: {
+      name: 'Deep link Bot',
+      model: null,
+      profile: { description: '', instructions: '', tools: [], skills: [], mcp_servers: [] },
+      allowed_projects: [business.id],
+      enabled: false,
+    },
+    workspace,
+  };
+  let serial = 0;
+  const deepCalls = [];
+  await mockRpc(page, (call) => {
+    deepCalls.push(call.method);
+    switch (call.method) {
+      case 'initialize':
+        return { protocol_version: 15, instance_id: 'bot-deep-link' };
+      case 'model/list':
+        return { current: 'fixture/coding', choices: [] };
+      case 'session/read':
+        return {
+          scope: { kind: 'session', session_id: child.id },
+          projects: [],
+          sessions: [child],
+          ...emptySnapshotFacts,
+          branches: [branch(child.id)],
+        };
+      case 'subscription/unsubscribe':
+        return null;
+      case 'subscription/subscribe': {
+        const scope = call.params.scope;
+        return {
+          subscription_id: String(++serial),
+          snapshot: {
+            scope,
+            projects: scope.kind === 'projects' ? [business] : [],
+            sessions: scope.kind === 'session' ? [child] : [],
+            ...emptySnapshotFacts,
+            branches: scope.kind === 'session' ? [branch(child.id)] : [],
+          },
+        };
+      }
+      default:
+        throw new Error(`Unexpected deep link RPC: ${call.method}`);
+    }
+  });
+  let botFetched = false;
+  await page.route('**/api/bots/bot-root', (route) => {
+    botFetched = true;
+    return route.fulfill({ json: botRestView(bot) });
+  });
+  try {
+    await page.goto(`${base}/sessions/${child.id}`);
+    await waitForApp(page);
+    await page.getByRole('heading', { name: 'Cross workspace child', exact: true }).waitFor();
+    assert.equal(new URL(page.url()).pathname, `/sessions/${child.id}`);
+    assert.equal(
+      await page.locator(`[data-project="${workspace.directory}"]`).count(),
+      0,
+      'Hidden Bot workspace is absent from business project navigation',
+    );
+    assert.ok(deepCalls.includes('session/read'), 'The deep link reads its session before opening');
+    assert.equal(botFetched, true, 'The owner Bot supplies the hidden workspace metadata');
+    await page.locator('#message-input').fill('Deep link draft');
+    await page.waitForFunction(() => document.querySelector('#message-input')?.value === 'Deep link draft');
+    assert.deepEqual(errors, []);
+    console.log('Bot deep link: hidden workspace resolves without entering business project navigation');
+  } finally {
+    await fixtureBrowser.close();
+  }
+}
+
+// Transport-only fixture: real Solid components consume current v15 observation snapshots/events.
 async function mockRegression() {
   const fixtureBrowser = await chromium.launch({
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -545,25 +445,78 @@ async function mockRegression() {
     directory: `/fixture/${id}`,
     archived: false,
   }));
-  const profile = { name: 'bot', description: 'Fixture', instructions: 'Keep drafts', tools: null };
-  const wire = (id, title = id) => ({
+  const workspace = (id) => ({
+    id,
+    name: `Workspace ${id}`,
+    directory: `/fixture/${id}`,
+    archived: false,
+  });
+  const wire = (id, title = id, config) => ({
     session: {
-      ...makeSession(id, 'a', { title, bot_enabled: true }),
+      ...makeSession(id, 'a', { title, bot_enabled: true, workspace_id: 'a' }),
       revision: 1,
-      config: { profile, model: 'fixture/initial' },
     },
-    enabled: true,
-    model_override: 'fixture/initial',
+    configuration: config ?? {
+      name: title,
+      model: 'fixture/initial',
+      profile: { description: '', instructions: '', tools: [], skills: [], mcp_servers: [] },
+      allowed_projects: ['b'],
+      enabled: true,
+    },
+    workspace: workspace('a'),
   });
   const initial = [wire('bot-a'), wire('bot-b')];
+  let restBots = [...initial];
   const configs = new Map(initial.map((bot) => [bot.session.id, bot]));
-  let sessions = initial.map((bot) => ({
-    ...bot.session,
-    revision: '1',
-    model: 'fixture/initial',
-    profile: 'bot',
-  }));
+  let sessions = initial.map((bot) => ({ ...bot.session, revision: '1' }));
   const scopes = new Map();
+  const botATurn = {
+    id: 'bot-a-turn',
+    branch_id: 'bot-a-branch',
+    session_id: 'bot-a',
+    created_at: sessions[0].created_at,
+    state: {
+      kind: 'finished',
+      execution: 'conversation',
+      parent: null,
+      result: { kind: 'yielded' },
+      started_at: sessions[0].created_at,
+      finished_at: sessions[0].created_at,
+      usage: sessions[0].usage,
+      consumed_through: null,
+    },
+    has_output: true,
+  };
+  const botAEnd = { kind: 'end_of_turn', turn_id: botATurn.id };
+  const botAHistory = {
+    turns: [botATurn],
+    items: [
+      {
+        id: 'bot-a-text',
+        turn_id: botATurn.id,
+        position: 1,
+        durability: 'confirmed',
+        body: {
+          kind: 'message',
+          source: { kind: 'assistant' },
+          submission: null,
+          reply_to: null,
+          has_detail: false,
+          content: [{ kind: 'text', text: 'Bot A history', truncated: false }],
+        },
+      },
+    ],
+    history: {
+      range_id: 'bot-a-history',
+      branch_id: botATurn.branch_id,
+      turn_ids: [botATurn.id],
+      visible_ends: [botAEnd],
+      visible_cursor: botAEnd,
+      messages_complete: true,
+      before: null,
+      after: null,
+    },
+  };
   let serial = 0;
   let modelCalls = 0;
   let holdModels = false;
@@ -573,10 +526,32 @@ async function mockRegression() {
     current: id,
     choices: [{ id, name: id, provider: 'fixture', current: true, recent: true }],
   });
+  const snapshot = (scope) => {
+    const sessionId = scope.kind === 'session' ? scope.session_id : null;
+    const current =
+      sessions.find((session) => session.id === sessionId) ??
+      (localCreation?.session.id === sessionId ? { ...localCreation.session, revision: '1' } : undefined);
+    const readBotA = sessionId === 'bot-a';
+    return {
+      scope,
+      projects: scope.kind === 'projects' ? projects : [],
+      sessions:
+        scope.kind === 'project'
+          ? sessions.filter((session) => session.project_id === scope.project_id)
+          : current
+            ? [current]
+            : [],
+      ...emptySnapshotFacts,
+      ...(readBotA ? botAHistory : {}),
+      branches: sessionId ? [branch(sessionId, readBotA ? botAEnd : null)] : [],
+    };
+  };
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 12, instance_id: 'bot-lifecycle-fixture' };
+        return { protocol_version: 15, instance_id: 'bot-lifecycle-fixture' };
+      case 'session/read':
+        return snapshot({ kind: 'session', session_id: call.params.session_id });
       case 'terminal/list':
         return [];
       case 'model/list':
@@ -593,19 +568,7 @@ async function mockRegression() {
         const id = String(++serial);
         const scope = call.params.scope;
         scopes.set(id, scope);
-        return {
-          subscription_id: id,
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? projects : [],
-            sessions:
-              scope.kind === 'project'
-                ? sessions.filter((session) => session.project_id === scope.project_id)
-                : [],
-            messages: [],
-            branches: [],
-          },
-        };
+        return { subscription_id: id, snapshot: snapshot(scope) };
       }
       default:
         throw new Error(`Unexpected Bot fixture RPC: ${call.method}`);
@@ -625,6 +588,7 @@ async function mockRegression() {
   };
   const remove = (id) => {
     sessions = sessions.filter((session) => session.id !== id);
+    restBots = restBots.filter((bot) => bot.session.id !== id);
     emit({ kind: 'session_deleted', session_id: id });
   };
   let listCalls = 0;
@@ -634,25 +598,29 @@ async function mockRegression() {
     listStarted = resolve;
   });
   let holdList = false;
-  let releaseResource;
-  let resourceStarted;
-  const resourceReady = new Promise((resolve) => {
-    resourceStarted = resolve;
-  });
-  let holdResource = false;
   const narrowReads = [];
+  const builtinProfile = {
+    description: 'Bundled description',
+    instructions: 'Bundled instructions',
+    tools: ['read'],
+    skills: [],
+    mcp_servers: [],
+  };
   let localCreation;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/bots' && route.request().method() === 'POST') {
       const data = route.request().postDataJSON();
-      localCreation = wire(data.id, data.config.name);
-      localCreation.session.project_id = data.project_id;
+      assert.deepEqual(Object.keys(data.config).sort(), ['allowed_projects', 'enabled', 'model', 'name']);
+      localCreation = wire(data.id, data.config.name, { ...data.config, profile: builtinProfile });
       configs.set(data.id, localCreation);
-      return route.fulfill({ json: localCreation });
+      restBots = [localCreation, ...restBots.filter((bot) => bot.session.id !== data.id)];
+      return route.fulfill({ json: botRestView(localCreation) });
     }
     if (route.request().method() === 'DELETE') {
-      configs.delete(url.pathname.split('/').at(-1));
+      const id = url.pathname.split('/').at(-1);
+      configs.delete(id);
+      restBots = restBots.filter((bot) => bot.session.id !== id);
       return route.fulfill({ status: 204 });
     }
     assert.equal(
@@ -667,25 +635,15 @@ async function mockRegression() {
           releaseList = resolve;
           listStarted();
         });
-      return route.fulfill({ json: { bots: initial, profiles: [profile] } });
+      return route.fulfill({ json: { bots: restBots.map(botRestView) } });
     }
     if (url.pathname === '/api/channels') return route.fulfill({ json: [] });
-    if (url.pathname === '/api/bots/resources') {
-      const projectId = url.searchParams.get('project_id');
-      if (holdResource && projectId === 'a')
-        await new Promise((resolve) => {
-          releaseResource = resolve;
-          resourceStarted();
-        });
-      return route
-        .fulfill({ json: { tools: [`tool-${projectId}`], skills: [], mcp_servers: [] } })
-        .catch(() => {});
-    }
+    if (url.pathname.endsWith('/accounts')) return route.fulfill({ json: { accounts: [] } });
     if (url.pathname.includes('/deliveries')) return route.fulfill({ json: { items: [], next: null } });
     const id = url.pathname.split('/').at(-1);
     if (configs.has(id)) {
       narrowReads.push(id);
-      return route.fulfill({ json: configs.get(id) });
+      return route.fulfill({ json: botRestView(configs.get(id)) });
     }
     throw new Error(`Unexpected Bot fixture HTTP: ${url.pathname}`);
   });
@@ -696,9 +654,58 @@ async function mockRegression() {
   try {
     await page.goto(`${base}/bots`);
     await waitForApp(page);
-    await page.locator('[data-bot="bot-a"]').waitFor();
-    await page.locator('[data-bot="bot-a"]').click();
-    await page.getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
+    const sidebar = page.getByRole('navigation', { name: '导航模式', exact: true });
+    assert.deepEqual(await sidebar.getByRole('link').allTextContents(), ['会话', '看板', 'Bot']);
+    const botMode = sidebar.getByRole('link', { name: 'Bot', exact: true });
+    const botRow = page.locator('.left-rail [data-bot="bot-a"]');
+    await botRow.waitFor();
+    assert.equal(await page.locator('.left-rail [data-project]').count(), 0);
+    assert.equal(await page.locator('[data-bot][aria-current="true"]').count(), 0);
+    assert.equal(await botDetails(page).count(), 0);
+
+    const sidebarRow = await botRow.elementHandle();
+    await botRow.click();
+    await page.waitForURL('**/sessions/bot-a');
+    const body = page.getByText('Bot A history', { exact: true });
+    await body.waitFor();
+    assert.equal(await botMode.getAttribute('aria-current'), 'page');
+    assert.equal(await botRow.getAttribute('aria-current'), 'true');
+    assert.ok(await sidebarRow.evaluate((node) => node === document.querySelector('[data-bot="bot-a"]')));
+
+    const inputBox = page.locator('#message-input');
+    await inputBox.fill('Bot navigation draft');
+    const composerNode = await inputBox.elementHandle();
+    const historyNode = await body.elementHandle();
+    const sessionReads = () =>
+      sockets.calls.filter(
+        ({ method, params }) =>
+          (method === 'session/read' && params.session_id === 'bot-a') ||
+          (method === 'subscription/subscribe' && params.scope.session_id === 'bot-a'),
+      ).length;
+    const reads = sessionReads();
+    assert.ok(reads > 0, 'The opened Bot conversation is observed');
+    await openBotInfo(page);
+    assert.equal(
+      await botDetails(page)
+        .getByRole('button', { name: /打开.*会话/ })
+        .count(),
+      0,
+    );
+    await botRow.click();
+    await settle();
+    assert.ok(
+      await historyNode.evaluate((node) => node.isConnected),
+      'Opening Info and reselecting retain the transcript',
+    );
+    assert.ok(await composerNode.evaluate((node) => node === document.querySelector('#message-input')));
+    assert.equal(await inputBox.inputValue(), 'Bot navigation draft');
+    assert.equal(
+      sessionReads(),
+      reads,
+      'Info and reselecting the current Bot do not reload its conversation',
+    );
+    assert.equal(new URL(page.url()).pathname, '/sessions/bot-a');
+    await botDetails(page).getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
     const dialog = page.locator('#bot-dialog');
     const input = dialog.getByRole('textbox', { name: 'Bot 名称', exact: true });
     await input.fill('Unsaved local draft');
@@ -718,10 +725,12 @@ async function mockRegression() {
       window.botObserver.observe(document.body, { childList: true, subtree: true });
     });
     push({ ...sessions.find((session) => session.id === 'bot-a'), title: 'Remote rename', revision: '2' });
-    await page
-      .locator('[data-bot="bot-a"] [data-bot-name]')
-      .getByText('Remote rename', { exact: true })
-      .waitFor({ state: 'attached' });
+    await settle();
+    assert.equal(
+      await page.locator('[data-bot="bot-a"] [data-bot-name]').textContent(),
+      'bot-a',
+      'RPC title facts do not overwrite configuration-owned Bot name',
+    );
     remove('bot-b');
     await page.locator('[data-bot="bot-b"]').waitFor({ state: 'detached' });
     assert.equal(await draft.evaluate((node) => node.isConnected && node === document.activeElement), true);
@@ -743,12 +752,8 @@ async function mockRegression() {
     remove('bot-a');
     await dialog.waitFor({ state: 'detached' });
     await page.locator('[data-bot]').waitFor({ state: 'detached' });
-    await page.getByText('选择左侧的 Bot 查看配置、频道与投递状态。', { exact: true }).waitFor();
-    assert.equal(
-      await page.locator('#main-content').evaluate((node) => document.activeElement === node),
-      true,
-      'Deleting an open editor returns focus to the remaining workspace',
-    );
+    await page.waitForURL('**/bots');
+    await botDetails(page).waitFor({ state: 'hidden' });
     const staleResponse = page.waitForResponse(
       (response) => new URL(response.url()).pathname === '/api/bots',
     );
@@ -763,11 +768,12 @@ async function mockRegression() {
     );
     const created = wire('bot-c');
     configs.set('bot-c', created);
-    push({ ...created.session, revision: '1', model: 'fixture/initial', profile: 'bot' });
+    push({ ...created.session, revision: '1' });
     await page.locator('[data-bot="bot-c"]').waitFor();
     assert.deepEqual(narrowReads, ['bot-c'], 'Remote creation loads only its paired editable config');
     assert.equal(listCalls, 2, 'Live creation/deletion never triggers full REST refetch');
     await page.locator('[data-bot="bot-c"]').click();
+    await openBotInfo(page);
     await page.getByRole('button', { name: '编辑 Bot 配置', exact: true }).click();
     await dialog.waitFor();
     sessions = [];
@@ -780,33 +786,17 @@ async function mockRegression() {
               method: 'snapshot',
               params: {
                 subscription_id: id,
-                snapshot: { scope, projects: [], sessions, messages: [], branches: [] },
+                snapshot: { scope, projects: [], sessions, ...emptySnapshotFacts, branches: [] },
               },
             }),
           );
     await dialog.waitFor({ state: 'detached' });
     await page.locator('[data-bot="bot-c"]').waitFor({ state: 'detached' });
 
-    holdResource = true;
     await page.getByRole('button', { name: '新建 Bot', exact: true }).click();
     await dialog.waitFor();
-    await resourceReady;
-    await selectField(page, '项目', 'b');
-    // Resource selections are inherited until explicitly opened; expose their available names.
-    await dialog
-      .getByRole('region', { name: '工具白名单', exact: true })
-      .getByRole('checkbox', { name: '继承默认', exact: true })
-      .locator('..')
-      .locator('label')
-      .click();
-    await dialog.getByRole('checkbox', { name: 'tool-b', exact: true }).waitFor();
-    releaseResource();
-    await settle();
-    assert.equal(
-      await dialog.getByRole('checkbox', { name: 'tool-a', exact: true }).count(),
-      0,
-      'Old project resources cannot cover the current project',
-    );
+    assert.equal(await dialog.getByRole('button', { name: '保存 Bot', exact: true }).isEnabled(), true);
+    assert.equal(await dialog.getByRole('region', { name: 'Bot Profile' }).count(), 0);
     holdModels = true;
     const beforeModels = modelCalls;
     const modelSelect = dialog.locator('button[aria-label="模型"]');
@@ -839,25 +829,24 @@ async function mockRegression() {
     await page.keyboard.press('Escape');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     holdModels = false;
-    holdResource = false;
     await page.getByRole('button', { name: '新建 Bot', exact: true }).click();
     await dialog.getByRole('textbox', { name: 'Bot 名称', exact: true }).fill('Response first');
     await dialog.getByRole('button', { name: '保存 Bot', exact: true }).click();
     await dialog.waitFor({ state: 'detached' });
-    assert.equal(
-      await page.locator('[data-bot]').count(),
-      0,
-      'REST creation does not create a second membership store',
-    );
-    push({ ...localCreation.session, revision: '1', model: 'fixture/initial', profile: 'bot' });
+    assert.deepEqual(localCreation.configuration.profile, builtinProfile);
     const createdRow = page.locator(`[data-bot="${localCreation.session.id}"]`);
     await createdRow.waitFor();
+    await page.waitForURL(`**/sessions/${localCreation.session.id}`);
+    await openBotInfo(page);
+    assert.equal(await page.locator('[data-bot]').count(), 1, 'REST creation owns membership');
+    push({ ...localCreation.session, revision: '1' });
+    await settle();
     assert.equal(
       await createdRow.getAttribute('aria-current'),
       'true',
-      'A response-first creation preserves intended selection until RPC arrives',
+      'A response-first creation preserves intended selection when RPC facts arrive',
     );
-    await page.getByRole('heading', { name: 'Response first', exact: true }).waitFor();
+    assert.equal(await createdRow.locator('[data-bot-name]').textContent(), 'Response first');
     await page.getByRole('button', { name: '删除 Bot', exact: true }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: '删除', exact: true }).click();
     await page.getByRole('alertdialog').waitFor({ state: 'detached' });
@@ -881,10 +870,9 @@ async function mockRegression() {
       'First empty RPC snapshot cannot be overridden by an old REST-only Bot',
     );
     assert.deepEqual(errors, []);
-    console.log('bots v12 mocked lifecycle regression passed');
+    console.log('bots v15 mocked lifecycle regression passed');
   } finally {
     releaseList?.();
-    releaseResource?.();
     for (const resolve of modelReplies) resolve(catalog('fixture/cleanup'));
     await fixtureBrowser.close();
   }

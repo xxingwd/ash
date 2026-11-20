@@ -3,15 +3,17 @@ mod app;
 mod bots;
 mod collaboration;
 mod config;
-mod context;
-mod copy;
 mod domain;
 mod extensions;
+mod goal_driver;
+mod goals;
+mod harness;
 mod models;
 mod observation;
 mod operations;
 mod persistence;
 mod preview;
+mod progression;
 mod project;
 mod read_model;
 mod runtime;
@@ -20,7 +22,11 @@ mod skills;
 mod storage;
 mod terminal;
 mod tool_result;
+mod turn_context;
+mod turn_parts;
+pub use storage::transactions as turns;
 mod waiting;
+mod workspace;
 
 #[cfg(test)]
 mod file_mutation_tests;
@@ -29,6 +35,9 @@ pub use app::App;
 pub use bots::*;
 pub use config::AppConfig;
 pub use domain::*;
+pub use goal_driver::{GoalContinuation, GoalContinuationStatus, GoalDisarmReason, GoalPolicy};
+pub use goals::{Goal, GoalAction, GoalRecord, GoalState};
+pub use harness::Harness;
 pub use models::{
     Config as ModelConfiguration, Model as ModelDefinition, ModelDefaults, ModelList, ModelOption,
     Models, Provider as ProviderDefinition,

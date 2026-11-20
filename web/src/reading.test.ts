@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
-import { assignScroll, isPlacedScroll, placedScroll, revealShift, settlePlacedScroll } from './reading';
+import {
+  assignScroll,
+  isPlacedScroll,
+  nearScrollTail,
+  placedScroll,
+  revealShift,
+  settlePlacedScroll,
+  tailFollowBlocked,
+} from './reading';
 
 describe('placed scroll lifecycle', () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -55,5 +63,28 @@ describe('expansion reading position', () => {
   it('leaves a fully visible expansion and the clicked control alone', () => {
     expect(revealShift({ top: 200, bottom: 420, height: 220 }, { top: 0, bottom: 800 })).toBe(0);
     expect(revealShift({ top: -40, bottom: 180, height: 220 }, { top: 0, bottom: 800 })).toBe(0);
+  });
+});
+
+describe('tail following', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('lets each scrollport set its own proximity tolerance', () => {
+    const host = { scrollTop: 880, scrollHeight: 1000, clientHeight: 100 } as HTMLElement;
+    expect(nearScrollTail(host, 24)).toBe(true);
+    expect(nearScrollTail(host, 1)).toBe(false);
+    host.scrollTop = 899.5;
+    expect(nearScrollTail(host, 1)).toBe(true);
+  });
+
+  it('blocks passive movement while dragging or selecting, and releases when both stop', () => {
+    let text = '';
+    vi.stubGlobal('window', { getSelection: () => ({ toString: () => text }) });
+    expect(tailFollowBlocked(false)).toBe(false);
+    expect(tailFollowBlocked(true)).toBe(true);
+    text = 'selected';
+    expect(tailFollowBlocked(false)).toBe(true);
+    text = '';
+    expect(tailFollowBlocked(false)).toBe(false);
   });
 });

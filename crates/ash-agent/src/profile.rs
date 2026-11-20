@@ -21,11 +21,27 @@ pub struct Profile {
     skills: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp_servers: Option<Vec<String>>,
-    // Persisted profiles written before strict selection existed omit this field
-    // and keep the old capability semantics. Parsed profiles always select tools
-    // strictly.
-    #[serde(default, skip_serializing_if = "is_false")]
-    strict_tools: bool,
+    // Keep the persisted marker without a runtime policy switch.
+    #[serde(default, with = "strict_tools")]
+    strict_tools: (),
+}
+
+mod strict_tools {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(_: &(), serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+        if bool::deserialize(deserializer)? {
+            Ok(())
+        } else {
+            Err(D::Error::custom(
+                "non-strict Profile tool selection is no longer supported",
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -49,29 +65,41 @@ impl Profile {
                 format!("profile {name} requires a description and instructions").into(),
             ));
         }
-        let tools = metadata.tools.as_deref().map(parse_tools).transpose()?;
-        Ok(Self {
+        Self {
             name: name.to_string(),
-            description: metadata.description.trim().to_string(),
+            description: metadata.description,
             instructions: instructions.to_string(),
-            tools,
-            skills: metadata
-                .skills
-                .map(|names| parse_names(names, "skills"))
-                .transpose()?,
-            mcp_servers: metadata
-                .mcp_servers
-                .map(|names| parse_names(names, "mcp_servers"))
-                .transpose()?,
-            strict_tools: true,
-        })
+            tools: metadata.tools.as_deref().map(split_tools),
+            skills: metadata.skills,
+            mcp_servers: metadata.mcp_servers,
+            strict_tools: (),
+        }
+        .normalize()
+    }
+
+    /// Build a profile that explicitly selects all three capability lists.
+    pub fn explicit(
+        name: &str,
+        description: String,
+        instructions: String,
+        tools: Vec<String>,
+        skills: Vec<String>,
+        mcp_servers: Vec<String>,
+    ) -> Result<Self, AshError> {
+        Self {
+            name: name.to_owned(),
+            description,
+            instructions,
+            tools: Some(tools),
+            skills: Some(skills),
+            mcp_servers: Some(mcp_servers),
+            strict_tools: (),
+        }
+        .validate_configuration()
     }
 
     /// Validate and normalize a profile received through the public configuration API.
-    ///
-    /// Unlike persisted profiles deserialized from older snapshots, configuration profiles
-    /// always use strict tool selection.
-    pub fn validate_configuration(mut self) -> Result<Self, AshError> {
+    pub fn validate_configuration(self) -> Result<Self, AshError> {
         validate_name(&self.name)?;
         if self.description.trim().is_empty() {
             return Err(AshError::Config(
@@ -83,31 +111,15 @@ impl Profile {
                 "profile requires non-empty instructions".into(),
             ));
         }
-        self.description = self.description.trim().to_owned();
-        self.tools = self
-            .tools
-            .take()
-            .map(|names| parse_names(names, "tools"))
-            .transpose()?;
-        self.skills = self
-            .skills
-            .take()
-            .map(|names| parse_names(names, "skills"))
-            .transpose()?;
-        self.mcp_servers = self
-            .mcp_servers
-            .take()
-            .map(|names| parse_names(names, "mcp_servers"))
-            .transpose()?;
-        self.strict_tools = true;
-        Ok(self)
+        self.normalize()
     }
 
-    #[cfg(test)]
-    pub(crate) fn legacy(name: &str, markdown: &str) -> Result<Self, AshError> {
-        let mut profile = Self::parse(name, markdown)?;
-        profile.strict_tools = false;
-        Ok(profile)
+    fn normalize(mut self) -> Result<Self, AshError> {
+        self.description = self.description.trim().to_owned();
+        self.tools = normalize_selection(self.tools, "tools")?;
+        self.skills = normalize_selection(self.skills, "skills")?;
+        self.mcp_servers = normalize_selection(self.mcp_servers, "mcp_servers")?;
+        Ok(self)
     }
 
     pub fn builtin(name: &str) -> Result<Self, AshError> {
@@ -130,8 +142,19 @@ impl Profile {
         Self::parse(name, markdown)
     }
 
+    pub fn builtins() -> Result<Vec<Self>, AshError> {
+        BUILTINS
+            .iter()
+            .map(|(name, markdown)| Self::parse(name, markdown))
+            .collect()
+    }
+
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn description(&self) -> &str {
+        &self.description
     }
 
     pub fn instructions(&self) -> &str {
@@ -149,36 +172,8 @@ impl Profile {
     }
 
     /// Local and collaboration tools selected by the profile. None selects every tool.
-    pub(crate) fn tools(&self) -> Option<&[String]> {
+    pub fn tools(&self) -> Option<&[String]> {
         self.tools.as_deref()
-    }
-
-    /// Strict profiles cannot gain unlisted local or collaboration tools from skills.
-    pub(crate) fn strict_tools(&self) -> bool {
-        self.strict_tools
-    }
-
-    pub(crate) fn select_tools(
-        &self,
-        available: &[Arc<dyn Tool>],
-    ) -> Result<Vec<Arc<dyn Tool>>, AshError> {
-        let Some(names) = &self.tools else {
-            return Ok(available.to_vec());
-        };
-        let unknown = names
-            .iter()
-            .filter(|name| !available.iter().any(|tool| tool.name() == name.as_str()))
-            .collect::<Vec<_>>();
-        if !unknown.is_empty() {
-            return Err(AshError::Config(
-                format!(
-                    "profile {} references unavailable tools: {unknown:?}",
-                    self.name
-                )
-                .into(),
-            ));
-        }
-        Ok(self.available_tools(available))
     }
 
     pub(crate) fn available_tools(&self, available: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
@@ -194,10 +189,6 @@ impl Profile {
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 fn validate_name(name: &str) -> Result<(), AshError> {
     if name.is_empty()
         || !name.bytes().all(|byte| {
@@ -211,14 +202,21 @@ fn validate_name(name: &str) -> Result<(), AshError> {
     Ok(())
 }
 
-fn parse_tools(value: &str) -> Result<Vec<String>, AshError> {
+fn split_tools(value: &str) -> Vec<String> {
     if value.trim().is_empty() {
-        return Ok(Vec::new());
+        Vec::new()
+    } else {
+        value.split(',').map(str::to_owned).collect()
     }
-    parse_names(value.split(',').map(str::to_owned).collect(), "tools")
 }
 
-fn parse_names(names: Vec<String>, field: &str) -> Result<Vec<String>, AshError> {
+fn normalize_selection(
+    names: Option<Vec<String>>,
+    field: &str,
+) -> Result<Option<Vec<String>>, AshError> {
+    let Some(names) = names else {
+        return Ok(None);
+    };
     let mut seen = HashSet::new();
     names
         .into_iter()
@@ -233,7 +231,8 @@ fn parse_names(names: Vec<String>, field: &str) -> Result<Vec<String>, AshError>
                 Ok(name)
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -267,23 +266,6 @@ mod tests {
             .all(|profile| !profile.instructions().is_empty()));
         assert_eq!(profiles[0].tools, None);
         assert_eq!(profiles[1].tools, profiles[2].tools);
-        assert!(profiles.iter().all(Profile::strict_tools));
-    }
-
-    #[test]
-    fn parsed_and_builtin_profiles_select_tools_strictly() {
-        let parsed =
-            Profile::parse("test", "---\ndescription: test\ntools: read\n---\nbody").unwrap();
-        assert!(parsed.strict_tools());
-        assert_eq!(parsed.tools(), Some(["read".to_string()].as_slice()));
-        assert!(
-            !Profile::legacy("test", "---\ndescription: test\ntools: read\n---\nbody")
-                .unwrap()
-                .strict_tools()
-        );
-        for name in ["bot", "default", "explore", "review"] {
-            assert!(Profile::builtin(name).unwrap().strict_tools(), "{name}");
-        }
     }
 
     #[test]
@@ -370,18 +352,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_profile_snapshots_keep_default_resource_selection() {
-        let legacy = serde_json::json!({
+    fn snapshots_cannot_request_non_strict_tool_selection() {
+        let snapshot = serde_json::json!({
             "name": "review",
             "description": "Review",
             "instructions": "Check correctness",
-            "tools": ["read"]
+            "tools": ["read"],
+            "strict_tools": false
         });
-        let profile: Profile = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(!profile.strict_tools());
-        assert!(profile.skills().is_none());
-        assert!(profile.mcp_servers().is_none());
-        assert_eq!(serde_json::to_value(&profile).unwrap(), legacy);
+        let error = serde_json::from_value::<Profile>(snapshot).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("non-strict Profile tool selection"));
     }
 
     #[test]
@@ -394,23 +376,23 @@ mod tests {
     }
 
     #[test]
-    fn bot_profile_selects_coordination_and_no_default_extensions() {
+    fn bot_profile_selects_only_coordination_tools_and_no_extensions() {
         let profile = Profile::builtin("bot").unwrap();
         assert_eq!(profile.name(), "bot");
-        let tools = profile.tools.as_ref().unwrap();
-        for included in [
-            "spawn_agent",
-            "followup_task",
-            "send_message",
-            "list_agents",
-            "interrupt_agent",
-            "bot_reply",
-        ] {
-            assert!(tools.iter().any(|name| name == included), "{included}");
-        }
-        for excluded in ["bash", "edit", "write", "wait_agent", "skill"] {
-            assert!(!tools.iter().any(|name| name == excluded));
-        }
+        assert_eq!(
+            profile.tools().unwrap(),
+            [
+                "spawn_agent",
+                "followup_task",
+                "send_message",
+                "list_agents",
+                "wait_agent",
+                "interrupt_agent",
+                "list_workspaces",
+                "query_workspace_agents",
+            ]
+        );
+        assert!(!profile.instructions().contains("bot_reply"));
         assert_eq!(profile.skills(), Some([].as_slice()));
         assert_eq!(profile.mcp_servers(), Some([].as_slice()));
         let encoded = serde_json::to_string(&profile).unwrap();
@@ -445,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn public_configuration_validation_normalizes_resources_and_forces_strict_tools() {
+    fn public_configuration_validation_normalizes_resources() {
         let profile: Profile = serde_json::from_value(serde_json::json!({
             "name": "reader",
             "description": "  Read files  ",
@@ -463,7 +445,32 @@ mod tests {
         );
         assert_eq!(profile.skills(), Some(["demo".into()].as_slice()));
         assert_eq!(profile.mcp_servers(), Some(["github".into()].as_slice()));
-        assert!(profile.strict_tools());
+    }
+
+    #[test]
+    fn markdown_and_api_configuration_produce_the_same_strict_profile() {
+        for (fields, tools, skills, mcp_servers) in [
+            ("", serde_json::Value::Null, serde_json::Value::Null, serde_json::Value::Null),
+            ("tools: ' '\nskills: []\nmcp_servers: []", serde_json::json!([]), serde_json::json!([]), serde_json::json!([])),
+            (
+                "tools: 'read, write, read'\nskills: [' demo ', demo]\nmcp_servers: [second, first, second]",
+                serde_json::json!(["read", " write ", "read"]),
+                serde_json::json!([" demo ", "demo"]),
+                serde_json::json!(["second", "first", "second"]),
+            ),
+        ] {
+            let parsed = Profile::parse(
+                "reader",
+                &format!("---\ndescription: ' Reader '\n{fields}\n---\nbody"),
+            )
+            .unwrap();
+            let api: Profile = serde_json::from_value(serde_json::json!({
+                "name": "reader", "description": " Reader ", "instructions": "body",
+                "tools": tools, "skills": skills, "mcp_servers": mcp_servers
+            }))
+            .unwrap();
+            assert_eq!(parsed, api.validate_configuration().unwrap(), "{fields}");
+        }
     }
 
     #[test]

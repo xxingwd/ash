@@ -82,16 +82,22 @@ fn main() -> anyhow::Result<()> {
         updater()?.update_with_prompt(cli.yes)?;
         return Ok(());
     }
-    if cli.command.is_none() {
+    let Some(command) = cli.command else {
         Cli::command().print_help()?;
         println!();
         return Ok(());
-    }
-    init_logging(run_with_logs(&cli));
+    };
+    init_logging(run_with_logs(&command));
+    let config = ash_app::AppConfig {
+        data_dir: cli.data_dir.unwrap_or_else(ash_core::ash_data_dir),
+        model: cli.model,
+        profile: cli.profile,
+        skill: cli.skill,
+    };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(modes::run(cli))
+        .block_on(modes::run(command, config))
 }
 
 fn updater() -> Result<Updater, cli_updater::Error> {
@@ -104,22 +110,25 @@ fn updater() -> Result<Updater, cli_updater::Error> {
     Updater::new(config)
 }
 
-const fn run_with_logs(cli: &Cli) -> bool {
-    matches!(&cli.command, Some(Command::Run { log: true, .. }))
+const fn run_with_logs(command: &Command) -> bool {
+    matches!(command, Command::Run { log: true, .. })
 }
 
-/// `RUST_LOG` always wins; without it, `ash run --log` raises the default level
-/// to debug so request/retry steps are visible, and everything else stays
-/// quiet unless something is actually wrong.
+// Dependency debug logs may include raw MCP frames or HTTP metadata.
+const DEBUG_FILTER: &str = "error,ash_agent=debug,ash_app=debug,ash_cli=debug,ash_core=debug,ash_protocol=debug,ash_tools=debug,ash_web=debug";
+
+/// `RUST_LOG` always wins; without it, `ash run --log` enables Ash's
+/// structural diagnostics, not dependency protocol/body logging.
 fn init_logging(enabled: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         if enabled {
-            EnvFilter::new("debug")
+            EnvFilter::new(DEBUG_FILTER)
         } else {
             EnvFilter::new("error")
         }
     });
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(false)
         .init();
@@ -128,6 +137,21 @@ fn init_logging(enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_debug_filter_excludes_raw_dependency_protocol_logs() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(DEBUG_FILTER))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "ash_app::execution", tracing::Level::DEBUG));
+            assert!(tracing::enabled!(target: "ash_agent::engine", tracing::Level::DEBUG));
+            assert!(tracing::enabled!(target: "ash_protocol::sse", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "rmcp::transport::async_rw", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "reqwest", tracing::Level::DEBUG));
+        });
+    }
 
     #[test]
     fn update_requires_explicit_yes_and_excludes_business_subcommands() {
@@ -201,14 +225,15 @@ mod tests {
     #[test]
     fn run_subcommand_parses_with_log_flag() {
         let cli = Cli::try_parse_from(["ash", "run", "inspect this", "--log"]).unwrap();
+        let command = cli.command.unwrap();
         assert!(matches!(
-            &cli.command,
-            Some(Command::Run {
+            &command,
+            Command::Run {
                 prompt: Some(prompt),
                 log: true
-            }) if prompt == "inspect this"
+            } if prompt == "inspect this"
         ));
-        assert!(run_with_logs(&cli));
+        assert!(run_with_logs(&command));
     }
 
     #[test]

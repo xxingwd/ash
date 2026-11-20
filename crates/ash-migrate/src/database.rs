@@ -1,0 +1,413 @@
+//! Stopped-directory lock, snapshot, backup, and verified file replacement.
+use crate::migration_files;
+use rusqlite::Connection;
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+};
+
+/// Public failures deliberately contain no database payloads or provider/configuration data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectionError {
+    Directory,
+    Lock,
+    InUse,
+    Database,
+    Schema,
+    UnsupportedVersion(i64),
+    Unversioned,
+    CurrentSchema,
+    Upgrade,
+    Facts,
+    Conversion,
+    TargetStorage,
+    Backup,
+    Apply,
+}
+impl fmt::Display for InspectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Directory => "data directory must already exist and be accessible",
+            Self::Lock => "could not safely open the data-directory lock ash.lock",
+            Self::InUse => "data directory is in use by another Ash host or migration",
+            Self::Database => "could not read the existing SQLite database",
+            Self::Schema => "expected the supported schema27 structure; no migration was applied",
+            Self::UnsupportedVersion(version) => return write!(f, "unsupported database schema {version}; see MIGRATING.md"),
+            Self::Unversioned => "unrecognized unversioned database schema; see MIGRATING.md",
+            Self::CurrentSchema => "database layout does not match the current schema; see MIGRATING.md",
+            Self::Upgrade => "could not upgrade to the current schema; source database not replaced",
+            Self::Facts => "database facts or references failed inspection",
+            Self::Conversion => "Turn/Item conversion could not prove a supported mapping",
+            Self::TargetStorage => "target fact storage or roundtrip verification failed",
+            Self::Backup => "could not create and validate the requested new backup",
+            Self::Apply => "migration could not safely replace the database; inspect the backup and data directory",
+        })
+    }
+}
+impl std::error::Error for InspectionError {}
+
+/// Exclusive Ash data directory access. Keep this guard alive until the Store closes SQLite.
+pub struct LockedDirectory {
+    path: PathBuf,
+    lock: File,
+}
+
+impl LockedDirectory {
+    /// Create the directory if needed and take the same lock used by the migration CLI.
+    pub fn acquire(path: &Path) -> Result<Self, InspectionError> {
+        fs::create_dir_all(path).map_err(|_| InspectionError::Directory)?;
+        Self::lock(path, true)
+    }
+
+    fn lock(path: &Path, create: bool) -> Result<Self, InspectionError> {
+        let path = path
+            .canonicalize()
+            .map_err(|_| InspectionError::Directory)?;
+        let lock_path = path.join("ash.lock");
+        // CLI inspection must never create a different lock for an existing host.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(create)
+            .create(create)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|_| InspectionError::Lock)?;
+        let metadata = fs::symlink_metadata(&lock_path).map_err(|_| InspectionError::Lock)?;
+        if !metadata.is_file() || !same_lock(&lock, &lock_path, &metadata) {
+            return Err(InspectionError::Lock);
+        }
+        lock.try_lock().map_err(|_| InspectionError::InUse)?;
+        Ok(Self { path, lock })
+    }
+
+    /// Open an empty or current database, migrating supported old versions first.
+    /// No application recovery is performed here.
+    pub fn open_database(&self) -> Result<Connection, InspectionError> {
+        use rusqlite::OpenFlags;
+        let path = self.path.join("ash.sqlite3");
+        let mut connection = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_database_file(&path)?;
+                open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+            }
+            _ => return Err(InspectionError::Database),
+        };
+        let old = version(&connection)?;
+        match old {
+            0 => {
+                let occupied: bool = connection
+                    .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|_| InspectionError::Database)?;
+                if occupied {
+                    return Err(InspectionError::Unversioned);
+                }
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| InspectionError::Database)?;
+                crate::initialize_schema(&tx).map_err(|_| InspectionError::TargetStorage)?;
+                tx.commit().map_err(|_| InspectionError::TargetStorage)?;
+            }
+            crate::CURRENT_SCHEMA_VERSION => {}
+            old => {
+                crate::require_migration_source(old)?;
+                connection.close().map_err(|_| InspectionError::Database)?;
+                let backup = self.path.join(format!(
+                    "ash.sqlite3.pre-v{old}-{}.backup",
+                    uuid::Uuid::new_v4()
+                ));
+                crate::apply_locked(self, &backup)?;
+                connection = open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            }
+        }
+        crate::verify_startup(&connection)?;
+        protect_database(&path)?;
+        Ok(connection)
+    }
+}
+
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        // Closing a descriptor alone does not release flock from an inherited descriptor.
+        let _ = self.lock.unlock();
+    }
+}
+
+#[cfg(unix)]
+fn same_lock(lock: &File, _: &Path, metadata: &fs::Metadata) -> bool {
+    lock.metadata().is_ok_and(|file| same_file(&file, metadata))
+}
+
+#[cfg(not(unix))]
+fn same_lock(lock: &File, path: &Path, _: &fs::Metadata) -> bool {
+    lock.try_clone()
+        .and_then(same_file::Handle::from_file)
+        .ok()
+        .zip(same_file::Handle::from_path(path).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn create_database_file(path: &Path) -> Result<(), InspectionError> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|_| InspectionError::Database)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn protect_database(path: &Path) -> Result<(), InspectionError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|_| InspectionError::Database)?;
+    for name in ["ash.sqlite3-wal", "ash.sqlite3-shm", "ash.sqlite3-journal"] {
+        match fs::set_permissions(path.with_file_name(name), fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(InspectionError::Database),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn protect_database(_: &Path) -> Result<(), InspectionError> {
+    Ok(())
+}
+
+pub(crate) fn inspect<R>(
+    directory: &Path,
+    inspect: impl FnOnce(&Connection) -> std::result::Result<R, InspectionError>,
+) -> std::result::Result<R, InspectionError> {
+    let guard = LockedDirectory::lock(directory, false)?;
+    let connection = open_source(&guard.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| InspectionError::Database)?;
+    let report = inspect(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|_| InspectionError::Database)?;
+    drop(guard);
+    Ok(report)
+}
+
+fn open_source(
+    directory: &Path,
+    mode: rusqlite::OpenFlags,
+) -> std::result::Result<Connection, InspectionError> {
+    Connection::open_with_flags(
+        directory.join("ash.sqlite3"),
+        mode | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| InspectionError::Database)
+}
+
+pub(crate) fn version(c: &Connection) -> std::result::Result<i64, InspectionError> {
+    c.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| InspectionError::Database)
+}
+
+pub(crate) fn validate_integrity(c: &Connection) -> std::result::Result<(), InspectionError> {
+    let foreign_keys = c
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(|_| InspectionError::Database)?;
+    let integrity: String = c
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|_| InspectionError::Database)?;
+    if foreign_keys || integrity != "ok" {
+        return Err(InspectionError::Facts);
+    }
+    Ok(())
+}
+
+pub(crate) fn apply<R>(
+    directory: &Path,
+    backup_path: &Path,
+    prepare: impl FnOnce(&Connection, &mut Connection) -> Result<(R, bool), InspectionError>,
+) -> Result<R, InspectionError> {
+    let guard = LockedDirectory::lock(directory, false)?;
+    apply_locked(&guard, backup_path, prepare)
+}
+
+/// Reuse the startup lock without leaving a handoff gap or reacquiring it.
+pub(crate) fn apply_locked<R>(
+    guard: &LockedDirectory,
+    backup_path: &Path,
+    prepare: impl FnOnce(&Connection, &mut Connection) -> Result<(R, bool), InspectionError>,
+) -> Result<R, InspectionError> {
+    use std::time::Duration;
+    let directory = &guard.path;
+    let lock_path = directory.join("ash.lock");
+    let db_path = directory.join("ash.sqlite3");
+    // A backup must never occupy a database sidecar name, even when that
+    // sidecar does not yet exist and create_new would otherwise succeed.
+    let backup_parent = backup_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|_| InspectionError::Backup)?;
+    let backup_name = backup_path.file_name().ok_or(InspectionError::Backup)?;
+    let backup_path = backup_parent.join(backup_name);
+    if backup_parent == *directory
+        && [
+            "ash.sqlite3",
+            "ash.sqlite3-wal",
+            "ash.sqlite3-shm",
+            "ash.sqlite3-journal",
+            "ash.lock",
+        ]
+        .iter()
+        .any(|name| backup_name == *name)
+    {
+        return Err(InspectionError::Backup);
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = backup_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(sidecar) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(InspectionError::Backup),
+        }
+    }
+    let original = fs::symlink_metadata(&db_path).map_err(|_| InspectionError::Database)?;
+    if !original.file_type().is_file() {
+        return Err(InspectionError::Database);
+    }
+    let mut source = open_source(directory, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let reservation = source
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| InspectionError::Database)?;
+    let reader = open_source(directory, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let transaction = reader
+        .unchecked_transaction()
+        .map_err(|_| InspectionError::Database)?;
+    let target_file = migration_files::OwnedTemp::new(directory, ".ash-migrate-")
+        .map_err(|_| InspectionError::Apply)?;
+    let mut target = target_file
+        .open(false)
+        .map_err(|_| InspectionError::TargetStorage)?;
+    let (report, changed) = prepare(&transaction, &mut target)?;
+    if !changed {
+        return Ok(report);
+    }
+    target.close().map_err(|_| InspectionError::TargetStorage)?;
+    target_file.sync().map_err(|_| InspectionError::Apply)?;
+
+    // Build and validate on our own inode, then atomically publish without
+    // replacing a pre-existing backup. SQLite never opens the user pathname.
+    let backup_file = migration_files::OwnedTemp::new(&backup_parent, ".ash-turn-backup-")
+        .map_err(|_| InspectionError::Backup)?;
+    let mut destination = backup_file
+        .open(false)
+        .map_err(|_| InspectionError::Backup)?;
+    copy(&transaction, &mut destination).map_err(|_| InspectionError::Backup)?;
+    destination.close().map_err(|_| InspectionError::Backup)?;
+    let reopened = backup_file
+        .open(true)
+        .map_err(|_| InspectionError::Backup)?;
+    if version(&reopened).map_err(|_| InspectionError::Backup)? != version(&transaction)? {
+        return Err(InspectionError::Backup);
+    }
+    validate_integrity(&reopened).map_err(|_| InspectionError::Backup)?;
+    reopened.close().map_err(|_| InspectionError::Backup)?;
+    backup_file.sync().map_err(|_| InspectionError::Backup)?;
+    backup_file
+        .publish(&backup_path, true)
+        .map_err(|_| InspectionError::Backup)?;
+    fs::File::open(&backup_parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| InspectionError::Backup)?;
+    transaction
+        .commit()
+        .map_err(|_| InspectionError::Database)?;
+    reader.close().map_err(|_| InspectionError::Database)?;
+    reservation
+        .commit()
+        .map_err(|_| InspectionError::Database)?;
+    source
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(|_| InspectionError::Database)?;
+    let (busy, _, _): (i64, i64, i64) = source
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|_| InspectionError::Apply)?;
+    if busy != 0 {
+        return Err(InspectionError::Apply);
+    }
+    source.close().map_err(|_| InspectionError::Apply)?;
+    if !same_file(
+        &original,
+        &fs::symlink_metadata(&db_path).map_err(|_| InspectionError::Apply)?,
+    ) || !same_lock(
+        &guard.lock,
+        &lock_path,
+        &fs::symlink_metadata(&lock_path).map_err(|_| InspectionError::Lock)?,
+    ) {
+        return Err(InspectionError::Apply);
+    }
+    // After a successful checkpoint and close, any remaining WAL must be empty.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = directory.join(format!("ash.sqlite3{suffix}"));
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() || (suffix == "-wal" && meta.len() != 0) {
+                    return Err(InspectionError::Apply);
+                }
+                fs::remove_file(sidecar).map_err(|_| InspectionError::Apply)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(InspectionError::Apply),
+        }
+    }
+    fs::File::open(directory)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| InspectionError::Apply)?;
+    target_file
+        .publish(&db_path, false)
+        .map_err(|_| InspectionError::Apply)?;
+    fs::File::open(directory)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| InspectionError::Apply)?;
+    Ok(report)
+}
+
+pub(crate) fn copy(source: &Connection, target: &mut Connection) -> Result<(), rusqlite::Error> {
+    let backup = rusqlite::backup::Backup::new(source, target)?;
+    loop {
+        match backup.step(128)? {
+            rusqlite::backup::StepResult::Done => return Ok(()),
+            rusqlite::backup::StepResult::More => continue,
+            _ => {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    b.file_type().is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    // A file-identity proof is required for atomic replacement.
+    false
+}

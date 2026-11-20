@@ -54,7 +54,7 @@ async function send(text) {
   return page.locator('.conversation-pane[data-pane="preview"]').getAttribute('data-session');
 }
 async function board() {
-  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.getByRole('link', { name: '看板', exact: true }).click();
   await heading.waitFor();
 }
 try {

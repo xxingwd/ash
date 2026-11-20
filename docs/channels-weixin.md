@@ -12,89 +12,45 @@ The adapter is deliberately narrow:
 - native HTTPS long polling for inbound text (`POST /ilink/bot/getupdates`);
 - native HTTPS text delivery (`POST /ilink/bot/sendmessage`);
 - direct, user-originated text only;
-- no QR login, no token exchange, no credential storage;
 - no public inbound endpoint and no media upload/download;
 - no group, proactive, typing or lifecycle-call promises.
 
 ## Getting the Bot token
 
-Use an existing iLink Bot session to obtain the Bot token and Bot account id.
-Ash does not start a QR login flow. Put the token in an environment variable and
-reference only that variable name in the channel configuration:
+Open **Bot → Info → Channel configuration → Add channel**, select WeChat, and use **Scan to connect**.
+Scan the official iLink QR code using the WeChat app and confirm on the phone. Ash stores the returned Bot ID
+and token on the host; the browser never receives the token.
 
-```bash
-export ASH_WEIXIN_BOT_TOKEN='...'
-```
-
-The variable must contain a non-empty token whenever the Weixin worker starts.
-The token is sent as `Authorization: Bearer <token>` and is never written to the
-channel configuration, delivery records or logs. Changing the environment
-requires a process restart. An existing binding's transport, including the token
-environment-variable name, is immutable. To change that reference, delete the old
-binding and create a replacement, keeping all enabled bindings on that account
-consistent. Reconcile replaces the worker when the resulting account transport
-changes; route-only edits do not reload credentials.
+You can also paste an existing iLink Bot ID and token. Tokens are sent only to the official iLink endpoint as
+`Authorization: Bearer <token>` and never returned in account responses. Leave the token blank when editing
+an existing account. Reconnecting the same account updates its credential without changing its owner.
 
 ## Configuration
-
-`ChannelTransport::Weixin` has exactly two fields:
-
-```json
-{
-  "kind": "weixin",
-  "bot_token_env": "ASH_WEIXIN_BOT_TOKEN",
-  "bot_id": "<iLink Bot account id>"
-}
-```
 
 The API endpoint is fixed to `https://ilinkai.weixin.qq.com`. There is no
 persisted base URL or arbitrary endpoint override.
 
-A complete channel binding looks like:
+Save the account under **Bot → Info → Channel configuration**:
 
 ```json
 {
-  "id": "wechat-direct",
-  "name": "WeChat direct",
-  "bot_id": "<Ash SessionId of the Bot>",
-  "transport": {
-    "kind": "weixin",
-    "bot_token_env": "ASH_WEIXIN_BOT_TOKEN",
-    "bot_id": "<iLink Bot account id>"
-  },
-  "conversation": "<sender from_user_id>",
-  "allowed_senders": ["<sender from_user_id>"],
-  "enabled": true
+  "transport": {"kind": "weixin", "bot_id": "<iLink Bot account id>"},
+  "credential": "<Bot Token>"
 }
 ```
 
-`conversation` and `allowed_senders` are exact, case-sensitive identities. The
-App, not the adapter, authorizes every inbound input: the message's
-`conversation` must equal the channel's `conversation`, and its `sender` must be
-one of `allowed_senders`. A mismatch is skipped by the long-poll worker rather
-than treated as an Agent request.
-
-For a direct chat, the adapter sets both `conversation` and `sender` to the
-platform `from_user_id`. Configure that exact value. Messages carrying a
-non-empty `group_id` are skipped because one configured direct conversation
-cannot safely address a group; group delivery is not claimed here.
+Anyone who can message the account in WeChat can use the Bot. The first valid
+private text creates its session. Within an account, the platform `from_user_id`
+is both the route and the display name because iLink does not provide a reliable
+nickname in its inbound event.
 
 ## Inbound behavior
 
-One long-poll task runs per iLink Bot account, shared by enabled channel
-bindings owned by different Ash Bots. Each Ash Bot has at most one channel,
-including disabled bindings. Bindings on the same account must use the same transport credential
-references. The host is the sole lifecycle owner: route additions, removals and
-metadata edits update the worker's route snapshot without interrupting its
-in-flight long poll or resetting its account cursor. Changing the account
-transport replaces the worker; disabling or deleting all its channel bindings
-stops it. Each input uses the latest route snapshot and is routed only to the
-exact matching `conversation`; unbound conversations are skipped, never
-broadcast.
-
-`channel.enabled` controls inbound collection. Pausing the Ash Bot does not
-close its account connection: enabled channels still receive and persist inputs
-for later processing, while Bot execution and outbound delivery remain paused.
+One long-poll task runs per iLink Bot account, owned by a single Ash Bot.
+Rotating the credential replaces the worker without resetting the account cursor.
+Removing the account stops polling and preserves session history. Pausing the Ash
+Bot keeps the connection open and persists incoming messages, while Bot execution
+and outbound delivery remain paused.
 
 Each request sends:
 
@@ -107,10 +63,10 @@ Each request sends:
 
 The response cursor (`get_updates_buf`) is stored durably per account, identified
 by `weixin:<iLink Bot account id>`, not by channel id or token environment name.
-Deleting a channel or rotating its credential reference does not reset the
+Deleting a channel or rotating its credential does not reset the
 account cursor. The worker advances it with a compare-and-set only after every
-accepted message in the batch has been persisted (unsupported, unbound or
-unauthorized inputs are deliberately skipped). If persistence is interrupted,
+accepted message in the batch has been persisted (unsupported messages or
+messages for stale routes are deliberately skipped). If persistence is interrupted,
 the cursor is not advanced; the platform replays the batch and the App's
 channel-input deduplication returns the existing message for the same external
 id.
@@ -120,11 +76,9 @@ including `{ "ret": -1, "errcode": -14 }`; the worker waits one hour before
 polling again. Other transport errors use bounded exponential backoff. A missing
 or empty token, or a fatal request rejection such as HTTP 401/403, is logged once
 without the token value. The worker then makes no more requests and waits for
-host cancellation rather than exiting into a restart loop. Correct the
-credential environment value and restart the process. To use another environment
-variable name, delete and recreate the affected bindings with consistent account
-transport references; reconcile replaces the worker when that transport changes.
-Editing route metadata does not restart a disabled account connection.
+host cancellation rather than exiting into a restart loop. Enter a new Bot Token
+in the channel and save to restart the account worker. Editing unrelated route
+metadata does not restart a disabled account connection.
 
 Production traffic uses HTTPS only and never follows redirects. Response bodies
 are capped at 64 KiB. Requests have deadlines (long polls use the platform's
@@ -152,12 +106,9 @@ The adapter deliberately skips:
 - empty text and messages without a usable id;
 - messages whose identifiers or reply context exceed local persistence limits.
 
-Skipped messages are not errors. They are ignored so they cannot block the
-durable cursor. A `Forbidden` result from the App (conversation or sender not
-authorized) is also skipped deliberately. If the App rejects persistence
-because a channel was disabled during the batch, the cursor stays in place;
-the retry uses the host's current routes and skips that removed binding. Pausing
-the Ash Bot does not prevent durable inbound collection.
+Skipped messages do not block the durable cursor. Temporary persistence errors
+leave it unchanged so the platform can replay the batch. Pausing the Ash Bot
+does not prevent durable inbound collection.
 
 ### Reply context
 
@@ -212,7 +163,7 @@ or request headers.
 
 ## Operational limits
 
-- The adapter does not implement QR login, token refresh, `notifyStart` /
+- The adapter does not implement automatic token refresh, `notifyStart` /
   `notifyStop`, typing indicators, `getConfig`, media upload/download, or
   proactive messages.
 - Inbound direct text is the only supported message shape. Attachments are not

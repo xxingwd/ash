@@ -72,10 +72,10 @@ function AgentBoard() {
   const ticking = createMemo(() => ids().some((id) => !!facts.sessions.get(id)?.active_started_at));
   const now = createClock(ticking);
   return (
-    <section class="board-list" aria-label="Agent 看板">
+    <section class="board-list" aria-label="看板">
       <header class="board-header">
         <SidebarToggle side="left" />
-        <h1>Agent 看板</h1>
+        <h1>看板</h1>
         <span class="board-count" aria-label={`${ids().length} 个 Agent`}>
           {ids().length}
         </span>
@@ -341,7 +341,7 @@ function AgentCard(props: { id: string; now: () => number }) {
                     {view().model.split('/').at(-1)}
                   </span>
                 </Show>
-                <Show when={view().active_message_id && view().active_started_at}>
+                <Show when={view().active_turn_id && view().active_started_at}>
                   {(startedAt) => (
                     <span class="agent-card-elapsed" title="本轮已执行时间，包含工具执行和等待">
                       已执行 {formatDuration(Math.max(0, props.now() - Date.parse(startedAt())))}

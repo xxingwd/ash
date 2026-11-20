@@ -1,19 +1,29 @@
 //! A real host with SQLite and the production RPC router; only the model is deterministic.
 use ash_app::{App, AppConfig, Models};
 use ash_core::{
-    MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
-    StopReason,
+    ItemId, ModelClient, ModelEvent, ModelItem, ModelRequest, ModelStream, ModelUsage,
+    ProtocolError, SessionId, StopReason, ToolCallId,
 };
-use std::{sync::Arc, time::Duration};
+use futures::StreamExt;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-struct FixtureModel;
+struct FixtureModel {
+    read_path: PathBuf,
+}
 impl ModelClient for FixtureModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let text = request
-            .context
-            .current()
-            .map(|(input, _)| input.text())
-            .unwrap_or_default();
+        let (text, calls) = request.context.current().map_or_else(
+            || (String::new(), 0),
+            |(input, items)| {
+                (
+                    input.text(),
+                    items
+                        .iter()
+                        .filter(|item| matches!(item.as_ref(), ModelItem::ToolCall(_)))
+                        .count(),
+                )
+            },
+        );
         if text == "fail" {
             return Err(ProtocolError::Upstream {
                 status: 400,
@@ -21,22 +31,69 @@ impl ModelClient for FixtureModel {
             });
         }
         if text == "hold" {
-            return Ok(Box::pin(futures::stream::pending()));
-        }
-        let output = format!("Fixture reply: {text}");
-        let mut events = output
-            .chars()
-            .collect::<Vec<_>>()
-            .chunks(8)
-            .map(|chunk| ModelEvent::Text(chunk.iter().collect()))
-            .collect::<Vec<_>>();
-        events.push(ModelEvent::Stop(StopReason::EndTurn));
-        Ok(Box::pin(futures::stream::unfold(
-            events.into_iter(),
-            |mut events| async move {
+            let mut events = vec![
+                ModelEvent::Reasoning("A held reasoning stream for cancellation.".into()),
+                ModelEvent::Text("Held prefix 😀 selection remains stable. ".into()),
+            ];
+            events.extend((0..40).map(|index| ModelEvent::Text(format!("stream-{index:02} 😀 "))));
+            let prefix = futures::stream::unfold(events.into_iter(), |mut events| async move {
                 let event = events.next()?;
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 Some((Ok(event), events))
+            });
+            return Ok(Box::pin(prefix.chain(futures::stream::pending())));
+        }
+        let mut events = Vec::new();
+        if text == "process long" && calls < 120 {
+            events.push(ModelEvent::Reasoning(format!(
+                "Inspecting fixture batch {}. ",
+                calls / 10 + 1
+            )));
+            for index in calls..calls + 10 {
+                events.push(ModelEvent::ToolCall {
+                    id: ToolCallId::from_provider(format!("fixture-read-{index}")),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": self.read_path}).to_string(),
+                });
+            }
+        } else {
+            let output = if text == "process long" {
+                "Long fixture finished: all reads complete. 😀".to_string()
+            } else {
+                format!("Fixture reply: {text} 😀")
+            };
+            events.push(ModelEvent::Reasoning(
+                "Checking the deterministic fixture. ".into(),
+            ));
+            events.extend(
+                output
+                    .chars()
+                    .collect::<Vec<_>>()
+                    .chunks(4)
+                    .map(|chunk| ModelEvent::Text(chunk.iter().collect())),
+            );
+        }
+        events.push(ModelEvent::Usage(ModelUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(48),
+            reasoning_tokens: Some(12),
+            complete: true,
+            ..Default::default()
+        }));
+        events.push(ModelEvent::Stop(StopReason::EndTurn));
+        let delay = if text.starts_with("history seed ") {
+            2
+        } else if text == "process long" {
+            25
+        } else {
+            80
+        };
+        Ok(Box::pin(futures::stream::unfold(
+            (events.into_iter(), delay),
+            |(mut events, delay)| async move {
+                let event = events.next()?;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                Some((Ok(event), (events, delay)))
             },
         )))
     }
@@ -53,8 +110,12 @@ async fn main() -> anyhow::Result<()> {
         "# Browser fixture\n\nReal filesystem preview.\n",
     )?;
     let config = serde_json::json!({"providers":{"fixture":{"api_key":"fixture-secret","models":{"coding":{"protocol":"openai","context_window":131072}}}}});
-    let models = Models::from_config(serde_json::from_value(config.clone())?)?
-        .with_client("fixture/coding", Arc::new(FixtureModel))?;
+    let models = Models::from_config(serde_json::from_value(config.clone())?)?.with_client(
+        "fixture/coding",
+        Arc::new(FixtureModel {
+            read_path: project_dir.join("README.md"),
+        }),
+    )?;
     let app = Arc::new(
         App::open(
             AppConfig {
@@ -71,14 +132,16 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let session = SessionId::new();
     app.create_session(session, project.id, None, None).await?;
-    app.followup(
-        app.session(session).await?.session.selected_branch_id,
-        MessageId::new(),
-        "browser fixture history".into(),
-        None,
-    )
-    .await?;
-    app.drain(session).await?;
+    for index in 0..36 {
+        app.followup(
+            app.session(session).await?.session.selected_branch_id,
+            ItemId::new(),
+            format!("history seed {index:02}").into(),
+            None,
+        )
+        .await?;
+        app.drain(session).await?;
+    }
     let port = std::env::var("ASH_WEB_FIXTURE_PORT").unwrap_or_else(|_| "8092".into());
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     println!(

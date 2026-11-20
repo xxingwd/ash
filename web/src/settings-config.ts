@@ -28,7 +28,7 @@ export type McpServer = {
 export type ExtensionConfiguration = { mcp_servers: McpServer[]; disabled_skills: string[] };
 export type Skill = { name: string; description: string };
 
-export function readModelOptions(value: string): Record<string, unknown> {
+function readModelOptions(value: string): Record<string, unknown> {
   const options: unknown = JSON.parse(value || '{}');
   if (!options || typeof options !== 'object' || Array.isArray(options))
     throw new Error('模型参数需要是 JSON 对象。');

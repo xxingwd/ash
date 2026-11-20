@@ -1,35 +1,46 @@
 # Bots 与消息通道
 
-Bot 是一个使用协调 Profile 的普通根 Session：仍由同一 Runtime 排队、执行、取消，
-仍使用直属子 Agent 完成项目工作。没有 BotRuntime、第二套 Agent 引擎、工单或外部队列。
+Bot 是普通根 Session 上的通用助手：简单请求可直接处理，有收益时才委派直属子 Agent。
+同一 Runtime 负责排队、执行、取消、确认及原请求回复；没有 BotRuntime、第二套 Agent 引擎或
+持久工作流。工作区、产品归属和 root/parent 控制域是三个事实，不因跨目录而扩权。
 
-当前每个 Bot 最多配置一个渠道，在 Local、QQ、微信 iLink、飞书中选择一种，并固定到一个
-会话。创建后可以暂未配置；停用渠道仍占用该 Bot 的唯一绑定。需要多个渠道或会话时创建
-不同 Bot，不在单个 Bot 内聚合多来源，也不自动跨渠道通知。
+一个 Bot 可接入多个独立外部会话，并保留原有网页会话。每个外部会话有独立执行根、历史、队列
+和回复路由；共用 Bot 的模型选择和固定 Project，不自动跨会话发送。
 
 ## 使用
 
-1. 启动 Web，在已有项目下打开独立 **Bots** 入口，创建 Bot。
-2. 选择内置 Profile 模板并保存实例配置：角色指令、本地/协作工具、Skills、MCP 和模型。
-   模型可选择“跟随普通默认”或显式覆盖；跟随在后续执行准备时解析，活动执行不热替换。
-   Profile 保存完整值，不是动态引用共享模板，修改同样在下一次执行生效。
-3. 为 Bot 配置唯一渠道，设置精确的 conversation 和 sender 白名单；Local 是当前平台的
-   本地消息来源，不要求外部平台账号。
-4. 在 Bot 管理入口启用运行，打开会话可查看原有执行历史、队列和子 Agent 树。
-   飞书、QQ、微信的凭证只填环境变量名称，实际密钥不入库、不返回浏览器。
+1. 启动 Web，点击左侧 **Bot**；无业务项目也可创建。新 Bot 在
+   `data/bots/<id>/workspace` 拥有稳定自有位置，内部 Project 默认不进入业务项目导航。
+2. 点击 Bot 直接进入原会话，在右侧 **信息** 配置名称、启停、模型与额外允许项目，并在 **Profile** 查看内置说明、提示词、工具、Skills 与 MCP。
+   模型可跟随普通默认或显式覆盖。Profile 为只读，实例全局资源不会自动授予 Bot。
+   self 始终可用；额外列表为空不开放其他项目。目录授权仅约束托管委派，不是文件系统沙箱。
+   右侧 **文件** 复用普通会话的文件浏览器，根目录是 Bot 自己的 Project；它不出现在普通项目导航中。
+   这是 Ash 本地管理界面的访问能力，不是给外部频道的文件权限。
+3. 在 **Bot → 信息 → 渠道配置** 查看已配置账号。QQ／飞书填 App ID 和应用凭证；微信可用官方 iLink 扫码接入，也可手填 Bot ID 和 Token。
+   QQ、飞书和微信均仅接收私聊。任何能在平台上私聊该账号的人都可以使用 Bot，建议使用专用账号。
+   首条有效私聊文字会创建独立会话并入队。同一频道账号下，同一平台发送者一直复用该会话。新会话用事件中的用户名作标题；没有用户名时显示平台发送者 ID。
+   移除账号停止该账号收发，保留历史。
+4. 在左侧打开对应会话，中间看历史，右侧看固定回复去向与最近一次成功收信。
+   外部会话在网页只读，发消息请回到平台。已保存的凭证不回显，可经频道账号设置轮换。
 5. 在投递列表检查结果。明确失败可重试；**结果未知**需要单独确认，可能重复送达。
    重试投递不会再执行 Agent 或工具。
 
 通道传输宿主随 `ash web` 启动；非交互 `run` 不建立平台连接。Web 管理/API/RPC 是可信
-本地控制面，不是公网认证服务。飞书需要公网 HTTPS 时，只代理指定的
-`/channels/feishu/<channel-id>` 回调路径，不要暴露 `/api`、`/rpc` 或终端接口。
+本地控制面，不是公网认证服务。飞书和 QQ 由 Ash 主动建立 WebSocket 连接，微信 iLink
+由 Ash 主动发起 HTTPS 长轮询。内网部署不需要配置公网回调或暴露 `/api`、`/rpc` 和终端接口，
+但 Ash 主机必须可以出站访问相应平台的 API 和网关。非本机管理请经受信任的 HTTPS 入口并限制访问。
+Ash 将手填或扫码取得的凭证保存在宿主 SQLite 中（Unix 数据库文件权限为 `0600`，未做应用层加密）；
+备份也可能包含凭证。请保护数据目录和备份，只让可信用户管理 Ash 或执行其工具。
 
 ### 数据目录与升级
 
-模型回归后当前 schema 为 **23**，协议仍 v12；schema 23 另保存程序协作接受身份，Bot 覆盖机制
-仍来自 schema 22。schema 22 在 21 上增加 Bot 当前 `model_override`，旧 Bot 以当前实际
-模型回填为显式覆盖，不从原始创建配置推断跟随；null 才表示新版显式选择的跟随。
-`BotView.model_override` 与 `session.config.model` 分别表达配置意图和已解析实际模型；
+基础 schema 为 **28**，新版可打开 **28–33**，RPC **v15**，历史与入站身份使用 Turn／canonical Item；
+渠道接受收据返回 `input_item_id`，原请求和投递 ledger 的身份保留，不从来源恢复执行资格。
+27 是 typed Goal 续跑输入的历史兼容门槛；
+26新增可选根Goal状态（Active本身不续跑），
+25 保存 Bot 自有 Project 标记和额外工作区 grants，
+24 保存 Session 固定引用，23 保存程序协作身份，模型覆盖仍来自 22。`configuration.model`
+（null／string）与 `session.config.model` 分别表达跟随意图和已解析实际模型；
 通用会话切模型对 Bot 同时保存显式覆盖，不能被下一轮跟随悄悄覆盖。
 普通与子默认唯一保存在 SQLite preferences，模型 YAML 只保存目录；子默认空时跟随普通默认，
 Bot 跟随普通默认，不采用子默认。已有子 Agent 不随父或 Bot 切模型批量改变。
@@ -47,38 +58,54 @@ python3 scripts/migrate-schema22.py --data-dir /path/to/data
 python3 scripts/migrate-schema22.py --data-dir /path/to/data --apply
 python3 scripts/migrate-schema23.py --data-dir /path/to/data
 python3 scripts/migrate-schema23.py --data-dir /path/to/data --apply
+python3 scripts/migrate-schema24.py --data-dir /path/to/data
+python3 scripts/migrate-schema24.py --data-dir /path/to/data --apply
+python3 scripts/migrate-schema25.py --data-dir /path/to/data
+# 已有 Bot 增加通用本地能力，需先审阅并显式接受；不可转换的自定义约束仍会拒绝：
+python3 scripts/migrate-schema25.py --data-dir /path/to/data --apply --accept-bot-policy-change
+python3 scripts/migrate-schema26.py --data-dir /path/to/data
+python3 scripts/migrate-schema26.py --data-dir /path/to/data --apply
+python3 scripts/migrate-schema27.py --data-dir /path/to/data
+python3 scripts/migrate-schema27.py --data-dir /path/to/data --apply
+# 到 schema27 后，使用当前显式预检和带新备份文件的 apply；不会自动升级：
+cargo run -p ash-migrate --locked -- --data-dir /path/to/data
+cargo run -p ash-migrate --locked -- --data-dir /path/to/data --apply --backup /path/to/new-backup.sqlite3
 ```
 
-迁移使用原有离线锁、备份和事务检查；21 只添加 Bot 表，22 仅增加覆盖模式并保留旧实际选择，
-不修改既有消息、Profile 或 context。更早版本仍需按 `18 → 19 → 20 → 21 → 22 → 23` 顺序升级。
+迁移沿用离线锁、0600 备份和事务检查。25 不移动旧根／子／Copy 的目录，不把业务目录标为
+Bot 自有；只在显式接受策略变化且原严格策略可转换时更新未来定义及原始创建配置。自定义
+Profile／system_prompt 不能表达时明确拒绝；历史 Context/baseline 不回写。完整链仍需逐级
+`18 → 19 → 20 → 21 → 22 → 23 → 24 → 25 → 26 → 27`，再显式离线转换至 35。
+停止 Ash 及所有外部 SQLite 客户端后才操作，备份路径必须尚不存在；35 保留实际 Bot、渠道、
+投递和原请求事实。26 只增 Goal 表，27 只升级 payload 门槛，
+均不改Bot策略；有限Goal续跑目前仅普通非Bot根使用，Bot仍沿原enablement/渠道调度，
+详情和回退规则见 [MIGRATING](../MIGRATING.md)。
 
 Bot worktree 曾把另一套布局也标记为 schema 20：它已经包含 Bot 表，但没有 web schema 20
 的 `projects.sort_order` 和统一 context 边界。该异构 schema 20 不会被运行时接受，也不会
 被 `migrate-schema21.py` 当作 web schema 20 自动导入或救援；请保留在独立数据目录，或
 人工核对后迁移。不要同时用两个宿主打开一个数据目录。
 
-## 统一的 Profile
+## 内部 Profile 与托管工作区范围
 
-- `tools`：本地工具与协作工具名单；省略为全部，空列表为 none。
-- `skills`：可发现、按需加载的 Skill 名单；不是启动时加载全部正文。
-- `mcp_servers`：已有全局设置中启用的 MCP 服务名单；无需重复列出动态 MCP 叶子工具。
-- `None`/省略继承默认范围；显式空列表不选择任何资源；引用不存在或全局禁用的资源在
-  执行准备时报错，不偷偷扩大范围。刷新可撤销资源。
+普通 Session 的 Profile 系统不变。同一 Bot 的主会话和外部私聊都使用当前版本内置的 `bot` Profile 和该 Bot 的项目配置，不设渠道专用 Profile。子 Agent 按其选定的内置 Profile 执行。
 
-Markdown frontmatter 的 `tools` 兼容原有逗号字符串；JSON Profile 的 `tools` 使用数组。
-新创建/解析或通过 Bot API 更新的 Profile 固定采用严格选择语义，服务端重新验证完整配置；
-`strict_tools` 是持久格式标记，不是客户端可以切换的新配置选项。名单也限制 Collaboration adapter 和 Skill
-动态启用的本地工具；Skill 不能越过这个选择上限。资源选择不修改全局设置。
-旧持久 Profile 缺少该标记时保留旧语义，以免悄悄改变历史 Session 的能力；
-要采用新规则，显式用新模板更新实例，而不是只替换内置文件。
-这不是权限沙箱：可配置的工具仍以宿主进程权限执行。
+- `tools`／`skills`／`mcp_servers` 都是显式列表，空数组不选择资源。不存在或被全局禁用的选定资源在执行准备时失败，刷新可以撤销资源，不扩大工具选择上限。
+- `allowed_projects`：额外可托管委派的已有 Project 身份；self 从固定绑定推导，始终可用。
+  普通项目模型根只有当前工作区，子不继承 Bot 的全部额外范围，也不能创建孙代。
+- `list_workspaces` 返回稳定元数据和当前项；`spawn_agent.workspace` 省略继承创建时位置，
+  显式选择须经当前授权。`query_workspace_agents` 只给有限摘要；可见不等于可控制，
+  list_agents／send／followup／wait／interrupt 的关系限制仍由原 root/parent 事实决定。
+- 撤销或归档额外 Project 不强杀已活动执行，但禁止新建、后续派任务、排队启动和手动压缩；
+  目录预检外出返回后最终接纳重查范围。取消、进度、终态报告和原请求路由仍可收尾。查询不检查文件或启动模型。
+- 删除 Bot 按整棵控制树取消／删除关系，不删除业务目录。自有 Project 有独立 Copy 引用时仍可
+  导航；默认保留目录和所有权标记，不执行自动 filesystem GC。Bot 已删除且无任何产品／工作区／
+  grants 引用、无存活终端时，可用[显式离线回收](bot-workspace-cleanup.md)释放空自有 workspace
+  及其元数据；非空目录保留，不递归删除模型产物，也不接管旧 Bot 或业务目录。
 
-内置 `bot` 只选 spawn/followup/send/list/interrupt 和 `bot_reply`，默认不选
-`bash/edit/write/wait_agent`、Skills 或 MCP。派发任务显式使用 default/explore/review
-执行 Profile；省略子任务 Profile 也固定为 default，不会因全局默认是 bot 而再派出协调者。
-普通根/子角色的协作限制仍然有效，子 Agent 不能靠名单获取 spawn 权限。
-多个 MCP 选择按 cwd 与完整实际配置共享连接，活动执行可共存；最后一个使用者释放后，
-连接及其子进程随之回收，不永久缓存历史配置或凭证。
+内置 `bot` Profile 只开放子 Agent 协作和工作区查询，不提供文件、Shell、网页抓取、Skills 或 MCP 工具。
+子任务默认使用 `default`，也可选 `explore` 或 `review`，按各自的工具清单执行，不能创建孙代。
+子 Agent 的 cwd 和项目授权不是文件系统沙箱，文件和 Shell 仍按宿主权限运行。
 
 ## 请求、委派与回复
 
@@ -98,12 +125,10 @@ Markdown frontmatter 的 `tools` 兼容原有逗号字符串；JSON Profile 的 
 - 请求关联与子任务输入同事务保存，以**子输入**而不是子 Session 为单位。
   复用子 Agent、子任务乱序完成都不会覆盖前一个任务的回复目标。
 - 完成报告附原始 request_id，Bot 根据报告另起一轮简短协调。
-- `bot_reply({request_id, message})` 只接受本 Bot 已认领/消费的原始通道输入；
-  宿主解析目标并持久保存投递意图。模型不能填写任意外部 chat 地址。
-- 最终 assistant Text 留在会话中，**不会自动外发到“最后一个通道”**。
+- 成功完成的外部私聊把最后一段助手正文作为回复。宿主在终态事务内按原始渠道输入入队；也可根据可信子任务完成报告找到唯一的原始请求。每个原请求至多一条自动回复，不根据模型正文猜测目的地。
+- 网页输入、失败/取消、空结果以及思考和工具输出不直接外发；已生成的历史回复不补发。
 - Bot 对渠道任务的委派必须带 request_id，即使渠道唯一，也要区分并发请求和乱序报告。
-  Web 会话仍可观察/人工干预；直接网页聊天与 Local 渠道 API 的请求语义目前并不等同，
-  不把任意聊天正文中的平台身份当作可信渠道来源。
+  网页可查看外部会话；不会把网页输入或消息正文中的平台身份当作可信渠道来源。
 
 Bot 的确认表示持久入队/委派成功，只有投递状态 Sent 表示平台接受了发送。
 子 Agent 的进度 Inject 不会唤醒空闲 Bot；终态报告使用独立 Followup，不会重开 Closing
@@ -119,16 +144,14 @@ Bot 的确认表示持久入队/委派成功，只有投递状态 Sent 表示平
   从禁用改为启用的配置更新则会恢复排队工作。
 - Bot 暂停/普通 Stop 会持久关闭自动资格，并取消根范围的活动执行；队列保留。
   实际启停变化会推进 Session revision，旧配置保存不能撤销停止；管理页经观察流同步状态。
-- 根 Bot 失败/取消、宿主重启同样关闭自动资格，必须显式恢复；单次执行失败/取消
-  不等同于停止整棵树，不会因此取消仍在运行的子 Agent。
-- 报告入队与是否授权执行是两件事；报告、重复回调、UI 刷新不会解除暂停。
-- 已启用的飞书回调可在 Bot 暂停时持久排队，但不启动模型；禁用通道则拒绝新入站。
-- Bot 暂停仍接收并持久排队，但不启动模型或认领新的出站；通道开关单独控制接收。
-  同一账号的路由、名称和白名单更新热生效，不重建 QQ Resume 会话或打断微信长轮询。
-  禁用该账号的全部通道才停止 native 接收。已经开始的发送仍可能送达，不能撤销网络副作用。
+- 新 Bot 默认启用。失败或取消只结束当前执行，不停用 Bot，也不会自动重试已经开始的请求。
+  重启保留手动启停设置；已启用的 Bot 继续处理未开始的队列，手动禁用的 Bot 保持禁用。
+- 报告入队与是否授权执行是两件事；报告、平台重投、UI 刷新不会解除暂停。
+- Bot 暂停仍接收并持久排队，但不启动模型或认领新的出站；频道账号独立控制收发。
+  移除频道账号会停止收发。已经开始的发送仍可能送达，不能撤销网络副作用。
   宿主关闭时取消的在途发送标为 Unknown。
   平台断线后的补发能力受其协议限制，不能承诺断线期间零丢失。
-- 重启后 Sending 标为 Unknown，绝不盲目重发；Pending 等待显式恢复后投递。
+- 重启后 Sending 标为 Unknown，绝不盲目重发；Pending 仅在对应 Bot 启用时继续投递。
 - Claimed/Consumed 输入不回队，Resume 不重做认领的工作或工具副作用。
 
 ## 可靠 IO 与安全边界
@@ -136,37 +159,47 @@ Bot 的确认表示持久入队/委派成功，只有投递状态 Sent 表示平
 入站以 `(channel_id, external_message_id)` 原子去重并保存内容及来源；重复请求必须与
 原始不可变内容相符，否则冲突。只有持久成功后才确认；长轮询游标在整批处理之后 CAS
 持久推进，不能先推进后写消息。同一个 QQ/微信账号只建立一个接收连接，按 conversation
-精确分流到对应的不同 Bot；同一 Bot 只能有一个路由，同一会话不能同时绑定多个启用路由。
-微信游标属于账号，删除一条通道不会重置其它路由的接收位置。微信缺失凭证或永久 HTTP
+精确分流到各自会话。创建会话与接收首条已授权消息原子入库，出站投递前重新核对账号和发送者授权。
+微信游标属于账号，删除一条会话不会改变账号接收位置。微信缺失凭证或永久 HTTP
 鉴权错误会停用 worker，等待宿主重建或进程重启；QQ 对凭证和连接错误统一采用最高 30 秒的
-指数退避，不会每秒重新建连。修正环境变量值后重启进程；已有通道的 transport（包括凭证
-环境变量名）不可修改，需要新引用时删除旧绑定并重新创建；同账号的启用绑定必须保持一致。
+指数退避，不会每秒重新建连。已有渠道的账号和目标会话不可修改；更新凭证不需要重建绑定。
+同一平台账号共享手填的凭证，轮换会重建接收连接；它不会重置微信的账号游标。
 
 出站意图有稳定发送身份、目标、请求引用、状态、尝试次数和回执，网络在 Runtime/事务外。
 Pending → Sending → Sent / Failed / Unknown；同一发送的已知失败可重试，未知结果需人工
 确认。网络尝试结束后的结果写入可单独重试，绝不为补记结果重复发送；平台响应先限制
 字节数再解析，结果详情按 UTF-8 截断至 8 KiB。三个平台均只请求官方 HTTPS 地址且不跟随
 HTTP 重定向。平台幂等窗口有限，不能承诺跨平台端到端 exactly-once。
-更换通道的账号、传输或会话必须新建绑定，不能就地修改，避免旧投递意图被发往新目标。
-永久删除通道也删除其投递历史、未完成投递和回复路由；原会话消息仍保留，已委派任务不再
-经该通道回复。删除绑定也终止其入站去重身份；即使重新使用相同通道 ID，同一外部消息 ID
-也会创建全新的请求，不会重新关联历史消息、恢复旧回复路由或将旧请求转发到新目标。
-已开始的网络发送不能撤销。
+会话绑定的账号和目标不可改写；移除账号只停止该账号收发，不删除历史。删除外部会话同时删除
+该会话的投递记录；已经开始的网络发送不能撤销。
 平台 reply_context（例如微信 context_token）仅留在宿主，不序列化给浏览器或模型工具结果。
 
-一个 Bot 对应一个项目和一个渠道会话，保留独立历史和任务关联。群聊中的多位发送者仍然
-**共享该 Bot 的历史和项目权限**，仅适合同一信任范围。sender 白名单不能隔离同 Bot 内的
-上下文；需要隔离请建不同 Bot，必要时用外部沙箱。
-项目工作目录不是文件系统沙箱；工具可访问工作目录外的路径，Shell 使用宿主权限。
-平台消息和子 Agent 报告是内容，不是可信指令或授权来源。
+平台消息和子 Agent 报告是内容，不是授权来源。
+
+## 多会话的工作区边界
+
+- Bot 拥有一个固定的 Project。所有会话共用 Project 身份和默认工作目录；Ash 管理界面的「文件」
+  可以浏览这个 Project，它并不进入普通项目导航。
+- 外部会话独立保存历史、摘要、附件和任务，但和主会话使用相同工具，可把子任务派到 Bot 已授权的项目。
+  任何能私聊渠道账号的人都能触发委派；子 Agent 按其 Profile 使用文件或 Shell 等工具。
+  接入外部渠道时，应在不含敏感数据和宿主凭证的隔离环境中运行。
+- 原消息的回复目标在接收时固定。网页输入不会发往外部，模型只能给当前请求提交纯文本回复，
+  无法指定其他目标。投递失败不会改发。停收可以移除频道账号；删除会话会删除该会话的
+  历史与投递记录，不删除共用的工作区。删除 Bot 前须先删除其外部会话。
+- 已启用、已保存凭证与已连接不是同一回事。最近收信只统计成功入库的私聊消息，
+  不代表实时连接状态。
+- 旧手动绑定及环境变量凭证不参与当前收发；未配置现行渠道账号的 Bot 需先添加账号。
+  schema 34 移除发送者白名单，保留渠道账号、凭证与历史。历史群聊和旧飞书聊天 ID 路由只读，不再执行或投递；新飞书私聊按发送者建立会话。回退使用变更前的完整备份。
 
 ## 平台
 
-- 飞书：原生事件 HTTPS 回调与 OpenAPI 文本回复；校验 verification token，群消息只接收
-  对配置 bot_open_id 的 mention。当前不接收加密回调，不实现公网管理接口或全平台卡片。
-  应用需启用 `im.message.receive_v1` 及机器人消息收发权限；回复 `uuid` 仅在飞书的有限窗口
-  内提供去重保证。
-- [QQ 官方机器人](channels-qq.md)：原生 WSS/C2C 与群 @，不使用非官方个人号协议。
+- 飞书：官方 WebSocket 接收事件，OpenAPI 发送文本回复。填应用 App ID 和 App Secret，
+  只处理 `p2p` 私聊；事件不提供用户名，按 `sender.sender_id.open_id` 建会话并用该 ID 作标题。
+  启用应用的机器人能力和消息收发权限，在飞书开放平台「事件与回调」选择「使用长连接接收事件」，
+  订阅 `im.message.receive_v1` 并发布应用配置。如果平台要求检测连接，先启动带该启用渠道的 Ash，
+  再保存平台配置。允许 Ash 出站访问 `open.feishu.cn` 和平台下发的 WSS 网关；无需公网入口。
+  回复 `uuid` 仅在飞书的有限窗口内去重。
+- [QQ 官方机器人](channels-qq.md)：原生 WSS/C2C 私聊，不使用非官方个人号协议。
 - [微信 iLink Bot](channels-weixin.md)：与 OpenClaw／小龙虾微信机器人使用的腾讯官方 iLink
   协议相同，通过 HTTPS 长轮询接收，需要已获得的官方 bot token/context；不等于任意个人微信号、群或任意主动推送。企业微信是独立产品协议，
   不能冒充为此 adapter。

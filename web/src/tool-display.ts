@@ -1,28 +1,45 @@
-import type { Message, Part, ToolResult, ToolSummary, ToolPreview } from './protocol';
-export type Tool = { name: string; preview: ToolPreview };
-export type ToolCall = Tool & { id: string; partId: string; inputReadable: boolean; summary?: ToolSummary };
-const calls = new WeakMap<Part, ToolCall>();
-export function toolOf(part: Part): ToolCall | undefined {
-  const b = part.body;
-  if (b.kind !== 'tool') return;
-  const saved = calls.get(part);
-  if (saved) return saved;
-  const progress = b.progress;
-  const call: ToolCall = {
-    id: b.call_id,
-    partId: part.id,
-    name: b.name,
-    inputReadable: progress.kind !== 'preparing',
-    preview: progress.preview,
-    summary: progress.kind === 'finished' ? progress.result : undefined,
-  };
-  calls.set(part, call);
-  return call;
+import type { Json, MessageContentView, ToolResource } from './protocol';
+
+/** Item detail results use Rust's externally tagged Result, not the old tool-result DTO. */
+export function toolResult(value: Json): {
+  text: string;
+  failed: boolean;
+  attachments: MessageContentView[];
+} {
+  const record = (value: Json) =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+  const result = record(value);
+  if (typeof result?.Err === 'string') return { text: result.Err, failed: true, attachments: [] };
+  const output = result && record(result.Ok);
+  if (!output) return { text: JSON.stringify(value, null, 2), failed: false, attachments: [] };
+  const attachments: MessageContentView[] = [];
+  if (Array.isArray(output.attachments))
+    output.attachments.forEach((attachment, index) => {
+      const content = record(attachment);
+      if (typeof content?.Text === 'string')
+        attachments.push({ kind: 'text', text: content.Text, truncated: false });
+      const image = content && record(content.Image);
+      if (typeof image?.media_type === 'string')
+        attachments.push({ kind: 'image', content_index: index, media_type: image.media_type, alt: null });
+    });
+  return { text: typeof output.text === 'string' ? output.text : '', failed: false, attachments };
 }
 
-/** Tool results contain status and tool output; input bodies have their own Steps. */
-export function toolOutputText(result: ToolResult) {
-  return result.kind === 'error' ? result.error : result.text;
+export function toolResourceText(value: ToolResource | null, directory?: string): string {
+  if (!value) return '';
+  switch (value.kind) {
+    case 'file': {
+      const path = displayPath(value.path, directory);
+      if (value.limit) return `${path}:${value.line ?? 1}–${(value.line ?? 1) + value.limit - 1}`;
+      return value.line ? `${path}:${value.line}` : path;
+    }
+    case 'edit':
+      return displayPath(value.path, directory);
+    case 'url':
+      return displayUrl(value.url);
+    case 'session':
+      return value.session_id;
+  }
 }
 
 /** Format snake_case tool names for display without changing their identifiers. */
@@ -60,54 +77,4 @@ export function displayUrl(url: string) {
       return encoded;
     }
   });
-}
-
-/** Collapsed header text. Bash cwd and other secondary arguments stay in the expanded input. */
-export function headerLabel(tool: Tool, directory?: string) {
-  const preview = tool.preview;
-  const resource = preview.resource;
-  const path = resource && (resource.kind === 'file' || resource.kind === 'edit') ? resource.path : undefined;
-  let text = path ? displayPath(path, directory) : preview.description;
-  if (resource?.kind === 'file' && resource.read) {
-    const first = resource.line ?? 1;
-    if (resource.limit) text += `:${first}–${first + resource.limit - 1}`;
-    else if (resource.line) text += `:${first}`;
-  }
-  if (resource?.kind === 'url') text = displayUrl(resource.url);
-  return {
-    text,
-    title: path ?? (resource?.kind === 'url' ? resource.url : preview.description),
-    changes: preview.changes ?? undefined,
-  };
-}
-
-/** Consecutive reads join a group once running; the first member owns the group key. */
-export function readGroups(messages: readonly Message[]) {
-  const groups = new Map<string, ToolCall[]>();
-  for (const message of messages) {
-    let group: ToolCall[] | undefined;
-    let previous: number | undefined;
-    for (const part of message.parts) {
-      if (previous !== undefined && part.position !== previous + 1) group = undefined;
-      previous = part.position;
-      if ((part.body.kind === 'text' || part.body.kind === 'reasoning') && !part.body.text) continue;
-      if (part.body.kind !== 'tool' || part.body.progress.kind === 'preparing') {
-        group = undefined;
-        continue;
-      }
-      const call = toolOf(part);
-      if (!call || call.preview.resource?.kind !== 'file' || !call.preview.resource.read) {
-        group = undefined;
-        continue;
-      }
-      if (group) {
-        group.push(call);
-        groups.set(part.id, []);
-      } else {
-        group = [call];
-        groups.set(part.id, group);
-      }
-    }
-  }
-  return groups;
 }

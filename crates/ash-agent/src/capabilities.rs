@@ -4,23 +4,11 @@ use std::{
 };
 
 use ash_core::{
-    AshError, EffectiveContext, Item, Tool, ToolContribution, ToolDefinition, ToolEffect,
+    AshError, EffectiveContext, ModelItem, Tool, ToolContribution, ToolDefinition, ToolEffect,
     ToolError, ToolOutput, ToolPolicy, ToolPreview,
 };
 
 use crate::{Agent, Profile};
-
-/// Collaboration tools that may be unavailable in a given role but are still
-/// valid profile entries. Unknown names remain configuration errors.
-const COLLABORATION_TOOLS: [&str; 7] = [
-    "spawn_agent",
-    "send_message",
-    "followup_task",
-    "wait_agent",
-    "list_agents",
-    "interrupt_agent",
-    "bot_reply",
-];
 
 /// Tools and skill activations owned by one execution, never shared with Agent definitions.
 #[derive(Clone)]
@@ -32,26 +20,29 @@ pub(crate) struct Capabilities {
     model_entries: Vec<ModelTool>,
 }
 
-/// A model-facing entry. `mcp_call` carries only its definition because calls
-/// resolve to a selected target before Runner applies that target's policies.
+/// A model-facing entry. Search and call share the same execution-owned MCP targets.
+/// Runner still applies policies to the resolved target, not the call envelope.
 #[derive(Clone)]
 enum ModelTool {
     Direct(Arc<dyn Tool>),
-    McpCall(ToolDefinition),
+    McpCall {
+        definition: ToolDefinition,
+        targets: Arc<[Arc<dyn Tool>]>,
+    },
 }
 
 impl ModelTool {
     fn name(&self) -> &str {
         match self {
             Self::Direct(tool) => tool.name(),
-            Self::McpCall(definition) => &definition.name,
+            Self::McpCall { definition, .. } => &definition.name,
         }
     }
 
     fn definition(&self) -> ToolDefinition {
         match self {
             Self::Direct(tool) => tool.definition(),
-            Self::McpCall(definition) => definition.clone(),
+            Self::McpCall { definition, .. } => definition.clone(),
         }
     }
 }
@@ -81,19 +72,20 @@ impl Capabilities {
 
     fn profile_tools(
         &self,
+        agent: &Agent,
         profile: &Profile,
         available: &[Arc<dyn Tool>],
     ) -> Result<Vec<Arc<dyn Tool>>, AshError> {
-        if !profile.strict_tools() {
-            return profile.select_tools(available);
-        }
         let names = profile.tools();
         if let Some(names) = names {
             let unknown = names
                 .iter()
                 .filter(|name| {
                     !available.iter().any(|tool| tool.name() == name.as_str())
-                        && !COLLABORATION_TOOLS.contains(&name.as_str())
+                        && !agent.extensions.iter().any(|source| {
+                            self.source_tools.contains_key(source.id())
+                                && source.tool_names().contains(&name.as_str())
+                        })
                 })
                 .collect::<Vec<_>>();
             if !unknown.is_empty() {
@@ -111,7 +103,7 @@ impl Capabilities {
             .filter(|tool| match self.policy(tool.name()) {
                 Some(ToolPolicy::Mcp) => Self::mcp_selected(profile),
                 Some(ToolPolicy::Skill) => Self::skills_selected(profile),
-                Some(ToolPolicy::Selected | ToolPolicy::Always) | None => {
+                Some(ToolPolicy::Selected) | None => {
                     names.is_none_or(|names| names.iter().any(|name| name == tool.name()))
                 }
             })
@@ -156,12 +148,13 @@ impl Capabilities {
             self.source_tools.insert(kind, tools);
         }
         let available = self.available(agent).cloned().collect::<Vec<_>>();
+        let has_mcp = self
+            .source_tools
+            .values()
+            .any(|source| source.policy == ToolPolicy::Mcp);
         let mut names = BTreeSet::new();
         for tool in &available {
-            if self
-                .source_tools
-                .values()
-                .any(|source| source.policy == ToolPolicy::Mcp)
+            if has_mcp
                 && matches!(
                     tool.name(),
                     crate::mcp_discovery::SEARCH | crate::mcp_discovery::CALL
@@ -178,31 +171,22 @@ impl Capabilities {
             }
         }
         let selected = match &agent.config.profile {
-            Some(profile) => self.profile_tools(profile, &available)?,
+            Some(profile) => self.profile_tools(agent, profile, &available)?,
             None => available,
         };
-        let previous = std::mem::replace(&mut self.selected_tools, selected);
-        if !agent
-            .config
-            .profile
-            .as_ref()
-            .is_some_and(Profile::strict_tools)
-        {
-            // Legacy profiles retain every source adapter regardless of its id.
-            let adapters = self
-                .source_tools
-                .values()
-                .filter(|contribution| {
-                    matches!(contribution.policy, ToolPolicy::Always | ToolPolicy::Skill)
-                })
-                .flat_map(|contribution| contribution.tools.iter().cloned())
-                .collect::<Vec<_>>();
-            self.enable(adapters);
-        }
+        // Keep the order of surviving definitions while adopting refreshed executors.
+        let mut selected = selected;
+        selected.sort_by_key(|tool| {
+            self.selected_tools
+                .iter()
+                .position(|previous| previous.name() == tool.name())
+                .unwrap_or(usize::MAX)
+        });
+        self.selected_tools = selected;
         if let Some(skill) = context.active_skill() {
-            self.enable_names(agent, &skill.tools)?;
+            self.validate_tool_names(agent, &skill.tools)?;
         }
-        let loaded_tools = context
+        for name in context
             .skills()
             .iter()
             .filter(|skill| self.loaded_skills.contains(&skill.name))
@@ -211,70 +195,34 @@ impl Capabilities {
                 self.available(agent)
                     .any(|tool| tool.name() == name.as_str())
             })
-            .cloned()
-            .collect::<Vec<_>>();
-        self.enable_names(agent, &loaded_tools)?;
-        // Retain surviving definitions in their previous order, using current executors.
-        let selected = std::mem::take(&mut self.selected_tools);
-        self.selected_tools = previous
-            .iter()
-            .filter_map(|previous| selected.iter().find(|tool| tool.name() == previous.name()))
-            .cloned()
-            .collect();
-        self.enable(selected);
+        {
+            self.validate_tool_name(agent, name)?;
+        }
         self.refresh_model_entries(agent)?;
         Ok(())
     }
 
-    fn requested_tools(
-        &self,
-        agent: &Agent,
-        output: &ToolOutput,
-    ) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
-        output
-            .effects
-            .iter()
-            .flat_map(|effect| match effect {
-                ToolEffect::SkillLoaded { tools, .. } => tools,
-            })
-            .map(|name| self.find_loadable(agent, name).cloned())
-            .collect()
-    }
-
-    fn find_loadable<'a>(
-        &'a self,
-        agent: &'a Agent,
-        name: &str,
-    ) -> Result<&'a Arc<dyn Tool>, ToolError> {
-        let tool = self.find_available(agent, name)?;
-        if let Some(profile) = agent
-            .config
-            .profile
-            .as_ref()
-            .filter(|profile| profile.strict_tools())
-        {
-            if !self
-                .selected_tools
-                .iter()
-                .any(|selected| selected.name() == name)
-            {
+    fn validate_tool_name(&self, agent: &Agent, name: &str) -> Result<(), ToolError> {
+        if self.selected_tools.iter().any(|tool| tool.name() == name) {
+            return Ok(());
+        }
+        if let Some(profile) = &agent.config.profile {
+            if self.available(agent).any(|tool| tool.name() == name) {
                 return Err(ToolError::Execution(format!(
                     "profile {} does not allow skill to enable tool: {name}",
                     profile.name()
                 )));
             }
         }
-        Ok(tool)
+        Err(ToolError::Execution(format!(
+            "unregistered capability tool: {name}"
+        )))
     }
 
-    fn find_available<'a>(
-        &'a self,
-        agent: &'a Agent,
-        name: &str,
-    ) -> Result<&'a Arc<dyn Tool>, ToolError> {
-        self.available(agent)
-            .find(|tool| tool.name() == name)
-            .ok_or_else(|| ToolError::Execution(format!("unregistered capability tool: {name}")))
+    fn validate_tool_names(&self, agent: &Agent, names: &[String]) -> Result<(), ToolError> {
+        names
+            .iter()
+            .try_for_each(|name| self.validate_tool_name(agent, name))
     }
 
     pub(crate) fn validate_output(
@@ -282,7 +230,9 @@ impl Capabilities {
         agent: &Agent,
         output: &ToolOutput,
     ) -> Result<(), ToolError> {
-        self.requested_tools(agent, output).map(|_| ())
+        output.effects.iter().try_for_each(|effect| match effect {
+            ToolEffect::SkillLoaded { tools, .. } => self.validate_tool_names(agent, tools),
+        })
     }
 
     pub(crate) fn apply_output(
@@ -290,11 +240,7 @@ impl Capabilities {
         agent: &Agent,
         output: &ToolOutput,
     ) -> Result<(), ToolError> {
-        let tools = self.requested_tools(agent, output)?;
-        if !tools.is_empty() {
-            self.enable(tools);
-            self.refresh_model_entries(agent)?;
-        }
+        self.validate_output(agent, output)?;
         for effect in &output.effects {
             match effect {
                 ToolEffect::SkillLoaded { name, .. } => {
@@ -305,29 +251,12 @@ impl Capabilities {
         Ok(())
     }
 
-    fn enable_names(&mut self, agent: &Agent, names: &[String]) -> Result<(), ToolError> {
-        let tools = names
-            .iter()
-            .map(|name| self.find_loadable(agent, name).cloned())
-            .collect::<Result<Vec<_>, _>>()?;
-        self.enable(tools);
-        Ok(())
-    }
-
-    fn enable(&mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
-        for tool in tools {
-            if !self
-                .selected_tools
-                .iter()
-                .any(|enabled| enabled.name() == tool.name())
-            {
-                self.selected_tools.push(tool);
-            }
-        }
-    }
-
-    pub(crate) fn apply_items(&mut self, agent: &Agent, items: &[Item]) -> Result<(), ToolError> {
-        for call in items.iter().filter_map(Item::tool_call) {
+    pub(crate) fn apply_items(
+        &mut self,
+        agent: &Agent,
+        items: &[ModelItem],
+    ) -> Result<(), ToolError> {
+        for call in items.iter().filter_map(ModelItem::tool_call) {
             if let Ok(output) = &call.result {
                 self.apply_output(agent, output)?;
             }
@@ -340,17 +269,12 @@ impl Capabilities {
     }
 
     fn refresh_model_entries(&mut self, agent: &Agent) -> Result<(), ToolError> {
-        let mcp = self
+        let mut mcp_sources = self
             .source_tools
             .values()
-            .filter(|contribution| contribution.policy == ToolPolicy::Mcp)
-            .flat_map(|contribution| &contribution.tools)
-            .collect::<Vec<_>>();
-        if !self
-            .source_tools
-            .values()
-            .any(|source| source.policy == ToolPolicy::Mcp)
-        {
+            .filter(|source| source.policy == ToolPolicy::Mcp)
+            .peekable();
+        if mcp_sources.peek().is_none() {
             self.model_entries = self
                 .selected_tools
                 .iter()
@@ -364,7 +288,10 @@ impl Capabilities {
             .profile
             .as_ref()
             .is_none_or(|profile| profile.mcp_servers() != Some([].as_slice()));
-        let names = mcp.iter().map(|tool| tool.name()).collect::<BTreeSet<_>>();
+        let names = mcp_sources
+            .flat_map(|source| &source.tools)
+            .map(|tool| tool.name())
+            .collect::<BTreeSet<_>>();
         let (mcp, direct): (Vec<_>, Vec<_>) = self
             .selected_tools()
             .cloned()
@@ -374,10 +301,14 @@ impl Capabilities {
             .map(ModelTool::Direct)
             .collect::<Vec<_>>();
         if gateway_enabled {
+            let targets: Arc<[_]> = mcp.into();
             entries.push(ModelTool::Direct(crate::mcp_discovery::search_tool(
-                mcp.into(),
+                targets.clone(),
             )?));
-            entries.push(ModelTool::McpCall(crate::mcp_discovery::call_definition()?));
+            entries.push(ModelTool::McpCall {
+                definition: crate::mcp_discovery::call_definition()?,
+                targets,
+            });
         }
         self.model_entries = entries;
         Ok(())
@@ -391,7 +322,7 @@ impl Capabilities {
     ) {
         match self.model_entries.iter().find(|tool| tool.name() == name) {
             Some(ModelTool::Direct(tool)) => tool.finish_preview(preview, output),
-            Some(ModelTool::McpCall(_)) => preview.changes = output.changes,
+            Some(ModelTool::McpCall { .. }) => preview.changes = output.changes,
             None => {}
         }
     }
@@ -409,23 +340,16 @@ impl Capabilities {
             .ok_or_else(|| ToolError::Execution(format!("unknown tool: {name}")))?;
         match entry {
             ModelTool::Direct(tool) => Ok((tool.as_ref(), arguments)),
-            ModelTool::McpCall(_) => crate::mcp_discovery::resolve_call(
-                self.selected_tools().filter(|tool| {
-                    self.source_tools
-                        .values()
-                        .filter(|source| source.policy == ToolPolicy::Mcp)
-                        .flat_map(|source| &source.tools)
-                        .any(|candidate| candidate.name() == tool.name())
-                }),
-                arguments,
-            ),
+            ModelTool::McpCall { targets, .. } => {
+                crate::mcp_discovery::resolve_call(targets.iter(), arguments)
+            }
         }
     }
 
     pub(crate) fn preview(&self, name: &str, input: &serde_json::Value) -> ToolPreview {
         match self.model_entries.iter().find(|tool| tool.name() == name) {
             Some(ModelTool::Direct(tool)) => tool.preview(input),
-            Some(ModelTool::McpCall(_)) | None => ToolPreview::generic(input),
+            Some(ModelTool::McpCall { .. }) | None => ToolPreview::generic(input),
         }
         .bounded()
     }
@@ -460,24 +384,65 @@ mod tests {
             .unwrap()
     }
 
-    fn legacy_agent() -> Agent {
-        let tools = ["read", "write"]
-            .map(|name| ash_core::define_tool(name, name, |_, (): ()| async { Ok("ok") }).unwrap())
-            .to_vec();
-        Agent::new(ModelId::new("test"), tools)
-            .configure(&AgentConfig::new(
-                ModelId::new("test"),
-                Some(
-                    Profile::legacy("empty", "---\ndescription: empty\ntools: ''\n---\nnone")
-                        .unwrap(),
-                ),
-                None,
-            ))
-            .unwrap()
-    }
-
     fn tool(name: &str, description: &str) -> Arc<dyn Tool> {
         ash_core::define_tool(name, description, |_, (): ()| async { Ok("ok") }).unwrap()
+    }
+
+    struct Vocabulary {
+        source: &'static str,
+        names: &'static [&'static str],
+    }
+    #[async_trait::async_trait]
+    impl ash_core::Extension for Vocabulary {
+        fn id(&self) -> &str {
+            self.source
+        }
+        fn tool_names(&self) -> &[&str] {
+            self.names
+        }
+        async fn prepare(
+            &self,
+            _: &ash_core::PrepareContext<'_>,
+        ) -> Result<ash_core::PrepareOutput, AshError> {
+            Ok(ash_core::PrepareOutput::default())
+        }
+    }
+
+    #[test]
+    fn a_role_sources_declaration_does_not_require_product_names() {
+        let profile = Profile::parse(
+            "worker",
+            "---\ndescription: worker\ntools: read, optional\n---\nbody",
+        )
+        .unwrap();
+        let agent = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
+            .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
+            .unwrap()
+            .with_extensions(vec![Arc::new(Vocabulary {
+                source: "role-source",
+                names: &["optional"],
+            })]);
+        let mut capabilities = Capabilities::new(&agent);
+        capabilities
+            .refresh(
+                &agent,
+                vec![(
+                    "role-source".into(),
+                    ToolContribution {
+                        tools: vec![],
+                        policy: ToolPolicy::Selected,
+                    },
+                )],
+                &EffectiveContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            capabilities
+                .selected_tools()
+                .map(|tool| tool.name())
+                .collect::<Vec<_>>(),
+            ["read"]
+        );
     }
 
     fn search_tools(output: &ToolOutput) -> serde_json::Value {
@@ -703,12 +668,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_profiles_keep_remote_tool_gating_and_gateway_revocation() {
+    async fn mcp_search_and_call_keep_their_selected_snapshot_across_refresh() {
         let agent = Agent::new(ModelId::new("test"), vec![])
             .configure(&AgentConfig::new(
                 ModelId::new("test"),
                 Some(
-                    Profile::legacy(
+                    Profile::parse(
                         "limited",
                         "---\ndescription: limited\ntools: allowed\n---\nbody",
                     )
@@ -732,7 +697,7 @@ mod tests {
                 vec![(
                     "mcp".into(),
                     ToolContribution {
-                        tools: vec![remote("old", "old"), tool("hidden", "hidden")],
+                        tools: vec![remote("old", "old")],
                         policy: ToolPolicy::Mcp,
                     },
                 )],
@@ -762,24 +727,14 @@ mod tests {
         )
         .await
         .is_err());
-        assert_eq!(
-            invoke_mcp(
-                &capabilities,
-                "mcp_call",
-                serde_json::json!({"name":"allowed","arguments":{}})
-            )
-            .await
-            .unwrap()
-            .text,
-            "old"
-        );
+        let previous = capabilities.clone();
         capabilities
             .refresh(
                 &agent,
                 vec![(
                     "mcp".into(),
                     ToolContribution {
-                        tools: vec![remote("new", "new"), tool("hidden", "hidden")],
+                        tools: vec![remote("new", "new")],
                         policy: ToolPolicy::Mcp,
                     },
                 )],
@@ -787,29 +742,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(capabilities.definitions(), definitions);
-        assert_eq!(
-            invoke_mcp(
-                &capabilities,
+        for (snapshot, expected) in [(&previous, "old"), (&capabilities, "new")] {
+            let output = invoke_mcp(
+                snapshot,
                 "mcp_call",
-                serde_json::json!({"name":"allowed","arguments":{}})
+                serde_json::json!({"name":"allowed","arguments":{}}),
             )
             .await
-            .unwrap()
-            .text,
-            "new"
-        );
-        let result = invoke_mcp(
-            &capabilities,
-            "mcp_search",
-            serde_json::json!({"query":"allowed"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            serde_json::from_value::<Vec<ToolDefinition>>(search_tools(&result)).unwrap()[0]
-                .description,
-            "new"
-        );
+            .unwrap();
+            assert_eq!(output.text, expected);
+
+            let result = invoke_mcp(
+                snapshot,
+                "mcp_search",
+                serde_json::json!({"query":"allowed"}),
+            )
+            .await
+            .unwrap();
+            let tools: Vec<ToolDefinition> = serde_json::from_value(search_tools(&result)).unwrap();
+            assert_eq!(tools[0].description, expected);
+        }
     }
 
     #[tokio::test]
@@ -963,28 +915,6 @@ mod tests {
         }
     }
 
-    struct AlwaysSource(Arc<dyn Tool>);
-
-    #[async_trait::async_trait]
-    impl ash_core::Extension for AlwaysSource {
-        fn id(&self) -> &str {
-            "custom"
-        }
-
-        async fn prepare(
-            &self,
-            _: &ash_core::PrepareContext<'_>,
-        ) -> Result<ash_core::PrepareOutput, AshError> {
-            Ok(ash_core::PrepareOutput {
-                sections: Vec::new(),
-                tools: Some(ToolContribution {
-                    tools: vec![self.0.clone()],
-                    policy: ToolPolicy::Always,
-                }),
-            })
-        }
-    }
-
     async fn prepare(agent: &Agent, capabilities: &mut Capabilities) -> Result<(), AshError> {
         let cancellation = ash_core::CancellationToken::new();
         let observed = crate::extension::observe(
@@ -1024,53 +954,6 @@ mod tests {
             capabilities.selected_tools().nth(1).unwrap(),
             &write
         ));
-    }
-
-    #[tokio::test]
-    async fn legacy_refresh_enables_custom_always_sources_but_strict_profiles_filter_names() {
-        let custom = tool("custom", "custom");
-        let base = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
-            .with_extensions(vec![Arc::new(AlwaysSource(custom))]);
-        let legacy = base
-            .clone()
-            .configure(&AgentConfig::new(
-                ModelId::new("test"),
-                Some(
-                    Profile::legacy("legacy", "---\ndescription: legacy\ntools: read\n---\nbody")
-                        .unwrap(),
-                ),
-                None,
-            ))
-            .unwrap();
-        let mut capabilities = Capabilities::new(&legacy);
-        prepare(&legacy, &mut capabilities).await.unwrap();
-        assert_eq!(
-            capabilities
-                .selected_tools()
-                .map(|tool| tool.name())
-                .collect::<Vec<_>>(),
-            ["read", "custom"]
-        );
-
-        let strict = base
-            .configure(&AgentConfig::new(
-                ModelId::new("test"),
-                Some(
-                    Profile::parse("strict", "---\ndescription: strict\ntools: read\n---\nbody")
-                        .unwrap(),
-                ),
-                None,
-            ))
-            .unwrap();
-        let mut capabilities = Capabilities::new(&strict);
-        prepare(&strict, &mut capabilities).await.unwrap();
-        assert_eq!(
-            capabilities
-                .selected_tools()
-                .map(|tool| tool.name())
-                .collect::<Vec<_>>(),
-            ["read"]
-        );
     }
 
     #[tokio::test]
@@ -1152,7 +1035,7 @@ mod tests {
                     "collaboration".into(),
                     ToolContribution {
                         tools: vec![tool("send_message", "send"), tool("wait_agent", "wait")],
-                        policy: ToolPolicy::Always,
+                        policy: ToolPolicy::Selected,
                     },
                 )],
                 &EffectiveContext::default(),
@@ -1191,7 +1074,7 @@ mod tests {
                             tool("wait_agent", "wait"),
                             tool("list_agents", "list"),
                         ],
-                        policy: ToolPolicy::Always,
+                        policy: ToolPolicy::Selected,
                     },
                 )],
                 &EffectiveContext::default(),
@@ -1206,15 +1089,23 @@ mod tests {
         );
     }
 
+    fn coordinator_profile() -> Profile {
+        Profile::parse("coordinator", "---\ndescription: Fixed capability selection fixture\ntools: spawn_agent, followup_task, send_message, list_agents, interrupt_agent\nskills: []\nmcp_servers: []\n---\nSelect only the fixture's explicit tools.").unwrap()
+    }
+
     #[test]
     fn known_collaboration_tools_may_be_absent_from_a_role() {
         let agent = Agent::new(ModelId::new("test"), vec![])
             .configure(&AgentConfig::new(
                 ModelId::new("test"),
-                Some(Profile::builtin("bot").unwrap()),
+                Some(coordinator_profile()),
                 None,
             ))
-            .unwrap();
+            .unwrap()
+            .with_extensions(vec![Arc::new(Vocabulary {
+                source: "collaboration",
+                names: &["interrupt_agent"],
+            })]);
         let mut capabilities = Capabilities::new(&agent);
         capabilities
             .refresh(
@@ -1227,9 +1118,8 @@ mod tests {
                             tool("send_message", "send"),
                             tool("followup_task", "followup"),
                             tool("list_agents", "list"),
-                            tool("interrupt_agent", "interrupt"),
                         ],
-                        policy: ToolPolicy::Always,
+                        policy: ToolPolicy::Selected,
                     },
                 )],
                 &EffectiveContext::default(),
@@ -1237,11 +1127,11 @@ mod tests {
             .unwrap();
         assert!(!capabilities
             .selected_tools()
-            .any(|tool| tool.name() == "bot_reply"));
+            .any(|tool| tool.name() == "interrupt_agent"));
     }
 
     #[test]
-    fn strict_bot_profile_keeps_only_its_listed_collaboration_tools() {
+    fn strict_coordinator_profile_keeps_only_its_listed_collaboration_tools() {
         let agent = Agent::new(
             ModelId::new("test"),
             vec![
@@ -1253,7 +1143,7 @@ mod tests {
         )
         .configure(&AgentConfig::new(
             ModelId::new("test"),
-            Some(Profile::builtin("bot").unwrap()),
+            Some(coordinator_profile()),
             None,
         ))
         .unwrap();
@@ -1286,9 +1176,8 @@ mod tests {
                                 tool("wait_agent", "wait"),
                                 tool("list_agents", "list"),
                                 tool("interrupt_agent", "interrupt"),
-                                tool("bot_reply", "reply"),
                             ],
-                            policy: ToolPolicy::Always,
+                            policy: ToolPolicy::Selected,
                         },
                     ),
                 ],
@@ -1303,7 +1192,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "bot_reply",
                 "followup_task",
                 "interrupt_agent",
                 "list_agents",
@@ -1343,15 +1231,51 @@ mod tests {
     }
 
     #[test]
-    fn strict_profiles_ignore_known_collaboration_tools_but_reject_typos() {
+    fn strict_profiles_require_a_collaboration_source_for_unavailable_role_tools() {
         let profile = Profile::parse(
-            "explore",
-            "---\ndescription: explore\ntools: read, spawn_agent, wait_agent, bot_reply\n---\nbody",
+            "worker",
+            "---\ndescription: worker\ntools: read, spawn_agent\n---\nbody",
         )
         .unwrap();
         let agent = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
             .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
             .unwrap();
+        for source in [None, Some("custom")] {
+            let mut capabilities = Capabilities::new(&agent);
+            let contributions = source
+                .map(|source| {
+                    vec![(
+                        source.into(),
+                        ToolContribution {
+                            tools: vec![],
+                            policy: ToolPolicy::Selected,
+                        },
+                    )]
+                })
+                .unwrap_or_default();
+            let error = capabilities
+                .refresh(&agent, contributions, &EffectiveContext::default())
+                .expect_err("missing collaboration must not silently omit spawn_agent");
+            assert!(
+                matches!(error, AshError::Config(error) if error.to_string().contains("spawn_agent"))
+            );
+        }
+    }
+
+    #[test]
+    fn strict_profiles_ignore_declared_role_tools_but_reject_typos() {
+        let profile = Profile::parse(
+            "explore",
+            "---\ndescription: explore\ntools: read, spawn_agent, wait_agent, interrupt_agent\n---\nbody",
+        )
+        .unwrap();
+        let agent = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
+            .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
+            .unwrap()
+            .with_extensions(vec![Arc::new(Vocabulary {
+                source: "collaboration",
+                names: &["spawn_agent", "interrupt_agent"],
+            })]);
         let mut capabilities = Capabilities::new(&agent);
         capabilities
             .refresh(
@@ -1364,7 +1288,7 @@ mod tests {
                             tool("wait_agent", "wait"),
                             tool("list_agents", "list"),
                         ],
-                        policy: ToolPolicy::Always,
+                        policy: ToolPolicy::Selected,
                     },
                 )],
                 &EffectiveContext::default(),
@@ -1407,13 +1331,7 @@ mod tests {
         let agent = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
             .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
             .unwrap();
-        for (source, policy) in
-            ["skills", "mcp", "custom", "renamed"]
-                .into_iter()
-                .flat_map(|source| {
-                    [ToolPolicy::Selected, ToolPolicy::Always].map(|policy| (source, policy))
-                })
-        {
+        for source in ["skills", "mcp", "custom", "renamed"] {
             let mut capabilities = Capabilities::new(&agent);
             capabilities
                 .refresh(
@@ -1422,7 +1340,7 @@ mod tests {
                         source.into(),
                         ToolContribution {
                             tools: vec![tool("allowed", "allowed"), tool("denied", "denied")],
-                            policy,
+                            policy: ToolPolicy::Selected,
                         },
                     )],
                     &EffectiveContext::default(),
@@ -1434,7 +1352,7 @@ mod tests {
                     .map(|tool| tool.name())
                     .collect::<Vec<_>>(),
                 ["read", "allowed"],
-                "source: {source}, policy: {policy:?}"
+                "source: {source}"
             );
         }
     }
@@ -1476,84 +1394,6 @@ mod tests {
                         .collect::<Vec<_>>(),
                     expected,
                     "source: {source}, scope: {scope:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_profiles_automatically_enable_skill_loaders_after_source_renaming() {
-        let profile =
-            Profile::legacy("reader", "---\ndescription: reader\ntools: read\n---\nbody").unwrap();
-        let agent = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
-            .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
-            .unwrap();
-        for source in ["skills", "custom", "renamed"] {
-            let mut capabilities = Capabilities::new(&agent);
-            capabilities
-                .refresh(
-                    &agent,
-                    vec![(
-                        source.into(),
-                        ToolContribution {
-                            tools: vec![tool("custom_loader", "load")],
-                            policy: ToolPolicy::Skill,
-                        },
-                    )],
-                    &EffectiveContext::default(),
-                )
-                .unwrap();
-            assert_eq!(
-                capabilities
-                    .selected_tools()
-                    .map(|tool| tool.name())
-                    .collect::<Vec<_>>(),
-                ["read", "custom_loader"],
-                "source: {source}"
-            );
-        }
-    }
-
-    #[test]
-    fn mcp_policy_selects_resources_for_strict_profiles_and_tool_names_for_legacy_profiles() {
-        let markdown =
-            "---\ndescription: reader\ntools: read, allowed\nmcp_servers: [service]\n---\nbody";
-        for (profile, expected) in [
-            (
-                Profile::parse("strict", markdown).unwrap(),
-                vec!["read", "allowed", "denied"],
-            ),
-            (
-                Profile::legacy("legacy", markdown).unwrap(),
-                vec!["read", "allowed"],
-            ),
-        ] {
-            let agent = Agent::new(ModelId::new("test"), vec![tool("read", "read")])
-                .configure(&AgentConfig::new(ModelId::new("test"), Some(profile), None))
-                .unwrap();
-            for source in ["skills", "mcp", "custom", "renamed"] {
-                let mut capabilities = Capabilities::new(&agent);
-                capabilities
-                    .refresh(
-                        &agent,
-                        vec![(
-                            source.into(),
-                            ToolContribution {
-                                tools: vec![tool("allowed", "allowed"), tool("denied", "denied")],
-                                policy: ToolPolicy::Mcp,
-                            },
-                        )],
-                        &EffectiveContext::default(),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    capabilities
-                        .selected_tools()
-                        .map(|tool| tool.name())
-                        .collect::<Vec<_>>(),
-                    expected,
-                    "source: {source}, profile: {:?}",
-                    agent.config.profile
                 );
             }
         }
@@ -1803,40 +1643,5 @@ mod tests {
         let mut fresh = Capabilities::new(&agent);
         fresh.refresh(&agent, vec![], &context).unwrap();
         assert!(fresh.selected_tools().next().is_none());
-    }
-
-    #[test]
-    fn legacy_profiles_still_expand_skill_tools_from_the_available_catalog() {
-        let agent = legacy_agent();
-        let mut capabilities = Capabilities::new(&agent);
-        capabilities
-            .apply_output(
-                &agent,
-                &ToolOutput {
-                    effects: vec![ToolEffect::SkillLoaded {
-                        name: "review".into(),
-                        tools: vec![],
-                    }],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let updates = [ContextUpdate::SkillCatalog {
-            entries: vec![SkillEntry {
-                name: "review".into(),
-                description: String::new(),
-                tools: vec!["read".into()],
-            }],
-        }];
-        let records = updates.map(ash_core::ContextRecord::new);
-        let context = EffectiveContext::from_iter(&records);
-        capabilities.refresh(&agent, vec![], &context).unwrap();
-        assert_eq!(
-            capabilities
-                .selected_tools()
-                .map(|tool| tool.name())
-                .collect::<Vec<_>>(),
-            ["read"]
-        );
     }
 }

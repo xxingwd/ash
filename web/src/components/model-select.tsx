@@ -24,7 +24,7 @@ export function ModelSelect() {
       disabled:
         creating ||
         interactionLocked(local) ||
-        (target.kind !== 'project' && (!view || !!view.active_message_id || !!view.queued)),
+        (target.kind !== 'project' && (!view || !!view.active_turn_id || !!view.queued)),
     };
   });
   const choices = () => {

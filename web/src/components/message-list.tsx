@@ -1,12 +1,11 @@
 import { batch, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { usePane } from '../session-context';
-import { historyPageSize } from '../pane-state';
+import { historyPageSize, type PaneJump } from '../pane-state';
 import { assignScroll } from '../reading';
 
 export type MessageListControls = {
-  mount: (id: string) => HTMLElement | undefined;
-  restore: (id: string, offset: number) => boolean;
-  hold: (anchor?: HTMLElement) => () => void;
+  restore: (target: PaneJump, offset: number) => boolean;
+  hold: (anchor?: HTMLElement) => (restore: boolean) => void;
 };
 
 type Slot = {
@@ -40,7 +39,7 @@ export function MessageList(props: {
     const updates = elements.map((element) => {
       const rect = element.getBoundingClientRect();
       return {
-        slot: slots.get(element.dataset.messageKey!),
+        slot: slots.get(element.dataset.turnKey!),
         near: rect.bottom >= bounds.top - overscan && rect.top <= bounds.bottom + overscan,
       };
     });
@@ -80,21 +79,22 @@ export function MessageList(props: {
       });
   };
   props.ref({
-    mount: (id) => {
-      anchor = undefined;
-      const slot = slots.get(id);
-      slot?.near(true);
-      return slot?.element;
-    },
-    restore: (id, offset) => {
-      const slot = slots.get(id);
+    restore: (target, offset) => {
+      const slot = slots.get(target.turnId);
       if (!slot) return false;
       slot.near(true);
+      const item =
+        target.itemId &&
+        [...slot.element.querySelectorAll<HTMLElement>('[data-item]')].find(
+          (node) => node.dataset.item === target.itemId,
+        );
+      if (target.itemId && (!item || !item.getClientRects().length)) return false;
+      const node = item || slot.element;
       const host = pane.refs.host!;
       const top = host.getBoundingClientRect().top + offset;
-      assignScroll(host, host.scrollTop + slot.element.getBoundingClientRect().top - top);
+      assignScroll(host, host.scrollTop + node.getBoundingClientRect().top - top);
       // Keep this same node while its natural height settles, even if it is briefly above the viewport.
-      anchor = { node: slot.element, top, scrollTop: host.scrollTop };
+      anchor = { node, top, scrollTop: host.scrollTop };
       return true;
     },
     hold: (node) => {
@@ -102,9 +102,9 @@ export function MessageList(props: {
         ? { node, top: node.getBoundingClientRect().top, scrollTop: pane.refs.host!.scrollTop, anchorShift }
         : undefined;
       setHeld(new Set([...slots].filter(([, slot]) => slot.element.firstElementChild).map(([id]) => id)));
-      return () => {
+      return (restore) => {
         if (!list.isConnected) return;
-        if (saved?.node.isConnected) {
+        if (restore && saved?.node.isConnected) {
           const scrollTop = pane.refs.host!.scrollTop;
           // Preserve reader movement, excluding corrections already applied by the virtual list.
           const moved = scrollTop - saved.scrollTop - (anchorShift - saved.anchorShift);
@@ -138,7 +138,7 @@ export function MessageList(props: {
     batch(() => {
       setLayout(key);
       for (const entry of entries) {
-        const id = (entry.target.parentElement as HTMLElement | null)?.dataset.messageKey;
+        const id = (entry.target.parentElement as HTMLElement | null)?.dataset.turnKey;
         const box = entry.borderBoxSize[0];
         if (id && entry.target.isConnected && box?.blockSize > 0)
           slots.get(id)?.measure({ layout: key, height: box.blockSize });
@@ -156,12 +156,12 @@ export function MessageList(props: {
     const retainInteraction = () => {
       const ids = new Set<string>();
       const active = document.activeElement?.closest<HTMLElement>('.conversation-slot');
-      if (active && list.contains(active)) ids.add(active.dataset.messageKey!);
+      if (active && list.contains(active)) ids.add(active.dataset.turnKey!);
       const selection = window.getSelection();
       if (selection?.rangeCount && !selection.isCollapsed) {
         const range = selection.getRangeAt(0);
         for (const slot of list.children)
-          if (range.intersectsNode(slot)) ids.add((slot as HTMLElement).dataset.messageKey!);
+          if (range.intersectsNode(slot)) ids.add((slot as HTMLElement).dataset.turnKey!);
       }
       setRetained(ids);
     };
@@ -209,7 +209,7 @@ export function MessageList(props: {
     return (
       <div
         class="conversation-slot"
-        data-message-key={row.id}
+        data-turn-key={row.id}
         ref={element}
         style={{ 'min-height': size() ? `${size()!.height}px` : undefined }}
       >

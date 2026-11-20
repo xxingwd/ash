@@ -1,8 +1,7 @@
 use super::{root, send, Collaborative};
 use crate::{App, AppConfig, BotConfiguration, CreateBot, ModelDefaults, Models, Scope};
-use ash_agent::Profile;
 use ash_core::{
-    AppError, AshError, MessageId, ModelClient, ModelEvent, ModelRequest, ModelStream,
+    AppError, AshError, ItemBody, ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream,
     ProtocolError, SessionId, StopReason,
 };
 use futures::StreamExt;
@@ -121,6 +120,54 @@ async fn defaults_reopen_clear_and_validate_without_project_broadcasts() {
 }
 
 #[tokio::test]
+async fn failed_default_write_keeps_live_catalog_and_default_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let app = App::open(config.clone(), catalog(Arc::new(Capture::default())))
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_model_preference BEFORE INSERT ON preferences
+         WHEN NEW.key = 'model' BEGIN
+             SELECT RAISE(ABORT, 'injected model preference failure');
+         END;",
+    )
+    .unwrap();
+    let replacement: crate::ModelConfiguration = serde_json::from_value(json!({
+        "providers": {"p": {"models": {"new": {"protocol": "openai"}}}}
+    }))
+    .unwrap();
+    let error = app.save_model_configuration(replacement).await.unwrap_err();
+    assert!(matches!(error, AshError::Storage(source)
+        if source.to_string().contains("injected model preference failure")));
+    let on_disk = app.model_configuration().await.unwrap();
+    assert!(on_disk.providers["p"].models.contains_key("new"));
+    assert!(!on_disk.providers["p"].models.contains_key("a"));
+
+    let live = app.models(None).await.unwrap();
+    assert_eq!(live.current, "p/a");
+    assert!(live.choices.iter().any(|choice| choice.id == live.current));
+    assert!(!live.choices.iter().any(|choice| choice.id == "p/new"));
+    let saved: String = db
+        .query_row(
+            "SELECT value FROM preferences WHERE key = 'model'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, "p/a");
+
+    db.execute_batch("DROP TRIGGER reject_model_preference;")
+        .unwrap();
+    drop(db);
+    app.shutdown().await.unwrap();
+    let app = App::load(config).await.unwrap();
+    assert_eq!(app.model_defaults().await.unwrap().model, "p/new");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn child_default_is_independent_of_parent_and_does_not_rewrite_existing_children() {
     for child_default in [None, Some("p/child")] {
         let dir = tempfile::tempdir().unwrap();
@@ -137,7 +184,7 @@ async fn child_default_is_independent_of_parent_and_does_not_rewrite_existing_ch
         app.set_child_default_model(child_default.map(String::from))
             .await
             .unwrap();
-        send(&app, parent, MessageId::new(), "collaborate".into(), None)
+        send(&app, parent, ItemId::new(), "collaborate".into(), None)
             .await
             .unwrap();
         app.drain(parent).await.unwrap();
@@ -205,7 +252,7 @@ async fn removed_child_default_falls_back_for_new_children_without_rewriting_the
         .unwrap();
     let revision = app.session(parent).await.unwrap().session.revision;
     app.set_model(parent, "p/a".into(), revision).await.unwrap();
-    send(&app, parent, MessageId::new(), "collaborate".into(), None)
+    send(&app, parent, ItemId::new(), "collaborate".into(), None)
         .await
         .unwrap();
     app.drain(parent).await.unwrap();
@@ -228,14 +275,14 @@ async fn removed_child_default_falls_back_for_new_children_without_rewriting_the
 }
 
 async fn bot(app: &App, path: &Path, model: Option<&str>) -> SessionId {
-    let project = app.create_project(path.into(), None).await.unwrap();
+    let _ = path;
     let id = SessionId::new();
     app.create_bot(CreateBot {
         id,
-        project_id: project.id,
         config: BotConfiguration {
             name: "fixture".into(),
-            profile: Profile::builtin("bot").unwrap(),
+            profile: crate::BotProfile::builtin().unwrap(),
+            allowed_projects: vec![],
             model: model.map(String::from),
             enabled: true,
         },
@@ -246,21 +293,22 @@ async fn bot(app: &App, path: &Path, model: Option<&str>) -> SessionId {
 }
 
 async fn turn(app: &App, id: SessionId) {
-    send(app, id, MessageId::new(), "hello".into(), None)
+    send(app, id, ItemId::new(), "hello".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
 }
 
-fn floor(path: &Path, id: SessionId) -> i64 {
+fn floor(path: &Path, id: SessionId) -> Option<ash_core::ProviderBoundary> {
     rusqlite::Connection::open(path.join("ash.sqlite3"))
         .unwrap()
         .query_row(
             "SELECT provider_floor FROM branches WHERE session_id=?1",
             [id.to_string()],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .unwrap()
+        .map(|json| serde_json::from_str(&json).unwrap())
 }
 
 #[tokio::test]
@@ -276,6 +324,14 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
         .await
         .unwrap();
     turn(&app, following).await;
+    let previous_turn = app
+        .export_history(following)
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .0
+        .id;
     app.set_default_model("p/b".into()).await.unwrap();
     assert_eq!(
         app.bot(following)
@@ -288,7 +344,7 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
             .as_str(),
         "p/a"
     );
-    assert_eq!(app.bot(following).await.unwrap().model_override, None);
+    assert_eq!(app.bot(following).await.unwrap().configuration.model, None);
     turn(&app, following).await;
     turn(&app, pinned).await;
     assert_eq!(
@@ -301,7 +357,9 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
     );
     assert_eq!(
         floor(dir.path(), following),
-        1,
+        Some(ash_core::ProviderBoundary::ThroughTurn {
+            turn_id: previous_turn
+        }),
         "the old response cannot supply a continuation after the default changes"
     );
     assert_eq!(
@@ -319,7 +377,12 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
         .await
         .unwrap();
     assert_eq!(
-        app.bot(following).await.unwrap().model_override.as_deref(),
+        app.bot(following)
+            .await
+            .unwrap()
+            .configuration
+            .model
+            .as_deref(),
         Some("p/a")
     );
     assert!(matches!(
@@ -342,11 +405,21 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
     app.shutdown().await.unwrap();
     let app = App::open(config(dir.path()), models).await.unwrap();
     assert_eq!(
-        app.bot(following).await.unwrap().model_override.as_deref(),
+        app.bot(following)
+            .await
+            .unwrap()
+            .configuration
+            .model
+            .as_deref(),
         Some("p/a")
     );
     assert_eq!(
-        app.bot(pinned).await.unwrap().model_override.as_deref(),
+        app.bot(pinned)
+            .await
+            .unwrap()
+            .configuration
+            .model
+            .as_deref(),
         Some("p/a")
     );
     app.set_bot_enabled(following, true).await.unwrap();
@@ -355,7 +428,8 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
         following,
         BotConfiguration {
             name: "follow again".into(),
-            profile: Profile::builtin("bot").unwrap(),
+            profile: crate::BotProfile::builtin().unwrap(),
+            allowed_projects: vec![],
             model: None,
             enabled: true,
         },
@@ -363,7 +437,7 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
     )
     .await
     .unwrap();
-    assert_eq!(app.bot(following).await.unwrap().model_override, None);
+    assert_eq!(app.bot(following).await.unwrap().configuration.model, None);
     turn(&app, following).await;
     assert_eq!(
         capture.requests.lock().unwrap().last().unwrap(),
@@ -375,7 +449,8 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
             following,
             BotConfiguration {
                 name: "invalid".into(),
-                profile: Profile::builtin("bot").unwrap(),
+                profile: crate::BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
                 model: Some("p/missing".into()),
                 enabled: true
             },
@@ -383,7 +458,7 @@ async fn bots_follow_next_execution_pin_session_choices_and_preserve_override_ac
         )
         .await
         .is_err());
-    assert_eq!(app.bot(following).await.unwrap().model_override, None);
+    assert_eq!(app.bot(following).await.unwrap().configuration.model, None);
     app.shutdown().await.unwrap();
 }
 
@@ -396,22 +471,22 @@ async fn active_bot_keeps_its_model_until_the_next_execution() {
         .await
         .unwrap();
     let id = bot(&app, dir.path(), None).await;
-    send(&app, id, MessageId::new(), "hold".into(), None)
+    send(&app, id, ItemId::new(), "hold".into(), None)
         .await
         .unwrap();
     capture.started.notified().await;
-    let active = app.session(id).await.unwrap().active_message_id;
+    let active = app.session(id).await.unwrap().active_turn_id;
     assert!(active.is_some());
     app.set_default_model("p/b".into()).await.unwrap();
     let view = app.bot(id).await.unwrap();
-    assert_eq!(view.session.active_message_id, active);
+    assert_eq!(view.session.active_turn_id, active);
     assert_eq!(view.session.session.config.model.as_str(), "p/a");
     assert!(matches!(
         app.set_model(id, "p/b".into(), view.session.session.revision)
             .await,
         Err(AshError::App(AppError::Busy))
     ));
-    assert_eq!(app.bot(id).await.unwrap().model_override, None);
+    assert_eq!(app.bot(id).await.unwrap().configuration.model, None);
     capture.release.notify_one();
     app.drain(id).await.unwrap();
     turn(&app, id).await;
@@ -430,16 +505,11 @@ async fn bot_manual_compaction_resolves_the_current_default_without_pinning_it()
         .await
         .unwrap();
     let id = bot(&app, dir.path(), None).await;
-    send(
-        &app,
-        id,
-        MessageId::new(),
-        "input ".repeat(2000).into(),
-        None,
-    )
-    .await
-    .unwrap();
+    send(&app, id, ItemId::new(), "input ".repeat(2000).into(), None)
+        .await
+        .unwrap();
     app.drain(id).await.unwrap();
+    let previous_turn = app.export_history(id).await.unwrap().last().unwrap().0.id;
     app.set_default_model("p/b".into()).await.unwrap();
     let revision = app.session(id).await.unwrap().session.revision;
     app.compact(id, revision).await.unwrap();
@@ -448,16 +518,19 @@ async fn bot_manual_compaction_resolves_the_current_default_without_pinning_it()
         [(id, "a".into()), (id, "b".into())]
     );
     let view = app.bot(id).await.unwrap();
-    assert_eq!(view.model_override, None);
+    assert_eq!(view.configuration.model, None);
     assert_eq!(view.session.session.config.model.as_str(), "p/b");
-    assert_eq!(floor(dir.path(), id), 1);
-    let history = app.read_session(id).await.unwrap();
-    let summary = history.messages.last().unwrap();
-    let stored = app.message(summary.id).await.unwrap();
-    assert!(stored.parts.iter().any(|part| matches!(
-        &part.body,
-        ash_core::PartBody::Summary {
-            progress: ash_core::SummaryProgress::Finished { .. }
+    assert_eq!(
+        floor(dir.path(), id),
+        Some(ash_core::ProviderBoundary::ThroughTurn {
+            turn_id: previous_turn
+        })
+    );
+    let history = app.export_history(id).await.unwrap();
+    assert!(history.last().unwrap().1.iter().any(|item| matches!(
+        &item.body,
+        ItemBody::Summary {
+            progress: ash_core::ItemSummary::Finished { .. }
         }
     )));
     app.shutdown().await.unwrap();
@@ -472,6 +545,7 @@ async fn removed_bot_override_falls_back_without_becoming_follow_mode() {
         .unwrap();
     let id = bot(&app, dir.path(), Some("p/b")).await;
     turn(&app, id).await;
+    let previous_turn = app.export_history(id).await.unwrap().last().unwrap().0.id;
     let revision = app.session(id).await.unwrap().session.revision;
     let models = Models::from_config(serde_json::from_value(json!({"providers":{"p":{"api_key":"fixture","models":{"a":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap().with_client("p/a", capture.clone()).unwrap();
     app.shutdown().await.unwrap();
@@ -481,9 +555,14 @@ async fn removed_bot_override_falls_back_without_becoming_follow_mode() {
     app.set_bot_enabled(id, true).await.unwrap();
     turn(&app, id).await;
     let view = app.bot(id).await.unwrap();
-    assert_eq!(view.model_override.as_deref(), Some("p/b"));
+    assert_eq!(view.configuration.model.as_deref(), Some("p/b"));
     assert_eq!(view.session.session.config.model.as_str(), "p/a");
     assert!(view.session.session.revision > revision);
-    assert_eq!(floor(dir.path(), id), 1);
+    assert_eq!(
+        floor(dir.path(), id),
+        Some(ash_core::ProviderBoundary::ThroughTurn {
+            turn_id: previous_turn
+        })
+    );
     app.shutdown().await.unwrap();
 }

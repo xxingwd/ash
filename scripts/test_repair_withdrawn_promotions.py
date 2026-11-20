@@ -2,14 +2,13 @@ import contextlib
 import fcntl
 import importlib.util
 import io
-import re
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from migration_fixture import seed_withdrawn_promotions
+from migration_fixture import load_migration, seed_withdrawn_promotions
 
 ROOT = Path(__file__).parent.parent
 SPEC = importlib.util.spec_from_file_location(
@@ -25,10 +24,10 @@ class WithdrawnPromotionRepairTests(unittest.TestCase):
         self.path = Path(self.directory.name)
         self.c = sqlite3.connect(self.path / 'ash.sqlite3')
         self.addCleanup(self.c.close)
-        runtime = (ROOT / 'crates/ash-app/src/storage.rs').read_text()
-        schema = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', runtime, re.S).group(1)
-        messages = (ROOT / 'crates/ash-app/src/storage/messages.sql').read_text()
-        self.c.executescript(schema + messages + 'COMMIT;')
+        fixtures = ROOT / 'scripts/fixtures'
+        self.c.executescript((fixtures / 'app-schema18.sql').read_text()
+                             + (fixtures / 'messages-schema19.sql').read_text())
+        load_migration(19).apply(self.c)
         self.c.execute('PRAGMA user_version=19')
         self.c.execute("INSERT INTO projects(id,directory,sort_order) VALUES('z','/z',7)")
         self.c.commit()

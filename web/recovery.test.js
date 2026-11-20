@@ -4,7 +4,6 @@ import { chromium } from 'playwright';
 import {
   clickNewSession,
   failRecoveryWrites,
-  makeBranch,
   makeSession,
   mockRpc,
   readRecoveryValue,
@@ -32,11 +31,36 @@ const conflicts = '其他页面已更新此恢复记录；当前内容仍保留�
 async function fixture(context, onWrite = async () => {}) {
   const page = await context.newPage();
   const sessions = [makeSession('data-session', project.id)];
+  const snapshot = (scope) => {
+    const visible = sessions.filter((session) =>
+      scope.kind === 'session' ? session.id === scope.session_id : session.project_id === scope.project_id,
+    );
+    return {
+      scope,
+      projects: scope.kind === 'projects' ? [project, otherProject] : [],
+      sessions: visible,
+      branches:
+        scope.kind === 'session'
+          ? visible.map((session) => ({
+              id: session.selected_branch_id,
+              session_id: session.id,
+              fork: null,
+              head: null,
+            }))
+          : [],
+      turns: [],
+      items: [],
+      history: null,
+      queue_range_id: null,
+      queue_next: null,
+      communications: { entries: [], before: null },
+    };
+  };
   let serial = 0;
   const sockets = await mockRpc(page, async (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 12, instance_id: 'data-browser-fixture' };
+        return { protocol_version: 15, instance_id: 'data-browser-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -45,27 +69,22 @@ async function fixture(context, onWrite = async () => {}) {
             { id: 'fixture/other', name: 'Other model', provider: 'fixture', current: false },
           ],
         };
+      case 'terminal/list':
+        return [];
       case 'subscription/unsubscribe':
         return null;
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project, otherProject] : [],
-            sessions: scope.kind === 'projects' || scope.project_id === otherProject.id ? [] : sessions,
-            branches: scope.kind === 'session' ? [makeBranch(scope.session_id, null)] : [],
-            messages: [],
-          },
-        };
-      }
+      case 'subscription/subscribe':
+        return { subscription_id: String(++serial), snapshot: snapshot(call.params.scope) };
+      case 'session/read':
+        return snapshot({ kind: 'session', session_id: call.params.session_id });
       case 'session/setModel':
         await onWrite(call, page);
         return null;
       case 'session/create':
         await onWrite(call, page);
-        sessions.push(makeSession(call.params.session_id, call.params.project_id));
+        sessions.push(
+          makeSession(call.params.session_id, call.params.project_id, { model: call.params.model }),
+        );
         return null;
       case 'session/send':
         await onWrite(call, page);
@@ -146,7 +165,7 @@ try {
         assert.deepEqual(await readRecoveryValue(current, `ash.create.${project.id}`), call.params);
       } else {
         const identity = await readRecoveryValue(current, `ash.uncertain.${writes[0].params.session_id}`);
-        assert.equal(identity.id, call.params.message_id);
+        assert.equal(identity.id, call.params.input_item_id);
         assert.equal(identity.branch, call.params.branch_id);
         assert.deepEqual(identity.input, call.params.input);
       }

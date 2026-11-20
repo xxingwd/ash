@@ -3,15 +3,118 @@
 The Solid client in `web` is used by development tasks and embedded builds.
 The experimental React client has been moved out of the repository.
 
-The client uses Message/Part with shared Branch cursors.
+The client uses Turn/Item with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
+The transcript has three independent read levels, without changing Turn/Item storage:
+
+- A collapsed Turn uses the history input and its actual final assistant Text, when present. It does
+  not request a timeline, group members or tool details. Running Turns open automatically; finished
+  Turns collapse by default. Explicit pane choices remain local.
+- Opening the Turn reads the server-owned, paged `session/timeline` directory. Assistant Text and
+  user Steer/promoted Followup remain direct rows; other adjacent public content forms process groups.
+  Private position gaps and directory page boundaries do not split a logical group. Group headings use
+  server range statistics, not counts inferred from loaded members or copied from the whole Turn.
+- Opening a group reads only its bounded `session/groupItems` pages. Opening one tool leases its
+  `session/itemDetail`. All expanded groups use the same TanStack virtual list regardless of size or
+  page count. Closing a group removes cold members; focused, selected and reading-anchor members
+  retain their identity. The process viewport owns
+  vertical scrolling; tool input/output wraps at natural height without its own vertical cap.
+
+The completed Turn's copy action uses the selected history range's last assistant Text identity, even
+when a tool or image follows it. Blank final Text has no copy action. Clicking loads the target through
+the existing detail lease; a delayed result after a branch switch does not write to the clipboard.
+This does not change which rows render when the Turn is collapsed.
+
+The outer status shows the execution state, elapsed time, and available per-Turn statistics. The
+server supplies counts of confirmed tool calls and deduplicated files successfully edited or written
+through the selected branch's visible cutoff. The client omits zero counts, labels unknown file
+counts and marks partial statistics as Loaded (`已加载`). These statistics come from the Turn baseline
+and confirmed updates; opening or paging through the directory, group or Debug does not calculate
+the outer counts. Canonical token usage remains available for execution accounting, not in the status.
+
+The outer status remains one control with a small trailing chevron when its process can be opened.
+A group has its own compact range summary and trailing chevron, not another full-width status bar
+or separator. Once the directory proves there is no folded content, the status has no disclosure
+and the empty process adds no spacing. Debug retains its separate scope-specific `DebugTurn.stats`.
+
+Compact status, group, loading and step headers use the same text-scaled row unit and transcript
+spacing. The process cap fits up to 18 complete compact rows within 54dvh; free scrolling and
+naturally sized expanded content are not snapped to the grid.
+
+Cold opens request `latest`. The directory supplies the exact group `start`/`end` cursors to
+`session/groupItems`; each result supplies `before`/`after` for edge reads. No extra cursor is needed
+in the per-Turn statistics. A group places its tail after the async page mounts, before checking its
+paging edges. Upward reads prepend through the returned cursor and retain the visible Item and offset.
+
+Directory rows, member ranges and details have separate observation leases and share the existing
+cache budget. `timeline_changed` refreshes directory metadata. Body-only previews of existing
+assistant or reasoning Items and leased detail updates publish to Item readers, not to the directory
+or visible-membership projection. New membership, placement, confirmation and display eligibility
+still invalidate the transcript structure. Overlapping groups inherit pane disclosure identity,
+while ItemId always owns member identity; connected host moves preserve focus and precise selection.
+Each process group remembers its own reading anchor within the pane. The pane also owns the single
+manual disclosure choice per Turn or group and execution phase; defaults apply when no choice exists.
+A running group stays automatically open between tool batches rather than blinking shut whenever no
+member is active for a moment. After reconnect to the same instance and branch, completed transcript
+history stays visible while bounded reads bridge the fresh tail to the old window. Old ranges are
+read-only and never released against the new observation. If the bridge cannot be proven, the client
+reports the error and shows only newly verified history. Fully visible completed Turns can retain
+already-read directory and group pages as bounded fixed content, not live leases. Expanded confirmed
+details stay mounted while reacquiring their own lease. Active temporary facts are rebuilt from the
+new observation; truncated branch prefixes do not use the completed-process cache.
+`history-reconnect.ts` binds each pass to the observations present when it starts and bridges the gap
+serially (at most twelve reads of twenty Turns per session). The projection still owns page installation
+and retires the offline window only for the current observation and branch. In `web/`, run
+`node history-reconnect.test.js` for the delayed bridge or
+`ASH_WEB_TEST_PHASE=bridge-error node history-reconnect.test.js` for a failed bridge. Run
+`node tool-reconnect.test.js` with the isolated SQLite/RPC fixture for the tool and offline cancellation
+regression.
+
+`timeline-reader.ts` owns directory/member requests and explicit retries; a failed tail refresh
+never proceeds to its optional anchor read, and its error remains visible even after the Turn
+collapses. `item-placement.tsx` owns stable node moves; `process-viewport.ts` owns virtualization,
+read anchors and pagination, not subscriptions. A live observation whose range release fails twice
+is disconnected and rebuilt through the normal lifecycle rather than silently accumulating leases.
+Markdown details select the component's `detail` variant for compact, naturally sized code blocks;
+process/tool ancestors do not override code-block internals.
+
+Run `npm --prefix web run test:timeline` for isolated real-component directory regressions, including
+partial directory reads, group merging and final-text migration; `turn-cutover.test.js` uses a separate
+real SQLite/App/RPC browser fixture. Neither suite needs the user's database.
+
+Details and verification receipts are in [the timeline rendering delivery record](../docs/timeline-rendering.md).
+
 The session sidebar's Debug tab keeps its branch filter, disclosures and scroll position with the
-owning workspace. Its read-only `session/debugMessages` index covers all branches and detached
-inputs, in bounded pages. Expanding a record reads public message/Part facts through the shared
-observation; tool inputs and results load on disclosure. Provider continuation, context baselines
+owning workspace. Its read-only `session/debugTurns` index covers all branches and detached
+inputs, in bounded pages. Expanding a Turn reads confirmed public Items through the shared
+observation; Item details load on disclosure. Provider continuation, context baselines
 and image bytes remain outside these public facts. New messages offer an explicit refresh without
-moving the current reader. Run `npm --prefix web run test:debug` against an isolated browser fixture.
+moving the current reader. Run `npm --prefix web run test:debug` against an isolated browser fixture
+seeded by `turn-cutover.test.js`; set `ASH_WEB_TEST_URL` and `ASH_WEB_TEST_SESSION` to that fixture.
+
+Tool headers use the bounded `ItemOverview.body.description` (up to 160 Unicode characters) when
+there is no resource label, so commands, search patterns and MCP summaries remain visible without
+fetching full arguments. A file, edit, URL or session resource keeps its existing navigation target.
+Expanding a tool leases one `session/itemDetail` for both input and output; text, reasoning and tools
+share the same visible-detail lifecycle. Tool results use `{Ok:{text,attachments,...}}` or `{Err:string}`:
+the UI renders output/error text, webfetch Markdown and attachment resources, not the Result envelope.
+Run `npm --prefix web run test:tools` for the current Turn/Item real-component regression; it starts
+an isolated Vite server and needs no user database or external model.
+
+Debug index pages retain server order rather than sorting by client timestamps. Refresh reads through
+to the already loaded range before merging, preserving its oldest cursor and disclosing read failures. The Debug
+reader owns fixed index entries. A live execution can advance the displayed lifecycle without
+replacing the selected Debug scope's cutoff, statistics, or item counts.
+
+Bot mode lists the web session and each native external session by its Session ID. A direct external
+URL resolves its owning Bot and existing workspace. The external transcript is read-only on the web;
+its information panel uses the exact session binding for the reply destination and delivery history.
+The web session retains its composer. Configure platform accounts under Channel configuration in the Bot's
+Information panel. Anyone who can privately message a configured platform account can use the Bot.
+Removing an account stops incoming and outgoing messages, but keeps existing history. The client only reads native thread
+channel metadata; it does not create manual bindings. Run `npm run test:bot-sessions` from
+`web/` for the isolated browser regression (mock RPC and REST, real frontend).
 
 `web/` is a SolidJS + strict TypeScript client built with project-local Vite+ (Vite and Rolldown). Kobalte supplies unstyled
 accessible buttons, text and number fields, file pickers, menus, dialogs/drawers, collapsibles, tabs,
@@ -275,6 +378,22 @@ rejects obsolete callbacks, and derives synchronization readiness. `controller.t
 business operations; selecting a conversation performs no network request itself. `actions.ts` connects components to those operations. There is no session REST/SSE fallback
 or periodic status query. Vite proxies both `/rpc` and resource `/api` requests, including PTYs.
 
+`npm run test:observation-lifecycle` checks real observation ownership against an isolated Vite/host
+fixture (set `ASH_WEB_TEST_URL`; the test uses Vite's `/src/rpc.ts` module for the second client's
+explicit actions). It delays real subscribe responses/snapshots until their pane is disposed, verifies
+late unsubscribe acknowledgement and mounted-scope-only restoration, then uses two independent browser
+contexts for Withdraw/Stop/offline recovery/page destruction. Confirmed DOM identity, selection endpoints,
+draft, reading anchor and server execution/queue/Goal facts must remain intact; a retained queued input
+cannot be consumed and Active alone cannot arm continuation. Snapshot comparisons exclude only fresh
+read-range identities, not business facts. UI readiness is awaited after snapshot installation.
+
+This Linux desktop Chromium regression complements `test:reconnect`, `test:session`, App observer budget
+and cancellation tests, and real WebSocket teardown tests. `test:messages` separately exercises temporary
+output removal/confirmation with protocol fixtures; mock packets are not live-provider evidence.
+COMPAT-08 is closed for this tested scope, not a claim that every browser suite, physical touch device or
+CHECK-04 receipt-concurrency scenario has passed. No component/CSS behavior is changed by these tests.
+Never point write-capable browser tests at a user data directory or running user service.
+
 `session-view.ts` creates in-memory state for visited project inputs and server sessions.
 Each project has one new-session input; its SessionId is null until creation succeeds.
 Inputs are stored by `project/sessionId`, with an empty session segment for the project's
@@ -295,7 +414,9 @@ navigation cannot publish an older target, and deleted views reject pending rest
 Drafts use `ash.input.<project>/<session>` keys in the IndexedDB `ash-recovery` database (version 1,
 `recovery` object store). Legacy `ash.draft.*` keys are neither restored nor deleted. The other record
 kinds are `ash.uncertain.*`, `ash.create.*`, `ash.copy.*`, and `ash.branch.*`; they keep the exact original
-operation identities and parameters. `recovery.ts` owns these typed records through `idb`;
+operation identities and parameters. `recovery.ts` owns these typed records through `idb`.
+Branch recovery validates the per-action parameters and checks that their target matches the saved
+intent before the request can be retried. Valid records keep their existing shape and parameters.
 `preferences.ts` only handles optional lightweight localStorage preferences such as theme and layout.
 
 On first access, a legacy localStorage recovery record is migrated only when no IndexedDB record
@@ -324,7 +445,10 @@ fallback. The browser may still evict its data: IndexedDB is recovery storage, n
 backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-tab, large-attachment
 and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
 it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
-conflicts against production RPC/SQLite. `src/recovery.test.ts` and `src/session-recovery.test.ts`
+conflicts against production RPC/SQLite. Run `node branch-recovery.test.js` with `ASH_WEB_TEST_URL`
+pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v15: explicit
+confirmation reuses the stored parameters, unknown outcomes retain them, and known conflicts unlock
+the composer without clearing the draft. `src/recovery.test.ts` and `src/session-recovery.test.ts`
 test the real request/transaction boundaries with fake-indexeddb.
 
 New-project model selection belongs to that draft (`DraftInput.model`), including an otherwise empty
@@ -446,6 +570,8 @@ behaviors with mocked RPC, alongside `test:history` and `test:render`.
 `Conversation` owns its viewport and return-to-bottom button together. `conversation-scroll.ts`
 combines pane/session reading intent with viewport measurements: target changes request restoration,
 size changes schedule tail placement, and reader scrolls save their position and following choice.
+The transcript and process viewports share tail proximity and drag/selection checks in `reading.ts`.
+They keep separate near-tail tolerances (24 and 1 CSS px), anchors, and paging policies.
 One animation frame reads the latest target and applies pending message navigation before restoration
 or passive following. `Conversation` loads the required history range and discards navigation targets
 absent from a loaded path; `MessageList.mount` materializes the target without scrolling. The controller
@@ -600,8 +726,8 @@ Markdown repair as soon as its own block completes. Opening a process reveals it
 Both manual and automatic compaction show the same live summary block and elapsed timer. Success
 folds the summary; its Markdown content is indented like internal Thinking content while keeping
 summary-specific status styling. Failure and cancellation keep a visible result. Summary progress is not a percentage,
-and unsuccessful compaction never discards history. `npm run test:process` covers these transitions,
-the single timeline's soft height cap, prefix-only folding and retained final Text identity.
+and unsuccessful compaction never discards history. These describe the retired process layout;
+current coverage and pending migration gaps are listed in [the frontend review](../docs/frontend-turn-review.md).
 
 Completed AI replies, including historical messages, offer copying of their last Text part.
 An empty or whitespace-only last Text never falls back to an earlier Text. Only the latest
@@ -720,27 +846,20 @@ scrolling or ease the thumb position: native input, streaming follow, history an
 restoration stay immediate. Only an explicit return-to-bottom click animates scroll placement, with
 per-frame programmatic-scroll markers and cancellation on reader gestures, selection or navigation.
 `src/scroll-motion.ts` owns only the animation clock and interpolation. `conversation-scroll.ts`
-still owns follow/jump/anchor policy, permission to continue, and the placement callback; the executor
+still owns follow/anchor policy, permission to continue, and the placement callback; the executor
 never changes reading state and reads the controller's latest target each frame.
-Live message completion fades only the status text, and does not replay for mounted history or
-statistics updates. The return-to-bottom button fades without moving;
+Live message completion updates the existing status text without replaying an entrance animation.
+The return-to-bottom button fades without moving;
 its hidden state is immediately inert and disabled. Tooltip and Toast presence use Kobalte's animation
 lifecycle, without JS unmount timers. The existing shared Kobalte menu/dialog adapters in `styles.css`
 own their public state rules: menus and dialogs fade in but close immediately. In particular, modal
 exit animations would retain Kobalte's focus lock during the exit, delaying the user's return to the
 composer. Advanced-settings chevrons rotate without animating disclosure height.
 
-The transcript owns one soft-capped timeline and explicit disclosure height changes. Its
-layout/clipping state lives in `conversation.module.css`; `src/transcript-motion.ts` uses
-runtime-measured WAAPI geometry, not static inline skin overrides. Part classification and completion
-do not replay height or Step entrance animations. Explicit expand/collapse may animate height.
-Late pages retarget the existing effect without extending its deadline. Step shells and reading
-anchors are not transformed or cloned during streaming updates. Selection suppresses the effect and
-reader gestures cancel it. Opening pauses tail-follow immediately, before animation or asynchronous
-page loading, and reveals the completed layout only if the effect was not canceled. The view keeps
-its transition snapshot and commits node placement before restoring reading position, playing any
-permitted motion, and revealing an opened disclosure. Geometry animation remains transcript-specific;
-it does not decide fold membership, loaded ranges or follow policy.
+Transcript disclosure changes place existing Item nodes without height or Step entrance animations.
+`item-placement.tsx` owns connected node moves; `process-viewport.ts` preserves reader anchors and
+pauses tail-follow on reader gestures. Streaming updates, group merges and completion do not
+transform or clone Step shells. The unused transcript WAAPI module and clipping rules are removed.
 
 `DetailContent` adapts Kobalte presence for tool results, Thinking, summaries and context details.
 Its CSS Module animates a fractional grid track and opacity rather than a cached pixel height, so
@@ -778,13 +897,12 @@ the confirmation, failures never show success, and stale asynchronous results ca
 unmounted or changed button. Clipboard actions return a success boolean; existing toast messages
 and fallback copying remain available.
 
-Run `npm --prefix web run test:motion` for an isolated real-component Chromium fixture covering
-completion/history, DOM and selection continuity, return-button accessibility, popup presence and
-focus restoration, disclosure drafts, both themes, desktop/narrow widths and reduced motion. It also
-runs explicit-scroll and real-App transcript fixtures for intermediate fold geometry, delayed process
-pages, original-node relocation, selection retention and user interruption, plus detail presence,
-Agent trees, drawers and queue changes. `npm --prefix web run test:motion-feedback` runs just the
+Run `npm --prefix web run test:motion` for isolated real-component Chromium fixtures covering
+return-button accessibility, popup presence and focus restoration, disclosure drafts, both themes,
+desktop/narrow widths and reduced motion. The suite also runs explicit-scroll, detail presence,
+Agent tree, drawer and queue fixtures. `npm --prefix web run test:motion-feedback` runs just the
 copy, attachment and resource-tab fixtures. No backend is required.
+`npm --prefix web run test:timeline` covers node, selection and focus continuity when a live Turn completes.
 
 ## Verification
 
@@ -905,7 +1023,7 @@ On Linux, `ASH_WEB_FIXTURE_PID` additionally reports host RSS and idle CPU ticks
 measurements include the fixture model's deliberate delay and are not a production latency SLA.
 
 `test:history`, `test:composer`, `test:controller`, `test:scroll`, `test:board-navigation`,
-`test:debug`, `test:process-pagination`, `test:process-ranges`, `test:promotion`, `test:receipt`,
+`test:promotion`, `test:receipt`,
 `test:receipt-stream` and `test:scroll-area` use Vite source-module imports for internal state checks.
 Run these against a Vite development URL; an embedded production server does not serve `/src/*.ts`.
 For suites that require real backend IO, point `ASH_WEB_API_URL` at the isolated fixture before
@@ -941,6 +1059,9 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. 
 suite list above for source-module checks; pagination, progressive-history and large-message suites
 can use production assets.
 
+当前在线 JSON-RPC 协议为 v15，SQLite schema 为 28；旧协议版本不兼容，旧数据库须按
+[MIGRATING.md](../MIGRATING.md) 的说明离线迁移。以下 v12 / schema 23 内容保留为历史记录。
+
 工具详情使用协议 v12：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。
 Preparing 已有完整调用和有界预览；展开显示等待执行，尚不读取完整输入。执行阶段不等于参数生成阶段。
@@ -948,7 +1069,7 @@ Preparing 已有完整调用和有界预览；展开显示等待执行，尚不�
 Context 支持 instructions、skill_catalog、active_skill、mcp_catalog、section 与 environment。
 Section 以 source/key 标识，null 撤销、空字符串保留为空正文；Environment 展示宿主记录的历史环境。
 内部 frozen ContextRecord、baseline system 和 ResponseEnd/ContinuationReset 不进入公开 DTO。
-当前 SQLite schema 为 23，正常启动不接受旧库。停止使用目标数据目录的所有 Ash 进程后，先运行
+历史 schema 23 正常启动不接受旧库。停止使用目标数据目录的所有 Ash 进程后，先运行
 `python3 scripts/migrate-schema23.py --data-dir /path/to/data` 预览 22 → 23，再显式加 `--apply` 应用。
 更早版本按 18 → 19 → 20 → 21 → 22 → 23 顺序离线迁移；完整备份、锁与历史信息重建限制见 [MIGRATING.md](../MIGRATING.md)。
 旧 Agents 概览仅由历史 schema 16 离线迁移保留为 Text。
@@ -956,34 +1077,24 @@ Section 以 source/key 标识，null 撤销、空字符串保留为空正文；E
 Run `node web/prompt-context.test.js` against an isolated Vite URL (`ASH_WEB_TEST_URL`) to check
 Section/Environment disclosures, historical environment values and retained context DOM/focus after later replies.
 
-### Unified input (protocol v12)
+### Unified input (RPC 15)
 
-Inputs expose typed `mode` and `origin`; provider role `user` does not imply a human author.
-`send` requires an explicit `mode` (followup, steer or inject); `session/promote` promotes a queued
-followup within the current execution. `updated_at` follows only new Followup and Steer inputs
-(any origin): it is set to the later of the stored and enqueue times, never recalculated from history.
-Inject, execution completion, recovery and reads leave it unchanged.
-Every input with an `origin` renders as a user bubble. The prefix comes only from `origin` and `mode`:
-a human followup has none, a human steer is labeled 补充, and agent, finished, or cancelled origins are
-a clickable source session. Placement in a process receipt or the queue does not add another label.
-`Received` process records reference canonical local messages and load them with `session/inputs`.
-The collaboration panel loads an expanded input with `session/detail`. Tool results contain only tool
-output and metadata. Context updates are one-line summaries in the process, not user bubbles.
-The six collaboration tools are documented in [COLLABORATION.md](../COLLABORATION.md).
-Run `npm run test:unified-input` with the same isolated fixture/browser environment as the other
-browser tests to check input loading, source links and answer DOM continuity.
+Inputs expose a typed source and submit mode; provider role `user` does not imply a human author.
+`session/send` requires an explicit mode (followup, steer or inject); `session/promote` promotes
+a queued followup within the current execution. `updated_at` follows only new Followup and Steer
+inputs (any source): it is set to the later of the stored and enqueue times, never
+recalculated from history. Inject, execution completion, recovery and reads leave it unchanged.
+The input lead uses the source and submit mode: a human followup has none, a human steer is labeled
+补充, and Agent reports and cancellations link back to the source session. Placement does not add
+another label. The collaboration panel loads an expanded input through `session/itemDetail` under
+its existing observation. Tool results contain only tool output and metadata. Context updates are
+process summaries, not user bubbles. See [COLLABORATION.md](../COLLABORATION.md) for the tool contracts.
 
-### Conversation process pagination (protocol v12)
+### Conversation process pagination
 
-Initial messages contain explicit overview facts and directly visible Parts. Expanding a process reads at most
-50 Parts with a 256 KiB target; one larger Part occupies its own page up to the 8 MiB hard limit.
-Process pages and visible output share Part identities. Confirm does not download bodies again.
-Closing the last pane reader releases process demand and heavy components; confirmed pages remain in the
-existing byte cache. A disconnected running range retains its immutable prefix and restores from the reading anchor.
-
-Run `npm run test:process-pagination` against the isolated Vite/host fixture. Its thousand-step matrix checks
-initial bytes and DOM, bounded requests, screen anchors, cached reopening, outside node identity and selection
-on desktop/narrow viewports in both themes. `test:process`, `test:thinking` and `test:disclosures` cover live lifecycles.
+Current Turn/Item timeline and group pagination are covered by `npm run test:timeline` and the
+isolated real fixture `turn-cutover.test.js`. Known reconnect gaps and legacy coverage awaiting
+migration are recorded in [the frontend review](../docs/frontend-turn-review.md).
 
 ### Persistent project terminals
 

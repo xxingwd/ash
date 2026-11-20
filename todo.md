@@ -1,12 +1,26 @@
 # Ash 统一 TODO：按模块组织
 
-更新：2026-11-14。本文是仓库唯一任务清单。**模块是主目录，实施顺序是独立视图**：先说明 Agent 有哪些稳定职责，再列 Harness／SDK 如何装配交付、Workflow 如何组织、Bot／Git／Web 如何使用。
+更新：2026-11-17。本文是仓库唯一任务清单。**模块是主目录，实施顺序是独立视图**：先说明 Agent 有哪些稳定职责，再列 Harness／SDK 如何装配交付、Workflow 如何组织、Bot／Git／Web 如何使用。
 
-当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线；当前已交付 DATA、MODEL、最小 SDK／RESULT-01／02、OPS-01—11 与 FILE／CLEAN-04；实际实现／测试及剩余限制见 [迭代记录](docs/iteration-baseline.md)，不把历史通过记录当成本轮验证。
+当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前库使用 **schema28／RPC15**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
 
-**排期调整：Workflow 相关标注待定，暂不实施。**范围为 FLOW-01—13、Git 工作流 GIT-01—15，以及为流程验收／版本化产物规划的 RESULT-03—05（共 31 条）。保留原编号、依赖与未勾选状态，不视为已完成，也不再作为当前迭代承诺；重新启动须先确认需求和范围。共享底座 ASM／ENV／POL、已交付 SDK／OPS／RESULT-01／02 不受此调整影响；Goal 和进程内动态协调仍按各自启动条件评估，不因提及 Workflow 就整体暂缓。
+**排期更新（2026-11-17，覆盖此前继续实施的安排）**：以下五类统一保留为**后续待办，暂不推进、暂无排期**；待用户明确重新安排后再启动，不因依赖就绪或任务未完成自动实施。
+
+| 后续待办 | 对应范围 |
+| --- | --- |
+| 持久 Workflow、Git／PR 自动工作流 | FLOW-01—13、GIT-01—15、MULTI-06 的固定 Git 集成 |
+| 跨执行的共享费用／预算账本 | BUDGET-01—06 |
+| 版本化 Artifact 与独立验收器 | RESULT-03—05；Goal 完成主张仍不等于验证通过 |
+| 完整受管 Git worktree 生命周期与自动资源回收 | ENV-02／07／09／10 尚未交付的受管资源部分；保留已有 Project／MCP 修复与显式离线空目录回收 |
+| Gemini 原生协议整合 | 保留 `.worktrees/gemini-protocol` 的现有实现，后续独立安排；BASE-08 的已完成状态仅表示去向已记录 |
+
+上述任务保留原编号、未勾选状态及已有实现，不回退已交付能力、不删除工作树。历史迭代中的继续实施记录仅表示当时安排，以本次排期为准。未包含的事项按实际需求和原授权处理，不以清空清单为目标，也不授权 commit／push／PR／merge 或操作用户服务、配置和数据库。
+
+**当前实施范围**：TURN-01—07 已完成；已有目录的 MCP 缓存身份与进程内等待诊断增量已交付，ENV-07／COMPAT-07 整项仍未关闭。当前优先现有功能测试、问题修复与必要验收，不继续扩展上述五类待办。现有 usage／授权／取消／路径／恢复保证不降低；真实触屏与外部平台能力只有实际具备环境并验证后才算完成。
 
 原任务编号保留以便追踪；SDK／ASM／POL 等前缀是任务族，不能再当作同一层级的架构模块。每条复选任务只在一个主归属出现，跨模块依赖通过引用表达。模块划分不预定 crate、trait 或独立模型调用数量。
+
+**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库 schema 35，RPC15 明确拒绝旧客户端；19 表旧数据经显式离线预检、备份和 apply 转换，不自动操作用户库。旧持久类型仅在 `ash-migrate` 的私有迁移模块 解码，旧在线 Message／Part 存储及过程接口已删除。完整验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
 
 导航：[层次与关系](#architecture) · [核心模块](#modules) · [Harness／SDK](#assembly) · [编排能力](#orchestration) · [产品与入口](#products) · [执行顺序](#order) · [实施与验收](#acceptance) · [已完成记录](#completed) · [旧任务映射](#mapping) · [旧条目逐项对照](#legacy-items)
 
@@ -35,7 +49,7 @@
 | [K04 上下文与 Prompt](#module-context) | 当前工作上下文、冻结基线、来源投影 | ModelContext／ContextRecord／Extension | 保持与开放投影 |
 | [K05 压缩](#module-compaction) | 触发、范围、摘要、候选变换与收益验证 | compaction／Summary／baseline | 已实现；按需替换策略 |
 | [K06 Skills／MCP／能力](#module-capabilities) | 能力选择、加载、刷新、连接与生命周期 | Capabilities／Skill／McpManager | 去产品耦合，保留 typed 契约 |
-| [K07 会话、输入与确认](#module-session) | 历史记忆、队列事实、收据、持久确认 | Session／Branch／Message／Part／Store | 保持，补实际验收缺口 |
+| [K07 会话、输入与确认](#module-session) | 历史记忆、队列事实、收据、持久确认 | Session／Branch／Message／Part／Store | 保持已交付保证；按 TURN 替换事实模型 |
 | [K08 Runtime 调度与控制](#module-runtime) | 准入、许可、停止、预留与推进资格 | Runtime／Scheduler／ActiveExecution | 集中策略，权威不复制 |
 | [K09 可信操作与协作](#module-collaboration) | 创建、投递、等待、查询、取消及权限 | collaboration／waiting／requests | 向程序开放相同能力 |
 | [K10 执行环境](#module-environment) | 目录／资源绑定与生命周期 | Project.directory／PromptContext／工具 cwd | 解耦产品归属与位置 |
@@ -61,7 +75,7 @@
 
 **现状与工作性质**：已有完整执行循环；只在实际修改受阻时提取职责，不预先重写默认引擎。
 
-- [ ] ENGINE-01：按真实改动需要明确 Agent Loop 的请求→响应→工具→接收→结束控制流；Runner 唯一持有执行内 State、取消与用量快照，调用各机制，不复制宿主调度、上下文或能力所有者。
+- [x] ENGINE-01：按真实改动需要明确 Agent Loop 的请求→响应→工具→接收→结束控制流；Runner 唯一持有执行内 State、取消与用量快照，调用各机制，不复制宿主调度、上下文或能力所有者。
 
 **边界与验收**：一次执行可包含多次模型尝试、工具和压缩；这些不等于 Goal 轮次或 Workflow 步骤。拒绝确认后不继续请求模型。
 
@@ -77,8 +91,8 @@
 
 **现状与工作性质**：可注入 ModelClient 和 prepared request 已有；新增 Harness 复用协议，不在上层解析 Provider 私有 JSON。
 
-- [ ] ENGINE-02：准备、估计、验证和发送同一 PreparedModelRequest；重试保持错误分类、消耗和许可释放，保留 Parts 顺序、Stop 边界及 continuation。
-- [ ] RESULT-06：模型尝试从调用适配器起计数，立即失败也耗额度；准备／预算失败和等待许可另计并有界，网络发送／接收／计费不能由本地次数推定。
+- [x] ENGINE-02：准备、估计、验证和发送同一 PreparedModelRequest；重试保持错误分类、消耗和许可释放，保留 Parts 顺序、Stop 边界及 continuation。
+- [x] RESULT-06：模型尝试从调用适配器起计数，立即失败也耗额度；准备／预算失败和等待许可另计并有界，网络发送／接收／计费不能由本地次数推定。
 
 **边界与验收**：准备／估计／校验／发送针对同一请求，本地适配器调用、网络实际发送、Provider 接收与费用统计区分；即时失败也耗尝试额度。
 
@@ -94,11 +108,11 @@
 
 **现状与工作性质**：工具原位执行与每批 8 项已实现；局部借用／截断清理按邻近改动需要处理。
 
-- [ ] ENGINE-03：工具保持每批 8 项及既有并发／顺序，MCP 使用真正目标的 timeout／permit；输出截断保留 UTF-8、附件和共享头尾预算。
-- [ ] CLEAN-01：引擎修改时将 Yield 判断改为借用，不为读取 control 克隆完整 ToolCall／ToolOutput。
-- [ ] CLEAN-05：工具输出修改时去除 truncated／limited_by 冗余，保留 partial_line 及完整命令输出与预览窗口两层截断语义。
-- [ ] CLEAN-08：ToolOutput::model_input 修改时，直接移动已拥有临时 Input 的 content，移除 iter().cloned() 的重复复制；保留消息边界与最终输出需要的快照。
-- [ ] CLEAN-10：write_file 修改时，将已拥有的 String 移交阻塞 IO 层，先取长度用于反馈，避免重新复制；保持取消、deadline、原子写入和权限语义。
+- [x] ENGINE-03：工具保持每批 8 项及既有并发／顺序，MCP 使用真正目标的 timeout／permit；输出截断保留 UTF-8、附件和共享头尾预算。
+- [x] CLEAN-01：引擎修改时将 Yield 判断改为借用，不为读取 control 克隆完整 ToolCall／ToolOutput。
+- [x] CLEAN-05：工具输出修改时去除 truncated／limited_by 冗余，保留 partial_line 及完整命令输出与预览窗口两层截断语义。
+- [x] CLEAN-08：ToolOutput::model_input 修改时，直接移动已拥有临时 Input 的 content，移除 iter().cloned() 的重复复制；保留消息边界与最终输出需要的快照。
+- [x] CLEAN-10：write_file 修改时，将已拥有的 String 移交阻塞 IO 层，先取长度用于反馈，避免重新复制；保持取消、deadline、原子写入和权限语义。
 
 **边界与验收**：批次并发不扩大副作用并行范围，MCP 真正目标的 timeout／permit 生效；cwd 仍是路径基准，不是安全沙箱。
 
@@ -114,8 +128,8 @@
 
 **现状与工作性质**：Prompt 模块化已完成，继续作为核心能力；Goal／Workflow 的可选投影在此接入，不重做上下文管理框架。
 
-- [ ] ASM-05：配置仅在后续解析或明确刷新点生效，不改冻结 system／历史 Context，不重定向活动环境。
-- [ ] ASM-08：Extension 只贡献准备观察，不修改 Goal 生命周期或调度执行；新业务上下文优先用 Section(source,key)。
+- [x] ASM-05：配置仅在后续解析或明确刷新点生效，不改冻结 system／历史 Context，不重定向活动环境。
+- [x] ASM-08：Extension 只贡献准备观察，不修改 Goal 生命周期或调度执行；新业务上下文优先用 Section(source,key)。
 
 **边界与验收**：已确认历史不被今天的文件／renderer 重写；未观察、撤销和失败不同，普通用户标签不构成状态身份或权限。
 
@@ -131,7 +145,7 @@
 
 **现状与工作性质**：预算、近期保护、有限摘要与回读已实现。模块是既有核心；只有替换策略和真实 Provider 实验按需求启动。
 
-- [ ] ENGINE-04：压缩分清触发、范围、生成、候选、校验、确认，保留 Summary／baseline 同确认、覆盖游标、尾部、收益、有限恢复和续接失效。
+- [x] ENGINE-04：压缩分清触发、范围、生成、候选、校验、确认，保留 Summary／baseline 同确认、覆盖游标、尾部、收益、有限恢复和续接失效。
 - [ ] CLEAN-07：确有摘要质量／成本问题时，用可复现任务评估真实 Provider 信息保真、缓存、费用和延迟，再决定复用前缀或其他策略；合成 fixture 不作真实质量证明。
 
 **边界与验收**：压缩不授予续跑资格，不消费未确认输入；确认失败不安装，冻结来源不交给摘要模型改写。默认参数和历史测量见完成记录。
@@ -146,36 +160,75 @@
 
 **代码落点**：ash-agent/src/{capabilities,skill,mcp,mcp_discovery,extension}.rs、ash-app/src/extensions.rs。
 
-**现状与工作性质**：已有 typed 资源与刷新机制；本轮去掉中立能力层中的 Bot／协作工具名耦合，不把 Skills、MCP 或业务控制都退化成任意插件事件。
+**现状与工作性质**：已有 typed 资源与刷新机制；ASM-06 已将产品工具词汇声明移至装配来源，中立能力层不再硬编码 Bot／协作工具名，不把 Skills、MCP 或业务控制都退化成任意插件事件。
 
-- [ ] ASM-06：将 COLLABORATION_TOOLS／bot_reply 的已知名称声明移至装配层，区分未知、合法未选、角色禁用和来源撤销，保持历史 Profile 选择行为。
-- [ ] ASM-07：来源只更新所属 Context／Tools，保持工具排序、已加载 Skill 与执行器刷新；历史 ToolEffect 不重放，不引入任意 JSON 效果执行器。
-- [ ] ASM-09：连接持有、缓存、失效和最后引用关闭清楚；不同运行不共享已加载能力或可变 ModelContext，单任务结束不误关共享资源。
-- [ ] CLEAN-11：技能加载相邻修改时只解析一次同名 Skill，复用同一个借用生成正文和工具清单，不为此新增 registry。
+- [x] ASM-06：将 COLLABORATION_TOOLS／bot_reply 的已知名称声明移至装配层，区分未知、合法未选、角色禁用和来源撤销，保持历史 Profile 选择行为。
+- [x] ASM-07：来源只更新所属 Context／Tools，保持工具排序、已加载 Skill 与执行器刷新；历史 ToolEffect 不重放，不引入任意 JSON 效果执行器。
+- [x] ASM-09：连接持有、缓存、失效和最后引用关闭清楚；不同运行不共享已加载能力或可变 ModelContext，单任务结束不误关共享资源。
+- [x] CLEAN-11：技能加载相邻修改时只解析一次同名 Skill，复用同一个借用生成正文和工具清单，不为此新增 registry。
 
 **边界与验收**：声明、选择、角色范围和执行授权分清；刷新不重放历史 ToolEffect，不误关其他运行共享连接，不静默恢复禁用能力。CLEAN-12 已按当前代码核实为同步缓存投影，见已完成记录，不再排期。
+
+ASM-06 实证：`Extension::tool_names()` 默认空，固定词汇仅在来源已贡献工具快照时参与严格名称校验；App 自己声明七个角色工具，中立层不识别名称或特殊来源 ID。合法不可用不生成执行器、撤销后已确认 SkillLoaded 不复活工具，legacy 缺失名称仍按原规则失败。新增泛化来源 unit 先红后绿，能力层 29 项及公开 SDK 6 项通过，原 App 全目标 378 通过／2 忽略；完整 workspace 1,074 通过／2 忽略、格式与全目标 Clippy 通过。只新增有默认实现的 trait 方法，不改 schema 24／RPC v12／持久 Profile；兼容说明和范围见 [来源词汇](docs/context-updates.md#来源词汇与角色可用性)及迭代记录第 17 节。
 
 <a id="module-session"></a>
 
 ### 2.7 K07：会话、历史记忆、输入与持久确认
 
-**职责**：保存 Session／Branch 历史、原始输入、模式／提升事实、Message／Part、收据、消费、baseline 与用量确认，提供可重放事实。
+**职责**：保存 Session／Branch 的 Turn 历史、canonical Item、原始提交、消费检查点、baseline 与真实用量。提升和预留仅属运行时，不复制正文或持久化第二套投递状态。
 
 **状态所有者**：持久宿主由 Store／SQLite 拥有已确认事实；内存宿主仅在存活期确认。临时预留／活动许可属于 K08，不另建第二套消息日志。
 
-**代码落点**：ash-app/src/{domain,storage,context,read_model}.rs、storage/messages.rs、ash-core/src/{message,conversation}.rs。
+**代码落点**：ash-app/src/{domain,storage,turn_context,read_model}.rs、storage/{transactions,turn_history,turn_reads}.rs、ash-core/src/{turn,conversation}.rs；冻结的旧事实解码为 ash-core/src/legacy.rs。
 
-**现状与工作性质**：三种输入模式、冻结上下文和事务已实现；保留验收缺口和提交投影的局部清理，不重做模式切换。
+**现状与工作性质**：三种输入模式、冻结上下文和事务已实现；以下 CHECK／CLEAN 保留现有模型的验收记录与剩余缺口；新增 Turn／Item 收敛按 TURN 任务交付，不把有意改变模型伪装成局部清理。
 
-- [ ] CHECK-01：核对提升与认领／消费／撤回／Closing 的完整竞争、错误 execution、重复提升及提升后原始提交重试。
-- [ ] CHECK-02：核对普通／混合来源、图片、实时与 SQL 概览、历史补页和重连的一致投影与预算，不逐输入 N+1，不重复出现在队列和正文。
-- [ ] CHECK-03：核对三种模型适配器的 user-role、来源包装、接收顺序与历史回放；已有协议测试映射后仅补真实缺口。
-- [ ] CHECK-04：真实隔离后端多客户端提升／断线／慢响应竞争，覆盖流式 receipt 的 DOM／选区／草稿／阅读锚点；真实触屏与模拟窄屏分别记录。
-- [ ] CHECK-05：保留旧模式迁移的 queued／consumed／暂停分支／提交幂等 fixture；迁移链从当前版本推导，不重复对用户库执行历史迁移。
-- [ ] CHECK-06：先复现旧 todo6 提到的 branch 归属疑点：分支请求延迟时导航到另一有待确认操作的会话，再让旧请求成功／确定失败；核对 ui.pendingBranch 只按原请求和会话清理。此项尚未确认缺陷，不先扩大 actionBusy 状态机；与 DATA-13／DATA-14 共用归属回归。
-- [ ] CLEAN-03：确认边界修改时重审 Runtime 从 reservations 派生输入与 Store 提交的稳定重复；旧“确认后逐条查询”已不适用，不机械改返回形状。
+- [x] CHECK-01：核对提升与认领／消费／撤回／Closing 的完整竞争、错误 execution、重复提升及提升后原始提交重试。
+- [x] CHECK-02：核对普通／混合来源、图片、实时与 SQL 概览、历史补页和重连的一致投影与预算，不逐输入 N+1，不重复出现在队列和正文。
+- [x] CHECK-03：核对三种模型适配器的 user-role、来源包装、接收顺序与历史回放；已有协议测试映射后仅补真实缺口。
+- [ ] CHECK-04：真实隔离后端多客户端提升／断线／慢响应竞争，覆盖流式 receipt 的 DOM／选区／草稿／阅读锚点；真实触屏与模拟窄屏分别记录。已复现展开工具参数在断线重连、详情延迟时节点重建；须联合修复阅读范围恢复与临时项对账，不能仅固定详情缓存，见[前端对齐审查](docs/frontend-turn-review.md)。
+- [x] CHECK-05：保留旧模式迁移的 queued／consumed／暂停分支／提交幂等 fixture；迁移链从当前版本推导，不重复对用户库执行历史迁移。
+- [x] CHECK-06：先复现旧 todo6 提到的 branch 归属疑点：分支请求延迟时导航到另一有待确认操作的会话，再让旧请求成功／确定失败；核对 ui.pendingBranch 只按原请求和会话清理。此项尚未确认缺陷，不先扩大 actionBusy 状态机；与 DATA-13／DATA-14 共用归属回归。
+- [x] CLEAN-03：确认边界修改时重审 Runtime 从 reservations 派生输入与 Store 提交的稳定重复；旧“确认后逐条查询”已不适用，不机械改返回形状。
 
 **边界与验收**：收据与消费、Parts 与用量、Summary 与 baseline、终态与必要报告各守原子边界；队列事实不自动等于启动授权，历史操作不复制控制权。
+
+<a id="turn-model"></a>
+
+#### 2.7.1 TURN：轮次与内容原子收敛（契约已定，存储／执行替换待实施）
+
+**目标**：采用 Session／Branch → 有序 Turn → 有序 Item。Turn 唯一承担执行生命周期；用户输入、当前 Agent 正文和外部消息使用带可信来源的 Message Item，文字／图片属于消息内部 Content；思考、工具、上下文与摘要保留各自强类型。首条输入与 Pending Turn 原子创建，经授权准入开始执行；followup 建下一轮，steer 加入指定活动轮，不把它们做成消息类型。
+
+**减法约束**：不再并存同职责的 Turn 与 Assistant Message，不新增独立 Input 内容实体、通用投递框架、Turn—Item 多对多层、统计表或持久化视觉过程组。输入参数 DTO 不等于新的持久实体；内部模型上下文序列与公开 Item 职责分开。只保存不可反推的执行／内容／消费事实，概览和统计由查询生成，气泡与过程聚合由 UI 决定。
+
+**实施范围（已完成联合切换）**：在本 worktree 既有 ASM／POL／BOT／GOAL／SDK 上替换，没有第二执行引擎、调度器、队列或旧新双写。schema28 默认 Store／Runtime、精确历史与模型投影、Turn／Item 分层读取、RPC15／Web 已联通；保留并迁移已有数据关联、用量、授予／暂停／取消及恢复边界。已有库必须显式停机预检、备份和迁移，未对用户数据库执行操作；未合并、提交或部署。第34—38节是此前候选与事务切片的历史阶段，不代表当前实现。
+
+**本次重审的替换边界**（目标映射，不是新增 API 或第二份任务表）：
+
+| 当前结构 | 目标去向 | 不可随删结构一起丢失的事实 |
+| --- | --- | --- |
+| Assistant／独立 Compaction Message 的执行状态 | Turn 唯一承载生命周期、结果与真实 usage | 自动压缩仍属当前执行，独立压缩与非执行保留前缀须分清 |
+| 持久用户／外部输入 Message | 带可信来源与有序 Content 的 Message Item | 原提交身份、模式、FIFO 和精确重试；不是新建持久 Input 正文实体 |
+| Text／Image Part | Message Item 内的 Content | 混合图文顺序、附件读取身份及旧证据引用的精确范围 |
+| Reasoning／Tool／Context／Summary 等 Part | 各自强类型 Item | 冻结 baseline、响应边界、覆盖位置、私有 continuation 与确认后不可变 |
+| Delivery／Received 连接输入与执行的结构 | Pending Turn 与必要消费检查点 | 已提交不等于已消费；候选内容／消费／usage 同确认，创建 Pending 不等于启动授权 |
+| `conversation::Input`／内部模型 `ModelItem`／ModelContext | 入口参数与执行内模型投影 | 它们不是重复持久内容；已直接更名区分新公开 Item，不留旧名别名 |
+
+- [x] TURN-01：明确 Turn／Item／Message／Content 最小类型与状态矩阵；执行状态只归 Turn，消息来源不等于模型 role，followup／steer／inject 是准入意图而非内容类型。列出 Message／Part／Delivery／Received 各职责替换或删除位置，区分独立压缩、自动压缩、非真实执行的历史保留前缀；具体落定 Pending 被提升／并入活动轮后的归宿、旧输入／执行 ID 分流和 Text／Image Part 合入 Content 后的精确引用映射、保留前缀的非执行形状，不以兼容别名回避这些决策；避免新增等价包装和全局机械改名。
+- [x] TURN-02：将基础存储收敛为 turns／items 及附件，保留稳定身份、轮内顺序、分支历史和已确认不可变约束。Pending Turn 自身表达待执行队列，历史前驱在准入时确定；定义轮内编辑／Fork／Copy／Regenerate 的前缀和引用重映射，保留真实用量及外部效果。迁移当前 worktree 实际 schema／请求身份／来源／覆盖关系，拒绝静默丢失旧排队输入或复制执行资格。
+- [x] TURN-03：复用 Runtime／progression，原子创建首条输入和 Pending Turn；steer 校验目标及 Open／Closing，在安全边界消费，持久消费检查点与候选内容／用量同事务确认，不把“已提交”当“已消费”。覆盖 FIFO、多 Pending、提升／撤回、迟到输入、取消与崩溃；普通用户可授予启动资格，Inject／进度／查询／重连不能因创建了 Pending Turn 自动唤醒，Bot／Goal 继续遵守暂停、grant、修订与原子报告规则；替换后删除重复认领／投递状态，不保留第二套队列。
+- [x] TURN-04：模型上下文按接收顺序投影 Items，普通输入与 steer 使用相同输入内容类型；各 Provider 在 ash-protocol 转换 role／工具调用和结果，不要求一个 Item 对应一条 API message。保留可信来源包装、冻结 baseline、摘要覆盖、响应边界、撤销／确认及私有 continuation；同步 SDK／CLI／协作／Bot／Goal 的身份引用和幂等参数，不把模型投影再当持久消息实体。
+- [x] TURN-05：查询按“Turn 概要 → 有界 Item 概览页 → 单项详情”分层，复用观察 FIFO、游标、范围需求及共享缓存；概览只含身份／顺序／状态和有界公开预览，不把当前 process 页的完整 Text／Reasoning 直接改名为概览。首屏必要正文明确预算，全文、工具参数／输出和图片按需读取，不为展示标题下载全部过程。历史 SQL 对目标页批量聚合，运行中按同口径内存计算工具调用数及成功 edit/write 的去重目标文件数；明确执行环境与目标路径的去重口径、公开资源元数据缺失时的统计范围／未知，不从输出文案猜路径或展开私有详情补数。工具／文件计数可派生，但真实 token／尝试耗时仍保存为事实；不按 token 重扫，不建持久统计表；统计与执行状态在一致边界发布，标题不使用已加载局部数量冒充总计。
+- [x] TURN-06：公开 DTO／RPC 和 Web 改读 Turn／Item，首屏提供必要正文与完整概要，展开过程读取概览，点击单项读取详情；状态栏不再叠加一层过程入口。用户／AI 气泡、连续非正文聚合和开合仅为 UI 投影，整轮统计不重复贴到局部组；逐项复用根目录并行 Web 的正文主滚动、统一非正文分组、18 行／54dvh 覆盖滚动区、组内自然展开与大组窗口化契约，不回退到本 worktree 旧单一 process 窗口。内容节点身份独立于视觉分组；需求随可见／保护内容和阅读层级释放，重连及补页保留节点、选区、焦点和滚动，不传隐藏详情全文增量、不引入第二份客户端事实缓存。
+- [x] TURN-07：按新模型重验 CHECK／POL／OPS／BOT／GOAL／SDK／COMPAT 实际受影响路径，覆盖提交重试／改参冲突、steer／Closing／Stop 竞争、消费失败、确认前后崩溃、分支前缀与混合图文／来源、三模型适配器 live/history、统计 SQL／内存一致、分页与断线。隔离弱网测首屏／过程／详情延迟及字节；交付时同步 DESIGN／PROTOCOL／COLLABORATION／MIGRATING、生成 DTO 和领域文档，记录删除了哪些重复实体／状态，测试后再勾选，不把旧验收当本次通过。
+
+**TURN-01 交付范围**：[契约](docs/turn-model.md)落定 Pending／Running／Finished／未执行 Withdrawn、原始提交与提升后同事务移动 Item／消解空 Pending、独立与自动压缩、EndOfTurn／ThroughItem cursor、非执行分支前缀、精确 Content／Slice／Received 选择与未确认工具来源引用。四项真实 schema27 Store 前提回归覆盖消费／撤回重试、Preserved 定位及精确证据、空失败压缩和 Goal 来源不等于证据；内部模型类型直接改为 `ModelItem`，JSON variants 保持，无 `Item` 别名或新持久包装。最终 workspace1186通过／0失败／4忽略，全目标 Clippy通过。这只关闭类型／状态契约与必要命名准备，不关闭 TURN-02—07 或声称已完成新模型 Runtime／Web；详见迭代记录第33节。
+
+**TURN-02 历史阶段（第37节；非当前状态）**：当前schema27的19表已接候选转换与独立SQLite原子存读，含基础Session／Project／偏好／工作区、Turn／Item／图片、Goal／Branch、host操作／创建记录和Bot八表。源／目标14张非消息领域表逐表核实际行数，且全部typed事实／原私有JSON列完整回读一致后，才返回unconverted_domains=[]；仍固定conversion-only／apply_supported=false，不改源库、不recover、不在线双写。正常工具创建／投递导致Part与输入同UUID的问题已显式处理：保输入ID，冲突输出用固定v5，普通来源／Goal／Creation统一映射，无永久alias。缺legacy初始输入无法证明则拒，不猜；Sending／Unknown不恢复或补发。首输入未知消费检查点、临时提升恢复及真正在线Store／Runtime／协议／Web切换仍未完成。[完整边界](docs/turn-model.md#8-离线转换预检已实现不提供-apply)。第34—36节保留此前分段与1241通过收据；本轮新增20项，两次完整workspace1261通过／0失败／4忽略，全目标Clippy、相关测试复验及三个公开示例通过；具体19表验证／碰撞修正与收据见第37节。生产仍schema27／RPC14，TURN-02—07不提前勾选。
+
+**TURN-02／03 历史切片（第38节；非当前状态）**：`ash_app::turns`已实现调用者Connection上的真实增量事务（不打开默认数据目录）：空库DDL／基础行原子初始化、首输入＋Pending、明确Queued／Resume准入、位置CAS确认、原输入移动／空Pending消解、正文／BLOB／累计usage／显式消费检查点同提交、User撤回和Finished／Branch端点。复用同schema／codec，不建第二Runtime或Message包装。外部测试直接用同engine Stage／Commit，经SQL成功后ACK；baseline不假确认输入，CAS拒绝则原engine收到typed错误、未确认输出不落库。审查发现归档阻在途确认、通知非法mode可入队、非User可撤回三处，已真实旧红后修绿；Summary／图片／初始化失败均有全事务回滚验证。生产Runtime／完整上下文／Closing／Stop／恢复／协作重试／BotGoal联合替换及正式apply／分层读取／RPCWeb仍待；不得把测试宿主当默认App已切换。新增15项外部测试随完整workspace1276通过／0失败／4忽略（41 targets），全目标Clippy、fmt／diff及三个公开示例通过。验证与边界见迭代第38节和[事务契约](docs/turn-model.md#9-目标存储事务与同引擎切片已实现默认app未切换)。
+
+**完成门槛（已按第39节验收）**：一轮只有一个执行身份，内容只有一套 Item 事实；普通输入、排队与 steer 不复制正文，消费与模型回放不遗漏／重复。统计无需详情，UI 分组不成为存储实体；现有安全及恢复边界不因删抽象而消失。TURN-01 已固化具体契约，TURN-02—04 已完成事实与执行替换，TURN-05—06 已接读取／界面，TURN-07 已完成本次受影响路径的确定性跨层验收。workspace **1283通过／0失败／4忽略**、全目标 Clippy、最终 Web **445＋51测试**、typecheck／lint／build及隔离 v15 浏览器回归均通过；原忽略性能用例另已手动跑绿。实测日志、边界和删除清单见[第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。验收时原31项暂缓和16项后排、其余未勾选项不因这次替换而视为交付；当前实施授权见本文开头。没有对用户库迁移，也没有 commit／merge／push。
 
 <a id="module-runtime"></a>
 
@@ -183,24 +236,33 @@
 
 **职责与所有者**：Runtime 唯一拥有本控制域的活动执行、Scheduler、许可、预留、取消、等待和停止屏障；推进策略只提出意图。持久输入事实属于 K07，协作权限操作属于 K09。
 
-类别：先结构保持，新产品行为另交付。前置：OPS。入口：dispatch／completed／wake_bot／pause_session／resume 与 requests::finish_in；规范 N08、N09、N11、N19。
+类别：先结构保持，新产品行为另交付。前置：OPS。入口：progression／request_progression、dispatch／completed／pause_session／resume 与 requests::finish_in；D05 和实际保证见 [推进策略](docs/progression.md)，规范 N08、N09、N11、N19。
 
-- [ ] POL-01：落定 D05，列清可信通道、用户输入、协作消息、完成报告、查询和恢复何时允许推进，模式与授权分别表达。
-- [ ] POL-02：把稳定策略判断集中为小边界，Runtime 实际授予资格；驱动不持有另一份活动 Map、Scheduler 或并发账本。
-- [ ] POL-03：终态与必要报告同事务，通知身份稳定；在完成事务读取父当前选定 Branch，不能预读后异步落错分支。
-- [ ] POL-04：保留原 request_id、投递和子任务关联原子性；普通报告 Inject、Bot 终态 Followup，进度不启动空闲协调轮次。
-- [ ] POL-05：区分 Bot 持久 enablement、进程启动许可和停止屏障，暂停／失败／Stop／重启暂停不由报告或查询解除。
-- [ ] POL-06：Closing 不重开，迟到输入按当前模式排队；失败、取消、截断、Yield 不因新通知隐式重试。
-- [ ] POL-07：保持 Followup／Steer／Inject、FIFO、预留、提升绑定、撤回与 Resume 的当前契约，未确认输入不因压缩或失败丢失。
-- [ ] POL-08：驱动提出推进意图，宿主按当前状态一致准入，观察重连／重复事件不创造授权。
-- [ ] POL-09：复用 Bot／输入回归，覆盖报告与 Stop、乱序请求、重启队列、删除父、分支切换及重复输入，结构提取不改默认行为。
+- [x] POL-01：落定 D05，列清可信通道、用户输入、协作消息、完成报告、查询和恢复何时允许推进，模式与授权分别表达。
+- [x] POL-02：把稳定策略判断集中为小边界，Runtime 实际授予资格；驱动不持有另一份活动 Map、Scheduler 或并发账本。
+- [x] POL-03：终态与必要报告同事务，通知身份稳定；在完成事务读取父当前选定 Branch，不能预读后异步落错分支。
+- [x] POL-04：保留原 request_id、投递和子任务关联原子性；普通报告 Inject、Bot 终态 Followup，进度不启动空闲协调轮次。
+- [x] POL-05：区分 Bot 持久 enablement、进程启动许可和停止屏障，暂停／失败／Stop／重启暂停不由报告或查询解除。
+- [x] POL-06：Closing 不重开，迟到输入按当前模式排队；失败、取消、截断、Yield 不因新通知隐式重试。
+- [x] POL-07：保持 Followup／Steer／Inject、FIFO、预留、提升绑定、撤回与 Resume 的当前契约，未确认输入不因压缩或失败丢失。
+- [x] POL-08：驱动提出推进意图，宿主按当前状态一致准入，观察重连／重复事件不创造授权。
+- [x] POL-09：复用 Bot／输入回归，覆盖报告与 Stop、乱序请求、重启队列、删除父、分支切换及重复输入，结构提取不改默认行为。
 
 验收：报告正确路由，停止屏障保持，新增 Goal／Workflow 接入点明确，关键事实不移到事件后补写。
 
+实测：4 项纯规则矩阵和 3 项真实 Bot 链路新增回归，复用原报告回滚／分支／乱序请求／Stop／重启／Closing／FIFO／预留／提升／Resume／查询与幂等／删除父测试，映射见 [推进策略](docs/progression.md)。App 全目标 361 通过、2 忽略；完整 workspace 1,050 通过、2 忽略，格式／全目标 Clippy 通过。保留完成／dispatch 的原短路读取和全部原子边界，无默认行为、schema 23／RPC v12 变更；未补的用户输入竞争组合仍归 CHECK，不因策略结构验收冒领完成；该阶段尚未交付 Goal／Workflow，当前Goal状态与有限续跑见GOAL，Workflow 尚未实现，现保留为后续待办、暂不推进。
+
 按需局部清理：
 
-- [ ] CLEAN-02：App 读模型修改时让列表复用已读 Session，消除 views→view 的重复查询；不借机新增缓存／批量框架。
-- [ ] CLEAN-06：dirty_messages 归属仅在有更清晰的实际实现对照后移动；覆盖确认／完成与定时刷新交错、旧消息事件、空尾部和重连快照，不按容器数量启动清理。旧 todo6 的其余小项已分别归回 CLEAN-08—CLEAN-13。
+- [x] CLEAN-02：App 读模型修改时让列表复用已读 Session，消除 views→view 的重复查询；不借机新增缓存／批量框架。
+- [x] CLEAN-06：dirty_messages 归属仅在有更清晰的实际实现对照后移动；覆盖确认／完成与定时刷新交错、旧消息事件、空尾部和重连快照，不按容器数量启动清理。旧 todo6 的其余小项已分别归回 CLEAN-08—CLEAN-13。
+
+实际对照后将发布标记归ActiveExecution，与临时Parts/live_usage同生灭；Runtime只保共享首次
+50ms deadline，去掉重复MessageId集合、完成时同步remove及flush反查。四项characterization
+在旧/新实现分别通过，覆盖usage-only空尾部、Append→Confirm、完成撤销与终态、新观察基线/
+过程页及同Session已结束旧ID隔离；首次deadline、64KiB即时刷新和确认/完成/快照屏障不变。
+完整workspace1181通过/0失败/4忽略、全目标Clippy通过；仅结构收口，不冒称修迟到行为、
+新增全局顺序或浏览器验收。细节见[引擎验收](docs/engine-verification.md)。
 
 <a id="module-collaboration"></a>
 
@@ -221,7 +283,7 @@
 - [x] OPS-09：中断保留权限、停止屏障、收尾和排队输入语义，重新检查失效执行、删除目标与资源限额。
 - [x] OPS-10：模型工具只做 schema／解码／可信操作／编码，公开 App 路径共用实现；保留默认根／直属子、Profile 与数量限制。
 - [x] OPS-11：公开程序示例完成创建、投递、查询、等待与取消，覆盖重复请求、改参数、无关 Session、过期调用和丢回复。
-- [ ] OPS-12：任务依赖不扩大权限关系；若开放深层拓扑，另行设计报告、Copy、等待、取消及恢复，不混入结构提取。
+- [x] OPS-12：任务依赖不扩大权限关系；若开放深层拓扑，另行设计报告、Copy、等待、取消及恢复，不混入结构提取。
 
 验收：代码和模型通过同一组操作执行，权限与状态变更只有一份实现。
 
@@ -231,22 +293,30 @@
 
 **职责与所有者**：环境解析／资源实现拥有目录与资源绑定；Session／任务保存可重建选择，活动执行取得稳定绑定。Project 是产品归属，Bot 范围是授权配置，Git worktree 是具体资源，三者不复制环境解析。
 
-类别：结构＋新增绑定。前置：ASM；可信选择接 OPS。入口：Session／Project／Runtime／extensions、Prompt／工具路径。规范 N07、N17、N20。
+**后续待办，暂不推进**：ENV-02／07／09／10 的受管 Git worktree 生命周期、恢复与自动资源回收部分保留未勾选；已有 Project 工作区、MCP 修复与显式离线空目录回收保持。
 
-- [ ] ENV-01：落定 D03，盘点 project_id、父子／根关系、项目快照、订阅、导航、Copy、停止、删除中的同项目假设。
+类别：结构＋新增绑定。前置：ASM；可信选择接 OPS。入口：Session／Project／workspace、session_workspaces、Runtime／extensions、Prompt／工具路径。已有 Project 首版 API、D03 盘点和剩余边界见 [工作区](docs/workspaces.md)；规范 N07、N17、N20。
+
+- [x] ENV-01：落定 D03，盘点 project_id、父子／根关系、项目快照、订阅、导航、Copy、停止、删除中的同项目假设。
 - [ ] ENV-02：定义最小可重建环境／工作区引用，区分 Bot 自有、已有项目与 Git 受管资源；避免目录注册表或 project_id／cwd 双重真值。
-- [ ] ENV-03：解析环境到工作目录与实际资源，默认未指定仍用当前 Project.directory，默认路径变化有回归。
-- [ ] ENV-04：子创建采用显式工作区或父当前工作区，创建时解析固定；继承位置不等于继承全部项目范围、渠道回复或子树创建权限。
-- [ ] ENV-05：可信操作校验显式选择及环境存在性，工作区参与幂等参数；模型不能构造可信句柄，失效不静默换目录。
-- [ ] ENV-06：文件、搜索、shell、PromptContext、AGENTS、Skills、MCP cwd 使用同一解析环境；确需差异时显式声明。
+- [x] ENV-03：解析环境到工作目录与实际资源，默认未指定仍用当前 Project.directory，默认路径变化有回归。
+- [x] ENV-04：子创建采用显式工作区或父当前工作区，创建时解析固定；继承位置不等于继承全部项目范围、渠道回复或子树创建权限。
+- [x] ENV-05：可信操作校验显式选择及环境存在性，工作区参与幂等参数；模型不能构造可信句柄，失效不静默换目录。
+- [x] ENV-06：文件、搜索、shell、PromptContext、AGENTS、Skills、MCP cwd 使用同一解析环境；确需差异时显式声明。
 - [ ] ENV-07：缓存键包含环境与实际资源版本；保留 AGENTS 既有发现范围和规则变化后整批工具不执行行为。
-- [ ] ENV-08：环境身份／目录在执行内稳定，资源内容可按边界刷新；父／Project 配置变化不迁移已有子或重写历史。
+- [x] ENV-08：环境身份／目录在执行内稳定，资源内容可按边界刷新；父／Project 配置变化不迁移已有子或重写历史。
 - [ ] ENV-09：持久化恢复所需绑定和仓库依据，重启识别目录缺失、仓库变化及 worktree 消失，再获得启动许可。
 - [ ] ENV-10：定义资源引用和释放时点；运行、待验收产物或反馈仍引用时不清理，创建失败可核对已经创建的资源。
-- [ ] ENV-11：保留绝对／目录外路径、symlink、取消与超时，区分受管资源和用户目录，不删除用户修改或无关资源。
-- [ ] ENV-12：公开 API 覆盖两个环境并行、配置刷新、恢复／取消／删除与目录失效，核对工具、规则、Skills、MCP 和模型 Environment 一致。
+- [x] ENV-11：保留绝对／目录外路径、symlink、取消与超时，区分受管资源和用户目录，不删除用户修改或无关资源。
+- [x] ENV-12：公开 API 覆盖两个环境并行、配置刷新、恢复／取消／删除与目录失效，核对工具、规则、Skills、MCP 和模型 Environment 一致（已有 Project 范围；受管资源仍归 ENV-02／07／09／10）。
 
 验收：同一协作树支持不同执行位置，默认行为保持，Bot 和 Git 共用解析，不把工作区作为沙箱。
+
+首版实测：新增 schema 24 的 Session→Project 资源引用，与产品归属／root 权限分开；可信 Rust 根／子可显式选择，模型 spawn 默认继承且不开放选择参数。8 项公开工作区测试及 2 项 Unix MCP／模型 spawn 测试通过，覆盖同树双环境／真实工具与规则／Skills／真实 stdio cwd、幂等／目录失效／Copy／重启／订阅／Stop／删除、阻塞线程池占满时查询仍可响应。App 全目标 372 通过、2 忽略；完整 workspace 1,061 通过、2 忽略；离线迁移 81／repair 13 通过，格式／Clippy 通过。未迁移用户库，根目录服务未动，详细见迭代记录第 15 节。
+
+后续 ENV-12 验收补 6 项公开回归：双环境 AGENTS 整批旧工具无副作用／同名 Skills 下一正常边界刷新，真实 MCP 同目录连接旧／新快照复用与跨目录隔离，正常关闭后目录失效／修复不重放，symlink 重定向明确拒绝，以及 Stop 与迟到显式预检的准入竞争。当前公开工作区共 16 项通过，完整 workspace 1,067 通过、2 忽略，格式／全目标 Clippy 通过；本轮不改生产代码或 schema，schema 24／RPC v12 保持。恢复不是新的 crash 注入，MCP 不是执行中远端 RPC 跨刷新不断连的保证，见第 16 节记录。
+
+**剩余边界不冒领**：ENV-02已有Project引用，但Git受管资源类型／所有权尚无实现；ENV-07已补已有目录的MCP缓存身份，仓库／受管资源代际仍待验收，ENV-09的仓库变化／受管worktree恢复、ENV-10的受管资源租约／释放亦未交付。没有Web工作区选择器或跨目录文件侧栏；这些未勾项保持原编号，不因已有Project回归通过而全部关闭。
 
 <a id="module-budget"></a>
 
@@ -254,7 +324,7 @@
 
 **现状与所有者**：请求预算与 usage 已有；Protocol 提供估计／统计，Runner 持有确认后的预算基准，Runtime 拥有共享准入。以下任务只针对新增累计治理。
 
-启动条件：多执行业务确有统一额度需求。有限尝试、并发、传输及取消仍是已有／近期基础约束，不等待完整治理才实施。
+**后续待办，暂不推进**：BUDGET-01—06 的跨执行共享费用／预算账本暂无排期。已有请求预算、usage、有限尝试、并发、传输及取消保证保持，不因暂缓新增治理而降低。
 
 - [ ] BUDGET-01：落定 D09，分别定义请求窗口、传输字节、执行累计、Goal／Workflow 共享消耗和并发，选择可可靠计量的硬限额。
 - [ ] BUDGET-02：共享预留／准入／结算／取消释放只有一个所有者，并发竞争不各自透支同一余额。
@@ -269,7 +339,7 @@
 
 **职责与所有者**：执行器报告真实结束与错误；业务领域保存 Artifact 和验收关联。业务完成不由一次正常执行终态自动决定，结果／产物不是新的调度器。
 
-类别：新增；持久／RPC 变化显式处理。RESULT-01／02 的最小运行时结果契约随 SDK 阶段交付，不依赖后续 Artifact 或持久格式迁移；**RESULT-03—05 状态待定，随 Workflow 暂不实施**，恢复规划时再确认步骤验收和 Artifact 的最小范围。规范 N14—N17。
+类别：新增；持久／RPC 变化显式处理。RESULT-01／02 的最小运行时结果契约随 SDK 阶段交付，不依赖后续 Artifact 或持久格式迁移；**RESULT-03—05 为后续待办，暂不推进**；恢复实施时再结合真实程序验证场景确定步骤验收和 Artifact 的最小范围。规范 N14—N17。
 
 - [x] RESULT-01：落定 D06，运行时保留正常停止、Yield、取消、中断、截断与 typed 失败类别；随 SDK 明确公开结果和 Failed(String) 持久格式的边界，不必为保留运行时类型提前修改持久格式。
 - [x] RESULT-02：保留协议／工具／预算／确认／未知外部效果的必要类别与来源，SDK 调用者及流程不用匹配展示文案；Preserved 不当真实执行成功。
@@ -291,8 +361,29 @@
 
 **现状与工作性质**：观察与控制目前共用部分内部传输；SDK 对外应清晰区分，诊断关联按已实现能力增加。
 
-- [ ] COMPAT-07：诊断沿用 Session／Message／Part 及必要业务关联，区分排队、准入、尝试、确认、等待和未知效果；日志不作恢复权威，不包含凭证或无界请求。
-- [ ] COMPAT-08：观察有界可取消，慢订阅不阻塞确认；重连、页面销毁不启动／恢复工作，临时撤销与确认事实分别可见。
+- [ ] COMPAT-07：诊断沿用 Session／Branch／Turn／Item 及必要业务关联，区分排队、准入、尝试、确认、等待和未知效果；日志不作恢复权威，不包含凭证或无界请求。
+
+当前诊断增量：Runtime在持久提交后记录queued／admitted／input_accepted／confirmed／finished，
+引擎区分容量等待、适配器尝试、重试和工具调用；execution_id／part_id是引擎临时边界，默认App
+分别与TurnId／ItemId同UUID，不恢复旧持久Message／Part。确认失败仅表示未成功应答，不证明无效果。
+协议日志不格式化供应商错误、工具ID／名称、未知stop reason或output类型原文；CLI默认--log
+只为Ash开启debug。现有host等待已补开始／固定解除原因和公开API回归，tool通道关闭只记
+caller_gone，不猜取消或超时。显式RUST_LOG与嵌入宿主的依赖日志仍须操作者控制；未知结果
+故障、全部业务关联、tool等待及shutdown清理专项未闭合，不提前关闭COMPAT-07。收据见
+[诊断增量验收](docs/iteration-baseline.md#diagnostics-increment)及
+[资源／等待增量验收](docs/iteration-baseline.md#resource-wait-increment)。
+- [x] COMPAT-08：观察有界可取消，慢订阅不阻塞确认；重连、页面销毁不启动／恢复工作，临时撤销与确认事实分别可见。
+
+后端补验：Observer显式终止统一在Closed前丢弃待发事件并释放额度，正常release仍可读完队列，
+取消recv不丢事件。4项所有权单测与2项公开App回归验证慢观察者不取消真实在途执行/不阻确认，
+重连不消费Stop后的根/子队列、不把Active Goal当授权。另有2项真实TCP/WebSocket回归：
+批次订阅+已接纳压缩等待中断开TCP或关闭Web范围，生产serve完整收尾且App仍完成原执行；
+新连接重读同ID事实，不重放压缩，也不启动暂停队列。浏览器真实SQLite/RPC补齐迟到订阅
+响应/快照在面板释放后忽略并退订、只恢复仍挂载scope，以及两个独立客户端撤回/Stop/断线/
+销毁后的事实收敛；正文节点/选区端点/草稿/阅读锚点保留，剩余输入仍queued且GoalActive无
+armed。旧message-actions fixture补实际process展开与真实用户reply_to，临时尾部撤销/确认
+保稳定节点回归通过。以Linux桌面Chromium范围闭合COMPAT-08；CHECK-04的完整receipt竞争/
+真实触屏及其他平台继续待验，不借此声称全浏览器全绿。详见[引擎验收](docs/engine-verification.md)。
 
 **边界与验收**：慢观察者与无人观察不阻塞确认；重连、重复事件和页面销毁不创建工作，日志不是恢复事实源。
 
@@ -322,16 +413,18 @@
 
 ### 3.2 Harness：定义、资源与策略装配
 
-前置：SDK；协作装配调用 K09，环境由 K10 解析。核心 Context／Capabilities 自身的行为维护在 K04／K06，此处只负责选择与组合。代码入口：Agent／Profile、Resources::agent／prepare_execution／start；规范 N02、N03、N07。
+前置：SDK；ASM-01—10 已交付，使用与资源／定义边界见 [Harness](docs/harness.md)。协作装配调用 K09，环境由 K10 解析。核心 Context／Capabilities 自身的行为维护在 K04／K06，此处只负责选择与组合。代码入口：Agent／Profile、harness::Resources、prepare_execution／start；规范 N02、N03、N07。
 
-- [ ] ASM-01：拆清事实读取、环境解析、模型／能力装配和启动，阻塞文件／配置读取移出 Runtime 命令分发。
-- [ ] ASM-02：落定 D02 的持久定义选择；保存可重建配置／版本而非闭包、连接或 dyn 对象，默认装配继续可直接使用。
-- [ ] ASM-03：公开受控自定义 Profile／指令／工具／扩展组合，保留默认文件工具、Instructions、Skills、MCP、Collaboration。
-- [ ] ASM-04：资源注入与产品配置加载分开，不因 App 启动强制加载所有可选来源，也不让独立 SDK 读取全局配置。
-- [ ] ASM-10：用同一 Runtime 演示两种真实装配，不复制 Runner／Scheduler；有第二执行模型消费者再落定 D11，完整外部 Agent 不当模型适配器。
+- [x] ASM-01：拆清事实读取、环境解析、模型／能力装配和启动，阻塞文件／配置读取移出 Runtime 命令分发。
+- [x] ASM-02：落定 D02 的持久定义选择；保存可重建配置／版本而非闭包、连接或 dyn 对象，默认装配继续可直接使用。
+- [x] ASM-03：公开受控自定义 Profile／指令／工具／扩展组合，保留默认文件工具、Instructions、Skills、MCP、Collaboration。
+- [x] ASM-04：资源注入与产品配置加载分开，不因 App 启动强制加载所有可选来源，也不让独立 SDK 读取全局配置。
+- [x] ASM-10：用同一 Runtime 演示两种真实装配，不复制 Runner／Scheduler；有第二执行模型消费者再落定 D11，完整外部 Agent 不当模型适配器。
 - [ ] ENGINE-05：有实际消费者才开放摘要模型／提示词、触发／保留、重试或批次选择；策略不能绕过不变量，不为单一函数造插件 trait。
 
 验收：同一宿主用两种真实工具／指令组合运行，不复制 Runner、队列、许可或提交；不同 Profile 不自动变成不同执行后端。
+
+实测：`cargo run -p ash-app --example harness --locked` 公开双组合工具往返通过；`tests/harness.rs` 10 项通过，覆盖定义重开、严格选择、注入资源缺失、不读取损坏的未启用来源、配置精确重试／冲突、慢准备期间其他会话／查询／Stop。严格协作工具缺失的默认豁免已收窄到实际安装的 Collaboration source，定向红绿回归及全部原 App 回归通过。工作树的完整 workspace 为 1,043 通过、2 忽略，格式／Clippy 通过；schema 23／协议 v12／持久形状不变。验证全部使用新 worktree 的独立 target 和临时数据，不触碰运行中的 web 目录；详细记录见迭代基线第 13 节。ENGINE-05 仍按真实消费者需要启动，不为本次装配提前开放压缩插件。
 
 <a id="orchestration"></a>
 
@@ -339,9 +432,9 @@
 
 这些能力消费核心模块和公开可信操作，决定多次执行如何协同。它们不拥有第二套执行生命周期。Workflow 是持久业务过程；Goal 管理可跨轮次目标；动态协调可以由代码或模型实现，是否持久取决于使用场景。
 
-### 4.1 FLOW：持久 Workflow／Orchestrator（待定）
+### 4.1 FLOW：持久 Workflow／Orchestrator（后续待办，暂不推进）
 
-**状态：FLOW-01—13 全部待定，暂不实施，不纳入当前迭代承诺。**以下保留为候选设计与验收约束，恢复前先确认需求，不因依赖已交付而自动启动。
+**状态：FLOW-01—13 尚未交付，暂无排期，待用户明确重新安排。**从Agent→程序验证→等待→完成的顺序流程推导最小事实与恢复契约，不因依赖已交付就预建任意DAG或第二套执行内核。
 
 类别：新增。前置：OPS、RESULT；环境按场景接 ENV，推进接 POL。先在 App 清晰领域模块实现，不先建任意 DAG crate；规范 N05、N11、N16、N20。
 
@@ -363,28 +456,28 @@
 
 ### 4.2 GOAL：可选目标状态与跨轮次续跑
 
-启动条件：真实请求需要跨执行追踪目标与持续推进；固定步骤流程和普通单轮无需创建 Goal。前置：OPS、POL、必要 RESULT／ASM，规范 N18。
+启动条件：真实请求需要跨执行追踪目标与持续推进；固定步骤流程和普通单轮无需创建 Goal。前置：OPS、POL、必要 RESULT／ASM，规范 N18。状态服务与显式有限续跑已交付：根单个目标、共享CAS/Section/轻量完成主张，普通非Bot根按进程grant在有限轮数／无进展／时长内准入。Active不等于armed，Stop／人工输入／目标或实际分支编辑撤未来资格；重开／Copy不复制授权。D08、schema27／RPC14及可运行例子见[Goal](docs/goals.md)。GOAL-10补齐摘要前/期间目标编辑、Clear/完成、自动压缩时人工优先、无进展/失败及重开未授权组合；摘要后通用ModelRequest重观察动态来源，结构化Goal与新工具schema纳入同一候选确认，历史冻结Parts不回写。跨层BUDGET成本账本仍未交付。
 
-- [ ] GOAL-01：落定 D08 的绑定范围、数量和验收级别，定义内容／修订／进度／阻塞及活动、暂停、完成等最小生命周期。
-- [ ] GOAL-02：用户命令、工具、程序共用可信创建／读／编辑／暂停／恢复／阻塞／完成／清除；过期修订冲突，清除不删历史。
-- [ ] GOAL-03：分清状态服务、操作、续跑驱动和完成判定；状态挂载不自动调度，不先造四套插件。
-- [ ] GOAL-04：使用 Section 投影已确认目标和验收事实，明确准备边界；模型可见性不替代操作提交时的权限／修订检查。
-- [ ] GOAL-05：持久 active 与进程 armed 分开，默认重启／Fork／Copy 不复制续跑资格；恢复来自显式可信操作。
-- [ ] GOAL-06：在授权控制范围允许的空闲点准入，检查目标修订、后代工作、暂停／Stop 和限额；人工输入优先，不让自动轮次长期占 FIFO。
-- [ ] GOAL-07：丢弃过期预留不算已执行轮次；编辑／取消／旧工具批次重新校验，明确暂停或重问策略，不承诺撤销已开始外部效果。
-- [ ] GOAL-08：区别取消执行、暂停、清除与停止范围，限额／无进展按有限策略阻塞或等待人工，不无限注入“继续”。
-- [ ] GOAL-09：完成主张与验证证据分开，普通目标可采用明确轻策略；Git 绑定内容证据，独立验证器按场景选用。
-- [ ] GOAL-10：压缩从结构化 Goal 重投影，不强制所有普通用户约束结构化；覆盖编辑竞态、人工优先、压缩、限额、重启未授权和完成。
+- [x] GOAL-01：落定 D08 的绑定范围、数量和验收级别，定义内容／修订／进度／阻塞及活动、暂停、完成等最小生命周期。
+- [x] GOAL-02：用户命令、工具、程序共用可信创建／读／编辑／暂停／恢复／阻塞／完成／清除；过期修订冲突，清除不删历史。
+- [x] GOAL-03：分清状态服务、操作、续跑驱动和完成判定；状态挂载不自动调度，不先造四套插件。
+- [x] GOAL-04：使用 Section 投影已确认目标和验收事实，明确准备边界；模型可见性不替代操作提交时的权限／修订检查。
+- [x] GOAL-05：持久 active 与进程 armed 分开，默认重启／Fork／Copy 不复制续跑资格；恢复来自显式可信操作。
+- [x] GOAL-06：在授权控制范围允许的空闲点准入，检查目标修订、后代工作、暂停／Stop 和限额；人工输入优先，不让自动轮次长期占 FIFO。
+- [x] GOAL-07：丢弃过期预留不算已执行轮次；编辑／取消／旧工具批次重新校验，明确暂停或重问策略，不承诺撤销已开始外部效果。
+- [x] GOAL-08：区别取消执行、暂停、清除与停止范围，限额／无进展按有限策略阻塞或等待人工，不无限注入“继续”。
+- [x] GOAL-09：完成主张与验证证据分开，普通目标可采用明确轻策略；Git 绑定内容证据，独立验证器按场景选用。
+- [x] GOAL-10：压缩从结构化 Goal 重投影，不强制所有普通用户约束结构化；覆盖编辑竞态、人工优先、压缩、限额、重启未授权和完成。
 
 ### 4.3 MULTI：动态代码／模型协调
 
 启动条件：需要运行时拆解、并行和汇总，OPS 不能仅被模型工具消费。独立进程内示例无需先实现持久 FLOW。
 
-- [ ] MULTI-01：实现代码／模型协调者的拆解→并行→汇总→下一步示例，共用创建／投递／查询／等待／取消操作。
-- [ ] MULTI-02：返回机器可用结果与产物，相关工作复用合适子 Session，不读取其他执行私有可变上下文。
-- [ ] MULTI-03：显式分配环境及共享目录冲突策略、任务数／并发／预算／等待／失败传播规则，等待不耗尽子任务所需许可。
-- [ ] MULTI-04：保留默认根／直属子拓扑；更深层仅在真实需要时连同权限、报告、取消、Copy 与恢复一起变更。
-- [ ] MULTI-05：区分进程内与持久编排保证；覆盖乱序、部分失败、父暂停／停止、子取消、重复消息、迟到报告与资源释放。
+- [x] MULTI-01：实现代码／模型协调者的拆解→并行→汇总→下一步示例，共用创建／投递／查询／等待／取消操作。
+- [x] MULTI-02：返回机器可用结果与产物，相关工作复用合适子 Session，不读取其他执行私有可变上下文。
+- [x] MULTI-03：显式分配环境及共享目录冲突策略、任务数／并发／预算／等待／失败传播规则，等待不耗尽子任务所需许可。
+- [x] MULTI-04：保留默认根／直属子拓扑；更深层仅在真实需要时连同权限、报告、取消、Copy 与恢复一起变更。
+- [x] MULTI-05：区分进程内与持久编排保证；覆盖乱序、部分失败、父暂停／停止、子取消、重复消息、迟到报告与资源释放。
 - [ ] MULTI-06：和固定 Git 共用执行／压缩／确认／用量能力，动态决策不产生另一套内核或隐式扩权。
 
 <a id="products"></a>
@@ -397,27 +490,27 @@
 
 类别：显式产品变更。前置：MODEL、OPS、ENV、ASM、POL 的必要部分。入口：Bot 配置／存储／工具／界面。当前行为见 [Bots](docs/bots.md)。
 
-- [ ] BOT-01：定义 Bot 自有目录的稳定位置、创建与清理，取消必须挂靠业务 Project；已有历史位置不能随迁移改变。
-- [ ] BOT-02：配置保留名称、启停、渠道、可选模型、Skills、MCP 与额外允许项目列表；自身工作区始终可用，空列表不开放其他项目。
-- [ ] BOT-03：移除 Bot 完整 Profile 编辑／模板选择和复杂工具名单，内部复用装配；普通 Profile 系统保持，旧自定义配置须有显式转换规则。
-- [ ] BOT-04：Bot 管理入口独立于业务项目导航，无项目也能执行、回复、委派自身工作区；项目列表仅表示额外访问。
-- [ ] BOT-05：角色指导改为通用助手，简单请求可直接处理，不强制所有业务委派；bot_reply 和可信原请求绑定独立于项目访问。
-- [ ] BOT-06：spawn_agent 增加可选工作区选择，省略使用创建时默认；list_workspaces 返回可用稳定身份、名称和当前项。
-- [ ] BOT-07：提供按工作区查询 Agent 摘要，保持 list_agents 自身／父／直属子的默认范围，明确可见与可控的差别。
-- [ ] BOT-08：普通项目根默认仅当前工作区，子默认仅自身；Bot 额外项目范围不向子无条件传播；followup／send／wait／interrupt 不改变已有工作区。
-- [ ] BOT-09：创建、后续派任务及启动按适用边界重查范围，保存 Session／首输入／request_id 的一致性，保留根子拓扑和数量限制。
-- [ ] BOT-10：落定撤权时在途是否停止，至少禁止新建／后续派任务及不合资格的排队启动；保留取消已有子和收尾报告能力。
-- [ ] BOT-11：分别定义归档、目录失效、删除和导航隐藏；跨工作区协作树 Stop／删除仍完整，删除 Bot 不误删业务项目目录。
-- [ ] BOT-12：列表／详情／协作树展示工作区归属；检查跨项目快照、事件、导航、Copy 和历史，父子不必出现在同一项目快照。
-- [ ] BOT-13：表单复用现有组件和资源选择，订阅与配置更新保留草稿、焦点、选区和阅读位置；权限变化与普通配置刷新区分。
-- [ ] BOT-14：制定旧 Bot 根／子目录、Profile 自定义与模型配置的离线转换；不可转换明确提示，不静默丢弃或扩大能力。
-- [ ] BOT-15：覆盖无项目、默认继承、显式允许／拒绝、父配置变化、创建重试冲突、原请求路由、撤权竞态、恢复、停止及删除；同步协议／迁移／产品文档。
+- [x] BOT-01：定义 Bot 自有目录的稳定位置、创建与清理，取消必须挂靠业务 Project；已有历史位置不能随迁移改变。
+- [x] BOT-02：配置保留名称、启停、渠道、可选模型、Skills、MCP 与额外允许项目列表；自身工作区始终可用，空列表不开放其他项目。
+- [x] BOT-03：移除 Bot 完整 Profile 编辑／模板选择和复杂工具名单，内部复用装配；普通 Profile 系统保持，旧自定义配置须有显式转换规则。
+- [x] BOT-04：Bot 管理入口独立于业务项目导航，无项目也能执行、回复、委派自身工作区；项目列表仅表示额外访问。
+- [x] BOT-05：角色指导改为通用助手，简单请求可直接处理，不强制所有业务委派；bot_reply 和可信原请求绑定独立于项目访问。
+- [x] BOT-06：spawn_agent 增加可选工作区选择，省略使用创建时默认；list_workspaces 返回可用稳定身份、名称和当前项。
+- [x] BOT-07：提供按工作区查询 Agent 摘要，保持 list_agents 自身／父／直属子的默认范围，明确可见与可控的差别。
+- [x] BOT-08：普通项目根默认仅当前工作区，子默认仅自身；Bot 额外项目范围不向子无条件传播；followup／send／wait／interrupt 不改变已有工作区。
+- [x] BOT-09：创建、后续派任务及启动按适用边界重查范围，保存 Session／首输入／request_id 的一致性，保留根子拓扑和数量限制。
+- [x] BOT-10：落定撤权时在途是否停止，至少禁止新建／后续派任务及不合资格的排队启动；保留取消已有子和收尾报告能力。
+- [x] BOT-11：分别定义归档、目录失效、删除和导航隐藏；跨工作区协作树 Stop／删除仍完整，删除 Bot 不误删业务项目目录。
+- [x] BOT-12：列表／详情／协作树展示工作区归属；检查跨项目快照、事件、导航、Copy 和历史，父子不必出现在同一项目快照。
+- [x] BOT-13：表单复用现有组件和资源选择，订阅与配置更新保留草稿、焦点、选区和阅读位置；权限变化与普通配置刷新区分。
+- [x] BOT-14：制定旧 Bot 根／子目录、Profile 自定义与模型配置的离线转换；不可转换明确提示，不静默丢弃或扩大能力。
+- [x] BOT-15：覆盖无项目、默认继承、显式允许／拒绝、父配置变化、创建重试冲突、原请求路由、撤权竞态、恢复、停止及删除；同步协议／迁移／产品文档。
 
 验收：Bot 可以作为通用助手，项目是可选能力；共用 SDK／协作机制，权限、位置、配置和渠道职责分清。
 
-### 5.2 GIT：基于 Git 的具体工作流（待定）
+### 5.2 GIT：基于 Git 的具体工作流（后续待办，暂不推进）
 
-**状态：GIT-01—15 全部待定，随 Workflow 暂不实施。**包含受管 worktree、实现／测试／审查编排、推送／PR／反馈闭环；不影响现有手动 Git 功能，也不授权任何远端操作。以下保留为候选设计。
+**状态：GIT-01—15 尚未交付，暂无排期，待用户明确重新安排。**包含受管worktree、实现／测试／审查、推送／PR／反馈；实现和测试使用受控仓库／假远端，不影响现有手动Git功能，也不授予任何真实远端操作权限。
 
 类别：新增集成。前置：ENV、POL、RESULT、FLOW；操作从真实请求与流程配置获得授权，不因 TODO 存在自动操作远端。规范 N07、N11、N15—N17。
 
@@ -451,7 +544,7 @@
 - [x] MODEL-06：活动执行不热换请求，保留版本、模型切换与 continuation 兼容性；明确被删模型的错误／现有回退规则。
 - [x] MODEL-07：RPC 参数按具体方法表达必填身份和 revision，检查错误码／参数兼容，和模型选择变更一起处理旧 Model 共用参数冗余。
 - [x] MODEL-08：覆盖设置、草稿、创建、Bot 跟随／覆盖、父子互不串改及倒序列表响应，更新配置／API／界面文档。
-- [ ] CLEAN-13：设置发现接口相邻修改时评估用 ash_protocol::Protocol 替代 DiscoverRequest.protocol 的任意 String 与二次布尔转换；核对反序列化错误兼容，保留端点、分页和认证的真实协议差异。
+- [x] CLEAN-13：设置发现接口相邻修改时评估用 ash_protocol::Protocol 替代 DiscoverRequest.protocol 的任意 String 与二次布尔转换；核对反序列化错误兼容，保留端点、分页和认证的真实协议差异。
 
 验收：默认只在明确的全局入口改变，局部选择归属清楚，跟随语义与实际解析一致。
 
@@ -533,7 +626,7 @@ Explorer 的相邻清理仅在文件功能改动确有收益时实施：
 
 已有入口继续使用 App／宿主公开能力。新增功能只在需要公开时扩 RPC／HTTP，不另写 Loop、协作调度或预算公式。CLI 退出码／Ctrl-C／drain、Web 状态归属与通道 Unknown／去重的验收统一在第 7 节。文件／终端界面不进入 Agent 核心；Bot 外部发送仍依赖可信 request_id 与原路由。
 
-- [ ] CLEAN-09：DTO 的 Content／Input／Part／ToolResult 转换相邻修改时，评估用 From<&core::Content> 统一稳定的单项翻译，直接遍历附件，移除临时 core::Input 克隆；保留对外扁平 DTO 契约，不把内部 MessageState 直接暴露出去。
+- [x] CLEAN-09：DTO 的 Content／Input／Part／ToolResult 转换相邻修改时，评估用 From<&core::Content> 统一稳定的单项翻译，直接遍历附件，移除临时 core::Input 克隆；保留对外扁平 DTO 契约，不把内部 MessageState 直接暴露出去。
 
 <a id="order"></a>
 
@@ -547,9 +640,10 @@ Explorer 的相邻清理仅在文件功能改动确有收益时实施：
 | 3（已交付） | 最小 SDK 与可信协作 | SDK、OPS、RESULT-01／02 | 独立内存运行与程序协作均有公开调用示例；失败可按类型判断，确认和授权规则不复制 |
 | 4 | 共用装配、环境与推进策略 | ASM、ENV、POL | 默认行为保持，环境绑定可解析，资源刷新明确，Bot 与 Git 共用底座 |
 | 5a | Bot 通用助手与工作区产品 | BOT | 无业务项目也能使用；跨工作区选择、撤权、报告和生命周期闭合 |
-| 待定（原 5b） | Git 的持久流程基础 | RESULT-03—05、FLOW、GIT 的环境准备 | 暂不实施；恢复需求确认后再验收版本证据、有限尝试、可恢复等待和完成交接 |
-| 待定（原 6） | Git 完整闭环 | GIT | 暂不实施；实现→测试→审查→按授权推送／PR→反馈恢复，不重复外部副作用 |
-| 按需 | Goal、动态编排、累计治理 | GOAL、MULTI、BUDGET | 按实际消费者启动，不阻塞最小 SDK 或固定 Git 流程 |
+| 已交付 | Turn／Item 替换重复消息与执行容器 | TURN | TURN-01—07已完成默认事实、执行、读取、Web和跨层验收 |
+| 5b（后续待办，暂不推进） | Git 的持久流程基础 | RESULT-03—05、FLOW、GIT 的环境准备 | 从顺序用例验收版本证据、有限尝试、可恢复等待和完成交接 |
+| 6（后续待办，暂不推进） | Git 完整闭环 | GIT | 实现→测试→审查→按授权推送／PR→反馈恢复，不重复外部副作用 |
+| 按需／部分暂缓 | Goal、动态编排、累计治理 | GOAL、MULTI、BUDGET | 保留已交付 Goal／进程内协调；MULTI-06 与 BUDGET 后续待办、暂不推进 |
 | 独立支线 | 文件预览／下载、终端增强 | FILE、TERM | 按用户需要选择窗口，不作为 SDK 或 Git 的硬前置 |
 
 依赖关系：
@@ -557,7 +651,8 @@ Explorer 的相邻清理仅在文件功能改动确有收益时实施：
 - BASE 后，SDK 与 OPS 可以分别推进；SDK 同阶段交付 RESULT-01／02 的最小运行时结果契约，不依赖 Artifact、完整协作、Goal、Workflow 或费用账本。
 - ASM 在 SDK 后可先行；协作装配接 OPS。ENV 使用装配边界，POL 使用可信操作。
 - BOT 依赖 MODEL、共用环境和可信操作；Bot 表单及全部产品功能不阻塞 Git。
-- FLOW／GIT 及 RESULT-03—05 当前待定，以下仅保留未来依赖，不安排实施：FLOW 依赖 OPS 与必要 RESULT；Git 再组合 ENV、POL。未启动 Workflow 不阻止 ASM／ENV／POL 的独立消费者需求。完整跨执行费用治理不是前置，但有限尝试、并发及输出边界必须存在。
+- TURN 是 K07 主责、跨 K08／K13 与入口的目标模型替换；先对齐已交付的 POL／OPS／BOT／GOAL 及根目录并行 Web 契约，不等待尚未实现的Workflow／Git或未来累计治理，不重开旧勾选项冒充新增工作；本次受影响保证由 TURN-07 重新验收。
+- FLOW／GIT 及 RESULT-03—05 当前为后续待办、暂不推进；恢复时依赖关系仍为 FLOW 依赖 OPS 与必要 RESULT，Git 再组合 ENV、POL。未交付 Workflow 不阻止已有 ASM／ENV／POL 的维护；跨执行共享费用治理暂缓不降低现有有限尝试、并发及输出边界。
 - DATA 与 MODEL 是优先产品交付，不是 SDK 的技术依赖；独立实施窗口可并行，避免同时改同一文件和迁移。
 - FILE 无需等待全部架构迁移。核心机制的按需提取、兼容和回归随实际影响同步，不另设全量清理前置。
 
@@ -577,27 +672,39 @@ BASE 是实施准备；兼容、验证和证据随各模块变更完成，不是
 - [x] BASE-01：记录实施起点 commit、相关未提交变更与实际测试结果，保留用户已有工作。
 - [x] BASE-02：画清 prepare_execution→engine::run→EngineEvent→Runtime→Store，标出 IO、任务边界和状态所有者。
 - [x] BASE-03：固定接受输入、启动授权、认领、预留、消费确认、Closing、终态及报告入队的事务／控制矩阵。
-- [ ] BASE-04：将旧输入验收逐项映射现有测试，只保留缺口；优先提升与 claim／consume／withdraw／Stop／Closing、真实多客户端和崩溃竞争。
+- [x] BASE-04：将旧输入验收逐项映射现有测试，只保留缺口；优先提升与 claim／consume／withdraw／Stop／Closing、真实多客户端和崩溃竞争。
 - [x] BASE-05：记录 schema、MessageResult、InputOrigin、Session／Branch、Bot／RPC 和 CLI 的实际兼容敏感点，不照旧文档重做切换。
-- [ ] BASE-06：按目标规范 D01—D11 记录具体设计选择与最迟决策阶段；已有授权内的常规设计不增加逐项审批。
-- [ ] BASE-07：盘点当前及各 worktree 的提交、未提交改动与功能差异，逐项记录已吸收、被替代、待整合或暂缓及其依据；提交祖先关系不作为功能整合证明，不先清理 worktree 或覆盖已有修改。
+- [x] BASE-06：按目标规范 D01—D11 记录具体设计选择与最迟决策阶段；已有授权内的常规设计不增加逐项审批。
+- [x] BASE-07：盘点当前及各 worktree 的提交、未提交改动与功能差异，逐项记录已吸收、被替代、待整合或暂缓及其依据；提交祖先关系不作为功能整合证明，不先清理 worktree 或覆盖已有修改。
 - [x] BASE-08：明确 feat/gemini-protocol 中 Gemini 原生协议的去向；采用则核对适配器与当前 prepared request／估计／usage／错误、模型发现和设置契约，补齐整合及定向回归；暂缓则记录范围与保留位置。未整合前不列为已交付协议，也不因分支历史已包含而删除未提交实现。当前决定暂缓至独立协议整合迭代，保留 worktree 全部未提交实现，依据见迭代基线；本项完成只表示去向明确，不表示 Gemini 已交付。
-- [ ] BASE-09：逐项核对 feat/bot、feat/project-terminals 的最新改动与当前 Bot／渠道、App 终端实现；记录迁入、等价替代或不采用的依据及剩余缺口，采用部分复用现有回归并补真实差异，保留未处理改动。此项只核对／整合现有功能，不提前实施 BOT 通用助手或 TERM 可选增强。
+- [x] BASE-09：逐项核对 feat/bot、feat/project-terminals 的最新改动与当前 Bot／渠道、App 终端实现；记录迁入、等价替代或不采用的依据及剩余缺口，采用部分复用现有回归并补真实差异，保留未处理改动。此项只核对／整合现有功能，不提前实施 BOT 通用助手或 TERM 可选增强。
 
 验收：关键状态能指出唯一所有者，副作用能指出确认及恢复依据，能区分结构提取、新增能力和有意改变行为。
 
-当前进度：BASE-01／02／03／05／08 已记录并核实；BASE-04／06 尚待完成。BASE-07／09 仅完成全部未提交路径的逐字比较与主要模块语义盘点，仍缺全部差异／测试的功能映射，保持未勾选；DATA、MODEL、SDK／RESULT-01／02、OPS-01—11、FILE-01—10／CLEAN-04 已完成；仍不表示 ASM／ENV／POL、Bot 通用助手或持久 Git Workflow 已实现。
+当前进度：BASE-01—09 已完成实施基线／决策／功能去向记录；Bot 110、项目终端 38、Gemini 17 个旧差异路径逐项映射见[审计](docs/remaining-baseline.md)。终端关键 ready／ACK／重连／隐藏 detach 差异已迁入并通过真实私有 tmux 协议回归；可选增强仍未采用，不宣称旧树全部字节／功能已合并。Gemini 原生协议整合与 Workflow 均保留为后续待办、暂不推进；不清理旧worktree。输入矩阵、引擎、资源装配、Bot 和进程内协调已按本次证据关闭对应项；真实触屏、受管 Git 资源、累计限额及独立 Goal 验证仍不冒领；持久 Goal 状态与进程内有限续跑已交付，但重启不恢复授权，范围见 GOAL。
 
 ### 7.2 跨模块兼容与产品验收
 
-- [ ] COMPAT-01：每阶段列出新增／改变的 API、schema、来源、权限和默认行为；内部提取无需 RPC 时不扩协议，公开变化同步 DTO／错误／生成类型。
-- [ ] COMPAT-02：新增环境／Bot／流程／目标数据定义版本、离线预览／备份／apply／事务回滚和拒旧路径；正常启动不自动迁移，旧代码不直接读新 schema。
-- [ ] COMPAT-03：核对 Message／Part／Branch、Delivery、Usage、baseline 和摘要游标，不改历史用量，不重放工具或扫描旧历史补发新通知。
+- [x] COMPAT-01：每阶段列出新增／改变的 API、schema、来源、权限和默认行为；内部提取无需 RPC 时不扩协议，公开变化同步 DTO／错误／生成类型。
+- [x] COMPAT-02：新增环境／Bot／流程／目标数据定义版本、离线预览／备份／apply／事务回滚和拒旧路径；正常启动不自动迁移，旧代码不直接读新 schema。
+- [x] COMPAT-03：核对 Message／Part／Branch、Delivery、Usage、baseline 和摘要游标，不改历史用量，不重放工具或扫描旧历史补发新通知。
 - [ ] COMPAT-04：明确 Fork／Copy／Edit／Regenerate／分支切换对环境、Goal、Workflow 与证据的影响，不复制控制权、独占资源或自动续跑资格。
 - [ ] COMPAT-05：删除 Session／Bot／Goal／Workflow 的取消、等待、事实保留与资源释放一致，不误删共享或用户资源。
-- [ ] COMPAT-06：同步 DESIGN／PROTOCOL／COLLABORATION／MIGRATING 及领域说明，README 只列交付能力；更新目标规范 D 决策，本文件记录实际测试／示例。
-- [ ] COMPAT-09：触及 CLI 时验证退出码、Ctrl-C、drain、只输出已确认内容及释放；触及 Web 时按 frontend-review 验证状态归属、阅读、焦点和滚动连续性。
-- [ ] COMPAT-10：实际外部集成用受控 fixture 验证授权、去重、超时、Unknown 与恢复，测试不向真实仓库／用户发送内容或切换生产服务。
+- [x] COMPAT-06：同步 DESIGN／PROTOCOL／COLLABORATION／MIGRATING 及领域说明，README 只列交付能力；更新目标规范 D 决策，本文件记录实际测试／示例。
+- [x] COMPAT-09：触及 CLI 时验证退出码、Ctrl-C、drain、只输出已确认内容及释放；触及 Web 时按 frontend-review 验证状态归属、阅读、焦点和滚动连续性。
+- [x] COMPAT-10：实际外部集成用受控 fixture 验证授权、去重、超时、Unknown 与恢复，测试不向真实仓库／用户发送内容或切换生产服务。
+
+### 本批交付范围与仍未完成的边界
+
+- ENGINE-01—04／CLEAN-01 以现有机制和新增 attempts／definition 确认回归验收，不做预先大拆引擎；完整映射见[引擎验收](docs/engine-verification.md)。RESULT-06 已补每次模型容量获取120秒独立期限、取消优先及完整退出结算；ExecutionReport／内存RunResult的ModelCallStats区分准备、准入拒绝、等待与适配器调用，不进Usage／持久遥测、不推定Provider收费，summary/transport重试共用计量点。此固定期限不是整个执行／Goal累计预算。
+- ASM-05／07／08／09 与 OPS-12 的范围见[装配验收](docs/assembly-verification.md)：当前固定定义／typed 来源／MCP 生命周期及根直属拓扑已闭合，不代表深层拓扑或Git资源已实现。新定义仅在新执行 Start 经 baseline 确认切换；拒绝确认零模型调用，旧冻结历史不回写。
+- CHECK-01／02／03／06 见[输入验收](docs/input-verification.md)：公开 winner 顺序、SQL 一次批量读取 24 个混合图文输入、三适配器五种来源的 live/history role/顺序，以及真实隔离后端分支慢响应跨会话归属已测。CHECK-04 的完整真实多客户端／触屏矩阵仍未关闭；CHECK-05 另用冻结fixture逐级运行16→27，再经当前App验证恢复不自启、收据/非选中队列和原提交/提升重试，不用mock替代真实版本链。
+- CLEAN-02 以 SQL trace 先红（每个 Session 再读一次）后绿（0 次）验收；CLEAN-05 去除 truncated 重复状态保留 partial_line；CLEAN-11 只 find 同名 Skill 一次、正文与 effect 共用借用；CLEAN-09 稳定单项 Content 翻译抽取且混合附件顺序不变。CLEAN-08 的已拥有临时投影已用 into_iter；`ToolOutput::model_input(&self)` 必需的借用克隆不删除。CLEAN-10 原 write 已 move String 且先取长度，无需重写；CLEAN-03 确认前 Runtime 候选镜像须与 Store 原子确认并存以避免确认后派生失败，旧逐输入再查路径已不存在，保留现接口不制造新共享层。
+- MULTI-01—05 仅为[进程内有界协调](docs/coordinator.md)，有机器结果、乱序完成、复用、部分失败、取消和原权限回归；无持久 Workflow，MULTI-06 的固定 Git 集成仍未验收。
+- BOT-01—15 的自有位置／简化配置／额外 grants／模型工作区工具／撤权准入／深链 UI／离线转换已交付。BOT-01 后续补齐[显式离线空目录回收](docs/bot-workspace-cleanup.md)：Bot 已删、无全部 Session 产品／工作区引用或 grants、无私有终端、路径身份匹配且为空时，持数据锁／写事务回收目录及元数据；非空产物、旧 Bot／业务目录和 UUID 父目录保留，默认删除不触发清理。没有在线自动／递归 GC；受管资源租约和失败创建遗留仍归 ENV-10。原位置、渠道请求、已确认历史和原创建身份保留；旧自定义约束不可转换就拒绝。见[Bot](docs/bots.md)、[迁移](MIGRATING.md)。
+- GOAL-01—10 见[Goal](docs/goals.md)：根单目标、CAS/tombstone、共享状态操作/Section/轻量完成主张，及普通非Bot根显式有限续跑。grant不持久，只有当前精确自动执行的Progress可前移修订；人工根/子输入、Stop/cancel、编辑/实际分支/归档/删除撤未来，重放不误撤新授权。最终同事务重验/typed Goal入队/认领，不留自动queued孤儿，过期不扣轮数；树busy和普通队列优先，轮数/无进展/时长到限等待人工而不改Goal事实或强杀在途。9公开+2真实Runtime+2Store回归及RPC/三协议来源矩阵覆盖，完整GoalRecord仍64KiB提交上限。新增4项公开压缩组合（含Edit/Clear/Complete/摘要失败的参数行）与2项引擎失败路径测试：摘要后先按coverage应用原快照，再通用ModelRequest重观察动态来源；新baseline/capabilities完整校验并同Summary确认，失败保原状态，不从摘要推断Goal或续跑许可。普通用户约束不强制结构化。跨层BUDGET费用账本及Git内容验证仍未交付；一个根轮次不等于一次适配器调用或对子任务的成本上限。
+- BASE-09 已有功能去向与关键终端差异完成整合；ready/消费 ACK/有限重连/隐藏 detach 使用私有 tmux socket 真实验收，非默认 socket。TERM-01—06 的可选命名／搜索／OSC／字体／真实触屏／双浏览器等仍不冒领。见[终端整合](docs/terminal-integration.md)。
+- COMPAT-01—03／06／10 是上述**已交付阶段**的 API/schema/历史/文档/受控平台 fixture 验收。COMPAT-04／05 含尚未实现的 Workflow 复制／删除及未来资源/证据契约，保持整项未勾选；现有Session／Bot／Goal有限续跑的Copy/Fork/Delete已有定向回归，不据此提前关闭未来契约。COMPAT-08另由App/wire与Linux桌面Chromium的销毁/迟到订阅/双客户端回归闭合，边界见观察模块。COMPAT-09由真实CLI子进程及前述Web阅读归属证据按已测Linux范围闭合：日志writer改stderr，成功/认证失败/SIGINT/stdin首行、确认输出去重、模型连接及宿主锁释放已有回归；不冒称全平台/全浏览器套件绿。COMPAT-07完整诊断及CHECK-04真实触屏/完整流式receipt竞争保持未勾。
 
 ### 7.3 总验收矩阵
 
@@ -612,8 +719,9 @@ BASE 是实施准备；兼容、验证和证据随各模块变更完成，不是
 | 多装配与环境 | 同 Runtime 两装配／两 worktree | 不扩权，目录失效、刷新、并行与清理引用 | ASM、ENV |
 | Bot | 无项目可用，按允许范围委派 | 请求乱序、撤权、暂停、重启、报告与删除 | BOT、POL |
 | 压缩／输入 | 冻结基线与收据正确确认 | 候选失败、图片、尾部、重开／Fork、竞争 | ENGINE、CHECK |
-| 持久流程（待定） | 暂不实施；候选验收 Agent→程序→等待→完成 | 旧尝试、终态交接、意图启动和等待重启 | FLOW |
-| Git 工作流（待定） | 暂不实施；候选验收内容证据关联 PR／反馈 | dirty 内容变化、并行写入、外部 Unknown | RESULT-03—05、GIT |
+| Turn／Item 收敛 | 首条输入创建轮次、steer 进入当前轮，概要／过程／详情分层 | 原身份重试、消费水位、启动授权、保留前缀、派生统计、弱网与稳定阅读状态 | TURN |
+| 持久流程（待实施） | Agent→程序→等待→完成 | 旧尝试、终态交接、意图启动和等待重启 | FLOW |
+| Git 工作流（待实施） | 内容证据关联PR／反馈 | dirty 内容变化、并行写入、外部 Unknown | RESULT-03—05、GIT |
 | Goal | 多轮／暂停／证据完成 | 修订、人工优先、额度、压缩、重启未授权 | GOAL |
 | 动态编排 | 并行拆解／结果汇总 | 部分失败、父停止、迟到报告、资源耗尽 | MULTI |
 | 共享限额 | 并发准入与结算一致 | 摘要／重试、未知统计、嵌套去重、取消释放 | BUDGET |
@@ -670,7 +778,7 @@ BASE 是实施准备；兼容、验证和证据随各模块变更完成，不是
 
 当前默认内部参数：80% 触发；近期原文以可用输入预算 B 的 16% 规划并按安全边界调整；完整候选不超过 70% B，且至少缩减压前的 10%。摘要偏好上限 clamp(B/8,1,4096)，工具正文预算 min(B/4,8192)，恢复每档为 1/4，缩容与暂时错误共享最多三次适配器调用。以最终请求检查为准，不将保留比例当最终压缩比。
 
-保持冻结 Instructions、图像无可靠回读时保留／停止、真实文件引用可取回但临时路径不承诺永久保留、Summary／baseline 确认失败不安装。完整行为与源码索引见 [压缩文档](docs/compaction.md)、[上下文文档](docs/context-updates.md)。
+保持已确认历史Instructions正文；压缩新窗口在摘要后明确ModelRequest边界重观察动态来源，固定Core/Profile仍拒变，图像无可靠回读时保留／停止，真实文件引用可取回但临时路径不承诺永久保留、Summary／baseline 确认失败不安装。完整行为与源码索引见 [压缩文档](docs/compaction.md)、[上下文文档](docs/context-updates.md)。
 
 已记录的确定性摘要 fixture（B=4000）：纯文本 10131→1261，大工具 8315→1016，长执行 6024→2267；分别距离触发线 1939／2184／933。它们使用本地共享估算口径，不能证明真实模型质量或账单。重试 fixture 的总输入 1006 与最终主对话 checkpoint 的 7 分别表示累计消耗和最终尝试基准，不能混用。临时工具输出文件可回读，但 OS 清理或人工删除后不再可用。
 
@@ -729,7 +837,7 @@ BASE 是实施准备；兼容、验证和证据随各模块变更完成，不是
 
 ### 9.3 本轮从阶段目录改为模块目录
 
-模块重排保留了当时全部 203 个新版任务编号，每条只出现一次；这只证明新版重排没有掉编号，不等于旧文件原文已逐项完整保留。随后旧条目复核将六个被笼统合并的小项展开为 CLEAN-08—CLEAN-13，并补 CHECK-06 的待验证疑点，形成 210 条任务。此次复审新增 DATA-22、BASE-07—BASE-09，并将已实现的 CLEAN-12 移至已核实基线，当前共 213 条执行任务；当前已完成 BASE 5 条、DATA 22 条、MODEL 8 条、SDK 11 条、OPS 11 条、RESULT 2 条及 FILE／CLEAN-04 11 条，共 70 条已勾选，剩余 143 条，其中 Workflow 相关 31 条待定、暂不实施；其余 112 条仍按各自依赖／启动条件评估，不代表都已排期。小项仍按相邻改动的实际收益启动，不提高优先级。
+模块重排保留了当时全部 203 个新版任务编号，每条只出现一次；这只证明新版重排没有掉编号，不等于旧文件原文已逐项完整保留。随后旧条目复核将六个被笼统合并的小项展开为 CLEAN-08—CLEAN-13，并补 CHECK-06 的待验证疑点，形成 210 条任务。此次复审新增 DATA-22、BASE-07—BASE-09，并将已实现的 CLEAN-12 移至已核实基线，达到 213 条执行任务。2026-11-16 追加 TURN-01—07、完成 TURN-01 契约与命名准备后，当时共220条执行任务，160条已勾选、60条未完成；其中Workflow相关31条当时待定、暂不实施，其余 29 条含待交付的模型收敛任务及按依赖／真实消费者或外部验收条件评估的原任务，不代表全部已启动。既有完成状态不代表 Turn 模型已验收；小项按实际收益处理，不为清空清单制造插件、预算或重写。
 
 跨模块任务以主责任归档：请求尝试计数放回 K02，来源投影放回 K04，摘要候选放回 K05，Skills／MCP 刷新放回 K06，收据／历史验收放回 K07，推进控制放回 K08，可信协作放回 K09，环境放回 K10，累计治理放回 K11，业务结果放回 K12，观察／追踪放回 K13。SDK／Harness、编排、产品与实施保障分别单列，优先级不再充当模块层级。
 
@@ -758,7 +866,7 @@ BASE 是实施准备；兼容、验证和证据随各模块变更完成，不是
 | write_file 已有 String 移交 IO | CLEAN-10；保留取消／原子写入等语义 |
 | Skill 同名重复查找 | CLEAN-11；复用同一借用，不新增 registry |
 | MCP 缓存投影去无效 async | CLEAN-12 已核实完成，见已完成记录；网络发现仍是异步 |
-| DiscoverRequest.protocol 强类型 | CLEAN-13；先核对错误兼容 |
+| DiscoverRequest.protocol 强类型 | CLEAN-13 已完成：协议 enum 直接解码，三协议本地认证／分页和拒绝状态已测；未知字符串400→422及非字符串400详见 PROTOCOL 模型发现资源 |
 | branch 旧响应清理当前 pendingBranch 疑点 | CHECK-06；先复现，不宣称已确认缺陷 |
 
 旧 todo6 的“不建议做”继续作为实施边界：stop 原因与完整流结束保留区别；Responses 别名及已发送／reasoning 跟踪不机械合并；文件操作各阶段的取消／deadline 不删除；Active、stopping、删除等待与 drain 不硬塞一个 enum；订阅 pending／barrier／generation 与面板引用／可见性不合并；不以内部 MessageState 取代外部 DTO。重新打开 Markdown 默认阅读模式是既有行为；不按 clone 数量、函数长度或假设性坏磁盘启动重构。

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, onCleanup, onMount } from 'solid-js';
+import { createEffect, createMemo, onCleanup, onMount, Show } from 'solid-js';
 import { Conversation } from './conversation';
 import { Composer, ConversationHeader } from './composer';
 import { Notice } from './feedback';
@@ -79,7 +79,9 @@ export function SessionPane(props: { paneId: PaneId; target: () => SessionView |
           <ConversationHeader shell={props.paneId === 'primary'} />
           <Notice />
           <Conversation />
-          <Composer />
+          <Show when={!binding.readOnly()}>
+            <Composer />
+          </Show>
         </div>
       </WorkspaceContext.Provider>
     </SessionPaneContext.Provider>

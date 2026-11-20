@@ -15,6 +15,7 @@ import {
 } from '../overlays';
 import { ShortcutsList } from './dialogs';
 import { ModelsSettings } from './settings-models';
+import { ProfilesSettings } from './settings-profiles';
 import { ExtensionsSettings } from './settings-extensions';
 import { ArchivedSessionsSettings } from './settings-sessions';
 import { NotificationsSettings } from './settings-notifications';
@@ -34,6 +35,12 @@ const sections = [
     label: '模型管理',
     icon: 'models',
     description: '按供应商管理连接与模型，修改后保存生效。',
+  },
+  {
+    id: 'profiles',
+    label: 'Profile',
+    icon: 'file',
+    description: '查看内置 Profile 的指令和资源设置。内置 Profile 不可编辑。',
   },
   {
     id: 'extensions',
@@ -80,7 +87,7 @@ export function SettingsDialog() {
               <Dialog.Title>全局设置</Dialog.Title>
             </div>
             <Dialog.Description class="sr-only">
-              外观、通知、快捷键、模型管理、扩展与归档会话设置
+              外观、通知、快捷键、模型管理、Profile、扩展与归档会话设置
             </Dialog.Description>
             <Tooltip
               portalMount={() => document.getElementById('settings-dialog') ?? undefined}
@@ -135,6 +142,9 @@ export function SettingsDialog() {
                       </Show>
                       <Show when={section.id === 'models'}>
                         <ModelsSettings />
+                      </Show>
+                      <Show when={section.id === 'profiles'}>
+                        <ProfilesSettings active={settingsTab() === 'profiles'} />
                       </Show>
                       <Show when={section.id === 'archived'}>
                         <ArchivedSessionsSettings />

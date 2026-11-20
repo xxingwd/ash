@@ -86,9 +86,27 @@ fn event_bytes(event: &EngineEvent) -> Result<usize, AshError> {
             }
         }
         EngineEvent::Commit(request) => size.0 = size.0.saturating_add(request.part_ids.len() * 32),
-        EngineEvent::Inspect { .. }
+        EngineEvent::AcceptInput { .. }
+        | EngineEvent::Inspect { .. }
         | EngineEvent::Inbox { .. }
         | EngineEvent::CloseInbox { .. } => {}
     }
     Ok(size.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash_core::MessageId;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn initial_input_acceptance_uses_only_bounded_metadata_budget() {
+        let (reply, _receiver) = oneshot::channel();
+        let event = EngineEvent::AcceptInput {
+            message_id: MessageId::new(),
+            reply,
+        };
+        assert_eq!(event_bytes(&event).unwrap(), 256);
+    }
 }

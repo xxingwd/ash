@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { makeSession, mockConversation, waitForApp } from './test-helpers.js';
+import { botRestView, makeSession, mockRpc, waitForApp } from './test-helpers.js';
 
 // Layout-only fixture: every API request is intercepted, and configuration writes are forbidden.
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5301';
@@ -11,30 +11,37 @@ const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
 });
-const profile = {
-  name: 'bot',
-  description: 'Style isolation fixture',
-  instructions: 'Only inspect the local fixture.',
-  tools: ['read', 'grep'],
-  skills: [],
-  mcp_servers: [],
-};
 const botSession = makeSession('style-bot', 'render-project', {
   title: 'Style fixture Bot',
   bot_enabled: true,
+  workspace_id: 'render-project',
   revision: '1',
   model: 'fixture/coding',
   profile: 'bot',
 });
 const bot = {
-  session: {
-    ...botSession,
-    revision: 1,
-    config: { profile, model: 'fixture/coding' },
+  session: { ...botSession, revision: 1 },
+  configuration: {
+    name: 'Style fixture Bot',
+    model: 'fixture/coding',
+    profile: {
+      description: 'Style fixture profile',
+      instructions: '',
+      tools: [],
+      skills: ['review'],
+      mcp_servers: [],
+    },
+    allowed_projects: [],
+    enabled: true,
   },
-  enabled: true,
-  model_override: 'fixture/coding',
+  workspace: {
+    id: 'render-project',
+    name: 'Render fixture',
+    directory: '/fixture/render',
+    archived: false,
+  },
 };
+const ordinary = makeSession('style-session', bot.workspace.id);
 const errors = [];
 const requests = [];
 
@@ -179,23 +186,18 @@ async function assertFormField(input, touch) {
 
 async function assertTokenContract(page, dialog, input, touch) {
   const detail = page.locator('section[aria-label="Bot 详情"]');
-  const profileHeading = dialog.getByText('Profile', { exact: true });
-  const selection = dialog.getByRole('region', { name: '工具白名单', exact: true });
+  const selection = dialog.getByRole('region', { name: '额外项目', exact: true });
   const field = input.locator('..');
   const typography = [
-    [page.locator('#main-content h1'), '--font-size-body'],
-    [page.locator('[data-bot-name]'), '--font-size-body'],
-    [detail.locator('h2'), '--font-size-title'],
-    [detail.locator('dl'), '--font-size-label'],
-    [detail.locator('dl + p'), '--font-size-caption'],
-    [profileHeading, '--font-size-label'],
+    [detail.locator('h2'), '--font-size-body'],
+    [detail.locator(':scope > dl'), '--font-size-label'],
+    [detail.locator(':scope > dl + p'), '--font-size-caption'],
     [selection.locator('strong'), '--font-size-label'],
     [field.locator('label'), '--font-size-label'],
   ];
   const spacing = [
-    [detail.locator('dl'), 'rowGap', '--space-1'],
+    [detail.locator(':scope > dl'), 'rowGap', '--space-1'],
     [detail.locator('dl > div').first(), 'columnGap', '--space-2'],
-    [profileHeading.locator('..'), 'columnGap', '--space-3'],
     [selection, 'paddingTop', '--space-2'],
     [selection, 'paddingLeft', '--space-3'],
     [field, 'rowGap', '--space-1'],
@@ -205,7 +207,6 @@ async function assertTokenContract(page, dialog, input, touch) {
     '--font-size-caption': 12,
     '--font-size-label': 13,
     '--font-size-body': 14,
-    '--font-size-title': 16,
     '--space-1': 4,
     '--space-2': 8,
     '--space-3': 12,
@@ -215,7 +216,6 @@ async function assertTokenContract(page, dialog, input, touch) {
     '--font-size-caption': 14,
     '--font-size-label': 15,
     '--font-size-body': 16,
-    '--font-size-title': 20,
     '--space-1': 5,
     '--space-2': 10,
     '--space-3': 15,
@@ -268,7 +268,7 @@ async function assertTokenContract(page, dialog, input, touch) {
 }
 
 async function assertScrollOwnership(dialog) {
-  const body = dialog.locator('[aria-label$="配置"].scroll-viewport');
+  const body = dialog.locator('.scroll-viewport').first();
   const metrics = await body.evaluate((node) => {
     const track = node.querySelector(':scope > .scroll-overlay > .scroll-track');
     return {
@@ -314,7 +314,7 @@ async function assertKeyboardLayout(page, dialog, input, viewport) {
       'Keyboard layout changes retain input identity and focus',
     );
     assert.equal(await input.inputValue(), `${original} keyboard draft`, 'Keyboard layout retains the draft');
-    const body = dialog.locator('[aria-label$="配置"].scroll-viewport');
+    const body = dialog.locator('.scroll-viewport').first();
     const heading = await dialog.getByRole('heading').first().boundingBox();
     const saveBox = await save.boundingBox();
     await body.evaluate((node) => {
@@ -333,9 +333,12 @@ async function assertKeyboardLayout(page, dialog, input, viewport) {
   }
   await page.waitForFunction(() => !document.documentElement.hasAttribute('data-keyboard'));
   await input.fill(original);
-  await dialog.locator('[aria-label$="配置"].scroll-viewport').evaluate((node) => {
-    node.scrollTop = 0;
-  });
+  await dialog
+    .locator('.scroll-viewport')
+    .first()
+    .evaluate((node) => {
+      node.scrollTop = 0;
+    });
 }
 
 async function botSnapshot(dialog) {
@@ -392,33 +395,61 @@ try {
         localStorage.setItem('ash.color-scheme', theme);
         localStorage.setItem('ash:width:left', '200');
       }, theme);
-      const fixture = await mockConversation(page, 'Bot style isolation regression');
+      let subscription = 0;
+      await mockRpc(page, (call) => {
+        const snapshot = (scope) => ({
+          scope,
+          projects: scope.kind === 'projects' ? [bot.workspace] : [],
+          sessions:
+            scope.kind === 'project'
+              ? [ordinary, botSession]
+              : scope.kind === 'session'
+                ? [scope.session_id === ordinary.id ? ordinary : botSession]
+                : [],
+          turns: [],
+          items: [],
+          history: null,
+          queue_range_id: null,
+          queue_next: null,
+          communications: { entries: [], before: null },
+          branches:
+            scope.kind === 'session'
+              ? [{ id: `${scope.session_id}-branch`, session_id: scope.session_id, fork: null, head: null }]
+              : [],
+        });
+        switch (call.method) {
+          case 'initialize':
+            return { protocol_version: 15, instance_id: 'bot-styles-fixture' };
+          case 'model/list':
+            return { current: botSession.model, choices: [] };
+          case 'terminal/list':
+            return [];
+          case 'session/read':
+            return snapshot({ kind: 'session', session_id: call.params.session_id });
+          case 'subscription/unsubscribe':
+            return null;
+          case 'subscription/subscribe':
+            return { subscription_id: String(++subscription), snapshot: snapshot(call.params.scope) };
+          default:
+            throw new Error(`Unexpected Bot styles RPC: ${call.method}`);
+        }
+      });
       await page.route('**/api/**', async (route) => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
         requests.push({ method: request.method(), path });
         assert.equal(request.method(), 'GET', 'Layout checks must never write configuration');
         let json;
-        if (path === '/api/bots') json = { bots: [bot], profiles: [profile] };
+        if (path === '/api/bots') json = { bots: [botRestView(bot)] };
         else if (path === '/api/channels') json = [];
-        else if (path === '/api/bots/resources')
-          json = { tools: ['read', 'grep'], skills: [], mcp_servers: [] };
+        else if (path.endsWith('/accounts')) json = { accounts: [] };
         else if (path === '/api/bots/style-bot/deliveries') json = { items: [], next: null };
         else if (path === '/api/settings/models') json = {};
         else throw new Error(`Unexpected fixture request: ${request.method()} ${path}`);
         await route.fulfill({ json });
       });
-      await page.goto(base);
+      await page.goto(`${base}/sessions/${ordinary.id}`);
       await waitForApp(page);
-      // REST only owns editable configuration; project observations own Bot membership.
-      for (const socket of fixture.sockets)
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'event',
-            params: { subscription_id: '2', event: { kind: 'session', view: botSession } },
-          }),
-        );
       await page.evaluate(() => document.fonts.ready);
       await openSidebar(page, viewport.width <= 700);
       await assertNavigation(page, touch);
@@ -437,11 +468,12 @@ try {
       await projectDialog.waitFor({ state: 'hidden' });
       await page.waitForFunction(() => document.activeElement?.id === 'add-project');
 
-      await page.locator('.session-row.selected').first().click({ button: 'right' });
+      const ordinaryRow = page.locator('.session-row.selected').first();
+      const ordinaryRowGeometry = await geometry(ordinaryRow);
+      await ordinaryRow.click({ button: 'right' });
       const renameAction = page.getByRole('menuitem', { name: '重命名', exact: true });
       await renameAction.waitFor({ state: 'visible' });
-      await renameAction.evaluate((node) => node.focus({ preventScroll: true }));
-      await page.keyboard.press('Enter');
+      await renameAction.press('Enter');
       const renameDialog = page.locator('#rename-session-dialog');
       await renameDialog.waitFor({ state: 'visible' });
       await assertPlainField(
@@ -453,15 +485,56 @@ try {
       await renameDialog.getByRole('button', { name: '取消', exact: true }).click();
       await renameDialog.waitFor({ state: 'hidden' });
 
-      await page.getByRole('link', { name: 'Bots', exact: true }).click();
-      const editBot = page.getByRole('button', { name: '编辑 Bot 配置', exact: true });
+      await page.getByRole('link', { name: 'Bot', exact: true }).click();
+      const botRow = page.locator(`[data-bot="${botSession.id}"]`);
+      const botRowGeometry = await geometry(botRow);
+      assert.equal(
+        botRowGeometry.fontSize,
+        ordinaryRowGeometry.fontSize,
+        'Bot and session rows share typography',
+      );
+      assert.equal(
+        botRowGeometry.height,
+        ordinaryRowGeometry.height,
+        'Bot and session rows share row height',
+      );
+      await botRow.click();
+      if (viewport.width <= 1050) await page.locator('#toggle-agents').click();
+      await page.getByRole('tab', { name: '信息', exact: true }).click();
+      const accountButton = page
+        .getByRole('region', { name: '渠道配置' })
+        .getByRole('button', { name: '添加渠道' });
+      await accountButton.click();
+      const accountDialog = page.getByRole('dialog', { name: '添加渠道', exact: true });
+      await accountDialog.waitFor({ state: 'visible' });
+      await assertFormField(accountDialog.getByRole('textbox', { name: '飞书 App ID', exact: true }), touch);
+      await assertScrollOwnership(accountDialog);
+      const accountBox = await accountDialog.boundingBox();
+      assert.ok(
+        accountBox.x >= 0 && accountBox.x + accountBox.width <= viewport.width,
+        `${label}: Account form fits horizontally`,
+      );
+      if (touch)
+        await assertKeyboardLayout(
+          page,
+          accountDialog,
+          accountDialog.getByRole('textbox', { name: '飞书 App ID', exact: true }),
+          viewport,
+        );
+      await accountDialog.getByRole('button', { name: '取消', exact: true }).click();
+      await accountDialog.waitFor({ state: 'hidden' });
+      assert.ok(
+        await accountButton.evaluate((node) => document.activeElement === node),
+        'Closing account settings restores the opener',
+      );
+      const detail = page.getByRole('region', { name: 'Bot 详情', exact: true });
+      const editBot = detail.getByRole('button', { name: '编辑 Bot 配置', exact: true });
       await editBot.click();
       const botDialog = page.locator('#bot-dialog');
       await botDialog.waitFor({ state: 'visible' });
       await botDialog.evaluate((node) =>
         Promise.all(node.getAnimations().map((animation) => animation.finished)),
       );
-      await page.getByRole('checkbox', { name: 'read', exact: true }).waitFor({ state: 'attached' });
       const botInput = botDialog.getByRole('textbox', { name: 'Bot 名称', exact: true });
       await assertFormField(botInput, touch);
       await assertTokenContract(page, botDialog, botInput, touch);
@@ -498,30 +571,6 @@ try {
         () => document.activeElement?.getAttribute('aria-label') === '编辑 Bot 配置',
       );
 
-      const addChannel = page.getByRole('button', { name: /添加频道/ });
-      await addChannel.click();
-      const channelDialog = page.locator('#channel-dialog');
-      await channelDialog.waitFor({ state: 'visible' });
-      await assertFormField(channelDialog.getByRole('textbox', { name: '频道名称', exact: true }), touch);
-      await assertScrollOwnership(channelDialog);
-      const channelBox = await channelDialog.boundingBox();
-      assert.ok(
-        channelBox.x >= 0 && channelBox.x + channelBox.width <= viewport.width,
-        `${label}: Channel form fits without settings CSS`,
-      );
-      if (touch)
-        await assertKeyboardLayout(
-          page,
-          channelDialog,
-          channelDialog.getByRole('textbox', { name: '频道名称', exact: true }),
-          viewport,
-        );
-      await channelDialog.getByRole('button', { name: '取消', exact: true }).click();
-      await channelDialog.waitFor({ state: 'hidden' });
-      assert.ok(
-        await addChannel.evaluate((node) => document.activeElement === node),
-        'Channel close restores focus',
-      );
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),
         false,

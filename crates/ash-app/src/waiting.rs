@@ -28,7 +28,7 @@ pub(crate) struct AgentWait {
 
 pub(crate) struct HostWait {
     pub id: uuid::Uuid,
-    pub source: ash_core::MessageRef,
+    pub source: ash_core::ItemRef,
     pub cancellation: ash_core::CancellationToken,
     pub targets: Vec<SessionId>,
     pub deadline: Instant,
@@ -67,6 +67,29 @@ pub struct WaitResult {
     pub agents: Vec<TargetState>,
 }
 
+impl WaitReason {
+    fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::InputAvailable => "input_available",
+            Self::TargetReady => "target_ready",
+            Self::TimedOut => "timed_out",
+            Self::NoTargets => "no_targets",
+        }
+    }
+}
+
+impl AgentWait {
+    fn log(&self, phase: &'static str, outcome: &'static str) {
+        tracing::debug!(target: "ash_app::execution", phase, session_id = %self.context.session_id, execution_id = %self.context.message_id, part_id = %self.context.part_id, outcome, targets = self.targets.len());
+    }
+}
+
+impl HostWait {
+    fn log(&self, phase: &'static str, outcome: &'static str) {
+        tracing::debug!(target: "ash_app::execution", phase, wait_id = %self.id, session_id = %self.source.session_id, item_id = %self.source.item_id, outcome, targets = self.targets.len());
+    }
+}
+
 impl Runtime {
     pub(crate) async fn wait_agent(
         &mut self,
@@ -90,20 +113,26 @@ impl Runtime {
             deadline,
             reply,
         };
+        wait.log("agent_wait", "started");
         match self.wait_output(&wait).await {
-            Ok(Some(output)) => {
+            Ok(Some((output, reason))) => {
+                wait.log("agent_wait_resolved", reason.diagnostic());
                 let _ = wait.reply.send(Ok(output));
             }
             Err(error) => {
+                wait.log("agent_wait_resolved", "failed");
                 let _ = wait.reply.send(Err(error));
             }
             Ok(None) => {
                 let owners = self
                     .agent_waits
                     .iter()
-                    .map(|w| w.context.message_id)
+                    .map(|w| crate::operations::invocation_ref(&w.context).turn_id)
                     .collect::<std::collections::HashSet<_>>();
-                if !owners.contains(&wait.context.message_id) && owners.len() >= 32 {
+                if !owners.contains(&crate::operations::invocation_ref(&wait.context).turn_id)
+                    && owners.len() >= 32
+                {
+                    wait.log("agent_wait_resolved", "overloaded");
                     let _ = wait.reply.send(Err(AppError::Overloaded.into()));
                 } else {
                     self.agent_waits.push(wait);
@@ -161,21 +190,16 @@ impl Runtime {
         Ok((targets, Instant::now() + Duration::from_secs(seconds)))
     }
 
-    async fn wait_output(&self, wait: &AgentWait) -> Result<Option<ToolOutput>> {
+    async fn wait_output(&self, wait: &AgentWait) -> Result<Option<(ToolOutput, WaitReason)>> {
         self.validate_context(&wait.context)?;
-        let active = self
-            .active
-            .get(&wait.context.session_id)
-            .ok_or(AppError::Conflict)?;
         let input_available = self
-            .store
-            .input_receivable(active.message.branch_id, active.message.id)
+            .collaboration_input_available(wait.context.session_id)
             .await?;
         self.wait_result(&wait.targets, wait.deadline, input_available)
             .await?
             .map(|output| {
                 serde_json::to_string(&output)
-                    .map(Into::into)
+                    .map(|text| (text.into(), output.reason))
                     .map_err(|e| AshError::Config(e.into()))
             })
             .transpose()
@@ -237,7 +261,7 @@ impl Runtime {
     pub(crate) async fn wait_host(
         &mut self,
         id: uuid::Uuid,
-        source: ash_core::MessageRef,
+        source: ash_core::ItemRef,
         request: WaitAgents,
         cancellation: ash_core::CancellationToken,
         reply: Reply<WaitResult>,
@@ -255,37 +279,72 @@ impl Runtime {
                 return;
             }
         };
-        if cancellation.is_cancelled() {
-            let _ = reply.send(Err(AshError::Cancelled));
+        let wait = HostWait {
+            id,
+            source,
+            cancellation,
+            targets,
+            deadline,
+            reply,
+        };
+        wait.log("host_wait", "started");
+        if wait.cancellation.is_cancelled() {
+            wait.log("host_wait_resolved", "cancelled");
+            let _ = wait.reply.send(Err(AshError::Cancelled));
             return;
         }
-        if reply.is_closed() {
+        if wait.reply.is_closed() {
+            wait.log("host_wait_resolved", "caller_gone");
             return;
         }
-        self.host_waits.retain(|wait| !wait.reply.is_closed());
-        match self.wait_result(&targets, deadline, false).await {
-            Ok(Some(result)) => {
-                let _ = reply.send(Ok(result));
+        self.host_waits.retain(|wait| {
+            if wait.reply.is_closed() {
+                let outcome = if wait.cancellation.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "caller_gone"
+                };
+                wait.log("host_wait_resolved", outcome);
+                false
+            } else {
+                true
             }
-            Ok(None) if self.host_waits.len() < 128 => self.host_waits.push(HostWait {
-                id,
-                source,
-                cancellation,
-                targets,
-                deadline,
-                reply,
-            }),
+        });
+        match self.wait_result(&wait.targets, wait.deadline, false).await {
+            Ok(Some(result)) => {
+                wait.log("host_wait_resolved", result.reason.diagnostic());
+                let _ = wait.reply.send(Ok(result));
+            }
+            Ok(None) if self.host_waits.len() < 128 => self.host_waits.push(wait),
             Ok(None) => {
-                let _ = reply.send(Err(AppError::Overloaded.into()));
+                wait.log("host_wait_resolved", "overloaded");
+                let _ = wait.reply.send(Err(AppError::Overloaded.into()));
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                wait.log("host_wait_resolved", "failed");
+                let _ = wait.reply.send(Err(error));
             }
         }
+    }
+    pub(crate) fn cancel_host_wait(&mut self, id: uuid::Uuid) {
+        self.host_waits.retain(|wait| {
+            if wait.id == id {
+                wait.log("host_wait_resolved", "cancelled");
+                false
+            } else {
+                true
+            }
+        });
     }
     pub(crate) async fn settle_agent_waits(&mut self) {
         for wait in std::mem::take(&mut self.host_waits) {
             if wait.reply.is_closed() {
+                let outcome = if wait.cancellation.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "caller_gone"
+                };
+                wait.log("host_wait_resolved", outcome);
                 continue;
             }
             let result = async {
@@ -300,23 +359,38 @@ impl Runtime {
             match result {
                 Ok(None) => self.host_waits.push(wait),
                 Ok(Some(result)) => {
+                    wait.log("host_wait_resolved", result.reason.diagnostic());
                     let _ = wait.reply.send(Ok(result));
                 }
                 Err(error) => {
+                    let outcome = if matches!(error, AshError::Cancelled) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    wait.log("host_wait_resolved", outcome);
                     let _ = wait.reply.send(Err(error));
                 }
             }
         }
         for wait in std::mem::take(&mut self.agent_waits) {
             if wait.reply.is_closed() {
+                wait.log("agent_wait_resolved", "caller_gone");
                 continue;
             }
             match self.wait_output(&wait).await {
                 Ok(None) => self.agent_waits.push(wait),
-                Ok(Some(output)) => {
+                Ok(Some((output, reason))) => {
+                    wait.log("agent_wait_resolved", reason.diagnostic());
                     let _ = wait.reply.send(Ok(output));
                 }
                 Err(error) => {
+                    let outcome = if matches!(error, AshError::Cancelled) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    wait.log("agent_wait_resolved", outcome);
                     let _ = wait.reply.send(Err(error));
                 }
             }

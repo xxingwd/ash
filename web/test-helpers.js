@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 
-const toolDetails = new WeakMap();
-
 // Use the browser's actual storage boundary, independent of development/production module URLs.
 async function recoveryRecord(page, key, value, write = false) {
   return page.evaluate(
@@ -153,6 +151,7 @@ export function makeSession(id, projectId, values = {}) {
   return {
     id,
     project_id: projectId,
+    workspace_id: projectId,
     parent_id: null,
     root_id: id,
     name: 'root',
@@ -177,15 +176,16 @@ export function makeSession(id, projectId, values = {}) {
     ...values,
   };
 }
+export function botRestView(bot) {
+  const { model, profile, revision, ...session } = bot.session;
+  return { ...bot, session: { ...session, config: { model, profile }, revision: Number(revision) } };
+}
 export async function mockRpc(page, handler) {
   const sockets = new Set();
-  const results = new Map();
-  const inputs = new Map();
   sockets.calls = [];
   const baselines = [];
-  const processes = new Map();
+  const messageParts = new Map();
   const delivered = new WeakMap();
-  const processLeases = new WeakMap();
   const knownMessage = (socket, messageId) => {
     let messages = delivered.get(socket);
     if (!messages) delivered.set(socket, (messages = new Map()));
@@ -206,12 +206,6 @@ export async function mockRpc(page, handler) {
           'Public tool fixture cannot contain parameters',
         );
         if (body.progress.kind === 'finished') assert.equal(typeof body.progress.result.success, 'boolean');
-        const details = toolDetails.get(body.progress);
-        const key = `${message.session_id}/${message.id}/${part.id}`;
-        if (details && Object.hasOwn(details, 'input'))
-          inputs.set(key, { kind: 'available', part_id: part.id, durability, content: details.input });
-        if (details?.result)
-          results.set(key, { kind: 'available', part_id: part.id, durability, content: details.result });
       }
       return { ...part, position, durability };
     });
@@ -258,14 +252,14 @@ export async function mockRpc(page, handler) {
             ? 'thinking'
             : 'working',
     };
-    processes.set(`${message.session_id}/${message.id}`, { parts, confirmed });
+    messageParts.set(`${message.session_id}/${message.id}`, parts);
     return { ...message, parts: outside, overview };
   };
   sockets.messageView = messageView;
   // Emit current wire operations, including only bodies covered by this socket's demand.
   sockets.emitMessage = (socket, message, subscription_id) => {
     const next = messageView(message);
-    const publicParts = processes.get(`${message.session_id}/${message.id}`).parts;
+    const publicParts = messageParts.get(`${message.session_id}/${message.id}`);
     const known = knownMessage(socket, message.id);
     let event;
     if (!known) {
@@ -275,14 +269,7 @@ export async function mockRpc(page, handler) {
         .set(message.id, new Map(next.parts.map((part) => [part.id, structuredClone(part)])));
     } else {
       const outside = new Set(next.overview.outside);
-      const wanted = (part) =>
-        outside.has(part.id) ||
-        [...(processLeases.get(socket)?.values() ?? [])].some(
-          (range) =>
-            range.message_id === message.id &&
-            part.position >= range.start &&
-            (range.after === null || part.position < range.end),
-        );
+      const wanted = (part) => outside.has(part.id);
       const baselines = [],
         operations = [];
       const present = new Set(publicParts.map((part) => part.id));
@@ -293,8 +280,7 @@ export async function mockRpc(page, handler) {
       for (const part of publicParts.filter(wanted)) {
         const old = known.get(part.id);
         if (!old) {
-          if (outside.has(part.id)) baselines.push(part);
-          else operations.push({ kind: 'insert', part: { ...part, durability: 'temporary' } });
+          baselines.push(part);
         } else if (old.durability === 'temporary') {
           const body = part.body,
             previous = old.body;
@@ -465,90 +451,9 @@ export async function mockRpc(page, handler) {
         if (!Object.hasOwn(call, 'id')) return null;
         try {
           sockets.calls.push(call);
-          const source =
-            call.method === 'session/toolResult'
-              ? results
-              : call.method === 'session/toolInput'
-                ? inputs
-                : undefined;
-          if (call.method === 'session/process') {
-            const { session_id, message_id, position, subscription_id, request_id } = call.params;
-            const execution = processes.get(`${session_id}/${message_id}`);
-            if (!execution) throw new Error('process fixture not found');
-            const { parts, confirmed } = execution;
-            const anchor =
-              position.kind === 'latest'
-                ? parts.length
-                : parts.findIndex((part) => part.id === position.cursor.part_id);
-            if (
-              anchor < 0 ||
-              (position.cursor &&
-                (position.cursor.session_id !== session_id || position.cursor.message_id !== message_id))
-            )
-              throw new Error('invalid process cursor');
-            const forward = position.kind === 'after' || position.kind === 'anchor';
-            const candidates = forward
-              ? parts.slice(anchor + (position.kind === 'after' ? 1 : 0))
-              : parts
-                  .slice(
-                    0,
-                    position.kind === 'latest' ? parts.length : anchor + (position.kind === 'anchor' ? 1 : 0),
-                  )
-                  .reverse();
-            const selected = [];
-            let bytes = 0;
-            for (const part of candidates) {
-              const size = Buffer.byteLength(JSON.stringify(part));
-              if (selected.length && (selected.length >= 50 || bytes + size > 256 * 1024)) break;
-              if (size > 8 * 1024 * 1024)
-                throw Object.assign(new Error('process part too large'), { kind: 'MessageTooLarge' });
-              selected.push(part);
-              bytes += size;
-            }
-            if (!forward) selected.reverse();
-            const cursor = (part) => ({
-              session_id,
-              message_id,
-              part_id: part.id,
-              confirmed_through: confirmed,
-            });
-            const first = selected[0],
-              last = selected.at(-1);
-            const range = {
-              range_id: `fixture-process-${++snapshotSerial}`,
-              session_id,
-              message_id,
-              start: first?.position ?? parts.length,
-              end: last ? last.position + 1 : parts.length,
-              before: first && first.position > 0 ? cursor(first) : null,
-              after: last && last.position < parts.length - 1 ? cursor(last) : null,
-            };
-            let leases = processLeases.get(socket);
-            if (!leases) processLeases.set(socket, (leases = new Map()));
-            leases.set(range.range_id, range);
-            const known = knownMessage(socket, message_id);
-            if (known) for (const part of selected) known.set(part.id, structuredClone(part));
-            socket.send(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                method: 'page',
-                params: {
-                  subscription_id,
-                  request_id,
-                  page: { kind: 'process', range, parts: selected },
-                },
-              }),
-            );
+          if (call.method === 'subscription/releaseRange')
             return { jsonrpc: '2.0', id: call.id, result: null };
-          }
-          if (call.method === 'subscription/releaseRange') {
-            processLeases.get(socket)?.delete(call.params.range_id);
-            return { jsonrpc: '2.0', id: call.id, result: null };
-          }
-          let result = source?.get(
-            `${call.params.session_id}/${call.params.message_id}/${call.params.part_id}`,
-          );
-          if (result === undefined) result = await handler(call, socket);
+          let result = await handler(call, socket);
           if (call.method === 'subscription/subscribe' && result?.snapshot) {
             const { snapshot, subscription_id } = result;
             snapshotView(snapshot);
@@ -619,7 +524,7 @@ export async function mockConversation(
         return null;
       }
       case 'initialize':
-        return { protocol_version: 12, instance_id: 'fixture-instance' };
+        return { protocol_version: 15, instance_id: 'fixture-instance' };
       case 'model/defaults':
         return { model: 'fixture/coding', child_model: null };
       case 'model/list':
@@ -754,7 +659,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 12 });
+    await call('initialize', { protocol_version: 15 });
     return await call(method, params);
   } finally {
     socket.close();
@@ -762,8 +667,8 @@ export async function rpcCall(base, method, params = {}) {
 }
 
 export const textPart = (id, text) => ({ id, body: { kind: 'text', text } });
-/** Construct a current public Part and register separate private detail fixtures. */
-export function toolPart({ id, name, preview, input, result, phase = result ? 'finished' : 'running' }) {
+/** Construct a public Part for legacy transcript fixtures. */
+export function toolPart({ id, name, preview, result, phase = result ? 'finished' : 'running' }) {
   assert.ok(preview, `Tool ${name} requires an explicit preview`);
   if (result)
     assert.ok(!Object.hasOwn(result, 'messages'), 'Tool result fixture cannot contain legacy messages');
@@ -772,9 +677,7 @@ export function toolPart({ id, name, preview, input, result, phase = result ? 'f
     preview,
     ...(phase === 'finished' ? { result: { success: result.kind === 'ok' } } : {}),
   };
-  const part = { id, body: { kind: 'tool', call_id: id, name, progress } };
-  toolDetails.set(progress, { ...(phase !== 'preparing' ? { input } : {}), result });
-  return part;
+  return { id, body: { kind: 'tool', call_id: id, name, progress } };
 }
 
 /** A fixture value, without deriving presentation from tool names or private parameters. */

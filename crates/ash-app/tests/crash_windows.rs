@@ -1,6 +1,6 @@
 //! Kill a real host after claim, after an external tool effect, and after Output commit.
 use ash_app::{App, AppConfig, Models};
-use ash_core::{MessageId, MessageResult, ModelClient, Role, SessionId};
+use ash_core::{ItemBody, ItemId, ModelClient, SessionId, ToolProgress, TurnResult, TurnState};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -15,7 +15,7 @@ async fn killing_after_claim_does_not_spawn_or_replay() {
     let observed = kill_window("claim").await;
     assert!(observed.marker.is_none(), "model must not run before spawn");
     assert_eq!(observed.outputs, 0);
-    assert_eq!(observed.result, Some(MessageResult::Interrupted));
+    assert_eq!(observed.result, Some(TurnResult::Interrupted));
     assert!(!observed.pending);
     assert_eq!(observed.usage_input, 0);
     assert!(!observed.dispatch_enabled);
@@ -28,7 +28,7 @@ async fn killing_after_external_effect_keeps_the_effect_and_does_not_commit() {
     let observed = kill_window("effect").await;
     assert_eq!(observed.marker.as_deref(), Some("effect"));
     assert_eq!(observed.outputs, 0);
-    assert_eq!(observed.result, Some(MessageResult::Interrupted));
+    assert_eq!(observed.result, Some(TurnResult::Interrupted));
     assert!(!observed.pending);
     assert!(!observed.dispatch_enabled);
     assert_eq!(observed.replay_calls, 0);
@@ -40,7 +40,7 @@ async fn killing_after_output_commit_keeps_usage_and_does_not_replay() {
     let observed = kill_window("commit").await;
     assert_eq!(observed.marker.as_deref(), Some("commit"));
     assert_eq!(observed.outputs, 1);
-    assert_eq!(observed.result, Some(MessageResult::Interrupted));
+    assert_eq!(observed.result, Some(TurnResult::Interrupted));
     assert!(!observed.pending);
     assert_eq!(observed.usage_input, 4);
     assert!(!observed.dispatch_enabled);
@@ -50,7 +50,7 @@ async fn killing_after_output_commit_keeps_usage_and_does_not_replay() {
 struct Observed {
     marker: Option<String>,
     outputs: usize,
-    result: Option<MessageResult>,
+    result: Option<TurnResult>,
     pending: bool,
     usage_input: u64,
     dispatch_enabled: bool,
@@ -92,7 +92,7 @@ async fn kill_window(mode: &str) -> Observed {
         panic!("fixture did not identify the session: {line}");
     });
     let session: SessionId = identity["session_id"].as_str().unwrap().parse().unwrap();
-    let entry: MessageId = identity["message_id"].as_str().unwrap().parse().unwrap();
+    let entry: ItemId = identity["input_item_id"].as_str().unwrap().parse().unwrap();
     match mode {
         "claim" => wait_for_file(&ready),
         "effect" => wait_for_file(&marker),
@@ -127,26 +127,27 @@ async fn kill_window(mode: &str) -> Observed {
     app.resume(session).await.unwrap();
     app.drain(session).await.unwrap();
     let after = app.session(session).await.unwrap();
-    let history = app.read_session(session).await.unwrap();
-    let mut outputs = 0;
-    for message in history
-        .messages
+    let input = app.item(entry).await.unwrap();
+    let turn = app.turn(input.turn_id).await.unwrap();
+    let history = app.export_history(session).await.unwrap();
+    let outputs = history
         .iter()
-        .filter(|message| message.role() == Role::Assistant)
-    {
-        let message = app.message(message.id).await.unwrap();
-        outputs += usize::from(message.parts.iter().any(|part| {
-            !matches!(
-                part.body,
-                ash_core::PartBody::Context { .. } | ash_core::PartBody::ContextBaseline { .. }
+        .flat_map(|(_, items)| items)
+        .filter(|item| {
+            matches!(
+                &item.body,
+                ItemBody::Tool {
+                    progress: ToolProgress::Finished { .. },
+                    ..
+                }
             )
-        }));
-    }
+        })
+        .count();
     let observed = Observed {
         marker: fs::read_to_string(&marker).ok(),
         outputs,
         result: view.last_result,
-        pending: app.message(entry).await.unwrap().is_pending(),
+        pending: matches!(turn.state, TurnState::Pending { .. }),
         usage_input: view.usage.input_tokens,
         dispatch_enabled: after.dispatch_enabled,
         replay_calls: replay.calls(),
@@ -190,7 +191,7 @@ fn output_count(database: &Path) -> i64 {
     };
     connection
         .query_row(
-            "SELECT count(DISTINCT p.message_id) FROM message_parts p JOIN messages m ON m.id=p.message_id WHERE m.role='assistant' AND p.kind NOT IN ('context','context_baseline')",
+            "SELECT count(*) FROM items WHERE kind='tool' AND json_extract(body,'$.progress.kind')='finished'",
             [],
             |row| row.get(0),
         )

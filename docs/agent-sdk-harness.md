@@ -1,12 +1,14 @@
 # 通用 Agent SDK、Harness 与工作流架构规范
 
-版本：0.4；更新：2026-11-14。明确核心模块与装配、编排、产品的区别；保留 v0.2 对权威范围、刷新、计量、恢复和版本证据的复审约束。
+版本：0.4；更新：2026-11-16。明确核心模块与装配、编排、产品的区别；保留 v0.2 对权威范围、刷新、计量、恢复和版本证据的复审约束。
 
-性质：本轮讨论形成的**迁移目标规范**，不是全量能力已交付声明。最小独立内存 SDK 的当前 API、类型化结果、观察和保证范围见 [独立 SDK](embedded-agent.md)，其余 Harness／编排目标仍按任务清单验收。当前运行行为、数据库和公开协议分别以 [DESIGN](../DESIGN.md)、[MIGRATING](../MIGRATING.md)、[PROTOCOL](../PROTOCOL.md) 和 [COLLABORATION](../COLLABORATION.md) 为准。实现某项迁移时，必须同时更新相应生产契约；本文不能用于推断当前 API 已经支持某种行为。
+性质：本轮讨论形成的**迁移目标规范**，不是全量能力已交付声明。最小独立内存 SDK 的当前 API、类型化结果、观察和保证范围见 [独立 SDK](embedded-agent.md)，App 完整定义快照与运行时能力注入见 [Harness](harness.md)；其余环境／策略／编排目标仍按任务清单验收。当前运行行为、数据库和公开协议分别以 [DESIGN](../DESIGN.md)、[MIGRATING](../MIGRATING.md)、[PROTOCOL](../PROTOCOL.md) 和 [COLLABORATION](../COLLABORATION.md) 为准。实现某项迁移时，必须同时更新相应生产契约；本文不能用于推断当前 API 已经支持某种行为。
 
 执行清单、优先级与阶段状态统一维护在 [todo.md](../todo.md)。本文负责定义与约束，不重复维护实施勾选框。本文中的 MUST／必须是目标约束，SHOULD／应是默认设计选择，“待定”项仍需在对应实现开始前作出具体决策。
 
 **当前排期：Workflow／Git 工作流及其流程验收、版本化 Artifact（FLOW、GIT、RESULT-03—05）标注待定，暂不实施。**本文相关规范仅作候选设计约束，不表示继续实施承诺；恢复前先确认需求和最小范围。已交付 SDK／程序协作与独立共享底座不受影响；Goal、进程内动态协调按各自真实需求评估。任务范围和计数只在根 TODO 维护。
+
+**消息模型目标补充**：2026-11-16 新增的 [TURN-01—07](../todo.md#turn-model) 是下一轮事实模型替换：Session／Branch → Turn → Item，Turn 唯一承载执行生命周期，消息 Item 内含有序 Content；不是在 Assistant Message 上再包 Turn。下文沿用 Message／Part／Delivery／Received 的现有 API、身份和原子边界作为迁移基线，不要求保留同职责的旧容器；具体类型、消费、引用和前缀去向已由 [TURN-01 契约](turn-model.md)落定，旧执行内模型序列已直接更名为 `ModelItem`；存储与 Runtime 仍待 TURN-02—07 切换。输入参数和内部模型投影不等于新增持久 Input／Item 日志；旧验收不能直接算新模型通过。当前生产仍为 schema27／RPC14，不在规划中预占新版本。
 
 ## N01. 目标与适用范围
 
@@ -91,7 +93,7 @@ Harness 选择和组合上述机制及宿主能力，SDK 提供公开交付 API�
 | Environment | 执行使用的目录及实际资源绑定 | 与 Project 的产品归属分开；工作目录不是沙箱 |
 | Artifact | 可用于交付或验收的产物引用 | 必须有来源与版本依据；不能只保存“已完成”文本 |
 
-现有 Assistant MessageId 可以继续作为执行事实身份。独立嵌入仍可分配 SessionId／MessageId／PartId，而无需创建 SQLite Session 行。不得仅因名称不同复制一套 Message 日志；新增 ID 必须有独立生命周期或寻址需求。
+当前 SDK／Message 模型以 Assistant MessageId 作为执行事实身份，独立嵌入可分配 SessionId／MessageId／PartId 而无需创建 SQLite Session 行；这是已交付基线，不是 TURN 目标继续保留 Assistant Message 的约束。新模型的执行 Turn、内容 Item、精确 Content／Slice 及调用来源引用已在 [Turn 契约](turn-model.md)区分；实际存储／调用边界由 TURN-02—04 实施并验收，不能仅加别名或复制一套日志来回避替换。新增 ID 必须有独立生命周期或寻址需求。
 
 WorkflowRun、Step、Goal 只有在对应能力实现时才需要具体 Rust 类型或表。本文词汇不预先要求全部公开。
 
@@ -247,7 +249,7 @@ Skills／MCP 可以保留当前强类型语义与资源管理。来源刷新、�
 
 窗口占用与累计消耗不能互相替代。缺失用量不是零；重试、摘要、失败与中断产生的已报告消耗必须保留。校准只能使用兼容且完整的成功观测。
 
-请求重试、摘要恢复和工作流步骤重试必须分别限定、分别计数。模型尝试在调用适配器时计数，即使适配器立即返回错误也消耗尝试额度；请求准备／预算校验和等待许可不计为模型尝试，其恢复策略也必须有界。实际网络发送、Provider 接收和计费用量是不同观测，不能由本地调用次数推定。待队列中的过期续跑预留不应算已执行轮次。
+请求重试、摘要恢复和工作流步骤重试必须分别限定、分别计数。当前引擎每次模型许可获取有独立120秒期限，取消/超时不扣attempt；ExecutionReport/内存RunResult用单独ModelCallStats报告本地准备/准入/调用，不写Usage或持久遥测。这不是Goal/Workflow总期限或累计账本。模型尝试在调用适配器时计数，即使适配器立即返回错误也消耗尝试额度；请求准备／预算校验和等待许可不计为模型尝试，其恢复策略也必须有界。实际网络发送、Provider 接收和计费用量是不同观测，不能由本地调用次数推定。待队列中的过期续跑预留不应算已执行轮次。
 
 共享限额的预留、准入、结算和取消释放必须有唯一所有者。并发尝试不能各自看到“余额足够”后绕过总限额。Provider 未报告或成本未知时，必须声明计量精度，不宣称精确费用硬上限。
 
@@ -356,7 +358,25 @@ Copy、Fork、Edit、Regenerate、分支切换和删除必须逐项说明 Goal�
 
 ## N21. 可观察性与诊断
 
-诊断应使用已有执行／消息身份，并按需要关联 Session、WorkflowRun、Step、尝试、Goal 修订和 Environment。只有实现了对应业务能力时才引入关联字段。
+诊断应使用当前 Session／Branch／Turn／Item 身份，并按需要关联 WorkflowRun、Step、尝试、Goal 修订和 Environment。只有实现了对应业务能力时才引入关联字段。
+
+当前Runtime的queued／admitted／input_accepted／confirmed／finished记录在对应Store调用成功后；
+引擎execution span关联session_id与execution_id，默认App的execution_id即TurnId的UUID。
+工具part_id对应默认App输出ItemId的UUID，嵌入式引擎不假定自己有持久Turn／Item。
+补充输入的queued.turn_id可能是后来被消解的Pending，item_confirmed.turn_id才是消费所在Turn；
+沿同一ItemId关联，不把排队时的所有者当永久执行身份。重放不记录新的queued事实。
+模型attempt是执行内单调的适配器调用编号（包括摘要与重试），不是Provider收件、收费或
+持久尝试账本；model_returned固定分类stopped／truncated／cancelled／failed，不记录错误正文。
+capacity_wait和retry_wait区分模型容量与重试退避；agent_wait／host_wait仅表示进程内协作等待。
+host等待使用本次wait_id和来源Session／Item关联，tool等待沿execution_id／part_id关联；解除
+记录固定原因（无目标、目标就绪、输入可用、超时、可确认的取消或失败）。tool回复通道关闭
+只能记caller_gone，不能猜超时或取消；shutdown直接清理的等待不保证另有解除日志。
+confirmed只表示Store提交成功；confirmation_failed的acknowledged=false不能证明未提交或
+无外部效果，不能从缺失日志推断操作没有发生。
+
+协议结构日志只记录固定类别、数字和字节数，不记录供应商工具ID／名称、未知停止原因、
+output类型或错误原文。CLI默认--log只为Ash模块开启debug；显式RUST_LOG及嵌入宿主的
+subscriber可启用会输出原始MCP帧等内容的依赖日志，不属于本轮脱敏保证。
 
 日志和追踪是诊断视图，不是状态权威。必须能区分准备、准入、实际尝试、确认、外部结果未知和业务等待；不能用“没有日志”推断操作没有发生。
 
@@ -387,7 +407,7 @@ Copy、Fork、Edit、Regenerate、分支切换和删除必须逐项说明 Goal�
 | D05 | 推进策略与完成事务的具体接口 | 小而直接的决策输入与事务内校验 | Bot 策略提取时 |
 | D06 | typed 执行错误与现有结果序列化兼容 | 运行时保留类别，显式处理持久／RPC 变化 | 结构化结果实现时 |
 | D07 | WorkflowRun／Step 最小存储形状 | **待定、暂不实施**；保留从 Git 顺序流程与反馈等待推导的候选方向 | Workflow 恢复需求确认后、最小持久流程实现前 |
-| D08 | Goal 绑定、数量和验收级别 | 首版按真实场景收窄，不宣称全局通用目标树 | Goal 实现时 |
+| D08 | Goal 绑定、数量和验收级别 | 已落定根单目标与轻量完成主张；普通非Bot根显式有限续跑，持久Active不授权，grant不持久 | schema27／RPC14；压缩/编辑/人工/限额/重开组合已覆盖，共享成本账本未交付 |
 | D09 | 累计预算的精度、并发预留与跨范围归属 | 先使用可可靠计量的指标，未知保持未知 | 跨执行限额实现时 |
 | D10 | Git 远端操作、PR 与自动反馈的授权范围 | **工作流集成待定、暂不实施**；未来仍从用户请求和流程配置得出，合并单独明确 | Git 工作流恢复需求确认后、外部效果接入前 |
 | D11 | 外部 Agent／ACP 后端接口 | 有实际消费者再做，完整执行器不降格为模型 | 第二执行后端接入时 |
@@ -399,7 +419,17 @@ Copy、Fork、Edit、Regenerate、分支切换和删除必须逐项说明 Goal�
 
 - **D04**：受信 Rust 程序通过 `App::collaboration(owner, source)` 建立字段私有的 Session 操作句柄；真实 source 仅 provenance，不伪造 ToolContext／Part，也不向 RPC 参数开放宿主身份构造。工具／宿主各自认证后共用 typed 领域操作，OperationId 以 owner 为范围保存至 owner 删除，target 删除保留原收据而不重建。宿主等待仅进程内有界，持久 Workflow 等待后续另做，见 [程序协作](programmatic-collaboration.md)。
 
-D02／D03／D05／D07—D11 尚未到对应实现边界，不为目录整齐预建持久定义、环境注册表或编排类型。
+- **D02**：沿用 Session 已持久化的完整 AgentConfig（已解析模型、Profile／固定指令）作为定义快照，不增加只能按当前代码重解析的名称注册表或序列化闭包。`App::create_session_with_config` 验证新定义；`App::open_with_harness` 独立注入 Tool／Extension 运行时资源，默认来源不变，显式来源不构造未启用模块。资源重开须重新注入，严格选择缺失时报错；schema 23／协议 v12／持久形状不变。公开双组合示例复用同一 Runtime／Runner，见 [Harness](harness.md)。
+
+- **D05**：以内部纯 `progression` 规则拆开输入来源／模式／推进意图、Bot 自动唤醒准入和终态暂停；Runtime 仍唯一授予 Scheduler 许可并执行当前状态检查，Store 完成事务仍负责原子报告／父当前分支／原请求路由。复用原调度／Resume／Closing／重启暂停，不开放泛化驱动 trait 或第二活动账本。新增 Bot 失败迟到报告、Inject 进度、父分支切换三条真实回归，见 [推进策略](progression.md)。Goal 自动续跑／持久 Workflow 不是本次交付。
+
+- **D03（已有 Project 与通用 Bot）**：保持 Session.project_id 为产品归属、parent/root 为协作控制域，以 schema 24 的 session_workspaces 引用已有 Project。schema25 在同一资源模型标记新 Bot 的内部自有 Project 并记录额外 grants，旧目录不移动；空范围只含 self。模型普通根仅当前位置，Bot 根可显式选择 self＋当前 grants，子不继承全部范围或 spawn 能力；可信普通根跨资源能力保持。撤权不取消在途，但阻止 create/followup/queued start，最终预检返回后重验，取消／报告仍保留。RPC13 仅增加 workspace_id 元数据并同步 Bot 简化配置，Bot 内部 owner 不混入业务导航。活动执行统一目录给工具／规则／Skills／MCP／Environment；Copy 只保留引用，不复制控制权／自有标记。删除默认安全保留目录和所有权标记；退役且无引用／终端的空自有 workspace 可经[显式离线清理](bot-workspace-cleanup.md)持锁回收，非空产物不删，不宣称 automatic GC；Git 资源代际／恢复／租约／回收仍未交付。见[工作区](workspaces.md)、[Bot](bots.md)及[迁移](../MIGRATING.md)。
+
+- **D08（状态与有限驱动）**：schema26新增每根Session一个Goal，默认Paused，修订独立于Session，Clear留tombstone。共享App／RPC／根工具CAS，模型参数无caller/target授权；Completed是有来源主张，不verified，证据只接当前根/直属子Store已确认证据。goal/current Section仅读当前事实，下一正常边界确认更新/撤销，旧历史不改。schema27／RPC14增加typed Goal输入与显式arm/disarm/continuation，普通非Bot根只有有限轮数/无进展/时长的进程grant才可准入；状态读取/Activate/Resume本身不授权，模型无arm工具。Store同事务校验/入队/认领，不留自动queued预留；人工输入（含子）、Stop、Goal编辑/实际分支操作/归档/删除/重启均不保留未来资格。Copy不复制Goal或grant，进度仅当前精确自动执行可前移授权修订；迟到回调不能触碰新grant。限额/无进展/到期撤grant等待人工，不自动把Goal判完成/Blocked或杀在途。摘要后以通用ModelRequest边界重观察动态来源与结构化Goal，连同新工具声明纳入同一候选确认；Core/Profile固定值仍拒变，历史冻结Parts不回写。公开压缩竞态组合覆盖摘要前/期间Edit/Clear/完成、人工优先、无进展/摘要失败以及重开未授权。费用共享账本和独立验证仍未交付。见[Goal](goals.md)。
+
+D07／D10 保持 Workflow 待定；D09／D11 等待真实消费者决定，不因本次 Bot／进程内协调而
+预建累计费用或第二执行后端。全部决策的当前方案、未落地范围及最迟时点见
+[差异与决策基线](remaining-baseline.md)。
 
 ## N24. 来源与维护
 

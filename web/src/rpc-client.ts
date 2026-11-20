@@ -61,11 +61,7 @@ export class RpcClient {
       socket.onclose = () => {
         clearTimeout(timeout);
         reject(new RpcError('连接已关闭'));
-        if (generation !== this.generation) return;
-        this.socket = null;
-        this.failPending();
-        this.subscriptions.clear();
-        this.onDisconnect();
+        if (generation === this.generation) this.disconnectForRecovery();
       };
       socket.onmessage = (event) => {
         if (generation !== this.generation || socket !== this.socket) return;
@@ -126,9 +122,9 @@ export class RpcClient {
       instance_id: string;
       protocol_version: number;
     }>('initialize', {
-      protocol_version: 12,
+      protocol_version: 15,
     });
-    if (initialized.protocol_version !== 12 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 15 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }
@@ -199,7 +195,7 @@ export class RpcClient {
     );
     const timeout = setTimeout(() => {
       reject(new RpcError('初始页面超时'));
-      this.disconnect();
+      this.disconnectForRecovery();
     }, 120000);
     try {
       await initial;
@@ -219,6 +215,11 @@ export class RpcClient {
     socket?.close();
     this.failPending();
     this.subscriptions.clear();
+  }
+  disconnectForRecovery() {
+    if (!this.socket) return;
+    this.disconnect();
+    this.onDisconnect();
   }
   private failPending() {
     for (const subscription of this.subscriptions.values()) subscription.fail(new RpcError('连接已断开'));

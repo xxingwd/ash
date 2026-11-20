@@ -3,8 +3,12 @@ name = "ash-app"
 version.workspace = true
 edition.workspace = true
 
+[features]
+typescript = ["dep:ts-rs"]
+
 [dependencies]
 ash-core.workspace = true
+ash-migrate.workspace = true
 uuid.workspace = true
 ash-agent.workspace = true
 ash-protocol.workspace = true
@@ -22,8 +26,13 @@ tracing.workspace = true
 rusqlite.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[target.'cfg(not(unix))'.dependencies]
+same-file.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 insta.workspace = true
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }

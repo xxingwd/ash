@@ -39,7 +39,7 @@ try {
     await mockRpc(page, (call) => {
       switch (call.method) {
         case 'initialize':
-          return { protocol_version: 12, instance_id: 'hover-fixture' };
+          return { protocol_version: 15, instance_id: 'hover-fixture' };
         case 'model/list':
           return { current: null, choices: [] };
         case 'subscription/subscribe':
@@ -64,7 +64,7 @@ try {
     await waitForApp(page);
     for (const surface of ['sidebar', 'board']) {
       if (surface === 'board') {
-        await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+        await page.getByRole('link', { name: '看板', exact: true }).click();
         await page.locator('.board-project-heading').waitFor();
       }
       const container = page.locator(surface === 'sidebar' ? '#project-list' : '.board-scroll');

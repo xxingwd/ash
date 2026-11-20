@@ -267,3 +267,21 @@
     pointer-events: auto;
   }
 }
+
+.botHeading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.botHeading h2 {
+  flex: 1;
+  margin: 0;
+  padding-inline-start: var(--space-2);
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+}
+
+.botSessions {
+  margin-inline-start: var(--space-2);
+}

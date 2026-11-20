@@ -34,7 +34,7 @@ import {
   previewSessionId,
 } from '../store';
 import { sessionOrder } from '../session-order';
-import type { Project, Session } from '../protocol';
+import type { Project } from '../protocol';
 import { SessionGroup } from './session-group';
 import { Icon, Spinner } from './icon';
 import { IconButton } from './icon-button';
@@ -52,9 +52,11 @@ import {
 } from '../sidebar-state';
 import { shortcutLabel } from '../shortcuts';
 import { PanelLeftClose } from 'lucide-solid';
+import { botEnabled, botName } from '../bots-api';
+import { useBots } from './bots';
 
-function SessionStatus(props: { view: Session | undefined; unread: boolean }) {
-  const busy = () => isRunning(props.view);
+function SessionStatus(props: { view: Parameters<typeof phaseLabel>[0]; unread: boolean }) {
+  const busy = () => isRunning(props.view ?? undefined);
   return (
     <>
       <Show when={props.unread}>
@@ -82,6 +84,10 @@ function SessionStatus(props: { view: Session | undefined; unread: boolean }) {
 }
 
 export function Sidebar() {
+  const botMode = createMemo(() => {
+    header.version();
+    return ui.surface.kind === 'bots';
+  });
   const [rangeVersion, setRangeVersion] = createSignal(0);
   let viewport!: HTMLDivElement;
   return (
@@ -136,22 +142,19 @@ export function Sidebar() {
             actions.showBoard();
           }}
         >
-          Agent 看板
+          看板
         </Link>
         <Link
           href="/bots"
           class="mode-tab"
-          aria-current={(() => {
-            header.version();
-            return ui.surface.kind === 'bots' ? 'page' : undefined;
-          })()}
+          aria-current={botMode() ? 'page' : undefined}
           onClick={(event) => {
             if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
             actions.showBots();
           }}
         >
-          Bots
+          Bot
         </Link>
       </nav>
       <Button
@@ -165,39 +168,46 @@ export function Sidebar() {
         <span>搜索</span>
         <span class="shortcut-hint">{shortcutLabel('commandPalette')}</span>
       </Button>
-      <ScrollArea
-        role="navigation"
-        onScroll={() => closeContextMenu(false)}
-        ref={(element) => {
-          viewport = element;
-          preserveListMoves(element);
-        }}
-        id="project-list"
-        aria-label="项目列表"
-      >
-        <RecentSessions />
-        <SessionGroup
-          preference="ash.sidebar.projects.collapsed"
-          title="项目"
-          onCollapse={() => setRangeVersion((version) => version + 1)}
-          action={
-            <IconButton
-              onClick={openProjectDialog}
-              id="add-project"
-              class="icon-button sidebar-add new-session"
-              type="button"
-              aria-label="添加项目"
-              tooltip="添加项目"
+      <Show
+        when={botMode()}
+        fallback={
+          <ScrollArea
+            role="navigation"
+            onScroll={() => closeContextMenu(false)}
+            ref={(element) => {
+              viewport = element;
+              preserveListMoves(element);
+            }}
+            id="project-list"
+            aria-label="项目列表"
+          >
+            <RecentSessions />
+            <SessionGroup
+              preference="ash.sidebar.projects.collapsed"
+              title="项目"
+              onCollapse={() => setRangeVersion((version) => version + 1)}
+              action={
+                <IconButton
+                  onClick={openProjectDialog}
+                  id="add-project"
+                  class="icon-button sidebar-add new-session"
+                  type="button"
+                  aria-label="添加项目"
+                  tooltip="添加项目"
+                >
+                  <Icon name="plus" />
+                </IconButton>
+              }
             >
-              <Icon name="plus" />
-            </IconButton>
-          }
-        >
-          <DragDropProvider>
-            <ProjectList viewport={() => viewport} rangeVersion={rangeVersion()} />
-          </DragDropProvider>
-        </SessionGroup>
-      </ScrollArea>
+              <DragDropProvider>
+                <ProjectList viewport={() => viewport} rangeVersion={rangeVersion()} />
+              </DragDropProvider>
+            </SessionGroup>
+          </ScrollArea>
+        }
+      >
+        <BotMenu />
+      </Show>
       <div class="left-rail-footer">
         <Button
           onClick={() => openSettings()}
@@ -213,6 +223,161 @@ export function Sidebar() {
     </Drawer>
   );
 }
+function BotMenu() {
+  const manager = useBots();
+  const selectedId = createMemo(() => {
+    header.version();
+    return ui.surface.kind === 'bots' ? ui.surface.rootId : undefined;
+  });
+  const selectedSessionRoot = createMemo(() => {
+    header.version();
+    return openedSession()?.root_id ?? openedSessionId();
+  });
+  return (
+    <ScrollArea role="navigation" id="bot-list" aria-label="Bot 列表">
+      <div class={styles.botHeading}>
+        <h2>Bot 列表</h2>
+        <IconButton
+          class="icon-button"
+          aria-label="刷新 Bot 与频道"
+          tooltip="刷新 Bot 与频道"
+          disabled={manager.listLoading() || manager.busy() || manager.channelsLoading()}
+          onClick={() => {
+            void manager.load();
+            if (manager.channelsLoaded() || manager.channelsError()) void manager.refreshChannels();
+          }}
+        >
+          <Icon name="refresh" />
+        </IconButton>
+        <IconButton
+          class="icon-button"
+          aria-label="新建 Bot"
+          tooltip="新建 Bot"
+          disabled={!manager.loaded()}
+          onClick={(event) => manager.setDialog({ kind: 'create', opener: event.currentTarget })}
+        >
+          <Icon name="plus" />
+        </IconButton>
+      </div>
+      <Show when={manager.listError()}>
+        <p class="form-error" role="alert">
+          {manager.listError()}
+        </p>
+      </Show>
+      <Show
+        when={manager.loaded()}
+        fallback={
+          <Show when={manager.listLoading()}>
+            <p class="empty-copy" role="status">
+              正在加载 Bot…
+            </p>
+          </Show>
+        }
+      >
+        <div class="session-list recent-sessions" ref={preserveListMoves}>
+          <For each={manager.ids()} fallback={<p class="empty-copy">还没有 Bot。点击 + 新建 Bot。</p>}>
+            {(id) => {
+              const bot = () => manager.find(id)!;
+              const selected = () => selectedId() === id;
+              const hasUnread = () => {
+                projects.version();
+                return unread.has(id);
+              };
+              return (
+                <div>
+                  <div class="session-heading" classList={{ selected: selected() }}>
+                    <Button
+                      class="session-row"
+                      classList={{ selected: selected() }}
+                      type="button"
+                      data-bot={id}
+                      aria-current={
+                        selected() && selectedSessionRoot() === id && !bot().threads.length
+                          ? 'true'
+                          : undefined
+                      }
+                      title={botName(bot())}
+                      onClick={() => actions.openBot(bot().workspace, id)}
+                    >
+                      <span class="session-title" data-bot-name>
+                        {botName(bot())}
+                      </span>
+                      <Show when={!botEnabled(bot())}>
+                        <span class="session-state" role="img" aria-label="已停用" title="已停用">
+                          <Icon name="stop" />
+                        </span>
+                      </Show>
+                      <SessionStatus view={bot().session} unread={hasUnread()} />
+                    </Button>
+                  </div>
+                  <div
+                    class={`${styles.botSessions} session-list`}
+                    role="group"
+                    aria-label={`${botName(bot())} 的会话`}
+                    ref={preserveListMoves}
+                  >
+                    <BotSessionRow
+                      id={id}
+                      label="网页"
+                      selected={selected() && selectedSessionRoot() === id}
+                      current={bot().threads.length > 0}
+                      open={() => actions.openBot(bot().workspace, id)}
+                    />
+                    <For each={bot().threads.map((thread) => thread.session_id)}>
+                      {(sessionId) => (
+                        <BotSessionRow
+                          id={sessionId}
+                          label={bot().threads.find((thread) => thread.session_id === sessionId)!.name}
+                          selected={selected() && selectedSessionRoot() === sessionId}
+                          current
+                          open={() => actions.openBot(bot().workspace, sessionId, id)}
+                        />
+                      )}
+                    </For>
+                  </div>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+    </ScrollArea>
+  );
+}
+
+function BotSessionRow(props: {
+  id: string;
+  label: string;
+  selected: boolean;
+  current: boolean;
+  open: () => void;
+}) {
+  const status = () => {
+    projects.version();
+    return facts.sessions.get(props.id);
+  };
+  const hasUnread = () => {
+    projects.version();
+    return unread.has(props.id);
+  };
+  return (
+    <div class="session-heading" classList={{ selected: props.selected }}>
+      <Button
+        class="session-row"
+        classList={{ selected: props.selected }}
+        type="button"
+        data-bot-session={props.id}
+        aria-current={props.selected && props.current ? 'true' : undefined}
+        title={props.label}
+        onClick={props.open}
+      >
+        <span class="session-title">{props.label}</span>
+        <SessionStatus view={status()} unread={hasUnread()} />
+      </Button>
+    </div>
+  );
+}
+
 function RecentSessions() {
   const range = createSessionLimit();
   const sessions = createMemo(() => {
@@ -588,6 +753,12 @@ function SessionNode(props: { project: Project; id: string; instance?: string })
     return unread.has(props.id);
   };
   const label = () => (view()?.parent_id ? view()?.name || 'Agent' : view()?.title || '新会话');
+  const rowTitle = () => {
+    const session = view();
+    if (!session?.workspace_id || session.workspace_id === props.project.id) return label();
+    const workspace = projectRegistry.get(session.workspace_id);
+    return `${label()} · 工作区 ${workspace ? projectName(workspace) : session.workspace_id}`;
+  };
   let agentTrigger: HTMLButtonElement | undefined;
   let agentContent: HTMLDivElement | undefined;
   const [expanded, setExpanded] = createSignal(agentExpanded(props.project.id, props.id));
@@ -630,7 +801,7 @@ function SessionNode(props: { project: Project; id: string; instance?: string })
             data-project={props.project.directory}
             aria-haspopup="menu"
             aria-current={selected() ? 'true' : undefined}
-            title={view()?.title || label()}
+            title={rowTitle()}
           >
             <span class="session-title">{label()}</span>
             <SessionStatus view={view()} unread={hasUnread()} />

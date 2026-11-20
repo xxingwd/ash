@@ -38,24 +38,6 @@ struct McpToolAdapter {
     connection: Arc<McpConnection>,
 }
 
-impl McpToolAdapter {
-    const fn new(
-        name: String,
-        remote_name: String,
-        description: String,
-        schema: serde_json::Value,
-        connection: Arc<McpConnection>,
-    ) -> Self {
-        Self {
-            name,
-            remote_name,
-            description,
-            schema,
-            connection,
-        }
-    }
-}
-
 #[async_trait::async_trait]
 impl Tool for McpToolAdapter {
     fn name(&self) -> &str {
@@ -156,6 +138,7 @@ fn tool_output(result: CallToolResult) -> Result<ToolOutput, ToolError> {
 }
 
 struct McpConnection {
+    name: String,
     peer: Peer<RoleClient>,
     _service: RunningService<RoleClient, ()>,
     tools: Vec<(String, rmcp::model::Tool)>,
@@ -164,24 +147,25 @@ struct McpConnection {
 impl McpConnection {
     async fn new(
         service: RunningService<RoleClient, ()>,
-        server: &str,
+        name: String,
     ) -> Result<Self, ash_core::AshError> {
         let peer = service.peer().clone();
         let tools = peer.list_all_tools().await.map_err(|error| {
-            ash_core::AshError::config(format!("MCP tool discovery failed for {server}"), error)
+            ash_core::AshError::config(format!("MCP tool discovery failed for {name}"), error)
         })?;
         let mut names = HashSet::new();
         let mut validated = Vec::with_capacity(tools.len());
         for tool in tools {
-            let name = local_tool_name(server, &tool.name)?;
-            if !names.insert(name.clone()) {
+            let local_name = local_tool_name(&name, &tool.name)?;
+            if !names.insert(local_name.clone()) {
                 return Err(ash_core::AshError::Config(
-                    format!("duplicate MCP tool from {server}: {}", tool.name).into(),
+                    format!("duplicate MCP tool from {name}: {}", tool.name).into(),
                 ));
             }
-            validated.push((name, tool));
+            validated.push((local_name, tool));
         }
         Ok(Self {
+            name,
             peer,
             _service: service,
             tools: validated,
@@ -190,7 +174,7 @@ impl McpConnection {
 }
 
 pub struct McpManager {
-    connections: Vec<(McpServerConfig, Arc<McpConnection>)>,
+    connections: Vec<Arc<McpConnection>>,
 }
 
 impl Default for McpManager {
@@ -234,7 +218,7 @@ impl McpManager {
         if self
             .connections
             .iter()
-            .any(|(existing, _)| existing.name == config.name)
+            .any(|connection| connection.name == config.name)
         {
             return Err(ash_core::AshError::Config(
                 format!("duplicate MCP server: {}", config.name).into(),
@@ -257,18 +241,18 @@ impl McpManager {
             .await
             .map_err(|e| ash_core::AshError::config("MCP init failed", e))?;
 
-        let connection = McpConnection::new(running, &config.name).await?;
-        self.connections.push((config, Arc::new(connection)));
+        let connection = McpConnection::new(running, config.name).await?;
+        self.connections.push(Arc::new(connection));
         Ok(())
     }
 
     pub fn catalog(&self) -> Vec<ash_core::McpServerListing> {
         self.connections
             .iter()
-            .map(|(config, connection)| {
+            .map(|connection| {
                 let info = connection.peer.peer_info();
                 ash_core::McpServerListing {
-                    name: config.name.clone(),
+                    name: connection.name.clone(),
                     description: info
                         .as_ref()
                         .and_then(|info| info.server_info.as_ref())
@@ -298,22 +282,19 @@ impl McpManager {
     pub fn discover_tools(&self) -> Vec<Arc<dyn Tool>> {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
 
-        for (config, connection) in &self.connections {
-            for (name, tool_info) in connection.tools.iter().cloned() {
-                let schema = tool_info.schema_as_json_value();
-
+        for connection in &self.connections {
+            for (name, tool) in &connection.tools {
                 debug!(
                     "discovered MCP tool: {} from {}",
-                    tool_info.name, config.name
+                    tool.name, connection.name
                 );
-
-                tools.push(Arc::new(McpToolAdapter::new(
-                    name,
-                    tool_info.name.to_string(),
-                    tool_info.description.unwrap_or_default().to_string(),
-                    schema,
-                    Arc::clone(connection),
-                )));
+                tools.push(Arc::new(McpToolAdapter {
+                    name: name.clone(),
+                    remote_name: tool.name.to_string(),
+                    description: tool.description.as_deref().unwrap_or_default().to_owned(),
+                    schema: tool.schema_as_json_value(),
+                    connection: Arc::clone(connection),
+                }));
             }
         }
 
@@ -432,17 +413,14 @@ mod tests {
             service.waiting().await.unwrap();
         });
         let running = serve_client((), client_transport).await.unwrap();
-        let config = McpServerConfig {
-            name: server_name.into(),
-            command: "mock".into(),
-            args: Vec::new(),
-            env: None,
-        };
-        config.validate().unwrap();
-        let connection = Arc::new(McpConnection::new(running, server_name).await.unwrap());
+        let connection = Arc::new(
+            McpConnection::new(running, server_name.into())
+                .await
+                .unwrap(),
+        );
         (
             McpManager {
-                connections: vec![(config, connection)],
+                connections: vec![connection],
             },
             server,
         )
@@ -468,6 +446,55 @@ mod tests {
             serde_json::json!({"name": name, "arguments": {}}),
         )?;
         tool.execute(tool_context(), arguments).await
+    }
+
+    #[tokio::test]
+    async fn the_last_tool_handle_closes_its_mcp_connection_without_closing_other_runs() {
+        let (manager, mut server) = mock_manager("first", vec!["echo".into()]).await;
+        let (other_manager, mut other_server) = mock_manager("second", vec!["echo".into()]).await;
+        let tools = manager.discover_tools();
+        let other_tools = other_manager.discover_tools();
+        let connection = Arc::downgrade(&manager.connections[0]);
+        drop(manager);
+        assert!(
+            connection.upgrade().is_some(),
+            "an execution's tool handles retain its connection"
+        );
+        assert_eq!(
+            dispatch(&tools, "mcp_first__echo").await.unwrap().text,
+            "echo"
+        );
+        assert_eq!(
+            dispatch(&other_tools, "mcp_second__echo")
+                .await
+                .unwrap()
+                .text,
+            "echo"
+        );
+        assert!(!server.is_finished());
+        drop(tools);
+        assert!(connection.upgrade().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !other_server.is_finished(),
+            "closing one execution must not close another connection"
+        );
+        assert_eq!(
+            dispatch(&other_tools, "mcp_second__echo")
+                .await
+                .unwrap()
+                .text,
+            "echo"
+        );
+        drop(other_tools);
+        drop(other_manager);
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut other_server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -735,7 +762,7 @@ mod tests {
             });
             let running = serve_client((), client_transport).await.unwrap();
             assert!(matches!(
-                McpConnection::new(running, "test").await,
+                McpConnection::new(running, "test".into()).await,
                 Err(ash_core::AshError::Config(_))
             ));
             tokio::time::timeout(std::time::Duration::from_secs(1), server)
@@ -788,14 +815,8 @@ mod tests {
         });
         let running = serve_client((), client_transport).await.unwrap();
         let manager = McpManager {
-            connections: vec![(
-                McpServerConfig {
-                    name: "test".to_string(),
-                    command: String::new(),
-                    args: Vec::new(),
-                    env: None,
-                },
-                Arc::new(McpConnection::new(running, "test").await.unwrap()),
+            connections: vec![Arc::new(
+                McpConnection::new(running, "test".into()).await.unwrap(),
             )],
         };
 

@@ -61,17 +61,20 @@ class ProjectOrderMigrationTests(unittest.TestCase):
         self.assertIsNone(self.migrate())
         self.assertEqual(self.facts(), migrated)
 
-    def test_schema_matches_runtime(self):
+    def test_schema19_adds_only_the_project_order_column(self):
         self.migrate()
-        runtime = (ROOT / 'crates/ash-app/src/storage.rs').read_text()
-        app_schema = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', runtime, re.S).group(1)
-        with contextlib.closing(sqlite3.connect(':memory:')) as expected:
-            expected.executescript(app_schema + MESSAGES + 'COMMIT;')
-            for table, in expected.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-                self.assertEqual(self.c.execute(f'PRAGMA table_info("{table}")').fetchall(),
-                                 expected.execute(f'PRAGMA table_info("{table}")').fetchall())
+        with contextlib.closing(sqlite3.connect(':memory:')) as source:
+            source.executescript(SCHEMA18 + MESSAGES)
+            tables = "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            self.assertEqual(self.c.execute(tables).fetchall(), source.execute(tables).fetchall())
+            for table, in source.execute(tables):
+                pragma = f'PRAGMA table_info("{table}")'
+                columns = source.execute(pragma).fetchall()
+                if table == 'projects':
+                    columns.append((len(columns), 'sort_order', 'INTEGER', 1, '0', 0))
+                self.assertEqual(self.c.execute(pragma).fetchall(), columns, table)
             non_tables = "SELECT type,name,sql FROM sqlite_master WHERE type!='table' ORDER BY type,name"
-            self.assertEqual(self.c.execute(non_tables).fetchall(), expected.execute(non_tables).fetchall())
+            self.assertEqual(self.c.execute(non_tables).fetchall(), source.execute(non_tables).fetchall())
 
     def test_preview_and_failure_leave_old_schema_and_facts_untouched(self):
         facts = self.facts()

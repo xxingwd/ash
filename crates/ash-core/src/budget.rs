@@ -128,7 +128,7 @@ fn hash(value: &impl Serialize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Input, Item, ModelContext, ModelId, ModelRequest, REQUEST_ESTIMATE_VERSION};
+    use crate::{Input, ModelContext, ModelId, ModelItem, ModelRequest, REQUEST_ESTIMATE_VERSION};
     use std::sync::Arc;
 
     fn request() -> ModelRequest {
@@ -164,8 +164,8 @@ mod tests {
         request
             .context
             .append_current([
-                Arc::new(Item::Text("answer".into())),
-                Arc::new(Item::ResponseEnd),
+                Arc::new(ModelItem::Text("answer".into())),
+                Arc::new(ModelItem::ResponseEnd),
             ])
             .unwrap();
         assert_eq!(

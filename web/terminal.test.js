@@ -30,7 +30,7 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
   const connections = [];
   await page.routeWebSocket('**/api/workspace/terminal?*', (socket) => {
     const closed = Promise.withResolvers();
-    const connection = { socket, sizes: [], input: '', closed: closed.promise };
+    const connection = { socket, sizes: [], acks: [], input: '', closed: closed.promise };
     socket.onClose(() => closed.resolve());
     connections.push(connection);
     socket.onMessage((raw) => {
@@ -39,7 +39,12 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
         return;
       }
       const message = JSON.parse(raw);
-      if (message.type !== 'resize') return;
+      if (message.type === 'ack') {
+        connection.acks.push(message);
+        return;
+      }
+      assert.equal(message.type, 'resize', 'The first frame provides dimensions before ready');
+      if (!connection.sizes.length) socket.send(JSON.stringify({ type: 'ready' }));
       connection.sizes.push(message);
       socket.send(Buffer.from(`\x1b[2J\x1b[HRETAINED_OUTPUT\x1b[${message.rows};1HBOTTOM_ROW`));
     });
@@ -107,7 +112,7 @@ async function checkGeometry(page, connection) {
 try {
   for (const deviceScaleFactor of [1, 1.25]) {
     const { context, page, connections } = await openTerminal({ deviceScaleFactor });
-    const connection = connections[0];
+    let connection = connections[0];
     const original = await page.locator('.terminal-host .xterm').elementHandle();
     for (const viewport of [
       { width: 1440, height: 960 },
@@ -137,7 +142,14 @@ try {
     await setTheme(page, 'light');
     await page.keyboard.press('Control+Backquote');
     await page.locator('.terminal-dock').waitFor({ state: 'hidden' });
+    await connection.closed;
+    const hiddenSizes = connection.sizes.length;
+    await page.setViewportSize({ width: 1024, height: 768 });
+    assert.equal(connection.sizes.length, hiddenSizes, 'Hidden terminals never resize another client');
+    await page.setViewportSize({ width: 1440, height: 960 });
     await page.keyboard.press('Control+Backquote');
+    await page.locator('.terminal-pane[data-status=connected]:visible').waitFor();
+    connection = connections.at(-1);
     await checkGeometry(page, connection);
     assert.ok(
       await original.evaluate(
@@ -146,9 +158,17 @@ try {
     );
     await page.keyboard.press('Control+Shift+Backquote');
     await page.getByRole('tab', { name: '终端 2', exact: true }).waitFor();
+    await page.locator('.terminal-pane[data-status=connected]:visible').waitFor();
     await page.getByRole('tab', { name: '终端 1', exact: true }).click();
+    await page.locator('.terminal-pane[data-status=connected]:visible').waitFor();
+    connection = connections.at(-1);
     await checkGeometry(page, connection);
-    assert.equal(connections.length, 2, 'Switching and restoring terminals retains their connections');
+    assert.equal(
+      connections.length,
+      4,
+      'Only restoring or switching the visible terminal creates an attachment',
+    );
+    await Promise.all(connections.slice(0, -1).map((item) => item.closed));
     await page.getByRole('tab', { name: '文件', exact: true }).click();
     const treeToggle = page.getByRole('button', { name: '显示文件树', exact: true });
     await treeToggle.waitFor();
@@ -213,6 +233,29 @@ try {
     clearTimeout(closeTimeout);
   }
   await checkGeometry(page, connections[1]);
+  const original = await page.locator('.terminal-host .xterm').elementHandle();
+  await page.locator('#message-input').focus();
+  connections[1].socket.close({ code: 1012, reason: 'isolated transport interruption' });
+  await page.locator('.terminal-pane[data-status="connected"]').waitFor();
+  assert.equal(connections.length, 3, 'Unexpected disconnect automatically reattaches once');
+  assert.ok(await original.evaluate((node) => node === document.querySelector('.terminal-host .xterm')));
+  assert.ok(
+    await page.locator('#message-input').evaluate((node) => node === document.activeElement),
+    'Background recovery never steals composer focus',
+  );
+  await checkGeometry(page, connections[2]);
+  connections[2].socket.send(JSON.stringify({ type: 'unknown' }));
+  await page.locator('.terminal-pane[data-status="error"]').waitFor();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.locator('.terminal-pane[data-status="connected"]').waitFor();
+  assert.equal(connections.length, 4, 'Network recovery can resume an active failed attachment');
+  connections[3].socket.close({ code: 1012 });
+  await page.keyboard.press('Control+Backquote');
+  await page.locator('.terminal-dock').waitFor({ state: 'hidden' });
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  assert.equal(connections.length, 4, 'Hiding a terminal cancels the pending retry');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  assert.equal(connections.length, 4, 'Network recovery never attaches a hidden terminal');
   await context.close();
   assert.deepEqual(errors, []);
   console.log(

@@ -1,4 +1,4 @@
-import type { Project, Models } from './protocol';
+import type { Project, Models, TurnCursor } from './protocol';
 import type { BranchAction, SessionView } from './session-view';
 import type { PaneId } from './pane-target';
 import type { BoardFilters } from './pane-state';
@@ -9,7 +9,8 @@ export type PaneOrigin = { paneId: PaneId; view: SessionView };
 // Components own interaction; commands own transport and session transactions.
 type AppActions = {
   duplicateSession: (source: string) => Promise<void>;
-  branch: (action: BranchAction, messageOrBranchId: string, origin: PaneOrigin) => Promise<void>;
+  branch: (action: BranchAction, targetId: string, origin: PaneOrigin) => Promise<void>;
+  forkAt: (cursor: TurnCursor, origin: PaneOrigin) => Promise<void>;
   confirmBranch: (origin: PaneOrigin) => Promise<void>;
   confirmCopy: (origin: PaneOrigin) => Promise<void>;
   setSessionArchived: (id: string, value: boolean) => Promise<void>;
@@ -20,6 +21,7 @@ type AppActions = {
   reorderProject: (id: string, beforeProjectId: string | null) => Promise<void>;
   openProject: (project: Project) => void;
   navigate: (project: Project, id: string) => void;
+  openBot: (project: Project, id: string, botId?: string) => void;
   sessionAction: (action: 'cancel' | 'compact', origin: PaneOrigin) => Promise<void>;
   removeProject: (directory: string) => void;
   addProject: (project: Project) => Promise<void>;
@@ -27,7 +29,6 @@ type AppActions = {
   copyText: (text: string) => Promise<boolean>;
   submit: (event: SubmitEvent, origin: PaneOrigin) => Promise<void>;
   draftChanged: (view: SessionView) => void;
-  jumpToMessage: (id: string, origin: PaneOrigin) => void;
   showBoard: () => void;
   showSessions: () => void;
   showBots: () => void;

@@ -7,6 +7,7 @@ import { setNotice } from '../overlays';
 export function AgentPlugin(props: {
   sessionId: string | null;
   active: boolean;
+  showBotInfo?: boolean;
   select?: (id: string) => void;
 }) {
   const exists = createMemo(() => {
@@ -26,5 +27,5 @@ export function AgentPlugin(props: {
       observation.release();
     });
   });
-  return <AgentPanel sessionId={props.sessionId} select={props.select} />;
+  return <AgentPanel sessionId={props.sessionId} select={props.select} showBotInfo={props.showBotInfo} />;
 }

@@ -49,7 +49,7 @@ try {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 12, instance_id: 'paging-fixture' };
+        return { protocol_version: 15, instance_id: 'paging-fixture' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':

@@ -17,8 +17,6 @@
   --pswp-icon-color: var(--text);
   --pswp-icon-color-secondary: var(--surface);
   --pswp-placeholder-bg: var(--surface);
-  --pswp-preloader-color: var(--muted);
-  --pswp-preloader-color-secondary: var(--text);
   --pswp-error-text-color: var(--text);
   font-family: var(--font-family);
 }

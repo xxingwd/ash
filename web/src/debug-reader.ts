@@ -1,6 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import type { DebugState } from './debug-state';
-import type { DebugPage } from './protocol';
 import { rpc } from './rpc';
 import { agents, facts } from './store';
 import { subscriptions } from './subscriptions';
@@ -41,9 +40,15 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
         a?.instance === b?.instance,
     },
   );
+  const demand = facts.reader();
+  createEffect(() => {
+    const current = index();
+    if (props.active && current) demand.use(current.sessionId, [...current.entries.keys()]);
+  });
   let disposed = false;
   onCleanup(() => {
     disposed = true;
+    demand.release();
   });
   let observe: (() => void) | undefined;
   createEffect(() => {
@@ -79,20 +84,34 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
     setRequest(pending);
     const valid = () => !disposed && target() === current && request() === pending;
     try {
-      const page = await rpc.call<DebugPage>('session/debugMessages', {
-        session_id: current.sessionId,
-        branch_id: current.branchId,
-        before: position === 'older' ? previous!.before : null,
-      });
-      if (!valid()) return;
-      const entries = new Map(position === 'older' ? previous!.entries : []);
-      for (const entry of page.messages) entries.set(entry.id, entry);
+      const previousMatches =
+        previous?.sessionId === current.sessionId &&
+        previous.branchId === current.branchId &&
+        previous.instance === current.instance;
+      const old = previousMatches ? previous.entries : new Map();
+      const entries = new Map(position === 'older' ? old : []);
+      let before = position === 'older' ? previous!.before : null;
+      let connected = false;
+      do {
+        const response = await subscriptions.debugTurns(current.sessionId, current.branchId, before);
+        if (!valid()) return;
+        const page = response.page;
+        for (const entry of page.turns) {
+          if (old.has(entry.turn.id)) connected = true;
+          entries.set(entry.turn.id, entry);
+        }
+        before = page.before;
+      } while (position === 'latest' && old.size > 0 && !connected && before);
+      if (position === 'latest' && connected) {
+        for (const [id, entry] of old) if (!entries.has(id)) entries.set(id, entry);
+        before = previous!.before;
+      }
       setIndex({
         ...current,
         observation: position === 'older' ? previous!.observation : current.observation,
         revision: position === 'older' ? previous!.revision : version,
         entries,
-        before: page.before,
+        before,
       });
       setRequest({ kind: 'idle' });
     } catch (error) {

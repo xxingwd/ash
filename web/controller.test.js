@@ -72,7 +72,7 @@ await page.addInitScript(
 await mockRpc(page, async (call, socket) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 12, instance_id: 'fixture-instance' };
+      return { protocol_version: 15, instance_id: 'fixture-instance' };
     case 'subscription/subscribe': {
       const scope = call.params.scope,
         subscription_id = String(++registration);
@@ -163,7 +163,7 @@ async function checkLateConfirmationFeedback() {
       await mockRpc(recovery, async (call, socket) => {
         switch (call.method) {
           case 'initialize':
-            return { protocol_version: 12, instance_id: 'confirmation-fixture' };
+            return { protocol_version: 15, instance_id: 'confirmation-fixture' };
           case 'model/list':
             return { current: 'fixture/a', choices: [] };
           case 'subscription/subscribe': {

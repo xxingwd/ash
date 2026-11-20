@@ -124,7 +124,7 @@ await page.addInitScript(
   { project, session },
 );
 const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 12, instance_id: 'fixture-instance' };
+  if (call.method === 'initialize') return { protocol_version: 15, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
@@ -243,7 +243,7 @@ try {
     Math.abs((await page.locator('#conversation').evaluate((host) => host.scrollTop)) - readingTop) <= 1,
     'Switching sessions preserves the paused reading position',
   );
-  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.getByRole('link', { name: '看板', exact: true }).click();
   await page.locator('.agent-card[data-session="scroll-session"] .agent-card-title:visible').first().click();
   await frames();
   const previewTop = await page.locator('#conversation-preview').evaluate((host) => {

@@ -1,29 +1,33 @@
 import { useWorkspace } from '../workspace-context';
 import { Button } from '@kobalte/core/button';
-import { createSignal, createEffect, createMemo, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, onCleanup, onMount, Show, untrack } from 'solid-js';
 import type { Terminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
+import { createTerminalConnection } from '../terminal-connection';
 import { inspect } from '../inspector';
 import { Spinner } from './icon';
 import '@xterm/xterm/css/xterm.css';
 
+type PanelStatus = 'idle' | 'connecting' | 'connected' | 'error';
+
 export function TerminalPanel(props: {
   projectId: string;
   terminalId: string;
-  autoStart?: boolean;
-  focusRequest?: number;
-  onExit: () => void;
+  visible: boolean;
+  focusRequest: number;
+  onDetached: () => void;
 }) {
   const workspace = useWorkspace();
   let host!: HTMLDivElement;
-  let terminal: Terminal | undefined, fit: FitAddon | undefined, socket: WebSocket | undefined;
-  let disposed = false,
+  let terminal: Terminal | undefined,
+    fit: FitAddon | undefined,
     observer: ResizeObserver | undefined,
     themeObserver: MutationObserver | undefined,
-    frame = 0;
-  const [status, setStatus] = createSignal<'idle' | 'connecting' | 'connected' | 'error'>('idle');
-  const [error, setError] = createSignal('');
-  const focusRequest = createMemo(() => props.focusRequest);
+    frame = 0,
+    disposed = false,
+    focusPending = false;
+  let focused: Element | null = null;
+  let initialization: Promise<void> | undefined;
   const fitTerminal = () => {
     const element = terminal?.element;
     const screen = element?.querySelector<HTMLElement>('.xterm-screen');
@@ -37,26 +41,89 @@ export function TerminalPanel(props: {
     if (cellWidth <= 0) return;
     // xterm 6 overlays its scrollbar; FitAddon still reserves a scrollbar gutter.
     const cols = Math.min(500, Math.max(2, Math.floor((host.clientWidth - inset * 2) / cellWidth)));
-    const rows = Math.min(200, proposed.rows);
+    const rows = Math.min(200, Math.max(1, proposed.rows));
     if (terminal.cols !== cols || terminal.rows !== rows) terminal.resize(cols, rows);
     const bounds = screen.getBoundingClientRect();
     const horizontal = Math.max(inset, (host.clientWidth - bounds.width) / 2);
     const vertical = Math.max(inset, (host.clientHeight - bounds.height) / 2);
     element.style.padding = `${vertical}px ${horizontal}px`;
   };
+  async function initialize() {
+    const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
+      import('@xterm/xterm'),
+      import('@xterm/addon-fit'),
+      import('@xterm/addon-web-links'),
+    ]);
+    await document.fonts.load(`13px ${getComputedStyle(host).getPropertyValue('--font-code')}`);
+    if (disposed) return;
+    terminal = new Terminal({
+      fontSize: 13,
+      fontFamily: getComputedStyle(host).getPropertyValue('--font-code'),
+      scrollback: 5000,
+      cursorBlink: true,
+      allowProposedApi: false,
+    });
+    fit = new FitAddon();
+    terminal.loadAddon(fit);
+    terminal.loadAddon(
+      new WebLinksAddon((event, url) => {
+        event.preventDefault();
+        inspect(workspace(), { kind: 'url', url });
+      }),
+    );
+    terminal.open(host);
+    void enableWebgl();
+    theme();
+    terminal.onData((value) => connection.write(new TextEncoder().encode(value)));
+    terminal.onBinary((value) => connection.write(Uint8Array.from(value, (char) => char.charCodeAt(0))));
+    observer = new ResizeObserver(resize);
+    observer.observe(host);
+    const screen = terminal.element?.querySelector('.xterm-screen');
+    if (screen) observer.observe(screen);
+    themeObserver = new MutationObserver(theme);
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+  }
+  const connection = createTerminalConnection({
+    identity: { project_id: props.projectId, terminal_id: props.terminalId },
+    initialize: () =>
+      (initialization ??= initialize().catch((cause) => {
+        initialization = undefined;
+        throw cause;
+      })),
+    size: () => {
+      fitTerminal();
+      return terminal ? { cols: terminal.cols, rows: terminal.rows } : undefined;
+    },
+    output: (bytes, consumed) => {
+      if (terminal) terminal.write(bytes, consumed);
+      else consumed();
+    },
+    connecting: () => {
+      focused = document.activeElement;
+    },
+    ready: () => {
+      if (focusPending && document.activeElement === focused) terminal?.focus();
+      focusPending = false;
+    },
+    detached: () => props.onDetached(),
+  });
+  const status = (): PanelStatus => {
+    const state = connection.state();
+    return state.kind === 'disconnected' ? 'idle' : state.kind;
+  };
+  const error = () => {
+    const state = connection.state();
+    return state.kind === 'error' ? state.message : '';
+  };
   const resize = () => {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       if (disposed || !host.clientWidth || !host.clientHeight) return;
       fitTerminal();
-      if (terminal && socket?.readyState === WebSocket.OPEN)
-        socket.send(
-          JSON.stringify({
-            type: 'resize',
-            cols: Math.min(500, terminal.cols),
-            rows: Math.min(200, terminal.rows),
-          }),
-        );
+      connection.resize();
     });
   };
   const enableWebgl = async () => {
@@ -98,111 +165,14 @@ export function TerminalPanel(props: {
     terminal.options.fontFamily = family;
     resize();
   };
-  async function start() {
-    if (status() === 'connecting' || status() === 'connected') return;
-    socket?.close();
-    socket = undefined;
-    setStatus('connecting');
-    setError('');
-    try {
-      if (!terminal) {
-        const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
-          import('@xterm/xterm'),
-          import('@xterm/addon-fit'),
-          import('@xterm/addon-web-links'),
-        ]);
-        await document.fonts.load(`13px ${getComputedStyle(host).getPropertyValue('--font-code')}`);
-        if (disposed) return;
-        terminal = new Terminal({
-          fontSize: 13,
-          fontFamily: getComputedStyle(host).getPropertyValue('--font-code'),
-          scrollback: 5000,
-          cursorBlink: true,
-          allowProposedApi: false,
-        });
-        fit = new FitAddon();
-        terminal.loadAddon(fit);
-        terminal.loadAddon(
-          new WebLinksAddon((event, url) => {
-            event.preventDefault();
-            inspect(workspace(), { kind: 'url', url });
-          }),
-        );
-        terminal.open(host);
-        void enableWebgl();
-        theme();
-        terminal.onData((value) => {
-          const bytes = new TextEncoder().encode(value);
-          if (socket?.readyState === WebSocket.OPEN)
-            for (let offset = 0; offset < bytes.length; offset += 16384)
-              socket.send(bytes.subarray(offset, offset + 16384));
-        });
-        terminal.onBinary((value) => {
-          if (socket?.readyState === WebSocket.OPEN)
-            socket.send(Uint8Array.from(value, (char) => char.charCodeAt(0)));
-        });
-        observer = new ResizeObserver(resize);
-        observer.observe(host);
-        const screen = terminal.element?.querySelector('.xterm-screen');
-        if (screen) observer.observe(screen);
-        themeObserver = new MutationObserver(theme);
-        themeObserver.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['data-theme'],
-        });
-      } else {
-        terminal.reset();
-      }
-      const url = new URL('/api/workspace/terminal', location.href);
-      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      url.searchParams.set('project_id', props.projectId);
-      url.searchParams.set('terminal_id', props.terminalId);
-      const connection = new WebSocket(url);
-      socket = connection;
-      connection.binaryType = 'arraybuffer';
-      connection.onopen = () => {
-        if (disposed || socket !== connection) {
-          connection.close();
-          return;
-        }
-        setStatus('connected');
-        resize();
-        if (focusRequest()) terminal?.focus();
-      };
-      connection.onmessage = (event) => {
-        if (disposed || socket !== connection) return;
-        if (event.data instanceof ArrayBuffer) terminal?.write(new Uint8Array(event.data));
-        else {
-          try {
-            const message = JSON.parse(event.data);
-            if (message.type === 'exit') props.onExit();
-            else if (message.type === 'error') {
-              setError(message.message);
-              setStatus('error');
-            }
-          } catch {
-            setError('终端返回了无法识别的消息');
-            setStatus('error');
-          }
-        }
-      };
-      connection.onerror = () => {
-        if (disposed || socket !== connection) return;
-        setError('无法连接终端，请检查服务后重试。');
-        setStatus('error');
-      };
-      connection.onclose = () => {
-        if (disposed || socket !== connection || status() === 'error') return;
-        setError('终端连接已断开，请重试。');
-        setStatus('error');
-      };
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-      setStatus('error');
+  createEffect(() => {
+    if (props.visible) untrack(connection.connect);
+    else {
+      focusPending = false;
+      untrack(connection.disconnect);
     }
-  }
+  });
   onMount(() => {
-    if (props.autoStart) void start();
     const media = matchMedia('(prefers-color-scheme: dark)');
     media.addEventListener('change', theme);
     onCleanup(() => media.removeEventListener('change', theme));
@@ -210,17 +180,19 @@ export function TerminalPanel(props: {
     onCleanup(() => window.removeEventListener('ash-font-change', updateFont));
   });
   createEffect(() => {
-    if (focusRequest() && terminal) {
+    const request = props.focusRequest;
+    if (!request || !props.visible) return;
+    if (terminal) {
       resize();
       terminal.focus();
-    }
+    } else focusPending = true;
   });
   onCleanup(() => {
     disposed = true;
+    connection.disconnect();
     cancelAnimationFrame(frame);
     observer?.disconnect();
     themeObserver?.disconnect();
-    socket?.close();
     terminal?.dispose();
   });
   return (
@@ -234,7 +206,13 @@ export function TerminalPanel(props: {
       <Show when={status() === 'idle' || status() === 'error'}>
         <div class="terminal-notice" classList={{ 'terminal-error': status() === 'error' }}>
           <span role={status() === 'error' ? 'alert' : 'status'}>{error() || '终端未启动'}</span>
-          <Button class="terminal-reconnect" onClick={start}>
+          <Button
+            class="terminal-reconnect"
+            onClick={() => {
+              focusPending = true;
+              connection.connect();
+            }}
+          >
             {status() === 'idle' ? '启动终端' : '重新连接'}
           </Button>
         </div>

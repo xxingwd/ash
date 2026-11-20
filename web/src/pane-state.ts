@@ -1,36 +1,33 @@
+import { createStore } from 'solid-js/store';
 import { boardStatus, type BoardFilters } from './board';
 export { boardStatus, boardStatuses, type BoardStatus, type BoardFilters } from './board';
 import { writePreference } from './preferences';
-import type { ThoughtReading } from './thought';
 import type { PaneId } from './pane-target';
-import type { ProcessCursor } from './protocol';
 
 export const historyPageSize = 40;
 export const historyBatchSize = 5;
 
-export type ProcessReading = { top: number; following: boolean; anchor?: ProcessCursor; offset?: number };
-export type MessageReading = {
-  disclosure?: { running: boolean; open: boolean };
-  process?: ProcessReading;
-  /** Set only by reader activity, never by saving or disposing the process host. */
-  processInteracted?: boolean;
-  scrolls: Map<string, { top: number; left: number }>;
-};
+type ProcessReading = { top: number; following: boolean; anchor?: { itemId: string; offset: number } };
+type DisclosureKey = `${string}:${'running' | 'finished'}`;
+
+export function disclosureKey(id: string, running: boolean): DisclosureKey {
+  return `${id}:${running ? 'running' : 'finished'}`;
+}
+
+export type PaneJump = { turnId: string; itemId?: string };
 
 /** Reading state belongs to a pane instance and its target, not the shared session. */
 export type PaneReading = {
   targetKey: string;
   following: boolean;
   scrollTop: number;
-  anchor?: { messageId: string; offset: number };
-  historyStart?: string;
-  /** Consumed by the viewport controller after mounting the target in a measurable viewport. */
-  jumpTo?: string;
+  anchor?: PaneJump & { offset: number };
   /** Composer consumes this and focuses its own input. */
   focus?: 'caret' | 'end';
   expanded: Set<string>;
-  thoughts: Map<string, ThoughtReading>;
-  messages: Map<string, MessageReading>;
+  disclosures: Partial<Record<DisclosureKey, boolean>>;
+  setDisclosure: (key: DisclosureKey, open: boolean) => void;
+  processes: Map<string, ProcessReading>;
 };
 
 const readings = new Map<string, PaneReading>();
@@ -43,21 +40,19 @@ export function readingFor(paneId: PaneId, targetKey: string): PaneReading {
   const id = key(paneId, targetKey);
   let reading = readings.get(id);
   if (!reading) {
+    const [disclosures, setDisclosure] = createStore<PaneReading['disclosures']>({});
     reading = {
       targetKey,
       following: true,
       scrollTop: 0,
       expanded: new Set(),
-      thoughts: new Map(),
-      messages: new Map(),
+      disclosures,
+      setDisclosure,
+      processes: new Map(),
     };
     readings.set(id, reading);
   }
   return reading;
-}
-
-export function stopFollowing(reading: PaneReading) {
-  reading.following = false;
 }
 
 export function forgetReadings(targetKey: string) {
@@ -72,8 +67,8 @@ export function paneDomId(paneId: PaneId, name: string) {
   return paneId === 'primary' ? name : `${name}-${paneId}`;
 }
 
-export function messageDomId(paneId: PaneId, messageId: string) {
-  return paneId === 'primary' ? `message-${messageId}` : `message-${paneId}-${messageId}`;
+export function itemDomId(paneId: PaneId, itemId: string) {
+  return paneId === 'primary' ? `item-${itemId}` : `item-${paneId}-${itemId}`;
 }
 
 let currentFilters: BoardFilters | undefined;

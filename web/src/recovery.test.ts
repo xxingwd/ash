@@ -10,6 +10,7 @@ import {
   recoveryEvents,
   RecoveryError,
   writeRecovery,
+  type BranchRequest,
   type DraftInput,
   type RecoveryKind,
   type RecoveryValues,
@@ -31,9 +32,29 @@ const fixtures: RecoveryValues = {
   branch: {
     action: 'edit',
     target: 'message',
-    params: { session_id: 's', branch_id: 'new-branch', user_message_id: 'message', expected_revision: '42' },
+    params: { session_id: 's', branch_id: 'new-branch', item_id: 'message', expected_revision: '42' },
   },
 };
+const branchBase = { session_id: 's', branch_id: 'original-branch', expected_revision: '42' };
+const branchRequests: BranchRequest[] = [
+  {
+    action: 'fork',
+    target: 'turn',
+    params: { ...branchBase, after_cursor: { kind: 'end_of_turn', turn_id: 'turn' } },
+  },
+  {
+    action: 'fork',
+    target: 'turn',
+    params: { ...branchBase, after_cursor: { kind: 'through_item', turn_id: 'turn', item_id: 'step' } },
+  },
+  fixtures.branch,
+  {
+    action: 'regenerate',
+    target: 'turn',
+    params: { ...branchBase, turn_id: 'turn', input_item_id: 'original-input' },
+  },
+  { action: 'select', target: branchBase.branch_id, params: branchBase },
+];
 const kinds = Object.keys(fixtures) as RecoveryKind[];
 let legacy: Map<string, string>;
 let peers: IDBPDatabase[];
@@ -134,6 +155,33 @@ describe('recovery records', () => {
       revision: record.revision,
       value: record.value,
     });
+  });
+
+  it.each(branchRequests)('migrates a legacy $action request with its exact parameters', async (request) => {
+    const key = 'ash.branch.s';
+    legacy.set(key, JSON.stringify(request));
+    const recovered = await readRecovery('branch', 's');
+    expect(recovered.value).toEqual(request);
+    expect(await readRecovery('branch', 's')).toEqual(recovered);
+    expect(legacy.has(key)).toBe(false);
+  });
+
+  it.each([
+    { ...fixtures.branch, target: 'displayed-item' },
+    {
+      action: 'fork',
+      target: 'turn',
+      params: { ...branchBase, after_cursor: { kind: 'through_item', turn_id: 'turn' } },
+    },
+    { action: 'regenerate', target: 'turn', params: { ...branchBase, turn_id: 'turn' } },
+    { action: 'select', target: 'displayed-branch', params: branchBase },
+  ])('keeps an invalid persisted $action untouched rather than restoring it', async (value) => {
+    const db = await peer();
+    const key = 'ash.branch.s';
+    const record = { revision: 'old-tab', value };
+    await db.put('recovery', record, key);
+    await expect(readRecovery('branch', 's')).rejects.toMatchObject({ kind: 'corrupt' });
+    expect(await db.get('recovery', key)).toEqual(record);
   });
 
   it('never reads or deletes obsolete ash.draft keys', async () => {
@@ -308,6 +356,17 @@ describe('atomic recovery changes', () => {
     await writeRecovery(first, null);
     await expect(writeRecovery(beforeDeletion, draft('复活'))).rejects.toMatchObject({ kind: 'conflict' });
     expect(await readRecovery('input', 's')).toEqual(first);
+  });
+
+  it('does not let a stale branch retry or cleanup replace another tab’s request', async () => {
+    const current = await readRecovery('branch', 's');
+    await writeRecovery(current, fixtures.branch);
+    const stale = await readRecovery('branch', 's');
+    const replacement: BranchRequest = { action: 'select', target: branchBase.branch_id, params: branchBase };
+    await writeRecovery(current, replacement);
+    await expect(writeRecovery(stale, fixtures.branch)).rejects.toMatchObject({ kind: 'conflict' });
+    await expect(writeRecovery(stale, null)).rejects.toMatchObject({ kind: 'conflict' });
+    expect(await readRecovery('branch', 's')).toEqual(current);
   });
 
   it('allows only one of two simultaneous CAS writes to succeed', async () => {

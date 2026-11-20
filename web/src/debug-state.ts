@@ -1,15 +1,29 @@
 import { createSignal } from 'solid-js';
-import type { DebugMessage } from './protocol';
-
-export type DebugIndex = {
+import type { DebugTurn, TurnView } from './protocol';
+type DebugIndex = {
   sessionId: string;
   branchId: string | null;
   observation: string;
   instance: string;
   revision: string;
-  entries: ReadonlyMap<string, DebugMessage>;
+  entries: ReadonlyMap<string, DebugTurn>;
   before: string | null;
 };
+export function debugTurnMetadata(live: TurnView | undefined, entry: DebugTurn) {
+  const fixed = entry.turn;
+  const state = live?.state;
+  // Turn lifecycle only moves forward. Running observations also include transient usage.
+  const stateFromLive =
+    state &&
+    ((fixed.state.kind === 'pending' && state.kind !== 'pending') ||
+      (fixed.state.kind === 'running' && (state.kind === 'running' || state.kind === 'finished')));
+  return {
+    turn: stateFromLive ? { ...fixed, state } : fixed,
+    stats: entry.stats,
+    visible_end: entry.visible_end,
+    item_count: entry.item_count,
+  };
+}
 
 /** Only passive reading state survives unmounting the session's workspace. */
 export function createDebugState() {

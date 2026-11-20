@@ -40,6 +40,8 @@ id!(SessionId);
 id!(BranchId);
 id!(MessageId);
 id!(PartId);
+id!(TurnId);
+id!(ItemId);
 id!(ProjectId);
 id!(TerminalId);
 

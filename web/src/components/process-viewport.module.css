@@ -1,0 +1,14 @@
+.virtualList {
+  position: relative;
+  /* Absolute rows need the full virtual height to contribute to scrollHeight. */
+  flex: none;
+  min-width: 0;
+}
+.virtualItem {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  /* A slot can be measured before its Item component is mounted. */
+  min-height: var(--transcript-row-height);
+}

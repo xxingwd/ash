@@ -1,7 +1,6 @@
 import { createSignal } from 'solid-js';
-import { agentStatus, agentStatuses } from './agent-status';
+import { agentStatus, agentStatuses, type SessionActivity } from './agent-status';
 import { Projection } from './state';
-import { toolDetails } from './tool-details';
 import { sessionOrder } from './session-order';
 import { hasNewResult } from './session-completion';
 import { projectViews, findSessionView, type SessionView } from './session-view';
@@ -16,10 +15,13 @@ export type BoardPreview =
   | { kind: 'session'; id: string }
   | { kind: 'missing'; id: string };
 
-export type Surface = { kind: 'session' } | { kind: 'board'; preview: BoardPreview } | { kind: 'bots' };
+type Surface =
+  | { kind: 'session' }
+  | { kind: 'board'; preview: BoardPreview }
+  | { kind: 'bots'; rootId?: string };
 
 /** Sidebar archive, delete, and copy. Not a flag on whichever session happens to be open. */
-export type NavigationBusy =
+type NavigationBusy =
   | null
   | { kind: 'copy'; sourceId: string; ticket: object }
   | { kind: 'archive'; sessionId: string; ticket: object }
@@ -32,10 +34,18 @@ function channel() {
 export const header = channel(),
   projects = channel(),
   conversation = channel(),
+  itemContent = channel(),
   queue = channel(),
   agents = channel(),
   messages = channel();
-export const facts = new Projection(toolDetails);
+export const facts = new Projection();
+// Bot session roots have their own SessionIds but share the owning Bot's workspace.
+export const externalBotOwners = new Map<string, string>();
+
+export function isExternalBotSession(id: string | null | undefined) {
+  return !!id && externalBotOwners.has(facts.sessions.get(id)?.root_id ?? id);
+}
+
 export const projectRegistry = new Map<string, Project>();
 export const [projectOrderBusy, setProjectOrderBusy] = createSignal(false);
 
@@ -64,11 +74,11 @@ export const ui = {
   models: null as Models | null,
 };
 
-export function openedTarget() {
+function openedTarget() {
   const view = ui.opened;
   return targetFrom(
     view,
-    view ? (projectRegistry.get(view.projectId) ?? null) : null,
+    view ? (projectRegistry.get(view.projectId) ?? view.project) : null,
     view && view.sessionId !== null ? (facts.sessions.get(view.sessionId) ?? null) : null,
   );
 }
@@ -134,7 +144,7 @@ export function observeView(view: Session) {
   if (hasNewResult(previous, view) && !sessionVisible(view.id)) unread.add(view.id);
 }
 
-export function sessionVisible(id: string) {
+function sessionVisible(id: string) {
   if (typeof document === 'undefined' || document.hidden || !document.hasFocus()) return false;
   return [...document.querySelectorAll<HTMLElement>('.conversation-pane')].some(
     (node) =>
@@ -195,14 +205,15 @@ export function sessionCounts(sessions: readonly Session[]) {
 export function projectName(project: { directory: string; name?: string | null }) {
   return project.name || project.directory.split(/[\\/]/).filter(Boolean).at(-1) || project.directory;
 }
-export function isRunning(view?: Session) {
-  return !!view?.active_message_id || !!view?.stopping;
+export function isRunning(view?: Pick<SessionActivity, 'active_turn_id' | 'stopping'>) {
+  return !!view?.active_turn_id || !!view?.stopping;
 }
-export function phaseLabel(view?: Session | null) {
+export function phaseLabel(view?: SessionActivity | null) {
+  const state = view?.active_turn_id ? facts.turns.get(view.active_turn_id)?.state : undefined;
   return view?.stopping
     ? '正在停止'
-    : view?.active_message_id &&
-        (facts.messages.get(view.active_message_id)?.kind === 'compaction' ||
+    : view?.active_turn_id &&
+        ((state?.kind === 'running' && state.execution === 'compaction') ||
           (view.current_step?.body.kind === 'summary' && view.current_step.body.phase === 'running'))
       ? '正在压缩'
       : agentStatuses[agentStatus(view)];
@@ -222,8 +233,6 @@ export function outcomeLabel(view?: Session | null) {
       return view.last_result.reason === 'max_tokens' ? '上轮达到上限' : '上轮成功';
     case 'yielded':
       return '上轮已让出';
-    case 'preserved':
-      return '已保留历史前缀';
     case undefined:
       return null;
   }

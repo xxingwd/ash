@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ash_core::{Item, ProtocolError, StopReason};
-use serde_json::{json, Value};
+use ash_core::{ModelItem, ProtocolError, StopReason};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 use crate::{
@@ -12,7 +12,7 @@ use ash_core::{ModelEvent, ModelRequestRef};
 
 pub(crate) const CONTINUATION_PROTOCOL: &str = "responses";
 
-pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
+pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Map<String, Value> {
     let mut input = Vec::new();
     if let Some(summary) = req.context.summary() {
         input.push(json!({"role": "assistant", "content": summary}));
@@ -37,30 +37,30 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
             })
         })
         .collect();
-    let mut body = json!({
-        "model": req.model.as_str(),
-        "input": input,
-        "stream": true,
-    });
+    let mut body = Map::from_iter([
+        ("model".into(), req.model.as_str().into()),
+        ("input".into(), Value::Array(input)),
+        ("stream".into(), true.into()),
+    ]);
     if let Some(system) = &req.system {
-        body["instructions"] = json!(system);
+        body.insert("instructions".into(), json!(system));
     }
     if let Some(session_id) = req.session_id {
-        body["prompt_cache_key"] = json!(session_id.to_string());
+        body.insert("prompt_cache_key".into(), session_id.to_string().into());
     }
     if !tools.is_empty() {
-        body["tools"] = json!(tools);
+        body.insert("tools".into(), Value::Array(tools));
     }
     if let Some(max_tokens) = req.max_tokens {
-        body["max_output_tokens"] = json!(max_tokens);
+        body.insert("max_output_tokens".into(), max_tokens.into());
     }
     body
 }
 
-fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
+fn push_items(input: &mut Vec<Value>, items: &[Arc<ModelItem>], model: &str) {
     let mut text = String::new();
     for item in items {
-        if let Item::Text(value) = item.as_ref() {
+        if let ModelItem::Text(value) = item.as_ref() {
             text.push_str(value);
             continue;
         }
@@ -68,18 +68,18 @@ fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
             input.push(json!({"role": "assistant", "content": std::mem::take(&mut text)}));
         }
         match item.as_ref() {
-            Item::Input(value) => {
+            ModelItem::Input(value) => {
                 input.push(json!({"role":"user", "content": responses_content(&value.content)}));
             }
-            Item::Context(update) => {
+            ModelItem::Context(update) => {
                 input.push(json!({"role":"user", "content":responses_content(&update.model_input().content)}));
             }
-            Item::Continuation(data)
+            ModelItem::Continuation(data)
                 if data.protocol == CONTINUATION_PROTOCOL && data.model == model =>
             {
                 input.push(data.data.clone())
             }
-            Item::ToolCall(call) => {
+            ModelItem::ToolCall(call) => {
                 input.push(json!({
                     "type": "function_call", "call_id": call.id.as_str(),
                     "name": call.name, "arguments": call.arguments.to_string(),
@@ -92,11 +92,11 @@ fn push_items(input: &mut Vec<Value>, items: &[Arc<Item>], model: &str) {
                     input.push(json!({"role": "user", "content": responses_content(&attachments)}));
                 }
             }
-            Item::Text(_)
-            | Item::Thought { .. }
-            | Item::Continuation(_)
-            | Item::ResponseEnd
-            | Item::ContinuationReset => {}
+            ModelItem::Text(_)
+            | ModelItem::Thought { .. }
+            | ModelItem::Continuation(_)
+            | ModelItem::ResponseEnd
+            | ModelItem::ContinuationReset => {}
         }
     }
     if !text.is_empty() {
@@ -440,19 +440,13 @@ impl ResponsesDecoder {
         }
         let response = &event["response"];
         tracing::debug!(
-            output_kinds = ?response["output"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item["type"].as_str())
-                .collect::<Vec<_>>(),
-            output_tools = ?response["output"]
+            output_items = response["output"].as_array().map_or(0, Vec::len),
+            output_tools = response["output"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|item| item["type"] == "function_call")
-                .filter_map(|item| item["name"].as_str())
-                .collect::<Vec<_>>(),
+                .count(),
             "Responses completion structure"
         );
         self.completed = Some(stop);
@@ -487,7 +481,7 @@ impl ResponsesDecoder {
 mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
-    use ash_core::{Content, Item, ToolCallId};
+    use ash_core::{Content, ModelItem, ToolCallId};
 
     #[test]
     fn streams_refusal_once_and_finishes_normally() {
@@ -826,17 +820,17 @@ mod tests {
     fn preserves_opaque_reasoning_items_and_their_order() {
         let data = json!({"type": "reasoning", "id": "rs_123", "summary": [{"type": "summary_text", "text": "private reasoning"}], "encrypted_content": "opaque"});
         let request = test_support::request(vec![
-            Item::Thought {
+            ModelItem::Thought {
                 text: "private reasoning".into(),
                 elapsed_seconds: 2,
             },
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "responses".into(),
                 model: "test".into(),
                 data: data.clone(),
             }),
-            Item::Text("visible answer".into()),
+            ModelItem::Text("visible answer".into()),
         ]);
         let body = build_request(request.view());
         assert_eq!(body["input"][1], data);

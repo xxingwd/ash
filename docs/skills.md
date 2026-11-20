@@ -50,10 +50,8 @@ Give reusable steps and the checks that establish completion.
 
 磁盘 Skill 的 `name` 必须与所在目录名相同。内置 Skill 没有目录，只校验 frontmatter。
 
-`tools` 声明加载时需要的已注册工具，不创建工具实现，也不把会话限制为这份列表。新 Profile
-使用 `strict_tools: true`：Skill 不能启用 Profile 工具选择之外的能力；未知工具名或被 Profile
-排除的工具会使加载失败。保留的旧 Profile 语义允许 Skill 加入已注册工具。模型选择不在 Skill
-中配置，通过 `--model`、会话或 Bot 设置选择。
+`tools` 声明加载时需要的已选工具，不创建工具实现，也不把会话限制为这份列表。未知工具名或
+被 Profile 排除的工具会使加载失败。模型通过 `--model`、会话或 Bot 设置选择，不在 Skill 中配置。
 
 ## 发现与错误
 

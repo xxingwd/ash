@@ -7,6 +7,7 @@ source_operation key; no fake tool Part is created. Add an acceptance ledger who
 receipts survive target deletion until their owner Session is deleted. This is not
 an execution log and does not restore scheduling permission. Stop Ash before apply.
 """
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def validate_schema22(c):
         raise ValueError('requires schema 22: host_operations already exists')
     if c.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='agent_creations'").fetchone():
         raise ValueError('requires schema 22: unexpected agent_creations trigger')
-    with sqlite3.connect(':memory:') as expected:
+    with contextlib.closing(sqlite3.connect(':memory:')) as expected:
         expected.execute(creation_schema(OLD_MESSAGES))
         for pragma in ['table_info', 'foreign_key_list', 'index_list']:
             if c.execute(f'PRAGMA {pragma}(agent_creations)').fetchall() != expected.execute(f'PRAGMA {pragma}(agent_creations)').fetchall():

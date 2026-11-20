@@ -3,7 +3,8 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { makeMessage, mockConversation, textPart, waitForApp, zeroUsage } from './test-helpers.js';
+import { waitForApp } from './test-helpers.js';
+import { previewFixture } from './image-preview-fixture.js';
 
 // This suite owns its Vite server and intercepts every resource/RPC boundary: no real
 // backend, configuration writes, external images or already-running service is used.
@@ -43,7 +44,6 @@ const server = await createServer({
 });
 const imageUrl = (name) => `https://image-preview.invalid/${name}.svg`;
 const markdownImage = (name) => `![${name}](${imageUrl(name)})`;
-const imagePart = (name) => ({ id: name, body: { kind: 'image', url: imageUrl(name), alt: name } });
 const errors = [];
 let browser;
 
@@ -71,7 +71,13 @@ async function currentImage(page, name) {
     const image = document.querySelector(
       '.pswp__item[aria-hidden="false"] img.pswp__img:not(.pswp__img--placeholder)',
     );
-    return image?.src === url && image.complete && image.naturalWidth > 0;
+    return (
+      (image?.src === url ||
+        (url.includes('attachment-') &&
+          image?.src.includes(`content_index=${url.includes('attachment-one') ? 0 : 1}`))) &&
+      image.complete &&
+      image.naturalWidth > 0
+    );
   }, imageUrl(name));
   return image;
 }
@@ -202,7 +208,15 @@ try {
           releaseDelayed = resolve;
         });
         try {
-          await page.route('**/api/**', (route) => route.abort());
+          await page.route('**/api/**', (route) => {
+            const url = new URL(route.request().url());
+            if (url.pathname === '/api/session/attachment')
+              return route.fulfill({
+                contentType: 'image/svg+xml',
+                body: '<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1000"><rect width="2400" height="1000" fill="#467ba6"/></svg>',
+              });
+            return route.abort();
+          });
           await page.route('https://image-preview.invalid/**', async (route) => {
             if (route.request().url() === imageUrl('delayed')) await delayed;
             if (route.request().url() === imageUrl('broken'))
@@ -212,11 +226,14 @@ try {
               body: '<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1000"><rect width="2400" height="1000" fill="#467ba6"/><circle cx="1200" cy="500" r="300" fill="#f4d06f"/></svg>',
             });
           });
-          const fixture = await mockConversation(
+          const fixture = await previewFixture(
             page,
-            'An unrelated Markdown gallery.\n\n' + markdownImage('outside'),
+            'An unrelated Markdown gallery.\n\n' +
+              markdownImage('outside') +
+              '\n\n' +
+              'Earlier conversation text.\n\n'.repeat(30),
           );
-          await page.goto(server.resolvedUrls.local[0]);
+          await page.goto(`${server.resolvedUrls.local[0]}sessions/preview-session`);
           await waitForApp(page);
           assert.equal(await page.locator('html').getAttribute('data-theme'), colorScheme);
           assert.equal(
@@ -224,17 +241,8 @@ try {
             reducedMotion === 'reduce',
           );
           let source = `Image preview regression.\n\n${markdownImage('first')}\n\n${markdownImage('second')}\n\nStreaming tail.`;
-          const message = makeMessage(
-            'preview-stream',
-            'render-session',
-            [textPart('preview-text', source)],
-            {
-              parent_id: 'output-entry',
-              execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
-            },
-          );
-          fixture.emit(message);
-          const root = page.locator('#message-preview-stream');
+          const message = fixture.addText('preview-stream', source);
+          const root = page.locator('[data-item="preview-stream"]');
           const first = root.locator('img[data-image-preview][alt="first"]');
           const second = root.locator('img[data-image-preview][alt="second"]');
           await imageReady(first);
@@ -252,7 +260,7 @@ try {
           const scrolling = await readingPosition(first);
           await page.mouse.wheel(0, -120);
           await page.waitForFunction((previous) => {
-            const image = document.querySelector('#message-preview-stream img[data-image-preview]');
+            const image = document.querySelector('[data-item="preview-stream"] img[data-image-preview]');
             const scroll = [];
             for (let parent = image.parentElement; parent; parent = parent.parentElement)
               if (parent.scrollHeight > parent.clientHeight) scroll.push(parent.scrollTop);
@@ -267,7 +275,7 @@ try {
           await assertPalette(dialog);
           assert.equal(await dialog.getAttribute('aria-modal'), 'true');
           if (process.env.ASH_WEB_TEST_SCREENSHOTS && reducedMotion === 'no-preference') {
-            const directory = fileURLToPath(new URL('../tmp/ui-review/image-preview/', import.meta.url));
+            const directory = '/tmp/ash-image-preview-review';
             await mkdir(directory, { recursive: true });
             await currentImage(page, 'first');
             await page.screenshot({ path: `${directory}/${width}-${colorScheme}.png` });
@@ -324,8 +332,7 @@ try {
           // A background append must not replace either the thumbnail or the open gallery.
           const galleryNode = await dialog.elementHandle();
           source += `\n\n${markdownImage('third')}\n\nAppended while previewing.`;
-          message.parts[0].body.text = source;
-          fixture.emit(message);
+          fixture.update(message, source);
           await root.getByText('Appended while previewing.', { exact: true }).waitFor();
           await assertRetained(first);
           assert.ok(
@@ -347,14 +354,8 @@ try {
             'The original reading anchor does not jump',
           );
 
-          message.execution = {
-            ...message.execution,
-            kind: 'finished',
-            finished_at: new Date().toISOString(),
-            result: { kind: 'stopped', reason: 'end_turn' },
-          };
-          fixture.emit(message);
-          await root.locator('.message-actions').waitFor({ state: 'attached' });
+          fixture.finish(message);
+          await page.locator('[data-turn="preview-turn"] .message-actions').waitFor({ state: 'attached' });
           await assertRetained(first);
           await openPreview(page, second, 'Enter');
           await currentImage(page, 'second');
@@ -366,21 +367,8 @@ try {
           await currentImage(page, 'first');
           await closePreview(page, first, 'background');
 
-          // The same public Part DTO used for already-sent attachments drives InputPart.
-          const input = makeMessage(
-            'preview-input',
-            'render-session',
-            [imagePart('attachment-one'), imagePart('attachment-two')],
-            {
-              role: 'user',
-              execution: null,
-              parent_id: message.id,
-              queue_order: '2',
-              queue: { kind: 'claimed', by: 'preview-next' },
-            },
-          );
-          fixture.emit(input);
-          const attachments = page.locator('#message-preview-input img[data-image-preview]');
+          // Native user Message Item content drives InputPart attachments.
+          const attachments = page.locator('[data-item="preview-input"] img[data-image-preview]');
           const attachment = attachments.first();
           await imageReady(attachment);
           assert.equal(await attachments.count(), 2);
@@ -398,15 +386,7 @@ try {
           );
           await closePreview(page, attachment);
 
-          fixture.emit(
-            makeMessage(
-              'preview-broken',
-              'render-session',
-              [textPart('broken-text', markdownImage('broken'))],
-              { parent_id: input.id },
-            ),
-          );
-          const broken = page.locator('#message-preview-broken img[data-image-preview]');
+          const broken = page.locator('[data-item="preview-broken"] img[data-image-preview]');
           await imageReady(broken, true);
           await openPreview(page, broken);
           await page.locator('.pswp__item[aria-hidden="false"] .pswp__error-msg').waitFor();
@@ -421,18 +401,12 @@ try {
           await closePreview(page, first);
 
           // Open before the thumbnail has dimensions; the real decode must size the slide.
-          fixture.emit(
-            makeMessage(
-              'preview-delayed',
-              'render-session',
-              [textPart('delayed-text', `${markdownImage('ready')}\n\n${markdownImage('delayed')}`)],
-              { parent_id: 'preview-broken' },
-            ),
+          const pending = page.locator(
+            '[data-item="preview-delayed"] img[data-image-preview][alt="delayed"]',
           );
-          const pending = page.locator('#message-preview-delayed img[data-image-preview][alt="delayed"]');
           await pending.waitFor({ state: 'attached' });
           assert.equal(await pending.evaluate((node) => node.naturalWidth), 0);
-          const ready = page.locator('#message-preview-delayed img[data-image-preview][alt="ready"]');
+          const ready = page.locator('[data-item="preview-delayed"] img[data-image-preview][alt="ready"]');
           await imageReady(ready);
           await openPreview(page, ready);
           await page.keyboard.press('ArrowRight');

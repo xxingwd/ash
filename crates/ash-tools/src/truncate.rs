@@ -10,7 +10,6 @@ pub enum LimitKind {
 #[derive(Debug)]
 pub struct Truncation {
     pub(crate) content: String,
-    pub(crate) truncated: bool,
     pub(crate) limited_by: Option<LimitKind>,
     pub(crate) partial_line: bool,
 }
@@ -43,7 +42,6 @@ pub fn tail(content: &str) -> Truncation {
 
     Truncation {
         content: selected.join("\n"),
-        truncated: true,
         limited_by: Some(limited_by),
         partial_line,
     }
@@ -68,7 +66,6 @@ pub fn format_size(bytes: usize) -> String {
 fn complete(content: &str) -> Truncation {
     Truncation {
         content: content.to_string(),
-        truncated: false,
         limited_by: None,
         partial_line: false,
     }
@@ -102,9 +99,30 @@ mod tests {
         let content = "界".repeat(DEFAULT_MAX_BYTES);
         let result = tail(&content);
 
-        assert!(result.truncated);
+        assert_eq!(result.limited_by, Some(LimitKind::Bytes));
         assert!(result.partial_line);
         assert!(result.content.is_char_boundary(0));
         assert!(result.content.len() <= DEFAULT_MAX_BYTES);
+    }
+
+    #[test]
+    fn tail_reports_no_limit_for_complete_content() {
+        let result = tail("one\ntwo\n");
+
+        assert_eq!(result.content, "one\ntwo\n");
+        assert_eq!(result.limited_by, None);
+        assert!(!result.partial_line);
+    }
+
+    #[test]
+    fn tail_reports_the_line_limit_for_excess_lines() {
+        let content = (0..=DEFAULT_MAX_LINES)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = tail(&content);
+
+        assert_eq!(result.limited_by, Some(LimitKind::Lines));
+        assert!(!result.partial_line);
     }
 }

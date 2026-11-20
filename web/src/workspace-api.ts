@@ -14,10 +14,10 @@ export type GitCommit = {
   refs: string[];
 };
 export type GitLog = { root: string; commits: GitCommit[]; has_more: boolean };
-export type GitCommitDetail = { commit: GitCommit; diff: string };
-export type FilePreview = { path: string; text: string | null; image: string | null; binary: boolean };
+type GitCommitDetail = { commit: GitCommit; diff: string };
+export type FilePreview = { text: string | null; image: string | null };
 export type DiffPreview = { path: string; diff: string };
-export function resourceUrl(name: string, directory: string, path = '') {
+function resourceUrl(name: string, directory: string, path = '') {
   return `/api/workspace/${name}?${new URLSearchParams({ directory, path })}`;
 }
 export function readTree(directory: string, path: string, signal: AbortSignal) {
@@ -31,7 +31,7 @@ export function readGitLog(directory: string, limit: number, signal: AbortSignal
     signal,
   });
 }
-export function readGitCommit(directory: string, hash: string, signal: AbortSignal) {
+function readGitCommit(directory: string, hash: string, signal: AbortSignal) {
   return api<GitCommitDetail>(`/api/workspace/git/commit?${new URLSearchParams({ directory, hash })}`, {
     signal,
   });
@@ -100,7 +100,7 @@ export async function readFile(
     // per-read revision ensures an explicit refresh reloads a mutable file's image.
     await response.body?.cancel();
     controller.abort();
-    return { path: target.path, text: null, image: `${url}#preview-${++imageRevision}`, binary: false };
+    return { text: null, image: `${url}#preview-${++imageRevision}` };
   }
   const bytes = await previewBytes(response, controller);
   if (!response.ok) {
@@ -121,7 +121,7 @@ export async function readFile(
       // Non-UTF-8 bytes are downloadable, but not a source-code preview.
     }
   }
-  return { path: target.path, text, image: null, binary: text === null };
+  return { text, image: null };
 }
 export function readDiff(
   target: Extract<PreviewTarget, { kind: 'git' | 'edit' | 'commit' }>,

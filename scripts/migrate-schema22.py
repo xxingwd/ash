@@ -9,6 +9,7 @@ channel, delivery, creation identity or preference is rewritten.
 Stop Ash before --apply; preview first. Only the main schema 21 is accepted.
 """
 
+import contextlib
 import json
 import sqlite3
 from pathlib import Path
@@ -21,7 +22,7 @@ BOTS_SCHEMA21 = (ROOT / 'scripts/fixtures/bots-schema21.sql').read_text()
 
 def validate_schema21(connection):
     # Check the whole Bot table shape, not just the version or presence of bots.
-    with sqlite3.connect(':memory:') as expected:
+    with contextlib.closing(sqlite3.connect(':memory:')) as expected:
         expected.executescript(BOTS_SCHEMA21)
         tables = [name for name, in expected.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")]

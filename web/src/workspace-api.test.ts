@@ -21,7 +21,7 @@ describe('raw workspace files', () => {
   });
   it('decodes raw UTF-8 including empty files without a JSON wrapper', async () => {
     response('原始\n正文');
-    expect(await read()).toEqual({ path: target.path, text: '原始\n正文', image: null, binary: false });
+    expect(await read()).toEqual({ text: '原始\n正文', image: null });
     response('');
     expect((await read()).text).toBe('');
   });
@@ -29,7 +29,7 @@ describe('raw workspace files', () => {
     'marks unsupported binary bytes as downloadable rather than decoding replacements',
     async (bytes) => {
       response(bytes);
-      expect(await read()).toMatchObject({ text: null, image: null, binary: true });
+      expect(await read()).toEqual({ text: null, image: null });
     },
   );
   it('aborts declared oversized previews before reading their body', async () => {

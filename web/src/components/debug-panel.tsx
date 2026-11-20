@@ -3,14 +3,11 @@ import { Collapsible } from '@kobalte/core/collapsible';
 import { ChevronRight, Copy, RefreshCw } from 'lucide-solid';
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from 'solid-js';
 import { actions } from '../actions';
-import type { DebugState } from '../debug-state';
+import { debugTurnMetadata, type DebugState } from '../debug-state';
 import { createDebugReader } from '../debug-reader';
-import { processGaps } from '../process-ranges';
-import { debugMessageState as messageState, debugStatus as status } from '../debug-message';
-import type { DebugMessage, Part, ProcessPosition } from '../protocol';
-import { conversation, facts } from '../store';
+import type { DebugTurn, ItemCursor, ItemPosition } from '../protocol';
+import { conversation, facts, itemContent } from '../store';
 import { subscriptions } from '../subscriptions';
-import { toolDetails } from '../tool-details';
 import { IconButton } from './icon-button';
 import { ResourceHeader } from './resource-header';
 import { ScrollArea } from './scroll-area';
@@ -22,7 +19,6 @@ const scopeOptions = [
   { value: 'branch', label: '当前分支' },
 ];
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
 function JsonView(props: { value: unknown; label: string }) {
   const text = createMemo(() => JSON.stringify(props.value, null, 2));
   return (
@@ -40,9 +36,7 @@ function JsonView(props: { value: unknown; label: string }) {
     </div>
   );
 }
-
 export function DebugPanel(props: { sessionId: string | null; active: boolean; state: DebugState }) {
-  const state = props.state;
   const reader = createDebugReader(props);
   const busy = () => reader.request().kind === 'loading';
   const error = () => {
@@ -64,7 +58,7 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
           </IconButton>
         }
       >
-        <span class="resource-title">消息调试</span>
+        <span class="resource-title">会话调试</span>
         <span class="debug-count">{entries()?.size ?? 0} 条已加载</span>
       </ResourceHeader>
       <Show when={props.sessionId} fallback={<p class="resource-empty">创建会话后可查看调试消息</p>}>
@@ -73,8 +67,8 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
             variant="filter"
             label="调试分支范围"
             options={scopeOptions}
-            value={state.scope[0]()}
-            onChange={(value) => state.scope[1](value as 'all' | 'branch')}
+            value={props.state.scope[0]()}
+            onChange={(value) => props.state.scope[1](value as 'all' | 'branch')}
           />
         </div>
         <Show when={reader.changed()}>
@@ -94,16 +88,24 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
             </Button>
           </p>
         </Show>
-        <ScrollArea class="debug-messages" position={state.position}>
+        <ScrollArea class="debug-messages" position={props.state.position}>
           <For each={[...(entries()?.keys() ?? [])]}>
-            {(id) => <DebugMessageRow entry={entries()!.get(id)!} active={props.active} state={state} />}
+            {(id) => (
+              <DebugTurnRow
+                entry={entries()!.get(id)!}
+                active={props.active}
+                sessionId={props.sessionId!}
+                branchId={reader.index()?.branchId ?? null}
+                state={props.state}
+              />
+            )}
           </For>
           <Show when={reader.index() && !(entries()?.size ?? 0)}>
-            <p class="resource-empty">暂无消息</p>
+            <p class="resource-empty">暂无记录</p>
           </Show>
           <Show when={busy()}>
             <p class="resource-empty" role="status">
-              正在读取消息…
+              正在读取记录…
             </p>
           </Show>
           <Show when={reader.index()?.before}>
@@ -112,7 +114,7 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
               disabled={busy()}
               onClick={() => void reader.load('older')}
             >
-              加载更早的消息
+              加载更早的记录
             </Button>
           </Show>
         </ScrollArea>
@@ -120,178 +122,155 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
     </section>
   );
 }
-
-function DebugMessageRow(props: { entry: DebugMessage; active: boolean; state: DebugState }) {
-  const id = props.entry.id;
-  const entry = () => props.entry;
-  const live = createMemo(() => {
+function DebugTurnRow(props: {
+  entry: DebugTurn;
+  active: boolean;
+  sessionId: string;
+  branchId: string | null;
+  state: DebugState;
+}) {
+  const id = () => props.entry.turn.id;
+  const open = () => props.state.isExpanded(`turn:${id()}`);
+  const metadata = createMemo(() => {
     conversation.version();
-    return facts.messages.get(id);
+    return debugTurnMetadata(facts.turns.get(id()), props.entry);
   });
-  const [validated, setValidated] = createSignal<{ entry: DebugMessage; observation: string }>();
-  const current = createMemo(() => {
-    const ready = validated();
-    const fresh =
-      props.active &&
-      ready?.entry === props.entry &&
-      ready.observation === subscriptions.identity(props.entry.session_id);
-    return messageState(props.entry, fresh ? live() : undefined);
-  });
+  const turn = () => metadata().turn;
+  const preview = () => {
+    const input = props.entry.input;
+    return input?.durability === 'confirmed' && input.body.kind === 'message'
+      ? input.body.content.map((part) => (part.kind === 'text' ? part.text : '[图片]')).join(' ')
+      : '';
+  };
   return (
     <Collapsible
       class="debug-message"
-      open={props.state.isExpanded(`message:${id}`)}
-      onOpenChange={(open) => props.state.expand(`message:${id}`, open)}
-      data-message-id={id}
+      open={open()}
+      onOpenChange={(value) => props.state.expand(`turn:${id()}`, value)}
+      data-turn-id={id()}
     >
       <Collapsible.Trigger class="debug-message-heading">
         <ChevronRight class="debug-chevron" />
         <span class="debug-message-label">
-          <span>
-            {current().role === 'system' ? 'system · compaction' : current().role} · {status(current())}
-          </span>
-          <code title={id}>{id.slice(0, 8)}</code>
-          <span class="debug-preview">{entry().preview || '（无文本预览）'}</span>
-          <span class="debug-meta" title={entry().branch_id}>
-            分支 {entry().branch_id.slice(0, 8)} · {new Date(entry().created_at).toLocaleString()}
+          <span>Turn · {turn().state.kind}</span>
+          <code title={id()}>{id().slice(0, 8)}</code>
+          <span class="debug-preview">{preview() || '（无文本预览）'}</span>
+          <span class="debug-meta" title={turn().branch_id}>
+            分支 {turn().branch_id.slice(0, 8)} · {turn().created_at}
           </span>
         </span>
       </Collapsible.Trigger>
       <Collapsible.Content class="debug-message-body debug-disclosure">
-        <JsonView value={{ ...entry(), state: current() }} label="消息元数据" />
-        <DebugMessageDetails
-          entry={props.entry}
-          onReady={(entry, observation) => setValidated({ entry, observation })}
-          active={props.active}
-          state={props.state}
-        />
+        <Show when={open() && props.active}>
+          <JsonView value={metadata()} label="Turn 元数据" />
+          <DebugItems
+            sessionId={props.sessionId}
+            branchId={props.branchId}
+            turnId={id()}
+            state={props.state}
+          />
+        </Show>
       </Collapsible.Content>
     </Collapsible>
   );
 }
-
-function DebugMessageDetails(props: {
-  entry: DebugMessage;
-  onReady: (entry: DebugMessage, observation: string) => void;
-  active: boolean;
+function DebugItems(props: {
+  sessionId: string;
+  branchId: string | null;
+  turnId: string;
   state: DebugState;
 }) {
-  const sessionId = props.entry.session_id,
-    messageId = props.entry.id;
   const demand = facts.reader();
-  type Target = 'detail' | ProcessPosition;
-  type Request = { kind: 'idle' } | { kind: 'loading' } | { kind: 'failed'; target: Target; error: string };
-  const [request, setRequest] = createSignal<Request>({ kind: 'idle' });
-  const busy = () => request().kind === 'loading';
-  const error = () => {
-    const failed = request();
-    return failed.kind === 'failed' ? failed.error : undefined;
-  };
+  const [ids, setIds] = createSignal<string[]>([]);
+  const [before, setBefore] = createSignal<ItemCursor | null>(null);
+  const [after, setAfter] = createSignal<ItemCursor | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal('');
+  let disposed = false;
   let generation = 0;
-  const message = createMemo(() => {
-    conversation.version();
-    return facts.messages.get(messageId);
+  let retry: ItemPosition = { kind: 'latest' };
+  createEffect(() => demand.use(props.sessionId, [props.turnId, ...ids()]));
+  onCleanup(() => {
+    disposed = true;
+    generation++;
+    demand.release();
   });
-  const parts = createMemo(() => new Map(message()?.parts.map((part) => [part.id, part])));
-  const pages = createMemo(() => {
-    conversation.version();
-    return facts.processPages(messageId);
-  });
-  const load = async (target: Target) => {
-    const observation = subscriptions.identity(sessionId);
-    if (!props.active || !observation) return;
-    const entry = props.entry,
-      ticket = ++generation;
-    const valid = () => ticket === generation;
-    setRequest({ kind: 'loading' });
-    let step = target;
+  const load = async (position: ItemPosition) => {
+    if (busy()) return;
+    const ticket = generation;
+    retry = position;
+    setBusy(true);
+    setError('');
     try {
-      if (step === 'detail') {
-        await subscriptions.detail(sessionId, sessionId, messageId);
-        if (!valid()) return;
-        props.onReady(entry, observation);
-        step = { kind: 'latest' };
-      }
-      await subscriptions.process(sessionId, sessionId, messageId, step);
-      if (valid()) setRequest({ kind: 'idle' });
-    } catch (error) {
-      if (valid()) setRequest({ kind: 'failed', target: step, error: errorText(error) });
+      const response = await subscriptions.debugItems(
+        props.sessionId,
+        props.branchId,
+        props.turnId,
+        position,
+      );
+      if (disposed || ticket !== generation) return;
+      const page = response.page;
+      const confirmed = page.items.filter((item) => item.durability === 'confirmed').map((item) => item.id);
+      setIds((old) => [
+        ...new Set(position.kind === 'before' ? [...confirmed, ...old] : [...old, ...confirmed]),
+      ]);
+      if (position.kind === 'latest' || position.kind === 'before') setBefore(page.range.before);
+      if (position.kind === 'latest' || position.kind === 'after') setAfter(page.range.after);
+    } catch (failure) {
+      if (!disposed && ticket === generation) setError(errorText(failure));
+    } finally {
+      if (!disposed && ticket === generation) setBusy(false);
     }
   };
   createEffect(() => {
-    void props.entry;
-    const identity = subscriptions.identity(sessionId);
-    if (!props.active || !identity) return;
-    demand.process(sessionId, messageId);
-    void untrack(() => load('detail'));
-    onCleanup(() => {
-      generation++;
-      demand.release();
-    });
-  });
-  const gaps = createMemo<ProcessPosition[]>(() => {
-    const before = pages()[0]?.range.before;
-    return [
-      ...(before ? [{ kind: 'before' as const, cursor: before }] : []),
-      ...processGaps(pages()).map(({ cursor }) => ({ kind: 'after' as const, cursor })),
-    ];
+    void props.sessionId;
+    void props.branchId;
+    void props.turnId;
+    generation++;
+    setIds([]);
+    setBefore(null);
+    setAfter(null);
+    setBusy(false);
+    void untrack(() => load({ kind: 'latest' }));
   });
   return (
     <div class="debug-parts">
-      <div class="debug-meta">Parts · 按执行顺序 · {message()?.parts.length ?? 0} 条已加载</div>
+      <div class="debug-meta">Items · 按执行顺序 · {ids().length} 条已加载</div>
       <Show when={error()}>
         <p class="debug-error" role="alert">
           {error()}{' '}
-          <Button
-            class="text-button"
-            onClick={() => {
-              const failed = request();
-              if (failed.kind === 'failed') void load(failed.target);
-            }}
-          >
+          <Button class="text-button" onClick={() => void load(retry)}>
             重试
           </Button>
         </p>
       </Show>
-      <For each={gaps()}>
-        {(position) => (
-          <Button class="text-button debug-load" disabled={busy()} onClick={() => void load(position)}>
-            {position.kind === 'before' ? '加载更早的过程' : '补齐后续过程'}
+      <Show when={before()}>
+        {(cursor) => (
+          <Button
+            class="text-button debug-load"
+            disabled={busy()}
+            onClick={() => void load({ kind: 'before', cursor: cursor() })}
+          >
+            加载更早的过程
           </Button>
         )}
+      </Show>
+      <For each={ids()}>
+        {(id) => (
+          <DebugItem sessionId={props.sessionId} branchId={props.branchId} itemId={id} state={props.state} />
+        )}
       </For>
-      <For each={[...parts().keys()]}>
-        {(id) => {
-          const part = () => parts().get(id)!;
-          return (
-            <Collapsible
-              class="debug-part"
-              open={props.state.isExpanded(`part:${id}`)}
-              onOpenChange={(open) => props.state.expand(`part:${id}`, open)}
-            >
-              <Collapsible.Trigger class="debug-part-heading">
-                <ChevronRight class="debug-chevron" />
-                <span>
-                  #{part().position} {part().body.kind} · {part().durability}
-                </span>
-                <code>{id.slice(0, 8)}</code>
-              </Collapsible.Trigger>
-              <Collapsible.Content class="debug-disclosure">
-                <JsonView value={part()} label="Part JSON" />
-                <Show when={part().body.kind === 'tool'}>
-                  <DebugTool
-                    sessionId={sessionId}
-                    messageId={messageId}
-                    part={part()}
-                    active={props.active}
-                    state={props.state}
-                  />
-                </Show>
-              </Collapsible.Content>
-            </Collapsible>
-          );
-        }}
-      </For>
+      <Show when={after()}>
+        {(cursor) => (
+          <Button
+            class="text-button debug-load"
+            disabled={busy()}
+            onClick={() => void load({ kind: 'after', cursor: cursor() })}
+          >
+            加载后续过程
+          </Button>
+        )}
+      </Show>
       <Show when={busy()}>
         <p class="debug-meta" role="status">
           正在读取过程…
@@ -300,90 +279,86 @@ function DebugMessageDetails(props: {
     </div>
   );
 }
-
-function DebugTool(props: {
-  sessionId: string;
-  messageId: string;
-  part: Part;
-  active: boolean;
-  state: DebugState;
-}) {
+function DebugItem(props: { sessionId: string; branchId: string | null; itemId: string; state: DebugState }) {
+  const open = () => props.state.isExpanded(`item:${props.itemId}`);
+  const item = createMemo(() => {
+    conversation.version();
+    itemContent.version();
+    const value = facts.items.get(props.itemId);
+    return value?.durability === 'confirmed' ? value : undefined;
+  });
   return (
-    <For each={['input', 'result'] as const}>
-      {(kind) => {
-        const key = `${props.part.id}/${kind}`;
-        const open = () => props.state.isExpanded(key);
-        const [lease, setLease] = createSignal<
-          ReturnType<typeof toolDetails.retainInput> | ReturnType<typeof toolDetails.retainResult>
-        >();
-        const detailReadable = createMemo(
-          () =>
-            props.part.body.kind === 'tool' &&
-            (kind === 'input'
-              ? props.part.body.progress.kind !== 'preparing'
-              : props.part.body.progress.kind === 'finished'),
-        );
-        createEffect(() => {
-          toolDetails.version();
-          if (!open() || !props.active || !detailReadable()) return;
-          const identity = {
-            session_id: props.sessionId,
-            message_id: props.messageId,
-            part_id: props.part.id,
-          };
-          const retained = untrack(() =>
-            kind === 'input' ? toolDetails.retainInput(identity) : toolDetails.retainResult(identity),
-          );
-          setLease(retained);
-          onCleanup(retained.release);
-        });
-        const state = () => lease()?.state();
-        const label = kind === 'input' ? '工具参数' : '工具结果';
-        return (
-          <Collapsible
-            class="debug-tool"
-            open={open()}
-            onOpenChange={(value) => {
-              props.state.expand(key, value);
-            }}
-          >
-            <Collapsible.Trigger class="debug-part-heading">
-              <ChevronRight class="debug-chevron" />
-              {label}
-            </Collapsible.Trigger>
-            <Collapsible.Content class="debug-disclosure">
-              <Show
-                when={state()?.kind === 'loaded'}
-                fallback={
-                  <p class="debug-meta">
-                    {!detailReadable()
-                      ? kind === 'input'
-                        ? '等待执行…'
-                        : '等待结果…'
-                      : (() => {
-                          const current = state();
-                          return current?.kind === 'failed' ? current.error : '正在读取…';
-                        })()}{' '}
-                    <Show when={state()?.kind === 'failed'}>
-                      <Button class="text-button" onClick={() => lease()?.retry()}>
-                        重试
-                      </Button>
-                    </Show>
-                  </p>
-                }
-              >
-                <JsonView
-                  value={(() => {
-                    const current = state();
-                    return current?.kind === 'loaded' ? current.content : null;
-                  })()}
-                  label={label}
-                />
-              </Show>
-            </Collapsible.Content>
-          </Collapsible>
-        );
-      }}
-    </For>
+    <Show when={item()}>
+      <Collapsible
+        class="debug-part"
+        open={open()}
+        onOpenChange={(value) => props.state.expand(`item:${props.itemId}`, value)}
+      >
+        <Collapsible.Trigger class="debug-part-heading">
+          <ChevronRight class="debug-chevron" />
+          <span>
+            #{item()?.position} {item()?.body.kind} · {item()?.durability}
+          </span>
+          <code>{props.itemId.slice(0, 8)}</code>
+        </Collapsible.Trigger>
+        <Collapsible.Content class="debug-disclosure">
+          <Show when={open()}>
+            <JsonView value={item()} label="Item 概览" />
+            <DebugDetail sessionId={props.sessionId} branchId={props.branchId} itemId={props.itemId} />
+          </Show>
+        </Collapsible.Content>
+      </Collapsible>
+    </Show>
+  );
+}
+function DebugDetail(props: { sessionId: string; branchId: string | null; itemId: string }) {
+  const [busy, setBusy] = createSignal(false),
+    [error, setError] = createSignal(''),
+    [loaded, setLoaded] = createSignal(false);
+  const release = facts.retainFixedDetail(props.itemId);
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    release();
+  });
+  const load = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await subscriptions.debugItemDetail(props.sessionId, props.branchId, props.itemId);
+      if (disposed) {
+        facts.discardUnheldDetail(props.itemId);
+        return;
+      }
+      if (response.detail.durability !== 'confirmed') throw new Error('调试详情响应类型错误');
+      setLoaded(true);
+    } catch (failure) {
+      if (!disposed) setError(errorText(failure));
+    } finally {
+      if (!disposed) setBusy(false);
+    }
+  };
+  void load();
+  const detail = createMemo(() => {
+    conversation.version();
+    itemContent.version();
+    const value = facts.details.get(props.itemId);
+    return loaded() && value?.durability === 'confirmed' ? value : undefined;
+  });
+  return (
+    <>
+      <Show when={error()}>
+        <p class="debug-error" role="alert">
+          {error()}{' '}
+          <Button class="text-button" onClick={() => void load()}>
+            重试
+          </Button>
+        </p>
+      </Show>
+      <Show when={busy()}>
+        <p class="debug-meta">正在读取详情…</p>
+      </Show>
+      <Show when={detail()}>{(value) => <JsonView value={value()} label="Item 详情" />}</Show>
+    </>
   );
 }

@@ -1,10 +1,10 @@
 //! App-owned resources implement the small execution preparation protocol.
-use crate::AppConfig;
-use ash_agent::{McpManager, Profile, Skill};
-use ash_core::{
-    AshError, ContextUpdate, Extension, PrepareBoundary, PrepareContext, PrepareOutput,
-    ToolContribution, ToolPolicy,
+use crate::{
+    project::{McpResources, SelectedMcp},
+    AppConfig,
 };
+use ash_agent::{Profile, Skill};
+use ash_core::{AshError, Extension, PrepareBoundary, PrepareContext, PrepareOutput};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -104,14 +104,12 @@ impl Extension for Skills {
 
 struct McpSnapshot {
     revision: u64,
-    output: PrepareOutput,
-    // Tool adapters retain connections, not the manager used for cache lookup.
-    _manager: Arc<McpManager>,
+    selected: Arc<SelectedMcp>,
 }
 
 pub(crate) struct Mcp {
     config: Arc<AppConfig>,
-    resources: Arc<crate::project::McpResources>,
+    resources: Arc<McpResources>,
     revision: Arc<AtomicU64>,
     names: Option<Vec<String>>,
     snapshots: Mutex<BTreeMap<PathBuf, McpSnapshot>>,
@@ -163,7 +161,7 @@ impl Extension for Mcp {
         if !matches!(context.boundary, PrepareBoundary::Start) {
             if let Some(snapshot) = snapshots.get(context.working_directory) {
                 if snapshot.revision == revision {
-                    return Ok(snapshot.output.clone());
+                    return Ok(snapshot.selected.output.clone());
                 }
             }
         }
@@ -184,26 +182,14 @@ impl Extension for Mcp {
             "MCP servers",
             matches!(context.boundary, PrepareBoundary::Start),
         )?;
-        let manager: Arc<McpManager> = self
+        let selected = self
             .resources
             .get(context.working_directory, servers)
             .await?;
-        let output = PrepareOutput {
-            sections: vec![ContextUpdate::McpCatalog {
-                servers: manager.catalog(),
-            }],
-            tools: Some(ToolContribution {
-                tools: manager.discover_tools(),
-                policy: ToolPolicy::Mcp,
-            }),
-        };
+        let output = selected.output.clone();
         snapshots.insert(
             context.working_directory.to_path_buf(),
-            McpSnapshot {
-                revision,
-                output: output.clone(),
-                _manager: manager,
-            },
+            McpSnapshot { revision, selected },
         );
         self.resources.prune();
         Ok(output)
@@ -241,6 +227,7 @@ fn select<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash_core::{ContextUpdate, ToolPolicy};
 
     fn context<'a>(
         directory: &'a std::path::Path,
@@ -530,33 +517,46 @@ mod tests {
                 .count()
         }
 
-        async fn manager(&self, scope: &Mcp) -> std::sync::Weak<McpManager> {
-            Arc::downgrade(&scope.snapshots.lock().await[self.directory.path()]._manager)
+        async fn snapshot(&self, scope: &Mcp) -> std::sync::Weak<SelectedMcp> {
+            Arc::downgrade(&scope.snapshots.lock().await[self.directory.path()].selected)
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn active_mcp_scopes_share_connections_across_unchanged_refreshes() {
+    async fn active_mcp_scopes_share_selected_snapshots_across_unchanged_refreshes() {
         let fixture = McpFixture::new();
         let first = fixture.resources.with_profile(None);
-        let second = fixture.resources.with_profile(None);
+        let second = fixture
+            .resources
+            .with_profile(Some(&profile("mcp_servers: [fixture]")));
         let directory = fixture.directory.path();
         let (first_output, second_output) =
             tokio::join!(prepare(&first, directory), prepare(&second, directory));
-        for output in [first_output.unwrap(), second_output.unwrap()] {
-            assert_eq!(mcp_servers(&output)[0].tools.len(), 1);
-            assert_eq!(output.tools.unwrap().tools.len(), 1);
+        let first_output = first_output.unwrap();
+        let second_output = second_output.unwrap();
+        for output in [&first_output, &second_output] {
+            assert_eq!(mcp_servers(output)[0].tools.len(), 1);
+            assert_eq!(output.tools.as_ref().unwrap().tools.len(), 1);
         }
-        let original = fixture.manager(&first).await;
+        let tool = &first_output.tools.as_ref().unwrap().tools[0];
+        assert!(Arc::ptr_eq(
+            tool,
+            &second_output.tools.as_ref().unwrap().tools[0]
+        ));
+        let original = fixture.snapshot(&first).await;
         fixture.resources.refresh();
         let cancellation = ash_core::CancellationToken::new();
         let next = context(directory, &cancellation, PrepareBoundary::ModelRequest);
-        first.prepare(&next).await.unwrap();
-        second.prepare(&next).await.unwrap();
-        // Start boundaries also re-read settings without restarting unchanged servers.
-        prepare(&first, directory).await.unwrap();
-        assert!(original.ptr_eq(&fixture.manager(&second).await));
+        // Refresh and Start still reread settings, but identical selection reuses adapters.
+        for output in [
+            first.prepare(&next).await.unwrap(),
+            second.prepare(&next).await.unwrap(),
+            prepare(&first, directory).await.unwrap(),
+        ] {
+            assert!(Arc::ptr_eq(tool, &output.tools.unwrap().tools[0]));
+        }
+        assert!(original.ptr_eq(&fixture.snapshot(&second).await));
         assert_eq!(fixture.starts(), 1);
     }
 
@@ -569,29 +569,29 @@ mod tests {
         let directory = fixture.directory.path();
         prepare(&first, directory).await.unwrap();
         prepare(&second, directory).await.unwrap();
-        let original = fixture.manager(&first).await;
+        let original = fixture.snapshot(&first).await;
         fixture.configure(Some("replacement"));
         fixture.resources.refresh();
         let cancellation = ash_core::CancellationToken::new();
         let next = context(directory, &cancellation, PrepareBoundary::ModelRequest);
         first.prepare(&next).await.unwrap();
-        let replacement = fixture.manager(&first).await;
+        let replacement = fixture.snapshot(&first).await;
         assert!(!original.ptr_eq(&replacement));
         assert!(original.upgrade().is_some());
         second.prepare(&next).await.unwrap();
         assert!(original.upgrade().is_none());
-        assert!(replacement.ptr_eq(&fixture.manager(&second).await));
+        assert!(replacement.ptr_eq(&fixture.snapshot(&second).await));
         assert_eq!(fixture.starts(), 2);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn revoked_mcp_configuration_releases_its_manager() {
+    async fn revoked_mcp_configuration_releases_its_snapshot() {
         let fixture = McpFixture::new();
         let scope = fixture.resources.with_profile(None);
         let directory = fixture.directory.path();
         prepare(&scope, directory).await.unwrap();
-        let manager = fixture.manager(&scope).await;
+        let snapshot = fixture.snapshot(&scope).await;
         fixture.configure(None);
         fixture.resources.refresh();
         let cancellation = ash_core::CancellationToken::new();
@@ -599,7 +599,7 @@ mod tests {
         let output = scope.prepare(&next).await.unwrap();
         assert!(mcp_servers(&output).is_empty());
         assert!(output.tools.unwrap().tools.is_empty());
-        assert!(manager.upgrade().is_none());
+        assert!(snapshot.upgrade().is_none());
         assert_eq!(fixture.starts(), 1);
     }
 
@@ -609,10 +609,10 @@ mod tests {
         let fixture = McpFixture::new();
         let scope = fixture.resources.with_profile(None);
         prepare(&scope, fixture.directory.path()).await.unwrap();
-        let manager = fixture.manager(&scope).await;
-        assert!(manager.upgrade().is_some());
+        let snapshot = fixture.snapshot(&scope).await;
+        assert!(snapshot.upgrade().is_some());
         drop(scope);
-        assert!(manager.upgrade().is_none());
+        assert!(snapshot.upgrade().is_none());
         let next_scope = fixture.resources.with_profile(None);
         prepare(&next_scope, fixture.directory.path())
             .await

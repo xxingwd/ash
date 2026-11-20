@@ -10,7 +10,14 @@ type SessionDialogTarget = {
 export const [renameSessionTarget, setRenameSessionTarget] = createSignal<SessionDialogTarget | null>(null);
 export const [deleteSessionTarget, setDeleteSessionTarget] = createSignal<SessionDialogTarget | null>(null);
 export const [projectDialogOpen, setProjectDialogOpen] = createSignal(false);
-export type SettingsTab = 'appearance' | 'notifications' | 'shortcuts' | 'models' | 'extensions' | 'archived';
+export type SettingsTab =
+  | 'appearance'
+  | 'notifications'
+  | 'shortcuts'
+  | 'models'
+  | 'profiles'
+  | 'extensions'
+  | 'archived';
 export const [settingsOpen, setSettingsOpen] = createSignal(false);
 export const [settingsTab, setSettingsTab] = createSignal<SettingsTab>('appearance');
 export const [commandPaletteOpen, setCommandPaletteOpen] = createSignal(false);

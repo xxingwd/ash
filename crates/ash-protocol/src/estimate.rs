@@ -1,12 +1,12 @@
 //! Estimates the final provider JSON after adapter projection and configuration.
 use ash_core::{estimate_image_tokens, image_dimensions};
 use base64::Engine;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Sampling options, model ids, cache keys and output caps are not prompt text.
 /// Schemas and compatible opaque continuations are included.
-pub(super) fn estimate_request_shape(body: &Value) -> usize {
-    let model = body["model"].as_str().unwrap_or("");
+pub(super) fn estimate_request_shape(body: &Map<String, Value>) -> usize {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     let bytes = [
         "system",
         "instructions",
@@ -83,7 +83,11 @@ fn data_url_payload(url: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{estimate_request_shape as estimate_object, *};
+
+    fn estimate_request_shape(body: &Value) -> usize {
+        estimate_object(body.as_object().unwrap())
+    }
     use serde_json::json;
     use std::io::Cursor;
 

@@ -47,7 +47,7 @@ const sockets = await mockRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 12, instance_id: 'fixture-instance' };
+      return { protocol_version: 15, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -120,7 +120,7 @@ try {
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/root`);
   await waitForApp(page);
   await page.locator('#message-input').fill('正式会话草稿');
-  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.getByRole('link', { name: '看板', exact: true }).click();
   const childToggle = page.getByRole('checkbox', { name: '显示子 Agent', exact: true });
   assert.equal(await childToggle.isChecked(), false, 'Child Agents are hidden by default');
   const childCard = page.locator('[data-board-project] .agent-card[data-session="child"]');
@@ -703,7 +703,7 @@ try {
   assert.equal(await page.locator('.right-rail').isVisible(), false);
   assert.deepEqual(errors, []);
   console.log('PASS preview navigation preserves the formally opened session draft');
-  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.getByRole('link', { name: '看板', exact: true }).click();
   await page.evaluate(
     () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
   );

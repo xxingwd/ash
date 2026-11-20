@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use ash_core::{Item, ProtocolError, StopReason, ToolCall};
-use serde_json::{json, Value};
+use ash_core::{ModelItem, ProtocolError, StopReason, ToolCall};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
 };
 use ash_core::{ModelEvent, ModelRequestRef};
 
-pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
+pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Map<String, Value> {
     let mut messages = Vec::new();
     if let Some(system) = &req.system {
         messages.push(json!({"role": "system", "content": system}));
@@ -38,43 +38,43 @@ pub(crate) fn build_request(req: ModelRequestRef<'_>) -> Value {
         })
         .collect();
 
-    let mut body = json!({
-        "model": req.model.as_str(),
-        "messages": messages,
-        "stream": true,
-        "stream_options": {"include_usage": true},
-    });
+    let mut body = Map::from_iter([
+        ("model".into(), req.model.as_str().into()),
+        ("messages".into(), Value::Array(messages)),
+        ("stream".into(), true.into()),
+        ("stream_options".into(), json!({"include_usage": true})),
+    ]);
     if !tools.is_empty() {
-        body["tools"] = json!(tools);
+        body.insert("tools".into(), Value::Array(tools));
     }
     if let Some(max_tokens) = req.max_tokens {
-        body["max_completion_tokens"] = json!(max_tokens);
+        body.insert("max_completion_tokens".into(), max_tokens.into());
     }
     body
 }
 
-fn push_items(messages: &mut Vec<Value>, items: &[Arc<Item>]) {
+fn push_items(messages: &mut Vec<Value>, items: &[Arc<ModelItem>]) {
     let mut text = String::new();
     let mut reasoning = String::new();
     for item in items {
         match item.as_ref() {
-            Item::Input(value) => {
+            ModelItem::Input(value) => {
                 push_assistant(messages, &mut text, &mut reasoning, None);
                 messages.push(json!({"role":"user", "content":chat_content(&value.content)}));
             }
-            Item::Context(update) => {
+            ModelItem::Context(update) => {
                 push_assistant(messages, &mut text, &mut reasoning, None);
                 messages.push(
                     json!({"role":"user", "content":chat_content(&update.model_input().content)}),
                 );
             }
-            Item::Text(value) => text.push_str(value),
-            Item::Thought { text: value, .. } => reasoning.push_str(value),
-            Item::Continuation(_) => {}
-            Item::ResponseEnd | Item::ContinuationReset => {
+            ModelItem::Text(value) => text.push_str(value),
+            ModelItem::Thought { text: value, .. } => reasoning.push_str(value),
+            ModelItem::Continuation(_) => {}
+            ModelItem::ResponseEnd | ModelItem::ContinuationReset => {
                 push_assistant(messages, &mut text, &mut reasoning, None);
             }
-            Item::ToolCall(call) => {
+            ModelItem::ToolCall(call) => {
                 push_assistant(messages, &mut text, &mut reasoning, Some(call));
                 let (output, attachments) = crate::split_tool_output(call);
                 messages.push(json!({
@@ -259,7 +259,7 @@ fn stream_error(chunk: &Value) -> ProtocolError {
 mod tests {
     use super::*;
     use crate::{sse::Decoder, test_support};
-    use ash_core::{Content, Item, ToolCall, ToolCallId};
+    use ash_core::{Content, ModelItem, ToolCall, ToolCallId};
 
     #[test]
     fn stream_error_is_not_treated_as_an_empty_chunk() {
@@ -381,11 +381,11 @@ mod tests {
     #[test]
     fn includes_persisted_thoughts_in_chat_completion_history() {
         let request = test_support::request(vec![
-            Item::Thought {
+            ModelItem::Thought {
                 text: "private reasoning".into(),
                 elapsed_seconds: 2,
             },
-            Item::Text("visible answer".into()),
+            ModelItem::Text("visible answer".into()),
         ]);
 
         let body = build_request(request.view());
@@ -404,11 +404,11 @@ mod tests {
         // echoed back verbatim in the next request; the assistant message then
         // carries both the thought and the tool calls together.
         let request = test_support::request(vec![
-            Item::Thought {
+            ModelItem::Thought {
                 text: "step reasoning".into(),
                 elapsed_seconds: 2,
             },
-            Item::ToolCall(ToolCall {
+            ModelItem::ToolCall(ToolCall {
                 id: ToolCallId::from_provider("call_1"),
                 name: "bash".into(),
                 arguments: serde_json::json!({"command": "pwd"}),

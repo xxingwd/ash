@@ -1,0 +1,20 @@
+.text {
+  min-height: var(--transcript-row-height);
+  justify-content: center;
+}
+.disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-height: var(--transcript-row-height);
+  padding: 0;
+  border: 0;
+  border-radius: var(--space-1);
+  background: transparent;
+  color: var(--muted);
+  text-align: start;
+  cursor: pointer;
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+}

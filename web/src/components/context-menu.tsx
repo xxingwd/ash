@@ -89,7 +89,7 @@ export function RowMenu(props: { project: Project; session?: string; children: J
   };
   const copyDisabled = () => {
     projects.version();
-    return busy() || !!facts.sessions.get(props.session!)?.active_message_id;
+    return busy() || !!facts.sessions.get(props.session!)?.active_turn_id;
   };
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>

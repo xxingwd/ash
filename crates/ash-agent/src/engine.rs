@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 mod channel;
 mod inbox;
 #[cfg(test)]
@@ -34,12 +34,50 @@ pub(crate) const MAX_AGENT_OUTPUT_BYTES: usize = 64 * 1024;
 const AGENT_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const AGENT_OUTPUT_TRUNCATION_NOTICE: &str = "\n... tool output truncated ...\n";
 const MAX_RETRIES: u32 = 5;
+/// Maximum time for each model-capacity acquisition, excluding preparation and the call itself.
+pub const MODEL_CAPACITY_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Capacity was unavailable; no model adapter was invoked for this admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("model capacity wait timed out after 120 seconds")]
+pub struct ModelCapacityTimeout;
+
+/// The caller supplied no remaining adapter attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("model adapter attempt allowance exhausted")]
+pub struct ModelAttemptsExhausted;
+
+/// Local execution counters, not provider delivery, billing, or a persistent usage ledger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelCallStats {
+    /// Calls to ModelClient::prepare, including candidate and summary requests.
+    pub preparations: u64,
+    /// Preparation calls that returned an error before any adapter invocation.
+    pub preparation_failures: u64,
+    /// Failed input/payload/gain checks; a candidate may be checked more than once.
+    pub request_rejections: u64,
+    /// Timed capacity acquisitions, including those that complete immediately.
+    pub capacity_requests: u64,
+    /// Total acquisition time, excluding preparation, calls, and retry backoff.
+    /// Each wait is rounded down to milliseconds before saturating accumulation.
+    pub capacity_wait_ms: u64,
+    /// Acquisitions that expired, rather than being cancelled or closed.
+    pub capacity_timeouts: u64,
+    /// Calls to PreparedModelRequest::stream, including immediate errors and summary attempts.
+    pub attempts: u64,
+}
 const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(2);
 const RETRY_BASE: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 pub enum EngineEvent {
+    /// The prepared normal request is ready to stream. This confirms model-input
+    /// projection, not network delivery; the host must atomically accept or reject it.
+    AcceptInput {
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<(), AshError>>,
+    },
     Inbox {
         message_id: MessageId,
         reply: oneshot::Sender<Result<Option<InputBatch>, AshError>>,
@@ -120,6 +158,21 @@ impl Events {
                 usage,
             })
             .await;
+    }
+    async fn accept_input(&self, cancellation: &CancellationToken) -> Result<(), AshError> {
+        let (reply, result) = oneshot::channel();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(AshError::Cancelled),
+            sent = self.sender.send(EngineEvent::AcceptInput { message_id: self.message_id, reply }) => {
+                sent.map_err(|_| AppError::StorageUnavailable)?;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err(AshError::Cancelled),
+                    accepted = result => accepted.map_err(|_| AppError::StorageUnavailable)?,
+                }
+            }
+        }
     }
     async fn inspect(&self) -> Result<Vec<Part>, AshError> {
         let (reply, result) = oneshot::channel();
@@ -216,6 +269,8 @@ pub struct Execution {
 pub struct ExecutionReport {
     pub outcome: ExecutionOutcome,
     pub error: Option<AshError>,
+    /// Final local statistics, including failed or cancelled admission. Not persisted Usage.
+    pub stats: ModelCallStats,
 }
 
 pub async fn run(
@@ -230,6 +285,12 @@ pub async fn run(
 }
 
 /// Run the same engine as [`run`], retaining the original failure for embedded callers.
+#[tracing::instrument(
+    name = "execution",
+    level = "debug",
+    skip_all,
+    fields(session_id = %execution.session_id, execution_id = %execution.committer.message_id)
+)]
 pub async fn run_with_failure(
     model: Arc<dyn ModelClient>,
     agent: Agent,
@@ -250,6 +311,8 @@ pub async fn run_with_failure(
         compaction: context.compaction.map(Arc::new),
     };
     let mut runner = Runner {
+        initial_accepted: false,
+        initial_permit: None,
         confirmed_tail: None,
         response_boundaries: Vec::new(),
         model: model.as_ref(),
@@ -261,6 +324,7 @@ pub async fn run_with_failure(
         cancellation,
         limits,
         usage: Usage::default(),
+        stats: ModelCallStats::default(),
     };
     let result = if kind == MessageKind::Compaction {
         runner
@@ -282,9 +346,12 @@ pub async fn run_with_failure(
     ExecutionReport {
         outcome: runner.committer.finish(result, runner.usage),
         error,
+        stats: runner.stats,
     }
 }
 struct Runner<'a> {
+    initial_accepted: bool,
+    initial_permit: Option<OwnedSemaphorePermit>,
     confirmed_tail: Option<PartId>,
     response_boundaries: Vec<PartId>,
     model: &'a dyn ModelClient,
@@ -296,6 +363,7 @@ struct Runner<'a> {
     cancellation: CancellationToken,
     limits: Limits,
     usage: Usage,
+    stats: ModelCallStats,
 }
 
 #[derive(Clone)]
@@ -303,6 +371,21 @@ struct State {
     capabilities: Capabilities,
     context: ModelContext,
     compaction: Option<Arc<CompactionPlan>>,
+}
+
+struct PreparedRequest<'a> {
+    adapter: PreparedModelRequest<'a>,
+    estimate: RequestEstimate,
+    tokens: usize,
+}
+
+impl PreparedRequest<'_> {
+    // A requested output preference is not necessarily the final wire reserve.
+    fn wire_input_budget(&self, context_window: usize) -> usize {
+        self.adapter.estimate().map_or(context_window, |estimate| {
+            estimate.input_budget(context_window)
+        })
+    }
 }
 
 /// Parts and the exact candidate state derived from them travel together to confirmation.
@@ -357,13 +440,13 @@ impl State {
         let incompatible = self.context.history().iter()
             .flat_map(|(_, items)| items.iter())
             .chain(self.context.current().into_iter().flat_map(|(_, items)| items.iter()))
-            .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(data) if data.tools_hash.as_deref() != Some(hash.as_str())));
+            .any(|item| matches!(item.as_ref(), ash_core::ModelItem::Continuation(data) if data.tools_hash.as_deref() != Some(hash.as_str())));
         // History-only transitions have no current exchange for a replay reset.
         // Successful compaction already invalidates continuations through its baseline.
         if incompatible && self.context.current().is_some() {
             parts.push(Part::new(PartBody::ContinuationReset));
             self.context
-                .append_current([Arc::new(ash_core::Item::ContinuationReset)])?;
+                .append_current([Arc::new(ash_core::ModelItem::ContinuationReset)])?;
         }
         self.validate()?;
         Ok(ValidatedTransition { parts, next: self })
@@ -392,7 +475,7 @@ impl<'a> Runner<'a> {
             let (_, items) = context.current().ok_or(AppError::Conflict)?;
             let remaining = items[count..]
                 .iter()
-                .filter(|item| matches!(item.as_ref(), ash_core::Item::ResponseEnd))
+                .filter(|item| matches!(item.as_ref(), ash_core::ModelItem::ResponseEnd))
                 .count();
             if let Some(index) = self.response_boundaries.len().checked_sub(remaining + 1) {
                 return Ok(CompactionPlan::for_execution_prefix(
@@ -411,12 +494,12 @@ impl<'a> Runner<'a> {
         )
     }
 
-    async fn receive(&mut self) -> Result<bool, AshError> {
+    async fn receive(&mut self) -> Result<Option<PreparedRequest<'a>>, AshError> {
         let Some(inbox) = &self.events.inbox else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(batch) = inbox.receive().await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut compacted = false;
         loop {
@@ -430,71 +513,90 @@ impl<'a> Runner<'a> {
                     .into_iter()
                     .map(|update| Part::new(PartBody::Context { update })),
             );
-            let transition = match next.transition(&self.agent, &self.events.route, parts) {
-                Ok(transition) => Some(transition),
-                Err(AshError::App(AppError::PayloadTooLarge)) => None,
-                Err(error) => return Err(error),
-            };
-            let (admission, budget) = match &transition {
-                Some(transition) => {
-                    let (prepared, tokens) = prepare_request(
-                        self.model,
+            let max_context_tokens = self.agent.max_context_tokens();
+            let admission = match next.transition(&self.agent, &self.events.route, parts) {
+                Ok(transition) => {
+                    let prepared = self.prepare_request(
                         self.request_with(&transition.next, transition.next.context.clone()),
-                        &self.events.route,
                     )?;
-                    let budget = request_estimate(
-                        &self.request_with(&transition.next, transition.next.context.clone()),
-                        &prepared,
-                    )
-                    .input_budget(self.agent.max_context_tokens());
-                    let admission = if tokens > budget {
-                        Err(compaction::CompactionError::InputLimit { tokens, budget }.into())
+                    let tokens = prepared.tokens;
+                    let budget = prepared.estimate.input_budget(max_context_tokens);
+                    let admitted = if tokens > budget {
+                        Err(self.reject_request(
+                            compaction::CompactionError::InputLimit { tokens, budget }.into(),
+                        ))
                     } else {
-                        validate_payload(&prepared)
+                        self.check_payload(&prepared.adapter)
                     };
-                    (admission, budget)
+                    admitted
+                        .map(|()| (transition, prepared))
+                        .map_err(|error| (error, budget))
                 }
-                None => {
+                Err(error @ AshError::App(AppError::PayloadTooLarge)) => {
                     let estimate = RequestEstimate {
                         input_tokens: 0,
                         output_reserve: self.model.output_reserve(),
                         payload_bytes: None,
                         version: ash_core::REQUEST_ESTIMATE_VERSION,
                     };
-                    (
-                        Err(AppError::PayloadTooLarge.into()),
-                        estimate.input_budget(self.agent.max_context_tokens()),
-                    )
+                    Err((error, estimate.input_budget(max_context_tokens)))
                 }
+                Err(error) => return Err(error),
             };
-            if let Err(error) = admission {
-                if compacted {
-                    return Err(error);
-                }
-                // Only confirmed content may be summarized. Keep the reserved batch
-                // unchanged and retry it against the smaller confirmed context.
-                let execution = self.current_compaction(budget)?;
-                self.state.compaction = CompactionPressure::Overflow
-                    .select_plan(self.state.compaction.clone(), || execution);
-                if self.state.compaction.is_some() {
+            let (transition, prepared) = match admission {
+                Ok(admitted) => admitted,
+                Err((error, budget)) => {
+                    if compacted {
+                        return Err(error);
+                    }
+                    // Only confirmed content may be summarized. Keep the reserved batch
+                    // unchanged and retry it against the smaller confirmed context.
+                    let execution = self.current_compaction(budget)?;
+                    self.state.compaction = CompactionPressure::Overflow
+                        .select_plan(self.state.compaction.clone(), || execution);
+                    if self.state.compaction.is_none() {
+                        return Err(error);
+                    }
                     self.compact().await?;
                     compacted = true;
                     continue;
                 }
-                return Err(error);
+            };
+            // This batch's complete model projection has passed preparation,
+            // token admission and payload validation. Accept the initial input
+            // before consuming supplements, retaining that real model permit
+            // for the same first stream rather than waiting for capacity twice.
+            let initial_permit = if !self.initial_accepted {
+                let permit = self.acquire_model_permit().await?;
+                self.events.accept_input(&self.cancellation).await?;
+                self.initial_accepted = true;
+                Some(permit)
+            } else {
+                None
+            };
+            if self.cancellation.is_cancelled() {
+                return Err(AshError::Cancelled);
             }
-            self.confirm(transition.ok_or(AppError::PayloadTooLarge)?)
-                .await?;
-            break;
+            self.confirm(transition).await?;
+            if initial_permit.is_some() {
+                self.initial_permit = initial_permit;
+            }
+            return Ok(Some(prepared));
         }
-        Ok(true)
     }
 
     async fn preparation(
         &self,
         boundary: ash_core::PrepareBoundary,
     ) -> Result<(State, Vec<ash_core::ContextRecord>), AshError> {
-        let confirmed = self.state.context.effective_context();
+        self.preparation_for(&self.state, boundary).await
+    }
+    async fn preparation_for(
+        &self,
+        state: &State,
+        boundary: ash_core::PrepareBoundary,
+    ) -> Result<(State, Vec<ash_core::ContextRecord>), AshError> {
+        let confirmed = state.context.effective_context();
         let working_directory = self.agent.working_directory();
         let context = ash_core::PrepareContext {
             session_id: self.session_id,
@@ -508,17 +610,22 @@ impl<'a> Runner<'a> {
         let updates = confirmed.pending(&prepared.updates);
         let effective = confirmed.updated(&updates);
         crate::extension::validate_catalogs(&effective)?;
-        let mut next = self.state.clone();
+        let mut next = state.clone();
         next.capabilities
             .refresh(&self.agent, prepared.tools, &effective)?;
         Ok((next, updates))
     }
     async fn prepare(&mut self, boundary: ash_core::PrepareBoundary) -> Result<(), AshError> {
+        let starting = matches!(boundary, ash_core::PrepareBoundary::Start);
         let (next, updates) = self.preparation(boundary).await?;
         if self.cancellation.is_cancelled() {
             return Err(AshError::Cancelled);
         }
-        let parts = if self.state.context.baseline().is_none() {
+        let definition_changed = starting
+            && updates
+                .iter()
+                .any(|record| matches!(record.update.source(), "core" | "profile"));
+        let parts = if self.state.context.baseline().is_none() || definition_changed {
             let values = self
                 .state
                 .context
@@ -549,25 +656,53 @@ impl<'a> Runner<'a> {
             max_tokens: None,
         }
     }
+    fn prepare_request(
+        &mut self,
+        request: ModelRequest,
+    ) -> Result<PreparedRequest<'a>, ProtocolError> {
+        self.stats.preparations = self.stats.preparations.saturating_add(1);
+        let result = prepare_request(self.model, request, &self.events.route);
+        if result.is_err() {
+            self.stats.preparation_failures = self.stats.preparation_failures.saturating_add(1);
+        }
+        tracing::debug!(
+            phase = "model_prepared",
+            preparation = self.stats.preparations,
+            failed = result.is_err()
+        );
+        result
+    }
+
+    fn reject_request(&mut self, error: AshError) -> AshError {
+        self.stats.request_rejections = self.stats.request_rejections.saturating_add(1);
+        tracing::debug!(
+            phase = "request_rejected",
+            rejections = self.stats.request_rejections
+        );
+        error
+    }
+
+    fn check_payload(&mut self, prepared: &PreparedModelRequest<'_>) -> Result<(), AshError> {
+        validate_payload(prepared).map_err(|error| self.reject_request(error))
+    }
+
     async fn run_loop(&mut self) -> Result<MessageResult, AshError> {
         loop {
             if self.cancellation.is_cancelled() {
                 return Err(AshError::Cancelled);
             }
-            if !self.receive().await? {
-                self.prepare(ash_core::PrepareBoundary::ModelRequest)
-                    .await?;
-            }
-            let (prepared, tokens) = prepare_request(
-                self.model,
-                self.request(self.state.context.clone()),
-                &self.events.route,
-            )?;
-            let budget = prepared
-                .estimate()
-                .map_or(self.agent.max_context_tokens(), |estimate| {
-                    estimate.input_budget(self.agent.max_context_tokens())
-                });
+            let request = match self.receive().await? {
+                Some(prepared) => prepared,
+                None => {
+                    self.prepare(ash_core::PrepareBoundary::ModelRequest)
+                        .await?;
+                    self.prepare_request(self.request(self.state.context.clone()))?
+                }
+            };
+            let budget = request.wire_input_budget(self.agent.max_context_tokens());
+            let PreparedRequest {
+                adapter, tokens, ..
+            } = request;
             let pressure = compaction::pressure(tokens, budget);
             let execution = if pressure == CompactionPressure::Overflow
                 || (pressure == CompactionPressure::Threshold && self.state.compaction.is_none())
@@ -578,18 +713,19 @@ impl<'a> Runner<'a> {
             };
             self.state.compaction =
                 pressure.select_plan(self.state.compaction.clone(), || execution);
-            let prepared = if pressure != CompactionPressure::None
-                && self.state.compaction.is_some()
-            {
-                drop(prepared);
-                self.compact_prepared(self.state.clone(), tokens, budget)
-                    .await?
-            } else {
-                if tokens > budget {
-                    return Err(compaction::CompactionError::InputLimit { tokens, budget }.into());
-                }
-                prepared
-            };
+            let prepared =
+                if pressure != CompactionPressure::None && self.state.compaction.is_some() {
+                    drop(adapter);
+                    self.compact_prepared(self.state.clone(), tokens, budget)
+                        .await?
+                } else {
+                    if tokens > budget {
+                        return Err(self.reject_request(
+                            compaction::CompactionError::InputLimit { tokens, budget }.into(),
+                        ));
+                    }
+                    adapter
+                };
             let (response, sent_estimate, sent_scope) =
                 self.conversation_response(prepared, budget).await?;
             match response {
@@ -674,6 +810,34 @@ impl<'a> Runner<'a> {
             .await
     }
 
+    async fn acquire_model_permit(&mut self) -> Result<OwnedSemaphorePermit, AshError> {
+        self.stats.capacity_requests = self.stats.capacity_requests.saturating_add(1);
+        tracing::debug!(phase = "capacity_wait");
+        let started = tokio::time::Instant::now();
+        let acquisition = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(AshError::Cancelled),
+            result = tokio::time::timeout(MODEL_CAPACITY_TIMEOUT, self.limits.models.clone().acquire_owned()) => {
+                match result {
+                    Ok(Ok(permit)) => Ok(permit),
+                    Ok(Err(_)) => Err(AppError::StorageUnavailable.into()),
+                    Err(_) => {
+                        self.stats.capacity_timeouts = self.stats.capacity_timeouts.saturating_add(1);
+                        Err(AshError::Config(ModelCapacityTimeout.into()))
+                    }
+                }
+            },
+        };
+        let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.stats.capacity_wait_ms = self.stats.capacity_wait_ms.saturating_add(elapsed);
+        tracing::debug!(
+            phase = "capacity_resolved",
+            acquired = acquisition.is_ok(),
+            wait_ms = elapsed
+        );
+        acquisition
+    }
+
     async fn call_limited(
         &mut self,
         prepared: PreparedModelRequest<'_>,
@@ -684,17 +848,44 @@ impl<'a> Runner<'a> {
             tools_hash: Some(tools_hash(&self.state.capabilities.definitions())?),
             ..self.events.clone()
         };
+        self.check_payload(&prepared)?;
         let mut attempt = 0;
         loop {
+            if self.cancellation.is_cancelled() {
+                return Err(AshError::Cancelled);
+            }
+            if *attempts_left == 0 {
+                return Err(AshError::Config(ModelAttemptsExhausted.into()));
+            }
             if stream_tail {
                 self.events.replace_parts(Vec::new(), self.usage).await;
             }
-            let permit = tokio::select! {
-                _ = self.cancellation.cancelled() => return Err(AshError::Cancelled),
-                permit = self.limits.models.acquire() => permit.map_err(|_| AppError::StorageUnavailable)?,
+            let permit = match if stream_tail {
+                self.initial_permit.take()
+            } else {
+                None
+            } {
+                Some(permit) => permit,
+                None => self.acquire_model_permit().await?,
             };
-            validate_payload(&prepared)?;
-            *attempts_left = attempts_left.saturating_sub(1);
+            if self.cancellation.is_cancelled() {
+                return Err(AshError::Cancelled);
+            }
+            if stream_tail && !self.initial_accepted {
+                self.events.accept_input(&self.cancellation).await?;
+                self.initial_accepted = true;
+            }
+            if self.cancellation.is_cancelled() {
+                return Err(AshError::Cancelled);
+            }
+            *attempts_left -= 1;
+            self.stats.attempts = self.stats.attempts.saturating_add(1);
+            // An adapter invocation is not proof of provider receipt or billing.
+            tracing::debug!(
+                phase = "model_attempt",
+                attempt = self.stats.attempts,
+                summary = !stream_tail
+            );
             let response = match prepared.stream() {
                 Ok(mut stream) => {
                     collect_response(
@@ -713,12 +904,24 @@ impl<'a> Runner<'a> {
             };
             drop(permit);
             self.usage = self.usage.saturating_add(response.stats());
+            let outcome = match &response {
+                ModelResponse::Stopped { .. } => "stopped",
+                ModelResponse::Truncated { .. } => "truncated",
+                ModelResponse::Cancelled { .. } => "cancelled",
+                ModelResponse::Failed { .. } => "failed",
+            };
+            tracing::debug!(
+                phase = "model_returned",
+                attempt = self.stats.attempts,
+                outcome
+            );
             if !should_retry(&response) || *attempts_left == 0 {
                 return Ok(response);
             }
             if stream_tail {
                 self.events.replace_parts(Vec::new(), self.usage).await;
             }
+            tracing::debug!(phase = "retry_wait", attempt = self.stats.attempts);
             tokio::select! {
                 _ = self.cancellation.cancelled() => return Err(AshError::Cancelled),
                 _ = tokio::time::sleep(retry_delay(attempt)) => {},
@@ -799,7 +1002,7 @@ impl<'a> Runner<'a> {
                 .map_or(0, |(_, items)| {
                     items
                         .iter()
-                        .filter(|item| matches!(item.as_ref(), ash_core::Item::ResponseEnd))
+                        .filter(|item| matches!(item.as_ref(), ash_core::ModelItem::ResponseEnd))
                         .count()
                 })
                 .saturating_sub(new_boundaries.len());
@@ -890,17 +1093,25 @@ impl<'a> Runner<'a> {
                 } else {
                     None
                 };
-                let output = tool.execute(context.clone(), arguments).await?;
-                capabilities.validate_output(&self.agent, &output)?;
-                Ok(output)
+                tracing::debug!(phase = "tool_attempt", %part_id);
+                let result = tool
+                    .execute(context.clone(), arguments)
+                    .await
+                    .and_then(|output| {
+                        capabilities.validate_output(&self.agent, &output)?;
+                        Ok(output)
+                    });
+                tracing::debug!(phase = "tool_returned", %part_id, failed = result.is_err());
+                result
             })
             .await?
     }
     async fn compact_manual(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
-        // Discover the effective tool definitions without installing newly observed
-        // instructions. The frozen context and prepared capabilities are confirmed
-        // together only if the summary and complete candidate pass validation.
-        let (next, _) = self.preparation(ash_core::PrepareBoundary::Start).await?;
+        // Price the uncompressed request with the current tool schemas too. Pending
+        // context is observed again after the summary; no candidate is installed here.
+        let (next, _) = self
+            .preparation(ash_core::PrepareBoundary::ModelRequest)
+            .await?;
         self.compact_state(next).await
     }
 
@@ -910,11 +1121,14 @@ impl<'a> Runner<'a> {
 
     async fn compact_state(&mut self, state: State) -> Result<PreparedModelRequest<'a>, AshError> {
         let request = self.request_with(&state, state.context.clone());
-        let (prepared, before) = prepare_request(self.model, request.clone(), &self.events.route)?;
-        let budget =
-            request_estimate(&request, &prepared).input_budget(self.agent.max_context_tokens());
-        drop(prepared);
-        self.compact_prepared(state, before, budget).await
+        let PreparedRequest {
+            adapter,
+            estimate,
+            tokens,
+        } = self.prepare_request(request)?;
+        let budget = estimate.input_budget(self.agent.max_context_tokens());
+        drop(adapter);
+        self.compact_prepared(state, tokens, budget).await
     }
 
     async fn compact_prepared(
@@ -923,6 +1137,9 @@ impl<'a> Runner<'a> {
         before: usize,
         budget: usize,
     ) -> Result<PreparedModelRequest<'a>, AshError> {
+        // A summary is a different request and must obtain its own capacity.
+        // Do not keep the initial conversation permit across its model call.
+        drop(self.initial_permit.take());
         let plan = state
             .compaction
             .clone()
@@ -938,16 +1155,42 @@ impl<'a> Runner<'a> {
             .await;
         let result = async {
             let summary = self.compact_text(&plan, budget).await?;
-            self.compacted_state(state, &plan, &summary, before)
+            let mut candidate = state;
+            // Apply the saved coverage cursor before rebasing context: rebasing
+            // removes Context items and must not change an execution prefix's indices.
+            candidate.context = plan.apply(candidate.context, summary.clone())?;
+            candidate.compaction = None;
+            // The summary call can outlive dynamic source changes. Observe them
+            // against the candidate, then confirm refreshed tools and baseline together.
+            let (mut next, updates) = self
+                .preparation_for(&candidate, ash_core::PrepareBoundary::ModelRequest)
+                .await?;
+            let values = next
+                .context
+                .effective_context()
+                .updated(&updates)
+                .into_updates();
+            let system = ash_core::render_system(&values);
+            next.context.reset_baseline(values, system);
+            self.compacted_state(next, &summary, before)
                 .map(|(next, prepared)| (summary, next, prepared))
         }
         .await;
         let elapsed_seconds = started.elapsed().as_secs();
+        let (covered_through, covered_part) = match plan.covered {
+            ash_core::TurnCursor::EndOfTurn { turn_id } => {
+                (MessageId::from(uuid::Uuid::from(turn_id)), None)
+            }
+            ash_core::TurnCursor::ThroughItem { turn_id, item_id } => (
+                MessageId::from(uuid::Uuid::from(turn_id)),
+                Some(PartId::from(uuid::Uuid::from(item_id))),
+            ),
+        };
         let progress = match &result {
             Ok((text, _, _)) => SummaryProgress::Finished {
                 text: text.clone(),
-                covered_part: plan.covered_part,
-                covered_through: plan.covered_through,
+                covered_part,
+                covered_through,
                 elapsed_seconds,
             },
             Err(AshError::Cancelled) => SummaryProgress::Cancelled { elapsed_seconds },
@@ -974,26 +1217,18 @@ impl<'a> Runner<'a> {
     }
 
     fn compacted_state(
-        &self,
-        mut next: State,
-        plan: &CompactionPlan,
+        &mut self,
+        next: State,
         summary: &str,
         before: usize,
     ) -> Result<(State, PreparedModelRequest<'a>), AshError> {
-        next.context = plan.apply(next.context, summary.to_owned())?;
-        next.compaction = None;
         next.validate()?;
-        let (prepared, tokens) = prepare_request(
-            self.model,
-            self.request_with(&next, next.context.clone()),
-            &self.events.route,
-        )?;
-        let budget = prepared
-            .estimate()
-            .map_or(self.agent.max_context_tokens(), |estimate| {
-                estimate.input_budget(self.agent.max_context_tokens())
-            });
-        validate_payload(&prepared)?;
+        let request = self.prepare_request(self.request_with(&next, next.context.clone()))?;
+        let budget = request.wire_input_budget(self.agent.max_context_tokens());
+        let PreparedRequest {
+            adapter, tokens, ..
+        } = request;
+        self.check_payload(&adapter)?;
         compaction::validate_gain(before, tokens, budget).map_err(|error| {
             let request = self.request_with(&next, next.context.clone());
             let fixed = ash_core::estimate_request_tokens(ash_core::ModelRequestRef {
@@ -1001,12 +1236,12 @@ impl<'a> Runner<'a> {
                 ..request.view()
             });
             let summary_tokens = summary.len().div_ceil(4);
-            AshError::config(
+            self.reject_request(AshError::config(
                 format!("candidate input {tokens}, budget {budget}; approximate fixed system/tools {fixed}, summary text {summary_tokens}; retained content and protocol overhead fill the remainder"),
                 error,
-            )
+            ))
         })?;
-        Ok((next, prepared))
+        Ok((next, adapter))
     }
     async fn compact_text(
         &mut self,
@@ -1031,28 +1266,29 @@ impl<'a> Runner<'a> {
                 continue;
             }
             previous_prompt = prompt;
-            let (prepared, tokens) = prepare_request(self.model, request, &self.events.route)?;
-            let limit = prepared
-                .estimate()
-                .map_or(self.agent.max_context_tokens(), |estimate| {
-                    estimate.input_budget(self.agent.max_context_tokens())
-                });
+            let request = self.prepare_request(request)?;
+            let limit = request.wire_input_budget(self.agent.max_context_tokens());
+            let PreparedRequest {
+                adapter, tokens, ..
+            } = request;
             if tokens > limit {
                 last_error = Some(
-                    compaction::CompactionError::InputLimit {
-                        tokens,
-                        budget: limit,
-                    }
-                    .into(),
+                    self.reject_request(
+                        compaction::CompactionError::InputLimit {
+                            tokens,
+                            budget: limit,
+                        }
+                        .into(),
+                    ),
                 );
                 continue;
             }
-            if let Err(error) = validate_payload(&prepared) {
+            if let Err(error) = self.check_payload(&adapter) {
                 last_error = Some(error);
                 continue;
             }
             let response = self
-                .call_limited(prepared, false, &mut attempts_left)
+                .call_limited(adapter, false, &mut attempts_left)
                 .await?;
             match response {
                 ModelResponse::Failed {
@@ -1097,7 +1333,7 @@ fn prepare_request<'a>(
     model: &'a dyn ModelClient,
     request: ModelRequest,
     route: &str,
-) -> Result<(PreparedModelRequest<'a>, usize), ProtocolError> {
+) -> Result<PreparedRequest<'a>, ProtocolError> {
     let prepared = model.prepare(request.clone())?;
     let estimate = request_estimate(&request, &prepared);
     let tokens = request
@@ -1107,7 +1343,11 @@ fn prepare_request<'a>(
             checkpoint.calibrated_tokens(request.view(), route, prepared.budget_key(), estimate)
         })
         .unwrap_or(estimate.input_tokens);
-    Ok((prepared, tokens))
+    Ok(PreparedRequest {
+        adapter: prepared,
+        estimate,
+        tokens,
+    })
 }
 fn summary_text(response: ModelResponse) -> Result<String, AshError> {
     match response {
@@ -1500,10 +1740,13 @@ fn reject_duplicate_tool_calls(parts: &[Part]) -> Result<(), AshError> {
 }
 
 fn tool_calls_yielded(parts: &[Part]) -> bool {
-    parts.iter().filter_map(Part::tool_call).any(|call| {
-        call.result
-            .as_ref()
-            .is_ok_and(|output| output.control == ash_core::LoopControl::Yield)
+    parts.iter().any(|part| {
+        matches!(&part.body,
+            PartBody::Tool {
+                progress: ToolProgress::Finished { result: Ok(output), .. },
+                ..
+            } if output.control == ash_core::LoopControl::Yield
+        )
     })
 }
 
@@ -1581,7 +1824,9 @@ fn limit_tool_text(output: &mut ToolOutput) {
 
 #[cfg(test)]
 mod tests {
+    mod attempts;
     mod budget;
+    mod definition;
     mod handoff;
     mod manual_compaction;
 
@@ -1594,6 +1839,24 @@ mod tests {
         parts: Vec<Part>,
         usage: Usage,
         reply: oneshot::Sender<Result<Arc<[Part]>, AshError>>,
+    }
+    #[derive(Default)]
+    struct ConfirmedParts {
+        parts: Vec<Part>,
+        usage: Usage,
+    }
+    impl ConfirmedParts {
+        fn confirm(&mut self, request: TestCommit) {
+            assert!(request.usage.covers(self.usage));
+            let mut ids: HashSet<_> = self.parts.iter().map(|part| part.id).collect();
+            for part in &request.parts {
+                assert!(part.is_confirmable(), "unconfirmable part: {part:?}");
+                assert!(ids.insert(part.id), "duplicate part: {}", part.id);
+            }
+            self.parts.extend(request.parts.iter().cloned());
+            self.usage = request.usage;
+            request.reply.send(Ok(request.parts.into())).unwrap();
+        }
     }
     struct TestReceiver {
         receiver: Receiver,
@@ -1614,6 +1877,10 @@ mod tests {
     impl TestReceiver {
         fn handle(&mut self, event: EngineEvent) -> Option<TestEvent> {
             match event {
+                EngineEvent::AcceptInput { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                    None
+                }
                 EngineEvent::Inbox { .. } | EngineEvent::CloseInbox { .. } => {
                     panic!("standalone runner has no inbox")
                 }
@@ -1707,8 +1974,6 @@ mod tests {
             }
         }
     }
-
-    use ash_core::Message;
 
     use super::*;
     use std::{
@@ -2151,6 +2416,8 @@ mod tests {
         };
         (
             Runner {
+                initial_accepted: false,
+                initial_permit: None,
                 confirmed_tail: None,
                 response_boundaries: Vec::new(),
                 model,
@@ -2165,6 +2432,7 @@ mod tests {
                     tools: Arc::new(Semaphore::new(1)),
                 },
                 usage: Usage::default(),
+                stats: ModelCallStats::default(),
             },
             receiver,
         )
@@ -2237,13 +2505,17 @@ mod tests {
             ash_core::ModelId::new("test"),
             vec![
                 ash_core::define_tool("edit", "edit", |_, (): ()| async { Ok("edited") }).unwrap(),
+                ash_core::define_tool("read", "read", |_, (): ()| async { Ok("read") }).unwrap(),
             ],
         )
         .configure(&crate::AgentConfig::new(
             ash_core::ModelId::new("test"),
             Some(
-                crate::Profile::legacy("empty", "---\ndescription: empty\ntools: ''\n---\nnone")
-                    .unwrap(),
+                crate::Profile::parse(
+                    "editor",
+                    "---\ndescription: Editor\ntools: edit\n---\nEdit files",
+                )
+                .unwrap(),
             ),
             None,
         ))
@@ -2280,7 +2552,13 @@ mod tests {
         let (result, ()) = tokio::join!(runner.confirm(transition), reject);
         assert!(result.is_err());
         assert_eq!(runner.state.context, original);
-        assert!(runner.state.capabilities.selected_tools().next().is_none());
+        let records = changed_skill_catalog();
+        let catalog = ash_core::EffectiveContext::from_iter(&records);
+        runner
+            .state
+            .capabilities
+            .refresh(&runner.agent, vec![], &catalog)
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2316,12 +2594,33 @@ mod tests {
                 Err(mpsc::error::TryRecvError::Empty)
             ));
             assert_eq!(runner.state.context, context);
-            assert!(runner.state.capabilities.selected_tools().next().is_none());
+            assert_eq!(
+                runner
+                    .state
+                    .capabilities
+                    .selected_tools()
+                    .next()
+                    .unwrap()
+                    .name(),
+                "edit"
+            );
         }
     }
 
+    fn changed_skill_catalog() -> [ash_core::ContextRecord; 1] {
+        [ash_core::ContextRecord::new(
+            ash_core::ContextUpdate::SkillCatalog {
+                entries: vec![ash_core::SkillEntry {
+                    name: "review".into(),
+                    description: "review".into(),
+                    tools: vec!["read".into()],
+                }],
+            },
+        )]
+    }
+
     #[tokio::test]
-    async fn confirmed_typed_effects_enable_tools_without_inspecting_tool_names_or_arguments() {
+    async fn confirmed_typed_skill_effects_are_revalidated_only_in_the_current_execution() {
         let agent = restricted_agent();
         let model = Scripted::default();
         let (mut runner, mut receiver) = confirmation_runner(
@@ -2359,42 +2658,25 @@ mod tests {
                 .name(),
             "edit"
         );
-        let catalog = [ash_core::ContextRecord::new(
-            ash_core::ContextUpdate::SkillCatalog {
-                entries: vec![ash_core::SkillEntry {
-                    name: "review".into(),
-                    description: "review".into(),
-                    tools: vec!["edit".into()],
-                }],
-            },
-        )];
-        let catalog = ash_core::EffectiveContext::from_iter(&catalog);
-        runner
+        let records = changed_skill_catalog();
+        let catalog = ash_core::EffectiveContext::from_iter(&records);
+        let error = runner
             .state
             .capabilities
             .refresh(&agent, vec![], &catalog)
-            .unwrap();
-        assert_eq!(
-            runner
-                .state
-                .capabilities
-                .selected_tools()
-                .next()
-                .unwrap()
-                .name(),
-            "edit"
-        );
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("does not allow skill to enable tool: read"));
         let mut another_execution = Capabilities::new(&agent);
         another_execution.refresh(&agent, vec![], &catalog).unwrap();
-        assert!(another_execution.selected_tools().next().is_none());
-        assert!(Capabilities::new(&agent).selected_tools().next().is_none());
     }
 
     #[test]
     fn catalog_budget_validates_effective_values_instead_of_accumulating_history() {
         let agent = Agent::new(ash_core::ModelId::new("test"), vec![]);
         let catalogs = ["old", "new"].map(|name| {
-            Arc::new(ash_core::Item::Context(
+            Arc::new(ash_core::ModelItem::Context(
                 ash_core::ContextUpdate::SkillCatalog {
                     entries: vec![ash_core::SkillEntry {
                         name: name.into(),
@@ -2424,8 +2706,10 @@ mod tests {
             prefix.clone().with_current(Input::user("current"), vec![]),
         );
         runner.state.compaction = Some(Arc::new(CompactionPlan {
-            covered_part: None,
-            covered_through: MessageId::new(),
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix,
         }));
         (runner, receiver)
@@ -2524,14 +2808,14 @@ mod tests {
             );
             prefix.push(
                 Input::user("old"),
-                vec![Arc::new(ash_core::Item::Context(covered.clone()))],
+                vec![Arc::new(ash_core::ModelItem::Context(covered.clone()))],
             );
             let mut context = prefix.clone();
             context.push(
                 Input::user("retained"),
                 vec![
-                    Arc::new(ash_core::Item::Context(latest.clone())),
-                    Arc::new(ash_core::Item::Text("keep".into())),
+                    Arc::new(ash_core::ModelItem::Context(latest.clone())),
+                    Arc::new(ash_core::ModelItem::Text("keep".into())),
                 ],
             );
             context = context.with_current(Input::user("current"), vec![]);
@@ -2542,8 +2826,10 @@ mod tests {
                 context.clone(),
             );
             runner.state.compaction = Some(Arc::new(CompactionPlan {
-                covered_part: None,
-                covered_through: MessageId::new(),
+                covered: ash_core::TurnCursor::EndOfTurn {
+                    turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                },
+                execution: false,
                 prefix,
             }));
             if matches!(completion, Completion::Cancel) {
@@ -2593,7 +2879,7 @@ mod tests {
                 );
                 assert_eq!(runner.state.context.context_updates(), vec![latest]);
                 assert!(runner.state.context.history()[0].1.iter().any(
-                    |item| matches!(item.as_ref(), ash_core::Item::Text(text) if text == "keep")
+                    |item| matches!(item.as_ref(), ash_core::ModelItem::Text(text) if text == "keep")
                 ));
             } else {
                 assert!(result.is_err());
@@ -2631,8 +2917,8 @@ mod tests {
         context.push(
             Input::user("history"),
             vec![
-                Arc::new(ash_core::Item::Text("previous answer".into())),
-                Arc::new(ash_core::Item::Continuation(ash_core::Continuation {
+                Arc::new(ash_core::ModelItem::Text("previous answer".into())),
+                Arc::new(ash_core::ModelItem::Continuation(ash_core::Continuation {
                     tools_hash: Some(historical_hash),
                     protocol: "anthropic".into(),
                     model: "test".into(),
@@ -2644,8 +2930,10 @@ mod tests {
         let model = FailedSummary;
         let (mut runner, mut receiver) = confirmation_runner(&model, agent, context.clone());
         let plan = Arc::new(CompactionPlan {
-            covered_part: None,
-            covered_through: MessageId::new(),
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix: context.clone(),
         });
         runner.state.compaction = Some(plan.clone());
@@ -2728,8 +3016,10 @@ mod tests {
         let mut invalid_prefix = runner.state.compaction.as_ref().unwrap().prefix.clone();
         invalid_prefix.push(Input::user("not in this execution"), vec![]);
         runner.state.compaction = Some(Arc::new(CompactionPlan {
-            covered_part: None,
-            covered_through: MessageId::new(),
+            covered: ash_core::TurnCursor::EndOfTurn {
+                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            },
+            execution: false,
             prefix: invalid_prefix,
         }));
         let accept = async {
@@ -2763,19 +3053,8 @@ mod tests {
         effects: Arc<AtomicUsize>,
     ) -> (ExecutionOutcome, Vec<Part>) {
         let session = SessionId::new();
-        let branch = ash_core::BranchId::new();
         let id = MessageId::new();
-        let mut input = Message::input(
-            MessageId::new(),
-            session,
-            branch,
-            Input::user("input"),
-            ash_core::QueueOrder(1),
-            "".into(),
-        );
-        let mut message = ash_core::Branch::root(branch, session)
-            .claim(&mut input, id, "".into())
-            .unwrap();
+        let mut confirmed = ConfirmedParts::default();
         let tool = ash_core::define_tool("effect", "effect", move |_, _: serde_json::Value| {
             let output = output.clone();
             effects.fetch_add(1, Ordering::SeqCst);
@@ -2801,16 +3080,10 @@ mod tests {
         ));
         while let Some(event) = receiver.recv().await {
             if let TestEvent::Commit(request) = event {
-                message
-                    .confirm(request.parts.clone(), request.usage)
-                    .unwrap();
-                request
-                    .reply
-                    .send(Ok(request.parts.clone().into()))
-                    .unwrap();
+                confirmed.confirm(request);
             }
         }
-        (task.await.unwrap(), message.parts)
+        (task.await.unwrap(), confirmed.parts)
     }
     #[tokio::test]
     async fn streaming_part_boundaries_bypass_the_content_throttle() {
@@ -3072,8 +3345,8 @@ mod tests {
         for kind in [MessageKind::Compaction, MessageKind::Normal] {
             for completion in [Completion::Success, Completion::Failure, Completion::Cancel] {
                 let (sender, mut receiver) = test_channel(8);
-                let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
-                let mut message = Message::compaction(MessageId::new(), &branch, String::new());
+                let id = MessageId::new();
+                let mut confirmed = ConfirmedParts::default();
                 let cancellation = CancellationToken::new();
                 let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
                 prefix.push(Input::user("old input"), Vec::new());
@@ -3085,16 +3358,18 @@ mod tests {
                             .clone()
                             .with_current(Input::user("current"), Vec::new()),
                         compaction: Some(CompactionPlan {
-                            covered_part: None,
-                            covered_through: MessageId::new(),
+                            covered: ash_core::TurnCursor::EndOfTurn {
+                                turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                            },
+                            execution: false,
                             prefix,
                         }),
                     },
                     Execution {
-                        session_id: branch.session_id,
+                        session_id: SessionId::new(),
                         kind,
-                        committer: Committer::new(message.id, sender.clone()),
-                        events: Events::new(message.id, "test".into(), sender),
+                        committer: Committer::new(id, sender.clone()),
+                        events: Events::new(id, "test".into(), sender),
                         cancellation: cancellation.clone(),
                         limits: Limits {
                             models: Arc::new(Semaphore::new(1)),
@@ -3121,20 +3396,12 @@ mod tests {
                                 }
                             }
                         }
-                        TestEvent::Commit(request) => {
-                            message
-                                .confirm(request.parts.clone(), request.usage)
-                                .unwrap();
-                            request
-                                .reply
-                                .send(Ok(request.parts.clone().into()))
-                                .unwrap();
-                        }
+                        TestEvent::Commit(request) => confirmed.confirm(request),
                         TestEvent::Tool => panic!("compaction never invokes a tool"),
                     }
                 }
                 let outcome = task.await.unwrap();
-                let part = message
+                let part = confirmed
                     .parts
                     .iter()
                     .find(|p| Some(p.id) == running_id)
@@ -3193,8 +3460,10 @@ mod tests {
                     .clone()
                     .with_current(Input::user("current"), Vec::new()),
                 compaction: Some(CompactionPlan {
-                    covered_part: None,
-                    covered_through: MessageId::new(),
+                    covered: ash_core::TurnCursor::EndOfTurn {
+                        turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                    },
+                    execution: false,
                     prefix,
                 }),
             },
@@ -3224,7 +3493,6 @@ mod tests {
             continuation_tokens: Some(20),
             retry: false,
         });
-        let branch = ash_core::Branch::root(ash_core::BranchId::new(), SessionId::new());
         let id = MessageId::new();
         let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
         prefix.push(Input::user("old"), Vec::new());
@@ -3237,13 +3505,15 @@ mod tests {
                     .clone()
                     .with_current(Input::user("current"), Vec::new()),
                 compaction: Some(CompactionPlan {
-                    covered_part: None,
-                    covered_through: MessageId::new(),
+                    covered: ash_core::TurnCursor::EndOfTurn {
+                        turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                    },
+                    execution: false,
                     prefix,
                 }),
             },
             Execution {
-                session_id: branch.session_id,
+                session_id: SessionId::new(),
                 kind: MessageKind::Normal,
                 committer: Committer::new(id, sender.clone()),
                 events: Events::new(id, "test".into(), sender),
@@ -3296,8 +3566,10 @@ mod tests {
                     .clone()
                     .with_current(Input::user("current"), Vec::new()),
                 compaction: Some(CompactionPlan {
-                    covered_part: None,
-                    covered_through: MessageId::new(),
+                    covered: ash_core::TurnCursor::EndOfTurn {
+                        turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                    },
+                    execution: false,
                     prefix,
                 }),
             },
@@ -3339,8 +3611,10 @@ mod tests {
                     .clone()
                     .with_current(Input::user("current"), Vec::new()),
                 compaction: Some(CompactionPlan {
-                    covered_part: None,
-                    covered_through: MessageId::new(),
+                    covered: ash_core::TurnCursor::EndOfTurn {
+                        turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                    },
+                    execution: false,
                     prefix,
                 }),
             },
@@ -3375,12 +3649,14 @@ mod tests {
         let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
         prefix.push(
             Input::user("old"),
-            vec![Arc::new(ash_core::Item::Text("answer".into()))],
+            vec![Arc::new(ash_core::ModelItem::Text("answer".into()))],
         );
         let mut context = prefix.clone();
         context.push(
             Input::user("retained"),
-            vec![Arc::new(ash_core::Item::Text("retained answer".into()))],
+            vec![Arc::new(ash_core::ModelItem::Text(
+                "retained answer".into(),
+            ))],
         );
         let context = context.with_current(Input::user("current"), Vec::new());
         let model = Arc::new(Scripted {
@@ -3408,8 +3684,10 @@ mod tests {
             ExecutionContext {
                 model: context,
                 compaction: Some(CompactionPlan {
-                    covered_part: None,
-                    covered_through: MessageId::new(),
+                    covered: ash_core::TurnCursor::EndOfTurn {
+                        turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                    },
+                    execution: false,
                     prefix,
                 }),
             },
@@ -3430,10 +3708,10 @@ mod tests {
         assert_eq!(resumed.history()[0].0.text(), "retained");
         let (input, items) = resumed.current().unwrap();
         assert_eq!(input.text(), "current");
-        assert!(items.iter().any(|item| matches!(item.as_ref(), ash_core::Item::Thought { text, .. } if text == "thought")));
-        assert!(items
-            .iter()
-            .any(|item| matches!(item.as_ref(), ash_core::Item::Text(text) if text == "working")));
+        assert!(items.iter().any(|item| matches!(item.as_ref(), ash_core::ModelItem::Thought { text, .. } if text == "thought")));
+        assert!(items.iter().any(
+            |item| matches!(item.as_ref(), ash_core::ModelItem::Text(text) if text == "working")
+        ));
         assert_eq!(
             items
                 .iter()
@@ -3448,7 +3726,7 @@ mod tests {
         );
         assert!(!items
             .iter()
-            .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(_))));
+            .any(|item| matches!(item.as_ref(), ash_core::ModelItem::Continuation(_))));
     }
     #[tokio::test]
     async fn inbox_compacts_confirmed_content_before_accepting_a_batch_over_the_byte_budget() {
@@ -3461,7 +3739,9 @@ mod tests {
             .with_baseline(vec![], String::new())
             .with_current(
                 Input::from("initial"),
-                vec![Arc::new(ash_core::Item::Text("x".repeat(6 * 1024 * 1024)))],
+                vec![Arc::new(ash_core::ModelItem::Text(
+                    "x".repeat(6 * 1024 * 1024),
+                ))],
             );
         let (mut runner, mut receiver) = confirmation_runner(
             &model,
@@ -3499,7 +3779,7 @@ mod tests {
             batches
         };
         let (received, batches) = tokio::join!(runner.receive(), serve);
-        assert!(received.unwrap());
+        assert!(received.unwrap().is_some());
         assert!(
             matches!(&batches[0][0].body, PartBody::Summary { progress: SummaryProgress::Finished { covered_part: Some(id), .. } } if *id == tail.id)
         );
@@ -3509,7 +3789,7 @@ mod tests {
         );
         assert_eq!(runner.state.context.summary(), Some("summary"));
         assert!(
-            matches!(runner.state.context.current().unwrap().1, [item] if matches!(item.as_ref(), ash_core::Item::Input(value) if value.as_ref() == input.as_ref()))
+            matches!(runner.state.context.current().unwrap().1, [item] if matches!(item.as_ref(), ash_core::ModelItem::Input(value) if value.as_ref() == input.as_ref()))
         );
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -3764,6 +4044,8 @@ mod tests {
         };
         (
             Runner {
+                initial_accepted: false,
+                initial_permit: None,
                 confirmed_tail: None,
                 response_boundaries: Vec::new(),
                 model,
@@ -3778,6 +4060,7 @@ mod tests {
                     tools: Arc::new(Semaphore::new(8)),
                 },
                 usage: Usage::default(),
+                stats: ModelCallStats::default(),
             },
             receiver,
         )
@@ -4126,20 +4409,8 @@ mod tests {
         agent: Agent,
         reject: bool,
     ) -> (ExecutionOutcome, Vec<Part>) {
-        let session = SessionId::new();
-        let branch = ash_core::BranchId::new();
         let id = MessageId::new();
-        let mut input = Message::input(
-            MessageId::new(),
-            session,
-            branch,
-            "input".into(),
-            ash_core::QueueOrder(1),
-            String::new(),
-        );
-        let mut message = ash_core::Branch::root(branch, session)
-            .claim(&mut input, id, String::new())
-            .unwrap();
+        let mut confirmed = ConfirmedParts::default();
         let (sender, mut receiver) = test_channel(64);
         let task = tokio::spawn(run(
             model,
@@ -4149,7 +4420,7 @@ mod tests {
                 compaction: None,
             },
             Execution {
-                session_id: session,
+                session_id: SessionId::new(),
                 kind: MessageKind::Normal,
                 committer: Committer::new(id, sender.clone()),
                 events: Events::new(id, "test".into(), sender),
@@ -4165,17 +4436,11 @@ mod tests {
                 if reject {
                     let _ = request.reply.send(Err(AppError::StorageUnavailable.into()));
                 } else {
-                    message
-                        .confirm(request.parts.clone(), request.usage)
-                        .unwrap();
-                    request
-                        .reply
-                        .send(Ok(request.parts.clone().into()))
-                        .unwrap();
+                    confirmed.confirm(request);
                 }
             }
         }
-        (task.await.unwrap(), message.parts)
+        (task.await.unwrap(), confirmed.parts)
     }
     #[tokio::test]
     async fn model_requests_observe_environment_changes_without_rewriting_the_execution_system() {
@@ -4283,7 +4548,7 @@ mod tests {
         assert!(requests[0].context.current().unwrap().1.is_empty());
         assert!(matches!(
             requests[1].context.current().unwrap().1.last().map(|item| item.as_ref()),
-            Some(ash_core::Item::Context(update)) if update == updates[0]
+            Some(ash_core::ModelItem::Context(update)) if update == updates[0]
         ));
         for request in &requests[1..] {
             let projected_updates = request
@@ -4293,7 +4558,7 @@ mod tests {
                 .1
                 .iter()
                 .filter_map(|item| match item.as_ref() {
-                    ash_core::Item::Context(update) => Some(update),
+                    ash_core::ModelItem::Context(update) => Some(update),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -4374,7 +4639,7 @@ mod tests {
                 .unwrap()
                 .1
                 .iter()
-                .any(|item| matches!(item.as_ref(), ash_core::Item::Continuation(_)));
+                .any(|item| matches!(item.as_ref(), ash_core::ModelItem::Continuation(_)));
             assert!(has_continuation);
             assert_eq!(requests[0].tools, requests[1].tools);
             assert_eq!(requests[1].tools, requests[2].tools);
@@ -4431,5 +4696,255 @@ mod tests {
         assert!(parts.is_empty());
         assert!(model.requests.lock().unwrap().is_empty());
         assert_eq!(effect.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn first_model_projection_requires_one_host_acknowledgement_before_streaming() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted(Arc<AtomicUsize>);
+        impl ModelClient for Counted {
+            fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::Text("confirmed".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ])))
+            }
+        }
+        for outcome in 0..3 {
+            let reject = outcome == 1;
+            let cancel = outcome == 2;
+            let cancellation = CancellationToken::new();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (sender, mut receiver) = test_channel(16);
+            let message = MessageId::new();
+            let run = run_with_failure(
+                Arc::new(Counted(calls.clone())),
+                Agent::new(ash_core::ModelId::new("test"), vec![]),
+                ExecutionContext {
+                    model: ModelContext::default().with_current(Input::user("input"), vec![]),
+                    compaction: None,
+                },
+                Execution {
+                    session_id: SessionId::new(),
+                    kind: MessageKind::Normal,
+                    committer: Committer::new(message, sender.clone()),
+                    events: Events::new(message, "test".into(), sender),
+                    cancellation: cancellation.clone(),
+                    limits: Limits {
+                        models: Arc::new(Semaphore::new(1)),
+                        tools: Arc::new(Semaphore::new(1)),
+                    },
+                },
+            );
+            let serve = async {
+                let mut acknowledgements = 0;
+                while let Some(event) = receiver.receiver.recv().await {
+                    match event {
+                        EngineEvent::AcceptInput { message_id, reply } => {
+                            assert_eq!(message_id, message);
+                            assert_eq!(
+                                calls.load(Ordering::SeqCst),
+                                0,
+                                "streaming may not precede the host's transaction"
+                            );
+                            acknowledgements += 1;
+                            if cancel {
+                                cancellation.cancel();
+                                drop(reply);
+                            } else {
+                                reply
+                                    .send(if reject {
+                                        Err(AppError::Conflict.into())
+                                    } else {
+                                        Ok(())
+                                    })
+                                    .unwrap();
+                            }
+                        }
+                        event => {
+                            if let Some(TestEvent::Commit(request)) = receiver.handle(event) {
+                                request.reply.send(Ok(request.parts.into())).unwrap();
+                            }
+                        }
+                    }
+                }
+                acknowledgements
+            };
+            let (report, acknowledgements) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, serve) })
+                    .await
+                    .unwrap();
+            assert_eq!(acknowledgements, 1);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(outcome == 0));
+            assert_eq!(report.stats.attempts, u64::from(outcome == 0));
+            if cancel {
+                assert!(matches!(report.error, Some(AshError::Cancelled)));
+                assert_eq!(report.outcome.result, MessageResult::Cancelled);
+            } else if reject {
+                assert!(matches!(
+                    report.error,
+                    Some(AshError::App(AppError::Conflict))
+                ));
+                assert!(matches!(report.outcome.result, MessageResult::Failed(_)));
+            } else {
+                assert!(report.error.is_none());
+                assert_eq!(
+                    report.outcome.result,
+                    MessageResult::Stopped(StopReason::EndTurn)
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn prequeued_supplements_are_confirmed_after_initial_acceptance_and_enter_the_first_request(
+    ) {
+        struct Requests(Arc<Mutex<Vec<ModelContext>>>);
+        impl ModelClient for Requests {
+            fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+                let mut contexts = self.0.lock().unwrap();
+                contexts.push(request.context);
+                assert_eq!(
+                    contexts.len(),
+                    1,
+                    "prequeued inputs belong in the first request"
+                );
+                let text = "first response";
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(ModelEvent::Text(text.into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ])))
+            }
+        }
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let (sender, mut receiver) = test_channel(32);
+        let message = MessageId::new();
+        let supplement_ids = [MessageId::new(), MessageId::new()];
+        let receipt = PartId::new();
+        let run = run_with_failure(
+            Arc::new(Requests(contexts.clone())),
+            Agent::new(ash_core::ModelId::new("test"), vec![]),
+            ExecutionContext {
+                model: ModelContext::default().with_current(Input::user("primary input"), vec![]),
+                compaction: None,
+            },
+            Execution {
+                session_id: SessionId::new(),
+                kind: MessageKind::Normal,
+                committer: Committer::new(message, sender.clone()),
+                events: Events::new(message, "test".into(), sender).with_inbox(),
+                cancellation: CancellationToken::new(),
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(1)),
+                },
+            },
+        );
+        let serve = async {
+            let mut accepted = false;
+            let mut acknowledgements = 0;
+            let mut supplied = false;
+            let mut consumed = Vec::new();
+            let mut closed = false;
+            while let Some(event) = receiver.receiver.recv().await {
+                match event {
+                    EngineEvent::AcceptInput { reply, .. } => {
+                        assert!(!accepted);
+                        accepted = true;
+                        acknowledgements += 1;
+                        reply.send(Ok(())).unwrap();
+                    }
+                    EngineEvent::Inbox { reply, .. } => {
+                        assert!(
+                            !supplied,
+                            "final response must close without polling for late reports"
+                        );
+                        let batch = if supplied {
+                            None
+                        } else {
+                            supplied = true;
+                            Some(InputBatch {
+                                part_id: receipt,
+                                inputs: supplement_ids
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, id)| InboxInput {
+                                        id: *id,
+                                        content: Arc::new(Input::user(format!(
+                                            "supplement {index}"
+                                        ))),
+                                    })
+                                    .collect(),
+                            })
+                        };
+                        assert!(reply.send(Ok(batch)).is_ok());
+                    }
+                    EngineEvent::CloseInbox { reply, .. } => {
+                        assert_eq!(consumed, supplement_ids);
+                        assert_eq!(
+                            contexts.lock().unwrap().len(),
+                            1,
+                            "prequeued supplements must already be in the first request"
+                        );
+                        closed = true;
+                        reply.send(Ok(())).unwrap();
+                    }
+                    event => {
+                        if let Some(TestEvent::Commit(request)) = receiver.handle(event) {
+                            let batch = request.parts.iter().find_map(|part| match &part.body {
+                                PartBody::Received { input_ids } => {
+                                    Some((part.id, input_ids.clone()))
+                                }
+                                _ => None,
+                            });
+                            // The target store rejects supplemental consumption before
+                            // its initial checkpoint. Baseline commits cannot satisfy it.
+                            if batch.is_some() && !accepted {
+                                request.reply.send(Err(AppError::Conflict.into())).unwrap();
+                            } else {
+                                if let Some((id, input_ids)) = batch {
+                                    assert_eq!(id, receipt);
+                                    assert!(
+                                        consumed.is_empty(),
+                                        "canonical supplements may be consumed only once"
+                                    );
+                                    consumed = input_ids;
+                                }
+                                request.reply.send(Ok(request.parts.into())).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(closed);
+            acknowledgements
+        };
+        let (report, acknowledgements) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, serve) })
+                .await
+                .unwrap();
+        assert_eq!(acknowledgements, 1);
+        assert!(report.error.is_none(), "{:?}", report.error);
+        assert_eq!(
+            report.outcome.result,
+            MessageResult::Stopped(StopReason::EndTurn)
+        );
+        assert_eq!(report.stats.attempts, 1);
+        assert_eq!(
+            report.stats.capacity_requests, 1,
+            "the retained permit must not be acquired twice"
+        );
+        let contexts = contexts.lock().unwrap();
+        assert_eq!(contexts.len(), 1);
+        let received: Vec<_> = contexts[0]
+            .current()
+            .unwrap()
+            .1
+            .iter()
+            .filter_map(|item| match item.as_ref() {
+                ash_core::ModelItem::Input(input) => Some(input.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(received, ["supplement 0", "supplement 1"]);
     }
 }

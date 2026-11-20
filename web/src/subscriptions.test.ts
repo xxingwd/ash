@@ -18,6 +18,13 @@ class Client {
     reject: (error: Error) => void;
   }[] = [];
   released: string[] = [];
+  disconnects = 0;
+  onDisconnect = () => {};
+  disconnectForRecovery() {
+    this.disconnects++;
+    this.connected = false;
+    this.onDisconnect();
+  }
   async subscribe(
     scope: Scope,
     install: (s: Snapshot) => void,
@@ -35,6 +42,9 @@ class Client {
     return new Promise<void>((resolve, reject) => this.reads.push({ method, params, resolve, reject }));
   }
 }
+const flush = async () => {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+};
 const snapshot: Snapshot = {
   history: null,
   queue_next: null,
@@ -43,14 +53,52 @@ const snapshot: Snapshot = {
   scope: { kind: 'session', session_id: 'agent' },
   projects: [],
   sessions: [],
-  messages: [],
+  turns: [],
+  items: [],
   branches: [],
 };
+const range = (id: string) => ({
+  range_id: id,
+  session_id: 'agent',
+  turn_id: 'turn',
+  start: 0,
+  end: 0,
+  before: null,
+  after: null,
+});
 describe('shared observation ownership', () => {
+  it('waits for range releases before allocating another page in the same observation', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const lease = owner.retain(snapshot.scope);
+    await lease.ready;
+    const released = owner.releaseRange('agent', 'cold-range');
+    const read = owner.communications('agent', null);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(client.reads.map((call) => call.method)).toEqual(['subscription/releaseRange']);
+    client.reads[0].resolve();
+    await released;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(client.reads.map((call) => call.method)).toEqual([
+      'subscription/releaseRange',
+      'session/communications',
+    ]);
+    client.calls[0].page(client.reads[1].params.request_id, {
+      kind: 'communications',
+      page: { entries: [], before: null },
+    });
+    await read;
+    client.reads[1].resolve();
+    lease.release();
+  });
   it('shares the same small history request across panes', async () => {
     const client = new Client();
     client.connected = true;
     const owner = new Subscriptions(client as unknown as RpcClient);
+    owner.selectedBranch = () => 'branch';
     const lease = owner.retain(snapshot.scope);
     await lease.ready;
     const first = owner.history('agent', 'branch', { kind: 'latest' });
@@ -65,16 +113,20 @@ describe('shared observation ownership', () => {
     });
     client.calls[0].page(client.reads[0].params.request_id, {
       kind: 'history',
-      range: {
-        range_id: 'range',
-        branch_id: 'branch',
-        path_head: null,
-        start_depth: 0,
-        message_ids: [],
-        before: null,
-        after: null,
+      page: {
+        range: {
+          range_id: 'range',
+          branch_id: 'branch',
+          visible_cursor: null,
+          visible_ends: [],
+          messages_complete: true,
+          turn_ids: [],
+          before: null,
+          after: null,
+        },
+        turns: [],
+        items: [],
       },
-      messages: [],
     });
     await Promise.all([first, second]);
     client.reads[0].resolve();
@@ -94,6 +146,84 @@ describe('shared observation ownership', () => {
     client.reads[1].resolve();
     await released;
     lease.release();
+  });
+  it('reconnects after a live detail release fails twice and blocks reads until restoration', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    client.onDisconnect = () => owner.reset();
+    const observation = owner.retain(snapshot.scope);
+    await observation.ready;
+    const first = owner.retainDetail('agent', 'agent', 'item');
+    const second = owner.retainDetail('agent', 'agent', 'item');
+    const loads = [first.load(), second.load()];
+    await flush();
+    const request = client.reads[0];
+    client.calls[0].page(request.params.request_id, {
+      kind: 'item_detail',
+      range_id: 'old-detail',
+      detail: { id: 'item' },
+    } as ReadPage);
+    await Promise.all(loads);
+    request.resolve();
+    first.release();
+    expect(client.reads).toHaveLength(1);
+    second.release();
+    const reopened = owner.retainDetail('agent', 'agent', 'item');
+    const failed = expect(reopened.load()).rejects.toThrow('release failed');
+    await flush();
+    expect(client.reads.map((call) => call.method)).toEqual([
+      'session/itemDetail',
+      'subscription/releaseRange',
+    ]);
+    client.reads[1].reject(new Error('release failed'));
+    await flush();
+    client.reads[2].reject(new Error('release failed'));
+    await failed;
+    expect(client.disconnects).toBe(1);
+    await expect(owner.communications('agent', null)).rejects.toThrow('会话观察尚未就绪');
+    client.calls[0].page(request.params.request_id, {
+      kind: 'item_detail',
+      range_id: 'stale',
+      detail: { id: 'item' },
+    } as ReadPage);
+    client.connected = true;
+    const restored = owner.restore();
+    await flush();
+    expect(client.calls).toHaveLength(2);
+    const next = client.reads.findLast((call) => call.method === 'session/itemDetail')!;
+    expect(next).not.toBe(request);
+    client.calls[1].page(next.params.request_id, {
+      kind: 'item_detail',
+      range_id: 'new-detail',
+      detail: { id: 'item' },
+    } as ReadPage);
+    await restored;
+    next.resolve();
+    reopened.release();
+    const release = client.reads.at(-1)!;
+    expect(release.method).toBe('subscription/releaseRange');
+    expect(release.params).toMatchObject({ range_id: 'new-detail' });
+    release.resolve();
+    await flush();
+    expect(client.disconnects).toBe(1);
+    observation.release();
+  });
+  it('ignores an obsolete release failure after the observation was replaced', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const old = owner.retain(snapshot.scope);
+    await old.ready;
+    const release = owner.releaseRange('agent', 'old');
+    old.release();
+    const current = owner.retain(snapshot.scope);
+    await current.ready;
+    client.reads[0].reject(new Error('old release failed'));
+    await expect(release).resolves.toBeUndefined();
+    expect(client.disconnects).toBe(0);
+    expect(owner.isReady(snapshot.scope)).toBe(true);
+    current.release();
   });
   it('installs a page once before its late acceptance response and shares demand', async () => {
     const client = new Client();
@@ -117,6 +247,125 @@ describe('shared observation ownership', () => {
     expect(installed).toEqual([page]);
     lease.release();
   });
+  it('rejects mismatched page kinds before publishing and releases only live ranges', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const lease = owner.retain(snapshot.scope);
+    await lease.ready;
+    const installed: ReadPage[] = [];
+    owner.page = (_, page) => installed.push(page);
+    const candidates: ReadPage[] = [
+      { kind: 'item_detail', range_id: 'live-detail', detail: { id: 'item' } } as ReadPage,
+      { kind: 'debug_items', page: { range: range('debug-range'), items: [] } },
+    ];
+    for (const page of candidates) {
+      const read = owner.communications('agent', null);
+      const outcome = read.then(
+        () => null,
+        (error) => error,
+      );
+      await flush();
+      const request = client.reads.at(-1)!;
+      client.calls[0].page(request.params.request_id, page);
+      request.resolve();
+      client.reads.find((call) => call.method === 'subscription/releaseRange')?.resolve();
+      expect(await outcome).toMatchObject({ message: '读取响应类型错误' });
+    }
+    expect(installed).toEqual([]);
+    expect(
+      client.reads.filter((call) => call.method === 'subscription/releaseRange').map((call) => call.params),
+    ).toEqual([{ subscription_id: '1', range_id: 'live-detail' }]);
+    lease.release();
+  });
+  it.each(['history', 'queue', 'timeline'] as const)(
+    'releases a late %s page without handing it to projection after switching branches',
+    async (kind) => {
+      const client = new Client();
+      client.connected = true;
+      const owner = new Subscriptions(client as unknown as RpcClient);
+      let branch = 'old';
+      owner.selectedBranch = () => branch;
+      const lease = owner.retain(snapshot.scope);
+      await lease.ready;
+      const installed: ReadPage[] = [];
+      owner.page = (_, page) => installed.push(page);
+      const read =
+        kind === 'history'
+          ? owner.history('agent', branch, { kind: 'latest' })
+          : kind === 'queue'
+            ? owner.queue('agent', branch, null)
+            : owner.timeline('agent', 'agent', 'turn', { kind: 'latest' });
+      const rejected = expect(read).rejects.toThrow('分支已变化');
+      await flush();
+      const page: ReadPage =
+        kind === 'timeline'
+          ? { kind, page: { range: range('late'), rows: [] } }
+          : kind === 'queue'
+            ? {
+                kind,
+                range_id: 'late',
+                page: { branch_id: branch, after: null, next: null, turns: [], items: [] },
+              }
+            : {
+                kind,
+                page: {
+                  range: {
+                    range_id: 'late',
+                    branch_id: branch,
+                    visible_cursor: null,
+                    visible_ends: [],
+                    turn_ids: [],
+                    messages_complete: true,
+                    before: null,
+                    after: null,
+                  },
+                  turns: [],
+                  items: [],
+                },
+              };
+      branch = 'new';
+      const request = client.reads[0];
+      client.calls[0].page(request.params.request_id, page);
+      request.resolve();
+      await rejected;
+      expect(installed).toEqual([]);
+      expect(client.reads[1].method).toBe('subscription/releaseRange');
+      expect(client.reads[1].params).toMatchObject({ subscription_id: '1', range_id: 'late' });
+      client.reads[1].resolve();
+      lease.release();
+    },
+  );
+  it('does not send a read whose observation was replaced while subscribing', async () => {
+    const client = new Client();
+    client.connected = true;
+    let acceptOld!: (id: string) => void;
+    const oldReply = new Promise<string>((resolve) => (acceptOld = resolve));
+    const subscribe = client.subscribe.bind(client);
+    client.subscribe = (...args) => {
+      const first = client.calls.length === 0;
+      const reply = subscribe(...args);
+      return first ? oldReply : reply;
+    };
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const lease = owner.retain(snapshot.scope);
+    const pending = owner.communications('agent', null).catch((error: Error) => error.message);
+    owner.reset();
+    await owner.restore();
+    acceptOld('1');
+    await flush();
+    for (const read of client.reads) {
+      client.calls[1].page(read.params.request_id, {
+        kind: 'communications',
+        page: { entries: [], before: null },
+      });
+      read.resolve();
+    }
+    expect(await pending).toBe('观察已变化');
+    expect(client.reads).toEqual([]);
+    lease.release();
+  });
+
   it('ends pending reads on release and ignores an old generation page', async () => {
     const client = new Client();
     client.connected = true;

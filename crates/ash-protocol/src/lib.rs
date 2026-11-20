@@ -13,11 +13,11 @@ mod usage;
 
 use std::sync::Arc;
 
-use ash_core::{Content, Input, Item, ModelContext};
+use ash_core::{Content, Input, ModelContext, ModelItem};
 use base64::Engine;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use strum::{Display, EnumString};
 
 /// Provider protocols supported by the adapters.
@@ -186,7 +186,7 @@ struct HttpAdapter {
 }
 
 impl HttpAdapter {
-    fn body(&self, req: ModelRequestRef<'_>) -> Result<Value, ash_core::ProtocolError> {
+    fn body(&self, req: ModelRequestRef<'_>) -> Map<String, Value> {
         let mut body = match self.config.protocol {
             Protocol::AnthropicMessages => anthropic::build_request(req),
             Protocol::Completions => completions::build_request(req),
@@ -194,8 +194,8 @@ impl HttpAdapter {
         };
         self.config
             .model_config
-            .apply_request(self.config.protocol, req.max_tokens, &mut body)?;
-        Ok(body)
+            .apply_request(self.config.protocol, req.max_tokens, &mut body);
+        body
     }
 
     fn request(
@@ -203,15 +203,13 @@ impl HttpAdapter {
         req: ModelRequestRef<'_>,
     ) -> Result<(reqwest::RequestBuilder, ash_core::RequestEstimate, String), ash_core::ProtocolError>
     {
-        let shape = self.body(req)?;
+        let shape = self.body(req);
         let output_reserve = self
             .config
             .model_config
             .prepared_output_reserve(self.config.protocol, &shape);
-        let options: serde_json::Map<String, Value> = shape
-            .as_object()
-            .into_iter()
-            .flatten()
+        let options = shape
+            .iter()
             .filter(|(key, _)| {
                 !matches!(
                     key.as_str(),
@@ -306,7 +304,7 @@ impl ModelClient for HttpAdapter {
 
 pub(crate) fn context_messages(
     context: &ModelContext,
-) -> impl Iterator<Item = (&Input, &[Arc<Item>])> {
+) -> impl Iterator<Item = (&Input, &[Arc<ModelItem>])> {
     context
         .history()
         .iter()
@@ -342,11 +340,12 @@ fn split_tool_output(call: &ash_core::ToolCall) -> (String, Vec<Content>) {
 #[cfg(test)]
 pub(crate) mod test_support {
     use ash_core::{
-        Content, Input, Item, ModelContext, ModelId, ModelRequest, ToolCall, ToolCallId, ToolOutput,
+        Content, Input, ModelContext, ModelId, ModelItem, ModelRequest, ToolCall, ToolCallId,
+        ToolOutput,
     };
     use std::sync::Arc;
 
-    pub fn request(items: Vec<Item>) -> ModelRequest {
+    pub fn request(items: Vec<ModelItem>) -> ModelRequest {
         ModelRequest {
             model: ModelId::new("test"),
             session_id: None,
@@ -360,8 +359,8 @@ pub(crate) mod test_support {
         }
     }
 
-    pub fn tool_result(id: &str, result: Result<ToolOutput, String>) -> Item {
-        Item::ToolCall(ToolCall {
+    pub fn tool_result(id: &str, result: Result<ToolOutput, String>) -> ModelItem {
+        ModelItem::ToolCall(ToolCall {
             id: ToolCallId::from_provider(id),
             name: "tool".to_string(),
             arguments: serde_json::json!({}),
@@ -414,9 +413,9 @@ mod tests {
             .context
             .append_current(
                 [
-                    Item::Text("BEFORE_UPDATE".into()),
-                    Item::Context(rule("NEW_RULE")),
-                    Item::Text("AFTER_UPDATE".into()),
+                    ModelItem::Text("BEFORE_UPDATE".into()),
+                    ModelItem::Context(rule("NEW_RULE")),
+                    ModelItem::Text("AFTER_UPDATE".into()),
                 ]
                 .into_iter()
                 .map(Arc::new),
@@ -449,12 +448,12 @@ mod tests {
             let system = body
                 .get("system")
                 .or_else(|| body.get("instructions"))
-                .unwrap_or(&body["messages"][0]["content"]);
+                .unwrap_or_else(|| &body["messages"][0]["content"]);
             assert_eq!(system.as_str(), request.system.as_deref());
             assert!(system.as_str().unwrap().contains("BASELINE_CATALOG"));
             let messages = body
                 .get("messages")
-                .unwrap_or(&body["input"])
+                .unwrap_or_else(|| &body["input"])
                 .as_array()
                 .unwrap()
                 .iter()
@@ -532,7 +531,11 @@ mod tests {
                 "/tools/0/parameters",
             ),
         ] {
-            assert_eq!(body.pointer(schema_path), Some(&expected), "{protocol}");
+            assert_eq!(
+                Value::Object(body).pointer(schema_path),
+                Some(&expected),
+                "{protocol}"
+            );
             assert_eq!(
                 request.tools.as_slice(),
                 std::slice::from_ref(&definition),
@@ -587,7 +590,11 @@ mod tests {
                 "/tools/0/parameters",
             ),
         ] {
-            assert_eq!(body.pointer(schema_path), Some(&expected), "{protocol}");
+            assert_eq!(
+                Value::Object(body).pointer(schema_path),
+                Some(&expected),
+                "{protocol}"
+            );
         }
         assert_eq!(request.tools, vec![definition]);
     }
@@ -610,7 +617,7 @@ mod tests {
         request.system = Some(system);
         request
             .context
-            .append_current([Arc::new(Item::Text("answer".into()))])
+            .append_current([Arc::new(ModelItem::Text("answer".into()))])
             .unwrap();
         let project = |request: &ModelRequest| {
             [
@@ -625,7 +632,7 @@ mod tests {
             "<context_update kind=\"instructions\">\nFROZEN_UPDATE\n</context_update>".into();
         request
             .context
-            .append_current([Arc::new(Item::Context(changed))])
+            .append_current([Arc::new(ModelItem::Context(changed))])
             .unwrap();
         for (before, after) in before.into_iter().zip(project(&request)) {
             let before = before.as_array().unwrap();
@@ -643,24 +650,24 @@ mod tests {
     #[test]
     fn completed_responses_keep_their_encoded_prefix_when_another_response_arrives() {
         let mut request = test_support::request(vec![
-            Item::Thought {
+            ModelItem::Thought {
                 text: "first thought".into(),
                 elapsed_seconds: 1,
             },
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: json!({"type": "thinking", "thinking": "first thought", "signature": "signed"}),
             }),
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "responses".into(),
                 model: "test".into(),
                 data: json!({"type": "reasoning", "id": "first", "encrypted_content": "signed"}),
             }),
-            Item::Text("first answer".into()),
-            Item::ResponseEnd,
+            ModelItem::Text("first answer".into()),
+            ModelItem::ResponseEnd,
         ]);
         let project = |request: &ModelRequest| {
             [
@@ -674,12 +681,12 @@ mod tests {
             .context
             .append_current(
                 [
-                    Item::Thought {
+                    ModelItem::Thought {
                         text: "second thought".into(),
                         elapsed_seconds: 1,
                     },
-                    Item::Text("second answer".into()),
-                    Item::ResponseEnd,
+                    ModelItem::Text("second answer".into()),
+                    ModelItem::ResponseEnd,
                 ]
                 .into_iter()
                 .map(Arc::new),
@@ -697,22 +704,22 @@ mod tests {
     #[test]
     fn invalidating_continuations_does_not_merge_completed_responses() {
         let mut request = test_support::request(vec![
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),
                 data: json!({"type": "thinking", "thinking": "private", "signature": "signed"}),
             }),
-            Item::Text("first answer".into()),
-            Item::ResponseEnd,
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Text("first answer".into()),
+            ModelItem::ResponseEnd,
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "responses".into(),
                 model: "test".into(),
                 data: json!({"type": "reasoning", "id": "private", "encrypted_content": "signed"}),
             }),
-            Item::Text("second answer".into()),
-            Item::ResponseEnd,
+            ModelItem::Text("second answer".into()),
+            ModelItem::ResponseEnd,
         ]);
         request.context.invalidate_continuations();
         for messages in [
@@ -734,11 +741,11 @@ mod tests {
     #[test]
     fn response_markers_do_not_encode_empty_assistant_messages() {
         let request = test_support::request(vec![
-            Item::ResponseEnd,
-            Item::ContinuationReset,
-            Item::Text("answer".into()),
-            Item::ResponseEnd,
-            Item::ContinuationReset,
+            ModelItem::ResponseEnd,
+            ModelItem::ContinuationReset,
+            ModelItem::Text("answer".into()),
+            ModelItem::ResponseEnd,
+            ModelItem::ContinuationReset,
         ]);
         for messages in [
             completions::build_request(request.view())["messages"].clone(),
@@ -830,21 +837,21 @@ mod tests {
 
     #[test]
     fn text_between_tools_stays_after_the_first_result_and_before_the_next_call() {
-        use ash_core::Item;
+        use ash_core::ModelItem;
         use test_support::{request, tool_result};
         let request = request(vec![
-            Item::Text("text before".into()),
+            ModelItem::Text("text before".into()),
             tool_result("call-a", Ok("result alpha".into())),
-            Item::Text("text between".into()),
+            ModelItem::Text("text between".into()),
             tool_result("call-b", Ok("result beta".into())),
-            Item::Text("text after".into()),
+            ModelItem::Text("text after".into()),
         ]);
         for body in [
             completions::build_request(request.view()),
             anthropic::build_request(request.view()),
             responses::build_request(request.view()),
         ] {
-            let wire = body.to_string();
+            let wire = serde_json::to_string(&body).unwrap();
             let ordered = [
                 "text before",
                 "result alpha",
@@ -873,7 +880,7 @@ mod tests {
             anthropic::build_request(request.view()),
             responses::build_request(request.view()),
         ] {
-            let wire = body.to_string();
+            let wire = serde_json::to_string(&body).unwrap();
             let ordered =
                 ["call-alpha", "YWI=", "call-beta", "Y2Q="].map(|text| wire.find(text).unwrap());
             assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]), "{wire}");
@@ -884,48 +891,60 @@ mod tests {
     }
 
     #[test]
-    fn received_inputs_follow_closed_tools_and_preserve_images_in_every_protocol() {
-        use ash_core::{InputOrigin, MessageId, MessageRef, SessionId, ToolOutput};
-        let source = SessionId::new();
-        let input = Input {
-            content: InputOrigin::Agent {
-                source: MessageRef {
-                    session_id: source,
-                    message_id: MessageId::new(),
-                    part_id: None,
-                },
-            }
-            .model_content(vec![
-                Content::Text("report image".into()),
+    fn received_model_inputs_keep_user_role_and_content_order_on_replay() {
+        // Adapters consume projected inputs; source wrapping is not a provider concern.
+        let report = Input {
+            content: vec![
+                Content::Text("<agent_message>report before image".into()),
                 Content::Image {
                     media_type: "image/png".into(),
                     data: vec![1, 2, 3].into(),
                 },
-            ]),
+                Content::Text("report after image</agent_message>".into()),
+            ],
         };
-        let request = test_support::request(vec![
-            test_support::tool_result("wait-call", Ok(ToolOutput::from("wait status"))),
-            ash_core::Item::Input(std::sync::Arc::new(input)),
-            ash_core::Item::Text("answer after report".into()),
+        let live = test_support::request(vec![
+            test_support::tool_result("wait-call", Ok("wait status".into())),
+            ModelItem::Input(Arc::new(report)),
+            ModelItem::Input(Arc::new(Input::user("second supplement"))),
+            ModelItem::Text("answer after reports".into()),
         ]);
-        for body in [
-            anthropic::build_request(request.view()),
-            completions::build_request(request.view()),
-            responses::build_request(request.view()),
+        let mut replay = live.clone();
+        replay.context = replay.context.finish_current();
+        for (builder, key) in [
+            (
+                completions::build_request
+                    as fn(ash_core::ModelRequestRef<'_>) -> Map<String, Value>,
+                "messages",
+            ),
+            (anthropic::build_request, "messages"),
+            (responses::build_request, "input"),
         ] {
-            let wire = body.to_string();
-            for text in [
-                source.to_string(),
-                "wait status".into(),
-                "report image".into(),
-                "AQID".into(),
-                "answer after report".into(),
-            ] {
-                assert_eq!(wire.matches(&text).count(), 1, "{text}: {wire}");
+            let body = builder(live.view());
+            assert_eq!(builder(replay.view()), body);
+            let wire = serde_json::to_string(&body).unwrap();
+            let tokens = [
+                "wait status",
+                "<agent_message>report before image",
+                "AQID",
+                "report after image</agent_message>",
+                "second supplement",
+                "answer after reports",
+            ];
+            for token in tokens {
+                assert_eq!(wire.matches(token).count(), 1, "{token}: {wire}");
             }
-            let positions = ["wait status", "report image", "AQID", "answer after report"]
-                .map(|text| wire.find(text).unwrap());
-            assert!(positions.windows(2).all(|p| p[0] < p[1]), "{wire}");
+            let positions = tokens.map(|token| wire.find(token).unwrap());
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{wire}");
+            for text in ["<agent_message>report before image", "second supplement"] {
+                let entry = body[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry.to_string().contains(text))
+                    .unwrap();
+                assert_eq!(entry["role"], "user");
+            }
         }
     }
 
@@ -1023,7 +1042,7 @@ mod tests {
 #[cfg(test)]
 mod http_tests {
     use super::*;
-    use ash_core::Item;
+    use ash_core::ModelItem;
 
     fn adapter(protocol: Protocol) -> HttpAdapter {
         HttpAdapter {
@@ -1077,7 +1096,7 @@ mod http_tests {
         });
         let mut adapter = adapter(Protocol::Completions);
         adapter.config.base_url = Some(format!("http://{address}"));
-        let request = test_support::request(vec![ash_core::Item::Text("你好".into())]);
+        let request = test_support::request(vec![ash_core::ModelItem::Text("你好".into())]);
         let prepared = adapter.prepare(request).unwrap();
         for _ in 0..2 {
             let mut stream = prepared.stream().unwrap();
@@ -1091,7 +1110,7 @@ mod http_tests {
         assert_eq!(
             prepared.estimated_tokens(),
             Some(estimate::estimate_request_shape(
-                &serde_json::from_slice::<Value>(&bodies[0]).unwrap()
+                &serde_json::from_slice::<Map<String, Value>>(&bodies[0]).unwrap()
             ))
         );
         assert_eq!(
@@ -1114,14 +1133,14 @@ mod http_tests {
                 data: json!({"type": "reasoning", "thinking": "x".repeat(8192)}),
             };
             let items = vec![
-                Item::Continuation(continuation.clone()),
-                Item::Text("answer".into()),
+                ModelItem::Continuation(continuation.clone()),
+                ModelItem::Text("answer".into()),
             ];
             let request = test_support::request(items.clone());
             let mut displayed = items;
             displayed.insert(
                 0,
-                Item::Thought {
+                ModelItem::Thought {
                     text: "x".repeat(8192),
                     elapsed_seconds: 1,
                 },
@@ -1134,7 +1153,7 @@ mod http_tests {
                     .estimated_tokens(),
             );
 
-            let text_only = test_support::request(vec![Item::Text("answer".into())]);
+            let text_only = test_support::request(vec![ModelItem::Text("answer".into())]);
             for incompatible in [
                 ash_core::Continuation {
                     tools_hash: None,
@@ -1148,8 +1167,8 @@ mod http_tests {
                 },
             ] {
                 let request = test_support::request(vec![
-                    Item::Continuation(incompatible),
-                    Item::Text("answer".into()),
+                    ModelItem::Continuation(incompatible),
+                    ModelItem::Text("answer".into()),
                 ]);
                 assert_eq!(
                     adapter.prepare(request).unwrap().estimated_tokens(),
@@ -1165,13 +1184,13 @@ mod http_tests {
     #[test]
     fn completions_estimate_counts_thoughts_and_ignores_opaque_continuations() {
         let adapter = adapter(Protocol::Completions);
-        let plain = test_support::request(vec![Item::Text("answer".into())]);
+        let plain = test_support::request(vec![ModelItem::Text("answer".into())]);
         let items = vec![
-            Item::Thought {
+            ModelItem::Thought {
                 text: "x".repeat(8192),
                 elapsed_seconds: 1,
             },
-            Item::Text("answer".into()),
+            ModelItem::Text("answer".into()),
         ];
         let request = test_support::request(items.clone());
         assert!(
@@ -1181,7 +1200,7 @@ mod http_tests {
         let mut with_payload = items;
         with_payload.insert(
             0,
-            Item::Continuation(ash_core::Continuation {
+            ModelItem::Continuation(ash_core::Continuation {
                 tools_hash: None,
                 protocol: "anthropic".into(),
                 model: "test".into(),

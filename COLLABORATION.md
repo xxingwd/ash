@@ -1,8 +1,8 @@
 # 协作契约
 
 Session 保存 parent_id/root_id；单 Runtime 独占投递、调度、等待、取消和权限校验。
-Agent 只在执行 Message 时运行，空闲会话仍可持久接收输入。Message 保存正文，Received Part
-保存本地输入的接收位置；工具结果只返回操作信息，不夹带其他 Agent 的报告。
+Agent 只在执行 Turn 时运行，空闲会话仍可持久接收输入。`ItemBody::Message` 统一保存输入
+与助手正文；工具结果只返回操作信息，不夹带其他 Agent 的报告。输入 ItemId 与执行 TurnId 不同。
 
 ## 受信程序入口
 
@@ -21,40 +21,70 @@ Workflow 等待另行建模。完整公开 API、保留期与示例见 [程序�
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| spawn_agent | name、message、profile?（default/explore/review）、request_id? | 根创建直属子，必带名称和首任务；省略 Profile 固定使用 default，不继承协调 Profile；事务返回 agent_id/message_id |
+| spawn_agent | name、message、profile?（default/explore/review）、request_id?、workspace? | 根创建直属子，必带名称和首任务；省略 Profile 固定使用 default；省略 workspace 继承当前位置，显式值须经当前范围检查；事务返回 agent_id/input_item_id |
 | send_message | agent_id、message | 向父或直属子投递 Inject 输入；入队即返回 |
 | followup_task | agent_id、message、request_id? | 根向直属子投递 Followup 输入；可继续使用已有子 Agent |
 | wait_agent | agent_ids?、timeout? | 等待输入或任一目标就绪；返回原因和状态，不消费正文 |
-| list_agents | 空对象 | 查询自己、父和直属子；不启用调度 |
+| list_agents | 空对象 | 查询自己、父和直属子；只返回 `id`、`name`、`relation`、`status`、`queued`，不启用调度 |
 | interrupt_agent | agent_id | 根停止直属子并等待收尾，保留会话、历史和排队输入 |
-| bot_reply | request_id、message | 仅已注册 Bot 根可用；宿主解析已认领的原始通道请求，持久保存回复意图，不猜测目标 |
+| list_workspaces | 空对象 | 查询自身固定位置及 Bot 额外允许位置的有限元数据；不访问文件或启动资源 |
+| query_workspace_agents | workspace | 按可见工作区查询最多 200 个摘要；可见不等于可控制，controllable 表达直属子可取消关系，can_start_work 另查当前范围 |
 
-普通根可用六个工具；子仅可用 send_message、wait_agent、list_agents。新 Profile 的工具选择
-仍可从角色上限中收窄，不能扩权。Bot 默认不选 wait；完成报告自动授权另起协调轮次。
+`list_agents` 的 `id` 可用于工具参数 `agent_id`。`relation` 为 `self`、`parent` 或 `child`；
+`status` 为 `running`、`queued`、`paused`、`stopping` 或 `idle`。`queued` 是排队输入数。
+模型工具不返回 Profile、系统提示词或完整会话数据。
+
+原六个协作操作保持；另有只读工作区查询工具。子仍不能 spawn/followup/interrupt，查询只在自身
+范围，不继承 Bot 的额外 grants。Profile 可以收窄工具，不能扩大实际角色授权。Bot 只使用协作与工作区查询工具，
+文件、Shell 和网页操作由子 Agent 执行；终态报告仍仅在当前启用且无暂停／停止屏障时授权另起执行。
 工具根据可信 ToolContext
 构造来源，每次调用验证当前执行与关系。历史来源、Copy 和 Agent 概览不赋予控制权。
-根不能向无关会话发送，子不能继续创建子树。所有 Agent 共用工作目录，不提供文件归属或隔离。
+根不能向无关会话发送，子不能继续创建子树。默认子继承父创建时固定的工作区引用；可信 Rust
+调用方可显式选择已有 Project 资源；普通模型根只选当前位置，Bot 根只选 self＋额外允许项目。
+产品归属和控制树不变，目录预检后最终接纳仍重查授权，撤权禁止新工作但不阻止取消／报告。
+工作区不是文件隔离或跨 Session 控制授权，详见[工作区](docs/workspaces.md)。
 
 spawn_agent 的 name 必填且非空，简短稳定地表达可复用职责（如“协作模块开发”），写入现有
 Session.name，不要求唯一；profile 约束能力，message 描述首任务。后续寻址仍使用 agent_id，
 名称不替代身份，也不新增 purpose 或数据库字段。
 
-spawn 的会话和首输入身份、send/followup 的输入身份由当前工具 PartId 稳定导出；同一调用重试
-返回同一事实，改变参数会冲突。不同工具调用创建不同输入，不接受模型指定来源或通知返回地址。
+spawn 的会话和首输入身份、send/followup 的输入身份由可信 Invocation 的稳定 v5 身份导出；
+creation ledger 保存原调用与结果，同一调用重试返回同一事实，改变参数冲突，不重建子会话。
+工具的临时身份可作来源归属，不证明已有持久工具 Item，也不授予权限；不同调用不接受模型
+指定来源或通知返回地址。宿主 OperationId 与工具 Invocation 分别鉴权后共用事务和调度内核。
+
+## 可选 Goal 事实
+
+根可通过被Profile选中的 read_goal/update_goal 管理自身Goal；它们是独立目标来源工具，不是
+新的协作关系或启动许可。参数不携caller/target，角色来自可信ToolContext；子不获得父Goal
+访问权。完成主张的证据在同一CAS事务核对Store已确认的自身／直属子已确认 Item／Turn，不因同
+工作区或展示可见就可引用其他根。updated_by是业务操作来源，可先于工具结果确认；不是
+已确认或verified证明。Pause/Active/Block/Complete/Clear都不调度、取消执行或撤销同批副作用。
+Copy不复制Goal，同Session的Fork保当前目标但撤销已有续跑资格。普通非Bot根可由可信App/RPC
+显式arm有限授权，模型/子没有arm工具，工作区可见性不授予它。Runtime等待整个控制树idle和
+已接受队列，自动输入用typed Goal来源并与claim原子保存；子任务实际调用不等同根续跑轮数。
+对子的新鲜人工输入/活动取消也按root撤未来资格，精确重放不误撤新授权。Stop/分支/目标编辑/
+归档/删除/重启同样不保留grant；到轮数/无进展/期限等待人工而不回滚已有效果。Bot继续原
+渠道enablement调度，本阶段不与Goal grant叠加。详见[Goal](docs/goals.md)。
 
 ## 委派策略
 
 协作提示词要求按实际收益选择委派，而不是因为工具可用就创建子 Agent。考虑任务交接、重复探索和
-结果整合的成本；普通执行 Profile 将简单、紧耦合和阻塞眼前下一步的工作留在本地。Bot 等纯协调
-Profile 仍委派项目工作，但按完整任务组织，不机械地为调查、实现、验证各建一个子 Agent。
+结果整合的成本；包括 Bot 在内的通用助手可本地处理简单任务，需要委派时按完整任务组织，
+不机械地为调查、实现、验证各建一个子 Agent。
 
 相关工作与已有子的职责、上下文及 Profile 匹配时，优先 followup_task 复用；职责不同或需要独立
 视角时再创建新子。名称描述职责，不照抄单次任务或按阶段命名。委派时提供清晰边界与必要上下文，
 不重复执行已委派的工作，并行修改避免文件交叠。
-父继续处理不交叠的工作，仅在下一步需要报告时等待；Bot 保持不等待、由报告触发后续协调的策略。
+父继续处理不交叠的工作，仅在下一步需要报告时等待；Bot 不为收集终态报告而轮询或占住执行，
+由报告按现有许可规则触发后续执行。
 这些是模型的决策指引，不改变工具权限、调度或数量限制。
 
 ## 输入与调度
+
+推进规则集中在内部 `progression`：输入只提出意图，Runtime 根据当前状态授予现有 Scheduler 许可，
+Store 的 claim／完成事务仍拥有原子事实。来源、模式、持久 Bot enablement、进程许可与停止屏障
+不能合并。完整规则和回归映射见 [推进策略](docs/progression.md)；此提取不改变默认行为或协议。
 
 | 投递方式 | 空闲时 | 执行中 |
 | --- | --- | --- |
@@ -67,15 +97,17 @@ Profile 仍委派项目工作，但按完整任务组织，不机械地为调查
 授予调度资格。进度消息保持 Inject；Closing 不重新打开。Bot 委派必带原始 request_id，
 关联与子任务输入同事务保存，报告按执行实际认领/消费的任务恢复请求引用，复用子 Agent 不覆盖路由。
 详见 [Bots](docs/bots.md)。
-来源 InputOrigin 和投递 InputMode 分开建模。运行中只能接收 Steer 和 Inject，Inject 不启动其他任务。
+来源 MessageSource 和投递 InputMode 分开建模。运行中只能接收 Steer 和 Inject，Inject 不启动其他任务。
 用户可将已排队的 Followup 提升为 Steer，提升绑定当前执行；执行结束或恢复时未消费的提升回退
 为 Followup。原始提交模式不可变，同身份重试仍按原始请求比较。显式 Resume 一次性允许只含
 Inject 的队列启动；存在非 Inject 输入时优先以最早的非 Inject 为首输入，否则以最早 Inject 启动。
 
-工具批次闭合后、请求模型前，执行按 QueueOrder 预留有界输入；Received 仅引用本地 MessageId。
-候选状态包含输入和最新有效 Context，预算校验及必要压缩成功后，Received、Parts、用量和
-Consumed 关联在同一事务确认。确认失败释放预留，正文仍 Queued；确认成功后不重复接收。
-首输入沿历史主链认领，后续输入在执行内接收，不各自启动一个新执行。
+输入先持久为拥有原始 ItemId 的 Pending Turn；准入让原 Turn 进入 Running，但并不等于已消费。
+首输入只有在真实准备成功、取得模型 owned permit 并确认后才被接受，同一 permit 用于首次实际
+stream；不存在伪造的 provider receipt。后续输入在工具批次闭合后按 QueueOrder 预留，候选状态、
+预算和必要压缩先校验。确认事务原子移动 canonical Item、消解空 Pending Turn，并提交已确认输出、
+provider、累计用量与 `consumed_through`。失败释放预留且输入仍待处理；成功后不重复接收。
+模型侧 Received 是 engine 临时投影，不是第二份持久正文或在线队列表。
 
 正常无工具最终回复经 Runtime 串行收口，从 Open 变为 Closing，不再读取待接收输入或请求模型。
 最终回复生成期间到达的输入保留在队列中；Followup 和 Steer 授权下一轮，Inject 不重开执行。
@@ -83,9 +115,8 @@ Consumed 关联在同一事务确认。确认失败释放预留，正文仍 Queu
 Resume 明确授权处理已有输入，包括只有 Inject 的情况。CLI drain 不等待空闲 Inject 队列。
 
 LoopControl::Yield 保留为公开工具扩展能力；内置协作工具当前不产生它。它在工具批次确认后结束
-当前执行，不承担等待或接收报告的职责，历史 MessageResult::Yielded 保持原语义。
-MessageResult::Preserved 只用于 Edit 物化的历史前缀，明确不是执行结果；旧执行记录及其
-Delivery、时间和用量均不迁移、不改写。
+当前执行，不承担等待或接收报告的职责。Edit 用精确 ThroughItem 游标表示历史前缀，不伪造
+Preserved 执行；原执行、输入、时间和用量均不改写。
 
 ContextUpdate 继续按已有 prepare 生命周期维护可覆盖状态，不进入邮箱，不因读取而清除。
 wait 不替换插件机制；准备观察、revision、能力更新及确认路径继续使用现有 Extension。
@@ -100,8 +131,7 @@ wait_agent 是执行内临时注册，不持久化。timeout 默认 30 秒，允
 目标删除返回 deleted；旧结果不会覆盖目标当前 running/queued 状态。
 
 返回 reason 为 input_available、target_ready、timed_out 或 no_targets，附目标状态元数据。
-当前会话任意待接收输入会结束它的全部等待，包括同一工具批次稍后注册的等待；正文随后经
-Received 统一接收。任一目标就绪即可结束，继续等其余目标时需再次调用 wait_agent。
+当前会话任意待接收输入会结束它的全部等待，包括同一工具批次稍后注册的等待；正文随后在下一安全边界按 canonical Item 顺序接收。任一目标就绪即可结束，继续等其余目标时需再次调用 wait_agent。
 
 等待不占模型或普通工具许可。最多 32 个等待执行和 32 个可运行执行，总活动执行不超过 64；
 同一执行的并行等待共享一个名额。取消、超时和执行结束只移除等待，不取消子执行；Stop、
@@ -110,7 +140,7 @@ interrupt_agent 等显式操作才控制目标执行。重启不恢复旧等待�
 ## 完成通知
 
 每个普通子执行产生一次 Inject AgentFinished 输入，不按收到的每条请求分别回送。
-执行终态与通知入队为同一个 SQLite 事务，通知身份由执行 MessageId 稳定生成。
+执行终态与通知入队为同一个 SQLite 事务，通知输入 ItemId 由执行 TurnId 稳定生成。
 返回最终文本、图片和工具附件的有界内容，省略时明确标记，不回送推理和完整工具日志。
 执行结束不代表业务成功。手动压缩不产生通知。
 
@@ -120,31 +150,36 @@ interrupt_agent 等显式操作才控制目标执行。重启不恢复旧等待�
 
 ## 历史与展示
 
-快照提供有界消息、队列和通信预览；Received 只含身份。消息概览的 user_receipts 只投影真实
-用户输入的接收 Part、位置和身份，Web 按会话批量读取并直接展示这些用户输入；纯 Agent 接收
-仍在过程内按需展开，正文与图片仍属于原输入。通信预览、主链历史和 Received 引用共享同一
-Message 事实；消费更新不重投递，重连不重新入队。
-来源展示使用 typed origin，不能解析正文 XML 猜测作者。
+公开快照提供有界 Turn 概览、Item 页、队列及来源预览；显式 ItemDetail 按租约读取，图片按
+SessionId／ItemId／content_index 单独读取。输入与助手消息共享 canonical Item，不再暴露永久
+Received 表或用正文推断来源。实时详情 UTF-16 增量必须匹配租约和偏移，缺口、撤回或重连时
+重新取得基线。可信 Rust App 可导出完整事实，但这不是公开 RPC 的权限或载荷契约。
 
-Fork 共享同 Session 历史，队列不转移。Regenerate 仅允许原首输入为本人输入的执行，并只重新
-入队该首输入；后续已接收输入不重排。Edit 本人已消费输入时，在消费执行父节点后分支，按所选
-路径的接收 Part 精确保留该输入之前的已确认前缀；同一 receipt 只保留位于其前的输入，前缀为
-空时不物化 assistant Message。新前缀使用全新 Message/Part 身份、不携 provider、usage 为零，
-终态 Preserved 表示历史物化而非一次执行，且开始与结束时间相同、不虚构耗时。原输入及其
-Delivery 不动，旧分支、后续输入和消费关联保持原样；编辑只返回草稿，不重新入队。通知首输入
-的执行不能重新生成。编辑 Claimed 首输入仍在其之前分支并返回草稿，同样不改写原执行。
+Fork 共享同 Session 历史且队列不转移；Regenerate 只对原首输入为本人输入的执行重新入队首输入。
+Edit 已消费输入以 ThroughItem 精确保留之前的确认前缀并返回原输入草稿，不创建虚构执行或
+重写原输入、后缀和用量。Copy 生成独立根，复制持久 Turn／Item／Branch、历史 token 用量、图片
+及摘要游标并重映射内部引用；不复制 Goal／grant、Bot 执行资格、控制权、子树、调度许可或等待。
+外部来源只保留历史身份；删除原来源后独立副本仍可读。历史操作不回滚外部效果。
 
-Copy 生成独立根，复制完整持久事实并重映射本地 Message/Part/Branch、Received 和摘要游标；
-外部来源只保留历史身份，不复制控制权、子树、调度资格和等待。删除原来源后副本仍能重放图片。
-所有历史操作均不回滚已经发生的文件修改和外部效果。
+来源以 Item／Turn／Invocation／Selection／Slice 精确表达。工具 Invocation 可引用尚未持久化的
+临时工具身份，只用于归属；Goal 完成证据必须是已确认且在允许控制域内的事实，历史引用或工作区
+可见性都不是授权。
 
 ## 调用示例
 
 根可并行调用 `spawn_agent({"name":"输入链路审查","message":"检查输入确认链路","profile":"review"})` 与
 `spawn_agent({"name":"模型协议探索","message":"检查模型适配器","profile":"explore"})`；每次返回
-`{"agent_id":"<SessionId>","message_id":"<MessageId>"}`，仅表示创建及投递成功。
+`{"agent_id":"<SessionId>","input_item_id":"<ItemId>"}`，仅表示创建及投递成功。
 随后调用 `wait_agent({"agent_ids":["<A>","<B>"],"timeout":30})`。
 若返回 `{"reason":"input_available","agents":[{"agent_id":"<A>","state":"idle"},
-{"agent_id":"<B>","state":"running"}]}`，正文会经 Received 进入下一模型请求；
+{"agent_id":"<B>","state":"running"}]}`，正文会作为确认后的输入 Item 进入下一模型请求；
 之后只对 B 再次等待。最终业务是否通过仍由报告正文与证据判断。
 省略可选参数即可使用默认值，不能用空字符串代替未提供的 profile。
+
+## 启动迁移边界
+
+默认在线模型是 schema 35／RPC 15，使用同一个 Runtime、Store 和 Scheduler；不保留并行的旧
+Message／Part 队列或双写。schema 27 的冻结 Message／Part／delivery 解码位于 `ash-migrate` 的私有迁移模块，
+只在启动恢复前或停机命令中转换。转换保留输入 Item 身份、历史原始参数、创建 ledger 和已接受收据；无证据的旧
+来源或冲突拒绝，不能用当前名称、Profile、模型或启停状态猜测。工具与输入旧 UUID 碰撞时使用
+确定性 v5 映射，不造永久别名。迁移或读取不自动发送、恢复调度或授予权限。

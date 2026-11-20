@@ -39,19 +39,20 @@ impl ModelClient for OversizedAnswer {
         let release = self.release.clone();
         let text = self.text.clone();
         Ok(Box::pin(
-            futures::stream::once(async move {
-                release.notified().await;
-                Ok(ModelEvent::Text(text))
-            })
-            .chain(futures::stream::iter([
-                Ok(ModelEvent::Usage(ash_core::ModelUsage {
-                    input_tokens: Some(7),
-                    output_tokens: Some(3),
-                    complete: true,
-                    ..Default::default()
-                })),
-                Ok(ModelEvent::Stop(StopReason::EndTurn)),
-            ])),
+            futures::stream::iter([Ok(ModelEvent::Text("prefix".into()))])
+                .chain(futures::stream::once(async move {
+                    release.notified().await;
+                    Ok(ModelEvent::Text(text))
+                }))
+                .chain(futures::stream::iter([
+                    Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(3),
+                        complete: true,
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ])),
         ))
     }
 }
@@ -62,19 +63,14 @@ async fn oversized_completion_without_observers_keeps_running_queued_work() {
     let model = OversizedAnswer::new("\"".repeat(5 * 1024 * 1024));
     let app = open(dir.path(), model.clone()).await;
     let session = root(&app, dir.path()).await;
-    send(&app, session, MessageId::new(), "large answer".into(), None)
+    send(&app, session, ItemId::new(), "large answer".into(), None)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), model.started.notified())
         .await
         .unwrap();
-    let execution = app
-        .session(session)
-        .await
-        .unwrap()
-        .active_message_id
-        .unwrap();
-    send(&app, session, MessageId::new(), "next answer".into(), None)
+    let execution = app.session(session).await.unwrap().active_turn_id.unwrap();
+    send(&app, session, ItemId::new(), "next answer".into(), None)
         .await
         .unwrap();
     model.release.notify_one();
@@ -83,33 +79,49 @@ async fn oversized_completion_without_observers_keeps_running_queued_work() {
         .unwrap()
         .unwrap();
 
-    let message = app.message(execution).await.unwrap();
-    assert_eq!(
-        message.result(),
-        Some(&MessageResult::Stopped(StopReason::EndTurn))
-    );
+    let turn = app.turn(execution).await.unwrap();
     assert!(matches!(
-        app.public_message(session, execution).await,
-        Err(AshError::App(AppError::MessageTooLarge { message_id })) if message_id == execution
+        turn.state,
+        ash_core::TurnState::Finished {
+            result: TurnResult::Stopped(StopReason::EndTurn),
+            ..
+        }
     ));
+    let history = app.export_history(session).await.unwrap();
+    let (_, items) = history
+        .iter()
+        .find(|(turn, _)| turn.id == execution)
+        .unwrap();
+    let answer = items
+        .iter()
+        .find(|item| {
+            matches!(
+                &item.body,
+                ItemBody::Message {
+                    source: ash_core::MessageSource::Assistant,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(matches!(app.public_item(session, answer.id).await,
+        Err(AshError::App(AppError::ItemTooLarge { item_id })) if item_id == answer.id));
     let view = app.session(session).await.unwrap();
-    assert_eq!(view.active_message_id, None);
+    assert_eq!(view.active_turn_id, None);
     assert_eq!(view.queued, 0);
     assert_eq!(
         view.last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn oversized_completion_only_closes_observers_covering_that_message() {
+async fn oversized_completion_only_closes_observers_leasing_that_item() {
     let dir = tempfile::tempdir().unwrap();
-    let empty = crate::PartView::new(&Part::text(""), crate::PartDurability::Confirmed, 0).unwrap();
-    let overhead = serde_json::to_vec(&empty).unwrap().len();
-    // Each quote takes two JSON bytes. The part fits, but the completed message envelope does not.
-    let model = OversizedAnswer::new("\"".repeat((crate::MESSAGE_BYTES - overhead - 16) / 2));
+    // Quotes expand to two JSON bytes; the complete detail exceeds its byte limit.
+    let model = OversizedAnswer::new("\"".repeat(crate::DETAIL_BYTES / 2));
     let app = open(dir.path(), model.clone()).await;
     let session = root(&app, dir.path()).await;
     let project = app.session(session).await.unwrap().session.project_id;
@@ -150,19 +162,70 @@ async fn oversized_completion_only_closes_observers_covering_that_message() {
     .await
     .unwrap();
     project_observer.recv().await.unwrap();
-
-    send(&app, session, MessageId::new(), "large answer".into(), None)
+    send(&app, session, ItemId::new(), "large answer".into(), None)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), model.started.notified())
         .await
         .unwrap();
-    let execution = app
-        .session(session)
-        .await
-        .unwrap()
-        .active_message_id
-        .unwrap();
+    let execution = app.session(session).await.unwrap().active_turn_id.unwrap();
+    let item_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match affected.recv().await {
+                Some(Observed::Change { change, .. }) => {
+                    if let Change::ItemUpdate { update } = change.as_ref() {
+                        if update.turn_id == execution
+                            && matches!(
+                                &update.item.body,
+                                crate::ItemPreview::Message {
+                                    source: crate::MessageSourcePreview::Assistant,
+                                    ..
+                                }
+                            )
+                        {
+                            break update.item.id;
+                        }
+                    }
+                }
+                Some(Observed::Closed { reason }) => {
+                    panic!("observer closed before lease: {reason}")
+                }
+                None => panic!("observer ended before lease"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    app.read(
+        affected.id(),
+        1,
+        "detail".into(),
+        crate::ReadRequest::ItemDetail {
+            session_id: session,
+            item_id,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match affected.recv().await {
+                Some(Observed::Page {
+                    request_id,
+                    page: crate::ReadPage::ItemDetail { .. },
+                    ..
+                }) if request_id == "detail" => break,
+                Some(Observed::Closed { reason }) => {
+                    panic!("observer closed before completion: {reason}")
+                }
+                None => panic!("observer ended before detail lease"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
     model.release.notify_one();
     let reason = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -175,34 +238,27 @@ async fn oversized_completion_only_closes_observers_covering_that_message() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        reason,
-        AppError::MessageTooLarge {
-            message_id: execution
-        }
-    );
+    assert_eq!(reason, AppError::ItemTooLarge { item_id });
     tokio::time::timeout(Duration::from_secs(10), app.drain(session))
         .await
         .unwrap()
         .unwrap();
-    let message = app.message(execution).await.unwrap();
-    assert_eq!(
-        message.result(),
-        Some(&MessageResult::Stopped(StopReason::EndTurn))
+    assert!(matches!(
+        app.turn(execution).await.unwrap().state,
+        ash_core::TurnState::Finished {
+            result: TurnResult::Stopped(StopReason::EndTurn),
+            ..
+        }
+    ));
+    assert!(
+        matches!(app.public_item(session, item_id).await, Err(AshError::App(AppError::ItemTooLarge { item_id: id })) if id == item_id)
     );
-    let visible = crate::MessageView::new(&message);
-    assert!(serde_json::to_vec(&visible).unwrap().len() > crate::MESSAGE_BYTES);
-    assert!(visible
-        .parts
-        .iter()
-        .all(|part| serde_json::to_vec(part).unwrap().len() <= crate::MESSAGE_BYTES));
     assert_eq!(*unaffected.closed.borrow(), None);
     assert_eq!(*project_observer.closed.borrow(), None);
-
     send(
         &app,
         other_session,
-        MessageId::new(),
+        ItemId::new(),
         "normal answer".into(),
         None,
     )
@@ -211,26 +267,13 @@ async fn oversized_completion_only_closes_observers_covering_that_message() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match unaffected.recv().await {
-                Some(Observed::Change { change, .. }) => {
-                    if let Change::MessageUpdate { update } = change.as_ref() {
-                        if matches!(
-                            &update.state,
-                            Some(ash_core::MessageState::Assistant {
-                                execution: ash_core::MessageExecution::Finished { .. }
-                            })
-                        ) {
-                            break;
-                        }
-                    }
-                }
+                Some(Observed::Change { change, .. }) if matches!(change.as_ref(), Change::TurnUpdate { update } if matches!(&update.state, Some(ash_core::TurnState::Finished { .. }))) => break,
                 Some(Observed::Closed { reason }) => panic!("unrelated observer closed: {reason}"),
-                Some(_) => {}
                 None => panic!("unrelated observer ended"),
+                _ => {}
             }
         }
-    })
-    .await
-    .unwrap();
+    }).await.unwrap();
     assert_eq!(*project_observer.closed.borrow(), None);
     app.shutdown().await.unwrap();
 }

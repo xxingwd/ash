@@ -1,31 +1,24 @@
-use crate::{Cli, Command};
+use crate::Command;
 use anyhow::Result;
-use ash_app::{App, Change, MessageUpdate, Observed, PartOperation, Scope};
-use ash_core::{Message, MessageId, MessageResult, PartBody, PartId, Role, SessionId};
+use ash_app::{
+    App, AppConfig, Change, ItemDurability, ItemPreview, ItemUpdate, MessageSourcePreview,
+    Observed, Scope,
+};
+use ash_core::{Item, ItemBody, ItemId, MessageContent, MessageSource, SessionId, TurnResult};
 use std::{collections::HashSet, io::Write, sync::Arc};
 use tokio::io::AsyncBufReadExt;
 
-pub async fn run(mut cli: Cli) -> Result<()> {
-    let command = cli.command.take();
-    let app = Arc::new(
-        App::load(ash_app::AppConfig {
-            data_dir: cli.data_dir.unwrap_or_else(ash_core::ash_data_dir),
-            model: cli.model,
-            profile: cli.profile,
-            skill: cli.skill,
-        })
-        .await?,
-    );
+pub async fn run(command: Command, config: AppConfig) -> Result<()> {
+    let app = Arc::new(App::load(config).await?);
     let result = async {
         match command {
-            Some(Command::Web { host, port }) => {
+            Command::Web { host, port } => {
                 let listener =
                     tokio::net::TcpListener::bind(ash_web::local_addr(&host, port)?).await?;
                 println!("Ash web interface: http://{}", listener.local_addr()?);
                 ash_web::serve(app.clone(), listener).await
             }
-            Some(Command::Run { prompt, .. }) => run_print(app.clone(), prompt).await,
-            None => unreachable!("no-argument help is handled before starting the host"),
+            Command::Run { prompt, .. } => run_print(app.clone(), prompt).await,
         }
     }
     .await;
@@ -62,7 +55,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
         .await?;
     app.followup(
         app.session(id).await?.session.selected_branch_id,
-        MessageId::new(),
+        ItemId::new(),
         input,
         None,
     )
@@ -83,10 +76,9 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
             },
             event = observer.recv(), if observing => match event {
                 Some(Observed::Change { change, .. }) => {
-                    if let Change::MessageUpdate { update } = change.as_ref() {
-                        let parts = confirmed_parts(update, &printer.printed);
-                        if !parts.is_empty() {
-                            let text = app.confirmed_text(update.message_id, parts).await?;
+                    if let Change::ItemUpdate { update } = change.as_ref() {
+                        if let Some(item) = confirmed_item(update, &printer.printed) {
+                            let text = app.confirmed_text(update.turn_id, vec![item]).await?;
                             printer.text(text.iter().map(|(id, text)| (*id, text.as_str())))?;
                         }
                     }
@@ -97,14 +89,16 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
             },
         }
     }
-    for message in app.export_history(id).await? {
-        printer.message(&message)?;
+    for (_, items) in app.export_history(id).await? {
+        for item in &items {
+            printer.item(item)?;
+        }
     }
     writeln!(printer.output)?;
     let view = app.session(id).await?;
     match view.last_result {
-        Some(MessageResult::Failed(error)) => anyhow::bail!("{error}"),
-        Some(MessageResult::Cancelled | MessageResult::Interrupted) => {
+        Some(TurnResult::Failed(error)) => anyhow::bail!("{error}"),
+        Some(TurnResult::Cancelled | TurnResult::Interrupted) => {
             anyhow::bail!("execution did not complete")
         }
         _ => {}
@@ -115,22 +109,23 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     );
     Ok(())
 }
-fn confirmed_parts(update: &MessageUpdate, printed: &HashSet<PartId>) -> Vec<PartId> {
-    update
-        .operations
-        .iter()
-        .flat_map(|operation| match operation {
-            PartOperation::Confirm { part_ids } => part_ids.as_slice(),
-            _ => &[],
-        })
-        .copied()
-        .filter(|id| !printed.contains(id))
-        .collect()
+fn confirmed_item(update: &ItemUpdate, printed: &HashSet<ItemId>) -> Option<ItemId> {
+    let item = &update.item;
+    (item.durability == ItemDurability::Confirmed
+        && matches!(
+            &item.body,
+            ItemPreview::Message {
+                source: MessageSourcePreview::Assistant,
+                ..
+            }
+        )
+        && !printed.contains(&item.id))
+    .then_some(item.id)
 }
 
 struct Printer<W> {
     output: W,
-    printed: HashSet<PartId>,
+    printed: HashSet<ItemId>,
 }
 impl<W: Write> Printer<W> {
     fn new(output: W) -> Self {
@@ -141,7 +136,7 @@ impl<W: Write> Printer<W> {
     }
     fn text<'a>(
         &mut self,
-        parts: impl IntoIterator<Item = (PartId, &'a str)>,
+        parts: impl IntoIterator<Item = (ItemId, &'a str)>,
     ) -> std::io::Result<()> {
         for (id, text) in parts {
             if self.printed.insert(id) {
@@ -150,14 +145,23 @@ impl<W: Write> Printer<W> {
         }
         self.output.flush()
     }
-    fn message(&mut self, message: &Message) -> std::io::Result<()> {
-        if message.role() != Role::Assistant {
+    fn item(&mut self, item: &Item) -> std::io::Result<()> {
+        let ItemBody::Message {
+            source: MessageSource::Assistant,
+            content,
+            ..
+        } = &item.body
+        else {
             return Ok(());
+        };
+        if self.printed.insert(item.id) {
+            for value in content {
+                if let MessageContent::Text { text } = value {
+                    self.output.write_all(text.as_bytes())?;
+                }
+            }
+            self.output.flush()?;
         }
-        self.text(message.parts.iter().filter_map(|part| match &part.body {
-            PartBody::Text { text } => Some((part.id, text.as_str())),
-            _ => None,
-        }))?;
         Ok(())
     }
 }
@@ -165,72 +169,78 @@ impl<W: Write> Printer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn only_confirmed_unprinted_parts_trigger_text_reads() {
-        let part = ash_core::Part::text("temporary");
-        let mut update = MessageUpdate {
+    use ash_app::{ItemOverview, MessageContentView};
+    use ash_core::TurnId;
+
+    fn item(source: MessageSource, text: &str) -> Item {
+        Item {
+            id: ItemId::new(),
             session_id: SessionId::new(),
-            message_id: MessageId::new(),
-            state: None,
-            overview: None,
-            parts: vec![],
-            operations: vec![
-                PartOperation::Append {
-                    part_id: part.id,
-                    offset: ash_app::Utf16Units(0),
-                    text: "delta".into(),
-                },
-                PartOperation::FinishReasoning {
-                    part_id: part.id,
-                    elapsed_seconds: 1,
-                },
-                PartOperation::StartTool {
-                    part_id: part.id,
-                    preview: Default::default(),
-                },
-            ],
-        };
-        assert!(confirmed_parts(&update, &HashSet::new()).is_empty());
-        update.operations.push(PartOperation::Confirm {
-            part_ids: vec![part.id],
-        });
-        assert_eq!(confirmed_parts(&update, &HashSet::new()), vec![part.id]);
-        assert!(confirmed_parts(&update, &HashSet::from([part.id])).is_empty());
+            turn_id: TurnId::new(),
+            position: 0,
+            provider: None,
+            body: ItemBody::Message {
+                source,
+                content: vec![MessageContent::Text { text: text.into() }],
+                submission: None,
+                reply_to: None,
+            },
+        }
     }
+
     #[test]
-    fn incremental_confirmation_prints_each_part_once() {
-        let first = PartId::new();
-        let next = PartId::new();
+    fn only_confirmed_unprinted_assistant_items_trigger_text_reads() {
+        let item = item(MessageSource::Assistant, "answer");
+        let mut update = ItemUpdate {
+            session_id: item.session_id,
+            turn_id: item.turn_id,
+            item: ItemOverview {
+                id: item.id,
+                turn_id: item.turn_id,
+                position: 0,
+                durability: ItemDurability::Temporary,
+                body: ItemPreview::Message {
+                    source: MessageSourcePreview::Assistant,
+                    content: vec![MessageContentView::Text {
+                        text: "answer".into(),
+                        truncated: false,
+                    }],
+                    submission: None,
+                    reply_to: None,
+                    has_detail: false,
+                },
+            },
+        };
+        assert_eq!(confirmed_item(&update, &HashSet::new()), None);
+        update.item.durability = ItemDurability::Confirmed;
+        assert_eq!(confirmed_item(&update, &HashSet::new()), Some(item.id));
+        assert_eq!(confirmed_item(&update, &HashSet::from([item.id])), None);
+        if let ItemPreview::Message { source, .. } = &mut update.item.body {
+            *source = MessageSourcePreview::User;
+        }
+        assert_eq!(confirmed_item(&update, &HashSet::new()), None);
+    }
+
+    #[test]
+    fn incremental_confirmation_prints_each_item_once() {
+        let first = ItemId::new();
+        let next = ItemId::new();
         let mut printer = Printer::new(Vec::new());
         printer.text([(first, "answer")]).unwrap();
         printer.text([(first, "answer"), (next, "\n")]).unwrap();
         assert_eq!(printer.output, b"answer\n");
     }
+
     #[test]
-    fn prints_confirmed_parts_once_as_a_message_grows() {
-        let branch_id = ash_core::BranchId::new();
-        let mut branch = ash_core::Branch::root(branch_id, SessionId::new());
-        let mut input = Message::input(
-            MessageId::new(),
-            branch.session_id,
-            branch_id,
-            "question".into(),
-            ash_core::QueueOrder(1),
-            String::new(),
-        );
-        let mut message = branch
-            .claim(&mut input, MessageId::new(), String::new())
-            .unwrap();
+    fn history_prints_confirmed_assistant_items_once() {
+        let user = item(MessageSource::User, "question");
+        let first = item(MessageSource::Assistant, "confirmed");
+        let next = item(MessageSource::Assistant, " next");
         let mut printer = Printer::new(Vec::new());
-        message
-            .confirm(vec![ash_core::Part::text("confirmed")], Default::default())
-            .unwrap();
-        printer.message(&message).unwrap();
-        message
-            .confirm(vec![ash_core::Part::text(" next")], Default::default())
-            .unwrap();
-        printer.message(&message).unwrap();
-        printer.message(&message).unwrap();
+        printer.item(&user).unwrap();
+        printer.item(&first).unwrap();
+        printer.item(&next).unwrap();
+        printer.item(&first).unwrap();
         assert_eq!(printer.output, b"confirmed next");
     }
 }

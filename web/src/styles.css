@@ -1,5 +1,3 @@
-@import './motion.css';
-
 :root {
   color-scheme: light dark;
   --font-family:
@@ -8,6 +6,8 @@
   --font-code: 'Cascadia Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   --conversation-width: 760px;
   --conversation-gutter: 24px;
+  /* The process viewport resolves this length for its compact row estimate. */
+  --transcript-row-height: 1.5rem;
   --step-gap: 8px;
   /* Shared type scale and control metrics; page styles consume these tokens. */
   --font-size-caption: 0.75rem;
@@ -95,10 +95,6 @@ a,
 /* Tool rows are flex lines; underlining the link itself would cover the name and fade gutter. */
 a.tool-file {
   text-decoration: none;
-}
-a.tool-file:hover :is(.tool-hint, .tool-changes, .tool-file-label) {
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 ::selection {
   background: var(--surface-3);
@@ -312,15 +308,6 @@ html[data-keyboard] .app-shell {
   font-size: var(--font-size-caption);
   color: var(--quiet);
   white-space: nowrap;
-}
-.rail-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 4px 0 10px;
-  color: var(--quiet);
-  font-size: 0.75rem;
-  font-weight: 500;
 }
 #project-list {
   flex: 1;
@@ -884,11 +871,6 @@ html[data-keyboard] .app-shell {
   gap: 8px;
   margin-top: 12px;
 }
-.welcome-shortcut {
-  margin-top: 16px;
-  color: var(--quiet);
-  font-size: var(--font-size-caption);
-}
 .draft-welcome {
   min-height: 100%;
   padding-bottom: 4vh;
@@ -962,7 +944,8 @@ html[data-keyboard] .app-shell {
   gap: var(--step-gap);
   width: 100%;
   max-width: var(--conversation-width);
-  margin: 0 auto var(--step-gap);
+  margin-inline: auto;
+  margin-block-end: var(--step-gap);
 }
 .conversation-message:empty {
   display: none;
@@ -1022,7 +1005,7 @@ html[data-keyboard] .app-shell {
 .user-step {
   align-items: flex-end;
   max-width: var(--conversation-width);
-  margin: 0 auto var(--step-gap);
+  margin: 0 auto;
 }
 .user-step > .step-content {
   flex: 0 1 auto;
@@ -1038,16 +1021,6 @@ html[data-keyboard] .app-shell {
   width: 24px;
   min-height: 24px;
   padding: 4px;
-}
-.history-loader {
-  display: flex;
-  justify-content: center;
-  max-width: var(--conversation-width);
-  margin: 0 auto 12px;
-}
-.input-body {
-  max-height: 6lh;
-  padding-right: 12px;
 }
 .input-body,
 .prose,
@@ -1164,7 +1137,7 @@ html[data-keyboard] .app-shell {
   min-width: 0;
 }
 .code-card {
-  margin: 16px 0;
+  margin: var(--markdown-code-margin, 16px 0);
   border-radius: 8px;
   background: var(--surface);
   overflow: hidden;
@@ -1180,11 +1153,10 @@ html[data-keyboard] .app-shell {
   font-size: var(--step-font-size, 0.75rem);
   font-weight: 400;
 }
-.code-block,
-.tool-text {
-  max-height: 360px;
+.code-block {
+  max-height: var(--markdown-code-max-height, 360px);
   overflow: auto;
-  padding: 14px;
+  padding: var(--markdown-code-padding, 14px);
   border-radius: 6px;
   background: var(--surface);
   color: var(--text);
@@ -1231,41 +1203,22 @@ html[data-keyboard] .app-shell {
 .tool-card {
   min-width: 0;
 }
-.disclosure-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 100%;
-  min-height: 28px;
-  padding: 2px 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  text-align: left;
-  cursor: pointer;
-  font-size: var(--step-font-size, 0.75rem);
-}
-/* A status-only summary stays readable even though there is no content to expand. */
-.disclosure-trigger:disabled {
-  opacity: 1;
-  cursor: default;
-}
 .tool-card-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
-  min-height: 26px;
-  padding: 3px 0;
+  min-height: var(--transcript-row-height);
   color: var(--muted);
-  font-size: var(--step-font-size, 0.75rem);
-  line-height: 1.6;
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
 }
 .tool-name.tool-block {
+  display: block;
   flex: 0 0 auto;
   max-width: 45%;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tool-block {
@@ -1296,31 +1249,9 @@ html[data-keyboard] .app-shell {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  padding-right: 0.55em;
   font-family: var(--font-code);
-  /* The leaf owns truncation so every wrapped aggregate item fades independently. */
-  mask-image: linear-gradient(to right, #000 calc(100% - 0.55em), transparent);
-}
-.tool-changes {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-.tool-card-header .tool-parameters {
-  flex-wrap: nowrap;
-}
-.tool-parameters {
-  display: inline-flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  flex: 1;
-  gap: 4px 10px;
-  min-width: 0;
-  max-width: 100%;
-}
-.tool-error {
-  margin: 0;
-  color: var(--danger);
 }
 .disclosure-content,
 .tool-card-body {
@@ -1331,32 +1262,8 @@ html[data-keyboard] .app-shell {
   padding-left: 0.75rem;
   border-left: 1px solid var(--line);
 }
-.tool-scroll {
-  max-height: 240px;
-  overflow-y: auto;
-}
-/* The process window owns vertical scrolling for expanded tool details. */
-.process-window .tool-scroll {
-  max-height: none;
-  overflow: visible;
-}
-.process-window .tool-card-body :is(pre, .code-block) {
-  max-height: none;
-}
-.tool-card-body .tool-scroll pre {
-  max-height: none;
-  overflow: visible;
-}
 .tool-card-body > * {
   margin-block: 0;
-}
-.tool-card-body .tool-text {
-  max-height: 240px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 0;
-  padding: 8px 10px;
-  font-size: inherit;
 }
 .tool-hint {
   min-width: 0;
@@ -1364,8 +1271,7 @@ html[data-keyboard] .app-shell {
   overflow-wrap: anywhere;
 }
 .tool-file {
-  display: inline-flex;
-  align-items: center;
+  display: block;
   flex: 0 1 auto;
   padding: 0;
   border: 0;
@@ -1376,28 +1282,9 @@ html[data-keyboard] .app-shell {
   text-align: left;
   min-width: 0;
   max-width: 100%;
-}
-.tool-card-header:has(.tool-files) {
-  align-items: baseline;
-}
-.tool-files {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  flex: 1;
-  min-width: 0;
-  gap: 2px 6px;
-}
-.tool-result {
-  min-height: 1.6em;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-.tool-result + .tool-result {
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tool-output img {
   max-width: 100%;
@@ -1416,62 +1303,14 @@ html[data-keyboard] .app-shell {
   font-size: inherit;
   font-weight: inherit;
 }
-.tool-output-content {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.context-update {
-  width: 100%;
-  min-width: 0;
-}
-.context-update-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  width: 100%;
-  min-height: 24px;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  line-height: 1.5;
-  text-align: left;
-}
-.context-kind {
-  flex: none;
-  color: var(--text);
-  font-size: 0.75rem;
-  font-weight: 500;
-}
-.context-preview {
-  min-width: 0;
-  overflow: hidden;
-  font-size: 0.75rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.context-update .disclosure-content {
-  margin: 2px 0 4px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--surface);
-}
-.context-update .disclosure-content .prose {
-  color: var(--muted);
-  font-size: 0.75rem;
-  white-space: pre-wrap;
-}
 .process-window > .scroll-overlay {
   margin-bottom: calc(-1 * var(--step-gap));
 }
-.process-label,
 .tool-name,
 .disclosure-content .prose,
 .disclosure-content .markdown,
 .disclosure-content .markdown blockquote,
 .disclosure-content .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong),
-.tool-output .tool-text,
 .tool-output .markdown,
 .tool-output .markdown blockquote,
 .tool-output .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong) {
@@ -1480,45 +1319,7 @@ html[data-keyboard] .app-shell {
   font-weight: 500;
   line-height: 1.6;
 }
-.thought-block .markdown,
-.thought-block .markdown blockquote,
-.thought-block .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong) {
-  color: var(--thinking);
-  font-size: var(--step-font-size, 0.8125rem);
-  font-weight: 400;
-  line-height: 1.6;
-}
-.thought-block.thought-live .thought-scroll {
-  max-height: 6lh;
-  overflow-y: auto;
-  overflow-anchor: none;
-  padding-right: 0.75rem;
-}
-.thought-scroll .code-block {
-  max-height: none;
-}
-.thought-block
-  .scroll-area:not(.scroll-active, .scroll-dragging)
-  > .scroll-viewport
-  > .scroll-overlay
-  > .scroll-track {
-  opacity: 0;
-  pointer-events: none;
-}
-:is(.disclosure-content, .tool-output) .markdown > :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote) {
-  margin-block: 0.25rem;
-}
-:is(.disclosure-content, .tool-card) .code-card {
-  margin-block: 0.25rem;
-}
-:is(.disclosure-content, .tool-card) :is(.code-block, .tool-text) {
-  padding: 0.5rem 0.625rem;
-}
-.process-meta,
 .tool-hint,
-.tool-file-label,
-.tool-changes,
-.tool-parameters,
 .tool-section-heading,
 .tool-card-body,
 .disclosure-content {
@@ -1527,12 +1328,8 @@ html[data-keyboard] .app-shell {
   font-weight: 400;
   line-height: 1.6;
 }
-.tool-card.failed .tool-name,
-.process-label.tool-error {
+.tool-card.failed .tool-name {
   color: var(--danger);
-}
-.summary-card {
-  min-width: 0;
 }
 .pending-inputs {
   flex-shrink: 0;
@@ -2166,9 +1963,8 @@ kbd {
   .markdown hr {
     margin: 12px 0;
   }
-  .code-block,
-  .tool-text {
-    padding: 10px;
+  .code-block {
+    padding: var(--markdown-code-padding, 10px);
   }
   .dialog-content {
     --dialog-top: 12px;
@@ -2205,8 +2001,7 @@ kbd {
     .rail-link,
     .suggestion,
     .select-option,
-    .font-option,
-    .disclosure-trigger
+    .font-option
   ) {
     min-height: var(--control-height-touch);
   }
@@ -2266,10 +2061,6 @@ html[data-keyboard] .composer {
 }
 
 @media (max-width: 1050px), (pointer: coarse) {
-  .tool-files {
-    row-gap: 0.5rem;
-    column-gap: 0.125rem;
-  }
   .tool-block,
   .tool-file {
     min-height: 2.75rem;
@@ -2280,12 +2071,7 @@ html[data-keyboard] .composer {
   }
 }
 @media (max-width: 700px) {
-  .tool-files {
-    row-gap: var(--step-gap);
-  }
-
   /* Keep links and disclosure buttons finger-sized. */
-  :is(.thought-block, .summary-card) > .disclosure-trigger,
   .tool-block,
   .tool-file {
     min-height: 44px;
@@ -2441,13 +2227,4 @@ html[data-keyboard] .composer {
   .session-group-heading > .group-chevron {
     opacity: 1;
   }
-}
-.process-paging {
-  display: flex;
-  align-items: center;
-  color: var(--muted);
-  font-size: 0.8125rem;
-}
-.process-paging:empty {
-  display: none;
 }

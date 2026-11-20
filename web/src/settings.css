@@ -275,8 +275,7 @@
   font-size: var(--font-size-label);
   line-height: var(--line-height-description);
 }
-.settings-card-heading,
-.settings-section-title {
+.settings-card-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -285,19 +284,6 @@
 }
 .settings-card-heading strong {
   overflow-wrap: anywhere;
-  font-size: var(--font-size-label);
-  font-weight: 500;
-}
-.settings-section-title {
-  margin-top: calc(var(--space-3) * 2);
-  margin-bottom: var(--space-2);
-  min-height: var(--control-height);
-}
-.settings-section-title:first-child {
-  margin-top: 0;
-}
-.settings-section-title h4 {
-  margin: 0;
   font-size: var(--font-size-label);
   font-weight: 500;
 }
@@ -442,7 +428,6 @@
   width: 14px;
   height: 14px;
 }
-.settings-heading-actions,
 .settings-install-actions {
   display: flex;
   align-items: center;
@@ -472,10 +457,6 @@
 }
 .settings-save > button {
   flex-shrink: 0;
-}
-.settings-section-title > span {
-  color: var(--quiet);
-  font-size: var(--font-size-caption);
 }
 .settings-empty {
   margin: 0;

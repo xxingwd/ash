@@ -32,16 +32,14 @@ impl Extension for Instructions {
         let cwd = context.working_directory.to_path_buf();
         let global = self.global_directory.clone();
         let files = tokio::task::spawn_blocking(move || {
+            let directories = global
+                .as_deref()
+                .filter(|directory| *directory != cwd.as_path())
+                .into_iter()
+                .chain(std::iter::once(cwd.as_path()));
             let mut files = Vec::new();
-            if let Some(global) = global {
-                if let Some(file) = read(&global)? {
-                    files.push(file);
-                }
-            }
-            if let Some(file) = read(&cwd)? {
-                if !files.iter().any(|previous| previous.path == file.path) {
-                    files.push(file);
-                }
+            for directory in directories {
+                files.extend(read(directory)?);
             }
             Ok::<_, AshError>(files)
         })
@@ -99,18 +97,13 @@ fn read(directory: &Path) -> std::io::Result<Option<InstructionFile>> {
         .map_err(&with_path)?;
     let truncated = bytes.len() > MAX_INSTRUCTION_BYTES;
     bytes.truncate(MAX_INSTRUCTION_BYTES);
-    if let Err(error) = std::str::from_utf8(&bytes) {
-        if truncated && error.error_len().is_none() {
-            bytes.truncate(error.valid_up_to());
-        } else {
-            return Err(with_path(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                error,
-            )));
+    let content = match std::str::from_utf8(&bytes) {
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
         }
+        result => result,
     }
-    let content = String::from_utf8(bytes)
-        .map_err(|error| with_path(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+    .map_err(|error| with_path(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
     Ok(Some(InstructionFile {
         path: path.display().to_string(),
         body: format!(
@@ -169,6 +162,48 @@ mod tests {
             removed.sections.as_slice(),
             [ContextUpdate::Instructions { files }] if files.is_empty()
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn distinct_native_paths_do_not_hide_cwd_instructions() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join(OsStr::from_bytes(b"rules-\xff"));
+        let cwd = root.path().join(OsStr::from_bytes(b"rules-\xfe"));
+        for (path, rule) in [(&global, "global rule"), (&cwd, "cwd rule")] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("AGENTS.md"), rule).unwrap();
+        }
+        let output = Instructions::new(Some(global))
+            .prepare(&PrepareContext {
+                session_id: ash_core::SessionId::new(),
+                message_id: ash_core::MessageId::new(),
+                working_directory: &cwd,
+                cancellation: &ash_core::CancellationToken::new(),
+                boundary: ash_core::PrepareBoundary::Start,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            output.sections.as_slice(),
+            [ContextUpdate::Instructions { files }]
+                if files.iter().map(|file| file.body.as_str()).eq(["global rule", "cwd rule"])
+        ));
+    }
+
+    #[test]
+    fn truncation_preserves_valid_utf8_at_the_byte_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = "x".repeat(MAX_INSTRUCTION_BYTES - 1);
+        std::fs::write(temp.path().join("AGENTS.md"), format!("{prefix}é")).unwrap();
+
+        let file = read(temp.path()).unwrap().unwrap();
+        assert_eq!(
+            file.body,
+            format!("{prefix}\n[truncated at 64 KiB; read the file for remaining instructions]")
+        );
     }
 
     #[cfg(unix)]

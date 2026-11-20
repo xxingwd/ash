@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use ash_core::{
-    BudgetCheckpoint, Input, Item, ModelContext, ModelId, ModelRequest, Part, PartBody,
+    BudgetCheckpoint, Input, ModelContext, ModelId, ModelItem, ModelRequest, Part, PartBody,
     RequestEstimate, RequestScope, REQUEST_ESTIMATE_VERSION,
 };
 
-fn request(items: Vec<Item>) -> ModelRequest {
+fn request(items: Vec<ModelItem>) -> ModelRequest {
     ModelRequest {
         model: ModelId::new("model"),
         session_id: None,
@@ -40,15 +40,15 @@ fn checkpoint(request: &ModelRequest) -> BudgetCheckpoint {
 #[test]
 fn changing_existing_response_boundaries_invalidates_the_measured_prefix() {
     let original = request(vec![
-        Item::Text("first answer".into()),
-        Item::ResponseEnd,
-        Item::Text("second answer".into()),
+        ModelItem::Text("first answer".into()),
+        ModelItem::ResponseEnd,
+        ModelItem::Text("second answer".into()),
     ]);
     let checkpoint = checkpoint(&original);
     let changed = request(vec![
-        Item::Text("first answer".into()),
-        Item::Text("second answer".into()),
-        Item::Input(Arc::new(Input::user("additional input".repeat(100)))),
+        ModelItem::Text("first answer".into()),
+        ModelItem::Text("second answer".into()),
+        ModelItem::Input(Arc::new(Input::user("additional input".repeat(100)))),
     ]);
     assert_eq!(
         checkpoint.calibrated_tokens(
@@ -64,13 +64,13 @@ fn changing_existing_response_boundaries_invalidates_the_measured_prefix() {
 
 #[test]
 fn appending_a_new_response_boundary_preserves_the_measured_prefix() {
-    let mut request = request(vec![Item::Text("first answer".into())]);
+    let mut request = request(vec![ModelItem::Text("first answer".into())]);
     let checkpoint = checkpoint(&request);
     request
         .context
         .append_current([
-            Arc::new(Item::ResponseEnd),
-            Arc::new(Item::Input(Arc::new(Input::user("next question")))),
+            Arc::new(ModelItem::ResponseEnd),
+            Arc::new(ModelItem::Input(Arc::new(Input::user("next question")))),
         ])
         .unwrap();
     assert!(checkpoint
@@ -127,7 +127,7 @@ fn checkpoints_round_trip_without_entering_the_provider_projection() {
     assert_eq!(restored, part);
     assert_eq!(
         restored.model_items("route", "openai", "model"),
-        vec![Item::ResponseEnd]
+        vec![ModelItem::ResponseEnd]
     );
 }
 
@@ -161,7 +161,7 @@ fn explicit_replay_resets_clear_the_checkpoint_before_later_appends() {
         .set_budget_checkpoint(Some(checkpoint(&request)));
     request
         .context
-        .append_current([Arc::new(Item::ContinuationReset)])
+        .append_current([Arc::new(ModelItem::ContinuationReset)])
         .unwrap();
     assert!(request.context.budget_checkpoint().is_none());
 }
@@ -190,7 +190,7 @@ fn rebuilding_the_window_explicitly_clears_calibration() {
 
 #[test]
 fn removing_continuations_rejects_the_old_prefix_even_if_the_estimate_grows() {
-    let mut request = request(vec![Item::Continuation(ash_core::Continuation {
+    let mut request = request(vec![ModelItem::Continuation(ash_core::Continuation {
         tools_hash: Some("old tools".into()),
         protocol: "responses".into(),
         model: "model".into(),
@@ -200,7 +200,7 @@ fn removing_continuations_rejects_the_old_prefix_even_if_the_estimate_grows() {
     request.context.retain_continuations("new tools");
     request
         .context
-        .append_current([Arc::new(Item::Input(Arc::new(Input::user(
+        .append_current([Arc::new(ModelItem::Input(Arc::new(Input::user(
             "more".repeat(100),
         ))))])
         .unwrap();

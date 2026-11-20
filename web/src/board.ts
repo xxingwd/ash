@@ -34,10 +34,10 @@ export type BoardCardStatus = { kind: BoardCardStatusKind } & (typeof cardStatus
 
 /** Effective card state from session facts; callers may override active phase labels. */
 export function boardCardStatus(session: Session): BoardCardStatus {
-  let kind: BoardCardStatusKind;
+  let kind: BoardCardStatusKind = 'idle';
   if (session.stopping) {
     kind = 'stopping';
-  } else if (session.active_message_id) {
+  } else if (session.active_turn_id) {
     kind = agentStatus(session) === 'attention' ? 'waiting' : 'running';
   } else {
     const result = session.last_result;
@@ -53,9 +53,6 @@ export function boardCardStatus(session: Session): BoardCardStatus {
       case 'interrupted':
       case 'yielded':
         kind = result.kind;
-        break;
-      case 'preserved':
-        kind = 'idle';
         break;
       case undefined:
         kind = 'idle';

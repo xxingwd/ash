@@ -3,11 +3,10 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type Content = { kind: 'text'; text: string } | { kind: 'image'; media_type: string; data: string };
 export type Input = { content: Array<Content> };
 export type Usage = { input_tokens: number; output_tokens: number; generation_ms: number };
-export type MessageResult =
+export type TurnResult =
   | { kind: 'yielded' }
   | { kind: 'stopped'; reason: string }
   | { kind: 'cancelled' }
-  | { kind: 'preserved' }
   | { kind: 'interrupted' }
   | { kind: 'truncated' }
   | { kind: 'failed'; error: string };
@@ -23,6 +22,7 @@ export type Origin = { session_id: string };
 export type Session = {
   id: string;
   project_id: string;
+  workspace_id: string;
   parent_id: string | null;
   root_id: string;
   selected_branch_id: string;
@@ -35,9 +35,9 @@ export type Session = {
   origin: Origin | null;
   created_at: string;
   updated_at: string;
-  active_message_id: string | null;
+  active_turn_id: string | null;
   active_started_at: string | null;
-  last_result: MessageResult | null;
+  last_result: TurnResult | null;
   queued: number;
   dispatch_enabled: boolean;
   bot_enabled: boolean | null;
@@ -45,6 +45,40 @@ export type Session = {
   usage: Usage;
   current_step: StepPreview | null;
 };
+export type GoalRecord = {
+  session_id: string;
+  revision: string;
+  goal: Goal | null;
+  updated_by: Reference | null;
+};
+export type GoalPolicy = { max_rounds: number; max_stalled_rounds: number; max_seconds: number };
+export type GoalContinuation = {
+  session_id: string;
+  goal_revision: string;
+  policy: GoalPolicy;
+  rounds_started: number;
+  stalled_rounds: number;
+  in_flight: string | null;
+  status: GoalContinuationStatus;
+};
+export type GoalContinuationStatus = { kind: 'armed' } | { kind: 'disarmed'; reason: GoalDisarmReason };
+export type GoalDisarmReason =
+  | 'explicit'
+  | 'input'
+  | 'stop'
+  | 'branch'
+  | 'goal_changed'
+  | 'inactive'
+  | 'round_limit'
+  | 'no_progress'
+  | 'deadline'
+  | 'execution_ended';
+export type Goal = { content: string; progress: string; state: GoalState };
+export type GoalState =
+  | { kind: 'paused' }
+  | { kind: 'active' }
+  | { kind: 'blocked'; reason: string }
+  | { kind: 'completed'; claim: string; evidence: Array<Reference> };
 export type StepPreview = { id: string; body: StepPreviewBody };
 export type StepPreviewBody =
   | { kind: 'text'; text: string }
@@ -53,117 +87,307 @@ export type StepPreviewBody =
   | { kind: 'tool'; name: string; phase: StepPhase; waiting_for_agent: boolean }
   | { kind: 'summary'; phase: StepPhase };
 export type StepPhase = 'preparing' | 'running' | 'finished' | 'failed' | 'cancelled';
-export type Branch = {
+export type TurnCursor =
+  | { kind: 'end_of_turn'; turn_id: string }
+  | { kind: 'through_item'; turn_id: string; item_id: string };
+export type TurnHead = { kind: 'running'; turn_id: string } | { kind: 'fixed'; cursor: TurnCursor };
+export type TurnRef = { session_id: string; turn_id: string };
+export type ItemRef = { session_id: string; item_id: string; content_index: number | null };
+export type InvocationRef = { session_id: string; turn_id: string; tool_item_id: string };
+export type Reference =
+  | { kind: 'turn'; target: TurnRef }
+  | { kind: 'item'; target: ItemRef }
+  | { kind: 'slice'; session_id: string; cursor: TurnCursor }
+  | { kind: 'selection'; session_id: string; items: Array<string> }
+  | { kind: 'invocation'; target: InvocationRef };
+export type ReferencePreview =
+  | { kind: 'turn'; target: TurnRef }
+  | { kind: 'item'; target: ItemRef }
+  | { kind: 'slice'; session_id: string; cursor: TurnCursor }
+  | { kind: 'selection'; session_id: string; items: Array<string>; truncated: boolean }
+  | { kind: 'invocation'; target: InvocationRef };
+export type StopReasonPreview =
+  | { kind: 'end_turn' }
+  | { kind: 'max_tokens' }
+  | { kind: 'other'; text: string; truncated: boolean };
+export type TurnResultPreview =
+  | { kind: 'yielded' }
+  | { kind: 'stopped'; reason: StopReasonPreview }
+  | { kind: 'cancelled' }
+  | { kind: 'interrupted' }
+  | { kind: 'truncated' }
+  | { kind: 'failed'; text: string; truncated: boolean };
+export type MessageSource =
+  | { kind: 'assistant' }
+  | { kind: 'user' }
+  | { kind: 'goal'; revision: string }
+  | { kind: 'channel'; channel_id: string; sender: string }
+  | { kind: 'agent'; source: Reference }
+  | { kind: 'agent_finished'; execution: TurnRef; result: TurnResult }
+  | { kind: 'request_cancelled'; request: Reference };
+export type MessageSourcePreview =
+  | { kind: 'assistant' }
+  | { kind: 'user' }
+  | { kind: 'goal'; revision: string }
+  | { kind: 'channel'; channel_id: string; sender: string }
+  | { kind: 'agent'; source: ReferencePreview }
+  | { kind: 'agent_finished'; execution: TurnRef; result: TurnResultPreview }
+  | { kind: 'request_cancelled'; request: ReferencePreview };
+export type Submission = {
+  original_branch_id: string;
+  original_mode: InputMode;
+  queue_order: string;
+  created_at: string;
+};
+export type MessageContentView =
+  | { kind: 'text'; text: string; truncated: boolean }
+  | { kind: 'image'; content_index: number; media_type: string; alt: string | null };
+export type ItemPhase = 'preparing' | 'running' | 'finished' | 'failed' | 'cancelled';
+export type ItemPreview =
+  | {
+      kind: 'message';
+      source: MessageSourcePreview;
+      content: Array<MessageContentView>;
+      submission: Submission | null;
+      reply_to: ReferencePreview | null;
+      has_detail: boolean;
+    }
+  | { kind: 'reasoning'; text: string; elapsed_seconds: number; finished: boolean }
+  | {
+      kind: 'tool';
+      call_id: string;
+      name: string;
+      phase: ItemPhase;
+      description: string;
+      resource: ToolResource | null;
+      waiting_for_agent: boolean;
+    }
+  | { kind: 'context'; text: string }
+  | { kind: 'summary'; phase: ItemPhase; text: string };
+export type ItemDurability = 'temporary' | 'confirmed';
+export type ItemOverview = {
+  id: string;
+  turn_id: string;
+  position: number;
+  durability: ItemDurability;
+  body: ItemPreview;
+};
+export type TurnKind = 'conversation' | 'compaction';
+export type TurnState =
+  | { kind: 'pending'; first_item: string }
+  | { kind: 'withdrawn'; first_item: string; at: string }
+  | {
+      kind: 'running';
+      execution: TurnKind;
+      parent: TurnCursor | null;
+      started_at: string;
+      usage: Usage;
+      consumed_through: string | null;
+    }
+  | {
+      kind: 'finished';
+      execution: TurnKind;
+      parent: TurnCursor | null;
+      started_at: string;
+      finished_at: string;
+      result: TurnResult;
+      usage: Usage;
+      consumed_through: string | null;
+    };
+export type StatsCoverage = 'complete' | 'loaded';
+export type TurnStats = { tool_calls: number; edited_files: number | null; coverage: StatsCoverage };
+export type TurnView = {
   id: string;
   session_id: string;
-  fork_message_id: string | null;
-  head_message_id: string | null;
+  branch_id: string;
+  created_at: string;
+  state: TurnState;
+  has_output: boolean;
+  stats?: TurnStats;
 };
-export type MessageRef = { session_id: string; message_id: string; part_id: string | null };
-export type PartRef = { session_id: string; message_id: string; part_id: string };
-export type Delivery =
-  | { kind: 'queued' }
-  | { kind: 'claimed'; by: string }
-  | { kind: 'consumed'; by: PartRef }
-  | { kind: 'withdrawn'; at: string };
-export type Execution =
-  | { kind: 'running'; started_at: string; usage: Usage }
-  | { kind: 'finished'; started_at: string; finished_at: string; result: MessageResult; usage: Usage };
-export type ResultContent =
-  | { kind: 'text'; text: string }
-  | { kind: 'image'; media_type: string; url: string };
-export type ResultInput = { content: Array<ResultContent> };
-export type ToolResult =
-  | { kind: 'ok'; text: string; attachments: Array<ResultContent> }
-  | { kind: 'error'; error: string };
-export type ToolProgress =
-  | { kind: 'preparing'; preview: ToolPreview }
-  | { kind: 'running'; preview: ToolPreview }
-  | { kind: 'finished'; preview: ToolPreview; result: ToolSummary };
-export type ToolPreview = { description: string; resource: ToolResource | null; changes: LineChanges | null };
+export type TurnHistoryRange = {
+  range_id: string;
+  branch_id: string;
+  visible_cursor: TurnCursor | null;
+  visible_ends: Array<TurnCursor | null>;
+  copy_items?: Partial<Record<string, string>>;
+  messages_complete: boolean;
+  turn_ids: Array<string>;
+  before: string | null;
+  after: string | null;
+};
+export type ItemCursor = { turn_id: string; item_id: string; position: number };
+export type ItemRange = {
+  range_id: string;
+  session_id: string;
+  turn_id: string;
+  start: number;
+  end: number;
+  before: ItemCursor | null;
+  after: ItemCursor | null;
+};
+export type TimelineRange = ItemRange;
+export type TimelineRow =
+  | { kind: 'item'; item: ItemOverview }
+  | {
+      kind: 'group';
+      start: ItemCursor;
+      end: ItemCursor;
+      item_count: number;
+      stats: TurnStats;
+      active: boolean;
+      failed: boolean;
+    };
+export type TimelinePage = { range: TimelineRange; rows: Array<TimelineRow> };
+export type TurnUpdate = {
+  session_id: string;
+  turn_id: string;
+  state: TurnState | null;
+  has_output: boolean | null;
+  stats?: TurnStats;
+  copy_item_id?: string;
+};
+export type ItemUpdate = { session_id: string; turn_id: string; item: ItemOverview };
+export type ItemSummary =
+  | { kind: 'running'; started_at: string }
+  | { kind: 'finished'; text: string; covered: TurnCursor; elapsed_seconds: number }
+  | { kind: 'failed'; elapsed_seconds: number; error: string }
+  | { kind: 'cancelled'; elapsed_seconds: number };
+export type ItemDetailBody =
+  | {
+      kind: 'message';
+      source: MessageSource;
+      content: Array<MessageContentView>;
+      submission: Submission | null;
+      reply_to: Reference | null;
+    }
+  | { kind: 'reasoning'; text: string; elapsed_seconds: number }
+  | { kind: 'tool'; call_id: string; name: string; input: Json | null; result: Json | null }
+  | { kind: 'context'; update: ContextUpdate }
+  | { kind: 'summary'; progress: ItemSummary };
+export type ItemDetail = {
+  id: string;
+  turn_id: string;
+  position: number;
+  durability: ItemDurability;
+  body: ItemDetailBody;
+};
+export type ItemDetailOperation =
+  | { kind: 'text_append'; content_index: number; utf16_offset: number; text: string }
+  | { kind: 'reasoning_append'; utf16_offset: number; text: string }
+  | { kind: 'replace'; detail: ItemDetail };
+export type DebugTurn = {
+  turn: TurnView;
+  stats: TurnStats;
+  visible_end: TurnCursor | null;
+  item_count: number;
+  input: ItemOverview | null;
+};
+export type DebugTurnPage = { branch_id: string | null; turns: Array<DebugTurn>; before: string | null };
+export type TurnHistoryPage = { range: TurnHistoryRange; turns: Array<TurnView>; items: Array<ItemOverview> };
+export type ItemPage = { range: ItemRange; items: Array<ItemOverview> };
+export type QueuePage = {
+  branch_id: string;
+  after: string | null;
+  turns: Array<TurnView>;
+  items: Array<ItemOverview>;
+  next: string | null;
+};
+export type HistoryPosition =
+  | { kind: 'latest' }
+  | { kind: 'before'; turn_id: string }
+  | { kind: 'anchor'; turn_id: string }
+  | { kind: 'after'; turn_id: string };
+export type ItemPosition =
+  | { kind: 'latest' }
+  | { kind: 'before'; cursor: ItemCursor }
+  | { kind: 'anchor'; cursor: ItemCursor }
+  | { kind: 'after'; cursor: ItemCursor };
+export type ItemGroup = { start: ItemCursor; end: ItemCursor };
+export type DebugTurnsParams = {
+  subscription_id: string;
+  request_id: string;
+  session_id: string;
+  branch_id?: string | null;
+  before?: string | null;
+};
+export type DebugItemsParams = {
+  subscription_id: string;
+  request_id: string;
+  session_id: string;
+  branch_id?: string | null;
+  turn_id: string;
+  position: ItemPosition;
+};
+export type DebugItemDetailParams = {
+  subscription_id: string;
+  request_id: string;
+  session_id: string;
+  branch_id?: string | null;
+  item_id: string;
+};
+export type HistoryParams = {
+  subscription_id: string;
+  request_id: string;
+  branch_id: string;
+  position: HistoryPosition;
+  limit?: number | null;
+};
+export type QueueParams = {
+  subscription_id: string;
+  request_id: string;
+  branch_id: string;
+  after?: string | null;
+};
+export type CommunicationsParams = { subscription_id: string; request_id: string; before?: string | null };
+export type TimelineParams = {
+  subscription_id: string;
+  request_id: string;
+  session_id: string;
+  turn_id: string;
+  position: ItemPosition;
+};
+export type GroupItemsParams = {
+  subscription_id: string;
+  request_id: string;
+  session_id: string;
+  turn_id: string;
+  group: ItemGroup;
+  position: ItemPosition;
+};
+export type ItemDetailParams = {
+  subscription_id: string;
+  request_id: string;
+  session_id: string;
+  item_id: string;
+};
+export type Branch = { id: string; session_id: string; fork: TurnCursor | null; head: TurnHead | null };
 export type ToolResource =
   | { kind: 'file'; path: string; line: number | null; limit: number | null; read: boolean }
   | { kind: 'edit'; path: string }
   | { kind: 'url'; url: string }
   | { kind: 'session'; session_id: string };
-export type LineChanges = { additions: number; deletions: number };
-export type ToolSummary = { success: boolean };
-export type PartDurability = 'temporary' | 'confirmed';
-export type ToolResultResponse =
-  | { kind: 'not_ready' }
-  | { kind: 'available'; part_id: string; durability: PartDurability; content: ToolResult };
-export type ToolInputResponse =
-  | { kind: 'not_ready' }
-  | { kind: 'available'; part_id: string; durability: PartDurability; content: Json };
-export type HistoryRange = {
-  start_depth: number;
-  range_id: string;
-  branch_id: string;
-  path_head: string | null;
-  message_ids: Array<string>;
-  before: string | null;
-  after: string | null;
-};
 export type CommunicationPreview = {
   id: string;
   session_id: string;
-  source: MessageRef;
-  queue: Delivery;
+  source: MessageSourcePreview;
+  mode: InputMode;
   created_at: string;
   text: string;
 };
 export type CommunicationPage = { entries: Array<CommunicationPreview>; before: string | null };
-export type HistoryPosition =
-  | { kind: 'latest' }
-  | { kind: 'before'; message_id: string }
-  | { kind: 'anchor'; message_id: string }
-  | { kind: 'after'; message_id: string };
-export type ProcessCursor = {
-  session_id: string;
-  message_id: string;
-  part_id: string;
-  confirmed_through: string | null;
-};
-export type ProcessPosition =
-  | { kind: 'latest' }
-  | { kind: 'before'; cursor: ProcessCursor }
-  | { kind: 'anchor'; cursor: ProcessCursor }
-  | { kind: 'after'; cursor: ProcessCursor };
-export type ProcessRange = {
-  range_id: string;
-  session_id: string;
-  message_id: string;
-  start: number;
-  end: number;
-  before: ProcessCursor | null;
-  after: ProcessCursor | null;
-};
 export type ReadPage =
-  | { kind: 'process'; range: ProcessRange; parts: Array<Part> }
-  | { kind: 'history'; range: HistoryRange; messages: Array<Message> }
-  | {
-      kind: 'queue';
-      range_id: string;
-      branch_id: string;
-      after: string | null;
-      messages: Array<Message>;
-      next: string | null;
-    }
+  | { kind: 'debug_turns'; page: DebugTurnPage }
+  | { kind: 'debug_items'; page: ItemPage }
+  | { kind: 'debug_item_detail'; detail: ItemDetail }
+  | { kind: 'history'; page: TurnHistoryPage }
+  | { kind: 'timeline'; page: TimelinePage }
+  | { kind: 'items'; page: ItemPage }
+  | { kind: 'item_detail'; range_id: string; detail: ItemDetail }
+  | { kind: 'queue'; range_id: string; page: QueuePage }
   | { kind: 'communications'; page: CommunicationPage }
-  | { kind: 'message'; range_id: string; message: Message }
   | { kind: 'error'; error: ReadError };
-export type ReadError = { kind: string; message: string; message_id: string | null };
-export type SummaryProgress =
-  | { kind: 'running'; started_at: string }
-  | {
-      kind: 'finished';
-      text: string;
-      covered_through: string;
-      covered_part: string | null;
-      elapsed_seconds: number;
-    }
-  | { kind: 'failed'; elapsed_seconds: number; error: string }
-  | { kind: 'cancelled'; elapsed_seconds: number };
+export type ReadError = { kind: string; message: string; item_id: string | null };
 export type InstructionFile = { path: string; body: string };
 export type CatalogEntry = { name: string; description: string };
 export type SkillEntry = { name: string; description: string; tools: Array<string> };
@@ -182,53 +406,15 @@ export type ContextUpdate =
   | { kind: 'skill_catalog'; entries: Array<SkillEntry> }
   | { kind: 'active_skill'; skill: ActiveSkill | null }
   | { kind: 'mcp_catalog'; servers: Array<McpServerListing> };
-export type PartBody =
-  | { kind: 'received'; input_ids: Array<string> }
-  | { kind: 'context'; update: ContextUpdate }
-  | { kind: 'text'; text: string }
-  | { kind: 'image'; media_type: string; url: string; alt: string | null }
-  | { kind: 'reasoning'; text: string; elapsed_seconds: number; finished: boolean }
-  | { kind: 'tool'; call_id: string; name: string; progress: ToolProgress }
-  | { kind: 'summary'; progress: SummaryProgress };
-export type Part = { id: string; position: number; durability: PartDurability; body: PartBody };
-export type Role = 'user' | 'assistant' | 'system';
-export type MessageKind = 'normal' | 'compaction';
-export type Message = {
-  id: string;
-  session_id: string;
-  branch_id: string;
-  parent_id: string | null;
-  role: Role;
-  kind: MessageKind;
-  parts: Array<Part>;
-  overview: MessageOverview;
-  queue_order: string | null;
-  queue: Delivery | null;
-  execution: Execution | null;
-  reply_to: MessageRef | null;
-  mode: InputMode | null;
-  origin: InputOrigin | null;
-  created_at: string;
-};
-export type UserReceipt = { part_id: string; position: number; input_ids: Array<string> };
-export type MessageOverview = {
-  user_receipts: Array<UserReceipt>;
-  outside: Array<string>;
-  process_count: number;
-  tool_count: number;
-  copy: ProcessCursor | null;
-  has_output: boolean;
-  phase: MessagePhase;
-};
-export type MessagePhase = 'working' | 'thinking' | 'compacting';
 export type Terminal = { id: string; project_id: string; title: string };
 export type Snapshot = {
   scope: Scope;
   projects: Array<Project>;
   sessions: Array<Session>;
   branches: Array<Branch>;
-  messages: Array<Message>;
-  history: HistoryRange | null;
+  turns: Array<TurnView>;
+  items: Array<ItemOverview>;
+  history: TurnHistoryRange | null;
   queue_next: string | null;
   queue_range_id: string | null;
   communications: CommunicationPage;
@@ -239,46 +425,19 @@ export type Change =
   | { kind: 'session'; view: Session }
   | { kind: 'session_deleted'; session_id: string }
   | { kind: 'branch'; branch: Branch }
-  | { kind: 'message_baseline'; range_id: string; message: Message }
+  | { kind: 'turn_baseline'; range_id: string; turn: TurnView }
+  | { kind: 'item_baseline'; range_id: string; item: ItemOverview }
   | { kind: 'communication'; preview: CommunicationPreview }
   | { kind: 'queue_changed'; session_id: string }
-  | { kind: 'message_update'; update: MessageUpdate };
+  | { kind: 'turn_update'; update: TurnUpdate }
+  | { kind: 'timeline_changed'; session_id: string; turn_id: string }
+  | { kind: 'item_update'; update: ItemUpdate }
+  | {
+      kind: 'item_detail_update';
+      session_id: string;
+      turn_id: string;
+      item_id: string;
+      operation: ItemDetailOperation;
+    }
+  | { kind: 'items_removed'; session_id: string; turn_id: string; item_ids: Array<string> };
 export type InputMode = 'followup' | 'steer' | 'inject';
-export type InputOrigin =
-  | { kind: 'user' }
-  | { kind: 'channel'; channel_id: string; sender: string }
-  | { kind: 'agent'; source: MessageRef }
-  | { kind: 'agent_finished'; execution: MessageRef; result: MessageResult }
-  | { kind: 'request_cancelled'; request: MessageRef };
-export type MessageState =
-  | { role: 'user'; mode: InputMode; origin: InputOrigin; queue_order: string; queue: Delivery }
-  | { role: 'assistant'; execution: Execution }
-  | { role: 'system'; execution: Execution };
-export type DebugMessage = {
-  id: string;
-  session_id: string;
-  branch_id: string;
-  parent_id: string | null;
-  state: MessageState;
-  reply_to: MessageRef | null;
-  created_at: string;
-  preview: string;
-};
-export type DebugPage = { messages: Array<DebugMessage>; before: string | null };
-export type MessageUpdate = {
-  session_id: string;
-  message_id: string;
-  state: MessageState | null;
-  overview: MessageOverview | null;
-  parts: Array<Part>;
-  operations: Array<PartOperation>;
-};
-export type PartOperation =
-  | { kind: 'insert'; part: Part }
-  | { kind: 'replace'; part: Part }
-  | { kind: 'append'; part_id: string; offset: number; text: string }
-  | { kind: 'start_tool'; part_id: string; preview: ToolPreview }
-  | { kind: 'finish_tool'; preview: ToolPreview; part_id: string; result: ToolSummary }
-  | { kind: 'finish_reasoning'; part_id: string; elapsed_seconds: number }
-  | { kind: 'confirm'; part_ids: Array<string> }
-  | { kind: 'remove'; part_ids: Array<string> };

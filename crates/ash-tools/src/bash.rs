@@ -279,7 +279,7 @@ fn render_tail_window(
     let mut rendered = truncated.content;
     let mut partial_line = truncated.partial_line;
     let limited_by = truncated.limited_by;
-    if mid_line && !truncated.truncated {
+    if mid_line && limited_by.is_none() {
         if let Some(newline) = rendered.find('\n') {
             if newline + 1 < rendered.len() {
                 rendered.drain(..=newline);

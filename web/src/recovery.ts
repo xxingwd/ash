@@ -1,17 +1,19 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { v4 as newId } from 'uuid';
 import type { ComposerAttachment } from './composer-input';
-import type { Input, InputMode } from './protocol';
+import type { Input, InputMode, TurnCursor } from './protocol';
 
-export type BranchAction = 'fork' | 'edit' | 'regenerate' | 'select';
 export type DraftInput = { text: string; attachments: ComposerAttachment[]; model?: string };
 export type CreateRequest = { session_id: string; project_id: string; model: string };
-export type CopyRequest = { source_session_id: string; session_id: string };
-export type BranchRequest = {
-  action: BranchAction;
-  target: string;
-  params: { branch_id: string; [key: string]: string };
-};
+type CopyRequest = { source_session_id: string; session_id: string };
+type BranchParams = { branch_id: string; session_id: string; expected_revision: string };
+export type BranchRequest = { target: string } & (
+  | { action: 'fork'; params: BranchParams & { after_cursor: TurnCursor } }
+  | { action: 'edit'; params: BranchParams & { item_id: string } }
+  | { action: 'regenerate'; params: BranchParams & { turn_id: string; input_item_id: string } }
+  | { action: 'select'; params: BranchParams }
+);
+export type BranchAction = BranchRequest['action'];
 export type Submission = {
   id: string;
   session: string;
@@ -33,10 +35,10 @@ export type RecoveryRecord<K extends RecoveryKind> = {
   revision: string | null;
   value: RecoveryValues[K] | null;
 };
-export type RecoveryChange<K extends RecoveryKind = RecoveryKind> = {
+type RecoveryChange<K extends RecoveryKind = RecoveryKind> = {
   [P in K]: { record: RecoveryRecord<P>; value: RecoveryValues[P] | null };
 }[K];
-export type RecoveryErrorKind = 'quota' | 'unavailable' | 'corrupt' | 'conflict' | 'upgrade';
+type RecoveryErrorKind = 'quota' | 'unavailable' | 'corrupt' | 'conflict' | 'upgrade';
 
 const messages: Record<RecoveryErrorKind, string> = {
   quota: '本地存储空间不足，请释放空间后重试；当前内容仍保留在内存中。',
@@ -157,6 +159,36 @@ function input(value: unknown): boolean {
   );
 }
 
+function branchRequest(value: Record<string, unknown>, sessionId: string): value is BranchRequest {
+  const { target, params } = value;
+  if (
+    typeof target !== 'string' ||
+    !object(params) ||
+    params.session_id !== sessionId ||
+    !strings(params, ['branch_id', 'expected_revision'])
+  )
+    return false;
+  switch (value.action) {
+    case 'fork': {
+      const cursor = params.after_cursor;
+      return (
+        object(cursor) &&
+        cursor.turn_id === target &&
+        (cursor.kind === 'end_of_turn' ||
+          (cursor.kind === 'through_item' && typeof cursor.item_id === 'string'))
+      );
+    }
+    case 'edit':
+      return params.item_id === target;
+    case 'regenerate':
+      return params.turn_id === target && typeof params.input_item_id === 'string';
+    case 'select':
+      return params.branch_id === target;
+    default:
+      return false;
+  }
+}
+
 /** Validation is at the persistence boundary, not a fallback to an empty draft. */
 function normalize<K extends RecoveryKind>(
   kind: K,
@@ -189,13 +221,7 @@ function normalize<K extends RecoveryKind>(
       valid = strings(value, ['source_session_id', 'session_id']) && value.source_session_id === target;
       break;
     case 'branch':
-      valid =
-        ['fork', 'edit', 'regenerate', 'select'].includes(value.action as string) &&
-        typeof value.target === 'string' &&
-        object(value.params) &&
-        typeof value.params.branch_id === 'string' &&
-        Object.values(value.params).every((param) => typeof param === 'string') &&
-        (value.params.session_id === undefined || value.params.session_id === target);
+      valid = branchRequest(value, target);
       break;
   }
   if (!valid) throw new RecoveryError('corrupt');

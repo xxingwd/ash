@@ -1,5 +1,5 @@
 use super::*;
-use ash_core::{Content, Item, ToolCall, ToolCallId};
+use ash_core::{Content, ModelItem, ToolCall, ToolCallId};
 
 type Attempt = Vec<Result<ModelEvent, ProtocolError>>;
 
@@ -73,7 +73,7 @@ fn text_prefix() -> ModelContext {
     let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
     prefix.push(
         Input::user("old text task"),
-        vec![Arc::new(Item::Text("old evidence".into()))],
+        vec![Arc::new(ModelItem::Text("old evidence".into()))],
     );
     prefix
 }
@@ -123,15 +123,17 @@ async fn overflowing_current_images_use_the_confirmed_execution_plan() {
         agent_with_budget(100),
         prefix.clone().with_current(
             current.clone(),
-            vec![Arc::new(Item::Text("confirmed".into()))],
+            vec![Arc::new(ModelItem::Text("confirmed".into()))],
         ),
     );
     let cursor = PartId::new();
     runner.confirmed_tail = Some(cursor);
     let covered = MessageId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered_through: covered,
-        covered_part: None,
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: uuid::Uuid::from(covered).into(),
+        },
+        execution: false,
         prefix,
     }));
     let serve = async {
@@ -175,7 +177,7 @@ async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
     let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
     prefix.push(
         original.clone(),
-        vec![Arc::new(Item::Text("old visual evidence".into()))],
+        vec![Arc::new(ModelItem::Text("old visual evidence".into()))],
     );
     let current = Input::user("recent requirement ".repeat(20));
     let (mut runner, mut receiver) = confirmation_runner(
@@ -195,8 +197,10 @@ async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
     );
     let covered = MessageId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered_through: covered,
-        covered_part: None,
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: uuid::Uuid::from(covered).into(),
+        },
+        execution: false,
         prefix,
     }));
     let serve = async {
@@ -235,7 +239,7 @@ async fn duplicate_first_two_summary_prompts_do_not_skip_a_smaller_third_candida
     let mut prefix = ModelContext::default();
     prefix.push(
         Input::user("preserve this constraint"),
-        vec![Arc::new(Item::ToolCall(ToolCall {
+        vec![Arc::new(ModelItem::ToolCall(ToolCall {
             id: ToolCallId::from_provider("large-result"),
             name: "read".into(),
             arguments: serde_json::json!({"path":"evidence.txt"}),
@@ -243,8 +247,10 @@ async fn duplicate_first_two_summary_prompts_do_not_skip_a_smaller_third_candida
         }))],
     );
     let plan = CompactionPlan {
-        covered_through: MessageId::new(),
-        covered_part: None,
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: uuid::Uuid::from(MessageId::new()).into(),
+        },
+        execution: false,
         prefix,
     };
     let (mut runner, _) = confirmation_runner(
@@ -278,6 +284,60 @@ async fn duplicate_first_two_summary_prompts_do_not_skip_a_smaller_third_candida
 }
 
 #[tokio::test]
+async fn confirmed_inbox_batch_streams_the_request_admitted_before_confirmation() {
+    let estimates = AtomicUsize::new(0);
+    let model = Measured::new(
+        move |_| {
+            if estimates.fetch_add(1, Ordering::SeqCst) == 0 {
+                20
+            } else {
+                101 // A second preparation would reject the already confirmed batch.
+            }
+        },
+        vec![completed("answer")],
+    );
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(100),
+        ModelContext::default()
+            .with_baseline(vec![], String::new())
+            .with_current(Input::user("initial task"), vec![]),
+    );
+    runner.events = runner.events.with_inbox();
+    let receipt = PartId::new();
+    let serve = async {
+        let EngineEvent::Inbox { reply, .. } = receiver.receiver.recv().await.unwrap() else {
+            panic!("expected inbox read");
+        };
+        assert!(reply
+            .send(Ok(Some(InputBatch {
+                part_id: receipt,
+                inputs: vec![InboxInput {
+                    id: MessageId::new(),
+                    content: Arc::new(Input::user("supplement")),
+                }],
+            })))
+            .is_ok());
+        let received = accept_commit(&mut receiver).await;
+        assert!(received.iter().any(|part| part.id == receipt));
+        accept_commit(&mut receiver).await;
+        let EngineEvent::CloseInbox { reply, .. } = receiver.receiver.recv().await.unwrap() else {
+            panic!("expected inbox close");
+        };
+        reply.send(Ok(())).unwrap();
+    };
+    let (result, ()) = tokio::join!(runner.run_loop(), serve);
+    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(runner.stats.preparations, 1);
+    assert_eq!(runner.stats.capacity_requests, 1);
+    let started = model.started.lock().unwrap();
+    assert!(
+        matches!(started.as_slice(), [request] if request.context.current().is_some_and(|(_, items)|
+        matches!(items, [item] if matches!(item.as_ref(), ModelItem::Input(input) if input.text() == "supplement"))))
+    );
+}
+
+#[tokio::test]
 async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
     let model = Measured::new(
         |request| {
@@ -285,7 +345,7 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
                 return 20;
             }
             if request.context.current().unwrap().1.iter().any(|item| {
-                matches!(item.as_ref(), Item::Input(input) if input.text() == "PENDING oversized batch")
+                matches!(item.as_ref(), ModelItem::Input(input) if input.text() == "PENDING oversized batch")
             }) { 9000 } else if request.context.summary().is_some() { 100 } else { 7000 }
         },
         vec![completed("handoff")],
@@ -297,7 +357,7 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
             .with_baseline(vec![], String::new())
             .with_current(
                 Input::user("confirmed task"),
-                vec![Arc::new(Item::Text("confirmed evidence".into()))],
+                vec![Arc::new(ModelItem::Text("confirmed evidence".into()))],
             ),
     );
     runner.confirmed_tail = Some(PartId::new());
@@ -337,7 +397,7 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
         .unwrap()
         .1
         .iter()
-        .any(|item| matches!(item.as_ref(), Item::Input(_))));
+        .any(|item| matches!(item.as_ref(), ModelItem::Input(_))));
     assert_eq!(input.text(), "PENDING oversized batch");
     assert_eq!(model.started.lock().unwrap().len(), 1);
     assert!(receiver.try_recv().is_err());
@@ -352,7 +412,7 @@ async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_rece
             } else if request.context.summary().is_some() {
                 100
             } else if request.context.current().unwrap().1.iter().any(|item| {
-                matches!(item.as_ref(), Item::Input(input) if input.text() == "PENDING inbox task")
+                matches!(item.as_ref(), ModelItem::Input(input) if input.text() == "PENDING inbox task")
             }) {
                 9000
             } else {
@@ -365,7 +425,7 @@ async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_rece
     let mut history = ModelContext::default().with_baseline(vec![], String::new());
     history.push(
         original.clone(),
-        vec![Arc::new(Item::Text("history evidence".into()))],
+        vec![Arc::new(ModelItem::Text("history evidence".into()))],
     );
     let (mut runner, mut receiver) = confirmation_runner(
         &model,
@@ -416,24 +476,24 @@ async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_rece
         summary
     };
     let (result, summary) = tokio::join!(runner.receive(), serve);
-    assert!(result.unwrap());
+    assert!(result.unwrap().is_some());
     assert!(matches!(&summary[0].body,
         PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: Some(part), .. } }
         if *covered_through == runner.committer.message_id && *part == cursor));
     let (_, items) = runner.state.context.current().unwrap();
     assert!(items
         .iter()
-        .any(|item| matches!(item.as_ref(), Item::Text(text) if text == &recent)));
+        .any(|item| matches!(item.as_ref(), ModelItem::Text(text) if text == &recent)));
     assert_eq!(
         items
             .iter()
-            .filter(|item| matches!(item.as_ref(), Item::Input(input) if input == &pending))
+            .filter(|item| matches!(item.as_ref(), ModelItem::Input(input) if input == &pending))
             .count(),
         1
     );
     assert!(!items
         .iter()
-        .any(|item| matches!(item.as_ref(), Item::Text(text) if text == &old)));
+        .any(|item| matches!(item.as_ref(), ModelItem::Text(text) if text == &old)));
     assert!(runner.state.context.history().is_empty());
     let started = model.started.lock().unwrap();
     assert_eq!(started.len(), 1);
@@ -487,8 +547,14 @@ async fn partial_execution_uses_the_real_confirmed_boundary_and_preserves_recent
     );
     result.unwrap();
     let plan = runner.current_compaction(8000).unwrap().unwrap();
-    assert_eq!(plan.covered_part, Some(cursor));
-    assert_eq!(plan.covered_through, runner.committer.message_id);
+    assert_eq!(
+        plan.covered,
+        ash_core::TurnCursor::ThroughItem {
+            turn_id: uuid::Uuid::from(runner.committer.message_id).into(),
+            item_id: uuid::Uuid::from(cursor).into(),
+        }
+    );
+    assert!(plan.execution);
     assert_eq!(plan.prefix.history().last().unwrap().1.len(), 2);
     let (result, _) = tokio::join!(
         runner.output(vec![Part::text("APPENDED after planning")], false, None),
@@ -505,7 +571,7 @@ async fn partial_execution_uses_the_real_confirmed_boundary_and_preserves_recent
     let texts = items
         .iter()
         .filter_map(|item| match item.as_ref() {
-            Item::Text(text) => Some(text.as_str()),
+            ModelItem::Text(text) => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -717,7 +783,7 @@ async fn summary_transport_retries_and_smaller_inputs_share_three_actual_attempt
     let mut prefix = text_prefix();
     prefix.push(
         Input::user("inspect exact evidence"),
-        vec![Arc::new(Item::ToolCall(ToolCall {
+        vec![Arc::new(ModelItem::ToolCall(ToolCall {
             id: ToolCallId::from_provider("large-tool"),
             name: "read".into(),
             arguments: serde_json::json!({"path":"evidence.txt"}),
@@ -730,8 +796,10 @@ async fn summary_transport_retries_and_smaller_inputs_share_three_actual_attempt
         prefix.clone().with_current(Input::user("current"), vec![]),
     );
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered_through: MessageId::new(),
-        covered_part: None,
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: uuid::Uuid::from(MessageId::new()).into(),
+        },
+        execution: false,
         prefix,
     }));
     let original = runner.state.context.clone();
@@ -749,6 +817,12 @@ async fn summary_transport_retries_and_smaller_inputs_share_three_actual_attempt
     assert_eq!(runner.state.context, original);
     let started = model.started.lock().unwrap();
     assert_eq!(started.len(), 3);
+    assert_eq!(runner.stats.preparations, 3);
+    assert_eq!(runner.stats.preparation_failures, 0);
+    assert_eq!(runner.stats.request_rejections, 0);
+    assert_eq!(runner.stats.capacity_requests, 3);
+    assert_eq!(runner.stats.attempts, 3);
+    assert_eq!(runner.stats.capacity_timeouts, 0);
     let prompts = started
         .iter()
         .map(|request| request.context.current().unwrap().0.text())
@@ -784,14 +858,14 @@ fn representative_raw_estimate_fixtures_leave_headroom_without_claiming_summary_
     for _ in 0..10 {
         text.push(
             Input::user("u".repeat(1000)),
-            vec![Arc::new(Item::Text("a".repeat(3000)))],
+            vec![Arc::new(ModelItem::Text("a".repeat(3000)))],
         );
     }
     text = text.with_current(Input::user("recent goal"), vec![]);
     let mut tool = ModelContext::default();
     tool.push(
         Input::user("old evidence"),
-        vec![Arc::new(Item::ToolCall(ToolCall {
+        vec![Arc::new(ModelItem::ToolCall(ToolCall {
             id: ToolCallId::from_provider("fixture-call"),
             name: "read".into(),
             arguments: serde_json::json!({"path":"evidence.txt"}),
@@ -800,7 +874,7 @@ fn representative_raw_estimate_fixtures_leave_headroom_without_claiming_summary_
     );
     tool.push(
         Input::user("recent requirement"),
-        vec![Arc::new(Item::Text("r".repeat(3000)))],
+        vec![Arc::new(ModelItem::Text("r".repeat(3000)))],
     );
     tool = tool.with_current(Input::user("current goal"), vec![]);
     let long = ModelContext::default().with_current(
@@ -808,8 +882,8 @@ fn representative_raw_estimate_fixtures_leave_headroom_without_claiming_summary_
         (0..3)
             .flat_map(|_| {
                 [
-                    Arc::new(Item::Text("x".repeat(8000))),
-                    Arc::new(Item::ResponseEnd),
+                    Arc::new(ModelItem::Text("x".repeat(8000))),
+                    Arc::new(ModelItem::ResponseEnd),
                 ]
             })
             .collect(),
@@ -835,8 +909,10 @@ fn representative_raw_estimate_fixtures_leave_headroom_without_claiming_summary_
                 prefix.push(input.as_ref().clone(), items.clone());
             }
             CompactionPlan {
-                covered_through: MessageId::new(),
-                covered_part: None,
+                covered: ash_core::TurnCursor::EndOfTurn {
+                    turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                },
+                execution: false,
                 prefix,
             }
         };
@@ -901,4 +977,56 @@ async fn encoded_payload_limit_is_independent_of_visual_token_admission() {
         outcome.result,
         MessageResult::Failed(AppError::PayloadTooLarge.to_string())
     );
+}
+
+#[tokio::test]
+async fn a_threshold_summary_releases_the_initial_conversation_permit_before_its_own_admission() {
+    let model = Measured::new(
+        |request| {
+            if is_summary(request) {
+                20
+            } else if request.context.summary().is_some() {
+                100
+            } else {
+                7000
+            }
+        },
+        vec![completed("handoff"), completed("answer")],
+    );
+    let prefix = text_prefix();
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(8000),
+        prefix
+            .clone()
+            .with_current(Input::user("current task"), vec![]),
+    );
+    runner.state.compaction = Some(Arc::new(CompactionPlan {
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: ash_core::TurnId::new(),
+        },
+        prefix,
+        execution: false,
+    }));
+    runner.initial_accepted = true;
+    runner.initial_permit = Some(runner.acquire_model_permit().await.unwrap());
+    assert_eq!(runner.limits.models.available_permits(), 0);
+    let serve = async {
+        accept_commit(&mut receiver).await;
+        accept_commit(&mut receiver).await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(runner.run_loop(), serve)
+    })
+    .await
+    .expect("a one-slot summary must not deadlock behind the held conversation permit");
+    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(runner.stats.attempts, 2);
+    assert_eq!(runner.stats.capacity_requests, 3);
+    assert!(runner.initial_permit.is_none());
+    assert_eq!(runner.limits.models.available_permits(), 1);
+    let started = model.started.lock().unwrap();
+    assert_eq!(started.len(), 2);
+    assert!(is_summary(&started[0]));
+    assert!(!is_summary(&started[1]));
 }

@@ -2,9 +2,22 @@ const margin = 16;
 const placedTops = new WeakMap<Element, { top: number }>();
 const tailPauses = new WeakMap<HTMLElement, () => void>();
 
+export function scrollEnd(host: HTMLElement) {
+  return Math.max(0, host.scrollHeight - host.clientHeight);
+}
+
+export function nearScrollTail(host: HTMLElement, tolerance: number) {
+  return scrollEnd(host) - host.scrollTop <= tolerance;
+}
+
+/** Selection and thumb dragging suspend passive following without changing saved intent. */
+export function tailFollowBlocked(dragging: boolean) {
+  return dragging || !!window.getSelection()?.toString();
+}
+
 /** A programmatic scroll is not the reader resuming tail following. */
 export function assignScroll(host: HTMLElement, top: number) {
-  const next = Math.max(0, Math.min(top, Math.max(0, host.scrollHeight - host.clientHeight)));
+  const next = Math.max(0, Math.min(top, scrollEnd(host)));
   if (Math.abs(host.scrollTop - next) <= 0.5) return;
   placedTops.set(host, { top: next });
   host.scrollTop = next;

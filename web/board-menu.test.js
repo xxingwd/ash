@@ -20,7 +20,7 @@ let serial = 0,
 const sockets = await mockRpc(page, (call) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 12, instance_id: 'fixture-instance' };
+      return { protocol_version: 15, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -68,7 +68,7 @@ try {
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/${watched.id}`);
   await waitForApp(page);
   await page.locator('#message-input').fill('保留当前会话草稿');
-  await page.getByRole('link', { name: 'Agent 看板', exact: true }).click();
+  await page.getByRole('link', { name: '看板', exact: true }).click();
   await page.locator(`[data-board-project] .agent-card[data-session="${watched.id}"]`).click();
   await page.waitForURL(`**/board/sessions/${watched.id}`);
 

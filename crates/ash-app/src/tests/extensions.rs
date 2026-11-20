@@ -1,8 +1,85 @@
 use super::*;
 use ash_core::{
-    ContextRecord, ContextUpdate, InstructionFile, Item, ModelContext, SummaryProgress,
+    ContextRecord, ContextUpdate, InstructionFile, ModelContext, ModelItem, SummaryProgress,
 };
 use std::path::PathBuf;
+
+async fn submit_execution(store: &Store, branch: BranchId, text: &str) -> Turn {
+    store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            text.into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    store
+        .claim_authorized(branch, crate::storage::StartPermission::Queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+async fn confirm_parts(store: &Store, turn: &Turn, parts: Vec<Part>) {
+    let existing = store.items(turn.id).await.unwrap();
+    let start = existing.len() as u64;
+    let items = parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let body = crate::turn_parts::body(&part, |message, part| {
+                let turn_id = ash_core::TurnId::from(uuid::Uuid::from(message));
+                Ok(match part {
+                    Some(part) => ash_core::TurnCursor::ThroughItem {
+                        turn_id,
+                        item_id: ItemId::from(uuid::Uuid::from(part)),
+                    },
+                    None => ash_core::TurnCursor::EndOfTurn { turn_id },
+                })
+            })
+            .unwrap()
+            .unwrap();
+            Item {
+                id: ItemId::from(uuid::Uuid::from(part.id)),
+                session_id: turn.session_id,
+                turn_id: turn.id,
+                position: start + index as u64,
+                body,
+                provider: part.provider,
+            }
+        })
+        .collect();
+    store
+        .confirm(
+            turn.id,
+            crate::storage::transactions::Confirmation {
+                expected_next_position: start,
+                items,
+                consume: vec![],
+                accept_initial: start == 1
+                    && matches!(
+                        &existing[0].body,
+                        ItemBody::Message {
+                            submission: Some(_),
+                            ..
+                        }
+                    ),
+                usage: Usage::default(),
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn load_context(store: &Store, branch: BranchId) -> ash_agent::engine::ExecutionContext {
+    let history = store.context(branch, None).await.unwrap();
+    crate::turn_context::project(&history, None, "p/m", "openai", "m", 32).unwrap()
+}
 
 #[tokio::test]
 async fn bot_profile_selects_extensions_per_session_without_changing_global_settings() {
@@ -12,10 +89,18 @@ async fn bot_profile_selects_extensions_per_session_without_changing_global_sett
             assert!(request.context.effective_context().skills().is_empty());
             assert!(request.context.effective_context().active_skill().is_none());
             assert!(request.tools.iter().any(|tool| tool.name == "spawn_agent"));
-            assert!(!request
-                .tools
-                .iter()
-                .any(|tool| matches!(tool.name.as_str(), "bash" | "edit" | "write")));
+            for required in [
+                "bash",
+                "edit",
+                "write",
+                "list_workspaces",
+                "query_workspace_agents",
+            ] {
+                assert!(
+                    request.tools.iter().any(|tool| tool.name == required),
+                    "{required}"
+                );
+            }
             Fake::new(false).stream(request)
         }
     }
@@ -43,26 +128,26 @@ async fn bot_profile_selects_extensions_per_session_without_changing_global_sett
     app.create_session(bot, project.id, Some("bot".into()), None)
         .await
         .unwrap();
-    send(&app, bot, MessageId::new(), "hello".into(), None)
+    send(&app, bot, ItemId::new(), "hello".into(), None)
         .await
         .unwrap();
     app.drain(bot).await.unwrap();
     assert_eq!(
         app.session(bot).await.unwrap().last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
 
     let ordinary = SessionId::new();
     app.create_session(ordinary, project.id, None, None)
         .await
         .unwrap();
-    send(&app, ordinary, MessageId::new(), "work".into(), None)
+    send(&app, ordinary, ItemId::new(), "work".into(), None)
         .await
         .unwrap();
     app.drain(ordinary).await.unwrap();
     assert!(matches!(
         app.session(ordinary).await.unwrap().last_result,
-        Some(MessageResult::Failed(_))
+        Some(TurnResult::Failed(_))
     ));
     assert!(app.extension_configuration().await.unwrap().mcp_servers[0].enabled);
     app.shutdown().await.unwrap();
@@ -78,7 +163,7 @@ async fn historical_agent_snapshots_are_plain_text_not_effective_context() {
                 .history()
                 .iter()
                 .flat_map(|(_, items)| items)
-                .any(|item| matches!(item.as_ref(), Item::Text(text) if text == &self.0)));
+                .any(|item| matches!(item.as_ref(), ModelItem::Text(text) if text == &self.0)));
             assert!(request.tools.iter().any(|tool| tool.name == "list_agents"));
             Fake::new(false).stream(request)
         }
@@ -89,25 +174,18 @@ async fn historical_agent_snapshots_are_plain_text_not_effective_context() {
     let branch = store.session(session).await.unwrap().selected_branch_id;
     let historical =
         "Historical Agent snapshot (not live): historical name, running=true, queued=7".to_owned();
-    store
-        .send(branch, MessageId::new(), "old task".into(), None, None)
-        .await
-        .unwrap();
-    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
+    let execution = submit_execution(&store, branch, "old task").await;
     let part = Part::text(historical.clone());
+    confirm_parts(
+        &store,
+        &execution,
+        vec![part.clone(), Part::text("old answer")],
+    )
+    .await;
     store
-        .confirm(
+        .finish_execution(
             execution.id,
-            vec![part.clone(), Part::text("old answer")],
-            Usage::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    store
-        .finish(
-            execution.id,
-            MessageResult::Stopped(StopReason::EndTurn),
+            TurnResult::Stopped(StopReason::EndTurn),
             Usage::default(),
         )
         .await
@@ -115,21 +193,33 @@ async fn historical_agent_snapshots_are_plain_text_not_effective_context() {
     store.close().await.unwrap();
 
     let app = open(dir.path(), Arc::new(HistoricalModel(historical.clone()))).await;
-    assert_eq!(app.message(execution.id).await.unwrap().parts[0], part);
-    send(&app, session, MessageId::new(), "next task".into(), None)
+    assert_eq!(
+        app.item(ItemId::from(uuid::Uuid::from(part.id)))
+            .await
+            .unwrap()
+            .body,
+        crate::turn_parts::body(&part, |_, _| unreachable!())
+            .unwrap()
+            .unwrap()
+    );
+    send(&app, session, ItemId::new(), "next task".into(), None)
         .await
         .unwrap();
     app.drain(session).await.unwrap();
     assert_eq!(
         app.session(session).await.unwrap().last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
     let history = app.export_history(session).await.unwrap();
     let recorded = history
         .iter()
-        .flat_map(|message| &message.parts)
-        .filter_map(|part| match &part.body {
-            PartBody::Text { text } if text == &historical => Some(text),
+        .flat_map(|(_, items)| items)
+        .flat_map(|item| match &item.body {
+            ItemBody::Message { content, .. } => content.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|content| match content {
+            ash_core::MessageContent::Text { text } if text == &historical => Some(text),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -158,68 +248,61 @@ async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not
         values: vec![rule.clone()],
         system: ash_core::render_system(std::slice::from_ref(&rule)),
     });
+    let execution = submit_execution(&store, branch, "task").await;
+    confirm_parts(
+        &store,
+        &execution,
+        vec![
+            historical.clone(),
+            baseline.clone(),
+            Part::text("retained tail"),
+        ],
+    )
+    .await;
+    confirm_parts(
+        &store,
+        &execution,
+        vec![Part::new(PartBody::Summary {
+            progress: SummaryProgress::Finished {
+                text: "summary".into(),
+                covered_through: MessageId::from(uuid::Uuid::from(execution.id)),
+                covered_part: Some(baseline.id),
+                elapsed_seconds: 0,
+            },
+        })],
+    )
+    .await;
     store
-        .send(branch, MessageId::new(), "task".into(), None, None)
-        .await
-        .unwrap();
-    let (_, execution) = store.claim(branch).await.unwrap().unwrap();
-    store
-        .confirm(
+        .finish_execution(
             execution.id,
-            vec![
-                historical.clone(),
-                baseline.clone(),
-                Part::text("retained tail"),
-            ],
-            Usage::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    store
-        .confirm(
-            execution.id,
-            vec![Part::new(PartBody::Summary {
-                progress: SummaryProgress::Finished {
-                    text: "summary".into(),
-                    covered_through: execution.id,
-                    covered_part: Some(baseline.id),
-                    elapsed_seconds: 0,
-                },
-            })],
-            Usage::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    store
-        .finish(
-            execution.id,
-            MessageResult::Stopped(StopReason::EndTurn),
+            TurnResult::Stopped(StopReason::EndTurn),
             Usage::default(),
         )
         .await
         .unwrap();
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let model = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
-        .await
-        .unwrap()
-        .model;
+    let model = load_context(&store, branch).await.model;
     let text = model
         .history()
         .iter()
         .flat_map(|(_, items)| items)
         .filter_map(|item| match item.as_ref() {
-            Item::Text(text) => Some(text.as_str()),
+            ModelItem::Text(text) => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(text, ["retained tail"]);
     assert_eq!(model.effective_context().into_updates(), [rule]);
     assert_eq!(
-        store.message(execution.id).await.unwrap().parts[0],
-        historical
+        store
+            .item(ItemId::from(uuid::Uuid::from(historical.id)))
+            .await
+            .unwrap()
+            .body,
+        crate::turn_parts::body(&historical, |_, _| unreachable!())
+            .unwrap()
+            .unwrap()
     );
     store.close().await.unwrap();
 }
@@ -245,19 +328,19 @@ async fn oversized_catalogs_fail_before_context_commit_and_can_be_reduced_for_re
     let fake = Fake::new(false);
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
-    send(&app, id, MessageId::new(), "inspect".into(), None)
+    send(&app, id, ItemId::new(), "inspect".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
     assert!(
-        matches!(app.session(id).await.unwrap().last_result, Some(MessageResult::Failed(error)) if error.contains("context catalogs exceed the 64 KiB limit"))
+        matches!(app.session(id).await.unwrap().last_result, Some(TurnResult::Failed(error)) if error.contains("context catalogs exceed the 64 KiB limit"))
     );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     let snapshot = app.export_history(id).await.unwrap();
     assert!(snapshot
         .iter()
-        .flat_map(|message| &message.parts)
-        .all(|part| !matches!(part.body, PartBody::Context { .. })));
+        .flat_map(|(_, items)| items)
+        .all(|part| !matches!(part.body, ItemBody::Context { .. })));
 
     app.save_extension_configuration(crate::ExtensionConfiguration {
         disabled_skills: names.into_iter().collect(),
@@ -265,14 +348,14 @@ async fn oversized_catalogs_fail_before_context_commit_and_can_be_reduced_for_re
     })
     .await
     .unwrap();
-    send(&app, id, MessageId::new(), "retry".into(), None)
+    send(&app, id, ItemId::new(), "retry".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         app.session(id).await.unwrap().last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
     app.shutdown().await.unwrap();
 }
@@ -289,7 +372,7 @@ impl ModelClient for NestedRules {
                 .is_some_and(|system| system.contains("Root rule")));
             assert!(items.iter().all(|item| !matches!(
                 item.as_ref(),
-                Item::Context(record) if matches!(&record.update, ContextUpdate::Instructions { .. })
+                ModelItem::Context(record) if matches!(&record.update, ContextUpdate::Instructions { .. })
             )));
         }
         let calls = items
@@ -334,7 +417,7 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
     let model = Arc::new(NestedRules(AtomicUsize::new(0)));
     let app = open(dir.path(), model.clone()).await;
     let id = root(&app, dir.path()).await;
-    send(&app, id, MessageId::new(), "write nested file".into(), None)
+    send(&app, id, ItemId::new(), "write nested file".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
@@ -347,9 +430,9 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
     let snapshot = app.export_history(id).await.unwrap();
     let updates = snapshot
         .iter()
-        .flat_map(|message| &message.parts)
+        .flat_map(|(_, items)| items)
         .filter_map(|part| match &part.body {
-            PartBody::Context {
+            ItemBody::Context {
                 update:
                     ContextRecord {
                         update: ContextUpdate::Instructions { files },
@@ -362,8 +445,8 @@ async fn nested_rules_do_not_extend_the_working_directory_scope() {
     assert!(updates.is_empty());
     assert!(snapshot
         .iter()
-        .flat_map(|message| &message.parts)
-        .any(|part| matches!(part.body, PartBody::ContextBaseline { .. })));
+        .flat_map(|(_, items)| items)
+        .any(|part| matches!(part.body, ItemBody::ContextBaseline { .. })));
     app.shutdown().await.unwrap();
 }
 
@@ -433,7 +516,7 @@ async fn changed_cwd_rules_require_a_new_decision_before_any_batch_effect() {
     });
     let app = open(dir.path(), model.clone()).await;
     let id = root(&app, dir.path()).await;
-    send(&app, id, MessageId::new(), "write a file".into(), None)
+    send(&app, id, ItemId::new(), "write a file".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
@@ -446,11 +529,11 @@ async fn changed_cwd_rules_require_a_new_decision_before_any_batch_effect() {
     let snapshot = app.export_history(id).await.unwrap();
     let updates = snapshot
         .iter()
-        .flat_map(|message| &message.parts)
+        .flat_map(|(_, items)| items)
         .filter(|part| {
             matches!(
                 part.body,
-                PartBody::Context {
+                ItemBody::Context {
                     update: ContextRecord {
                         update: ContextUpdate::Instructions { .. },
                         ..
@@ -476,115 +559,85 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
         }],
     });
     let revoke = ContextRecord::new(ContextUpdate::Instructions { files: vec![] });
-    async fn response(store: &Store, branch: BranchId, update: ContextRecord) -> Arc<Message> {
+    async fn response(store: &Store, branch: BranchId, update: ContextRecord) -> Turn {
+        let execution = submit_execution(store, branch, "input").await;
+        confirm_parts(
+            store,
+            &execution,
+            vec![
+                Part::new(PartBody::Context { update }),
+                Part::text("answer"),
+            ],
+        )
+        .await;
         store
-            .send(branch, MessageId::new(), "input".into(), None, None)
-            .await
-            .unwrap();
-        let (_, execution) = store.claim(branch).await.unwrap().unwrap();
-        store
-            .confirm(
+            .finish_execution(
                 execution.id,
-                vec![
-                    Part::new(PartBody::Context { update }),
-                    Part::text("answer"),
-                ],
-                Usage::default(),
-                vec![],
-            )
-            .await
-            .unwrap();
-        store
-            .finish(
-                execution.id,
-                MessageResult::Stopped(StopReason::EndTurn),
+                TurnResult::Stopped(StopReason::EndTurn),
                 Usage::default(),
             )
             .await
             .unwrap()
+            .0
     }
     let first = response(&store, branch, rule.clone()).await;
     let compact = store.compact(branch).await.unwrap();
+    confirm_parts(
+        &store,
+        &compact,
+        vec![
+            Part::new(PartBody::Summary {
+                progress: SummaryProgress::Finished {
+                    text: "summary".into(),
+                    covered_part: None,
+                    covered_through: MessageId::from(uuid::Uuid::from(first.id)),
+                    elapsed_seconds: 0,
+                },
+            }),
+            Part::new(PartBody::ContextBaseline {
+                values: vec![rule.clone()],
+                system: ash_core::render_system(std::slice::from_ref(&rule)),
+            }),
+        ],
+    )
+    .await;
     store
-        .confirm(
+        .finish_execution(
             compact.id,
-            vec![
-                Part::new(PartBody::Summary {
-                    progress: SummaryProgress::Finished {
-                        text: "summary".into(),
-                        covered_part: None,
-                        covered_through: first.id,
-                        elapsed_seconds: 0,
-                    },
-                }),
-                Part::new(PartBody::ContextBaseline {
-                    values: vec![rule.clone()],
-                    system: ash_core::render_system(std::slice::from_ref(&rule)),
-                }),
-            ],
-            Usage::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    store
-        .finish(
-            compact.id,
-            MessageResult::Stopped(StopReason::EndTurn),
+            TurnResult::Stopped(StopReason::EndTurn),
             Usage::default(),
         )
         .await
         .unwrap();
-    let restored = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
-        .await
-        .unwrap()
-        .model;
+    let restored = load_context(&store, branch).await.model;
     assert_eq!(restored.baseline(), Some(std::slice::from_ref(&rule)));
     assert_eq!(
         restored.system(),
         Some(ash_core::render_system(std::slice::from_ref(&rule)).as_str())
     );
     response(&store, branch, revoke.clone()).await;
-    let loaded = crate::context::load(&store, branch, None, "p/m", "openai", "m", 32)
-        .await
-        .unwrap()
-        .model;
+    let loaded = load_context(&store, branch).await.model;
     assert_eq!(loaded.baseline(), Some(std::slice::from_ref(&rule)));
     assert_eq!(loaded.effective_context().into_updates(), vec![revoke]);
     let copy = SessionId::new();
     store.copy_session(id, copy).await.unwrap();
     let copy_branch = store.session(copy).await.unwrap().selected_branch_id;
-    assert_eq!(
-        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m", 32)
-            .await
-            .unwrap()
-            .model,
-        loaded
-    );
+    assert_eq!(load_context(&store, copy_branch).await.model, loaded);
     let fork = BranchId::new();
     store
         .fork(
             id,
             fork,
-            Some(first.id),
+            Some(ash_core::TurnCursor::EndOfTurn { turn_id: first.id }),
             store.session(id).await.unwrap().revision,
         )
         .await
         .unwrap();
-    let before = crate::context::load(&store, fork, None, "p/m", "openai", "m", 32)
-        .await
-        .unwrap()
-        .model;
+    let before = load_context(&store, fork).await.model;
     assert_eq!(before.effective_context().into_updates(), vec![rule]);
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    assert_eq!(
-        crate::context::load(&store, copy_branch, None, "p/m", "openai", "m", 32)
-            .await
-            .unwrap()
-            .model,
-        loaded
-    );
+    assert_eq!(load_context(&store, copy_branch).await.model, loaded);
     store.close().await.unwrap();
 }
 
@@ -598,10 +651,13 @@ fn live_compaction_matches_restored_projection_with_later_updates() {
     });
     let revoke = ContextRecord::new(ContextUpdate::Instructions { files: vec![] });
     let mut live = ModelContext::default();
-    live.push("old".into(), vec![Arc::new(Item::Context(rule.clone()))]);
+    live.push(
+        "old".into(),
+        vec![Arc::new(ModelItem::Context(rule.clone()))],
+    );
     live.push(
         "retained".into(),
-        vec![Arc::new(Item::Context(revoke.clone()))],
+        vec![Arc::new(ModelItem::Context(revoke.clone()))],
     );
     live.compact(1, "summary".into()).unwrap();
     let system = ash_core::render_system(std::slice::from_ref(&revoke));
@@ -623,7 +679,7 @@ async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_
         if index == 1 {
             std::fs::remove_file(&path).unwrap();
         }
-        send(&app, id, MessageId::new(), "inspect".into(), None)
+        send(&app, id, ItemId::new(), "inspect".into(), None)
             .await
             .unwrap();
         app.drain(id).await.unwrap();
@@ -631,13 +687,13 @@ async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_
     let snapshot = app.export_history(id).await.unwrap();
     let assistants = snapshot
         .iter()
-        .filter(|message| message.role() == ash_core::Role::Assistant)
+        .filter(|(turn, _)| matches!(turn.state, ash_core::TurnState::Finished { .. }))
         .collect::<Vec<_>>();
     let updates = assistants
         .iter()
-        .flat_map(|message| &message.parts)
+        .flat_map(|entry| entry.1.iter())
         .filter_map(|part| match &part.body {
-            PartBody::Context {
+            ItemBody::Context {
                 update:
                     ContextRecord {
                         update: ContextUpdate::Instructions { files },
@@ -651,15 +707,15 @@ async fn deleting_rules_revokes_their_context_once_and_stable_executions_do_not_
     assert!(!updates[0]
         .iter()
         .any(|file| file.path == path.to_string_lossy()));
-    assert!(assistants[0].parts.iter().any(|part| matches!(&part.body,
-        PartBody::ContextBaseline { values, .. } if values.iter().any(|record| matches!(&record.update,
+    assert!(assistants[0].1.iter().any(|part| matches!(&part.body,
+        ItemBody::ContextBaseline { values, .. } if values.iter().any(|record| matches!(&record.update,
             ContextUpdate::Instructions { files } if files.iter().any(|file| file.path == path.to_string_lossy())
         ))
     )));
     assert!(assistants[2]
-        .parts
+        .1
         .iter()
-        .all(|part| !matches!(part.body, PartBody::Context { .. })));
+        .all(|part| !matches!(part.body, ItemBody::Context { .. })));
     app.shutdown().await.unwrap();
 }
 
@@ -708,13 +764,13 @@ async fn global_skill_starts_without_expanding_a_strict_profile() {
     .await
     .unwrap();
     let id = root(&app, dir.path()).await;
-    send(&app, id, MessageId::new(), "inspect".into(), None)
+    send(&app, id, ItemId::new(), "inspect".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
     assert_eq!(
         app.session(id).await.unwrap().last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
     app.shutdown().await.unwrap();
 }
@@ -748,13 +804,13 @@ async fn profiles_do_not_activate_a_global_skill_by_default() {
     .await
     .unwrap();
     let id = root(&app, dir.path()).await;
-    send(&app, id, MessageId::new(), "inspect".into(), None)
+    send(&app, id, ItemId::new(), "inspect".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
     assert_eq!(
         app.session(id).await.unwrap().last_result,
-        Some(MessageResult::Stopped(StopReason::EndTurn))
+        Some(TurnResult::Stopped(StopReason::EndTurn))
     );
     app.shutdown().await.unwrap();
 }
@@ -767,7 +823,7 @@ impl ModelClient for ContinuationModel {
             .history()
             .iter()
             .flat_map(|(_, items)| items)
-            .any(|item| matches!(item.as_ref(), Item::Continuation(_)));
+            .any(|item| matches!(item.as_ref(), ModelItem::Continuation(_)));
         self.0.lock().unwrap().push(reusable);
         Ok(Box::pin(futures::stream::iter([
             Ok(ModelEvent::Continuation(ash_core::Continuation {
@@ -789,7 +845,7 @@ async fn stable_tools_preserve_continuations_across_executions_and_restart_but_r
     let app = open(dir.path(), model.clone()).await;
     let id = root(&app, dir.path()).await;
     for _ in 0..2 {
-        send(&app, id, MessageId::new(), "inspect".into(), None)
+        send(&app, id, ItemId::new(), "inspect".into(), None)
             .await
             .unwrap();
         app.drain(id).await.unwrap();
@@ -797,7 +853,7 @@ async fn stable_tools_preserve_continuations_across_executions_and_restart_but_r
     assert_eq!(*model.0.lock().unwrap(), vec![false, true]);
     app.shutdown().await.unwrap();
     let app = open(dir.path(), model.clone()).await;
-    send(&app, id, MessageId::new(), "after restart".into(), None)
+    send(&app, id, ItemId::new(), "after restart".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
@@ -812,7 +868,7 @@ async fn stable_tools_preserve_continuations_across_executions_and_restart_but_r
     })
     .await
     .unwrap();
-    send(&app, id, MessageId::new(), "after revocation".into(), None)
+    send(&app, id, ItemId::new(), "after revocation".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();

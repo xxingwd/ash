@@ -1,16 +1,17 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from 'solid-js';
 import { createScrollMotion } from './scroll-motion';
-import type { PaneReading } from './pane-state';
-import { assignScroll, placedScroll } from './reading';
+import type { PaneJump, PaneReading } from './pane-state';
+import { assignScroll, nearScrollTail, placedScroll, scrollEnd, tailFollowBlocked } from './reading';
 
-type ScrollReading = Pick<PaneReading, 'scrollTop' | 'following' | 'jumpTo' | 'anchor'>;
+const tailTolerance = 24;
+
+type ScrollReading = Pick<PaneReading, 'scrollTop' | 'following' | 'anchor'>;
 
 /** Reading intent belongs to the pane; viewport measurement and placement belong here. */
 export function createConversationScroll(options: {
   reading: Accessor<ScrollReading | null>;
   host: () => HTMLElement;
-  mountMessage: (id: string) => HTMLElement | null;
-  restoreAnchor: (id: string, offset: number) => boolean;
+  restoreAnchor: (target: PaneJump, offset: number) => boolean;
   onScrollAway: (host: HTMLElement) => void;
 }) {
   const reading = createMemo(options.reading);
@@ -20,18 +21,31 @@ export function createConversationScroll(options: {
   let frame = 0;
   const bottomMotion = createScrollMotion();
   let measuredEnd = 0;
-  const end = (host: HTMLElement) => Math.max(0, host.scrollHeight - host.clientHeight);
   const recordPosition = (host: HTMLElement, current: ScrollReading) => {
     current.scrollTop = host.scrollTop;
-    measuredEnd = end(host);
+    measuredEnd = scrollEnd(host);
     const top = host.getBoundingClientRect().top;
     const node = [...host.querySelectorAll<HTMLElement>('.conversation-slot')].find(
       (node) => node.getBoundingClientRect().bottom > top,
     );
+    const item =
+      node &&
+      [...node.querySelectorAll<HTMLElement>('[data-item]')].find((entry) => {
+        const rect = entry.getBoundingClientRect();
+        return (
+          !!entry.getClientRects().length &&
+          rect.bottom > top &&
+          rect.top < host.getBoundingClientRect().bottom
+        );
+      });
     current.anchor = node
-      ? { messageId: node.dataset.messageKey!, offset: node.getBoundingClientRect().top - top }
+      ? {
+          turnId: node.dataset.turnKey!,
+          itemId: item?.dataset.item,
+          offset: (item ?? node).getBoundingClientRect().top - top,
+        }
       : undefined;
-    setAtBottom(end(host) - host.scrollTop <= 24);
+    setAtBottom(nearScrollTail(host, tailTolerance));
   };
   const pause = () => {
     bottomMotion.cancel();
@@ -47,20 +61,14 @@ export function createConversationScroll(options: {
       const host = options.host();
       // A hidden viewport has no layout. Keep restoration pending until it is visible.
       if (!current || !host.clientHeight) return;
-      if (current.jumpTo) {
-        bottomMotion.cancel();
-        const target = options.mountMessage(current.jumpTo);
-        if (!target) return;
-        current.jumpTo = undefined;
-        const bounds = target.getBoundingClientRect();
-        const offset = bounds.top - host.getBoundingClientRect().top - host.clientTop;
-        assignScroll(host, host.scrollTop + offset - (host.clientHeight - bounds.height) / 2);
-      } else if (bottomMotion.active()) return;
-      else if (restoring && !current.following) {
-        if (!current.anchor || !options.restoreAnchor(current.anchor.messageId, current.anchor.offset))
+      if (bottomMotion.active()) return;
+      if (restoring && !current.following) {
+        if (!current.anchor) assignScroll(host, current.scrollTop);
+        else if (!options.restoreAnchor(current.anchor, current.anchor.offset)) {
           assignScroll(host, current.scrollTop);
-      } else if (current.following && !dragging && !window.getSelection()?.toString())
-        assignScroll(host, end(host));
+          if (current.anchor.itemId) return;
+        }
+      } else if (current.following && !tailFollowBlocked(dragging)) assignScroll(host, scrollEnd(host));
       recordPosition(host, current);
       restoring = false;
     });
@@ -83,7 +91,7 @@ export function createConversationScroll(options: {
     const current = reading();
     if (restoring || !current || !host.clientHeight) return;
     const moved = host.scrollTop !== current.scrollTop;
-    const resized = end(host) !== measuredEnd;
+    const resized = scrollEnd(host) !== measuredEnd;
     recordPosition(host, current);
     // Layout can clamp a previous placement before the next size notification.
     // Only a scroll through stable geometry changes following; gestures can pause it directly.
@@ -110,21 +118,20 @@ export function createConversationScroll(options: {
       const current = reading();
       if (!current) return;
       bottomMotion.cancel();
-      current.jumpTo = undefined;
       current.following = true;
       restoring = false;
       window.getSelection()?.removeAllRanges();
       const host = options.host();
       bottomMotion.start({
         host,
-        target: () => end(host),
+        target: () => scrollEnd(host),
         place: (top) => {
           assignScroll(host, top);
           recordPosition(host, current);
         },
         canContinue: () => {
           if (reading() !== current || !host.clientHeight) return false;
-          if (dragging || window.getSelection()?.toString()) {
+          if (tailFollowBlocked(dragging)) {
             pause();
             return false;
           }

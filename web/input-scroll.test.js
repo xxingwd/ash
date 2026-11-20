@@ -90,7 +90,7 @@ async function mount(page) {
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 12, instance_id: 'input-scroll' };
+        return { protocol_version: 15, instance_id: 'input-scroll' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':

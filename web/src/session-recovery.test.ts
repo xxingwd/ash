@@ -108,12 +108,30 @@ async function branch(view: SessionView) {
       session_id: 's',
       branch_id: 'new-branch',
       expected_revision: '42',
-      user_message_id: 'original-message',
+      item_id: 'original-message',
     },
   };
   const pending = await saveOperation(view, 'branch', request);
   view.pendingBranch = pending;
   return pending;
+}
+async function sessionBranch(sessionId: string, draft: DraftInput) {
+  const view = await visitSession(sessionId, project);
+  view.setComposer({ message: draft.text, attachments: structuredClone(draft.attachments) });
+  await saveInput(view);
+  const request: BranchRequest = {
+    action: 'edit',
+    target: `${sessionId}-message`,
+    params: {
+      session_id: sessionId,
+      branch_id: `${sessionId}-new-branch`,
+      expected_revision: '42',
+      item_id: `${sessionId}-message`,
+    },
+  };
+  const pending = await saveOperation(view, 'branch', request);
+  view.pendingBranch = pending;
+  return { view, pending };
 }
 function observePut(onPut: (store: IDBObjectStore, key: IDBValidKey | undefined) => void) {
   // Invoked below with its original receiver, not as an unbound function.
@@ -264,6 +282,47 @@ describe('branch acknowledgement persistence', () => {
     expect(composer(view)).toEqual(merged);
     expect(await readRecovery('input', 'p/s')).toEqual(saved);
     expect((await readRecovery('branch', 's')).value).toBeNull();
+  });
+
+  it('acknowledges only the branch request owned by the original session view', async () => {
+    const first = await sessionBranch('branch-owner-a', original);
+    const secondDraft: DraftInput = { text: 'Second session draft', attachments: [] };
+    const second = await sessionBranch('branch-owner-b', secondDraft);
+    const secondPending = second.view.pendingBranch;
+
+    await finishBranch(first.view, first.pending, returnedInput);
+
+    expect(first.view.pendingBranch).toBeNull();
+    expect(composer(first.view)).toEqual(merged);
+    expect((await readRecovery('branch', 'branch-owner-a')).value).toBeNull();
+    expect((await readRecovery('input', 'p/branch-owner-a')).value).toEqual(merged);
+
+    expect(second.view.pendingBranch).toBe(secondPending);
+    expect(composer(second.view)).toEqual(secondDraft);
+    expect((await readRecovery('branch', 'branch-owner-b')).value).toEqual(secondPending);
+    expect((await readRecovery('input', 'p/branch-owner-b')).value).toEqual(secondDraft);
+    expect(sessionViews.get('branch-owner-b')).toBe(second.view);
+  });
+
+  it('ignores a completed request that belongs to another session view', async () => {
+    const first = await sessionBranch('stale-branch-a', original);
+    const secondDraft: DraftInput = { text: 'Second session draft', attachments: [] };
+    const second = await sessionBranch('stale-branch-b', secondDraft);
+    const firstPending = first.view.pendingBranch;
+    const secondPending = second.view.pendingBranch;
+    const firstRecord = await readRecovery('branch', 'stale-branch-a');
+    const secondRecord = await readRecovery('branch', 'stale-branch-b');
+
+    await finishBranch(first.view, second.pending, returnedInput);
+
+    expect(first.view.pendingBranch).toBe(firstPending);
+    expect(second.view.pendingBranch).toBe(secondPending);
+    expect(composer(first.view)).toEqual(original);
+    expect(composer(second.view)).toEqual(secondDraft);
+    expect(await readRecovery('branch', 'stale-branch-a')).toEqual(firstRecord);
+    expect(await readRecovery('branch', 'stale-branch-b')).toEqual(secondRecord);
+    expect((await readRecovery('input', 'p/stale-branch-a')).value).toEqual(original);
+    expect((await readRecovery('input', 'p/stale-branch-b')).value).toEqual(secondDraft);
   });
 
   it('keeps the returned edit when an old autosave is queued before the composer is updated', async () => {

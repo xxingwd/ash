@@ -1,5 +1,5 @@
 use crate::{ApiError, WebState};
-use ash_core::{MessageId, PartId, SessionId};
+use ash_core::{ItemId, SessionId};
 use axum::{
     extract::{Query, State},
     http::header,
@@ -11,9 +11,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub(super) struct Identity {
     session_id: SessionId,
-    message_id: MessageId,
-    part_id: PartId,
-    position: u32,
+    item_id: ItemId,
+    content_index: u64,
 }
 pub(super) async fn read(
     State(state): State<WebState>,
@@ -26,7 +25,7 @@ pub(super) async fn read(
         .map_err(|_| ApiError::Unavailable("resource reads are busy".into()))?;
     let attachment = state
         .app
-        .attachment(id.session_id, id.message_id, id.part_id, id.position)
+        .item_image(id.session_id, id.item_id, id.content_index)
         .await?;
     let bytes = axum::body::Bytes::from_owner(attachment.data);
     let stream =

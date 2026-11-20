@@ -1,7 +1,10 @@
 use super::*;
-use ash_core::{InputMode, MessageRef, PartId};
+use crate::storage::{transactions::Confirmation, AgentCreation, StartPermission};
+use ash_core::{
+    InputMode, InvocationRef, MessageContent, MessageSource, Reference, TurnId, TurnState,
+};
 
-async fn fixture() -> (tempfile::TempDir, Store, Session, Session, MessageRef) {
+async fn fixture() -> (tempfile::TempDir, Store, Session, Session, Reference) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let parent = store_root(&store, dir.path()).await;
@@ -13,20 +16,83 @@ async fn fixture() -> (tempfile::TempDir, Store, Session, Session, MessageRef) {
     child.selected_branch_id = BranchId::new();
     child.name = "child".into();
     store.create_session(child.clone()).await.unwrap();
-    (
-        dir,
-        store,
-        parent,
-        child,
-        execution.reference(Some(PartId::new())),
-    )
+    let source = Reference::Invocation {
+        target: InvocationRef {
+            session_id: parent.id,
+            turn_id: execution.id,
+            tool_item_id: ItemId::new(),
+        },
+    };
+    (dir, store, parent, child, source)
 }
 
-fn notification_id(execution: MessageId) -> MessageId {
-    MessageId::from(uuid::Uuid::new_v5(
+fn notification_id(execution: TurnId) -> ItemId {
+    ItemId::from(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         format!("ash.agent_finished/{execution}").as_bytes(),
     ))
+}
+
+fn input_content(item: &Item) -> Input {
+    let ItemBody::Message {
+        content,
+        submission: Some(_),
+        ..
+    } = &item.body
+    else {
+        panic!("expected an input Item")
+    };
+    Input {
+        content: content
+            .iter()
+            .map(|value| match value {
+                MessageContent::Text { text } => ash_core::Content::Text(text.clone()),
+                MessageContent::Image {
+                    media_type, data, ..
+                } => ash_core::Content::Image {
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                },
+            })
+            .collect(),
+    }
+}
+fn original_branch(item: &Item) -> BranchId {
+    let ItemBody::Message {
+        submission: Some(submission),
+        ..
+    } = &item.body
+    else {
+        panic!("expected submission facts")
+    };
+    submission.original_branch_id
+}
+fn mode(item: &Item) -> InputMode {
+    let ItemBody::Message {
+        submission: Some(submission),
+        ..
+    } = &item.body
+    else {
+        panic!("expected submission facts")
+    };
+    submission.original_mode
+}
+async fn admit(store: &Store, branch: BranchId) -> (Arc<Item>, Turn) {
+    store
+        .claim_authorized(branch, StartPermission::Queued)
+        .await
+        .unwrap()
+        .unwrap()
+}
+fn creation(source: Reference, spec: serde_json::Value, initial: (ItemId, Input)) -> AgentCreation {
+    AgentCreation {
+        source,
+        spec,
+        initial,
+        request: None,
+        operation: None,
+        workspace: None,
+    }
 }
 
 thread_local! {
@@ -39,20 +105,17 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     let (_dir, store, _, child, _) = fixture().await;
     store
-        .send(
+        .send_mode(
             child.selected_branch_id,
-            MessageId::new(),
+            ItemId::new(),
             "work".into(),
             None,
             None,
+            InputMode::Followup,
         )
         .await
         .unwrap();
-    let (_, execution) = store
-        .claim(child.selected_branch_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, execution) = admit(&store, child.selected_branch_id).await;
     let image = |size, byte| Content::Image {
         media_type: "image/png".into(),
         data: vec![byte; size].into(),
@@ -77,29 +140,28 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
         data: vec![1; 2].into(),
         alt: None,
     });
-    store
-        .confirm(
-            execution.id,
-            vec![
-                Part::text("earlier answer"),
-                direct,
-                tool(vec![
-                    Content::Text("first attachment".into()),
-                    image(3, 2),
-                    Content::Text("middle".into()),
-                    image(4, 3),
-                ]),
-                tool(vec![
-                    image(9 * 1024 * 1024, 4),
-                    Content::Text("after budget".into()),
-                ]),
-                Part::text(text.clone()),
-            ],
-            Usage::default(),
-            vec![],
-        )
-        .await
-        .unwrap();
+    confirm_parts(
+        &store,
+        &execution,
+        &[
+            Part::text("earlier answer"),
+            direct,
+            tool(vec![
+                Content::Text("first attachment".into()),
+                image(3, 2),
+                Content::Text("middle".into()),
+                image(4, 3),
+            ]),
+            tool(vec![
+                image(9 * 1024 * 1024, 4),
+                Content::Text("after budget".into()),
+            ]),
+            Part::text(text.clone()),
+        ],
+        Usage::default(),
+        true,
+    )
+    .await;
     store
         .call(|c| {
             COMPLETION_READS.with_borrow_mut(Vec::clear);
@@ -125,7 +187,7 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
     let (_, notice) = store
         .finish_execution(
             execution.id,
-            MessageResult::Stopped(StopReason::EndTurn),
+            TurnResult::Stopped(StopReason::EndTurn),
             Usage::default(),
         )
         .await
@@ -137,7 +199,7 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
         })
         .await
         .unwrap();
-    let content = notice.unwrap().input_content().content;
+    let content = input_content(&notice.unwrap()).content;
     assert_eq!(
         content[0],
         Content::Text(text.chars().take(64 * 1024).collect())
@@ -156,7 +218,8 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
     assert!(matches!(&content[7], Content::Text(text) if text.contains("Additional attachments")));
     assert_eq!(content.len(), 8);
     assert!(
-        reads.iter().all(|sql| !sql.contains("SELECT p.*")
+        reads.iter().all(|sql| !sql.contains("SELECT i.*")
+            && !sql.contains("SELECT p.*")
             && !sql.contains("input_payload")
             && !sql.contains("provider")),
         "{reads:?}"
@@ -164,16 +227,17 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
     assert_eq!(
         reads
             .iter()
-            .filter(|sql| sql.starts_with("SELECT data FROM part_images"))
+            .filter(|sql| sql.starts_with("SELECT data FROM item_images"))
             .count(),
         3
     );
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn one_execution_receives_multiple_inputs_and_routes_one_injected_completion() {
     let (_dir, store, parent, child, source) = fixture().await;
-    let first = MessageId::new();
+    let first = ItemId::new();
     store
         .send_mode(
             child.selected_branch_id,
@@ -185,15 +249,8 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_injected_completi
         )
         .await
         .unwrap();
-    let (_, execution) = store
-        .claim_authorized(
-            child.selected_branch_id,
-            crate::storage::StartPermission::Queued,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let second = MessageId::new();
+    let (_, execution) = admit(&store, child.selected_branch_id).await;
+    let second = ItemId::new();
     store
         .send_mode(
             child.selected_branch_id,
@@ -205,49 +262,61 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_injected_completi
         )
         .await
         .unwrap();
-    let received = Part::new(PartBody::Received {
-        input_ids: vec![second],
-    });
+    let output = Item {
+        id: ItemId::new(),
+        session_id: child.id,
+        turn_id: execution.id,
+        position: 2,
+        body: ItemBody::Message {
+            source: MessageSource::Assistant,
+            content: vec![MessageContent::Text {
+                text: "final".into(),
+            }],
+            submission: None,
+            reply_to: None,
+        },
+        provider: None,
+    };
     store
         .confirm(
             execution.id,
-            vec![received.clone(), Part::text("final")],
-            Usage::default(),
-            vec![(second, received.id)],
+            Confirmation {
+                expected_next_position: 1,
+                items: vec![output],
+                consume: vec![second],
+                accept_initial: true,
+                usage: Usage::default(),
+            },
+            Default::default(),
         )
         .await
         .unwrap();
     store
-        .finish(
+        .finish_execution(
             execution.id,
-            MessageResult::Stopped(StopReason::EndTurn),
+            TurnResult::Stopped(StopReason::EndTurn),
             Usage::default(),
         )
         .await
         .unwrap();
-    let notification = store.message(notification_id(execution.id)).await.unwrap();
-    assert_eq!(notification.input_mode(), Some(InputMode::Inject));
-    assert!(notification.input_content().text().contains("final"));
-    assert_eq!(notification.source(), Some(&execution.reference(None)));
+    let notification = store.item(notification_id(execution.id)).await.unwrap();
+    assert_eq!(mode(&notification), InputMode::Inject);
+    assert!(input_content(&notification).text().contains("final"));
+    assert!(
+        matches!(&notification.body, ItemBody::Message { source: MessageSource::AgentFinished { execution: reference, .. }, .. } if reference.session_id == child.id && reference.turn_id == execution.id)
+    );
     assert_eq!(
-        store
-            .pending(parent.selected_branch_id)
-            .await
-            .unwrap()
-            .len(),
+        store.inbox(parent.selected_branch_id).await.unwrap().len(),
         1
     );
-    assert_eq!(
-        store.message(second).await.unwrap().delivery(),
-        Some(&Delivery::Consumed {
-            by: execution.part_reference(received.id)
-        })
+    let consumed = store.item(second).await.unwrap();
+    assert_eq!(consumed.turn_id, execution.id);
+    assert_eq!(consumed.position, 1);
+    assert!(
+        matches!(store.turn(execution.id).await.unwrap().state, TurnState::Finished { consumed_through: Some(id), .. } if id == second)
     );
     assert!(store
-        .claim_authorized(
-            parent.selected_branch_id,
-            crate::storage::StartPermission::Queued
-        )
+        .claim_authorized(parent.selected_branch_id, StartPermission::Queued)
         .await
         .unwrap()
         .is_none());
@@ -258,27 +327,28 @@ async fn one_execution_receives_multiple_inputs_and_routes_one_injected_completi
 async fn finalization_and_result_enqueue_roll_back_together() {
     let (_dir, store, _parent, child, source) = fixture().await;
     store
-        .send(
+        .send_mode(
             child.selected_branch_id,
-            MessageId::new(),
+            ItemId::new(),
             "work".into(),
             Some(source),
             None,
+            InputMode::Followup,
         )
         .await
         .unwrap();
-    let (_, execution) = store
-        .claim(child.selected_branch_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, execution) = admit(&store, child.selected_branch_id).await;
     let notification = notification_id(execution.id);
-    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_result BEFORE INSERT ON messages WHEN NEW.id='{notification}' BEGIN SELECT RAISE(ABORT,'result failure'); END;")).map_err(|e| AshError::Storage(e.into()))).await.unwrap();
-    assert!(store
-        .finish(execution.id, MessageResult::Cancelled, Usage::default())
-        .await
-        .is_err());
-    assert!(store.message(execution.id).await.unwrap().is_running());
+    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_result BEFORE INSERT ON items WHEN NEW.id='{notification}' BEGIN SELECT RAISE(ABORT,'result failure'); END;")).map_err(|e| AshError::Storage(e.into()))).await.unwrap();
+    assert!(matches!(store
+        .finish_execution(execution.id, TurnResult::Cancelled, Usage::default())
+        .await,
+        Err(AshError::Storage(error)) if error.to_string().contains("result failure")
+    ));
+    assert!(matches!(
+        store.turn(execution.id).await.unwrap().state,
+        TurnState::Running { .. }
+    ));
     store
         .call(|c| {
             c.execute_batch("DROP TRIGGER reject_result")
@@ -287,20 +357,29 @@ async fn finalization_and_result_enqueue_roll_back_together() {
         .await
         .unwrap();
     store
-        .finish(execution.id, MessageResult::Cancelled, Usage::default())
+        .finish_execution(execution.id, TurnResult::Cancelled, Usage::default())
         .await
         .unwrap();
-    assert_eq!(
-        store.message(notification).await.unwrap().input_mode(),
-        Some(InputMode::Inject)
-    );
+    let notice = store.item(notification).await.unwrap();
+    assert_eq!(mode(&notice), InputMode::Inject);
+    assert!(input_content(&notice).is_empty());
+    assert!(matches!(
+        &notice.body,
+        ItemBody::Message {
+            source: MessageSource::AgentFinished {
+                result: TurnResult::Cancelled,
+                ..
+            },
+            ..
+        }
+    ));
     store.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn injected_input_cannot_start_work_but_does_not_block_a_later_followup() {
     let (_dir, store, parent, _, source) = fixture().await;
-    let injected = MessageId::new();
+    let injected = ItemId::new();
     store
         .send_mode(
             parent.selected_branch_id,
@@ -313,34 +392,28 @@ async fn injected_input_cannot_start_work_but_does_not_block_a_later_followup() 
         .await
         .unwrap();
     assert!(store
-        .claim_authorized(
-            parent.selected_branch_id,
-            crate::storage::StartPermission::Queued
-        )
+        .claim_authorized(parent.selected_branch_id, StartPermission::Queued)
         .await
         .unwrap()
         .is_none());
-    let followup = MessageId::new();
+    let followup = ItemId::new();
     store
-        .send(
+        .send_mode(
             parent.selected_branch_id,
             followup,
             "new work".into(),
             None,
             None,
+            InputMode::Followup,
         )
         .await
         .unwrap();
-    let (anchor, _) = store
-        .claim_authorized(
-            parent.selected_branch_id,
-            crate::storage::StartPermission::Queued,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let (anchor, _) = admit(&store, parent.selected_branch_id).await;
     assert_eq!(anchor.id, followup);
-    assert!(store.message(injected).await.unwrap().is_pending());
+    let item = store.item(injected).await.unwrap();
+    assert!(
+        matches!(store.turn(item.turn_id).await.unwrap().state, TurnState::Pending { first_item } if first_item == injected)
+    );
     store.close().await.unwrap();
 }
 
@@ -348,21 +421,18 @@ async fn injected_input_cannot_start_work_but_does_not_block_a_later_followup() 
 async fn rejected_receipt_keeps_input_pending_and_usage_unchanged() {
     let (_dir, store, _, child, source) = fixture().await;
     store
-        .send(
+        .send_mode(
             child.selected_branch_id,
-            MessageId::new(),
+            ItemId::new(),
             "work".into(),
             Some(source.clone()),
             None,
+            InputMode::Followup,
         )
         .await
         .unwrap();
-    let (_, execution) = store
-        .claim(child.selected_branch_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let input = MessageId::new();
+    let (_, execution) = admit(&store, child.selected_branch_id).await;
+    let input = ItemId::new();
     store
         .send_mode(
             child.selected_branch_id,
@@ -374,25 +444,29 @@ async fn rejected_receipt_keeps_input_pending_and_usage_unchanged() {
         )
         .await
         .unwrap();
-    let receipt = Part::new(PartBody::Received {
-        input_ids: vec![input, input],
-    });
     assert!(store
         .confirm(
             execution.id,
-            vec![receipt.clone()],
-            Usage {
-                input_tokens: 12,
-                ..Default::default()
+            Confirmation {
+                expected_next_position: 1,
+                items: vec![],
+                consume: vec![input, input],
+                accept_initial: true,
+                usage: Usage {
+                    input_tokens: 12,
+                    ..Default::default()
+                },
             },
-            vec![(input, receipt.id), (input, receipt.id)]
+            Default::default()
         )
         .await
         .is_err());
-    assert!(store.message(input).await.unwrap().is_pending());
-    assert_eq!(
-        store.message(execution.id).await.unwrap().usage(),
-        Usage::default()
+    let item = store.item(input).await.unwrap();
+    assert!(
+        matches!(store.turn(item.turn_id).await.unwrap().state, TurnState::Pending { first_item } if first_item == input)
+    );
+    assert!(
+        matches!(store.turn(execution.id).await.unwrap().state, TurnState::Running { usage, consumed_through: None, .. } if usage == Usage::default())
     );
     store.close().await.unwrap();
 }
@@ -403,47 +477,72 @@ async fn agent_creation_retries_keep_the_same_child_and_initial_input() {
     child.id = SessionId::new();
     child.selected_branch_id = BranchId::new();
     child.name = "协作模块开发".into();
-    let input_id = MessageId::new();
+    let input_id = ItemId::new();
     let spec = serde_json::json!({"name":"协作模块开发", "message":"task", "profile":"review"});
     let initial = (input_id, Input::user("task"));
+    let Reference::Invocation { target: invocation } = source.clone() else {
+        panic!("expected invocation source")
+    };
+    assert!(!store
+        .tool_creation_exists(invocation.clone())
+        .await
+        .unwrap());
     let (created_child, first, created) = store
-        .create_agent(child.clone(), source.clone(), spec.clone(), initial.clone())
+        .create_agent_operation(
+            child.clone(),
+            creation(source.clone(), spec.clone(), initial.clone()),
+        )
         .await
         .unwrap();
     assert!(created);
+    assert!(store
+        .tool_creation_exists(invocation.clone())
+        .await
+        .unwrap());
+    assert_ne!(
+        created_child.id.to_string(),
+        invocation.tool_item_id.to_string()
+    );
+    let mut unrelated = invocation;
+    unrelated.turn_id = TurnId::new();
+    assert!(!store.tool_creation_exists(unrelated).await.unwrap());
     assert_eq!(created_child.name, "协作模块开发");
-    assert_eq!(first.input_mode(), Some(InputMode::Followup));
+    assert_eq!(mode(&first), InputMode::Followup);
     let (retried_child, retry, created) = store
-        .create_agent(child.clone(), source.clone(), spec, initial)
+        .create_agent_operation(child.clone(), creation(source.clone(), spec, initial))
         .await
         .unwrap();
     assert!(!created);
     assert_eq!(retried_child.name, created_child.name);
     assert_eq!(retry.id, first.id);
     assert_eq!(
-        store.pending(child.selected_branch_id).await.unwrap().len(),
+        store.inbox(child.selected_branch_id).await.unwrap().len(),
         1
     );
     let mut renamed_child = child.clone();
     renamed_child.name = "独立审查".into();
     assert!(matches!(
         store
-            .create_agent(
+            .create_agent_operation(
                 renamed_child,
-                source.clone(),
-                serde_json::json!({"name":"独立审查", "message":"task", "profile":"review"}),
-                (input_id, "task".into())
+                creation(
+                    source.clone(),
+                    serde_json::json!({"name":"独立审查", "message":"task", "profile":"review"}),
+                    (input_id, "task".into())
+                )
             )
             .await,
         Err(AshError::App(AppError::Conflict))
     ));
     assert!(matches!(
         store
-            .create_agent(
+            .create_agent_operation(
                 child,
-                source,
-                serde_json::json!({"name":"协作模块开发", "message":"changed"}),
-                (input_id, "changed".into())
+                creation(
+                    source,
+                    serde_json::json!({"name":"协作模块开发", "message":"changed"}),
+                    (input_id, "changed".into())
+                )
             )
             .await,
         Err(AshError::App(AppError::Conflict))
@@ -465,14 +564,16 @@ async fn rejected_initial_input_rolls_back_agent_creation() {
     child.id = SessionId::new();
     child.selected_branch_id = BranchId::new();
     let child_id = child.id;
-    let input = MessageId::new();
-    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_initial BEFORE INSERT ON messages WHEN NEW.id='{input}' BEGIN SELECT RAISE(ABORT,'initial failure'); END;")).map_err(|e| AshError::Storage(e.into()))).await.unwrap();
+    let input = ItemId::new();
+    store.call(move |c| c.execute_batch(&format!("CREATE TRIGGER reject_initial BEFORE INSERT ON items WHEN NEW.id='{input}' BEGIN SELECT RAISE(ABORT,'initial failure'); END;")).map_err(|e| AshError::Storage(e.into()))).await.unwrap();
     assert!(store
-        .create_agent(
+        .create_agent_operation(
             child,
-            source,
-            serde_json::json!({"message":"task"}),
-            (input, "task".into())
+            creation(
+                source,
+                serde_json::json!({"message":"task"}),
+                (input, "task".into())
+            )
         )
         .await
         .is_err());
@@ -495,20 +596,17 @@ async fn rejected_initial_input_rolls_back_agent_creation() {
 async fn completion_uses_the_parent_branch_selected_at_commit_and_never_moves_later() {
     let (_dir, store, parent, child, source) = fixture().await;
     store
-        .send(
+        .send_mode(
             child.selected_branch_id,
-            MessageId::new(),
+            ItemId::new(),
             "task".into(),
             Some(source),
             None,
+            InputMode::Followup,
         )
         .await
         .unwrap();
-    let (_, execution) = store
-        .claim(child.selected_branch_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, execution) = admit(&store, child.selected_branch_id).await;
     let branch = BranchId::new();
     store
         .fork(
@@ -520,15 +618,16 @@ async fn completion_uses_the_parent_branch_selected_at_commit_and_never_moves_la
         .await
         .unwrap();
     store
-        .finish(
+        .finish_execution(
             execution.id,
-            MessageResult::Stopped(StopReason::EndTurn),
+            TurnResult::Stopped(StopReason::EndTurn),
             Usage::default(),
         )
         .await
         .unwrap();
-    let notice = store.message(notification_id(execution.id)).await.unwrap();
-    assert_eq!(notice.branch_id, branch);
+    let notice = store.item(notification_id(execution.id)).await.unwrap();
+    assert!(input_content(&notice).is_empty());
+    assert_eq!(original_branch(&notice), branch);
     store
         .select_branch(
             parent.id,
@@ -537,12 +636,15 @@ async fn completion_uses_the_parent_branch_selected_at_commit_and_never_moves_la
         )
         .await
         .unwrap();
-    assert_eq!(store.message(notice.id).await.unwrap().branch_id, branch);
+    assert_eq!(
+        original_branch(&store.item(notice.id).await.unwrap()),
+        branch
+    );
     assert!(store
-        .pending(parent.selected_branch_id)
+        .inbox(parent.selected_branch_id)
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(store.pending(branch).await.unwrap().len(), 1);
+    assert_eq!(store.inbox(branch).await.unwrap().len(), 1);
     store.close().await.unwrap();
 }

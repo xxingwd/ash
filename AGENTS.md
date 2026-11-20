@@ -2,7 +2,7 @@
 
 ## 项目结构与模块组织
 
-Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 构建可执行二进制。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，破坏性切换见 `MIGRATING.md`。
+Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-migrate` 负责版本化数据库定义、启动迁移和手工预检；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 构建可执行二进制。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，破坏性切换见 `MIGRATING.md`。
 
 ## 构建、测试与开发命令
 
@@ -25,6 +25,12 @@ Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类�
 - DRY 是硬约束，但不要为了去重制造更难读的共享层；只抽取稳定重复的部分，强业务语义留在领域内。
 - 新增抽象之前，先判断它是否真的减少了重复、复杂度或心智负担。
 - 对外结构优先简单、扁平、易导航；不要堆砌多层空目录和空包装。
+
+### 数据库版本与启动迁移
+
+- 每次修改 SQLite 的表、索引、约束或持久化配置／JSON 格式，必须在同一变更中递增数据库版本，并在 `crates/ash-migrate` 添加并注册从上一支持版本到新版本的 Rust 迁移（可配套 SQL）。已发布的版本步骤与夹具冻结，不改旧脚本来替代新迁移，也不能只改 `user_version`。
+- 启动在持有数据目录锁时读取 `PRAGMA user_version`，自动迁移并校验到当前版本，然后才允许打开 Store、运行恢复或启动任务。迁移路径缺失、版本未知、结构不符或迁移失败就拒绝启动；不猜测、不降级、不绕过。新库直接创建当前版，当前版不重复迁移。
+- 旧格式的类型、解码和转换只放迁移 crate；运行时只读写当前格式，不保留旧字段回退或双读双写。迁移在替换前保留源库备份；更新 `MIGRATING.md`，用旧版夹具测试升级、失败不替换和重启，不在真实数据目录试跑。
 
 ### 函数式风格
 

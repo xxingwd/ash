@@ -40,6 +40,7 @@ describe('session activity ordering', () => {
   const session = (id: string, updated_at: string, extra: Partial<Session> = {}): Session => ({
     id,
     project_id: project.id,
+    workspace_id: project.id,
     parent_id: null,
     root_id: id,
     selected_branch_id: `${id}-branch`,
@@ -52,7 +53,7 @@ describe('session activity ordering', () => {
     origin: null,
     created_at: '2026-10-01T00:00:00.000000000Z',
     updated_at,
-    active_message_id: null,
+    active_turn_id: null,
     active_started_at: null,
     last_result: null,
     queued: 0,
@@ -72,10 +73,10 @@ describe('session activity ordering', () => {
   it('prioritizes running sessions and orders each tier by activity regardless of unread results', () => {
     const rows = [
       session('idle', '9'),
-      session('running-old', '1', { active_message_id: 'r1' }),
+      session('running-old', '1', { active_turn_id: 'r1' }),
       session('unread-old', '2'),
-      session('running-new', '5', { active_message_id: 'r2' }),
-      session('unread-running', '4', { active_message_id: 'r3' }),
+      session('running-new', '5', { active_turn_id: 'r2' }),
+      session('unread-running', '4', { active_turn_id: 'r3' }),
     ];
     unread.add('unread-old');
     unread.add('unread-running');
@@ -89,7 +90,7 @@ describe('session activity ordering', () => {
   it('marks only new execution results unread and keeps unread when the next execution starts', () => {
     const idle = session('s', '1');
     facts.sessions.set('s', idle);
-    const running = { ...idle, active_message_id: 'execution' };
+    const running = { ...idle, active_turn_id: 'execution' };
     observeView(running);
     expect(unread.has('s')).toBe(false);
     facts.sessions.set('s', running);
@@ -97,23 +98,23 @@ describe('session activity ordering', () => {
     observeView(finished);
     expect(unread.has('s')).toBe(true);
     facts.sessions.set('s', finished);
-    observeView({ ...running, active_message_id: 'next' });
+    observeView({ ...running, active_turn_id: 'next' });
     expect(unread.has('s')).toBe(true);
     unread.clear();
     observeView(finished);
     expect(unread.size).toBe(0);
   });
 
-  it('labels preserved history without treating it as a completed execution', () => {
-    expect(outcomeLabel(session('s', '1', { last_result: { kind: 'preserved' } }))).toBe('已保留历史前缀');
+  it('does not report a completed execution without a result', () => {
+    expect(outcomeLabel(session('s', '1', { last_result: null }))).toBeNull();
   });
 
   it('does not mark a branch switch or internal compaction as a new unread result', () => {
-    const active = session('s', '1', { active_message_id: 'r' });
+    const active = session('s', '1', { active_turn_id: 'r' });
     facts.sessions.set('s', active);
     const finished = {
       ...active,
-      active_message_id: null,
+      active_turn_id: null,
       last_result: { kind: 'stopped' as const, reason: 'end_turn' as const },
     };
     observeView({ ...finished, selected_branch_id: 'other' });
@@ -130,14 +131,14 @@ describe('session activity ordering', () => {
     const root = session('root', '1');
     for (const s of [
       root,
-      session('child', '9', { parent_id: 'root', root_id: 'root', active_message_id: 'r' }),
+      session('child', '9', { parent_id: 'root', root_id: 'root', active_turn_id: 'r' }),
       session('grandchild', '8', { parent_id: 'child', root_id: 'root' }),
       session('archived', '9', { parent_id: 'root', root_id: 'root', archived: true }),
     ])
       facts.sessions.set(s.id, s);
     unread.add('grandchild');
     expect(sessionCounts(sessionFamily('root'))).toEqual({ unread: 1, running: 1 });
-    expect(root.active_message_id).toBeNull();
+    expect(root.active_turn_id).toBeNull();
     expect(root.updated_at).toBe('1');
   });
 
@@ -216,14 +217,14 @@ describe('session activity ordering', () => {
 
   it('labels compaction only while the session has an active execution', () => {
     const view = session('compacting', '', {
-      active_message_id: 'active',
+      active_turn_id: 'active',
       current_step: {
         id: 'summary',
         body: { kind: 'summary', phase: 'running' },
       },
     });
     expect(phaseLabel(view)).toBe('正在压缩');
-    expect(phaseLabel({ ...view, active_message_id: null })).not.toBe('正在压缩');
+    expect(phaseLabel({ ...view, active_turn_id: null })).not.toBe('正在压缩');
     expect(phaseLabel({ ...view, stopping: true })).toBe('正在停止');
   });
 
@@ -255,7 +256,8 @@ describe('session activity ordering', () => {
       projects: [project],
       sessions: [recent, old],
       branches: [],
-      messages: [],
+      turns: [],
+      items: [],
     });
     expect(order()).toEqual(expected);
     expect(order()).toEqual(['recent', 'old']);
@@ -310,6 +312,7 @@ describe('single canonical session state', () => {
     const session: Session = {
       id: 's',
       project_id: 'p',
+      workspace_id: 'p',
       parent_id: null,
       root_id: 's',
       selected_branch_id: 'b',
@@ -322,7 +325,7 @@ describe('single canonical session state', () => {
       origin: null,
       created_at: '',
       updated_at: '',
-      active_message_id: null,
+      active_turn_id: null,
       active_started_at: null,
       last_result: null,
       queued: 0,
@@ -352,7 +355,8 @@ describe('single canonical session state', () => {
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [],
-      messages: [],
+      turns: [],
+      items: [],
       branches: [],
     });
     expect(openedSession()).toBeNull();

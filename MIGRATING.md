@@ -1,9 +1,289 @@
-# Message/Part 破坏性切换
+# 数据模型与数据库迁移
 
-生产路径已统一到 Message/Part/Branch；不保留旧 Turn/Entry Store、DTO、客户端投影或双读双写。
-这是源码与数据库的同步替换，不表示远程发布或实际用户数据重置。
+## Profile 只使用严格工具选择
 
-## 当前：程序协作接受身份：schema 23 / 协议仍 v12
+已移除旧 Profile 的宽松工具选择。快照继续写 `strict_tools: true`；省略标记也使用严格规则，
+显式 `false` 不再接受。本次不批量回填数据，不修改 SQLite schema 或 RPC。自定义 Rust 扩展
+原用 `ToolPolicy::Always` 的声明改用 `ToolPolicy::Selected`，两者在严格 Profile 下行为相同。
+
+## 当前：schema 35／RPC 15
+
+新库直接初始化为 schema 35。App 启动在取得 `ash.lock` 后读取 SQLite `PRAGMA user_version`，
+用 `ash-migrate` 自动完成支持的升级，验证到达当前版后才做恢复或接收请求。迁移失败、版本未知、
+缺少迁移路径或结构不匹配都会拒绝启动。运行时不解析旧格式。启动和手工命令共用下列路径：
+
+| 源版本 | 路径 |
+| --- | --- |
+| 27（已知 Message／Part schema） | 27 → 28（Turn／Item）→ 35 |
+| 28–34（已知 Turn／Item schema） | 源版本 → 35 |
+| 35 | 校验后报告当前版，不写入、不创建备份 |
+| 27 以下 | 先用下文对应的历史脚本升到 27；未移植的步骤不由此命令执行 |
+
+自动迁移前请确保没有外部 SQLite 客户端访问数据目录。升级时会在数据目录内保留
+`ash.sqlite3.pre-v<源版本>-<UUID>.backup`，不会覆盖或自动清理已有备份。
+
+如需预览变化或指定备份位置，可先停止 Ash 和所有外部 SQLite 客户端，再对已存在的数据目录运行：
+
+```sh
+# 预检：检测版本并试转换，不替换数据库
+cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data
+# 应用：备份路径必须是不存在的新文件，父目录必须已存在
+cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data --apply --backup /explicit/new-backup.sqlite3
+```
+
+不提供默认路径。应用先在同一文件系统准备并校验目标，再备份源库（包括已提交 WAL），最后替换原库；备份不覆盖已有文件。预检只在内存中准备目标，不授予执行资格。未知结构、缺失约束或无法证明的旧引用会拒绝；不同分支的 Bot-worktree schema 20 不是正常升级链。迁移本身不启动模型、不重放请求、不运行恢复；App 在迁移和校验成功后进入正常启动流程。回退时使用升级前的完整备份和匹配版本，不手改版本号。
+
+schema 27 转换保留输入模式、队列、引用、图片和已确认历史；无法证明的消费位置保持未知。旧 `steer_by` 不转为持久授权。详细规则见 [Turn／Item](docs/turn-model.md)。旧渠道白名单、QQ 范围策略和凭证环境变量名称在迁移阶段移除；账号、已存入数据库的凭证及会话历史保留。只在环境变量中持有的凭证不会被迁移器读取；需要启用账号时请重新填写凭证。升级后，任何能在平台上私聊已配置机器人的用户都可以触发 Bot；旧群聊和旧飞书聊天 ID 路由仍只读，升级前请确认接受这一变化。
+
+迁移器不承诺抵抗能并发篡改数据目录或访问已打开 SQLite 文件的本地进程。数据库与文件系统并非一个跨崩溃事务；如应用失败，检查备份和目标状态再恢复。
+
+## 历史阶段：Message／Part 与 Goal 续跑，schema27／RPC14
+
+以下保留当时的升级链和阶段记录；“当前”“新库”和“不提供 apply”等时态仅描述当时，
+现行版本与操作以上面的 schema 35／RPC 15 节为准。
+
+### 显式有限 Goal 续跑，schema27／RPC14
+
+Goal Active仍是事实。普通非Bot根只有通过 `App::arm_goal` 或 `goal/arm` 显式可信授权后，才
+允许Runtime在控制树空闲/当前修订与分支匹配/无暂停Stop/有限策略允许时准入下一轮。策略显式
+给轮数、连续无进展次数和授权秒数；到限/到期/失败等待人工，不把Goal自动改成完成或Blocked，
+也不强取消已接纳执行。读取/重连/Resume不arm，授权不持久。Stop、实际分支操作、新鲜人工
+输入（含对子会话）、Goal编辑和删除撤未来资格；进度仅当前精确自动execution可前移授权修订。
+Copy不复制Goal或资格；重启仍仅恢复已确认事实。完整契约见[Goal](docs/goals.md)。
+
+schema27的**关系表不变**，升级原因是新 `InputOrigin::Goal {revision}` JSON payload：旧二进制
+无法理解该来源，不能标26继续共享库。离线迁移只验证原26形状并提升版本，不改任何旧行/表/
+文件，不创建授权或排队输入。运行时在recover前拒26，停止使用目标目录的全部宿主后：
+
+```sh
+python3 scripts/migrate-schema27.py --data-dir /path/to/data
+python3 scripts/migrate-schema27.py --data-dir /path/to/data --apply
+```
+
+沿既有ash.lock、0600备份、事务/FK/integrity、失败回滚和重复幂等。25先升26，再显式升27；
+旧脚本目标版本固定，不跳链。新库直接27；降级只用对应旧备份，不篡改user_version伪装兼容。
+自动输入与running assistant在最终校验后同事务插入/认领，过期/失败不留queued“继续”；重启
+只封口Interrupted，不能靠旧消息来源重新获得资格。
+
+RPC14新增goal/arm、goal/disarm、goal/continuation及相关DTO，公开InputOrigin增加Goal修订
+（十进制字符串）。初始化明确拒13旧客户端，前后端必须同步升级并关闭旧标签页。现有草稿/
+恢复操作不自动重发；普通session/send不接受伪造origin。Web仅展示“Goal续跑”来源，不冒充
+用户/Agent，不增加自动重放、重生入口或新Goal控制面板。Bot空目录清理工具支持25/26/27，
+不会因版本升级开始删除文件。未对用户数据库执行迁移，未重启用户服务。
+
+### 压缩后的动态来源重投影（schema27／RPC14不变）
+
+修复手动压缩丢失准备更新、及摘要等待期间Goal改变后仍确认/发送旧Goal的问题。压缩成功候选
+现在先应用原覆盖游标，再以ModelRequest边界观察动态来源/当前结构化Goal，刷新上下文及工具
+定义，完整验证预算/payload/收益，最后Summary与新baseline一次确认。固定Core/Profile仍拒变，
+不是借手动Start采用今日定义；同typed值保原冻结正文，旧已确认Parts不回写。
+
+因此动态Instructions/Section或工具配置在摘要生成期间改变，可能进入本次新窗口，而非等到
+下一模型循环。来源失败确认SummaryFailed、保留原状态/能力/计划，不静默当作撤销；候选拒绝
+不先安装工具/上下文。摘要模型里的旧Goal叙述不是状态权威，人工介入撤未来grant而不强撤
+在途效果；摘要调用不增加自动根轮数，重开不按摘要恢复授权。不增持久字段、RPC方法、来源
+类型或新PrepareBoundary；新旧数据无需额外迁移。详见[上下文](docs/context-updates.md)和
+[Goal](docs/goals.md)。
+
+### App观察终止的队列释放（schema27／RPC14不变）
+
+修复App Observer已经在recv等待时收到终止通知，只关闭接收端但保留不可再读取事件及其字节
+额度，直到整个Observer丢弃才释放的问题。显式终止原因现统一在返回一次Closed之前丢弃待发
+队列；已交付事件仍由调用方持有/丢弃，不强行释放。正常release_observer或sender退出无终止
+原因时仍读完buffered事实再None；取消一次recv等待不丢输入事件。
+
+此修复不改变128项/64MiB限额、RPC通知格式、SQLite或运行资格，不为重连/订阅增加Resume。
+完整前端销毁/慢响应与跨客户端生命周期后续已在Linux桌面Chromium范围按COMPAT-08补验；
+后端测试本身不冒领浏览器验收，完整证据见[引擎验收](docs/engine-verification.md)。
+
+### CLI诊断流分离（schema27／RPC14不变）
+
+`ash run --log`与显式`RUST_LOG`的tracing输出现在明确写stderr。此前fmt默认stdout，可能把
+连接/SSE结构日志混进已确认回答，和命令帮助的stderr承诺不一致；依赖旧stdout混排日志的
+脚本需改为读取stderr。usage/错误沿原stderr，未增加诊断字段、凭证输出或自动重试策略。
+
+真实子进程用临时HOME/显式data-dir/本机随机端口OpenAI SSE fixture验证成功与stdin第一行、
+认证失败、Linux SIGINT，退出后SQLite无running/queued、未确认临时文本不进入stdout或
+持久Part且数据目录锁可重新获取。只修日志writer，不改变截断/Yield等其它终态的既有CLI
+解释，也不承诺撤销已发生的文件/网络效果。`RUST_LOG`仍优先于--log默认级别。
+
+### 结构化诊断增量（schema28／RPC15不变）
+
+`ash run --log`默认从全局debug收窄到Ash模块debug，其它依赖保留error；避免rmcp等依赖的
+调试日志记录原始消息。显式`RUST_LOG`仍覆盖默认过滤器，嵌入宿主自行配置subscriber。
+这不是对任意依赖／日志级别的脱敏保证，排障前须评估原始协议内容风险。
+
+在线诊断关联Session／Branch／Turn／Item；engine的execution_id／part_id仅是临时边界，
+默认App分别使用相同UUID映射TurnId／ItemId。模型尝试编号是当前执行的本地适配器调用计数，
+不证明供应商接收、计费或无外部效果。确认失败仅表示没有成功应答；恢复仍读取Store事实。
+协议日志不再输出上游错误正文、工具ID／名称、未知stop reason或output类型原文，错误／事件
+本身的返回值不变。日志字段不是RPC或恢复协议，无新增表、权限、自动重试或恢复策略。
+
+### 模型投影 Item 更名为 ModelItem（Rust API 变更，无数据升级）
+
+执行内模型序列类型由 `ash_core::Item` 更名为 `ash_core::ModelItem`，ModelContext、准备／
+估计、三种适配器、Runner、内存 SDK 与持久投影直接使用新名；不保留 `Item` 类型别名。
+外部 Rust 调用者应更新导入／构造／模式匹配；variant 和 serde JSON 形状不变，Iterator／
+Stream 的关联类型 `Item` 不变。新 `ash_core::Turn`／`Item` 现在由离线预检实际消费，
+但不应把这些事实类型传给要求 `ModelItem` 的模型投影接口。
+
+这是[Turn 契约](docs/turn-model.md)的命名边界准备，不表示 turns/items 已替换生产表或
+Runtime。当前仍为schema27／RPC14，不运行数据库转换、不预占下一版本；不把此处更名
+等同全局 Message／Part 重命名，也不增加第二写入路径。TURN-02—07仍需分别完成切换验收。
+
+### 历史阶段：Turn／Item 只读转换预检（当时不提供 apply）
+
+```sh
+cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data
+```
+
+必须显式指定已有目录并停止对应宿主。入口持既有ash.lock、用只读SQLite事务读取原始事实，
+不执行Store recovery，不创建源目录／锁／库、不改源表或版本；仅在独立内存SQLite创建
+目标19张候选表（含Session／项目／工作区／偏好、创建记录和Bot／渠道），以原子写入＋
+完整回读比对验证，不接入旧Store双写。
+只打印脱敏计数；固定`scope="turn_item_conversion_only"`、`apply_supported=false`。
+Goal修订／tombstone／精确证据，Branch原请求／FIFO／独立provider屏障，以及host操作
+稳定输入收据／真实中断轮次、agent_creations及Bot八表均已实际转换存读；源／目标14张
+非消息域表逐表核行数后才可返回unconverted_domains=[]，仍不是整库apply资格。原私有
+config/origin字符串、任意TEXT偏好、sort_order及独立资源绑定不重建／丢弃。首输入消费
+检查点缺失和旧临时提升恢复语义仍待执行切换。ProviderBoundary不是历史cursor。
+正常tool创建／投递的Part与输入同UUID历史已处理：输入ID保持，仅冲突输出Part按固定
+命名空间v5映射，所有引用统一改；不建永久alias。旧创建重试须按原ledger关联查找，
+不能用映射后的Tool ID重新推算旧child／初始输入。Sending／Unknown只保留事实，不补发。
+`target_storage_verified`仅表示候选物理存取一致，
+成功退出不等于全库可升级，`--apply`明确拒绝。
+严格DDL检查对格式不同的历史schema27也可能保守拒绝；不能只改版本号绕过。完整保证、
+SQLite WAL sidecar说明及未覆盖范围见[预检契约](docs/turn-model.md#8-历史阶段离线转换预检)。
+本次仅在自有临时库验证，未对用户库执行预检或迁移；TURN-02—07生产切换仍待完成。
+
+目标`ash_app::turns`现有真实增量事务及同引擎外部fixture，不只空库candidate导入。它操作
+调用者显式持有的Connection，initialize的schema/基础行同事务，仅空库且版本0；不预占
+正式schema版本。读/重开不recover，default App仍拒绝非旧schema27，不能把目标库当可用
+App数据目录。首输入/准入/确认/结束与图片、Summary、归档及来源mode边界见
+[目标事务契约](docs/turn-model.md#9-历史阶段目标存储事务与同引擎切片)。
+这不是apply入口，不操作用户库，不宣布旧Runtime及RPC/Web已切换。
+
+## 历史：可选 Goal 状态，schema26／协议v13
+
+schema26 只新增根 Session 的 `goals(session_id,revision,goal,updated_by)`，不回填任何目标，不
+改写旧消息、队列、模型配置、Bot／渠道、工作区或操作收据。每根最多一个当前目标，Clear
+保留修订 tombstone，防过期写入。创建默认 Paused；Active 是事实，不是调度许可。读取、修改、
+重开和迁移均不启动／恢复模型；本阶段没有自动续跑、预算驱动、Goal 面板或独立验证器。
+Completed 表示带来源与受检引用的主张，不冒充 verified。完整契约见[Goal](docs/goals.md)。
+
+schema25 正常启动在 recover 前拒绝，停用目标目录宿主后先预览／再显式应用：
+
+```sh
+python3 scripts/migrate-schema26.py --data-dir /path/to/data
+python3 scripts/migrate-schema26.py --data-dir /path/to/data --apply
+```
+
+脚本只新增目标表，沿现有数据锁、0600备份、事务／外键／完整性检查，失败回滚、完成重复
+不再备份。历史脚本仍固定输出原版本，完整链继续逐级到26，不改25的Bot策略确认要求。
+新库直接26；降级只使用匹配旧版本的完整备份，不用旧二进制直接读新库。
+
+RPC13 仅新增 `goal/read`／`goal/update` 及 GoalRecord 响应类型，Goal修订为十进制字符串；
+旧 Session／Message／Snapshot形状与初始化不变。默认 Harness 为根新增 read_goal/update_goal
+来源，仍受严格Profile选择；custom不强制构造，现Bot严格名单不自动获得新执行器。`goal`来源
+及read_goal/update_goal名称若与现有自定义注入同名，按原唯一性规则拒绝，需改名或选custom
+装配，不静默覆盖。工具来源可
+指当前尚未确认结果的可信调用，不等同完成证据；证据必须提交时已存在于Store且在控制域内。
+公开API／RPC／工具共用CAS，均不改变Scheduler。Copy不复制Goal；同Session的分支操作保留当前
+Goal事实但不授予续跑资格；清除不删历史。Bot空目录清理工具同时支持schema25／26，仍不自动
+清理非空目录。**本轮未对用户库迁移、未升级运行服务。**
+
+## 模型容量等待与本地调用统计（本身不改变schema／RPC）
+
+共享引擎的每次模型许可获取从无限可取消等待改为**最多120秒**。这只限制capacity acquisition，
+不限制同步prepare、模型网络流、整个执行或Goal总时长。等待超时不扣实际attempt、不自动重试
+等待；取消优先并结算已等待时间。SDK保留 `AshError::Config` 中可downcast的
+`engine::ModelCapacityTimeout`；持久App仍用既有MessageResult::Failed文本和原暂停策略，不
+新增HTTP/RPC业务错误类别。原来依赖排队超过120秒的调用方会看到明确失败，需核对宿主容量
+或调整提交安排；没有暗中重试或新全局配置开关。
+
+`ExecutionReport` 与 `memory::RunResult` 新增 `stats: ModelCallStats`，区分准备、请求检查、
+容量请求/等待/超时和本地适配器调用；摘要和transport retry共用相同计量点。它不进Usage、
+checkpoint、Message/Part或数据库，不证明Provider接受/计费；Observer不新增实时统计。
+新增公开字段影响穷尽解构/手工构造报告的Rust调用方，按需读取stats或用`..`适配；
+`Limits {models,tools}` 和现有模型/工具实现不变。没有数据库升级步骤，也不用因此重新生成
+RPC或迁移用户数据。完整边界与公开消费见[SDK](docs/embedded-agent.md#模型容量等待)。
+
+## 历史：通用 Bot 与工作区授权，schema 25／协议 v13
+
+schema 25 新增 `bot_workspaces`（仅标记新 Bot 内部自有 Project）和 `bot_allowed_projects`
+（显式额外 Project grants）。Session 既有 `session_workspaces` 仍是固定位置权威，不另存 cwd。
+新 Bot 无需业务 Project，在 `data/bots/<id>/workspace` 创建自有位置；已有 Bot 根／子和独立
+Copy 的位置不迁移、不接管外部目录，旧 Project 不因迁移隐藏。删除仅解除 SQL 关系，自有目录
+和仍被引用的 Project 保留，不执行自动 filesystem GC；不要手工删除仍被会话引用的目录。
+已经退役且无引用／终端的**空**自有工作区可显式离线回收，见[清理工具](docs/bot-workspace-cleanup.md)。
+`cleanup-bot-workspace.py --data-dir <dir> --project-id <UUID>` 先只读预览，重复加 `--apply` 才
+持锁、备份并回收一个明确身份；不改变 schema25／RPC13，不自动删除任何文件或父目录。
+非空、旧 Bot 无所有权标记、业务项目、有 Copy／工作区／grants 引用或存活 tmux 终端均拒绝。
+文件系统与 SQLite 不共同回滚；移除空目录后元数据提交失败，可按同身份重试完成，不恢复
+目录属性。此命令不是迁移的一部分，运行时从不自动执行。
+
+旧 schema 24 在正常启动前拒绝，离线先预览：
+
+```sh
+python3 scripts/migrate-schema25.py --data-dir /path/to/data
+# 无 Bot 的库不需要下列确认；存在 Bot 时，先审阅能力变化再显式接受：
+python3 scripts/migrate-schema25.py --data-dir /path/to/data --apply --accept-bot-policy-change
+```
+
+通用 Bot 内部固定 Profile 增加文件／Shell 与工作区查询能力，不等价于旧协调 Profile。
+迁移仅接受冻结的原严格内置 Bot 策略，保留 skills/mcp 选择及标准 BASE/空 system_prompt；
+自定义 tools、正文、非严格 Profile 或无法表达的固定 system_prompt 明确拒绝并报告 Bot ID。
+必须先用匹配旧版本的配置入口核对约束或人工制定转换，不能让确认开关绕过不可转换条件。
+当前配置和原始 creation_spec 分别检查／转换，原模型跟随/覆盖、启停意图和创建身份各自保留，
+不把当前编辑结果写回原始请求。已确认消息、Context/baseline、图片、队列、渠道去重和路由不改。
+
+脚本沿用锁、0600 完整备份、事务、外键与完整性检查；失败回滚，精确重复不再备份；无 Bot 时
+仅演进表结构。此前脚本的目标版本仍固定，完整链为 `18 → 19 → 20 → 21 → 22 → 23 → 24 → 25`。
+只用对应版本的完整旧备份降级，旧二进制不能打开 25。**未对用户库执行迁移或重启用户服务。**
+
+RPC v13 的 Session DTO 新增 `workspace_id`，v12 初始化明确拒绝；Bot REST 同时改为
+`CreateBot {id,config}`／`BotView {session,configuration,workspace}`，移除 project_id/Profile
+编辑与模板列表。旧 REST payload 明确拒绝。schema、RPC 与 REST 是不同兼容边界，前后端必须
+一起更新并关闭旧标签页；本地 IndexedDB 不自动重放操作。终端 WS 同步切至 resize→ready、
+消费 ACK 与 detached，不能混用新旧终端前后端，详见[终端整合](docs/terminal-integration.md)。
+
+## 历史：Session 工作区引用，schema 24／协议仍 v12
+
+schema 24 新增 `session_workspaces(session_id,project_id)`，每个 Session 从自己现有的
+`project_id` 回填执行资源引用。产品归属、parent/root、配置、历史、渠道、OperationId、队列及
+Bot enablement 不改；不解析或改动项目文件、不恢复进程启动权限。后续显式绑定仅由受信 Rust
+API 提供，不新增 RPC 参数、Session DTO 字段或浏览器选择器，协议保持 v12。
+
+旧 schema 23 正常启动在 recover 前拒绝，须停止所有使用目标数据目录的宿主后预览／显式应用：
+
+```sh
+python3 scripts/migrate-schema24.py --data-dir /path/to/data
+python3 scripts/migrate-schema24.py --data-dir /path/to/data --apply
+```
+
+脚本校验源表／约束，沿用离线锁、0600 完整备份、事务、外键／完整性检查；失败全部回滚，
+重复执行不新增备份。更早库按 `18 → 19 → 20 → 21 → 22 → 23 → 24` 逐级升级，历史脚本的
+输出版本仍固定。只能以匹配旧二进制的完整旧备份降级，旧 schema 23 二进制不能打开新库。
+本轮所有迁移仅针对独立临时 fixture，**未升级用户库或重启正在运行的服务**。
+
+执行位置与权限边界见 [工作区](docs/workspaces.md)。已绑定目录失效时下次执行准备明确失败，
+不回退归属目录；已有创建的幂等结果不被今天的 FS 状态重新否决。没有受管 Git 资源创建／清理。
+
+## Rust Harness 装配入口（其自身不改变 schema／协议 v12）
+
+新增 `App::open_with_harness` 注入运行时工具／扩展，`create_session_with_config` 保存已有完整
+AgentConfig 快照；原 App::open／内置 Profile 创建和 Bot／子默认保持。没有新持久字段或旧库回填，
+不需要因这两个入口执行迁移；已有版本升级链仍按下文进行。
+
+`Harness::custom` 不构造默认 Instructions／Skills／MCP／Collaboration，重开须重新提供引用能力。
+严格 Profile 的角色不可用名称由装配来源 `Extension::tool_names()` 明确声明，且仅在来源实际
+贡献工具快照后参与名称校验；默认 App Collaboration 声明仍保持原七个名称。中立能力层不再
+硬编码协作名称或特殊来源 ID，没有来源／声明的自定义 App 或直接 SDK 选择缺失工具时明确失败。
+仅名为 `collaboration` 的自定义来源不再隐式获得豁免，需显式声明。默认方法保持现有 Extension
+实现源码兼容；声明不安装执行器、不绕过严格名单或执行授权，不改变 schema 24／RPC v12。
+完整 API、资源存活期和保证范围见 [Harness](docs/harness.md)。
+
+## 程序协作接受身份：schema 23 / 协议仍 v12
 
 schema 23 为受信 Rust App 程序协作保存独立的宿主 OperationId，不伪造 ToolContext 或工具 Part。
 `agent_creations` 保留旧工具 source_part／原始创建身份，另加 source_operation，二者互斥；
@@ -37,7 +317,7 @@ schema 22 只给 `bots` 新增 nullable `model_override`。已有 Bot 一律从�
 消息、图片、Context、项目和渠道关联不改写。新版 Bot 创建／更新的 null 表示真正跟随普通默认，
 在后续执行准备解析，活动执行不热换。session/setModel 对 Bot 表示显式覆盖，二者同事务保存。
 
-schema 22 交付时正常启动拒绝 schema 21，当前版本还需继续升级至 23；均不自动迁移。先停止全部使用目标目录的宿主，备份后预览，再显式应用：
+schema 22 交付时正常启动拒绝 schema 21，当前版本还需继续升级至 24；均不自动迁移。先停止全部使用目标目录的宿主，备份后预览，再显式应用：
 
 ```sh
 python3 scripts/migrate-schema22.py --data-dir /path/to/data
@@ -156,7 +436,7 @@ context 均不改写。渠道入站去重以同事务持久化的 `(channel_id, 
 将保留的历史消息重新绑定到新会话；删除前请求也不能通过新绑定回复。已有回执和 MessageId
 保持不变，本次修复不增加 schema 或回填数据。
 
-schema 21 版本正常启动只接受新库或 schema 21；当前版本还需继续升级至 22、23。web schema 20 在 recover 前明确拒绝并提示迁移；
+schema 21 版本正常启动只接受新库或 schema 21；当前版本还需继续升级至 22、23、24。web schema 20 在 recover 前明确拒绝并提示迁移；
 先停止使用目标目录的全部 Ash 进程，再预览并显式应用：
 
 ```sh
@@ -388,7 +668,7 @@ MCP 图片及结构化结果进入现有工具内容链路；音频及不支持�
 
 ## 数据边界
 
-当前 SQLite schema 为 23。正常启动仅支持新建库或同版本库；旧版本（包括 schema 21／22）和未知版本
+当前 SQLite schema 为 24。正常启动仅支持新建库或同版本库；旧版本（包括 schema 21／22／23）和未知版本
 原样拒绝，不自动覆盖、删除、导入或迁移。旧 JSON/JSONL 也不读取或自动删除。
 保留 model.yaml、extensions.json、AGENTS.md、skills、凭据和真实工作目录。
 编辑已消费输入的保留前缀与 `preserved` 终态只改变运行时物化和公开结果，不需要 schema 迁移，
@@ -401,8 +681,8 @@ schema 15 退役执行级文件快照和总 diff，删除 `message_file_changes`
 退役 patch 仅保留在迁移前备份中，失败全部回滚。schema 14 的历史迁移目标 SQL 已冻结在
 `scripts/fixtures/messages-schema14.sql`，旧版本须按原升级链先到 14 再升级到 15。
 2026-11-03 曾按用户指令将本机 `~/.ash/ash.sqlite3` 从 14 迁移至 15，完整备份和逐表一致性核验记录见该次迁移的历史提交；
-这是历史操作，不表示已升级到当前 schema 23。本轮没有迁移用户目录或重启服务；离线升级链为
-15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23，各阶段边界见本文顶部。
+这是历史操作，不表示已升级到当前 schema 24。本轮没有迁移用户目录或重启服务；离线升级链为
+15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23 → 24，各阶段边界见本文顶部。
 
 schema 6 为会话增加 `updated_at`。当前规则：创建或复制时初始化，仅新的 Followup / Steer
 入队时与消息同事务更新，不区分输入来源，取现有时间与入队时间的最大值，不因时钟回拨而倒退。
@@ -478,7 +758,7 @@ Reasoning.finished，并修正旧版猜算的 Edit 统计：只保留 result_pay
 没有原始统计时为 null。其余身份、私有参数/结果、图片、Provider 和 patch 保持不变。
 外键与完整性检查通过后提交，失败全部回滚，重复执行不改动。
 旧 schema 10/11 依次完成 10 → 11 → 12 → 13；该历史版本仅支持 schema 13 和协议 v6。
-后续需依次升级至 schema 23；重建历史上下文的限制见本文顶部。
+后续需依次升级至 schema 24；重建历史上下文的限制见本文顶部。
 工具详情预算统一为移除图片字节后的结果元数据 JSON 长度，活动态和数据库态含义一致；
 图片资源与外层 RPC 响应仍各自执行附件和传输预算。
 

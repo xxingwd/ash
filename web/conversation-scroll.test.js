@@ -36,12 +36,11 @@ function tick(elapsed) {
 }
 function Fixture() {
   let host;
-  const makeReading = () => ({ scrollTop: 0, following: false, anchor: undefined, jumpTo: undefined });
+  const makeReading = () => ({ scrollTop: 0, following: false, anchor: undefined });
   const [reading, setReading] = createSignal(makeReading());
   const scroll = createConversationScroll({
     reading,
     host: () => host,
-    mountMessage: () => document.querySelector('#selection'),
     restoreAnchor: () => false,
     onScrollAway: () => {},
   });
@@ -53,7 +52,6 @@ function Fixture() {
     drag: scroll.onDragChange,
     switchReading: () => setReading(makeReading()),
     following: () => reading().following,
-    jump: () => { reading().following = false; reading().jumpTo = 'selection'; scroll.schedule(); },
     placements,
   };
   return <>
@@ -166,17 +164,7 @@ try {
   const followed = await position();
   assert.ok(Math.abs(followed.end - followed.top) <= 1, 'Passive tail following remains immediate');
 
-  for (const cancel of [
-    'pause',
-    'drag',
-    'selection',
-    'wheel',
-    'touch',
-    'keyboard',
-    'switch',
-    'jump',
-    'dispose',
-  ]) {
+  for (const cancel of ['pause', 'drag', 'selection', 'wheel', 'touch', 'keyboard', 'switch', 'dispose']) {
     await reset();
     await page.locator('#bottom').click();
     await tick(duration / 4);
@@ -191,7 +179,6 @@ try {
       if (cancel === 'keyboard')
         host.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'PageDown' }));
       if (cancel === 'switch') fixture.switchReading();
-      if (cancel === 'jump') fixture.jump();
       if (cancel === 'dispose') fixture.dispose();
     }, cancel);
     // A new session restores immediately; cleanup removes the viewport entirely.
@@ -205,8 +192,6 @@ try {
       `${cancel} cancels subsequent animation frames`,
     );
     if (cancel === 'switch') assert.equal(paused.top, 0, 'Session restoration is immediate, not animated');
-    if (cancel === 'jump')
-      assert.equal(paused.top, 0, 'Message navigation supersedes the animation immediately');
     if (!['switch', 'dispose'].includes(cancel)) {
       assert.ok(paused.top < paused.end, `${cancel} leaves the reader away from the tail`);
       assert.equal(await page.evaluate(() => window.scrollFixture.following()), false);

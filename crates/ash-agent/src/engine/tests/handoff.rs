@@ -1,5 +1,5 @@
 use super::*;
-use ash_core::{estimate_request_tokens, Item, RequestScope};
+use ash_core::{estimate_request_tokens, ModelItem, RequestScope};
 
 const ORIGINAL_FACT: &str = "FACT: ledger cursor is ledger_cursor_v7";
 const USER_CONSTRAINT: &str = "CONSTRAINT: never alter migrations/001.sql";
@@ -99,14 +99,14 @@ async fn consecutive_confirmed_compactions_merge_facts_and_user_constraints_into
     let mut first_prefix = ModelContext::default().with_baseline(vec![], BASELINE.into());
     first_prefix.push(
         Input::user(format!("Inspect the ledger. {USER_CONSTRAINT}")),
-        vec![Arc::new(Item::Text(format!(
+        vec![Arc::new(ModelItem::Text(format!(
             "{ORIGINAL_FACT}\n{}",
             "irrelevant first-round trace\n".repeat(1500)
         )))],
     );
     let context = first_prefix.clone().with_current(
         Input::user("Now inspect replay state"),
-        vec![Arc::new(Item::Text(format!(
+        vec![Arc::new(ModelItem::Text(format!(
             "{NEW_FACT}\n{}",
             "irrelevant second-round trace\n".repeat(500)
         )))],
@@ -118,8 +118,10 @@ async fn consecutive_confirmed_compactions_merge_facts_and_user_constraints_into
     );
     let first_covered = MessageId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered_through: first_covered,
-        covered_part: None,
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: uuid::Uuid::from(first_covered).into(),
+        },
+        execution: false,
         prefix: first_prefix,
     }));
     let before_first = estimate_request_tokens(runner.request(runner.state.context.clone()).view());
@@ -147,8 +149,10 @@ async fn consecutive_confirmed_compactions_merge_facts_and_user_constraints_into
     );
     let second_covered = MessageId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered_through: second_covered,
-        covered_part: None,
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: uuid::Uuid::from(second_covered).into(),
+        },
+        execution: false,
         prefix: second_prefix,
     }));
     let before_second =

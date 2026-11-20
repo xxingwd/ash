@@ -19,7 +19,6 @@ import { createSignal } from 'solid-js';
 import { render } from 'solid-js/web';
 import * as Dialog from '@kobalte/core/dialog';
 import { toaster } from '@kobalte/core/toast';
-import { MessageStatus } from '/src/components/message-status.tsx';
 import { ReturnToBottom } from '/src/components/return-to-bottom.tsx';
 import { Tooltip, TooltipTrigger } from '/src/components/tooltip.tsx';
 import { ToastRegion, toast } from '/src/components/feedback.tsx';
@@ -30,29 +29,16 @@ import '/src/styles.css';
 import '/src/settings.css';
 
 function Fixture() {
-  const [running, setRunning] = createSignal(true);
   const [visible, setVisible] = createSignal(false);
   const [value, setValue] = createSignal('a');
-  const [elapsed, setElapsed] = createSignal('1s');
   const [dialogOpen, setDialogOpen] = createSignal(false);
-  const usage = { input_tokens: 1, output_tokens: 2, generation_ms: 1000 };
-  const execution = () => running()
-    ? { kind: 'running', started_at: '2026-11-10T00:00:00Z', usage }
-    : { kind: 'finished', started_at: '2026-11-10T00:00:00Z', finished_at: '2026-11-10T00:00:01Z', result: { kind: 'yielded' }, usage };
   window.motionFixture = {
-    finish: () => setRunning(false),
-    updateStats: () => setElapsed('2s'),
     showBottom: () => setVisible(true),
     hideBottom: () => setVisible(false),
     toast: () => toast('已复制'),
     closeToast: () => toaster.dismiss(),
   };
   return <>
-    <div id="live"><MessageStatus label={running() ? 'Working' : 'Worked'} running={running()}
-      failed={false} elapsed={elapsed()} execution={execution()} tools={0} toggle={false} open={false} onToggle={() => {}} /></div>
-    <div id="history"><MessageStatus label="Worked" running={false} failed={false} elapsed="1s"
-      execution={execution()} tools={0} toggle={false} open={false} onToggle={() => {}} /></div>
-    <p id="body">正文节点与选区在状态完成后保留。</p>
     <div id="bottom-host"><ReturnToBottom id="bottom" visible={visible()} onClick={() => setVisible(false)} /></div>
     <Tooltip content="动效提示"><TooltipTrigger id="tooltip-trigger">提示</TooltipTrigger></Tooltip>
     <SelectField label="动效选择" options={[{value:'a',label:'选项 A'},{value:'b',label:'选项 B'}]} value={value()} onChange={setValue} />
@@ -92,41 +78,7 @@ const animation = (locator) => locator.evaluate((node) => getComputedStyle(node)
 const finishAnimations = (locator) =>
   locator.evaluate((node) => node.getAnimations().forEach((effect) => effect.finish()));
 
-async function checkStatusAndBottom(page, reducedMotion) {
-  assert.equal(
-    await animation(page.locator('#history .message-result')),
-    'none',
-    'History does not replay completion',
-  );
-  const status = await page.locator('#live .message-result').elementHandle();
-  const body = await page.locator('#body').elementHandle();
-  await page.locator('#body').evaluate((node) => {
-    const selection = window.getSelection();
-    selection.selectAllChildren(node);
-    window.beforeSelection = selection.toString();
-  });
-  await page.evaluate(() => window.motionFixture.finish());
-  await page.waitForFunction(() => document.querySelector('#live .message-result').textContent === 'Worked');
-  assert.equal(
-    await animation(page.locator('#live .message-result')),
-    reducedMotion ? 'none' : 'ash-fade-in',
-  );
-  assert.ok(
-    await status.evaluate(
-      (node) => node.isConnected && node === document.querySelector('#live .message-result'),
-    ),
-  );
-  assert.ok(await body.evaluate((node) => node.isConnected && node === document.getElementById('body')));
-  assert.ok(await page.evaluate(() => window.getSelection().toString() === window.beforeSelection));
-  await finishAnimations(page.locator('#live .message-result'));
-  await page.evaluate(() => window.motionFixture.updateStats());
-  assert.equal(
-    await page.locator('#live .message-result').evaluate((node) => node.getAnimations().length),
-    0,
-    'Stats updates do not replay completion',
-  );
-  await page.evaluate(() => window.getSelection().removeAllRanges());
-
+async function checkBottom(page) {
   const bottom = page.locator('#bottom');
   assert.equal(await bottom.isVisible(), false);
   assert.equal(await bottom.isDisabled(), true);
@@ -260,7 +212,7 @@ try {
             document.documentElement.dataset.theme = theme;
             window.dispatchEvent(new Event('ash-theme-change'));
           }, theme);
-          await checkStatusAndBottom(page, reducedMotion);
+          await checkBottom(page);
           await checkPopups(page, reducedMotion);
           assert.deepEqual(errors, []);
         } finally {
@@ -270,7 +222,7 @@ try {
     }
   }
   console.log(
-    'Motion passes: completion/history continuity, bottom button, popup presence/focus, disclosure drafts and reduced motion in both themes and viewport sizes.',
+    'Motion passes: bottom button, popup presence/focus, disclosure drafts and reduced motion in both themes and viewport sizes.',
   );
 } finally {
   await browser?.close();

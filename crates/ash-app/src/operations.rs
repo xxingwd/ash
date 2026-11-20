@@ -9,9 +9,11 @@ use crate::{
     App, SessionView,
 };
 use ash_core::{
-    AppError, AshError, CancellationToken, Input, MessageId, MessageRef, SessionId, ToolContext,
+    AppError, AshError, CancellationToken, Input, InvocationRef, ItemId, ItemRef, ProjectId,
+    Reference, SessionId, ToolContext, TurnId, TurnRef,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Caller-chosen identity scoped to one owner Session. Reuse only for exact retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +32,7 @@ impl Default for OperationId {
 }
 
 /// Built-in child profiles; custom environments and deeper topology are not exposed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProfile {
     Default,
@@ -48,33 +50,33 @@ impl AgentProfile {
 }
 
 /// A direct child's first task. Profile omission selects the built-in default profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateAgent {
+pub struct CreateAgent<I = ItemId> {
     pub name: String,
     pub input: Input,
     pub profile: Option<AgentProfile>,
-    pub request_id: Option<MessageId>,
+    pub request_id: Option<I>,
 }
 /// A new task for an existing direct child; Bots must bind the original channel request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentTask {
+pub struct AgentTask<I = ItemId> {
     pub input: Input,
-    pub request_id: Option<MessageId>,
+    pub request_id: Option<I>,
 }
 /// Acceptance is durable; it does not imply execution or business completion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentReceipt {
+pub struct AgentReceipt<I = ItemId> {
     pub agent_id: SessionId,
-    pub message_id: MessageId,
+    pub input_item_id: I,
 }
 
 /// A trusted program acting on behalf of one Session. Construct only through App.
 #[derive(Clone)]
 pub struct Collaboration<'a> {
     app: &'a App,
-    source: MessageRef,
+    source: ItemRef,
 }
 impl App {
     /// Act as this Session's trusted host, using an existing accepted user input as provenance.
@@ -84,12 +86,12 @@ impl App {
     pub async fn collaboration(
         &self,
         owner: SessionId,
-        source: MessageId,
+        source: ItemId,
     ) -> Result<Collaboration<'_>> {
-        let source = MessageRef {
+        let source = ItemRef {
             session_id: owner,
-            message_id: source,
-            part_id: None,
+            item_id: source,
+            content_index: None,
         };
         self.call(false, 0, |reply| {
             Command::Collaboration(HostCommand::Validate(source.clone(), reply))
@@ -105,11 +107,27 @@ impl Collaboration<'_> {
             source: self.source.clone(),
             action,
         };
-        let bytes = serde_json::to_vec(&operation)
+        let weight = serde_json::to_vec(&operation)
             .map_err(|e| AshError::Config(e.into()))?
             .len();
+        if matches!(&operation.action, HostAction::CreateInWorkspace { .. }) {
+            let preparation = self
+                .app
+                .call(false, weight, |reply| {
+                    Command::Collaboration(HostCommand::PrepareWorkspace(operation.clone(), reply))
+                })
+                .await?;
+            match preparation {
+                WorkspacePreparation::Replay(receipt) => {
+                    return Ok(OperationReceipt::Input(receipt))
+                }
+                WorkspacePreparation::CheckDirectory(directory) => {
+                    crate::workspace::preflight(directory).await?;
+                }
+            }
+        }
         self.app
-            .call(false, bytes, |reply| {
+            .call(false, weight, |reply| {
                 Command::Collaboration(HostCommand::Mutate(operation, reply))
             })
             .await
@@ -122,6 +140,23 @@ impl Collaboration<'_> {
             _ => Err(AppError::Conflict.into()),
         }
     }
+    /// Create in an already registered resource Project without changing ownership or permissions.
+    /// The workspace is part of the operation identity; retries never rebind an existing child.
+    pub async fn create_in_workspace(
+        &self,
+        id: OperationId,
+        request: CreateAgent,
+        workspace: ProjectId,
+    ) -> Result<AgentReceipt> {
+        match self
+            .mutate(id, HostAction::CreateInWorkspace { request, workspace })
+            .await?
+        {
+            OperationReceipt::Input(receipt) => Ok(receipt),
+            _ => Err(AppError::Conflict.into()),
+        }
+    }
+
     /// Queue a task for a direct child without interrupting its current execution.
     pub async fn followup(
         &self,
@@ -217,20 +252,24 @@ impl Collaboration<'_> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum HostAction {
-    Create(CreateAgent),
+pub(crate) enum HostAction<I = ItemId> {
+    Create(CreateAgent<I>),
+    CreateInWorkspace {
+        request: CreateAgent<I>,
+        workspace: ProjectId,
+    },
     Deliver {
         target: SessionId,
-        task: AgentTask,
+        task: AgentTask<I>,
         mode: DeliveryMode,
     },
     Interrupt {
         target: SessionId,
     },
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DeliveryMode {
     Followup,
@@ -244,11 +283,11 @@ impl From<DeliveryMode> for ash_core::InputMode {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct HostOperation {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HostOperation<S = ItemRef, I = ItemId> {
     pub id: OperationId,
-    pub source: MessageRef,
-    pub action: HostAction,
+    pub source: S,
+    pub action: HostAction<I>,
 }
 impl HostOperation {
     pub fn identity(&self, kind: &str) -> uuid::Uuid {
@@ -258,44 +297,62 @@ impl HostOperation {
         )
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum OperationReceipt {
-    Input(AgentReceipt),
+pub(crate) enum OperationReceipt<I = ItemId, E = TurnRef> {
+    Input(AgentReceipt<I>),
     Interrupted {
         target: SessionId,
-        execution: Option<MessageId>,
+        execution: Option<E>,
     },
 }
 
 pub(crate) enum Invocation {
     Tool(ToolContext),
-    Host(MessageRef),
+    Host(ItemRef),
 }
 impl Invocation {
-    pub fn source(&self) -> MessageRef {
+    pub fn source(&self) -> Reference {
         match self {
-            Self::Tool(context) => MessageRef {
-                session_id: context.session_id,
-                message_id: context.message_id,
-                part_id: Some(context.part_id),
+            Self::Tool(context) => Reference::Invocation {
+                target: invocation_ref(context),
             },
-            Self::Host(source) => source.clone(),
+            Self::Host(source) => Reference::Item {
+                target: source.clone(),
+            },
         }
     }
     pub fn owner(&self) -> SessionId {
-        self.source().session_id
+        match self {
+            Self::Tool(context) => context.session_id,
+            Self::Host(source) => source.session_id,
+        }
     }
 }
 
+/// ToolContext is an execution-local engine projection, not a persisted Message/Part.
+pub(crate) fn invocation_ref(context: &ToolContext) -> InvocationRef {
+    InvocationRef {
+        session_id: context.session_id,
+        turn_id: TurnId::from(uuid::Uuid::from(context.message_id)),
+        tool_item_id: ItemId::from(uuid::Uuid::from(context.part_id)),
+    }
+}
+
+pub(crate) enum WorkspacePreparation {
+    Replay(AgentReceipt),
+    CheckDirectory(PathBuf),
+}
+
 pub(crate) enum HostCommand {
-    Validate(MessageRef, Reply<()>),
+    PrepareWorkspace(HostOperation, Reply<WorkspacePreparation>),
+    Validate(ItemRef, Reply<()>),
     Mutate(HostOperation, Reply<OperationReceipt>),
-    List(MessageRef, Reply<Vec<SessionView>>),
+    List(ItemRef, Reply<Vec<SessionView>>),
     Interrupt(HostOperation, Reply<()>),
     Wait {
         id: uuid::Uuid,
-        source: MessageRef,
+        source: ItemRef,
         request: WaitAgents,
         cancellation: CancellationToken,
         reply: Reply<WaitResult>,
@@ -303,27 +360,6 @@ pub(crate) enum HostCommand {
     CancelWait(uuid::Uuid, Reply<()>),
 }
 impl HostCommand {
-    pub fn reject(self) {
-        macro_rules! reject {
-            ($reply:expr) => {
-                let _ = $reply.send(Err(AppError::StorageUnavailable.into()));
-            };
-        }
-        match self {
-            Self::Validate(_, reply) | Self::Interrupt(_, reply) | Self::CancelWait(_, reply) => {
-                reject!(reply);
-            }
-            Self::Mutate(_, reply) => {
-                reject!(reply);
-            }
-            Self::List(_, reply) => {
-                reject!(reply);
-            }
-            Self::Wait { reply, .. } => {
-                reject!(reply);
-            }
-        }
-    }
     pub async fn handle(self, rt: &mut Runtime) {
         match self {
             Self::Validate(source, reply) => {
@@ -332,6 +368,9 @@ impl HostCommand {
                         .await
                         .map(|_| ()),
                 );
+            }
+            Self::PrepareWorkspace(operation, reply) => {
+                let _ = reply.send(rt.prepare_workspace(operation).await);
             }
             Self::Mutate(operation, reply) => {
                 let _ = reply.send(rt.host_mutate(operation).await);
@@ -348,7 +387,7 @@ impl HostCommand {
                 reply,
             } => rt.wait_host(id, source, request, cancellation, reply).await,
             Self::CancelWait(id, reply) => {
-                rt.host_waits.retain(|wait| wait.id != id);
+                rt.cancel_host_wait(id);
                 let _ = reply.send(Ok(()));
             }
         }
@@ -372,6 +411,27 @@ impl Runtime {
         }
         Ok(owner)
     }
+    async fn prepare_workspace(&self, operation: HostOperation) -> Result<WorkspacePreparation> {
+        let invocation = Invocation::Host(operation.source.clone());
+        let owner = self.validate_invocation(&invocation).await?;
+        let HostAction::CreateInWorkspace { workspace, .. } = &operation.action else {
+            return Err(AppError::Conflict.into());
+        };
+        let workspace = *workspace;
+        if let Some(receipt) = self.store.replay_operation(operation).await? {
+            return match receipt {
+                OperationReceipt::Input(receipt) => Ok(WorkspacePreparation::Replay(receipt)),
+                _ => Err(AppError::Conflict.into()),
+            };
+        }
+        if owner.parent_id.is_some() {
+            return Err(AppError::Forbidden.into());
+        }
+        self.authorize_host_work(&invocation, &owner).await?;
+        let project = self.authorize_workspace(&owner, workspace, false).await?;
+        Ok(WorkspacePreparation::CheckDirectory(project.directory))
+    }
+
     async fn host_mutate(&mut self, operation: HostOperation) -> Result<OperationReceipt> {
         let invocation = Invocation::Host(operation.source.clone());
         self.validate_invocation(&invocation).await?;
@@ -380,7 +440,11 @@ impl Runtime {
         }
         let receipt = match operation.action.clone() {
             HostAction::Create(request) => {
-                self.collaboration_create(&invocation, request, Some(operation))
+                self.collaboration_create(&invocation, request, Some(operation), None)
+                    .await?
+            }
+            HostAction::CreateInWorkspace { request, workspace } => {
+                self.collaboration_create(&invocation, request, Some(operation), Some(workspace))
                     .await?
             }
             HostAction::Deliver { target, task, mode } => {
@@ -392,6 +456,7 @@ impl Runtime {
         Ok(OperationReceipt::Input(receipt))
     }
     async fn host_interrupt(&mut self, operation: HostOperation, reply: Reply<()>) {
+        let owner = operation.source.session_id;
         let result = async {
             let invocation = Invocation::Host(operation.source.clone());
             self.validate_invocation(&invocation).await?;
@@ -407,11 +472,17 @@ impl Runtime {
                 return Err(AppError::Conflict.into());
             };
             self.authorize_interrupt(&invocation, target).await?;
-            let execution = self.active.get(&target).map(|active| active.message.id);
+            let execution = self.active.get(&target).map(|active| TurnRef {
+                session_id: target,
+                turn_id: active.turn.id,
+            });
             self.store
                 .record_operation(
                     operation,
-                    OperationReceipt::Interrupted { target, execution },
+                    OperationReceipt::Interrupted {
+                        target,
+                        execution: execution.clone(),
+                    },
                 )
                 .await?;
             Ok((target, execution, true))
@@ -420,12 +491,16 @@ impl Runtime {
         match result {
             Ok((target, execution, fresh))
                 if fresh
-                    || execution.is_some_and(|id| {
+                    || execution.as_ref().is_some_and(|target_turn| {
                         self.active
                             .get(&target)
-                            .is_some_and(|active| active.message.id == id)
+                            .is_some_and(|active| active.turn.id == target_turn.turn_id)
                     }) =>
             {
+                if fresh {
+                    self.goal_drivers
+                        .disarm(owner, crate::GoalDisarmReason::Stop);
+                }
                 self.stop_scope(target, Some(reply))
             }
             Ok(_) => {

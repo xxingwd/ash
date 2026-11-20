@@ -1,113 +1,117 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
-import type { Message } from './protocol';
-import { rpc, RpcError } from './rpc';
-import { facts, messages } from './store';
-import { readUserInputs } from './user-inputs';
+import { describe, expect, it } from 'vite-plus/test';
+import { Subscriptions } from './subscriptions';
+import { Projection } from './state';
+import type { RpcClient } from './rpc';
+import type { Change, ReadPage, Scope, Snapshot } from './protocol';
 
-vi.mock('./rpc', async (original) => {
-  const { RpcError } = await original<typeof import('./rpc')>();
-  return { RpcError, rpc: { call: vi.fn() } };
-});
-vi.mock('./store', async () => {
-  const { Projection } = await import('./state');
-  return { facts: new Projection(), messages: { publish: vi.fn() } };
-});
-
-const input = (id: string): Message => ({
-  id,
-  session_id: 's',
-  branch_id: 'b',
-  parent_id: null,
-  role: 'user',
-  kind: 'normal',
-  overview: {
-    user_receipts: [],
-    outside: [`part-${id}`],
-    process_count: 0,
-    tool_count: 0,
-    copy: null,
-    has_output: true,
-    phase: 'working',
-  },
-  parts: [{ id: `part-${id}`, position: 0, durability: 'confirmed', body: { kind: 'text', text: 'input' } }],
-  queue_order: '1',
-  queue: { kind: 'consumed', by: { session_id: 's', message_id: 'out', part_id: 'receipt' } },
-  execution: null,
-  reply_to: null,
-  mode: 'steer',
-  origin: { kind: 'user' },
-  created_at: '',
-});
-
-let frames: FrameRequestCallback[];
-beforeEach(() => {
-  vi.clearAllMocks();
-  frames = [];
-  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
-  vi.mocked(rpc.call).mockResolvedValue([]);
-});
-afterEach(() => {
-  facts.resetInstance();
-  vi.unstubAllGlobals();
-});
-const flushFrames = () => frames.splice(0).forEach((callback) => callback(0));
+class Client {
+  connected = true;
+  page?: (requestId: string, page: ReadPage) => void;
+  reads: { method: string; params: Record<string, string> }[] = [];
+  async subscribe(
+    _scope: Scope,
+    _snapshot: (value: Snapshot) => void,
+    _change: (value: Change) => void,
+    page: (id: string, value: ReadPage) => void,
+  ) {
+    this.page = page;
+    return 'observation';
+  }
+  async unsubscribe() {}
+  async call(method: string, params: Record<string, string>) {
+    this.reads.push({ method, params });
+  }
+}
+function fixture() {
+  const client = new Client();
+  const facts = new Projection();
+  const subscriptions = new Subscriptions(client as unknown as RpcClient);
+  subscriptions.page = (session, page) => facts.page(session, page);
+  subscriptions.detailReleased = (range) => facts.releaseDetail(range);
+  const observation = subscriptions.retain({ kind: 'session', session_id: 's' });
+  const respond = (index: number, item: string) =>
+    client.page?.(client.reads[index].params.request_id, {
+      kind: 'item_detail',
+      range_id: `range-${item}`,
+      detail: {
+        id: item,
+        turn_id: 'turn',
+        position: 0,
+        durability: 'confirmed',
+        body: {
+          kind: 'message',
+          source: { kind: 'user' },
+          content: [{ kind: 'text', text: 'input', truncated: false }],
+          submission: null,
+          reply_to: null,
+        },
+      },
+    } as ReadPage);
+  return { client, facts, subscriptions, observation, respond };
+}
+async function dispatched() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
 
 describe('shared receipt input reads', () => {
-  it('evicts a late response after its last reader is released', async () => {
-    let respond!: (value: Message[]) => void;
-    vi.mocked(rpc.call).mockReturnValueOnce(new Promise((resolve) => (respond = resolve)));
-    const reader = facts.reader();
-    reader.use('s', ['in']);
-    const loaded = readUserInputs('s', ['in']);
-    await Promise.resolve();
-    reader.release();
-
-    const message = input('in');
-    message.parts[0].body = { kind: 'text', text: 'x'.repeat(1024 * 1024) };
-    respond([message]);
+  it('releases a late response after its last reader is released', async () => {
+    const { client, facts, subscriptions, observation, respond } = fixture();
+    await observation.ready;
+    const detail = subscriptions.retainDetail('s', 's', 'in');
+    const loaded = detail.load();
+    await dispatched();
+    detail.release();
+    respond(0, 'in');
     await loaded;
-    expect(messages.publish).toHaveBeenCalledOnce();
-    flushFrames();
-    expect(facts.messages.has('in')).toBe(false);
+    expect(facts.details.has('in')).toBe(false);
+    expect(client.reads.some((read) => read.method === 'subscription/releaseRange')).toBe(true);
+    observation.release();
   });
-
   it('preserves shared input facts while another pane still reads them', async () => {
-    vi.mocked(rpc.call).mockResolvedValueOnce([input('in')]);
-    const first = facts.reader();
-    const second = facts.reader();
-    first.use('s', ['in']);
-    second.use('s', ['in']);
-    const loaded = readUserInputs('s', ['in']);
+    const { facts, subscriptions, observation, respond } = fixture();
+    await observation.ready;
+    const first = subscriptions.retainDetail('s', 's', 'in');
+    const second = subscriptions.retainDetail('s', 's', 'in');
+    const loaded = Promise.all([first.load(), second.load()]);
+    await dispatched();
     first.release();
+    respond(0, 'in');
     await loaded;
-    flushFrames();
-    expect(facts.messages.get('in')?.parts).toEqual(input('in').parts);
+    expect(facts.details.get('in')?.body.kind).toBe('message');
     second.release();
-    expect(facts.messages.has('in')).toBe(false);
+    expect(facts.details.has('in')).toBe(false);
+    observation.release();
   });
-
-  it('coalesces overlapping input reads and skips already loaded bodies', async () => {
-    vi.mocked(rpc.call).mockResolvedValueOnce([input('a'), input('b')]);
-    const reader = facts.reader();
-    reader.use('s', ['a', 'b']);
-    await Promise.all([readUserInputs('s', ['a']), readUserInputs('s', ['a', 'b'])]);
-    flushFrames();
-    await readUserInputs('s', ['a', 'b']);
-    expect(rpc.call).toHaveBeenCalledExactlyOnceWith('session/inputs', {
-      session_id: 's',
-      input_ids: ['a', 'b'],
+  it('coalesces identical input reads and skips a body already held by a lease', async () => {
+    const { client, subscriptions, observation, respond } = fixture();
+    await observation.ready;
+    const first = subscriptions.retainDetail('s', 's', 'a');
+    const second = subscriptions.retainDetail('s', 's', 'a');
+    const loaded = Promise.all([first.load(), second.load()]);
+    await dispatched();
+    respond(0, 'a');
+    await loaded;
+    await second.load();
+    expect(client.reads.filter((read) => read.method === 'session/itemDetail')).toHaveLength(1);
+    first.release();
+    second.release();
+    observation.release();
+  });
+  it('reports an oversized item without retaining an orphaned body', async () => {
+    const { client, facts, subscriptions, observation } = fixture();
+    await observation.ready;
+    const detail = subscriptions.retainDetail('s', 's', 'large');
+    const loaded = detail.load();
+    const rejected = expect(loaded).rejects.toThrow('too large');
+    await dispatched();
+    client.page?.(client.reads[0].params.request_id, {
+      kind: 'error',
+      error: { kind: 'ItemTooLarge', message: 'too large', item_id: 'large' },
     });
-    reader.release();
-  });
-
-  it('also trims orphaned bodies returned by split oversized batches', async () => {
-    vi.mocked(rpc.call)
-      .mockRejectedValueOnce(new RpcError('Too large', 'PayloadTooLarge'))
-      .mockResolvedValueOnce([input('a')])
-      .mockResolvedValueOnce([input('b')]);
-    await readUserInputs('s', ['a', 'b']);
-    expect(rpc.call).toHaveBeenCalledTimes(3);
-    flushFrames();
-    expect(facts.messages.size).toBe(0);
+    await rejected;
+    detail.release();
+    expect(facts.details.size).toBe(0);
+    observation.release();
   });
 });

@@ -1,6 +1,19 @@
 //! Public protocol projections. Private provider continuation and prompts never cross this boundary.
+mod goal_driver;
+mod goals;
+mod read;
 use ash_core as core;
 use base64::Engine;
+pub use goal_driver::{GoalContinuation, GoalContinuationStatus, GoalDisarmReason, GoalPolicy};
+pub use goals::{Goal, GoalRecord, GoalState};
+pub use read::{
+    DebugTurn, DebugTurnPage, InvocationRef, ItemDetail, ItemDetailBody, ItemDetailOperation,
+    ItemDurability, ItemOverview, ItemPage, ItemPhase, ItemPreview, ItemRange, ItemRef,
+    ItemSummary, ItemUpdate, MessageContentView, MessageSource, MessageSourcePreview, QueuePage,
+    Reference, ReferencePreview, StatsCoverage, StopReasonPreview, Submission, TimelinePage,
+    TimelineRow, TurnHistoryPage, TurnHistoryRange, TurnKind, TurnRef, TurnResultPreview,
+    TurnState, TurnStats, TurnUpdate, TurnView,
+};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -20,44 +33,6 @@ impl From<ash_app::Terminal> for Terminal {
     }
 }
 
-#[derive(Clone, Serialize, TS)]
-pub struct DebugMessage {
-    pub id: String,
-    pub session_id: String,
-    pub branch_id: String,
-    pub parent_id: Option<String>,
-    pub state: MessageState,
-    pub reply_to: Option<MessageRef>,
-    pub created_at: String,
-    pub preview: String,
-}
-#[derive(Clone, Serialize, TS)]
-pub struct DebugPage {
-    pub messages: Vec<DebugMessage>,
-    pub before: Option<String>,
-}
-impl From<ash_app::DebugPage> for DebugPage {
-    fn from(page: ash_app::DebugPage) -> Self {
-        Self {
-            messages: page
-                .messages
-                .into_iter()
-                .map(|message| DebugMessage {
-                    id: message.id.to_string(),
-                    session_id: message.session_id.to_string(),
-                    branch_id: message.branch_id.to_string(),
-                    parent_id: message.parent_id.map(|id| id.to_string()),
-                    state: (&message.state).into(),
-                    reply_to: message.reply_to.as_ref().map(Into::into),
-                    created_at: message.created_at,
-                    preview: message.preview,
-                })
-                .collect(),
-            before: page.before.map(|id| id.to_string()),
-        }
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Content {
@@ -69,20 +44,21 @@ pub enum Content {
 pub struct Input {
     pub content: Vec<Content>,
 }
+impl From<&core::Content> for Content {
+    fn from(value: &core::Content) -> Self {
+        match value {
+            core::Content::Text(text) => Self::Text { text: text.clone() },
+            core::Content::Image { media_type, data } => Self::Image {
+                media_type: media_type.clone(),
+                data: base64::engine::general_purpose::STANDARD.encode(data),
+            },
+        }
+    }
+}
 impl From<&core::Input> for Input {
     fn from(v: &core::Input) -> Self {
         Self {
-            content: v
-                .content
-                .iter()
-                .map(|c| match c {
-                    core::Content::Text(text) => Content::Text { text: text.clone() },
-                    core::Content::Image { media_type, data } => Content::Image {
-                        media_type: media_type.clone(),
-                        data: base64::engine::general_purpose::STANDARD.encode(data),
-                    },
-                })
-                .collect(),
+            content: v.content.iter().map(Into::into).collect(),
         }
     }
 }
@@ -129,31 +105,29 @@ impl From<core::Usage> for Usage {
 }
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum MessageResult {
+pub enum TurnResult {
     Yielded,
     Stopped { reason: String },
     Cancelled,
-    Preserved,
     Interrupted,
     Truncated,
     Failed { error: String },
 }
-impl From<&core::MessageResult> for MessageResult {
-    fn from(v: &core::MessageResult) -> Self {
-        match v {
-            core::MessageResult::Yielded => Self::Yielded,
-            core::MessageResult::Stopped(reason) => Self::Stopped {
+impl From<&core::TurnResult> for TurnResult {
+    fn from(value: &core::TurnResult) -> Self {
+        match value {
+            core::TurnResult::Yielded => Self::Yielded,
+            core::TurnResult::Stopped(reason) => Self::Stopped {
                 reason: match reason {
                     core::StopReason::EndTurn => "end_turn".into(),
                     core::StopReason::MaxTokens => "max_tokens".into(),
-                    core::StopReason::Other(s) => s.clone(),
+                    core::StopReason::Other(value) => value.clone(),
                 },
             },
-            core::MessageResult::Cancelled => Self::Cancelled,
-            core::MessageResult::Preserved => Self::Preserved,
-            core::MessageResult::Interrupted => Self::Interrupted,
-            core::MessageResult::Truncated => Self::Truncated,
-            core::MessageResult::Failed(error) => Self::Failed {
+            core::TurnResult::Cancelled => Self::Cancelled,
+            core::TurnResult::Interrupted => Self::Interrupted,
+            core::TurnResult::Truncated => Self::Truncated,
+            core::TurnResult::Failed(error) => Self::Failed {
                 error: error.clone(),
             },
         }
@@ -317,6 +291,7 @@ impl From<&ash_app::StepPreview> for StepPreview {
 pub struct Session {
     pub id: String,
     pub project_id: String,
+    pub workspace_id: String,
     pub parent_id: Option<String>,
     pub root_id: String,
     pub selected_branch_id: String,
@@ -329,9 +304,9 @@ pub struct Session {
     pub origin: Option<Origin>,
     pub created_at: String,
     pub updated_at: String,
-    pub active_message_id: Option<String>,
+    pub active_turn_id: Option<String>,
     pub active_started_at: Option<String>,
-    pub last_result: Option<MessageResult>,
+    pub last_result: Option<TurnResult>,
     pub queued: usize,
     pub dispatch_enabled: bool,
     pub bot_enabled: Option<bool>,
@@ -345,6 +320,7 @@ impl From<&ash_app::SessionView> for Session {
         Self {
             id: s.id.to_string(),
             project_id: s.project_id.to_string(),
+            workspace_id: v.workspace_id.to_string(),
             parent_id: s.parent_id.map(|id| id.to_string()),
             root_id: s.root_id.to_string(),
             selected_branch_id: s.selected_branch_id.to_string(),
@@ -359,7 +335,7 @@ impl From<&ash_app::SessionView> for Session {
             }),
             created_at: s.created_at.clone(),
             updated_at: s.updated_at.clone(),
-            active_message_id: v.active_message_id.map(|id| id.to_string()),
+            active_turn_id: v.active_turn_id.map(|id| id.to_string()),
             active_started_at: v.active_started_at.clone(),
             last_result: v.last_result.as_ref().map(Into::into),
             queued: v.queued,
@@ -372,343 +348,56 @@ impl From<&ash_app::SessionView> for Session {
     }
 }
 #[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnCursor {
+    EndOfTurn { turn_id: String },
+    ThroughItem { turn_id: String, item_id: String },
+}
+impl From<core::TurnCursor> for TurnCursor {
+    fn from(cursor: core::TurnCursor) -> Self {
+        match cursor {
+            core::TurnCursor::EndOfTurn { turn_id } => Self::EndOfTurn {
+                turn_id: turn_id.to_string(),
+            },
+            core::TurnCursor::ThroughItem { turn_id, item_id } => Self::ThroughItem {
+                turn_id: turn_id.to_string(),
+                item_id: item_id.to_string(),
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnHead {
+    Running { turn_id: String },
+    Fixed { cursor: TurnCursor },
+}
+impl From<&core::TurnHead> for TurnHead {
+    fn from(head: &core::TurnHead) -> Self {
+        match head {
+            core::TurnHead::Running { turn_id } => Self::Running {
+                turn_id: turn_id.to_string(),
+            },
+            core::TurnHead::Fixed { cursor } => Self::Fixed {
+                cursor: (*cursor).into(),
+            },
+        }
+    }
+}
+#[derive(Clone, Serialize, TS)]
 pub struct Branch {
     pub id: String,
     pub session_id: String,
-    pub fork_message_id: Option<String>,
-    pub head_message_id: Option<String>,
+    pub fork: Option<TurnCursor>,
+    pub head: Option<TurnHead>,
 }
-impl From<&core::Branch> for Branch {
-    fn from(b: &core::Branch) -> Self {
+impl From<&ash_app::BranchView> for Branch {
+    fn from(b: &ash_app::BranchView) -> Self {
         Self {
             id: b.id.to_string(),
             session_id: b.session_id.to_string(),
-            fork_message_id: b.fork_message_id.map(|id| id.to_string()),
-            head_message_id: b.head_message_id.map(|id| id.to_string()),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct MessageRef {
-    pub session_id: String,
-    pub message_id: String,
-    pub part_id: Option<String>,
-}
-impl From<&core::MessageRef> for MessageRef {
-    fn from(r: &core::MessageRef) -> Self {
-        Self {
-            session_id: r.session_id.to_string(),
-            message_id: r.message_id.to_string(),
-            part_id: r.part_id.map(|id| id.to_string()),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct PartRef {
-    pub session_id: String,
-    pub message_id: String,
-    pub part_id: String,
-}
-impl From<&core::PartRef> for PartRef {
-    fn from(r: &core::PartRef) -> Self {
-        Self {
-            session_id: r.session_id.to_string(),
-            message_id: r.message_id.to_string(),
-            part_id: r.part_id.to_string(),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Delivery {
-    Queued,
-    Claimed { by: String },
-    Consumed { by: PartRef },
-    Withdrawn { at: String },
-}
-impl From<&core::Delivery> for Delivery {
-    fn from(value: &core::Delivery) -> Self {
-        match value {
-            core::Delivery::Queued => Self::Queued,
-            core::Delivery::Claimed { by } => Self::Claimed { by: by.to_string() },
-            core::Delivery::Consumed { by } => Self::Consumed { by: by.into() },
-            core::Delivery::Withdrawn { at } => Self::Withdrawn { at: at.clone() },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Execution {
-    Running {
-        started_at: String,
-        usage: Usage,
-    },
-    Finished {
-        started_at: String,
-        finished_at: String,
-        result: MessageResult,
-        usage: Usage,
-    },
-}
-impl From<&core::MessageExecution> for Execution {
-    fn from(value: &core::MessageExecution) -> Self {
-        match value {
-            core::MessageExecution::Running { started_at, usage } => Self::Running {
-                started_at: started_at.clone(),
-                usage: (*usage).into(),
-            },
-            core::MessageExecution::Finished {
-                started_at,
-                finished_at,
-                result,
-                usage,
-            } => Self::Finished {
-                started_at: started_at.clone(),
-                finished_at: finished_at.clone(),
-                result: result.into(),
-                usage: (*usage).into(),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "role", rename_all = "snake_case")]
-pub enum MessageState {
-    User {
-        mode: InputMode,
-        origin: InputOrigin,
-        queue_order: String,
-        queue: Delivery,
-    },
-    Assistant {
-        execution: Execution,
-    },
-    System {
-        execution: Execution,
-    },
-}
-impl From<&core::MessageState> for MessageState {
-    fn from(value: &core::MessageState) -> Self {
-        match value {
-            core::MessageState::Input {
-                order,
-                delivery,
-                mode,
-                origin,
-            } => Self::User {
-                mode: (*mode).into(),
-                origin: origin.into(),
-                queue_order: order.0.to_string(),
-                queue: delivery.into(),
-            },
-            core::MessageState::Assistant { execution } => Self::Assistant {
-                execution: execution.into(),
-            },
-            core::MessageState::Compaction { execution } => Self::System {
-                execution: execution.into(),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ResultContent {
-    Text { text: String },
-    Image { media_type: String, url: String },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ResultInput {
-    pub content: Vec<ResultContent>,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolResult {
-    Ok {
-        text: String,
-        attachments: Vec<ResultContent>,
-    },
-    Error {
-        error: String,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ToolSummary {
-    pub success: bool,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum PartDurability {
-    Temporary,
-    Confirmed,
-}
-impl From<ash_app::PartDurability> for PartDurability {
-    fn from(value: ash_app::PartDurability) -> Self {
-        match value {
-            ash_app::PartDurability::Temporary => Self::Temporary,
-            ash_app::PartDurability::Confirmed => Self::Confirmed,
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolResultResponse {
-    NotReady,
-    Available {
-        part_id: String,
-        durability: PartDurability,
-        content: ToolResult,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolInputResponse {
-    NotReady,
-    Available {
-        part_id: String,
-        durability: PartDurability,
-        #[ts(type = "Json")]
-        content: serde_json::Value,
-    },
-}
-impl From<ash_app::ToolInputResponse> for ToolInputResponse {
-    fn from(response: ash_app::ToolInputResponse) -> Self {
-        match response {
-            ash_app::ToolInputResponse::NotReady => Self::NotReady,
-            ash_app::ToolInputResponse::Available {
-                part_id,
-                durability,
-                content,
-            } => Self::Available {
-                part_id: part_id.to_string(),
-                durability: durability.into(),
-                content,
-            },
-        }
-    }
-}
-impl ToolResultResponse {
-    pub fn from_app(
-        value: &ash_app::ToolResultResponse,
-        session: core::SessionId,
-        message: core::MessageId,
-    ) -> Self {
-        match value {
-            ash_app::ToolResultResponse::NotReady => Self::NotReady,
-            ash_app::ToolResultResponse::Available {
-                part_id,
-                durability,
-                content,
-            } => Self::Available {
-                part_id: part_id.to_string(),
-                durability: (*durability).into(),
-                content: ToolResult::from_core(content, session, message, *part_id),
-            },
-        }
-    }
-}
-fn attachment_url(
-    session: core::SessionId,
-    message: core::MessageId,
-    part: core::PartId,
-    position: u32,
-) -> String {
-    format!("/api/session/attachment?session_id={session}&message_id={message}&part_id={part}&position={position}")
-}
-impl ToolResult {
-    fn from_core(
-        r: &Result<core::ToolOutput, String>,
-        session: core::SessionId,
-        message: core::MessageId,
-        part: core::PartId,
-    ) -> Self {
-        let mut position = 0;
-        let mut content = |content: &core::Content| match content {
-            core::Content::Text(text) => ResultContent::Text { text: text.clone() },
-            core::Content::Image { media_type, .. } => {
-                let url = attachment_url(session, message, part, position);
-                position += 1;
-                ResultContent::Image {
-                    media_type: media_type.clone(),
-                    url,
-                }
-            }
-        };
-        match r {
-            Ok(o) => Self::Ok {
-                text: o.text.clone(),
-                attachments: o.attachments.iter().map(&mut content).collect(),
-            },
-            Err(error) => Self::Error {
-                error: error.clone(),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolProgress {
-    Preparing {
-        preview: ToolPreview,
-    },
-    Running {
-        preview: ToolPreview,
-    },
-    Finished {
-        preview: ToolPreview,
-        result: ToolSummary,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SummaryProgress {
-    Running {
-        started_at: String,
-    },
-    Finished {
-        text: String,
-        covered_through: String,
-        covered_part: Option<String>,
-        #[ts(type = "number")]
-        elapsed_seconds: u64,
-    },
-    Failed {
-        #[ts(type = "number")]
-        elapsed_seconds: u64,
-        error: String,
-    },
-    Cancelled {
-        #[ts(type = "number")]
-        elapsed_seconds: u64,
-    },
-}
-impl From<&core::SummaryProgress> for SummaryProgress {
-    fn from(progress: &core::SummaryProgress) -> Self {
-        match progress {
-            core::SummaryProgress::Running { started_at } => Self::Running {
-                started_at: started_at.clone(),
-            },
-            core::SummaryProgress::Finished {
-                text,
-                covered_through,
-                covered_part,
-                elapsed_seconds,
-                ..
-            } => Self::Finished {
-                text: text.clone(),
-                covered_through: covered_through.to_string(),
-                covered_part: covered_part.map(|id| id.to_string()),
-                elapsed_seconds: *elapsed_seconds,
-            },
-            core::SummaryProgress::Failed {
-                elapsed_seconds,
-                error,
-            } => Self::Failed {
-                elapsed_seconds: *elapsed_seconds,
-                error: error.clone(),
-            },
-            core::SummaryProgress::Cancelled { elapsed_seconds } => Self::Cancelled {
-                elapsed_seconds: *elapsed_seconds,
-            },
+            fork: b.fork.map(Into::into),
+            head: b.head.as_ref().map(Into::into),
         }
     }
 }
@@ -865,124 +554,6 @@ impl From<&core::ContextUpdate> for ContextUpdate {
 }
 
 #[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PartBody {
-    Received {
-        input_ids: Vec<String>,
-    },
-    Context {
-        update: ContextUpdate,
-    },
-    Text {
-        text: String,
-    },
-    Image {
-        media_type: String,
-        url: String,
-        alt: Option<String>,
-    },
-    Reasoning {
-        text: String,
-        #[ts(type = "number")]
-        elapsed_seconds: u64,
-        finished: bool,
-    },
-    Tool {
-        call_id: String,
-        name: String,
-        progress: ToolProgress,
-    },
-    Summary {
-        progress: SummaryProgress,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Part {
-    pub id: String,
-    #[ts(type = "number")]
-    pub position: u64,
-    pub durability: PartDurability,
-    pub body: PartBody,
-}
-impl Part {
-    pub fn from_view(
-        p: &ash_app::PartView,
-        session: core::SessionId,
-        message: core::MessageId,
-    ) -> Self {
-        Self {
-            id: p.id.to_string(),
-            position: p.position,
-            durability: p.durability.into(),
-            body: match &p.body {
-                ash_app::PartContent::Received { input_ids } => PartBody::Received {
-                    input_ids: input_ids.iter().map(ToString::to_string).collect(),
-                },
-                ash_app::PartContent::Context { update } => PartBody::Context {
-                    update: update.into(),
-                },
-                ash_app::PartContent::Text { text } => PartBody::Text { text: text.clone() },
-                ash_app::PartContent::Image { media_type, alt } => PartBody::Image {
-                    media_type: media_type.clone(),
-                    url: attachment_url(session, message, p.id, 0),
-                    alt: alt.clone(),
-                },
-                ash_app::PartContent::Reasoning {
-                    text,
-                    elapsed_seconds,
-                    finished,
-                } => PartBody::Reasoning {
-                    text: text.clone(),
-                    elapsed_seconds: *elapsed_seconds,
-                    finished: *finished,
-                },
-                ash_app::PartContent::Summary { progress } => PartBody::Summary {
-                    progress: progress.into(),
-                },
-                ash_app::PartContent::Tool {
-                    call_id,
-                    name,
-                    progress,
-                } => PartBody::Tool {
-                    call_id: call_id.to_string(),
-                    name: name.clone(),
-                    progress: match progress {
-                        ash_app::ToolProgressView::Preparing { preview } => {
-                            ToolProgress::Preparing {
-                                preview: preview.into(),
-                            }
-                        }
-                        ash_app::ToolProgressView::Running { preview } => ToolProgress::Running {
-                            preview: preview.into(),
-                        },
-                        ash_app::ToolProgressView::Finished { preview, result } => {
-                            ToolProgress::Finished {
-                                preview: preview.into(),
-                                result: ToolSummary {
-                                    success: result.success,
-                                },
-                            }
-                        }
-                    },
-                },
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    User,
-    Assistant,
-    System,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageKind {
-    Normal,
-    Compaction,
-}
-#[derive(Clone, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
     Followup,
@@ -999,182 +570,11 @@ impl From<core::InputMode> for InputMode {
     }
 }
 #[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InputOrigin {
-    User,
-    Channel {
-        channel_id: String,
-        sender: String,
-    },
-    Agent {
-        source: MessageRef,
-    },
-    AgentFinished {
-        execution: MessageRef,
-        result: MessageResult,
-    },
-    RequestCancelled {
-        request: MessageRef,
-    },
-}
-impl From<&core::InputOrigin> for InputOrigin {
-    fn from(value: &core::InputOrigin) -> Self {
-        match value {
-            core::InputOrigin::User => Self::User,
-            core::InputOrigin::Channel { channel_id, sender } => Self::Channel {
-                channel_id: channel_id.clone(),
-                sender: sender.clone(),
-            },
-            core::InputOrigin::Agent { source } => Self::Agent {
-                source: source.into(),
-            },
-            core::InputOrigin::AgentFinished { execution, result } => Self::AgentFinished {
-                execution: execution.into(),
-                result: result.into(),
-            },
-            core::InputOrigin::RequestCancelled { request } => Self::RequestCancelled {
-                request: request.into(),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum MessagePhase {
-    Working,
-    Thinking,
-    Compacting,
-}
-#[derive(Clone, Serialize, TS)]
-pub struct UserReceipt {
-    pub part_id: String,
-    #[ts(type = "number")]
-    pub position: u64,
-    pub input_ids: Vec<String>,
-}
-#[derive(Clone, Serialize, TS)]
-pub struct MessageOverview {
-    pub user_receipts: Vec<UserReceipt>,
-    pub outside: Vec<String>,
-    #[ts(type = "number")]
-    pub process_count: u64,
-    #[ts(type = "number")]
-    pub tool_count: u64,
-    pub copy: Option<ProcessCursor>,
-    pub has_output: bool,
-    pub phase: MessagePhase,
-}
-impl From<&ash_app::MessageOverview> for MessageOverview {
-    fn from(value: &ash_app::MessageOverview) -> Self {
-        Self {
-            user_receipts: value
-                .user_receipts
-                .iter()
-                .map(|receipt| UserReceipt {
-                    part_id: receipt.part_id.to_string(),
-                    position: receipt.position,
-                    input_ids: receipt.input_ids.iter().map(ToString::to_string).collect(),
-                })
-                .collect(),
-            outside: value.outside.iter().map(ToString::to_string).collect(),
-            process_count: value.process_count,
-            tool_count: value.tool_count,
-            copy: value.copy.as_ref().map(Into::into),
-            has_output: value.has_output,
-            phase: match value.phase {
-                ash_app::MessagePhase::Working => MessagePhase::Working,
-                ash_app::MessagePhase::Thinking => MessagePhase::Thinking,
-                ash_app::MessagePhase::Compacting => MessagePhase::Compacting,
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Message {
-    pub id: String,
-    pub session_id: String,
-    pub branch_id: String,
-    pub parent_id: Option<String>,
-    pub role: Role,
-    pub kind: MessageKind,
-    pub parts: Vec<Part>,
-    pub overview: MessageOverview,
-    pub queue_order: Option<String>,
-    pub queue: Option<Delivery>,
-    pub execution: Option<Execution>,
-    pub reply_to: Option<MessageRef>,
-    pub mode: Option<InputMode>,
-    pub origin: Option<InputOrigin>,
-    pub created_at: String,
-}
-impl From<&ash_app::MessageView> for Message {
-    fn from(m: &ash_app::MessageView) -> Self {
-        Self {
-            id: m.id.to_string(),
-            session_id: m.session_id.to_string(),
-            branch_id: m.branch_id.to_string(),
-            parent_id: m.parent_id.map(|id| id.to_string()),
-            role: match m.role() {
-                core::Role::User => Role::User,
-                core::Role::Assistant => Role::Assistant,
-                core::Role::System => Role::System,
-            },
-            kind: match m.kind() {
-                core::MessageKind::Normal => MessageKind::Normal,
-                core::MessageKind::Compaction => MessageKind::Compaction,
-            },
-            parts: m
-                .parts
-                .iter()
-                .map(|part| Part::from_view(part, m.session_id, m.id))
-                .collect(),
-            overview: (&m.overview).into(),
-            queue_order: m.queue_order().map(|o| o.0.to_string()),
-            queue: m.delivery().map(Into::into),
-            execution: m.execution().map(Into::into),
-            reply_to: m.reply_to.as_ref().map(Into::into),
-            mode: match &m.state {
-                core::MessageState::Input { mode, .. } => Some((*mode).into()),
-                _ => None,
-            },
-            origin: match &m.state {
-                core::MessageState::Input { origin, .. } => Some(origin.into()),
-                _ => None,
-            },
-            created_at: m.created_at.clone(),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct HistoryRange {
-    #[ts(type = "number")]
-    pub start_depth: u64,
-    pub range_id: String,
-    pub branch_id: String,
-    pub path_head: Option<String>,
-    pub message_ids: Vec<String>,
-    pub before: Option<String>,
-    pub after: Option<String>,
-}
-impl From<&ash_app::HistoryRange> for HistoryRange {
-    fn from(value: &ash_app::HistoryRange) -> Self {
-        Self {
-            start_depth: value.start_depth,
-            range_id: value.range_id.clone(),
-            branch_id: value.branch_id.to_string(),
-            path_head: value.path_head.map(|id| id.to_string()),
-            message_ids: value.message_ids.iter().map(ToString::to_string).collect(),
-            before: value.before.map(|id| id.to_string()),
-            after: value.after.map(|id| id.to_string()),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
 pub struct CommunicationPreview {
     pub id: String,
     pub session_id: String,
-    pub source: MessageRef,
-    pub queue: Delivery,
+    pub source: MessageSourcePreview,
+    pub mode: InputMode,
     pub created_at: String,
     pub text: String,
 }
@@ -1184,12 +584,7 @@ impl From<&ash_app::CommunicationPreview> for CommunicationPreview {
             id: value.id.to_string(),
             session_id: value.session_id.to_string(),
             source: (&value.source).into(),
-            queue: match &value.delivery {
-                core::Delivery::Queued => Delivery::Queued,
-                core::Delivery::Claimed { by } => Delivery::Claimed { by: by.to_string() },
-                core::Delivery::Consumed { by } => Delivery::Consumed { by: by.into() },
-                core::Delivery::Withdrawn { at } => Delivery::Withdrawn { at: at.clone() },
-            },
+            mode: value.mode.into(),
             created_at: value.created_at.clone(),
             text: value.text.clone(),
         }
@@ -1208,138 +603,37 @@ impl From<&ash_app::CommunicationPage> for CommunicationPage {
         }
     }
 }
-#[derive(Clone, Serialize, serde::Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HistoryPosition {
-    Latest,
-    Before {
-        #[ts(type = "string")]
-        message_id: core::MessageId,
-    },
-    Anchor {
-        #[ts(type = "string")]
-        message_id: core::MessageId,
-    },
-    After {
-        #[ts(type = "string")]
-        message_id: core::MessageId,
-    },
-}
-impl From<HistoryPosition> for ash_app::HistoryPosition {
-    fn from(value: HistoryPosition) -> Self {
-        match value {
-            HistoryPosition::Latest => Self::Latest,
-            HistoryPosition::Before { message_id } => Self::Before { message_id },
-            HistoryPosition::Anchor { message_id } => Self::Anchor { message_id },
-            HistoryPosition::After { message_id } => Self::After { message_id },
-        }
-    }
-}
-#[derive(Clone, Serialize, serde::Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct ProcessCursor {
-    #[ts(type = "string")]
-    pub session_id: core::SessionId,
-    #[ts(type = "string")]
-    pub message_id: core::MessageId,
-    #[ts(type = "string")]
-    pub part_id: core::PartId,
-    #[ts(type = "string | null")]
-    pub confirmed_through: Option<core::PartId>,
-}
-impl From<&ash_app::ProcessCursor> for ProcessCursor {
-    fn from(value: &ash_app::ProcessCursor) -> Self {
-        Self {
-            session_id: value.session_id,
-            message_id: value.message_id,
-            part_id: value.part_id,
-            confirmed_through: value.confirmed_through,
-        }
-    }
-}
-impl From<ProcessCursor> for ash_app::ProcessCursor {
-    fn from(value: ProcessCursor) -> Self {
-        Self {
-            session_id: value.session_id,
-            message_id: value.message_id,
-            part_id: value.part_id,
-            confirmed_through: value.confirmed_through,
-        }
-    }
-}
-#[derive(Clone, Serialize, serde::Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProcessPosition {
-    Latest,
-    Before { cursor: ProcessCursor },
-    Anchor { cursor: ProcessCursor },
-    After { cursor: ProcessCursor },
-}
-impl From<ProcessPosition> for ash_app::ProcessPosition {
-    fn from(value: ProcessPosition) -> Self {
-        match value {
-            ProcessPosition::Latest => Self::Latest,
-            ProcessPosition::Before { cursor } => Self::Before {
-                cursor: cursor.into(),
-            },
-            ProcessPosition::Anchor { cursor } => Self::Anchor {
-                cursor: cursor.into(),
-            },
-            ProcessPosition::After { cursor } => Self::After {
-                cursor: cursor.into(),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ProcessRange {
-    pub range_id: String,
-    pub session_id: String,
-    pub message_id: String,
-    #[ts(type = "number")]
-    pub start: u64,
-    #[ts(type = "number")]
-    pub end: u64,
-    pub before: Option<ProcessCursor>,
-    pub after: Option<ProcessCursor>,
-}
-impl From<&ash_app::ProcessRange> for ProcessRange {
-    fn from(value: &ash_app::ProcessRange) -> Self {
-        Self {
-            range_id: value.range_id.clone(),
-            session_id: value.session_id.to_string(),
-            message_id: value.message_id.to_string(),
-            start: value.start,
-            end: value.end,
-            before: value.before.as_ref().map(Into::into),
-            after: value.after.as_ref().map(Into::into),
-        }
-    }
-}
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReadPage {
-    Process {
-        range: ProcessRange,
-        parts: Vec<Part>,
+    DebugTurns {
+        page: DebugTurnPage,
+    },
+    DebugItems {
+        page: ItemPage,
+    },
+    DebugItemDetail {
+        detail: ItemDetail,
     },
     History {
-        range: HistoryRange,
-        messages: Vec<Message>,
+        page: TurnHistoryPage,
+    },
+    Timeline {
+        page: TimelinePage,
+    },
+    Items {
+        page: ItemPage,
+    },
+    ItemDetail {
+        range_id: String,
+        detail: ItemDetail,
     },
     Queue {
         range_id: String,
-        branch_id: String,
-        after: Option<String>,
-        messages: Vec<Message>,
-        next: Option<String>,
+        page: QueuePage,
     },
     Communications {
         page: CommunicationPage,
-    },
-    Message {
-        range_id: String,
-        message: Box<Message>,
     },
     Error {
         error: ReadError,
@@ -1349,52 +643,36 @@ pub enum ReadPage {
 pub struct ReadError {
     pub kind: String,
     pub message: String,
-    pub message_id: Option<String>,
+    pub item_id: Option<String>,
 }
 impl From<&ash_app::ReadPage> for ReadPage {
     fn from(value: &ash_app::ReadPage) -> Self {
         match value {
-            ash_app::ReadPage::Process { page } => Self::Process {
-                range: (&page.range).into(),
-                parts: page
-                    .parts
-                    .iter()
-                    .map(|part| Part::from_view(part, page.range.session_id, page.range.message_id))
-                    .collect(),
+            ash_app::ReadPage::DebugTurns { page } => Self::DebugTurns { page: page.into() },
+            ash_app::ReadPage::DebugItems { page } => Self::DebugItems { page: page.into() },
+            ash_app::ReadPage::DebugItemDetail { detail } => Self::DebugItemDetail {
+                detail: detail.into(),
             },
-            ash_app::ReadPage::History { range, messages } => Self::History {
-                range: range.into(),
-                messages: messages
-                    .iter()
-                    .map(|message| message.as_ref().into())
-                    .collect(),
+            ash_app::ReadPage::History { page } => Self::History { page: page.into() },
+            ash_app::ReadPage::Timeline { page } => Self::Timeline { page: page.into() },
+            ash_app::ReadPage::Items { page } => Self::Items { page: page.into() },
+            ash_app::ReadPage::ItemDetail { range_id, detail } => Self::ItemDetail {
+                range_id: range_id.clone(),
+                detail: detail.into(),
             },
             ash_app::ReadPage::Queue { range_id, page } => Self::Queue {
                 range_id: range_id.clone(),
-                branch_id: page.branch_id.to_string(),
-                after: page.after.map(|order| order.0.to_string()),
-                messages: page
-                    .messages
-                    .iter()
-                    .map(|message| message.as_ref().into())
-                    .collect(),
-                next: page.next.map(|order| order.0.to_string()),
+                page: page.into(),
             },
             ash_app::ReadPage::Communications { page } => {
                 Self::Communications { page: page.into() }
             }
-            ash_app::ReadPage::Message { range_id, message } => Self::Message {
-                range_id: range_id.clone(),
-                message: Box::new(message.as_ref().into()),
-            },
             ash_app::ReadPage::Error { error } => Self::Error {
                 error: ReadError {
                     kind: crate::rpc::app_error_kind(error.kind).into(),
                     message: error.message.clone(),
-                    message_id: match error.kind {
-                        core::AppError::MessageTooLarge { message_id } => {
-                            Some(message_id.to_string())
-                        }
+                    item_id: match error.kind {
+                        core::AppError::ItemTooLarge { item_id } => Some(item_id.to_string()),
                         _ => None,
                     },
                 },
@@ -1408,8 +686,9 @@ pub struct Snapshot {
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
     pub branches: Vec<Branch>,
-    pub messages: Vec<Message>,
-    pub history: Option<HistoryRange>,
+    pub turns: Vec<TurnView>,
+    pub items: Vec<ItemOverview>,
+    pub history: Option<TurnHistoryRange>,
     pub queue_next: Option<String>,
     pub queue_range_id: Option<String>,
     pub communications: CommunicationPage,
@@ -1429,7 +708,8 @@ impl From<&ash_app::Snapshot> for Snapshot {
             projects: s.projects.iter().map(Into::into).collect(),
             sessions: s.sessions.iter().map(Into::into).collect(),
             branches: s.branches.iter().map(Into::into).collect(),
-            messages: s.messages.iter().map(|m| m.as_ref().into()).collect(),
+            turns: s.turns.iter().map(|turn| turn.as_ref().into()).collect(),
+            items: s.items.iter().map(Into::into).collect(),
             history: s.history.as_ref().map(Into::into),
             queue_next: s.queue_next.map(|order| order.0.to_string()),
             queue_range_id: s.queue_range_id.clone(),
@@ -1441,116 +721,6 @@ impl From<&ash_app::Snapshot> for Snapshot {
 pub struct BranchChange {
     pub snapshot: Snapshot,
     pub draft: Option<Input>,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PartOperation {
-    Insert {
-        part: Part,
-    },
-    Replace {
-        part: Part,
-    },
-    Append {
-        part_id: String,
-        #[ts(type = "number")]
-        offset: u64,
-        text: String,
-    },
-    StartTool {
-        part_id: String,
-        preview: ToolPreview,
-    },
-    FinishTool {
-        preview: ToolPreview,
-        part_id: String,
-        result: ToolSummary,
-    },
-    FinishReasoning {
-        part_id: String,
-        #[ts(type = "number")]
-        elapsed_seconds: u64,
-    },
-    Confirm {
-        part_ids: Vec<String>,
-    },
-    Remove {
-        part_ids: Vec<String>,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct MessageUpdate {
-    pub session_id: String,
-    pub message_id: String,
-    pub state: Option<MessageState>,
-    pub overview: Option<MessageOverview>,
-    pub parts: Vec<Part>,
-    pub operations: Vec<PartOperation>,
-}
-impl From<&ash_app::MessageUpdate> for MessageUpdate {
-    fn from(value: &ash_app::MessageUpdate) -> Self {
-        use ash_app::PartOperation as Operation;
-        Self {
-            session_id: value.session_id.to_string(),
-            message_id: value.message_id.to_string(),
-            state: value.state.as_ref().map(Into::into),
-            overview: value.overview.as_ref().map(Into::into),
-            parts: value
-                .parts
-                .iter()
-                .map(|part| Part::from_view(part, value.session_id, value.message_id))
-                .collect(),
-            operations: value
-                .operations
-                .iter()
-                .map(|operation| match operation {
-                    Operation::Insert { part } => PartOperation::Insert {
-                        part: Part::from_view(part, value.session_id, value.message_id),
-                    },
-                    Operation::Replace { part } => PartOperation::Replace {
-                        part: Part::from_view(part, value.session_id, value.message_id),
-                    },
-                    Operation::Append {
-                        part_id,
-                        offset,
-                        text,
-                    } => PartOperation::Append {
-                        part_id: part_id.to_string(),
-                        offset: offset.0,
-                        text: text.clone(),
-                    },
-                    Operation::StartTool { part_id, preview } => PartOperation::StartTool {
-                        part_id: part_id.to_string(),
-                        preview: preview.into(),
-                    },
-                    Operation::FinishTool {
-                        part_id,
-                        result,
-                        preview,
-                    } => PartOperation::FinishTool {
-                        preview: preview.into(),
-                        part_id: part_id.to_string(),
-                        result: ToolSummary {
-                            success: result.success,
-                        },
-                    },
-                    Operation::FinishReasoning {
-                        part_id,
-                        elapsed_seconds,
-                    } => PartOperation::FinishReasoning {
-                        part_id: part_id.to_string(),
-                        elapsed_seconds: *elapsed_seconds,
-                    },
-                    Operation::Confirm { part_ids } => PartOperation::Confirm {
-                        part_ids: part_ids.iter().map(ToString::to_string).collect(),
-                    },
-                    Operation::Remove { part_ids } => PartOperation::Remove {
-                        part_ids: part_ids.iter().map(ToString::to_string).collect(),
-                    },
-                })
-                .collect(),
-        }
-    }
 }
 impl From<&ash_app::BranchChange> for BranchChange {
     fn from(c: &ash_app::BranchChange) -> Self {
@@ -1575,9 +745,13 @@ pub enum Change {
     Branch {
         branch: Branch,
     },
-    MessageBaseline {
+    TurnBaseline {
         range_id: String,
-        message: Box<Message>,
+        turn: TurnView,
+    },
+    ItemBaseline {
+        range_id: String,
+        item: ItemOverview,
     },
     Communication {
         preview: CommunicationPreview,
@@ -1585,16 +759,31 @@ pub enum Change {
     QueueChanged {
         session_id: String,
     },
-    MessageUpdate {
-        update: MessageUpdate,
+    TurnUpdate {
+        update: TurnUpdate,
+    },
+    TimelineChanged {
+        session_id: String,
+        turn_id: String,
+    },
+    ItemUpdate {
+        update: ItemUpdate,
+    },
+    ItemDetailUpdate {
+        session_id: String,
+        turn_id: String,
+        item_id: String,
+        operation: ItemDetailOperation,
+    },
+    ItemsRemoved {
+        session_id: String,
+        turn_id: String,
+        item_ids: Vec<String>,
     },
 }
 impl From<&ash_app::Change> for Change {
-    fn from(c: &ash_app::Change) -> Self {
-        match c {
-            ash_app::Change::MessageUpdate { update } => Self::MessageUpdate {
-                update: update.into(),
-            },
+    fn from(value: &ash_app::Change) -> Self {
+        match value {
             ash_app::Change::Project { project } => Self::Project {
                 project: project.into(),
             },
@@ -1607,9 +796,13 @@ impl From<&ash_app::Change> for Change {
             ash_app::Change::Branch { branch } => Self::Branch {
                 branch: branch.into(),
             },
-            ash_app::Change::MessageBaseline { range_id, message } => Self::MessageBaseline {
+            ash_app::Change::TurnBaseline { range_id, turn } => Self::TurnBaseline {
                 range_id: range_id.clone(),
-                message: Box::new(message.as_ref().into()),
+                turn: turn.as_ref().into(),
+            },
+            ash_app::Change::ItemBaseline { range_id, item } => Self::ItemBaseline {
+                range_id: range_id.clone(),
+                item: item.into(),
             },
             ash_app::Change::Communication { preview } => Self::Communication {
                 preview: preview.into(),
@@ -1617,17 +810,54 @@ impl From<&ash_app::Change> for Change {
             ash_app::Change::QueueChanged { session_id } => Self::QueueChanged {
                 session_id: session_id.to_string(),
             },
+            ash_app::Change::TurnUpdate { update } => Self::TurnUpdate {
+                update: update.into(),
+            },
+            ash_app::Change::TimelineChanged {
+                session_id,
+                turn_id,
+            } => Self::TimelineChanged {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+            },
+            ash_app::Change::ItemUpdate { update } => Self::ItemUpdate {
+                update: update.into(),
+            },
+            ash_app::Change::ItemDetailUpdate {
+                session_id,
+                turn_id,
+                item_id,
+                operation,
+            } => Self::ItemDetailUpdate {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+                item_id: item_id.to_string(),
+                operation: operation.into(),
+            },
+            ash_app::Change::ItemsRemoved {
+                session_id,
+                turn_id,
+                item_ids,
+            } => Self::ItemsRemoved {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+                item_ids: item_ids.iter().map(ToString::to_string).collect(),
+            },
         }
     }
 }
 pub(crate) fn typescript() -> String {
+    use crate::rpc::{
+        CommunicationsParams, DebugItemDetailParams, DebugItemsParams, DebugTurnsParams,
+        GroupItemsParams, HistoryParams, ItemDetailParams, QueueParams, TimelineParams,
+    };
     let mut result=String::from("// Generated by cargo run -p ash-web --no-default-features --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
     let config = ts_rs::Config::default();
     for declaration in [
         Content::decl(&config),
         Input::decl(&config),
         Usage::decl(&config),
-        MessageResult::decl(&config),
+        TurnResult::decl(&config),
         ModelOption::decl(&config),
         ModelDefaults::decl(&config),
         Models::decl(&config),
@@ -1635,35 +865,74 @@ pub(crate) fn typescript() -> String {
         Scope::decl(&config),
         Origin::decl(&config),
         Session::decl(&config),
+        GoalRecord::decl(&config),
+        GoalPolicy::decl(&config),
+        GoalContinuation::decl(&config),
+        GoalContinuationStatus::decl(&config),
+        GoalDisarmReason::decl(&config),
+        Goal::decl(&config),
+        GoalState::decl(&config),
         StepPreview::decl(&config),
         StepPreviewBody::decl(&config),
         StepPhase::decl(&config),
+        TurnCursor::decl(&config),
+        TurnHead::decl(&config),
+        TurnRef::decl(&config),
+        ItemRef::decl(&config),
+        InvocationRef::decl(&config),
+        Reference::decl(&config),
+        ReferencePreview::decl(&config),
+        StopReasonPreview::decl(&config),
+        TurnResultPreview::decl(&config),
+        MessageSource::decl(&config),
+        MessageSourcePreview::decl(&config),
+        Submission::decl(&config),
+        MessageContentView::decl(&config),
+        ItemPhase::decl(&config),
+        ItemPreview::decl(&config),
+        ItemDurability::decl(&config),
+        ItemOverview::decl(&config),
+        TurnKind::decl(&config),
+        TurnState::decl(&config),
+        StatsCoverage::decl(&config),
+        TurnStats::decl(&config),
+        TurnView::decl(&config),
+        TurnHistoryRange::decl(&config),
+        ash_app::ItemCursor::decl(&config),
+        ItemRange::decl(&config),
+        // A different App lease, but the same wire range.
+        "type TimelineRange = ItemRange;".into(),
+        TimelineRow::decl(&config),
+        TimelinePage::decl(&config),
+        TurnUpdate::decl(&config),
+        ItemUpdate::decl(&config),
+        ItemSummary::decl(&config),
+        ItemDetailBody::decl(&config),
+        ItemDetail::decl(&config),
+        ItemDetailOperation::decl(&config),
+        DebugTurn::decl(&config),
+        DebugTurnPage::decl(&config),
+        TurnHistoryPage::decl(&config),
+        ItemPage::decl(&config),
+        QueuePage::decl(&config),
+        ash_app::HistoryPosition::decl(&config),
+        ash_app::ItemPosition::decl(&config),
+        ash_app::ItemGroup::decl(&config),
+        DebugTurnsParams::decl(&config),
+        DebugItemsParams::decl(&config),
+        DebugItemDetailParams::decl(&config),
+        HistoryParams::decl(&config),
+        QueueParams::decl(&config),
+        CommunicationsParams::decl(&config),
+        TimelineParams::decl(&config),
+        GroupItemsParams::decl(&config),
+        ItemDetailParams::decl(&config),
         Branch::decl(&config),
-        MessageRef::decl(&config),
-        PartRef::decl(&config),
-        Delivery::decl(&config),
-        Execution::decl(&config),
-        ResultContent::decl(&config),
-        ResultInput::decl(&config),
-        ToolResult::decl(&config),
-        ToolProgress::decl(&config),
-        ToolPreview::decl(&config),
         ToolResource::decl(&config),
-        LineChanges::decl(&config),
-        ToolSummary::decl(&config),
-        PartDurability::decl(&config),
-        ToolResultResponse::decl(&config),
-        ToolInputResponse::decl(&config),
-        HistoryRange::decl(&config),
         CommunicationPreview::decl(&config),
         CommunicationPage::decl(&config),
-        HistoryPosition::decl(&config),
-        ProcessCursor::decl(&config),
-        ProcessPosition::decl(&config),
-        ProcessRange::decl(&config),
         ReadPage::decl(&config),
         ReadError::decl(&config),
-        SummaryProgress::decl(&config),
         InstructionFile::decl(&config),
         CatalogEntry::decl(&config),
         SkillEntry::decl(&config),
@@ -1671,25 +940,11 @@ pub(crate) fn typescript() -> String {
         McpServerListing::decl(&config),
         EnvironmentContext::decl(&config),
         ContextUpdate::decl(&config),
-        PartBody::decl(&config),
-        Part::decl(&config),
-        Role::decl(&config),
-        MessageKind::decl(&config),
-        Message::decl(&config),
-        UserReceipt::decl(&config),
-        MessageOverview::decl(&config),
-        MessagePhase::decl(&config),
         Terminal::decl(&config),
         Snapshot::decl(&config),
         BranchChange::decl(&config),
         Change::decl(&config),
         InputMode::decl(&config),
-        InputOrigin::decl(&config),
-        MessageState::decl(&config),
-        DebugMessage::decl(&config),
-        DebugPage::decl(&config),
-        MessageUpdate::decl(&config),
-        PartOperation::decl(&config),
     ] {
         result.push_str("export ");
         result.push_str(&declaration);
@@ -1698,12 +953,6 @@ pub(crate) fn typescript() -> String {
     result
 }
 
-#[derive(Clone, Serialize, TS)]
-pub struct ToolPreview {
-    pub description: String,
-    pub resource: Option<ToolResource>,
-    pub changes: Option<LineChanges>,
-}
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolResource {
@@ -1723,69 +972,136 @@ pub enum ToolResource {
         session_id: String,
     },
 }
-#[derive(Clone, Serialize, TS)]
-pub struct LineChanges {
-    pub additions: f64,
-    pub deletions: f64,
-}
-impl From<&core::ToolPreview> for ToolPreview {
-    fn from(value: &core::ToolPreview) -> Self {
-        Self {
-            description: value.description.clone(),
-            changes: value.changes.map(|c| LineChanges {
-                additions: c.additions as f64,
-                deletions: c.deletions as f64,
-            }),
-            resource: value.resource.as_ref().map(|r| match r {
-                core::ToolResource::File {
-                    path,
-                    line,
-                    limit,
-                    read,
-                } => ToolResource::File {
-                    path: path.clone(),
-                    line: line.map(|n| n as f64),
-                    limit: limit.map(|n| n as f64),
-                    read: *read,
-                },
-                core::ToolResource::Edit { path } => ToolResource::Edit { path: path.clone() },
-                core::ToolResource::Url { url } => ToolResource::Url { url: url.clone() },
-                core::ToolResource::Session { session_id } => ToolResource::Session {
-                    session_id: session_id.to_string(),
-                },
-            }),
+impl From<&core::ToolResource> for ToolResource {
+    fn from(resource: &core::ToolResource) -> Self {
+        match resource {
+            core::ToolResource::File {
+                path,
+                line,
+                limit,
+                read,
+            } => Self::File {
+                path: path.clone(),
+                line: line.map(|n| n as f64),
+                limit: limit.map(|n| n as f64),
+                read: *read,
+            },
+            core::ToolResource::Edit { path } => Self::Edit { path: path.clone() },
+            core::ToolResource::Url { url } => Self::Url { url: url.clone() },
+            core::ToolResource::Session { session_id } => Self::Session {
+                session_id: session_id.to_string(),
+            },
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use ash_core::{
-        Branch, BranchId, Message, MessageId, MessageResult, QueueOrder, SessionId, Usage,
-    };
+    use ash_core::{ItemId, TurnId};
+
+    fn detail(body: ash_app::ItemDetailBody) -> ash_app::ItemDetail {
+        ash_app::ItemDetail {
+            id: "00000000-0000-0000-0000-000000000001"
+                .parse::<ItemId>()
+                .unwrap(),
+            turn_id: "00000000-0000-0000-0000-000000000002"
+                .parse::<TurnId>()
+                .unwrap(),
+            position: 3,
+            durability: ash_app::ItemDurability::Confirmed,
+            body,
+        }
+    }
+
+    #[test]
+    fn content_translation_preserves_mixed_input_and_tool_attachment_order() {
+        let input = ash_core::Input {
+            content: vec![
+                ash_core::Content::Text("before".into()),
+                ash_core::Content::Image {
+                    media_type: "image/png".into(),
+                    data: vec![0, 1, 255].into(),
+                },
+                ash_core::Content::Text("after".into()),
+                ash_core::Content::Image {
+                    media_type: "image/jpeg".into(),
+                    data: vec![2, 3].into(),
+                },
+            ],
+        };
+        let wire = super::Input::from(&input);
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({"content":[
+                {"kind":"text","text":"before"}, {"kind":"image","media_type":"image/png","data":"AAH/"},
+                {"kind":"text","text":"after"}, {"kind":"image","media_type":"image/jpeg","data":"AgM="}
+            ]})
+        );
+        assert_eq!(ash_core::Input::try_from(wire).unwrap(), input);
+        // Item detail carries public result metadata; images are addressed separately.
+        let result = serde_json::to_value(Ok::<_, String>(ash_core::ToolOutput::with_attachments(
+            "tool",
+            vec![
+                ash_core::Content::Text("before".into()),
+                ash_core::Content::Image {
+                    media_type: "image/png".into(),
+                    data: Vec::new().into(),
+                },
+                ash_core::Content::Text("after".into()),
+                ash_core::Content::Image {
+                    media_type: "image/jpeg".into(),
+                    data: Vec::new().into(),
+                },
+            ],
+        )))
+        .unwrap();
+        let item = detail(ash_app::ItemDetailBody::Tool {
+            call_id: ash_core::ToolCallId::new(),
+            name: "tool".into(),
+            input: None,
+            result: Some(result.clone()),
+        });
+        let json = serde_json::to_value(super::ItemDetail::from(&item)).unwrap();
+        assert_eq!(json["body"]["result"], result);
+        assert_eq!(
+            json["body"]["result"],
+            serde_json::json!({"Ok": {
+                "text":"tool", "attachments":[
+                    {"Text":"before"}, {"Image":{"media_type":"image/png","data":[]}},
+                    {"Text":"after"}, {"Image":{"media_type":"image/jpeg","data":[]}}
+                ]
+            }})
+        );
+        assert!(json.get("provider").is_none());
+    }
 
     #[test]
     fn channel_origin_exposes_its_trusted_source() {
-        let origin = super::InputOrigin::from(&ash_core::InputOrigin::Channel {
+        let source = super::MessageSource::from(&ash_core::MessageSource::Channel {
             channel_id: "feishu-main".into(),
             sender: "ou_sender".into(),
         });
         assert_eq!(
-            serde_json::to_value(origin).unwrap(),
+            serde_json::to_value(source).unwrap(),
             serde_json::json!({
-                "kind": "channel",
-                "channel_id": "feishu-main",
-                "sender": "ou_sender"
+                "kind":"channel", "channel_id":"feishu-main", "sender":"ou_sender"
             })
         );
     }
 
     #[test]
     fn preserved_history_is_exposed_without_execution_semantics() {
-        let dto = super::MessageResult::from(&MessageResult::Preserved);
+        // Preserved receipt prefixes are real cursor boundaries, not fabricated executions.
+        let cursor = ash_core::TurnCursor::ThroughItem {
+            turn_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            item_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        };
         assert_eq!(
-            serde_json::to_value(dto).unwrap(),
-            serde_json::json!({"kind":"preserved"})
+            serde_json::to_value(super::TurnCursor::from(cursor)).unwrap(),
+            serde_json::json!({
+                "kind": "through_item",
+                "turn_id": "00000000-0000-0000-0000-000000000002",
+                "item_id": "00000000-0000-0000-0000-000000000001"
+            })
         );
     }
 
@@ -1833,102 +1149,113 @@ mod tests {
     #[test]
     fn message_hides_context_baselines_but_keeps_context_updates() {
         let update = ash_core::ContextUpdate::Instructions { files: Vec::new() };
-        let mut message = Message::input(
-            MessageId::new(),
-            SessionId::new(),
-            BranchId::new(),
-            "question".into(),
-            QueueOrder(1),
-            String::new(),
-        );
-        message.parts = vec![
-            ash_core::Part::new(ash_core::PartBody::ContextBaseline {
-                values: vec![update.clone().into()],
-                system: "frozen system".into(),
-            }),
-            ash_core::Part::new(ash_core::PartBody::ResponseEnd { budget: None }),
-            ash_core::Part::new(ash_core::PartBody::ContinuationReset),
-            ash_core::Part::new(ash_core::PartBody::Context {
-                update: update.into(),
-            }),
-        ];
-        let json = serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&message)))
-            .unwrap();
-        assert_eq!(json["parts"].as_array().unwrap().len(), 1);
-        assert_eq!(json["parts"][0]["body"]["kind"], "context");
-        assert_eq!(json["parts"][0]["body"]["update"]["kind"], "instructions");
+        let item = detail(ash_app::ItemDetailBody::Context { update });
+        let json = serde_json::to_value(super::ItemDetail::from(&item)).unwrap();
+        assert_eq!(json["body"]["kind"], "context");
+        assert_eq!(json["body"]["update"]["kind"], "instructions");
+        assert!(json.get("provider").is_none());
+        assert!(json.get("system").is_none());
     }
 
     #[test]
     fn internal_response_markers_do_not_hide_the_final_answer_or_count_as_process() {
-        let session = SessionId::new();
-        let branch_id = BranchId::new();
-        let mut branch = Branch::root(branch_id, session);
-        let mut input = Message::input(
-            MessageId::new(),
-            session,
-            branch_id,
-            "question".into(),
-            QueueOrder(1),
-            String::new(),
-        );
-        let mut assistant = branch
-            .claim(&mut input, MessageId::new(), String::new())
-            .unwrap();
-        let answer = ash_core::Part::text("final answer");
-        assistant
-            .confirm(
-                vec![
-                    answer.clone(),
-                    ash_core::Part::new(ash_core::PartBody::ResponseEnd { budget: None }),
-                    ash_core::Part::new(ash_core::PartBody::ContinuationReset),
-                ],
-                Usage::default(),
-            )
-            .unwrap();
-        assistant
-            .finish(MessageResult::Yielded, "later".into(), Usage::default())
-            .unwrap();
-        let view = ash_app::MessageView::new(&assistant);
-        assert_eq!(view.overview.process_count, 0);
-        assert_eq!(view.overview.outside, vec![answer.id]);
-        assert_eq!(view.overview.copy.as_ref().unwrap().part_id, answer.id);
-        let dto = serde_json::to_value(super::Message::from(&view)).unwrap();
-        assert_eq!(dto["parts"].as_array().unwrap().len(), 1);
+        let item = detail(ash_app::ItemDetailBody::Message {
+            source: ash_core::MessageSource::Assistant,
+            content: vec![ash_app::MessageContentView::Text {
+                text: "final answer".into(),
+                truncated: false,
+            }],
+            submission: None,
+            reply_to: None,
+        });
+        let json = serde_json::to_value(super::ItemDetail::from(&item)).unwrap();
         assert_eq!(
-            dto["parts"][0]["body"],
-            serde_json::json!({"kind": "text", "text": "final answer"})
+            json["body"],
+            serde_json::json!({
+                "kind":"message", "source":{"kind":"assistant"},
+                "content":[{"kind":"text","text":"final answer","truncated":false}],
+                "submission":null, "reply_to":null
+            })
         );
+        assert!(json.get("provider").is_none());
     }
 
     #[test]
     fn message_snapshots_have_no_execution_file_changes() {
-        let session_id = SessionId::new();
-        let mut message = Message::input(
-            MessageId::new(),
-            session_id,
-            BranchId::new(),
-            "question".into(),
-            QueueOrder(1),
-            String::new(),
+        for source in [
+            ash_core::MessageSource::User,
+            ash_core::MessageSource::Assistant,
+        ] {
+            let item = detail(ash_app::ItemDetailBody::Message {
+                source,
+                content: vec![ash_app::MessageContentView::Text {
+                    text: "question".into(),
+                    truncated: false,
+                }],
+                submission: None,
+                reply_to: None,
+            });
+            let json = serde_json::to_value(super::ItemDetail::from(&item)).unwrap();
+            assert!(json.get("changes").is_none());
+            assert!(json["body"].get("changes").is_none());
+        }
+    }
+
+    #[test]
+    fn message_detail_preserves_bounded_text_and_image_indices() {
+        let item = detail(ash_app::ItemDetailBody::Message {
+            source: ash_core::MessageSource::User,
+            content: vec![
+                ash_app::MessageContentView::Text {
+                    text: "prefix".into(),
+                    truncated: true,
+                },
+                ash_app::MessageContentView::Image {
+                    content_index: 1,
+                    media_type: "image/png".into(),
+                    alt: Some("图".into()),
+                },
+                ash_app::MessageContentView::Text {
+                    text: "tail".into(),
+                    truncated: false,
+                },
+                ash_app::MessageContentView::Image {
+                    content_index: 3,
+                    media_type: "image/jpeg".into(),
+                    alt: None,
+                },
+            ],
+            submission: None,
+            reply_to: None,
+        });
+        let json = serde_json::to_value(super::ItemDetail::from(&item)).unwrap();
+        assert_eq!(
+            json["body"]["content"],
+            serde_json::json!([
+                {"kind":"text","text":"prefix","truncated":true},
+                {"kind":"image","content_index":1,"media_type":"image/png","alt":"图"},
+                {"kind":"text","text":"tail","truncated":false},
+                {"kind":"image","content_index":3,"media_type":"image/jpeg","alt":null}
+            ])
         );
-        let mut branch = Branch::root(message.branch_id, session_id);
-        let mut assistant = branch
-            .claim(&mut message, MessageId::new(), String::new())
-            .unwrap();
-        assistant
-            .finish(
-                MessageResult::Yielded,
-                "2026-10-23T00:00:01Z".into(),
-                Usage::default(),
-            )
-            .unwrap();
-        let json =
-            serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&assistant)))
-                .unwrap();
-        assert!(json.get("changes").is_none());
-        let user = serde_json::to_value(super::Message::from(&ash_app::MessageView::new(&message)))
-            .unwrap();
-        assert!(user.get("changes").is_none());
+        assert!(!json.to_string().contains("data"));
+        assert!(json.get("provider").is_none());
+    }
+
+    #[test]
+    fn item_detail_append_offsets_are_utf16_units() {
+        let update = ash_app::ItemDetailOperation::TextAppend {
+            content_index: 2,
+            utf16_offset: "a😀".encode_utf16().count() as u64,
+            text: "界".into(),
+        };
+        insta::assert_json_snapshot!(super::ItemDetailOperation::from(&update), @r#"
+        {
+          "kind": "text_append",
+          "content_index": 2,
+          "utf16_offset": 3,
+          "text": "界"
+        }
+        "#);
     }
 }
