@@ -71,7 +71,7 @@ try {
   await page.waitForURL(`**/board/projects/${project.id}`);
   const previewInput = page.locator('#message-input-preview');
   await previewInput.fill('共享项目草稿');
-  await page.getByRole('link', { name: '会话', exact: true }).click();
+  await page.getByRole('link', { name: '项目', exact: true }).click();
   await page.getByRole('button', { name: '折叠 看板操作', exact: true }).hover();
   await page.getByRole('button', { name: '在 看板操作 中新建会话', exact: true }).click();
   await page.waitForURL(`**/projects/${project.id}`);

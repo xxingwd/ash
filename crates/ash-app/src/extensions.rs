@@ -381,8 +381,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_skill_selection_excludes_even_embedded_skills() {
+    async fn empty_skill_selection_excludes_installed_skills() {
         let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".agents/skills/demo");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo\n---\nSkill body",
+        )
+        .unwrap();
         let resources = Skills::new(Arc::new(AppConfig {
             data_dir: directory.path().into(),
             ..Default::default()

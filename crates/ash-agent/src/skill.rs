@@ -16,7 +16,6 @@ use tracing::warn;
 const SKILL_FILE_LIMIT: usize = 10;
 pub const SKILL_TOOL_NAME: &str = "skill";
 const SKILL_INSTRUCTIONS: &str = include_str!("../skill.md");
-const BUILTINS: [&str; 1] = [include_str!("../skills/skill-creator/SKILL.md")];
 
 #[derive(Deserialize, JsonSchema)]
 struct SkillArgs {
@@ -32,22 +31,16 @@ struct SkillFrontmatter {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum SkillSource {
-    Embedded,
-    File(PathBuf),
-}
-
-#[derive(Debug, Clone)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub tools: Option<Vec<String>>,
     pub(crate) instructions: String,
-    pub(crate) source: SkillSource,
+    pub(crate) path: PathBuf,
 }
 
 impl Skill {
-    /// Discover embedded, user, and working-directory skills.
+    /// Discover user and working-directory skills.
     /// Later scopes override earlier skills with the same name.
     ///
     /// # Errors
@@ -62,10 +55,7 @@ impl Skill {
         working_dir: &Path,
         user_skills: Option<&Path>,
     ) -> Result<Vec<Self>, ash_core::AshError> {
-        let mut skills = Self::builtins()?
-            .into_iter()
-            .map(|skill| (skill.name.clone(), skill))
-            .collect::<BTreeMap<_, _>>();
+        let mut skills = BTreeMap::new();
         let mut load = |directory: &Path| -> Result<(), ash_core::AshError> {
             for skill in Self::load_from_dir(directory)? {
                 skills.insert(skill.name.clone(), skill);
@@ -78,13 +68,6 @@ impl Skill {
         }
         load(&working_dir.join(".agents/skills"))?;
         Ok(skills.into_values().collect())
-    }
-
-    fn builtins() -> Result<Vec<Self>, ash_core::AshError> {
-        BUILTINS
-            .iter()
-            .map(|content| Self::parse(SkillSource::Embedded, content))
-            .collect()
     }
 
     fn load_from_dir(dir: &Path) -> Result<Vec<Self>, ash_core::AshError> {
@@ -143,10 +126,6 @@ impl Skill {
 
     /// Parse and validate a manifest before installation; discovery also checks its directory name.
     pub fn from_markdown(path: &Path, content: &str) -> Result<Self, ash_core::AshError> {
-        Self::parse(SkillSource::File(path.to_path_buf()), content)
-    }
-
-    fn parse(source: SkillSource, content: &str) -> Result<Self, ash_core::AshError> {
         let (frontmatter, body) = parse_frontmatter(content)?;
         let metadata: SkillFrontmatter = serde_yaml::from_str(&frontmatter)
             .map_err(|e| ash_core::AshError::config("invalid skill frontmatter", e))?;
@@ -179,7 +158,7 @@ impl Skill {
             description: metadata.description,
             tools: metadata.tools,
             instructions: body,
-            source,
+            path: path.to_path_buf(),
         })
     }
 
@@ -193,10 +172,7 @@ impl Skill {
     fn active_context(&self) -> ash_core::ActiveSkill {
         ash_core::ActiveSkill {
             name: self.name.clone(),
-            source: match &self.source {
-                SkillSource::Embedded => None,
-                SkillSource::File(path) => Some(path.display().to_string()),
-            },
+            source: Some(self.path.display().to_string()),
             body: self.instructions.clone(),
             tools: self.tools.clone().unwrap_or_default(),
         }
@@ -316,29 +292,26 @@ fn load_skill(skill: &Skill, already_active: bool) -> Result<String, ToolError> 
             skill.instructions().trim().to_string()
         },
     ];
-    if let SkillSource::File(path) = &skill.source {
-        let directory = path.parent().unwrap_or_else(|| Path::new("."));
-        let files = skill_files(path)?;
-        output.extend([
-            String::new(),
-            format!(
-                "Base directory for this skill: {}",
-                ash_core::escape_xml(&directory.to_string_lossy())
-            ),
-            "Relative paths in this skill are relative to this base directory.".into(),
-            "Note: file list is sampled.".into(),
-            String::new(),
-            "<skill_files>".into(),
-        ]);
-        output.extend(files.iter().map(|file| {
-            format!(
-                "<file>{}</file>",
-                ash_core::escape_xml(&file.to_string_lossy())
-            )
-        }));
-        output.push("</skill_files>".into());
-    }
-    output.push("</skill_content>".into());
+    let directory = skill.path.parent().unwrap_or_else(|| Path::new("."));
+    let files = skill_files(&skill.path)?;
+    output.extend([
+        String::new(),
+        format!(
+            "Base directory for this skill: {}",
+            ash_core::escape_xml(&directory.to_string_lossy())
+        ),
+        "Relative paths in this skill are relative to this base directory.".into(),
+        "Note: file list is sampled.".into(),
+        String::new(),
+        "<skill_files>".into(),
+    ]);
+    output.extend(files.iter().map(|file| {
+        format!(
+            "<file>{}</file>",
+            ash_core::escape_xml(&file.to_string_lossy())
+        )
+    }));
+    output.extend(["</skill_files>".into(), "</skill_content>".into()]);
     Ok(output.join("\n"))
 }
 
@@ -424,7 +397,14 @@ mod tests {
 
     #[test]
     fn guidance_is_a_section_instead_of_tool_metadata() {
-        let output = Skill::prepare(Skill::builtins().unwrap(), None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_skill(
+            &root.path().join(".agents/skills"),
+            "review",
+            "Review code.",
+        );
+        let skills = Skill::discover_from(root.path(), None).unwrap();
+        let output = Skill::prepare(skills, None).unwrap();
         assert!(output.sections.iter().any(|section| matches!(
             section,
             ContextUpdate::Section { source, key, text: Some(text) }
@@ -434,94 +414,21 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_catalog_revokes_guidance_and_the_loader() {
-        let output = Skill::prepare(vec![], None).unwrap();
-        assert!(output.sections.iter().any(|section| matches!(
-            section,
-            ContextUpdate::Section { source, key, text: None }
-                if source == "skills" && key == "guidance"
-        )));
-        assert!(output.tools.unwrap().tools.is_empty());
-    }
-
-    #[tokio::test]
-    async fn embedded_creator_is_disclosed_and_loads_without_a_source_directory() {
+    fn a_fresh_workspace_and_home_have_no_skills_or_loader() {
         let root = tempfile::tempdir().unwrap();
-        let skills = Skill::discover_from(root.path(), None).unwrap();
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "skill-creator");
-        assert!(matches!(skills[0].source, SkillSource::Embedded));
+        let skills =
+            Skill::discover_from(root.path(), Some(&root.path().join("home/.agents/skills")))
+                .unwrap();
+        assert!(skills.is_empty());
         let (context, tools) = prepared_skills(skills, None);
-        let prompt = context
-            .iter()
-            .map(|update| update.model_input().text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(prompt.contains("`skill-creator`: Create or update an Ash skill"));
-        assert!(!prompt.contains("# Create an Ash skill"));
-        let output = tools
-            .iter()
-            .find(|tool| tool.name() == SKILL_TOOL_NAME)
-            .unwrap()
-            .execute(
-                ash_core::ToolContext {
-                    session_id: ash_core::SessionId::new(),
-                    message_id: ash_core::MessageId::new(),
-                    part_id: ash_core::PartId::new(),
-                    cancellation: ash_core::CancellationToken::new(),
-                    deadline: None,
-                },
-                serde_json::json!({"name": "skill-creator"}),
-            )
-            .await
-            .unwrap();
-        assert!(output.text.contains("# Create an Ash skill"));
-        assert!(
-            matches!(output.effects.as_slice(), [ash_core::ToolEffect::SkillLoaded { tools, .. }] if tools.is_empty())
-        );
-        assert!(!output.text.contains("Base directory for this skill:"));
-        assert!(!output.text.contains("<skill_files>"));
-        assert!(root.path().read_dir().unwrap().next().is_none());
-    }
-
-    #[test]
-    fn user_and_working_directory_skills_override_the_embedded_creator() {
-        let root = tempfile::tempdir().unwrap();
-        let home_skills = root.path().join("home/.agents/skills");
-        let project = root.path().join("project");
-        let nested = project.join("src/module");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(project.join(".git"), "gitdir: elsewhere").unwrap();
-        write_skill(
-            &project.join(".agents/skills"),
-            "skill-creator",
-            "ignored root creator",
-        );
-        write_skill(
-            &project.join("src/.agents/skills"),
-            "skill-creator",
-            "ignored parent creator",
-        );
-        for (directory, instructions) in [
-            (home_skills.clone(), "user creator"),
-            (nested.join(".agents/skills"), "cwd creator"),
-        ] {
-            write_skill(&directory, "skill-creator", instructions);
-            let skills = Skill::discover_from(&nested, Some(&home_skills)).unwrap();
-            assert_eq!(skills.len(), 1);
-            assert_eq!(skills[0].instructions(), instructions);
-            assert!(matches!(&skills[0].source, SkillSource::File(_)));
-            let skill = find_skill(&skills, "skill-creator").unwrap();
-            let output = load_skill(skill, false).unwrap();
-            assert!(output.contains(instructions));
-            assert!(output.contains("Base directory for this skill:"));
-            assert!(output.contains("<skill_files>"));
-        }
+        assert!(tools.is_empty());
+        assert!(context.iter().all(ash_core::ContextRecord::is_empty));
     }
 
     #[test]
     fn skill_preparation_rejects_active_names_outside_the_discovered_catalog() {
-        let skills = Skill::builtins().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let skills = Skill::discover_from(root.path(), None).unwrap();
         assert!(
             matches!(Skill::prepare(skills, Some("missing")), Err(ToolError::Execution(error)) if error == "skill not found: missing")
         );
@@ -534,7 +441,7 @@ mod tests {
             description: "example description".into(),
             tools: None,
             instructions: "specialized rules".into(),
-            source: SkillSource::File(PathBuf::from("example.md")),
+            path: PathBuf::from("example.md"),
         };
         let (context, tools) = prepared_skills(vec![skill.clone()], None);
         assert!(context
@@ -600,9 +507,7 @@ mod tests {
             vec!["nested"]
         );
         assert_eq!(skills[0].instructions(), "nested instructions");
-        assert!(
-            matches!(&skills[0].source, SkillSource::File(path) if path.ends_with("nested/SKILL.md"))
-        );
+        assert!(skills[0].path.ends_with("nested/SKILL.md"));
     }
 
     #[cfg(unix)]
@@ -656,7 +561,7 @@ mod tests {
                 .iter()
                 .map(|skill| skill.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["cwd-only", "global-only", "review", "skill-creator"]
+            vec!["cwd-only", "global-only", "review"]
         );
         let skill = find_skill(&skills, "review").unwrap();
         let loaded = load_skill(skill, false).unwrap();
@@ -743,18 +648,20 @@ mod tests {
     #[test]
     fn invalid_disk_skills_do_not_block_discovery_or_override_valid_skills() {
         let root = tempfile::tempdir().unwrap();
+        let home_skills = root.path().join("home/.agents/skills");
         let skills_dir = root.path().join(".agents/skills");
-        write_skill(&skills_dir, "skill-creator", "invalid creator");
+        write_skill(&home_skills, "release", "valid user release");
+        write_skill(&skills_dir, "release", "invalid project release");
         std::fs::write(
-            skills_dir.join("skill-creator/SKILL.md"),
-            "---\nname: skill-creator\ndescription: '  '\n---\ninvalid creator",
+            skills_dir.join("release/SKILL.md"),
+            "---\nname: release\ndescription: '  '\n---\ninvalid project release",
         )
         .unwrap();
         write_skill(&skills_dir, "review", "valid review");
-        let skills = Skill::discover_from(root.path(), None).unwrap();
+        let skills = Skill::discover_from(root.path(), Some(&home_skills)).unwrap();
         assert_eq!(skills.len(), 2);
-        assert_eq!(skills[0].instructions(), "valid review");
-        assert!(matches!(skills[1].source, SkillSource::Embedded));
+        assert_eq!(skills[0].instructions(), "valid user release");
+        assert_eq!(skills[1].instructions(), "valid review");
     }
 
     #[test]
@@ -787,13 +694,12 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_tool_uses_the_resolved_skill_for_body_and_tools() {
-        let skill = Skill {
-            name: "review".into(),
-            description: "review code".into(),
-            tools: Some(vec!["read".into(), "grep".into()]),
-            instructions: "Review carefully.".into(),
-            source: SkillSource::Embedded,
-        };
+        let root = tempfile::tempdir().unwrap();
+        let skill = Skill::from_markdown(
+            &root.path().join("SKILL.md"),
+            "---\nname: review\ndescription: Review code\ntools: [read, grep]\n---\nReview carefully.",
+        )
+        .unwrap();
         let (_, tools) = prepared_skills(vec![skill], None);
         let output = tools[0]
             .execute(
@@ -858,7 +764,7 @@ mod tests {
             description: "review code".into(),
             tools: None,
             instructions: "Review carefully.".into(),
-            source: SkillSource::File(PathBuf::from(".agents/skills/review/SKILL.md")),
+            path: PathBuf::from(".agents/skills/review/SKILL.md"),
         };
 
         let error = find_skill(&[skill], "missing").unwrap_err();

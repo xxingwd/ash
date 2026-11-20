@@ -74,7 +74,7 @@ try {
 
   for (const surface of ['board', 'sidebar']) {
     if (surface === 'sidebar') {
-      await page.getByRole('link', { name: '会话', exact: true }).click();
+      await page.getByRole('link', { name: '项目', exact: true }).click();
       await page.waitForURL(`**/sessions/${watched.id}`);
     }
     const row = page.locator(

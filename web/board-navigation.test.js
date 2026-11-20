@@ -163,7 +163,7 @@ const scenarios = [
       await page.locator('#message-input-preview').fill(text);
       await page.locator('#message-input-preview').press('Enter');
       const request = await create.started.promise;
-      await page.getByRole('link', { name: '会话', exact: true }).click();
+      await page.getByRole('link', { name: '项目', exact: true }).click();
       const add = page.getByRole('button', { name: `在 ${project.name} 中新建会话`, exact: true });
       await add.locator('..').hover();
       await add.click();

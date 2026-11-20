@@ -127,7 +127,7 @@ export function Sidebar() {
             actions.showSessions();
           }}
         >
-          会话
+          项目
         </Link>
         <Link
           href="/board"

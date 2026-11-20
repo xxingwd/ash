@@ -199,7 +199,7 @@ Goal，和实际工具定义一起校验新候选；固定Core/Profile仍拒变�
 读取、截断和错误行为见 [AGENTS.md](docs/agents.md)。
 --profile 支持 default、explore、review；角色选择工具，不构成安全隔离。
 
-Skills 从内置、~/.agents/skills、工作目录 .agents/skills 发现，同名后者覆盖前者。Skill 的
+Ash 不预装 Skill，只从 `~/.agents/skills` 和工作目录的 `.agents/skills` 发现用户安装的技能，同名后者覆盖前者。Skill 的
 SKILL.md 包含 name、description 和可选 tools；名称为不超过 64 字符的小写字母、数字及单连字符，
 并与所在目录同名。按需 skill({"name":"..."}) 加载，--skill 可指定启动技能，模型由 --model 或
 会话、Bot 设置选择。每次执行重新装配环境，AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。

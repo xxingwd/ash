@@ -125,7 +125,7 @@ mod tests {
             description: format!("{name} description"),
             tools: None,
             instructions: instructions.to_string(),
-            source: crate::skill::SkillSource::File(path.to_path_buf()),
+            path: path.to_path_buf(),
         }
     }
 

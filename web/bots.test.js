@@ -655,7 +655,7 @@ async function mockRegression() {
     await page.goto(`${base}/bots`);
     await waitForApp(page);
     const sidebar = page.getByRole('navigation', { name: '导航模式', exact: true });
-    assert.deepEqual(await sidebar.getByRole('link').allTextContents(), ['会话', '看板', 'Bot']);
+    assert.deepEqual(await sidebar.getByRole('link').allTextContents(), ['项目', '看板', 'Bot']);
     const botMode = sidebar.getByRole('link', { name: 'Bot', exact: true });
     const botRow = page.locator('.left-rail [data-bot="bot-a"]');
     await botRow.waitFor();
