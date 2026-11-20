@@ -324,7 +324,7 @@ async fn offline_bot_conversion_preserves_cwd_routes_model_intent_and_creation_r
 }
 
 #[tokio::test]
-async fn migrated_bots_can_start_new_generic_work_without_rewriting_the_old_frozen_prompt() {
+async fn migrated_bots_use_current_instructions_and_preserve_the_frozen_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
     let workspace = directory.path().join("workspace");
@@ -399,7 +399,7 @@ async fn migrated_bots_can_start_new_generic_work_without_rewriting_the_old_froz
         }
     }
     app.set_bot_enabled(id, true).await.unwrap();
-    app.followup(branch, ItemId::new(), "new generic work".into(), None)
+    app.followup(branch, ItemId::new(), "new coordination task".into(), None)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), app.drain(id))
@@ -421,7 +421,7 @@ async fn migrated_bots_can_start_new_generic_work_without_rewriting_the_old_froz
             .system
             .as_deref()
             .unwrap()
-            .contains("responsive general assistant"));
+            .contains("Delegate bounded file"));
     }
     for (turn, items) in history {
         assert_eq!(app.turn(turn.id).await.unwrap(), turn);
