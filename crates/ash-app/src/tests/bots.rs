@@ -105,6 +105,20 @@ impl Scripted {
     }
 }
 
+fn assert_bot_coordination_tools(names: &[String]) {
+    for required in [
+        "spawn_agent",
+        "wait_agent",
+        "list_workspaces",
+        "query_workspace_agents",
+    ] {
+        assert!(names.iter().any(|name| name == required), "{names:?}");
+    }
+    for excluded in ["bot_reply", "bash", "edit", "write"] {
+        assert!(!names.iter().any(|name| name == excluded), "{names:?}");
+    }
+}
+
 impl ModelClient for Scripted {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let (input, items) = request.context.current().unwrap();
@@ -126,18 +140,7 @@ impl ModelClient for Scripted {
                 .iter()
                 .map(|tool| tool.name.clone())
                 .collect::<Vec<_>>();
-            assert!(names.iter().any(|name| name == "spawn_agent"), "{names:?}");
-            assert!(!names.iter().any(|name| name == "bot_reply"), "{names:?}");
-            for required in [
-                "wait_agent",
-                "bash",
-                "edit",
-                "write",
-                "list_workspaces",
-                "query_workspace_agents",
-            ] {
-                assert!(names.iter().any(|name| name == required), "{names:?}");
-            }
+            assert_bot_coordination_tools(&names);
             self.bot_tools.lock().unwrap().push(names);
             if calls.iter().any(|call| call.name == "spawn_agent") {
                 if self.fail_after_spawn {
@@ -178,18 +181,7 @@ impl ModelClient for Scripted {
                 .iter()
                 .map(|tool| tool.name.clone())
                 .collect::<Vec<_>>();
-            assert!(names.iter().any(|name| name == "spawn_agent"), "{names:?}");
-            assert!(!names.iter().any(|name| name == "bot_reply"), "{names:?}");
-            for required in [
-                "wait_agent",
-                "bash",
-                "edit",
-                "write",
-                "list_workspaces",
-                "query_workspace_agents",
-            ] {
-                assert!(names.iter().any(|name| name == required), "{names:?}");
-            }
+            assert_bot_coordination_tools(&names);
             self.bot_tools.lock().unwrap().push(names);
             self.report_inputs.lock().unwrap().push(text.clone());
             let request_id = requests[0];
@@ -747,17 +739,7 @@ async fn bot_delegates_concurrent_requests_and_answers_out_of_order_reports() {
             .unwrap_or_default()
             .contains("responsive project coordinator")));
     for names in model.bot_tools.lock().unwrap().iter() {
-        for required in [
-            "spawn_agent",
-            "wait_agent",
-            "bash",
-            "edit",
-            "write",
-            "list_workspaces",
-            "query_workspace_agents",
-        ] {
-            assert!(names.iter().any(|name| name == required), "{names:?}");
-        }
+        assert_bot_coordination_tools(names);
     }
 
     assert!(app.deliveries(Some(bot)).await.unwrap().is_empty());
