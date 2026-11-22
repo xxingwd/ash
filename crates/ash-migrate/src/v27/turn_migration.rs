@@ -177,6 +177,7 @@ fn resolve_reference(
 
 struct Index<'a> {
     messages: HashMap<MessageId, &'a Message>,
+    sessions: HashSet<SessionId>,
     references: HashMap<MessageId, Reference>,
     parts: HashMap<PartId, Reference>,
     owners: HashMap<ItemId, TurnId>,
@@ -198,6 +199,23 @@ impl<'a> Index<'a> {
             &self.part_item_ids,
             provenance,
         )
+    }
+    fn agent_source(&self, source: &MessageRef) -> Result<Reference> {
+        // A surviving input can retain the invocation of a deleted sender.
+        if let Some(part) = source.part_id.filter(|part| {
+            !self.sessions.contains(&source.session_id)
+                && !self.messages.contains_key(&source.message_id)
+                && !self.parts.contains_key(part)
+        }) {
+            return Ok(Reference::Invocation {
+                target: ash_core::InvocationRef {
+                    session_id: source.session_id,
+                    turn_id: turn_id(source.message_id),
+                    tool_item_id: mapped_part_id(part, &self.part_item_ids)?,
+                },
+            });
+        }
+        self.resolve(source, true)
     }
     fn cursor(&self, message: MessageId, part: Option<PartId>) -> Result<TurnCursor> {
         let source = self.message(message)?;
@@ -320,7 +338,7 @@ impl<'a> Index<'a> {
                 sender: sender.clone(),
             },
             InputOrigin::Agent { source } => MessageSource::Agent {
-                source: self.resolve(source, true)?,
+                source: self.agent_source(source)?,
             },
             InputOrigin::RequestCancelled { request } => MessageSource::RequestCancelled {
                 request: self.resolve(request, true)?,
@@ -352,6 +370,11 @@ pub(crate) fn convert(
     let branches = branches.as_ref();
     let mut index = Index {
         messages: HashMap::new(),
+        sessions: branches
+            .iter()
+            .map(|branch| branch.session_id)
+            .chain(messages.iter().map(|message| message.session_id))
+            .collect(),
         references: HashMap::new(),
         parts: HashMap::new(),
         owners: HashMap::new(),
@@ -1259,6 +1282,33 @@ mod tests {
             matches!(converted.branches[0].head, Some(ConvertedHead::Fixed { cursor: TurnCursor::EndOfTurn { turn_id: id } }) if id == turn_id(execution.id))
         );
         assert_eq!(converted.unproven_initial_consumption, 0);
+    }
+    #[test]
+    fn preserves_invocation_identity_after_the_sending_session_was_deleted() {
+        let branch = Branch::root(BranchId::new(), SessionId::new());
+        let mut incoming = input(&branch, "message from deleted sender", 1);
+        let source = MessageRef {
+            session_id: SessionId::new(),
+            message_id: MessageId::new(),
+            part_id: Some(PartId::new()),
+        };
+        if let MessageState::Input { origin, .. } = &mut incoming.state {
+            *origin = InputOrigin::Agent {
+                source: source.clone(),
+            };
+        }
+        let converted = convert([incoming], [branch]).unwrap();
+        assert_eq!(converted.turns.len(), 1);
+        assert_eq!(converted.items.len(), 1);
+        assert!(matches!(
+            &converted.items[0].body,
+            ItemBody::Message {
+                source: MessageSource::Agent { source: Reference::Invocation { target } },
+                ..
+            } if target.session_id == source.session_id
+                && target.turn_id == turn_id(source.message_id)
+                && target.tool_item_id == part_id(source.part_id.unwrap())
+        ));
     }
     #[test]
     fn running_claim_is_not_a_fixed_end_or_proven_consumption_and_provenance_can_outlive_a_tool() {

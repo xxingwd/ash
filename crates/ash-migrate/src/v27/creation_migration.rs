@@ -67,7 +67,8 @@ impl Facts<'_> {
         &self,
         record: &SourceCreation,
         origin: &MessageRef,
-        initial: ItemId,
+        initial: &Message,
+        initial_item: ItemId,
     ) -> Result<CreationSource> {
         if origin.session_id != record.source_session {
             return Err(invalid(
@@ -80,9 +81,13 @@ impl Facts<'_> {
         match (record.source_part, record.source_operation) {
             (Some(part), None) => {
                 let identity = uuid::Uuid::from(part);
+                // Older tools accepted caller-supplied child and request IDs.
+                let legacy_ids = record.request.get("reply_mode").is_some()
+                    && initial.input_mode() == Some(InputMode::Steer);
                 if origin.part_id != Some(part)
-                    || uuid::Uuid::from(record.session_id) != identity
-                    || record.input_id != Some(MessageId::from(identity))
+                    || (!legacy_ids
+                        && (uuid::Uuid::from(record.session_id) != identity
+                            || record.input_id != Some(MessageId::from(identity))))
                 {
                     return Err(invalid(
                         record.session_id,
@@ -158,7 +163,7 @@ impl Facts<'_> {
                     || operation.operation_id != id
                     || operation.request.id != id
                     || operation.request.source != source
-                    || !matches!(&operation.receipt, OperationReceipt::Input(receipt) if receipt.agent_id == record.session_id && receipt.input_item_id == initial)
+                    || !matches!(&operation.receipt, OperationReceipt::Input(receipt) if receipt.agent_id == record.session_id && receipt.input_item_id == initial_item)
                     || serde_json::to_value(request).map_err(|_| {
                         invalid(record.session_id, "could not encode host fingerprint")
                     })? != record.request
@@ -207,7 +212,14 @@ impl Facts<'_> {
             )
         })?;
         let initial = self.message(record.session_id, id)?;
-        if initial.session_id != child.id || initial.input_mode() != Some(InputMode::Followup) {
+        // Schema 17 converted historical active inputs, including tool-created
+        // first tasks, to Steer. Preserve the stored mode when the ledger proves identity.
+        let valid_mode = match initial.input_mode() {
+            Some(InputMode::Followup) => true,
+            Some(InputMode::Steer) => record.source_part.is_some(),
+            _ => false,
+        };
+        if initial.session_id != child.id || !valid_mode {
             return Err(invalid(
                 record.session_id,
                 "initial input belongs to another child or submission mode",
@@ -234,7 +246,7 @@ impl Facts<'_> {
                 "initial input was narrowed to Content",
             ));
         }
-        let source = self.source(&record, origin, target.item_id)?;
+        let source = self.source(&record, origin, initial, target.item_id)?;
         Ok(TargetCreation {
             session_id: child.id,
             source_session: owner.id,
@@ -615,6 +627,31 @@ mod tests {
             convert(vec![record], &sessions, &messages, &converted, &operations).unwrap(),
             rows
         );
+    }
+    #[test]
+    fn converts_a_legacy_tool_creation_with_a_steer_initial_input() {
+        let (sessions, mut messages, mut record) = tool();
+        let initial = messages
+            .iter_mut()
+            .find(|message| Some(message.id) == record.input_id)
+            .unwrap();
+        let crate::legacy::MessageState::Input { mode, .. } = &mut initial.state else {
+            panic!("expected a creation input");
+        };
+        *mode = InputMode::Steer;
+        initial.id = MessageId::new();
+        record.input_id = Some(initial.id);
+        record.request = serde_json::json!({"reply_mode": "none"});
+        let converted = crate::turn_migration::convert(&messages, &[]).unwrap();
+        let rows = convert(vec![record], &sessions, &messages, &converted, &[]).unwrap();
+        assert!(converted.items.iter().any(|item| {
+            item.id == rows[0].input_id
+                && matches!(
+                    &item.body,
+                    ash_core::ItemBody::Message { submission: Some(submission), .. }
+                        if submission.original_mode == InputMode::Steer
+                )
+        }));
     }
     #[test]
     fn rejects_wrong_owner_part_initial_input_ambiguous_source_and_duplicate_child() {
