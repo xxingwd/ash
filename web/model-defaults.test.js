@@ -79,7 +79,6 @@ const snapshot = (scope) => {
     history: null,
     queue_range_id: null,
     queue_next: null,
-    communications: { entries: [], before: null },
     branches:
       scope.kind === 'session'
         ? [{ id: `${scope.session_id}-branch`, session_id: scope.session_id, fork: null, head: null }]
@@ -89,7 +88,7 @@ const snapshot = (scope) => {
 const sockets = await mockRpc(page, async (call) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 15, instance_id: 'model-defaults-fixture' };
+      return { protocol_version: 16, instance_id: 'model-defaults-fixture' };
     case 'model/defaults':
       readsStarted.resolve();
       if (pendingDefaults) await pendingDefaults;

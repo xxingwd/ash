@@ -106,7 +106,6 @@ function snapshot(scope, running, items) {
         : null,
     queue_next: null,
     queue_range_id: null,
-    communications: { entries: [], before: null },
   };
 }
 

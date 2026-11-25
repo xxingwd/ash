@@ -7,9 +7,9 @@ use crate::{
     },
     observation::{payload_charge, Observed, ReadRange, Watcher},
     progression::{self, Eligibility, InputCause, Intent},
-    storage::{self, Result, Store},
-    BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session, SessionView,
-    Snapshot,
+    storage::{self, Result, SessionFacts, Store},
+    ArchivedSession, BranchChange, Change, ModelList, Models, Observer, Project, Scope, Session,
+    SessionArchiveTarget, SessionView, Snapshot,
 };
 use ash_agent::{
     engine::{self, CommitRequest, Committer, EngineEvent, Events},
@@ -233,6 +233,11 @@ pub(crate) enum Command {
         session_id: SessionId,
         value: bool,
         expected_revision: u64,
+        reply: Reply<()>,
+    },
+    ArchiveSessions {
+        project_id: ProjectId,
+        targets: Vec<SessionArchiveTarget>,
         reply: Reply<()>,
     },
     SaveModels {
@@ -506,6 +511,33 @@ pub(crate) struct Reservation {
 struct BranchPending {
     action: BranchAction,
     reply: Reply<BranchChange>,
+}
+#[derive(Clone)]
+struct SessionSnapshotFacts {
+    session_id: SessionId,
+    project: Option<Project>,
+    sessions: Vec<SessionView>,
+    branches: Vec<crate::BranchView>,
+    queue: crate::QueuePage,
+}
+impl SessionSnapshotFacts {
+    fn with_history(self, mut history: crate::TurnHistoryPage) -> Snapshot {
+        history.turns.extend(self.queue.turns);
+        history.items.extend(self.queue.items);
+        Snapshot {
+            scope: Scope::Session {
+                session_id: self.session_id,
+            },
+            projects: self.project.into_iter().collect(),
+            sessions: self.sessions,
+            branches: self.branches,
+            turns: history.turns,
+            items: history.items,
+            history: Some(history.range),
+            queue_next: self.queue.next,
+            queue_range_id: Some(uuid::Uuid::new_v4().to_string()),
+        }
+    }
 }
 struct PendingRead {
     observer: u64,
@@ -1136,6 +1168,14 @@ impl Runtime {
                     .await;
                 let _ = reply.send(result);
             }
+            Command::ArchiveSessions {
+                project_id,
+                targets,
+                reply,
+            } => {
+                let result = self.archive_sessions(project_id, targets).await;
+                let _ = reply.send(result);
+            }
             Command::SaveModels { config, reply } => {
                 let result = self.save_models(config).await;
                 let _ = reply.send(result);
@@ -1342,6 +1382,20 @@ impl Runtime {
         self.session_view(self.store.session(id).await?).await
     }
     pub(crate) async fn session_view(&self, session: Session) -> Result<SessionView> {
+        let active = self.active.contains_key(&session.id);
+        let facts = self.store.session_facts(session, active).await?;
+        Ok(self.project_session(facts))
+    }
+    fn project_session(&self, facts: SessionFacts) -> SessionView {
+        let SessionFacts {
+            session,
+            workspace_id,
+            last_result,
+            queued,
+            bot_enabled,
+            usage,
+            head_preview,
+        } = facts;
         let id = session.id;
         let active = self.active.get(&id);
         let active_turn_id = active.map(|v| v.turn.id);
@@ -1353,9 +1407,9 @@ impl Runtime {
         let stopping = self.is_stopping(&session);
         let current_step = match active {
             Some(active) => active.current_step(),
-            None => self.store.head_preview(id).await?,
+            None => head_preview,
         };
-        let mut total_usage = self.store.usage(id).await?;
+        let mut total_usage = usage;
         if let Some(active) = active {
             if let ash_core::TurnState::Running { usage: durable, .. } = &active.turn.state {
                 total_usage = total_usage.saturating_add(Usage {
@@ -1374,31 +1428,34 @@ impl Runtime {
                 });
             }
         }
-        Ok(SessionView {
-            workspace_id: self.store.workspace_id(id).await?,
+        SessionView {
+            workspace_id,
             session,
             active_turn_id,
             active_started_at,
-            last_result: self.store.last_result(id).await?,
-            queued: self.store.queued_count(id).await?,
+            last_result,
+            queued,
             dispatch_enabled: self.scheduler.is_enabled(&id),
-            bot_enabled: self.store.bot_enabled(id).await?,
+            bot_enabled,
             stopping,
             usage: total_usage,
             current_step,
-        })
+        }
     }
     async fn views(
         &self,
         project: Option<ProjectId>,
         root: Option<SessionId>,
     ) -> Result<Vec<SessionView>> {
-        let sessions = self.store.sessions(project, root).await?;
-        let mut result = Vec::new();
-        for session in sessions {
-            result.push(self.session_view(session).await?);
-        }
-        Ok(result)
+        let active = self.active.keys().copied().collect();
+        let facts = self
+            .store
+            .sessions_with_facts(project, root, active)
+            .await?;
+        Ok(facts
+            .into_iter()
+            .map(|facts| self.project_session(facts))
+            .collect())
     }
     pub fn is_stopping(&self, session: &Session) -> bool {
         self.shutting_down
@@ -1614,6 +1671,7 @@ impl Runtime {
         self.settle_pending = true;
         Ok(())
     }
+    #[cfg(feature = "crash-test-fixture")]
     async fn pause_after_claim() {
         if std::env::var("ASH_FAULT_AT").ok().as_deref() != Some("after_claim") {
             return;
@@ -1729,8 +1787,8 @@ impl Runtime {
             };
             self.scheduler.started(id);
             tracing::debug!(target: "ash_app::execution", phase = "admitted", session_id = %id, branch_id = %turn.branch_id, turn_id = %turn.id, item_id = %input.id);
-            // The claim transaction is already durable. This pause exists only so a
-            // fault-injection subprocess can be killed before the turn task is spawned.
+            // The fixture can kill the host after the durable claim but before spawning the task.
+            #[cfg(feature = "crash-test-fixture")]
             Self::pause_after_claim().await;
             self.start(
                 &session,
@@ -2464,46 +2522,21 @@ impl Runtime {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
-        let mut remaining = crate::PAGE_BYTES;
-        let count = slots.len();
-        slots
-            .into_iter()
-            .enumerate()
-            .map(|(index, slot)| {
-                let mut item = match slot {
-                    SelectedItem::Stored(item) => *item,
-                    SelectedItem::Temporary(cursor) => views
-                        .remove(&cursor.item_id)
-                        .filter(|item| item.position == cursor.position)
-                        .ok_or(AppError::Conflict)?,
-                };
-                let allotted = (remaining / (count - index)).min(crate::MESSAGE_TEXT_BYTES);
-                let mut allocation = allotted;
-                if let crate::ItemPreview::Message {
-                    content,
-                    has_detail,
-                    ..
-                } = &mut item.body
-                {
-                    for entry in content {
-                        if let crate::MessageContentView::Text { text, truncated } = entry {
-                            if text.len() > allocation {
-                                let mut end = allocation;
-                                while !text.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                text.truncate(end);
-                                *truncated = true;
-                                *has_detail = true;
-                            }
-                            allocation -= text.len();
-                        }
-                    }
-                }
-                remaining -= allotted - allocation;
-                Ok(item)
-            })
-            .collect()
+        crate::storage::turn_reads::materialize_items(slots, |cursor| views.remove(&cursor.item_id))
+    }
+    fn materialize_item_page(
+        &self,
+        session_id: SessionId,
+        page: crate::storage::turn_reads::SelectedPage,
+    ) -> Result<crate::ItemPage> {
+        Ok(crate::ItemPage {
+            items: Self::materialize_temporary(
+                self.active.get(&session_id),
+                page.range.turn_id,
+                page.items,
+            )?,
+            range: page.range,
+        })
     }
     fn materialize_timeline(
         active: Option<&ActiveExecution>,
@@ -2552,9 +2585,6 @@ impl Runtime {
                 rows,
             },
         })
-    }
-    fn temporary_identities(facts: &[crate::storage::timeline::Fact]) -> Vec<crate::ItemCursor> {
-        facts.iter().map(|fact| fact.cursor).collect()
     }
     fn overlay_history(page: &mut crate::TurnHistoryPage, active: &ActiveExecution) {
         let Some(view) = page.turns.iter_mut().find(|view| view.id == active.turn.id) else {
@@ -2825,35 +2855,7 @@ impl Runtime {
         watcher
             .scopes
             .insert(registration, (scope, root, history_limit));
-        let mut ranges = BTreeMap::new();
-        if let Some(range) = &snapshot.history {
-            ranges.insert(
-                range.range_id.clone(),
-                ReadRange::Turns(range.turn_ids.iter().copied().collect()),
-            );
-        }
-        if let Some(range_id) = &snapshot.queue_range_id {
-            let ids = snapshot
-                .turns
-                .iter()
-                .filter(|turn| matches!(turn.state, ash_core::TurnState::Pending { .. }))
-                .map(|turn| turn.id)
-                .collect();
-            ranges.insert(range_id.clone(), ReadRange::Turns(ids));
-        }
-        watcher.ranges.insert(registration, ranges);
-        watcher.active.extend(
-            snapshot
-                .turns
-                .iter()
-                .filter(|turn| turn.is_running())
-                .map(|turn| turn.id),
-        );
-        if let Err(error) = watcher.send(Observed::Snapshot {
-            registration,
-            snapshot,
-            budget: None,
-        }) {
+        if let Err(error) = watcher.install_snapshot(registration, snapshot) {
             self.watchers.remove(&observer);
             return Err(error);
         }
@@ -3125,18 +3127,12 @@ impl Runtime {
                         .active
                         .get(&session_id)
                         .filter(|active| active.turn.id == turn_id)
-                        .map(|active| {
-                            active
-                                .temporary_parts
-                                .parts
-                                .iter()
-                                .filter_map(|part| active.temporary_parts.view(part, turn_id))
-                                .collect()
-                        })
+                        .map(|active| active.temporary_parts.item_cursors(turn_id))
                         .unwrap_or_default();
                     self.store
                         .item_page(session_id, turn_id, position, temporary)
                         .await
+                        .and_then(|page| self.materialize_item_page(session_id, page))
                         .map(|page| {
                             item_lease = Some(ReadRange::Items(page.range.clone()));
                             crate::ReadPage::Items { page }
@@ -3157,9 +3153,8 @@ impl Runtime {
                         .filter(|a| a.turn.id == turn_id)
                         .map(|a| a.temporary_parts.timeline_facts(turn_id))
                         .unwrap_or_default();
-                    let temporary = Self::temporary_identities(&live_facts);
                     self.store
-                        .timeline_page(session_id, turn_id, position, temporary, live_facts)
+                        .timeline_page(session_id, turn_id, position, live_facts)
                         .await
                         .and_then(|page| {
                             Self::materialize_timeline(self.active.get(&session_id), turn_id, page)
@@ -3181,24 +3176,13 @@ impl Runtime {
                         .filter(|a| a.turn.id == turn_id)
                         .map(|a| a.temporary_parts.timeline_facts(turn_id))
                         .unwrap_or_default();
-                    let temporary = Self::temporary_identities(&live_facts);
                     self.store
-                        .group_items_page(
-                            session_id, turn_id, group, position, temporary, live_facts,
-                        )
+                        .group_items_page(session_id, turn_id, group, position, live_facts)
                         .await
-                        .and_then(|page| {
-                            let items = Self::materialize_temporary(
-                                self.active.get(&session_id),
-                                turn_id,
-                                page.items,
-                            )?;
-                            let page = crate::ItemPage {
-                                range: page.range,
-                                items,
-                            };
+                        .and_then(|page| self.materialize_item_page(session_id, page))
+                        .map(|page| {
                             item_lease = Some(ReadRange::GroupItems(page.range.clone()));
-                            Ok(crate::ReadPage::Items { page })
+                            crate::ReadPage::Items { page }
                         })
                 }
                 Ok(_) => Err(AppError::Forbidden.into()),
@@ -3226,11 +3210,6 @@ impl Runtime {
                     range_id: uuid::Uuid::new_v4().to_string(),
                     page,
                 }),
-            crate::ReadRequest::Communications { before } => self
-                .store
-                .communication_page(root, before)
-                .await
-                .map(|page| crate::ReadPage::Communications { page }),
         };
         let page = result.unwrap_or_else(|error| crate::ReadPage::Error {
             error: crate::ReadError {
@@ -3279,7 +3258,6 @@ impl Runtime {
             crate::ReadPage::DebugTurns { .. }
             | crate::ReadPage::DebugItems { .. }
             | crate::ReadPage::DebugItemDetail { .. }
-            | crate::ReadPage::Communications { .. }
             | crate::ReadPage::Error { .. } => None,
         };
         let active_ids = range
@@ -3318,67 +3296,76 @@ impl Runtime {
         scope: Scope,
         history_limit: crate::HistoryLimit,
     ) -> Result<Snapshot> {
-        let mut snapshot = Snapshot {
-            scope: scope.clone(),
-            projects: Vec::new(),
-            sessions: Vec::new(),
+        let (projects, sessions) = match scope {
+            Scope::Projects => (self.store.projects().await?, Vec::new()),
+            Scope::Project { project_id } => (
+                vec![self.store.project(project_id).await?],
+                self.views(Some(project_id), None).await?,
+            ),
+            Scope::Session { session_id } => {
+                let (facts, history) = self.session_snapshot(session_id, history_limit).await?;
+                return Ok(facts.with_history(history));
+            }
+        };
+        Ok(Snapshot {
+            scope,
+            projects,
+            sessions,
             branches: Vec::new(),
             turns: Vec::new(),
             items: Vec::new(),
             history: None,
             queue_next: None,
             queue_range_id: None,
-            communications: crate::CommunicationPage {
-                entries: Vec::new(),
-                before: None,
+        })
+    }
+    async fn session_snapshot(
+        &self,
+        session_id: SessionId,
+        limit: crate::HistoryLimit,
+    ) -> Result<(SessionSnapshotFacts, crate::TurnHistoryPage)> {
+        let session = self.store.session(session_id).await?;
+        let project = self.store.listed_project(session.project_id).await?;
+        let sessions = self.views(None, Some(session.root_id)).await?;
+        let branches = self
+            .store
+            .branches(session_id)
+            .await?
+            .iter()
+            .map(Into::into)
+            .collect();
+        let history = self
+            .session_snapshot_history(session_id, session.selected_branch_id, limit)
+            .await?;
+        let queue = self
+            .store
+            .queue_page(session_id, session.selected_branch_id, None)
+            .await?;
+        Ok((
+            SessionSnapshotFacts {
+                session_id,
+                project,
+                sessions,
+                branches,
+                queue,
             },
-        };
-        match scope {
-            Scope::Projects => snapshot.projects = self.store.projects().await?,
-            Scope::Project { project_id } => {
-                snapshot
-                    .projects
-                    .push(self.store.project(project_id).await?);
-                snapshot.sessions = self.views(Some(project_id), None).await?;
-            }
-            Scope::Session { session_id } => {
-                let session = self.store.session(session_id).await?;
-                snapshot.sessions = self.views(None, Some(session.root_id)).await?;
-                snapshot.branches = self
-                    .store
-                    .branches(session_id)
-                    .await?
-                    .iter()
-                    .map(Into::into)
-                    .collect();
-                let mut page = self
-                    .store
-                    .history_page(
-                        session_id,
-                        session.selected_branch_id,
-                        crate::HistoryPosition::Latest,
-                        history_limit,
-                    )
-                    .await?;
-                if let Some(active) = self.active.get(&session_id) {
-                    Self::overlay_history(&mut page, active);
-                }
-                snapshot.history = Some(page.range);
-                snapshot.turns = page.turns;
-                snapshot.items = page.items;
-                let queue = self
-                    .store
-                    .queue_page(session_id, session.selected_branch_id, None)
-                    .await?;
-                snapshot.queue_next = queue.next;
-                snapshot.queue_range_id = Some(uuid::Uuid::new_v4().to_string());
-                snapshot.turns.extend(queue.turns);
-                snapshot.items.extend(queue.items);
-                snapshot.communications =
-                    self.store.communication_page(session.root_id, None).await?;
-            }
+            history,
+        ))
+    }
+    async fn session_snapshot_history(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        limit: crate::HistoryLimit,
+    ) -> Result<crate::TurnHistoryPage> {
+        let mut page = self
+            .store
+            .history_page(session_id, branch_id, crate::HistoryPosition::Latest, limit)
+            .await?;
+        if let Some(active) = self.active.get(&session_id) {
+            Self::overlay_history(&mut page, active);
         }
-        Ok(snapshot)
+        Ok(page)
     }
     async fn withdraw(&mut self, session_id: SessionId, item_id: ItemId) -> Result<()> {
         if self
@@ -3463,10 +3450,11 @@ impl Runtime {
             self.store
                 .prepare_branch(session_id, action.clone(), revision)
                 .await
+                .map(|preparation| (preparation, session.root_id))
         }
         .await;
         match prepared {
-            Ok(BranchPreparation::Replay) => {
+            Ok((BranchPreparation::Replay, _)) => {
                 let result = if let BranchAction::Edit { item_id, .. } = action {
                     match self.store.item(item_id).await {
                         Ok(item) => {
@@ -3499,17 +3487,9 @@ impl Runtime {
                 };
                 let _ = reply.send(result);
             }
-            Ok(BranchPreparation::Apply) => {
-                let root = self.store.session(session_id).await;
-                match root {
-                    Ok(session) => self
-                        .goal_drivers
-                        .disarm(session.root_id, crate::GoalDisarmReason::Branch),
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        return;
-                    }
-                }
+            Ok((BranchPreparation::Apply, root)) => {
+                self.goal_drivers
+                    .disarm(root, crate::GoalDisarmReason::Branch);
                 self.scheduler.pause(session_id);
                 self.branch_pending
                     .insert(session_id, BranchPending { action, reply });
@@ -3569,72 +3549,41 @@ impl Runtime {
                     }
                 };
                 self.publish_session(session_id).await?;
-                let snapshot = self.snapshot(Scope::Session { session_id }).await?;
+                let scope = Scope::Session { session_id };
+                let default_limit = crate::HistoryLimit::default();
+                let (facts, history) = self.session_snapshot(session_id, default_limit).await?;
                 let limits = self
                     .watchers
                     .values()
                     .flat_map(|watcher| watcher.scopes.values())
-                    .filter(|(scope, _, _)| *scope == snapshot.scope)
+                    .filter(|(registered, _, limit)| {
+                        *registered == scope && *limit != default_limit
+                    })
                     .map(|(_, _, limit)| *limit)
                     .collect::<std::collections::BTreeSet<_>>();
                 let mut snapshots = BTreeMap::new();
                 for limit in limits {
-                    let page = if limit == crate::HistoryLimit::default() {
-                        snapshot.clone()
-                    } else {
-                        self.snapshot_with_limit(snapshot.scope.clone(), limit)
-                            .await?
-                    };
-                    snapshots.insert(limit, page);
+                    let page = self
+                        .session_snapshot_history(session_id, history.range.branch_id, limit)
+                        .await?;
+                    snapshots.insert(limit, facts.clone().with_history(page));
                 }
-                // Existing subscriptions receive an authoritative path replacement at the same boundary.
+                let snapshot = facts.with_history(history);
+                // Build every replacement before resetting any subscription's path.
                 for watcher in self.watchers.values_mut() {
                     let registrations: Vec<_> = watcher
                         .scopes
                         .iter()
-                        .filter(|(_, (scope, _, _))| *scope == snapshot.scope)
+                        .filter(|(_, (registered, _, _))| *registered == scope)
                         .map(|(registration, (_, _, limit))| (*registration, *limit))
                         .collect();
                     for (registration, limit) in registrations {
-                        let replacement = &snapshots[&limit];
-                        let mut ranges = BTreeMap::new();
-                        if let Some(range) = &replacement.history {
-                            ranges.insert(
-                                range.range_id.clone(),
-                                ReadRange::Turns(range.turn_ids.iter().copied().collect()),
-                            );
-                        }
-                        if let Some(range_id) = &replacement.queue_range_id {
-                            ranges.insert(
-                                range_id.clone(),
-                                ReadRange::Turns(
-                                    replacement
-                                        .turns
-                                        .iter()
-                                        .filter(|turn| {
-                                            matches!(
-                                                turn.state,
-                                                ash_core::TurnState::Pending { .. }
-                                            )
-                                        })
-                                        .map(|turn| turn.id)
-                                        .collect(),
-                                ),
-                            );
-                        }
-                        watcher.ranges.insert(registration, ranges);
-                        watcher.active.extend(
-                            replacement
-                                .turns
-                                .iter()
-                                .filter(|turn| turn.is_running())
-                                .map(|turn| turn.id),
-                        );
-                        let _ = watcher.send(Observed::Snapshot {
-                            registration,
-                            snapshot: replacement.clone(),
-                            budget: None,
-                        });
+                        let replacement = if limit == default_limit {
+                            &snapshot
+                        } else {
+                            &snapshots[&limit]
+                        };
+                        let _ = watcher.install_snapshot(registration, replacement.clone());
                     }
                 }
                 Ok(BranchChange { snapshot, draft })
@@ -3890,47 +3839,111 @@ impl Runtime {
         if self.branch_pending.contains_key(&session_id) {
             return Err(AppError::Busy.into());
         }
-        let mut session = self.store.session(session_id).await?;
-        session.archived = value;
-        let root = session.root_id;
-        self.store.update_session(session, expected).await?;
+        let root = self
+            .store
+            .set_session_archived(session_id, value, expected)
+            .await?;
         if value {
             self.goal_drivers
                 .disarm(root, crate::GoalDisarmReason::Inactive);
         }
         self.publish_session(session_id).await
     }
+    async fn archive_sessions(
+        &mut self,
+        project_id: ProjectId,
+        targets: Vec<SessionArchiveTarget>,
+    ) -> Result<()> {
+        if targets
+            .iter()
+            .any(|target| self.branch_pending.contains_key(&target.session_id))
+        {
+            return Err(AppError::Busy.into());
+        }
+        let sessions = self.store.archive_sessions(project_id, targets).await?;
+        for session in &sessions {
+            self.goal_drivers
+                .disarm(session.session_id, crate::GoalDisarmReason::Inactive);
+        }
+        self.publish_archived_sessions(project_id, sessions);
+        Ok(())
+    }
+    fn publish_archived_sessions(&mut self, project_id: ProjectId, sessions: Vec<ArchivedSession>) {
+        let by_root: HashMap<_, _> = sessions
+            .iter()
+            .map(|session| (session.session_id, *session))
+            .collect();
+        let batch = Arc::new(Change::SessionsArchived { sessions });
+        self.watchers.retain(|_, watcher| {
+            if watcher.sender.is_closed() {
+                return false;
+            }
+            let project_registrations: Vec<_> = watcher
+                .scopes
+                .iter()
+                .filter_map(|(id, (scope, _, _))| {
+                    (*scope == Scope::Project { project_id }).then_some(*id)
+                })
+                .collect();
+            // A connection with both scopes must see the full project batch first.
+            if !project_registrations.is_empty()
+                && watcher
+                    .send(Observed::Change {
+                        registrations: project_registrations,
+                        change: batch.clone(),
+                        budget: None,
+                    })
+                    .is_err()
+            {
+                return false;
+            }
+            watcher.scopes.iter().all(|(id, (scope, root, _))| {
+                let Scope::Session { session_id } = scope else {
+                    return true;
+                };
+                let Some(session) = by_root.get(&root.unwrap_or(*session_id)) else {
+                    return true;
+                };
+                watcher
+                    .send(Observed::Change {
+                        registrations: vec![*id],
+                        change: Arc::new(Change::SessionsArchived {
+                            sessions: vec![*session],
+                        }),
+                        budget: None,
+                    })
+                    .is_ok()
+            })
+        });
+    }
     async fn save_extensions(&mut self, config: crate::ExtensionConfiguration) -> Result<()> {
         let path = self.resources.config.data_dir.join("extensions.json");
-        let (skills, mcp) =
+        let replacement =
             tokio::task::spawn_blocking(move || crate::settings::write_extensions(&path, config))
                 .await
                 .map_err(|error| AshError::Config(error.into()))??;
+        let (skills, mcp) = replacement.value;
         if skills {
             self.resources.refresh_skills();
         }
         if mcp {
             self.resources.refresh_mcp();
         }
-        Ok(())
+        replacement.durability.map_err(Into::into)
     }
     async fn save_models(&mut self, config: crate::ModelConfiguration) -> Result<()> {
+        let preferred = self.store.preference("model".into()).await?;
         let path = self.resources.config.data_dir.join("model.yaml");
-        let models =
-            tokio::task::spawn_blocking(move || crate::settings::write_models(&path, config))
-                .await
-                .map_err(|error| AshError::Config(error.into()))?
-                .map_err(|error| AshError::Config(error.into()))?;
-        let selected = models
-            .select(None, Some(&self.selected))
-            .map_err(|error| AshError::Config(error.into()))?;
-        // YAML is already replaced; keep the live pair unchanged if this write fails.
-        self.store
-            .set_preference("model".into(), selected.clone())
-            .await?;
+        let replacement = tokio::task::spawn_blocking(move || {
+            crate::settings::write_models(&path, config, preferred.as_deref())
+        })
+        .await
+        .map_err(|error| AshError::Config(error.into()))?
+        .map_err(|error| AshError::Config(error.into()))?;
+        let (models, selected) = replacement.value;
         self.models = Arc::new(models);
         self.selected = selected;
-        Ok(())
+        replacement.durability.map_err(Into::into)
     }
     async fn set_child_default(&mut self, model: Option<String>) -> Result<()> {
         if let Some(model) = model.as_deref() {
@@ -3959,7 +3972,9 @@ impl Runtime {
         for scope in barriers {
             let affected = self.store.sessions(None, Some(scope)).await?;
             let mut ids = affected.into_iter().map(|s| s.id).collect::<Vec<_>>();
-            ids.push(scope);
+            if !ids.contains(&scope) {
+                ids.push(scope);
+            }
             for id in &ids {
                 self.scheduler.pause(*id);
             }

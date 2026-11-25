@@ -28,15 +28,15 @@ async function withSocket(run) {
 }
 
 await withSocket(async (call) => {
-  for (const protocol_version of [14, 13, 0]) {
+  for (const protocol_version of [15, 14, 13, 0]) {
     const rejected = await call('initialize', { protocol_version });
     assert.equal(rejected.error?.code, -32602);
     assert.match(rejected.error.message, /unsupported protocol version/);
     const gated = await call('model/list', {});
     assert.equal(gated.error?.code, -32600, 'failed initialization must not grant RPC access');
   }
-  const accepted = await call('initialize', { protocol_version: 15 });
-  assert.equal(accepted.result?.protocol_version, 15);
+  const accepted = await call('initialize', { protocol_version: 16 });
+  assert.equal(accepted.result?.protocol_version, 16);
   assert.ok(accepted.result.instance_id);
 });
-console.log('Protocol v15 accepted; v14 and older rejected without granting access.');
+console.log('Protocol v16 accepted; v15 and older rejected without granting access.');

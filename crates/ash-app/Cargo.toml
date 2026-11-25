@@ -5,6 +5,8 @@ edition.workspace = true
 
 [features]
 typescript = ["dep:ts-rs"]
+# Enables the exact post-claim pause for the process-kill fixture only.
+crash-test-fixture = []
 
 [dependencies]
 ash-core.workspace = true

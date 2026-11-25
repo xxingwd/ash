@@ -6,10 +6,17 @@ import { subscriptions } from '../subscriptions';
 import { setNotice } from '../overlays';
 import { createPaneBinding, SessionPaneContext, type PaneId, type PaneRefs } from '../session-context';
 import { WorkspaceContext } from '../workspace-context';
-import { projects, header, markSessionRead } from '../store';
+import { projects, header, markSessionRead, type SessionRouteStatus } from '../store';
 import type { SessionView } from '../session-view';
+import { actions } from '../actions';
+import { RpcError } from '../rpc';
+import { SessionRouteFeedback } from './session-route-feedback';
 
-export function SessionPane(props: { paneId: PaneId; target: () => SessionView | null }) {
+export function SessionPane(props: {
+  paneId: PaneId;
+  target: () => SessionView | null;
+  route?: SessionRouteStatus | null;
+}) {
   let host!: HTMLDivElement;
   let frame = 0;
   const read = () => {
@@ -51,7 +58,9 @@ export function SessionPane(props: { paneId: PaneId; target: () => SessionView |
     const observation = subscriptions.retain({ kind: 'session', session_id: id });
     let disposed = false;
     void observation.ready.catch((error) => {
-      if (!disposed) setNotice(String(error));
+      if (disposed) return;
+      if (error instanceof RpcError && error.kind === 'NotFound') actions.sessionUnavailable(id);
+      else setNotice(String(error));
     });
     onCleanup(() => {
       disposed = true;
@@ -78,9 +87,18 @@ export function SessionPane(props: { paneId: PaneId; target: () => SessionView |
         >
           <ConversationHeader shell={props.paneId === 'primary'} />
           <Notice />
-          <Conversation />
-          <Show when={!binding.readOnly()}>
-            <Composer />
+          <Show
+            when={props.route}
+            fallback={
+              <>
+                <Conversation />
+                <Show when={!binding.readOnly()}>
+                  <Composer />
+                </Show>
+              </>
+            }
+          >
+            {(route) => <SessionRouteFeedback kind={route().kind} />}
           </Show>
         </div>
       </WorkspaceContext.Provider>

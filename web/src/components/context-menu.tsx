@@ -71,7 +71,12 @@ export function MenuTrigger(props: {
     </ContextMenu.Trigger>
   );
 }
-export function RowMenu(props: { project: Project; session?: string; children: JSX.Element }) {
+export function RowMenu(props: {
+  project: Project;
+  session?: string;
+  onArchiveBelow?: (id: string, returnFocus: HTMLElement | null) => void;
+  children: JSX.Element;
+}) {
   let trigger!: HTMLDivElement;
   const focus = { restore: true };
   const busy = () => {
@@ -187,6 +192,18 @@ export function RowMenu(props: { project: Project; session?: string; children: J
             >
               归档会话
             </ContextMenu.Item>
+            <Show when={props.onArchiveBelow}>
+              <ContextMenu.Item
+                as="button"
+                type="button"
+                disabled={busy()}
+                onSelect={() =>
+                  props.onArchiveBelow?.(props.session!, trigger.querySelector<HTMLElement>('button'))
+                }
+              >
+                归档此会话及以下会话
+              </ContextMenu.Item>
+            </Show>
             <ContextMenu.Item
               as="button"
               data-menu-action="delete"

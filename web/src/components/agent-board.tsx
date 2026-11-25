@@ -17,7 +17,8 @@ import {
   ui,
   unread,
   sessionCounts,
-  sessionFamily,
+  sessionDescendantCounts,
+  type DescendantCounts,
   visibleSessionIds,
 } from '../store';
 import { rpc } from '../rpc';
@@ -109,6 +110,7 @@ function AgentBoard() {
 }
 
 function BoardGroups(props: { ids: string[]; now: () => number }) {
+  const descendants = createMemo(sessionDescendantCounts);
   const range = createSessionLimit();
   const recent = () => {
     header.version();
@@ -141,7 +143,9 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
           {...counts(props.ids)}
         >
           <div ref={preserveListMoves} class="agent-cards" data-board-recent>
-            <For each={recent()}>{(id) => <AgentCard id={id} now={props.now} />}</For>
+            <For each={recent()}>
+              {(id) => <AgentCard id={id} now={props.now} descendants={descendants().get(id)} />}
+            </For>
           </div>
           <Show when={recent().length < props.ids.length}>
             <Button class="more-sessions" onClick={range.more}>
@@ -188,7 +192,9 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
               {...counts(ids())}
             >
               <div ref={preserveListMoves} class="agent-cards" data-board-project={id}>
-                <For each={visible()}>{(key) => <AgentCard id={key} now={props.now} />}</For>
+                <For each={visible()}>
+                  {(key) => <AgentCard id={key} now={props.now} descendants={descendants().get(key)} />}
+                </For>
               </div>
               <Show when={visible().length < ids().length}>
                 <Button class="more-sessions" onClick={range.more}>
@@ -249,7 +255,7 @@ function BoardFilters() {
   );
 }
 
-function AgentCard(props: { id: string; now: () => number }) {
+function AgentCard(props: { id: string; now: () => number; descendants?: DescendantCounts }) {
   const session = createMemo(() => {
     projects.version();
     return facts.sessions.get(props.id);
@@ -266,11 +272,6 @@ function AgentCard(props: { id: string; now: () => number }) {
     projects.version();
     return unread.has(props.id);
   };
-  const descendants = createMemo(() => {
-    projects.version();
-    const family = sessionFamily(props.id);
-    return { total: family.length, ...sessionCounts(family) };
-  });
   const status = () => boardCardStatus(session()!);
   const open = () => {
     void actions.previewSession(props.id);
@@ -348,11 +349,13 @@ function AgentCard(props: { id: string; now: () => number }) {
                     </span>
                   )}
                 </Show>
-                <Show when={descendants().total}>
-                  <span class="agent-card-children" title="全部未归档后代 Agent，包含嵌套子级">
-                    子 Agent {descendants().total}
-                    <Show when={descendants().running}> · 运行 {descendants().running}</Show>
-                  </span>
+                <Show when={props.descendants}>
+                  {(counts) => (
+                    <span class="agent-card-children" title="全部未归档后代 Agent，包含嵌套子级">
+                      子 Agent {counts().total}
+                      <Show when={counts().running}> · 运行 {counts().running}</Show>
+                    </span>
+                  )}
                 </Show>
                 <Show when={view().queued}>
                   <span>排队 {view().queued}</span>

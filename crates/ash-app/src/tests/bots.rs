@@ -1063,11 +1063,18 @@ async fn stop_between_child_completion_and_report_does_not_resume_the_bot() {
                 turn.id == item.turn_id && matches!(turn.state, TurnState::Pending { .. })
             })
     }));
-    assert!(!snapshot
-        .communications
-        .entries
-        .iter()
-        .any(|entry| entry.id == queued_channel.input_item_id));
+    assert!(snapshot.items.iter().any(|item| {
+        matches!(
+            &item.body,
+            ItemPreview::Message {
+                source: crate::MessageSourcePreview::AgentFinished { .. },
+                ..
+            }
+        ) && snapshot
+            .turns
+            .iter()
+            .any(|turn| turn.id == item.turn_id && matches!(turn.state, TurnState::Pending { .. }))
+    }));
     assert!(app.deliveries(Some(bot)).await.unwrap().is_empty());
     assert!(model.report_inputs.lock().unwrap().is_empty());
     let calls = model.bot_calls.load(Ordering::SeqCst);

@@ -1,4 +1,5 @@
 import { createSignal } from 'solid-js';
+import type { ArchiveBatch } from './actions';
 
 export type DrawerName = 'projects' | 'agents';
 export const [drawer, setDrawer] = createSignal<DrawerName | null>(null);
@@ -9,6 +10,12 @@ type SessionDialogTarget = {
 };
 export const [renameSessionTarget, setRenameSessionTarget] = createSignal<SessionDialogTarget | null>(null);
 export const [deleteSessionTarget, setDeleteSessionTarget] = createSignal<SessionDialogTarget | null>(null);
+export const [archiveBatchTarget, setArchiveBatchTarget] = createSignal<{
+  batch: ArchiveBatch;
+  title: string;
+  returnFocus: HTMLElement | null;
+  projectFocus: HTMLElement | undefined;
+} | null>(null);
 export const [projectDialogOpen, setProjectDialogOpen] = createSignal(false);
 export type SettingsTab =
   | 'appearance'
@@ -38,7 +45,8 @@ export function modalOpen() {
     commandPaletteOpen() ||
     imagePreviewOpen() ||
     !!renameSessionTarget() ||
-    !!deleteSessionTarget()
+    !!deleteSessionTarget() ||
+    !!archiveBatchTarget()
   );
 }
 export const [notice, setNotice] = createSignal('');

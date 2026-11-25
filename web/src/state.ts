@@ -1,7 +1,6 @@
 import type {
   Branch,
   Change,
-  CommunicationPreview,
   ItemDetail,
   ItemDetailOperation,
   ItemOverview,
@@ -50,14 +49,19 @@ function sameStreamingPlacement(previous: ItemOverview, next: ItemOverview): boo
   );
 }
 
+function visibleParent(session?: Session): string | null {
+  return session && !session.archived ? session.parent_id : null;
+}
+
 /** Canonical public facts and their observation leases. UI reading state stays in each pane. */
 export class Projection {
-  readonly sessions = new Map<string, Session>();
+  private readonly sessionRows = new Map<string, Session>();
+  readonly sessions: ReadonlyMap<string, Session> = this.sessionRows;
+  private childrenByParent: ReadonlyMap<string, readonly string[]> | undefined;
   readonly branches = new Map<string, Branch>();
   readonly turns = new Map<string, TurnView>();
   readonly items = new Map<string, ItemOverview>();
   readonly details = new Map<string, ItemDetail>();
-  readonly communications = new Map<string, CommunicationPreview>();
   readonly ranges = new Map<
     string,
     { sessionId: string; range: TurnHistoryRange; ids: Set<string>; live?: boolean; offline?: true }
@@ -73,7 +77,6 @@ export class Projection {
   >();
   readonly queueRanges = new Map<string, QueueRange>();
   readonly detailRanges = new Map<string, { sessionId: string; itemId: string }>();
-  readonly communicationBefore = new Map<string, string | null>();
   private readonly deletedSessions = new Set<string>();
   private readonly itemIds = new Map<string, Set<string>>();
   private readonly fixedDetails = new Map<string, number>();
@@ -113,29 +116,46 @@ export class Projection {
   sessionPresence(id: string): 'present' | 'deleted' | 'unknown' {
     return this.sessions.has(id) ? 'present' : this.deletedSessions.has(id) ? 'deleted' : 'unknown';
   }
+  sessionChildrenIndex(): ReadonlyMap<string, readonly string[]> {
+    if (this.childrenByParent) return this.childrenByParent;
+    const index = new Map<string, string[]>();
+    for (const session of this.sessions.values()) {
+      const parent = visibleParent(session);
+      if (!parent) continue;
+      const siblings = index.get(parent);
+      if (siblings) siblings.push(session.id);
+      else index.set(parent, [session.id]);
+    }
+    return (this.childrenByParent = index);
+  }
+  private putSession(session: Session) {
+    if (visibleParent(this.sessions.get(session.id)) !== visibleParent(session))
+      this.childrenByParent = undefined;
+    this.deletedSessions.delete(session.id);
+    this.sessionRows.set(session.id, session);
+  }
   resetInstance() {
-    this.sessions.clear();
+    this.childrenByParent = undefined;
+    this.sessionRows.clear();
     this.branches.clear();
     this.turns.clear();
     this.items.clear();
     this.itemIds.clear();
     this.details.clear();
     this.fixedDetails.clear();
-    this.communications.clear();
     this.ranges.clear();
     this.timelineRanges.clear();
     this.timelineVersions.clear();
     this.itemRanges.clear();
     this.queueRanges.clear();
     this.detailRanges.clear();
-    this.communicationBefore.clear();
     this.deletedSessions.clear();
     this.sizes = new WeakMap();
   }
   deleteSession(id: string) {
     this.deletedSessions.add(id);
-    this.sessions.delete(id);
-    this.communicationBefore.delete(id);
+    if (visibleParent(this.sessions.get(id))) this.childrenByParent = undefined;
+    this.sessionRows.delete(id);
     const turnIds = new Set(
       [...this.turns.values()].filter((turn) => turn.session_id === id).map((turn) => turn.id),
     );
@@ -153,8 +173,6 @@ export class Projection {
     for (const [key, entry] of this.itemRanges) if (entry.sessionId === id) this.itemRanges.delete(key);
     for (const [key, entry] of this.queueRanges) if (entry.sessionId === id) this.queueRanges.delete(key);
     for (const [key, entry] of this.detailRanges) if (entry.sessionId === id) this.detailRanges.delete(key);
-    for (const [key, entry] of this.communications)
-      if (entry.session_id === id) this.communications.delete(key);
     for (const [key, branch] of this.branches) if (branch.session_id === id) this.branches.delete(key);
   }
   private putTurn(turn: TurnView) {
@@ -245,10 +263,7 @@ export class Projection {
         if (session.project_id === scope.project_id && !present.has(session.id))
           this.deleteSession(session.id);
     }
-    for (const session of snapshot.sessions) {
-      this.deletedSessions.delete(session.id);
-      this.sessions.set(session.id, session);
-    }
+    for (const session of snapshot.sessions) this.putSession(session);
     if (scope.kind === 'session') this.dropForeignOfflineHistory(scope.session_id);
     for (const branch of snapshot.branches) this.branches.set(branch.id, branch);
     for (const turn of snapshot.turns) this.putTurn(turn);
@@ -274,8 +289,6 @@ export class Projection {
         next: snapshot.queue_next,
         ids: snapshot.turns.filter((turn) => turn.state.kind === 'pending').map((turn) => turn.id),
       });
-    for (const entry of snapshot.communications.entries) this.communications.set(entry.id, entry);
-    this.communicationBefore.set(sessionId, snapshot.communications.before);
   }
   // Subscriptions validates the page kind and branch synchronously before installation.
   page(sessionId: string, page: ReadPage, branchId?: string) {
@@ -340,10 +353,6 @@ export class Projection {
           ids: page.page.turns.map((turn) => turn.id),
         });
         break;
-      case 'communications':
-        for (const entry of page.page.entries) this.communications.set(entry.id, entry);
-        this.communicationBefore.set(sessionId, page.page.before);
-        break;
       case 'error':
         break;
     }
@@ -352,9 +361,15 @@ export class Projection {
   apply(change: Change): 'item-content' | void {
     switch (change.kind) {
       case 'session':
-        this.deletedSessions.delete(change.view.id);
-        this.sessions.set(change.view.id, change.view);
+        this.putSession(change.view);
         this.dropForeignOfflineHistory(change.view.id);
+        break;
+      case 'sessions_archived':
+        for (const { session_id, revision } of change.sessions) {
+          const session = this.sessions.get(session_id);
+          if (session && BigInt(revision) > BigInt(session.revision))
+            this.putSession({ ...session, archived: true, revision });
+        }
         break;
       case 'session_deleted':
         this.deleteSession(change.session_id);
@@ -397,9 +412,6 @@ export class Projection {
         this.ranges.get(change.range_id)?.ids.add(change.item.id);
         this.itemRanges.get(change.range_id)?.ids.add(change.item.id);
         this.noteLiveItem(change.item);
-        break;
-      case 'communication':
-        this.communications.set(change.preview.id, change.preview);
         break;
       case 'turn_update': {
         const update = change.update;

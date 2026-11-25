@@ -1,5 +1,6 @@
 use crate::{storage::Store, App, AppConfig, Change, Models, Observed, Scope, Session};
 mod activity_invariants;
+mod archive_batch;
 mod bot_workspaces;
 mod bots;
 mod branch_composition;
@@ -245,7 +246,10 @@ async fn history_pages_and_read_errors_are_delivered_only_on_the_requested_obser
             observer.id(),
             1,
             "released".into(),
-            crate::ReadRequest::Communications { before: None }
+            crate::ReadRequest::Queue {
+                branch_id: branch,
+                after: None
+            }
         )
         .await,
         Err(AshError::App(AppError::NotFound))
@@ -2360,56 +2364,64 @@ async fn parallel_children_deliver_results_through_receipts_and_wait_returns_met
         .await
         .unwrap()
         .unwrap();
-    let snapshot = app.read_session(id).await.unwrap();
-    let communication = &snapshot.communications.entries;
-    assert_eq!(communication.len(), 4);
-    let mut consumed = false;
-    for entry in communication {
-        let item = app.item(entry.id).await.unwrap();
-        assert!(matches!(
-            &item.body,
-            ItemBody::Message {
-                source: ash_core::MessageSource::Agent { .. }
-                    | ash_core::MessageSource::AgentFinished { .. },
-                ..
-            }
-        ));
-        let turn = app.turn(item.turn_id).await.unwrap();
-        if let ash_core::TurnState::Finished {
-            consumed_through: Some(through),
-            ..
-        } = turn.state
-        {
-            let last = app.item(through).await.unwrap();
-            consumed |= last.turn_id == item.turn_id && item.position <= last.position;
-        }
-    }
-    assert!(
-        consumed,
-        "at least one child communication must be consumed"
-    );
-    assert_eq!(app.session(id).await.unwrap().queued, 0);
-    assert!((4..=7).contains(&fake.calls.load(Ordering::SeqCst)));
     let sessions = app.sessions(None, Some(id)).await.unwrap();
     assert_eq!(sessions.len(), 3);
-    assert!(sessions.iter().all(|s| s.active_turn_id.is_none()));
+    assert!(sessions
+        .iter()
+        .all(|s| s.active_turn_id.is_none() && s.queued == 0));
+    let mut deliveries = 0;
+    let mut reports = 0;
+    let mut consumed = false;
+    for view in &sessions {
+        let session = view.session.id;
+        for (turn, items) in app.export_history(session).await.unwrap() {
+            let consumed_position = match turn.state {
+                ash_core::TurnState::Finished {
+                    consumed_through: Some(through),
+                    ..
+                } => items
+                    .iter()
+                    .find(|item| item.id == through)
+                    .map(|item| item.position),
+                _ => None,
+            };
+            for item in items {
+                match item.body {
+                    ItemBody::Message {
+                        source: ash_core::MessageSource::Agent { .. },
+                        ..
+                    } => {
+                        assert_ne!(session, id);
+                        deliveries += 1;
+                    }
+                    ItemBody::Message {
+                        source: ash_core::MessageSource::AgentFinished { .. },
+                        ..
+                    } => {
+                        assert_eq!(session, id);
+                        reports += 1;
+                    }
+                    _ => continue,
+                }
+                consumed |= consumed_position.is_some_and(|position| item.position <= position);
+            }
+        }
+    }
+    assert_eq!((deliveries, reports), (2, 2));
+    assert!(
+        consumed,
+        "at least one collaboration input must be consumed"
+    );
+    assert!((4..=7).contains(&fake.calls.load(Ordering::SeqCst)));
     app.release_observer(observer.id()).await.unwrap();
-    let mut delivered = std::collections::HashSet::new();
     let mut members = std::collections::HashSet::new();
     while let Some(event) = observer.recv().await {
         if let Observed::Change { change, .. } = event {
-            match change.as_ref() {
-                Change::Communication { preview } => {
-                    delivered.insert(preview.id);
-                }
-                Change::Session { view } => {
-                    members.insert(view.session.id);
-                }
-                _ => {}
+            if let Change::Session { view } = change.as_ref() {
+                members.insert(view.session.id);
             }
         }
     }
-    assert_eq!(delivered.len(), 4);
     assert_eq!(members.len(), 3);
     let copy = SessionId::new();
     app.copy_session(id, copy).await.unwrap();

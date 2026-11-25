@@ -2,10 +2,10 @@
 
 本文件记录 Turn／Item 的类型、状态、转换规则和历史验收边界，不是第二份任务清单。
 默认 Store／Runtime／读取接口现使用 **schema 35、Session／Branch → Turn → Item**，WebSocket
-协议为 RPC15；模型序列另用 `ModelItem`。旧 Message／Branch／Delivery 等离线事实类型位于
+协议为 RPC16；模型序列另用 `ModelItem`。旧 Message／Branch／Delivery 等离线事实类型位于
 `ash-migrate` 的私有历史模块，schema27 由冻结解码器读取，不是在线双 Store 或双写模式。
 
-schema 27→28→35 的启动迁移与手工预检／备份命令见 [迁移指南](../MIGRATING.md#当前schema-35rpc-15)。
+schema 27→28→35 的启动迁移与手工预检／备份命令见 [迁移指南](../MIGRATING.md#当前schema-35rpc-16)。
 §8／§9 保留候选预检和事务切片**当时**的原始阶段记录，其中“当前／尚未切换／不提供
 apply”等说法不是现在的产品状态；上线接口与最终 workspace 验收不能由历史收据推断。
 
@@ -213,7 +213,7 @@ Goal 和恢复。当前实现和验收范围应以代码及实际测试为准，
 ## 8. 历史阶段：离线转换预检
 
 > 本节保留当时只读候选实现的证据和限制，不描述当前 CLI 能力。现在可显式指定新备份
-> 路径执行 schema 27→28→35 apply；具体命令及停机前提见[迁移指南](../MIGRATING.md#当前schema-35rpc-15)。
+> 路径执行 schema 27→28→35 apply；具体命令及停机前提见[迁移指南](../MIGRATING.md#当前schema-35rpc-16)。
 > apply 本身不运行恢复或重新授权；正常 App 启动时才处理 Running／Sending 的恢复。
 
 可信 Rust 调用者可用 `ash_app::migration::inspect(&existing_data_directory)`，独立命令为：

@@ -7,7 +7,7 @@ use crate::{
     MessageSourcePreview, StatsAccumulator, StatsCoverage, TimelineRange,
 };
 use ash_core::{AppError, InputMode, ProjectId, SessionId, ToolResource, TurnId};
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 #[cfg(test)]
@@ -17,12 +17,7 @@ pub(super) struct Live<'a> {
     pub facts: &'a [Fact],
 }
 
-pub(super) struct SelectionLive<'a> {
-    pub identities: &'a [ItemCursor],
-    pub facts: &'a [Fact],
-}
-
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Fact {
     pub(crate) cursor: ItemCursor,
     pub(crate) direct: bool,
@@ -138,21 +133,7 @@ pub(crate) fn from_part(
             ..
         } => {
             let success = matches!(progress, ToolProgress::Finished { result: Ok(_), .. });
-            let resource = if success && matches!(name.as_str(), "edit" | "write") {
-                preview
-                    .resource
-                    .as_ref()
-                    .filter(|resource| match resource {
-                        ToolResource::File { path, .. } | ToolResource::Edit { path } => {
-                            path.len() <= 4096
-                        }
-                        ToolResource::Url { url } => url.len() <= 4096,
-                        ToolResource::Session { .. } => true,
-                    })
-                    .cloned()
-            } else {
-                None
-            };
+            let resource = group_tool_resource(name, preview.resource.as_ref(), success);
             Classification::Tool {
                 active,
                 failed: matches!(progress, ToolProgress::Finished { result: Err(_), .. }),
@@ -213,12 +194,7 @@ pub(crate) fn from_live(item: &ItemOverview) -> Option<Fact> {
             active: matches!(phase, ItemPhase::Preparing | ItemPhase::Running),
             failed: *phase == ItemPhase::Failed,
             name: name.clone(),
-            resource: if *phase == ItemPhase::Finished && matches!(name.as_str(), "edit" | "write")
-            {
-                resource.clone()
-            } else {
-                None
-            },
+            resource: group_tool_resource(name, resource.as_ref(), *phase == ItemPhase::Finished),
             success: *phase == ItemPhase::Finished,
         },
         ItemPreview::Summary { phase, .. } => Classification::Summary {
@@ -230,17 +206,31 @@ pub(crate) fn from_live(item: &ItemOverview) -> Option<Fact> {
     classify(cursor, input)
 }
 
-// One stored topology predicate, shared by directory traversal and group validation/member reads.
-// 0 = hidden, 1 = grouped, 2 = direct. Preserve Rust's Unicode whitespace set in SQLite.
-macro_rules! whitespace {
-    () => { "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)" };
+fn group_tool_resource(
+    name: &str,
+    resource: Option<&ToolResource>,
+    success: bool,
+) -> Option<ToolResource> {
+    if !success || !matches!(name, "edit" | "write") {
+        return None;
+    }
+    resource
+        .filter(|resource| match resource {
+            ToolResource::File { path, .. } | ToolResource::Edit { path } => path.len() <= 4096,
+            ToolResource::Url { url } => url.len() <= 4096,
+            ToolResource::Session { .. } => true,
+        })
+        .cloned()
 }
+
+// One stored topology predicate, shared by directory traversal and group validation/member reads.
+// 0 = hidden, 1 = grouped, 2 = direct.
 pub(super) const SHAPE: &str = concat!(
     "CASE kind WHEN 'message' THEN CASE
        WHEN position=0 AND json_extract(body,'$.submission.original_mode') IS NOT NULL THEN 2
        WHEN EXISTS(SELECT 1 FROM json_each(body,'$.content') x
                    WHERE json_extract(x.value,'$.kind')='text'
-                     AND length(trim(json_extract(x.value,'$.text'),", whitespace!(), "))>0)
+                     AND ", turn_reads::nonblank_text!("json_extract(x.value,'$.text')"), ")
          THEN CASE WHEN json_extract(body,'$.source.kind')='assistant'
                 OR (json_extract(body,'$.source.kind')='user'
                     AND json_extract(body,'$.submission.original_mode') IN ('steer','followup'))
@@ -249,7 +239,7 @@ pub(super) const SHAPE: &str = concat!(
          THEN CASE WHEN json_extract(body,'$.source.kind')='user'
                     AND json_extract(body,'$.submission.original_mode') IN ('steer','followup') THEN 2 ELSE 1 END
        ELSE 0 END
-     WHEN 'reasoning' THEN coalesce(length(trim(json_extract(body,'$.text'),", whitespace!(), "))>0,0)
+     WHEN 'reasoning' THEN coalesce(", turn_reads::nonblank_text!("json_extract(body,'$.text')"), ",0)
      WHEN 'tool' THEN 1 WHEN 'context' THEN 1 WHEN 'summary' THEN 1 ELSE 0 END"
 );
 
@@ -284,15 +274,46 @@ impl<'a> StoredTurn<'a> {
             i64::try_from(upper.min(self.last)).map_err(db)?.into(),
         ])
     }
+    fn last_position(self) -> Result<Option<u64>> {
+        self.db
+            .prepare_cached(
+                "SELECT position FROM items WHERE session_id=?1 AND turn_id=?2 AND position BETWEEN ?3 AND ?4 ORDER BY position DESC LIMIT 1",
+            )
+            .map_err(db)?
+            .query_row(rusqlite::params_from_iter(self.bounds(0, self.last)?), |r| {
+                natural(r, "position")
+            })
+            .optional()
+            .map_err(db)
+    }
+    fn contains_visible_id(self, item: ash_core::ItemId) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM items
+            WHERE session_id=?1 AND turn_id=?2 AND id=?3 AND position<=?4 AND ({SHAPE})>0)"
+        );
+        self.db
+            .prepare_cached(&sql)
+            .map_err(db)?
+            .query_row(
+                params![
+                    self.session.to_string(),
+                    self.turn.to_string(),
+                    item.to_string(),
+                    self.last as i64
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db)
+    }
     fn shapes(
         self,
         lower: u64,
         upper: u64,
         reverse: bool,
         mut visit: impl FnMut(Shape) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if lower > upper.min(self.last) {
-            return Ok(());
+            return Ok(true);
         }
         let order = if reverse { "DESC" } else { "ASC" };
         let sql = format!(
@@ -309,28 +330,15 @@ impl<'a> StoredTurn<'a> {
                 cursor: self.cursor(row).map_err(db)?,
                 direct: row.get("direct").map_err(db)?,
             }) {
-                break;
+                return Ok(false);
             }
         }
-        Ok(())
-    }
-    fn first(self, lower: u64, upper: u64, reverse: bool) -> Result<Option<Shape>> {
-        let mut first = None;
-        self.shapes(lower, upper, reverse, |shape| {
-            first = Some(shape);
-            false
-        })?;
-        Ok(first)
-    }
-    fn find(self, cursor: ItemCursor) -> Result<Shape> {
-        if cursor.turn_id != self.turn || cursor.position > self.last {
-            return Err(AppError::NotFound.into());
-        }
-        self.first(cursor.position, cursor.position, false)?
-            .filter(|shape| shape.cursor == cursor)
-            .ok_or_else(|| AppError::NotFound.into())
+        Ok(true)
     }
     fn has_direct(self, lower: u64, upper: u64) -> Result<bool> {
+        if lower > upper.min(self.last) {
+            return Ok(false);
+        }
         let sql = format!(
             "SELECT EXISTS(SELECT 1 FROM items
             WHERE session_id=?1 AND turn_id=?2 AND position BETWEEN ?3 AND ?4 AND ({SHAPE})=2)"
@@ -344,32 +352,20 @@ impl<'a> StoredTurn<'a> {
             )
             .map_err(db)
     }
-    fn group_edge(self, shape: Shape, reverse: bool) -> Result<ItemCursor> {
-        let mut edge = shape.cursor;
-        if !shape.direct {
-            let (lower, upper) = if reverse {
-                (0, edge.position)
-            } else {
-                (edge.position, self.last)
-            };
-            self.shapes(lower, upper, reverse, |neighbor| {
-                if neighbor.direct {
-                    return false;
-                }
-                edge = neighbor.cursor;
-                true
-            })?;
-        }
-        Ok(edge)
-    }
     fn facts(self, lower: u64, upper: u64) -> Result<Vec<Fact>> {
+        if lower > upper.min(self.last) {
+            return Ok(Vec::new());
+        }
         // Only stored topology and bounded metadata leave SQLite, never tool input/result or images.
         let sql = format!("SELECT id,position,({SHAPE})=2 AS direct,kind,
-            substr(json_extract(body,'$.name'),1,512) AS name,
-            CASE WHEN length(CAST(coalesce(json_extract(body,'$.preview.resource.path'),json_extract(body,'$.preview.resource.url'),'') AS BLOB))<=4096 THEN json_extract(body,'$.preview.resource') END AS resource,
+            substr(json_extract(body,'$.name'),1,{preview_chars}) AS name,
+            CASE WHEN json_extract(body,'$.name') IN ('edit','write')
+                  AND json_type(body,'$.progress.result.Ok') IS NOT NULL
+                  AND length(CAST(coalesce(json_extract(body,'$.preview.resource.path'),json_extract(body,'$.preview.resource.url'),'') AS BLOB))<=4096
+                 THEN json_extract(body,'$.preview.resource') END AS resource,
             json_extract(body,'$.progress.kind') AS phase,
             json_type(body,'$.progress.result.Ok') IS NOT NULL AS success
-            FROM items WHERE session_id=?1 AND turn_id=?2 AND position BETWEEN ?3 AND ?4 AND ({SHAPE})>0 ORDER BY position");
+            FROM items WHERE session_id=?1 AND turn_id=?2 AND position BETWEEN ?3 AND ?4 AND ({SHAPE})>0 ORDER BY position", preview_chars = crate::PREVIEW_CHARS);
         let mut stmt = self.db.prepare_cached(&sql).map_err(db)?;
         let rows = stmt
             .query_map(
@@ -414,6 +410,144 @@ struct Shape {
     direct: bool,
 }
 
+impl From<&Fact> for Shape {
+    fn from(fact: &Fact) -> Self {
+        Self {
+            cursor: fact.cursor,
+            direct: fact.direct,
+        }
+    }
+}
+
+/// The branch-bounded stored stream plus the current execution's visible, temporary facts.
+struct TurnWindow<'a> {
+    stored: StoredTurn<'a>,
+    last: u64,
+    tail: Vec<&'a Fact>,
+}
+impl<'a> TurnWindow<'a> {
+    fn new(mut stored: StoredTurn<'a>, temporary: &'a [Fact]) -> Result<Self> {
+        let last = stored.last;
+        let visible = || temporary.iter().filter(|fact| fact.cursor.position <= last);
+        let mut tail = Vec::new();
+        if visible().next().is_some() {
+            // A seek, not a visibility scan: the live tail can be visited first even
+            // when the physical end of the stored turn contains only hidden items.
+            let stored_end = stored.last_position()?;
+            stored.last = stored_end.unwrap_or(0);
+            for fact in visible() {
+                // Confirmation can overlap the snapshot of temporary facts. The
+                // stored visible fact wins topology and stats, just as on a cold read.
+                if stored_end.is_some_and(|end| fact.cursor.position <= end)
+                    && stored.contains_visible_id(fact.cursor.item_id)?
+                {
+                    continue;
+                }
+                tail.push(fact);
+            }
+            tail.sort_by_key(|fact| fact.cursor.position);
+        }
+        Ok(Self { stored, last, tail })
+    }
+
+    fn tail(&self, lower: u64, upper: u64) -> &[&Fact] {
+        let start = self
+            .tail
+            .partition_point(|fact| fact.cursor.position < lower);
+        let tail = &self.tail[start..];
+        let len = tail.partition_point(|fact| fact.cursor.position <= upper);
+        &tail[..len]
+    }
+
+    fn shapes(
+        &self,
+        mut lower: u64,
+        mut upper: u64,
+        reverse: bool,
+        mut visit: impl FnMut(Shape) -> bool,
+    ) -> Result<()> {
+        let tail = self.tail(lower, upper);
+        // Bound each stored walk by the next live fact before seeking it. This
+        // avoids reading through a stored gap just to emit a nearer live row.
+        for index in 0..tail.len() {
+            let fact = tail[if reverse {
+                tail.len() - 1 - index
+            } else {
+                index
+            }];
+            let position = fact.cursor.position;
+            let complete = if reverse {
+                self.stored.shapes(position + 1, upper, true, &mut visit)?
+            } else {
+                position == 0 || self.stored.shapes(lower, position - 1, false, &mut visit)?
+            };
+            if !complete || !visit(fact.into()) {
+                return Ok(());
+            }
+            if reverse {
+                let Some(previous) = position.checked_sub(1) else {
+                    return Ok(());
+                };
+                upper = previous;
+            } else {
+                lower = position + 1;
+            }
+        }
+        self.stored.shapes(lower, upper, reverse, visit)?;
+        Ok(())
+    }
+
+    fn first(&self, lower: u64, upper: u64, reverse: bool) -> Result<Option<Shape>> {
+        let mut first = None;
+        self.shapes(lower, upper, reverse, |shape| {
+            first = Some(shape);
+            false
+        })?;
+        Ok(first)
+    }
+
+    fn find(&self, cursor: ItemCursor) -> Result<Shape> {
+        if cursor.turn_id != self.stored.turn || cursor.position > self.last {
+            return Err(AppError::NotFound.into());
+        }
+        self.first(cursor.position, cursor.position, false)?
+            .filter(|shape| shape.cursor == cursor)
+            .ok_or_else(|| AppError::NotFound.into())
+    }
+
+    fn group_edge(&self, shape: Shape, reverse: bool) -> Result<ItemCursor> {
+        let mut edge = shape.cursor;
+        if !shape.direct {
+            let (lower, upper) = if reverse {
+                (0, edge.position)
+            } else {
+                (edge.position, self.last)
+            };
+            self.shapes(lower, upper, reverse, |neighbor| {
+                if neighbor.direct {
+                    return false;
+                }
+                edge = neighbor.cursor;
+                true
+            })?;
+        }
+        Ok(edge)
+    }
+
+    fn has_direct(&self, lower: u64, upper: u64) -> Result<bool> {
+        Ok(self.tail(lower, upper).iter().any(|fact| fact.direct)
+            || self.stored.has_direct(lower, upper)?)
+    }
+
+    fn facts(&self, lower: u64, upper: u64) -> Result<Vec<Fact>> {
+        let mut facts = self.stored.facts(lower, upper)?;
+        // Group totals do not depend on the order of the facts.
+        facts.extend(self.tail(lower, upper).iter().copied().cloned());
+        Ok(facts)
+    }
+}
+
+#[cfg(test)]
 fn facts(
     c: &Connection,
     session: SessionId,
@@ -452,6 +586,7 @@ impl Span {
             direct: shape.direct,
         }
     }
+    #[cfg(test)]
     fn contains(&self, cursor: ItemCursor) -> bool {
         self.start.position <= cursor.position && cursor.position <= self.end.position
     }
@@ -526,18 +661,16 @@ pub(super) fn select_page(
     turn: TurnId,
     position: ItemPosition,
     last: Option<u64>,
-    live: SelectionLive<'_>,
+    live: &[Fact],
     workspace: (ProjectId, &Path),
 ) -> Result<SelectedTimeline> {
-    if !live.facts.is_empty() || !live.identities.is_empty() {
-        return select_page_exact(c, session, turn, position, last, live, workspace);
-    }
     let stored = StoredTurn::new(c, session, turn, last);
+    let window = TurnWindow::new(stored, live)?;
     let mut empty = (0, None, None);
     let (lower, upper, reverse) = match position {
-        ItemPosition::Latest => (0, stored.last, true),
+        ItemPosition::Latest => (0, window.last, true),
         ItemPosition::Before { cursor } => {
-            let edge = stored.group_edge(stored.find(cursor)?, true)?;
+            let edge = window.group_edge(window.find(cursor)?, true)?;
             empty = (edge.position, None, Some(edge));
             // No predecessor exists below position zero.
             (
@@ -547,18 +680,18 @@ pub(super) fn select_page(
             )
         }
         ItemPosition::Anchor { cursor } => {
-            let edge = stored.group_edge(stored.find(cursor)?, true)?;
-            (edge.position, stored.last, false)
+            let edge = window.group_edge(window.find(cursor)?, true)?;
+            (edge.position, window.last, false)
         }
         ItemPosition::After { cursor } => {
-            let edge = stored.group_edge(stored.find(cursor)?, false)?;
+            let edge = window.group_edge(window.find(cursor)?, false)?;
             empty = (edge.position + 1, Some(edge), None);
-            (edge.position + 1, stored.last, false)
+            (edge.position + 1, window.last, false)
         }
     };
     let mut spans = Vec::with_capacity(crate::ITEM_LIMIT);
     let mut more = false;
-    stored.shapes(lower, upper, reverse, |shape| {
+    window.shapes(lower, upper, reverse, |shape| {
         more = !push_span(&mut spans, shape, crate::ITEM_LIMIT);
         !more
     })?;
@@ -568,13 +701,13 @@ pub(super) fn select_page(
     let (before, after) = match (spans.first(), spans.last()) {
         (Some(_), Some(last)) if reverse => (
             more,
-            stored
-                .first(last.end.position + 1, stored.last, false)?
+            window
+                .first(last.end.position + 1, window.last, false)?
                 .is_some(),
         ),
         (Some(first), Some(_)) => (
             match first.start.position.checked_sub(1) {
-                Some(upper) => stored.first(0, upper, true)?.is_some(),
+                Some(upper) => window.first(0, upper, true)?.is_some(),
                 None => false,
             },
             more,
@@ -589,21 +722,22 @@ pub(super) fn select_page(
         live,
         workspace,
         coverage(last),
-        |span| stored.facts(span.start.position, span.end.position),
+        |span| window.facts(span.start.position, span.end.position),
     )
 }
 
+#[cfg(test)]
 fn select_page_exact(
     c: &Connection,
     session: SessionId,
     turn: TurnId,
     position: ItemPosition,
     last: Option<u64>,
-    live: SelectionLive<'_>,
+    live: &[Fact],
     workspace: (ProjectId, &Path),
 ) -> Result<SelectedTimeline> {
     let stored = StoredTurn::new(c, session, turn, last);
-    let facts = facts(c, session, turn, last, live.facts)?;
+    let facts = facts(c, session, turn, last, live)?;
     let mut spans = Vec::new();
     for fact in &facts {
         push_span(
@@ -703,7 +837,7 @@ fn render_page<F: AsRef<[Fact]>>(
     stored: StoredTurn<'_>,
     range: TimelineRange,
     spans: &[Span],
-    live: SelectionLive<'_>,
+    live: &[Fact],
     workspace: (ProjectId, &Path),
     coverage: StatsCoverage,
     mut facts: impl FnMut(&Span) -> Result<F>,
@@ -718,9 +852,8 @@ fn render_page<F: AsRef<[Fact]>>(
         let mut allocation = (budget / (spans.len() - index)).min(crate::MESSAGE_TEXT_BYTES);
         let allotted = allocation;
         let item = if live
-            .identities
             .iter()
-            .any(|item| item.item_id == span.start.item_id)
+            .any(|fact| fact.cursor.item_id == span.start.item_id)
         {
             turn_reads::SelectedItem::Temporary(span.start)
         } else {
@@ -750,14 +883,12 @@ pub(super) fn select_group_items(
     position: ItemPosition,
     group: ItemGroup,
     last: Option<u64>,
-    live: SelectionLive<'_>,
+    live: &[Fact],
 ) -> Result<turn_reads::SelectedPage> {
-    if !live.facts.is_empty() || !live.identities.is_empty() {
-        return select_group_items_exact(c, session, turn, position, group, last, live);
-    }
     let stored = StoredTurn::new(c, session, turn, last);
-    let start = stored.find(group.start)?;
-    let end = stored.find(group.end)?;
+    let window = TurnWindow::new(stored, live)?;
+    let start = window.find(group.start)?;
+    let end = window.find(group.end)?;
     if start.direct || end.direct {
         return Err(AppError::NotFound.into());
     }
@@ -765,16 +896,38 @@ pub(super) fn select_group_items(
     let upper = end.cursor.position;
     if upper < lower
         || (lower > 0
-            && stored
+            && window
                 .first(0, lower - 1, true)?
                 .is_some_and(|previous| !previous.direct))
-        || stored.has_direct(lower, upper)?
+        || window.has_direct(lower, upper)?
     {
         return Err(AppError::Conflict.into());
     }
-    select_validated_group(stored, position, group, last, live, None)
+    // Stored members are selected by SQL visibility; only live members in this
+    // (possibly older, shorter) group belong in the temporary candidate set.
+    let temporary = window
+        .tail(lower, upper)
+        .iter()
+        .map(|fact| fact.cursor)
+        .collect::<Vec<_>>();
+    let upper = group
+        .end
+        .position
+        .checked_add(1)
+        .ok_or(AppError::Conflict)?;
+    let page = turn_reads::select_items(
+        c,
+        session,
+        turn,
+        position.clone(),
+        last,
+        &temporary,
+        Some((lower, upper)),
+    )?;
+    Ok(clip_group_page(page, position, lower, upper))
 }
 
+#[cfg(test)]
 fn select_group_items_exact(
     c: &Connection,
     session: SessionId,
@@ -782,9 +935,9 @@ fn select_group_items_exact(
     position: ItemPosition,
     group: ItemGroup,
     last: Option<u64>,
-    live: SelectionLive<'_>,
+    live: &[Fact],
 ) -> Result<turn_reads::SelectedPage> {
-    let facts = facts(c, session, turn, last, live.facts)?;
+    let facts = facts(c, session, turn, last, live)?;
     let start = facts
         .iter()
         .position(|f| f.cursor == group.start && !f.direct)
@@ -799,47 +952,67 @@ fn select_group_items_exact(
     {
         return Err(AppError::Conflict.into());
     }
-    let allowed = facts[start..=end]
+    let members = &facts[start..=end];
+    let pivot = |cursor| {
+        members
+            .iter()
+            .position(|fact| fact.cursor == cursor)
+            .ok_or(AppError::NotFound)
+    };
+    let limit = crate::ITEM_LIMIT;
+    let (start, end) = match position {
+        ItemPosition::Latest => (members.len().saturating_sub(limit), members.len()),
+        ItemPosition::Before { cursor } => {
+            let end = pivot(cursor)?;
+            (end.saturating_sub(limit), end)
+        }
+        ItemPosition::Anchor { cursor } => {
+            let start = pivot(cursor)?;
+            (start, (start + limit).min(members.len()))
+        }
+        ItemPosition::After { cursor } => {
+            let start = pivot(cursor)? + 1;
+            (start, (start + limit).min(members.len()))
+        }
+    };
+    let selected = &members[start..end];
+    let keys = selected
         .iter()
-        .map(|fact| fact.cursor.item_id)
-        .collect::<Vec<_>>();
-    select_validated_group(
-        StoredTurn::new(c, session, turn, last),
-        position,
-        group,
-        last,
-        live,
-        Some(&allowed),
-    )
-}
-
-fn select_validated_group(
-    stored: StoredTurn<'_>,
-    position: ItemPosition,
-    group: ItemGroup,
-    last: Option<u64>,
-    live: SelectionLive<'_>,
-    allowed: Option<&[ash_core::ItemId]>,
-) -> Result<turn_reads::SelectedPage> {
-    let lower = group.start.position;
+        .map(|fact| {
+            // A confirmed identity wins even if the stored body is no longer in the timeline.
+            let stored: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
+                    [fact.cursor.item_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            Ok((fact.cursor, stored))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let before = selected
+        .first()
+        .filter(|_| start > 0)
+        .map(|fact| fact.cursor);
+    let after = selected
+        .last()
+        .filter(|_| end < members.len())
+        .map(|fact| fact.cursor);
+    let page = turn_reads::project_item_page(c, session, turn, keys, before, after)?;
     let upper = group
         .end
         .position
         .checked_add(1)
         .ok_or(AppError::Conflict)?;
-    let mut page = turn_reads::select_items(
-        stored.db,
-        stored.session,
-        stored.turn,
-        position.clone(),
-        last,
-        live.identities,
-        Some(turn_reads::GroupSelection {
-            lower,
-            upper,
-            allowed,
-        }),
-    )?;
+    Ok(clip_group_page(page, position, group.start.position, upper))
+}
+
+fn clip_group_page(
+    mut page: turn_reads::SelectedPage,
+    position: ItemPosition,
+    lower: u64,
+    upper: u64,
+) -> turn_reads::SelectedPage {
     if page.items.is_empty() {
         let boundary = match &position {
             ItemPosition::Before { cursor } => cursor.position,
@@ -855,7 +1028,7 @@ fn select_validated_group(
             ItemPosition::After { cursor } => page.range.before = Some(cursor),
             _ => {}
         }
-        return Ok(page);
+        return page;
     }
     page.range.start = match &position {
         ItemPosition::After { cursor } => cursor.position.saturating_add(1).max(lower),
@@ -868,7 +1041,7 @@ fn select_validated_group(
         _ if page.range.after.is_none() => upper,
         _ => page.range.end,
     };
-    Ok(page)
+    page
 }
 
 #[cfg(test)]
@@ -881,27 +1054,7 @@ pub(super) fn page(
     live: Live<'_>,
     workspace: (ProjectId, &Path),
 ) -> Result<crate::TimelinePage> {
-    let identities = live
-        .items
-        .iter()
-        .map(|item| ItemCursor {
-            turn_id: item.turn_id,
-            item_id: item.id,
-            position: item.position,
-        })
-        .collect::<Vec<_>>();
-    let selected = select_page(
-        c,
-        session,
-        turn,
-        position,
-        last,
-        SelectionLive {
-            identities: &identities,
-            facts: live.facts,
-        },
-        workspace,
-    )?;
+    let selected = select_page(c, session, turn, position, last, live.facts, workspace)?;
     let rows = selected
         .rows
         .into_iter()
@@ -950,27 +1103,7 @@ pub(super) fn group_items(
     last: Option<u64>,
     live: Live<'_>,
 ) -> Result<crate::ItemPage> {
-    let identities = live
-        .items
-        .iter()
-        .map(|item| ItemCursor {
-            turn_id: item.turn_id,
-            item_id: item.id,
-            position: item.position,
-        })
-        .collect::<Vec<_>>();
-    let selected = select_group_items(
-        c,
-        session,
-        turn,
-        position,
-        group,
-        last,
-        SelectionLive {
-            identities: &identities,
-            facts: live.facts,
-        },
-    )?;
+    let selected = select_group_items(c, session, turn, position, group, last, live.facts)?;
     let items = selected
         .items
         .into_iter()

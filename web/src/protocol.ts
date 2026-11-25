@@ -339,7 +339,6 @@ export type QueueParams = {
   branch_id: string;
   after?: string | null;
 };
-export type CommunicationsParams = { subscription_id: string; request_id: string; before?: string | null };
 export type TimelineParams = {
   subscription_id: string;
   request_id: string;
@@ -367,15 +366,6 @@ export type ToolResource =
   | { kind: 'edit'; path: string }
   | { kind: 'url'; url: string }
   | { kind: 'session'; session_id: string };
-export type CommunicationPreview = {
-  id: string;
-  session_id: string;
-  source: MessageSourcePreview;
-  mode: InputMode;
-  created_at: string;
-  text: string;
-};
-export type CommunicationPage = { entries: Array<CommunicationPreview>; before: string | null };
 export type ReadPage =
   | { kind: 'debug_turns'; page: DebugTurnPage }
   | { kind: 'debug_items'; page: ItemPage }
@@ -385,7 +375,6 @@ export type ReadPage =
   | { kind: 'items'; page: ItemPage }
   | { kind: 'item_detail'; range_id: string; detail: ItemDetail }
   | { kind: 'queue'; range_id: string; page: QueuePage }
-  | { kind: 'communications'; page: CommunicationPage }
   | { kind: 'error'; error: ReadError };
 export type ReadError = { kind: string; message: string; item_id: string | null };
 export type InstructionFile = { path: string; body: string };
@@ -417,17 +406,17 @@ export type Snapshot = {
   history: TurnHistoryRange | null;
   queue_next: string | null;
   queue_range_id: string | null;
-  communications: CommunicationPage;
 };
 export type BranchChange = { snapshot: Snapshot; draft: Input | null };
+export type ArchivedSession = { session_id: string; revision: string };
 export type Change =
   | { kind: 'project'; project: Project }
   | { kind: 'session'; view: Session }
+  | { kind: 'sessions_archived'; sessions: Array<ArchivedSession> }
   | { kind: 'session_deleted'; session_id: string }
   | { kind: 'branch'; branch: Branch }
   | { kind: 'turn_baseline'; range_id: string; turn: TurnView }
   | { kind: 'item_baseline'; range_id: string; item: ItemOverview }
-  | { kind: 'communication'; preview: CommunicationPreview }
   | { kind: 'queue_changed'; session_id: string }
   | { kind: 'turn_update'; update: TurnUpdate }
   | { kind: 'timeline_changed'; session_id: string; turn_id: string }

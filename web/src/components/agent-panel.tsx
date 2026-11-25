@@ -1,5 +1,4 @@
 import styles from './agent-panel.module.css';
-import { InputDetail, sourceId } from './input-detail';
 import { useWorkspace } from '../workspace-context';
 import { ResourceHeader } from './resource-header';
 import { createEffect, createMemo, createSignal, on, onCleanup, For, Show } from 'solid-js';
@@ -14,36 +13,36 @@ import {
   facts,
   agents,
   header,
-  messages,
   openedProject,
   projectRegistry,
+  projects,
+  sessionChildren,
   ui,
   phaseLabel,
   isExternalBotSession,
 } from '../store';
 import { actions } from '../actions';
 import { creationOrder } from '../session-order';
-import { formatLocalTime } from '../time';
 import { rpc } from '../rpc';
 import { openPanel } from '../inspector';
 
 import { shortNumber } from '../format';
 import { setNotice } from '../overlays';
-import { subscriptions } from '../subscriptions';
 import { BotInformation } from './bots';
 
-function AgentTree(props: {
-  id: string;
-  viewed: string | null;
-  family: () => ReadonlyMap<string, readonly string[]>;
-  open: (id: string) => void;
-}) {
+function AgentTree(props: { id: string; viewed: string | null; root: string; open: (id: string) => void }) {
   const workspace = useWorkspace();
   const view = createMemo(() => {
     agents.version();
     return facts.sessions.get(props.id);
   });
-  const children = () => props.family().get(props.id) ?? [];
+  const children = createMemo(() =>
+    sessionChildren(props.id)
+      .map((id) => facts.sessions.get(id)!)
+      .filter((session) => session.root_id === props.root)
+      .sort(creationOrder)
+      .map((session) => session.id),
+  );
   const label = () => view()?.name || 'Agent';
   const [expanded, setExpanded] = createSignal(true);
   const containsSelection = createMemo(() => {
@@ -111,121 +110,11 @@ function AgentTree(props: {
           hidden={!expanded()}
         >
           <For each={children()}>
-            {(id) => <AgentTree id={id} viewed={props.viewed} family={props.family} open={props.open} />}
+            {(id) => <AgentTree id={id} viewed={props.viewed} root={props.root} open={props.open} />}
           </For>
         </Collapsible.Content>
       </Collapsible>
     </Show>
-  );
-}
-
-function SentMessages(props: { ids: readonly string[]; observed: string; open: (id: string) => void }) {
-  let list: HTMLDivElement | undefined;
-  createEffect(() => {
-    void props.ids;
-    if (!list) return;
-    const height = [...list.querySelectorAll('.agent-message')]
-      .slice(0, 3)
-      .reduce((sum, item) => sum + (item instanceof HTMLElement ? item.offsetHeight : 0), 0);
-    if (height) list.style.maxHeight = `${height}px`;
-  });
-  return (
-    <ScrollArea class="agent-sent-messages" ref={list}>
-      <For each={props.ids}>
-        {(id) => <CollaborationMessage id={id} observed={props.observed} open={props.open} />}
-      </For>
-    </ScrollArea>
-  );
-}
-
-function AgentSent(props: {
-  id: string;
-  ids: readonly string[];
-  observed: string;
-  open: (id: string) => void;
-}) {
-  const view = createMemo(() => {
-    agents.version();
-    return facts.sessions.get(props.id);
-  });
-  const label = () => view()?.name || 'Agent';
-  const [expanded, setExpanded] = createSignal(true);
-  return (
-    <Show when={view() && props.ids.length}>
-      <Collapsible
-        class="agent-sent"
-        data-sent={props.id}
-        open={expanded()}
-        onOpenChange={setExpanded}
-        forceMount
-      >
-        <Collapsible.Trigger
-          class={`agent-sent-row ${styles.toggle}`}
-          aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的消息`}
-        >
-          <Icon name="chevron" />
-          <span>{label()}</span>
-        </Collapsible.Trigger>
-        <Collapsible.Content class={styles.content} hidden={!expanded()}>
-          <SentMessages ids={props.ids} observed={props.observed} open={props.open} />
-        </Collapsible.Content>
-      </Collapsible>
-    </Show>
-  );
-}
-
-function CollaborationMessage(props: { id: string; observed: string; open: (id: string) => void }) {
-  const [expanded, setExpanded] = createSignal(false);
-  const initial = facts.communications.get(props.id)!;
-  const entry = createMemo(() => {
-    messages.version();
-    return facts.communications.get(props.id) ?? initial;
-  });
-  const sender = () => sourceId(entry().source) ?? undefined;
-  const name = (id: string | undefined) => {
-    agents.version();
-    return id ? facts.sessions.get(id)?.name || 'Agent' : 'Agent';
-  };
-  const preview = () => entry().text.replace(/\s+/g, ' ').trim();
-  return (
-    <Collapsible
-      class="agent-message"
-      data-communication={entry().id}
-      open={expanded()}
-      onOpenChange={setExpanded}
-    >
-      <div class="agent-route">
-        <Button
-          class="agent-route-end"
-          title={name(sender())}
-          onClick={() => {
-            const from = sender();
-            if (from) props.open(from);
-          }}
-        >
-          {name(sender())}
-        </Button>
-        <Icon name="right" />
-        <Button
-          class="agent-route-end"
-          title={name(entry().session_id)}
-          onClick={() => props.open(entry().session_id)}
-        >
-          {name(entry().session_id)}
-        </Button>
-        <span class="agent-route-status" title={formatLocalTime(new Date(entry().created_at))}>
-          {formatLocalTime(new Date(entry().created_at))}
-        </span>
-      </div>
-      <Collapsible.Trigger class="agent-preview" aria-label="查看完整消息" title={preview()}>
-        {preview() || '查看消息'}
-      </Collapsible.Trigger>
-      <Collapsible.Content>
-        <Show when={expanded()}>
-          <InputDetail observed={props.observed} sessionId={entry().session_id} itemId={entry().id} />
-        </Show>
-      </Collapsible.Content>
-    </Collapsible>
   );
 }
 
@@ -247,61 +136,11 @@ export function AgentPanel(props: {
     header.version();
     return isExternalBotSession(props.sessionId);
   };
-  const family = createMemo(() => {
-    agents.version();
-    const root = session()?.root_id;
-    const children = new Map<string, string[]>();
-    const roots: string[] = [];
-    const members = [...facts.sessions.values()]
-      .filter((item) => item.root_id === root && !item.archived)
-      .sort(creationOrder);
-    for (const item of members) {
-      if (!item.parent_id) roots.push(item.id);
-      else {
-        const list = children.get(item.parent_id);
-        if (list) list.push(item.id);
-        else children.set(item.parent_id, [item.id]);
-      }
-    }
-    return { roots, children };
-  });
-  const entries = createMemo(() => {
-    messages.version();
-    agents.version();
-    const viewed = session()?.id;
-    return [...facts.communications.values()]
-      .filter((entry) => {
-        const source = sourceId(entry.source);
-        return (
-          !!source &&
-          !!viewed &&
-          (entry.session_id === viewed || source === viewed) &&
-          facts.sessions.has(entry.session_id) &&
-          facts.sessions.has(source)
-        );
-      })
-      .map((entry) => entry.id);
-  });
-  const sent = createMemo(() => {
-    const grouped = new Map<string, string[]>();
-    for (const id of entries()) {
-      const entry = facts.communications.get(id);
-      const sender = entry && sourceId(entry.source);
-      if (!sender) continue;
-      const list = grouped.get(sender);
-      if (list) list.push(id);
-      else grouped.set(sender, [id]);
-    }
-    return grouped;
-  });
-  const senders = createMemo(() => {
-    const order: string[] = [];
-    const visit = (id: string) => {
-      if (sent().has(id)) order.push(id);
-      for (const child of family().children.get(id) ?? []) visit(child);
-    };
-    for (const id of family().roots) visit(id);
-    return order;
+  const root = createMemo(() => {
+    projects.version();
+    const rootId = session()?.root_id;
+    const member = rootId && facts.sessions.get(rootId);
+    return member && !member.archived ? member.id : undefined;
   });
   const open = (id: string) => {
     if (props.select) {
@@ -328,22 +167,6 @@ export function AgentPanel(props: {
       if (!disposed) setNotice(String(e));
     } finally {
       setResuming(false);
-    }
-  };
-  const [loadingMessages, setLoadingMessages] = createSignal(false);
-  const earlier = () => {
-    messages.version();
-    return props.sessionId ? facts.communicationBefore.get(props.sessionId) : null;
-  };
-  const loadMessages = async () => {
-    if (!props.sessionId || !earlier() || loadingMessages()) return;
-    setLoadingMessages(true);
-    try {
-      await subscriptions.communications(props.sessionId, earlier() ?? null);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : String(error));
-    } finally {
-      setLoadingMessages(false);
     }
   };
   return (
@@ -404,28 +227,12 @@ export function AgentPanel(props: {
             </>
           )}
         </Show>
-        <Show when={family().roots.length}>
-          <section aria-label="协作成员">
-            <For each={family().roots}>
-              {(id) => (
-                <AgentTree id={id} viewed={props.sessionId} family={() => family().children} open={open} />
-              )}
-            </For>
-          </section>
-        </Show>
-        <Show when={senders().length}>
-          <section class="agent-sent-list" aria-label="协作消息">
-            <For each={senders()}>
-              {(id) => (
-                <AgentSent id={id} ids={sent().get(id) ?? []} observed={props.sessionId!} open={open} />
-              )}
-            </For>
-          </section>
-        </Show>
-        <Show when={earlier()}>
-          <Button class="text-button" disabled={loadingMessages()} onClick={loadMessages}>
-            {loadingMessages() ? '读取中…' : '更早的协作消息'}
-          </Button>
+        <Show when={root()} keyed>
+          {(id) => (
+            <section aria-label="协作成员">
+              <AgentTree id={id} viewed={props.sessionId} root={id} open={open} />
+            </section>
+          )}
         </Show>
         <Show when={botId()} keyed>
           {(id) => <BotInformation botId={id} sessionRootId={session()?.root_id ?? props.sessionId ?? id} />}

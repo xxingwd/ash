@@ -45,7 +45,7 @@ import {
   type ChannelConfiguration,
   type ChannelDelivery,
 } from '../bots-api';
-import { facts, header, isRunning, phaseLabel, projectName, projects, ui } from '../store';
+import { facts, header, isRunning, phaseLabel, projectName, projects, sessionChildren, ui } from '../store';
 import { actions } from '../actions';
 import { subscriptions } from '../subscriptions';
 import { SelectField } from './select-field';
@@ -101,7 +101,6 @@ function createBotManagement(active: () => boolean) {
   const [channels, setChannels] = createSignal<ChannelConfiguration[]>([]);
   const [listLoading, setListLoading] = createSignal(false);
   const [listError, setListError] = createSignal('');
-  const [channelsLoaded, setChannelsLoaded] = createSignal(false);
   const [channelsLoading, setChannelsLoading] = createSignal(false);
   const [channelsError, setChannelsError] = createSignal('');
   const [loaded, setLoaded] = createSignal(false);
@@ -158,7 +157,6 @@ function createBotManagement(active: () => boolean) {
       setBots([]);
       setLoaded(false);
       setChannels([]);
-      setChannelsLoaded(false);
       setDialog(null);
       setConfirm(null);
       setMessage('');
@@ -176,7 +174,6 @@ function createBotManagement(active: () => boolean) {
       const data = await loadChannels(request.signal);
       request.signal.throwIfAborted();
       setChannels(data);
-      setChannelsLoaded(true);
     } catch (cause) {
       if (!request.signal.aborted) setChannelsError(requestError(cause));
     } finally {
@@ -366,7 +363,6 @@ function createBotManagement(active: () => boolean) {
     load,
     refreshChannels,
     channels,
-    channelsLoaded,
     channelsLoading,
     channelsError,
     busy,
@@ -595,12 +591,7 @@ function WebBotInformation(props: { botId: string }) {
 }
 
 function BotOverview(props: { bot: BotView }) {
-  const children = createMemo(() => {
-    projects.version();
-    return [...facts.sessions.values()].filter(
-      (session) => session.parent_id === props.bot.session.id && !session.archived,
-    ).length;
-  });
+  const children = () => sessionChildren(props.bot.session.id).length;
   const projectNames = createMemo(() => {
     projects.version();
     return props.bot.configuration.allowed_projects.map(

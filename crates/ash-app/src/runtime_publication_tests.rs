@@ -948,3 +948,98 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
     assert!(page.items.iter().all(|item| matches!(&item.body, crate::ItemPreview::Reasoning { text, .. } if text.starts_with("reason "))));
     close(runtime).await;
 }
+
+#[tokio::test]
+async fn flat_items_project_only_selected_previews_and_keep_following_the_live_tail() {
+    let (_dir, mut runtime, context, _) = inbox_fixture().await;
+    let mut receiver = observe(&mut runtime, 1, context.session_id).await;
+    let long = "🙂".repeat(crate::MESSAGE_TEXT_BYTES / '🙂'.len_utf8());
+    let blank = Part::new(PartBody::Reasoning {
+        text: " \u{3000}".into(),
+        elapsed_seconds: 0,
+    });
+    let parts = (0..64)
+        .map(|_| Part::text(long.clone()))
+        .chain([blank.clone()])
+        .map(|part| PartChange::Put(Box::new(part)))
+        .collect();
+    change(&mut runtime, context.message_id, parts, Usage::default()).await;
+    runtime.flush_messages();
+    while receiver.try_recv().is_ok() {}
+    runtime.active[&context.session_id]
+        .temporary_parts
+        .projection_count
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let turn_id = turn_id(context.message_id);
+    runtime
+        .read(
+            1,
+            1,
+            "flat".into(),
+            crate::ReadRequest::Items {
+                session_id: context.session_id,
+                turn_id,
+                position: crate::ItemPosition::Latest,
+            },
+        )
+        .await
+        .unwrap();
+    let Some(Observed::Page {
+        page: crate::ReadPage::Items { page },
+        ..
+    }) = receiver.recv().await
+    else {
+        panic!("missing flat page")
+    };
+    assert_eq!(page.items.len(), crate::ITEM_LIMIT);
+    assert_eq!(
+        runtime.active[&context.session_id]
+            .temporary_parts
+            .projection_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        crate::ITEM_LIMIT
+    );
+    assert_eq!(page.items.last().unwrap().id, item_id(&blank));
+    assert!(page.range.before.is_some());
+    assert!(page.range.after.is_none());
+    let mut total = 0;
+    for item in &page.items[..page.items.len() - 1] {
+        let crate::ItemPreview::Message {
+            content,
+            has_detail: true,
+            ..
+        } = &item.body
+        else {
+            panic!("expected truncated message preview")
+        };
+        let [crate::MessageContentView::Text {
+            text,
+            truncated: true,
+        }] = content.as_slice()
+        else {
+            panic!("expected truncated text")
+        };
+        assert!(long.starts_with(text));
+        total += text.len();
+    }
+    assert!(total <= crate::PAGE_BYTES);
+
+    // The flat tail lease must deliver an appended non-message Item; a history
+    // lease cannot deliver this, and a group lease cannot extend past its end.
+    let appended = Part::new(PartBody::Reasoning {
+        text: "appended".into(),
+        elapsed_seconds: 0,
+    });
+    change(
+        &mut runtime,
+        context.message_id,
+        vec![PartChange::Put(Box::new(appended.clone()))],
+        Usage::default(),
+    )
+    .await;
+    runtime.flush_messages();
+    assert!(updates(&mut receiver).iter().any(|change| {
+        matches!(change, Change::ItemUpdate { update } if update.item.id == item_id(&appended))
+    }));
+    close(runtime).await;
+}

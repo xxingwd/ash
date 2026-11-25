@@ -704,7 +704,7 @@ async fn model_default_rpcs_require_method_specific_parameters_and_preserve_erro
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -819,7 +819,7 @@ async fn project_order_and_model_preferences_persist_without_broadcasting() {
             socket,
             "init",
             "initialize",
-            object!({"protocol_version":15}),
+            object!({"protocol_version":16}),
         )
         .await;
         assert!(response(socket, "init").await.get("error").is_none());
@@ -937,12 +937,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":15}),
+        object!({ "protocol_version":16}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        15
+        16
     );
     send_rpc(
         &mut socket,
@@ -1000,7 +1000,7 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1080,7 +1080,7 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     assert!(response(&mut socket, "init").await["error"].is_null());
@@ -1132,6 +1132,132 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
 }
 
 #[tokio::test]
+async fn archive_batch_rpc_rejects_stale_targets_and_publishes_one_project_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let [above, first, second] = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+    ]
+    .map(|id| id.parse::<ash_core::SessionId>().unwrap());
+    for session in [above, first, second] {
+        app.create_session(session, project, None, None)
+            .await
+            .unwrap();
+    }
+    app.rename_session(second, "Retained title".into(), 0)
+        .await
+        .unwrap();
+    let before = app.session(second).await.unwrap().session;
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":16}),
+    )
+    .await;
+    assert!(response(&mut socket, "init").await.get("error").is_none());
+
+    let mut subscriptions = Vec::new();
+    for scope in [
+        object!({"kind":"session","session_id":first}),
+        object!({"kind":"project","project_id":project}),
+    ] {
+        send_rpc(
+            &mut socket,
+            "sub",
+            "subscription/subscribe",
+            object!({"scope":scope}),
+        )
+        .await;
+        let subscribed = response(&mut socket, "sub").await;
+        let id = &subscribed["result"]["subscription_id"];
+        subscription_snapshot(&mut socket, id).await;
+        subscriptions.push(id.clone());
+    }
+    let params = |rev| {
+        object!({"project_id":project,"sessions":[
+            {"session_id":first,"expected_revision":"0"},
+            {"session_id":second,"expected_revision":rev},
+        ]})
+    };
+    send_rpc(&mut socket, "stale", "session/archiveBatch", params("0")).await;
+    let rejected = next_json(&mut socket).await;
+    assert_eq!(rejected["id"], "stale");
+    assert_eq!(rejected["error"]["data"]["kind"], "Conflict");
+    assert_eq!(app.session(first).await.unwrap().session.revision, 0);
+
+    send_rpc(&mut socket, "batch", "session/archiveBatch", params("1")).await;
+    let mut events = Vec::new();
+    let mut acknowledged = false;
+    for _ in 0..3 {
+        let packet = next_json(&mut socket).await;
+        if packet["id"] == "batch" {
+            assert_eq!(packet.get("result"), Some(&Value::Null));
+            acknowledged = true;
+        } else {
+            assert_eq!(packet["method"], "event");
+            assert_eq!(packet["jsonrpc"], "2.0");
+            events.push(packet);
+        }
+    }
+    assert!(acknowledged);
+    assert_eq!(
+        events
+            .iter()
+            .map(|packet| &packet["params"]["subscription_id"])
+            .collect::<Vec<_>>(),
+        [&subscriptions[1], &subscriptions[0]]
+    );
+    let changes: Vec<_> = events
+        .iter()
+        .map(|packet| &packet["params"]["event"])
+        .collect();
+    insta::assert_json_snapshot!(changes, @r#"
+    [
+      {
+        "kind": "sessions_archived",
+        "sessions": [
+          {
+            "revision": "1",
+            "session_id": "00000000-0000-4000-8000-000000000002"
+          },
+          {
+            "revision": "2",
+            "session_id": "00000000-0000-4000-8000-000000000003"
+          }
+        ]
+      },
+      {
+        "kind": "sessions_archived",
+        "sessions": [
+          {
+            "revision": "1",
+            "session_id": "00000000-0000-4000-8000-000000000002"
+          }
+        ]
+      }
+    ]
+    "#);
+    assert!(!app.session(above).await.unwrap().session.archived);
+    assert!(app.session(first).await.unwrap().session.archived);
+    assert_eq!(
+        app.session(second).await.unwrap().session,
+        ash_app::Session {
+            archived: true,
+            revision: 2,
+            ..before
+        }
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let app = embedded(dir.path()).await;
@@ -1157,7 +1283,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1266,7 +1392,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":15}),
+        object!({ "protocol_version":16}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1466,12 +1592,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 15}),
+        object!({"protocol_version": 16}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        15
+        16
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1521,7 +1647,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":15}),
+        object!({ "protocol_version":16}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1598,12 +1724,12 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
     server.abort();
     app.shutdown().await.unwrap();
 }
-struct BarrierTerminalModel {
+struct TerminalBatchModel {
     compact: CompactHold,
     first: std::sync::atomic::AtomicBool,
     release: Arc<tokio::sync::Notify>,
 }
-impl ModelClient for BarrierTerminalModel {
+impl ModelClient for TerminalBatchModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         if request
             .system
@@ -1628,9 +1754,9 @@ impl ModelClient for BarrierTerminalModel {
     }
 }
 #[tokio::test]
-async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
+async fn terminal_notification_closes_socket_while_batch_is_pending() {
     let dir = tempfile::tempdir().unwrap();
-    let model = Arc::new(BarrierTerminalModel {
+    let model = Arc::new(TerminalBatchModel {
         compact: CompactHold {
             started: tokio::sync::Notify::new(),
         },
@@ -1665,7 +1791,7 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1711,8 +1837,7 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
             object!([
-                {"jsonrpc":"2.0","id":"subscribe","method":"subscription/subscribe",
-                 "params":{"scope":{"kind":"session","session_id":compacting}}},
+                {"jsonrpc":"2.0","id":"projects","method":"project/list","params":{}},
                 {"jsonrpc":"2.0","id":"compact","method":"session/compact",
                  "params":{"session_id":compacting,"expected_revision":revision.to_string()}}
             ])
@@ -1733,6 +1858,10 @@ async fn terminal_notification_interrupts_a_pending_batch_response_barrier() {
     let terminal = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let packet = next_json(&mut socket).await;
+            assert!(
+                !packet.is_array(),
+                "batch responded while compaction was held"
+            );
             if packet["method"] == "observation/closed" {
                 break packet;
             }
@@ -1819,7 +1948,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1952,12 +2081,12 @@ async fn large_utf8_bodies_use_bounded_previews_and_lossless_item_details() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        15
+        16
     );
     send_rpc(
         &mut socket,
@@ -2144,7 +2273,7 @@ async fn public_message_parts_preserve_images_and_never_expose_provider_continua
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -2539,11 +2668,16 @@ async fn bot_rest_uses_owned_workspaces_and_rejects_retired_profile_and_project_
 }
 
 #[tokio::test]
-async fn protocol_fifteen_rejects_obsolete_versions_before_exposing_turns() {
+async fn protocol_sixteen_rejects_obsolete_versions_and_retires_communications() {
     let directory = tempfile::tempdir().unwrap();
     let app = embedded(directory.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let session = ash_core::SessionId::new();
+    app.create_session(session, project, None, None)
+        .await
+        .unwrap();
     let (mut socket, server) = rpc_server(app.clone()).await;
-    for version in [0, 13, 14] {
+    for version in [0, 13, 14, 15] {
         send_rpc(
             &mut socket,
             "old",
@@ -2557,12 +2691,34 @@ async fn protocol_fifteen_rejects_obsolete_versions_before_exposing_turns() {
         &mut socket,
         "new",
         "initialize",
-        object!({"protocol_version":15}),
+        object!({"protocol_version":16}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "new").await["result"]["protocol_version"],
-        15
+        16
+    );
+    send_rpc(
+        &mut socket,
+        "sub",
+        "subscription/subscribe",
+        object!({"scope":{"kind":"session","session_id":session}}),
+    )
+    .await;
+    let reply = response(&mut socket, "sub").await;
+    let subscription = &reply["result"]["subscription_id"];
+    let snapshot = subscription_snapshot(&mut socket, subscription).await;
+    assert!(snapshot.get("communications").is_none());
+    send_rpc(
+        &mut socket,
+        "retired",
+        "session/communications",
+        object!({"subscription_id":subscription,"request_id":"old-read"}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "retired").await["error"]["code"],
+        -32601
     );
     socket.close(None).await.unwrap();
     server.abort();

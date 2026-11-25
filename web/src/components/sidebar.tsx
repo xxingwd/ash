@@ -3,7 +3,13 @@ import { ScrollArea } from './scroll-area';
 import { Collapsible } from '@kobalte/core/collapsible';
 import { Drawer } from './drawer';
 import { RowMenu, closeContextMenu } from './context-menu';
-import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from '../overlays';
+import {
+  closeDrawer,
+  openProjectDialog,
+  openSettings,
+  openCommandPalette,
+  setArchiveBatchTarget,
+} from '../overlays';
 import { Button } from '@kobalte/core/button';
 import { Link } from '@kobalte/core/link';
 import { actions } from '../actions';
@@ -26,6 +32,7 @@ import {
   projectRegistry,
   projectOrderBusy,
   projects,
+  sessionChildren,
   sessionsFor,
   ui,
   unread,
@@ -34,6 +41,7 @@ import {
   previewSessionId,
 } from '../store';
 import { sessionOrder } from '../session-order';
+import { subscriptions } from '../subscriptions';
 import type { Project } from '../protocol';
 import { SessionGroup } from './session-group';
 import { Icon, Spinner } from './icon';
@@ -244,7 +252,7 @@ function BotMenu() {
           disabled={manager.listLoading() || manager.busy() || manager.channelsLoading()}
           onClick={() => {
             void manager.load();
-            if (manager.channelsLoaded() || manager.channelsError()) void manager.refreshChannels();
+            void manager.refreshChannels();
           }}
         >
           <Icon name="refresh" />
@@ -388,17 +396,13 @@ function RecentSessions() {
     projects.version();
     return projectRegistry.get(facts.sessions.get(id)!.project_id)!;
   };
-  const visible = createMemo(() => {
-    projects.version();
-    header.version();
-    const selected =
-      ui.surface.kind === 'board' ? facts.sessions.get(previewSessionId() ?? '') : openedSession();
-    return visibleSessionIds(
-      sessions().map((s) => s.id),
+  const visible = createMemo(() =>
+    visibleSessionIds(
+      sessions().map(({ id }) => id),
       range.limit(),
-      selected?.root_id ?? null,
-    );
-  });
+      null,
+    ),
+  );
   return (
     <Show when={sessions().length}>
       <SessionGroup preference="ash.sidebar.recent.collapsed" title="最近" onCollapse={range.reset}>
@@ -576,11 +580,20 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
         <For
           each={directories()}
           fallback={
-            <p class="empty-copy">
-              还没有打开的项目。
-              <br />
-              点击 + 添加一个项目目录。
-            </p>
+            <Show
+              when={subscriptions.isReady({ kind: 'projects' })}
+              fallback={
+                <p class="empty-copy" role="status">
+                  正在加载项目…
+                </p>
+              }
+            >
+              <p class="empty-copy">
+                还没有打开的项目。
+                <br />
+                点击 + 添加一个项目目录。
+              </p>
+            </Show>
           }
         >
           {(directory) => (
@@ -640,6 +653,25 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
       selected?.root_id ?? null,
     );
   });
+  const archiveBelow = (id: string, returnFocus: HTMLElement | null) => {
+    const ordered = sessions();
+    const index = ordered.findIndex((session) => session.id === id);
+    if (index < 0) return;
+    const target = {
+      batch: {
+        project_id: project().id,
+        sessions: ordered.slice(index).map(({ id }) => ({
+          session_id: id,
+          expected_revision: facts.sessions.get(id)!.revision,
+        })),
+      },
+      title: ordered[index].title,
+      returnFocus,
+      projectFocus: projectTrigger,
+    };
+    // Let the context menu close before moving focus into the confirmation.
+    setTimeout(() => setArchiveBatchTarget(target), 0);
+  };
   const listId = () => `project-sessions-${encodeURIComponent(props.directory)}`;
   return (
     <Collapsible
@@ -717,7 +749,19 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
         id={listId()}
         hidden={!expanded()}
       >
-        <For each={visible()}>{(id) => <SessionNode project={project()} id={id} />}</For>
+        <For each={visible()}>
+          {(id) => (
+            <SessionNode
+              project={project()}
+              id={id}
+              onArchiveBelow={
+                subscriptions.isReady({ kind: 'project', project_id: project().id })
+                  ? archiveBelow
+                  : undefined
+              }
+            />
+          )}
+        </For>
         <Show when={sessions().length > visible().length}>
           <Button class="more-sessions" type="button" data-more={props.directory} onClick={range.more}>
             更多会话
@@ -728,18 +772,21 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
   );
 }
 
-function SessionNode(props: { project: Project; id: string; instance?: string }) {
+function SessionNode(props: {
+  project: Project;
+  id: string;
+  instance?: string;
+  onArchiveBelow?: (id: string, returnFocus: HTMLElement | null) => void;
+}) {
   const view = createMemo(() => {
     projects.version();
     return facts.sessions.get(props.id);
   });
   const children = createMemo(() => {
     projects.version();
-    return [...facts.sessions.values()]
-      .filter(
-        (session) =>
-          session.project_id === props.project.id && session.parent_id === props.id && !session.archived,
-      )
+    return sessionChildren(props.id)
+      .map((id) => facts.sessions.get(id)!)
+      .filter((session) => session.project_id === props.project.id)
       .sort(sessionOrder)
       .map((session) => session.id);
   });
@@ -770,6 +817,7 @@ function SessionNode(props: { project: Project; id: string; instance?: string })
   // Mount descendants on first reveal, then retain their local expansion state.
   const mounted = createMemo((mounted) => mounted || expanded(), false);
   const selectionInTree = createMemo(() => {
+    if (props.instance === 'recent') return;
     projects.version();
     header.version();
     let current =
@@ -781,7 +829,7 @@ function SessionNode(props: { project: Project; id: string; instance?: string })
     }
     return undefined;
   });
-  // Reveal the selected Agent's ancestors, while allowing deliberate manual collapse.
+  // Reveal the selected Agent's ancestors in its project, without expanding the Recent copy.
   createEffect(
     on(selectionInTree, (value) => {
       if (value) setExpanded(true);
@@ -790,7 +838,7 @@ function SessionNode(props: { project: Project; id: string; instance?: string })
   const listId = () => `session-agents-${props.instance ? `${props.instance}-` : ''}${props.id}`;
   return (
     <Collapsible class="session-node" open={expanded()} onOpenChange={changeExpanded} forceMount>
-      <RowMenu project={props.project} session={props.id}>
+      <RowMenu project={props.project} session={props.id} onArchiveBelow={props.onArchiveBelow}>
         <div class="session-heading" classList={{ selected: selected() }}>
           <Button
             onClick={() => actions.navigate(props.project, props.id)}

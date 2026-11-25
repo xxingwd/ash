@@ -490,41 +490,6 @@
 .agent-tree {
   margin-left: 10px;
 }
-.agent-sent-list {
-  margin-top: 8px;
-}
-.agent-sent-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  width: 100%;
-  min-height: 30px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 0.8125rem;
-  text-align: left;
-}
-.agent-sent-row > svg {
-  flex: 0 0 22px;
-  width: 14px;
-  height: 14px;
-  color: var(--quiet);
-}
-.agent-sent-row > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.agent-sent-messages {
-  padding-left: 26px;
-}
-.agent-sent-messages .agent-preview {
-  padding-left: 4px;
-}
 .agent-row {
   display: flex;
   align-items: center;
@@ -555,70 +520,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.agent-message {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  margin: 0;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line);
-}
-.agent-route {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  min-height: 28px;
-}
-.agent-route > svg {
-  flex-shrink: 0;
-  width: 14px;
-  height: 14px;
-  color: var(--quiet);
-}
-.agent-route-end {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  padding: 2px 4px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font: inherit;
-  font-size: 0.8125rem;
-}
-.agent-route-end:is(:hover, :focus-visible) {
-  background: var(--surface);
-}
-.agent-route-status {
-  flex-shrink: 0;
-  margin-left: 4px;
-  color: var(--quiet);
-  font-size: 0.75rem;
-  white-space: nowrap;
-}
-.agent-preview {
-  display: block;
-  padding: 0;
-  border: 0;
-  background: none;
-  text-align: left;
-  cursor: pointer;
-  max-width: 100%;
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 0.75rem;
-  line-height: 1.5;
 }
 .file-tree {
   position: relative;
@@ -1068,9 +969,7 @@
   .resource-switch button,
   .terminal-reconnect,
   .agent-row,
-  .agent-route-end,
-  .agent-fold-toggle,
-  .agent-sent-row {
+  .agent-fold-toggle {
     min-height: 44px;
   }
   .agent-fold-toggle,

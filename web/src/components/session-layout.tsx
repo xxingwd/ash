@@ -20,6 +20,7 @@ export function SessionLayout() {
       <main id="main-content" class="center-workspace" tabIndex="-1">
         <SessionPane
           paneId="primary"
+          route={(header.version(), ui.surface.kind === 'session' ? ui.surface.route : undefined)}
           target={() => {
             header.version();
             return ui.opened;

@@ -19,7 +19,6 @@ const emptySnapshotFacts = {
   history: null,
   queue_range_id: null,
   queue_next: null,
-  communications: { entries: [], before: null },
 };
 const branch = (sessionId, cursor = null) => ({
   id: `${sessionId}-branch`,
@@ -368,69 +367,125 @@ async function mockDeepLink() {
     },
     workspace,
   };
-  let serial = 0;
-  const deepCalls = [];
-  await mockRpc(page, (call) => {
-    deepCalls.push(call.method);
-    switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 15, instance_id: 'bot-deep-link' };
-      case 'model/list':
-        return { current: 'fixture/coding', choices: [] };
-      case 'session/read':
-        return {
-          scope: { kind: 'session', session_id: child.id },
-          projects: [],
-          sessions: [child],
-          ...emptySnapshotFacts,
-          branches: [branch(child.id)],
-        };
-      case 'subscription/unsubscribe':
-        return null;
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [business] : [],
-            sessions: scope.kind === 'session' ? [child] : [],
-            ...emptySnapshotFacts,
-            branches: scope.kind === 'session' ? [branch(child.id)] : [],
-          },
-        };
+  const path = `/sessions/${child.id}`;
+  const ownerPath = `/api/bot-sessions/${root.id}/bot`;
+  const fallbackPath = `/api/bots/${root.id}`;
+  let ownerReads = 0;
+  let fallbackReads = 0;
+  const ownerStarted = Promise.withResolvers();
+  const releaseOwner = Promise.withResolvers();
+  const releaseProjects = Promise.withResolvers();
+  async function mockRoute(target, lookup) {
+    let serial = 0;
+    const sockets = await mockRpc(target, async ({ method, params }) => {
+      switch (method) {
+        case 'initialize':
+          return { protocol_version: 16, instance_id: 'bot-deep-link' };
+        case 'model/list':
+          return { current: 'fixture/coding', choices: [] };
+        case 'terminal/list':
+          return [];
+        case 'subscription/unsubscribe':
+          return null;
+        case 'subscription/subscribe': {
+          const { scope } = params;
+          if (scope.kind === 'projects') await releaseProjects.promise;
+          return {
+            subscription_id: String(++serial),
+            snapshot: {
+              scope,
+              projects: scope.kind === 'projects' ? [business] : [],
+              sessions:
+                scope.kind === 'session' || (scope.kind === 'project' && scope.project_id === workspace.id)
+                  ? [root, child]
+                  : [],
+              ...emptySnapshotFacts,
+              branches: scope.kind === 'session' ? [branch(child.id)] : [],
+            },
+          };
+        }
+        default:
+          throw new Error(`Unexpected deep link RPC: ${method}`);
       }
-      default:
-        throw new Error(`Unexpected deep link RPC: ${call.method}`);
-    }
-  });
-  let botFetched = false;
-  await page.route('**/api/bots/bot-root', (route) => {
-    botFetched = true;
-    return route.fulfill({ json: botRestView(bot) });
-  });
+    });
+    await target.route('**/api/**', (route) => {
+      switch (new URL(route.request().url()).pathname) {
+        case ownerPath:
+          return lookup(route);
+        case fallbackPath:
+          fallbackReads++;
+          return route.fulfill({ json: botRestView(bot) });
+        case '/api/bots':
+          return route.fulfill({ json: { bots: [botRestView(bot)] } });
+        case '/api/channels':
+          return route.fulfill({ json: [] });
+        case `${fallbackPath}/accounts`:
+          return route.fulfill({ json: { accounts: [] } });
+        case `${fallbackPath}/deliveries`:
+          return route.fulfill({ json: { items: [], next: null } });
+        default:
+          throw new Error(`Unexpected deep link HTTP: ${route.request().url()}`);
+      }
+    });
+    return sockets.calls;
+  }
   try {
-    await page.goto(`${base}/sessions/${child.id}`);
-    await waitForApp(page);
+    const calls = await mockRoute(page, (route) =>
+      route.fulfill({ status: ++ownerReads === 1 ? 503 : 404, json: { error: 'Bot lookup failed' } }),
+    );
+    await page.goto(base + path);
+    await page.getByRole('heading', { name: '会话加载失败', exact: true }).waitFor();
+    assert.equal(new URL(page.url()).pathname, path);
+    assert.equal(await page.getByRole('heading', { name: '会话不存在', exact: true }).count(), 0);
+    assert.equal(fallbackReads, 0, 'A temporary failure is not an owner lookup miss');
+    await page.getByRole('button', { name: '重试', exact: true }).click();
     await page.getByRole('heading', { name: 'Cross workspace child', exact: true }).waitFor();
-    assert.equal(new URL(page.url()).pathname, `/sessions/${child.id}`);
+    assert.equal(new URL(page.url()).pathname, path);
     assert.equal(
       await page.locator(`[data-project="${workspace.directory}"]`).count(),
       0,
       'Hidden Bot workspace is absent from business project navigation',
     );
-    assert.ok(deepCalls.includes('session/read'), 'The deep link reads its session before opening');
-    assert.equal(botFetched, true, 'The owner Bot supplies the hidden workspace metadata');
+    assert.equal(calls.filter(({ method }) => method === 'session/read').length, 0);
+    assert.equal(ownerReads, 2, 'Retry reloads the owner for the original route');
+    assert.equal(fallbackReads, 1, 'Only an explicit 404 falls back to looking up the root Bot');
     await page.locator('#message-input').fill('Deep link draft');
-    await page.waitForFunction(() => document.querySelector('#message-input')?.value === 'Deep link draft');
+    assert.equal(await page.locator('#message-input').inputValue(), 'Deep link draft');
     assert.deepEqual(errors, []);
-    console.log('Bot deep link: hidden workspace resolves without entering business project navigation');
+
+    const stale = await fixtureBrowser.newPage();
+    const staleCalls = await mockRoute(stale, async (route) => {
+      ownerStarted.resolve();
+      await releaseOwner.promise;
+      await route.fulfill({ json: botRestView(bot) }).catch(() => {});
+    });
+    await stale.goto(base + path);
+    await stale.getByText('正在加载会话…', { exact: true }).waitFor();
+    await ownerStarted.promise;
+    const [failed] = await Promise.all([
+      stale.waitForEvent('requestfailed', {
+        predicate: (request) => new URL(request.url()).pathname === ownerPath,
+        timeout: 5000,
+      }),
+      stale.getByRole('link', { name: '看板', exact: true }).click(),
+    ]);
+    assert.equal(failed.failure()?.errorText, 'net::ERR_ABORTED');
+    releaseOwner.resolve();
+    await stale.getByRole('heading', { name: '看板', exact: true }).waitFor();
+    assert.equal(new URL(stale.url()).pathname, '/board');
+    assert.equal(await stale.getByRole('heading', { name: 'Cross workspace child', exact: true }).count(), 0);
+    assert.ok(staleCalls.some(({ method }) => method === 'subscription/unsubscribe'));
+    console.log(
+      'Bot deep link: does not wait for project registry; preserves URL on 503 and cancels stale lookups',
+    );
   } finally {
+    releaseProjects.resolve();
+    releaseOwner.resolve();
     await fixtureBrowser.close();
   }
 }
 
-// Transport-only fixture: real Solid components consume current v15 observation snapshots/events.
+// Transport-only fixture: real Solid components consume current v16 observation snapshots/events.
 async function mockRegression() {
   const fixtureBrowser = await chromium.launch({
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -549,7 +604,7 @@ async function mockRegression() {
   const sockets = await mockRpc(page, (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'bot-lifecycle-fixture' };
+        return { protocol_version: 16, instance_id: 'bot-lifecycle-fixture' };
       case 'session/read':
         return snapshot({ kind: 'session', session_id: call.params.session_id });
       case 'terminal/list':
@@ -724,8 +779,23 @@ async function mockRegression() {
       });
       window.botObserver.observe(document.body, { childList: true, subtree: true });
     });
-    push({ ...sessions.find((session) => session.id === 'bot-a'), title: 'Remote rename', revision: '2' });
-    await settle();
+    const detail = page.getByRole('region', { name: 'Bot 详情', exact: true, includeHidden: true });
+    const pauseResume = detail.getByRole('button', { name: '暂停 Bot', exact: true, includeHidden: true });
+    const toggle = await pauseResume.elementHandle();
+    const beforeRemoteUpdate = listCalls;
+    push({
+      ...sessions.find((session) => session.id === 'bot-a'),
+      title: 'Remote rename',
+      bot_enabled: false,
+      revision: '2',
+    });
+    const resume = detail.getByRole('button', { name: '恢复 Bot', exact: true, includeHidden: true });
+    await resume.waitFor({ state: 'attached', timeout: 3000 });
+    assert.ok(
+      await toggle.evaluate((node) => node.isConnected && node.getAttribute('aria-label') === '恢复 Bot'),
+    );
+    assert.equal(await detail.getByText('已停用', { exact: true }).count(), 1);
+    assert.equal(listCalls, beforeRemoteUpdate, 'Live status requires no REST refresh');
     assert.equal(
       await page.locator('[data-bot="bot-a"] [data-bot-name]').textContent(),
       'bot-a',
@@ -870,7 +940,7 @@ async function mockRegression() {
       'First empty RPC snapshot cannot be overridden by an old REST-only Bot',
     );
     assert.deepEqual(errors, []);
-    console.log('bots v15 mocked lifecycle regression passed');
+    console.log('bots v16 mocked lifecycle regression passed');
   } finally {
     releaseList?.();
     for (const resolve of modelReplies) resolve(catalog('fixture/cleanup'));

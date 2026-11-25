@@ -159,6 +159,41 @@ impl Watcher {
             .flat_map(|ranges| ranges.values())
             .any(|range| matches!(range, ReadRange::Detail { item_id: id, .. } if *id == item_id))
     }
+    pub fn install_snapshot(
+        &mut self,
+        registration: u64,
+        snapshot: Snapshot,
+    ) -> Result<(), AshError> {
+        let mut ranges = BTreeMap::new();
+        if let Some(range) = &snapshot.history {
+            ranges.insert(
+                range.range_id.clone(),
+                ReadRange::Turns(range.turn_ids.iter().copied().collect()),
+            );
+        }
+        if let Some(range_id) = &snapshot.queue_range_id {
+            let ids = snapshot
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn.state, ash_core::TurnState::Pending { .. }))
+                .map(|turn| turn.id)
+                .collect();
+            ranges.insert(range_id.clone(), ReadRange::Turns(ids));
+        }
+        self.ranges.insert(registration, ranges);
+        self.active.extend(
+            snapshot
+                .turns
+                .iter()
+                .filter(|turn| turn.is_running())
+                .map(|turn| turn.id),
+        );
+        self.send(Observed::Snapshot {
+            registration,
+            snapshot,
+            budget: None,
+        })
+    }
     pub fn send(&self, item: Observed) -> Result<(), AshError> {
         let charge = match &item {
             Observed::Snapshot { snapshot, .. } => payload_charge(snapshot),
@@ -251,7 +286,7 @@ impl Watcher {
                     let related = observed_root.is_some() && *observed_root == root;
                     if !exact_session && !related { return None; }
                     match turn {
-                        None => exact_session || matches!(change, Change::Communication { .. }),
+                        None => exact_session,
                         Some(turn_id) => {
                             let active = self.active.contains(&turn_id);
                             if exact_session && active && !needs_lease { return Some(*id); }

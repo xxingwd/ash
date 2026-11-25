@@ -2,7 +2,8 @@
 use super::*;
 #[cfg(test)]
 use ash_core::{Item, Turn};
-use ash_core::{ItemId, TurnCursor, TurnHead, TurnId, TurnState};
+use ash_core::{ItemId, TurnBranch, TurnCursor, TurnId, TurnResult, TurnState};
+use std::collections::HashSet;
 
 pub(crate) fn check_detail_size(detail: &crate::ItemDetail) -> Result<()> {
     let mut bytes = ash_core::ByteCount(0);
@@ -61,7 +62,7 @@ impl Store {
         turn: TurnId,
         position: crate::ItemPosition,
     ) -> Result<crate::ItemPage> {
-        self.call(move |c| debug_reads::items(c, session, branch, turn, position, &[]))
+        self.call(move |c| debug_reads::items(c, session, branch, turn, position))
             .await
     }
     pub async fn debug_item_detail(
@@ -71,14 +72,6 @@ impl Store {
         item: ItemId,
     ) -> Result<crate::ItemDetail> {
         self.call(move |c| debug_reads::detail(c, session, branch, item))
-            .await
-    }
-    pub async fn communication_previews(
-        &self,
-        root: SessionId,
-        items: Vec<ItemId>,
-    ) -> Result<Vec<crate::CommunicationPreview>> {
-        self.call(move |c| turn_reads::communications_for(c, root, &items))
             .await
     }
 
@@ -102,11 +95,11 @@ impl Store {
         session: SessionId,
         turn: TurnId,
         position: crate::ItemPosition,
-        temporary: Vec<crate::ItemOverview>,
-    ) -> Result<crate::ItemPage> {
+        temporary: Vec<crate::ItemCursor>,
+    ) -> Result<turn_reads::SelectedPage> {
         self.call(move |c| {
             let last = visible(c, session, turn)?;
-            turn_reads::items(c, session, turn, position, last, &temporary)
+            turn_reads::select_items(c, session, turn, position, last, &temporary, None)
         })
         .await
     }
@@ -115,7 +108,6 @@ impl Store {
         session: SessionId,
         turn: TurnId,
         position: crate::ItemPosition,
-        temporary: Vec<crate::ItemCursor>,
         live_facts: Vec<super::timeline::Fact>,
     ) -> Result<super::timeline::SelectedTimeline> {
         self.call(move |c| {
@@ -127,10 +119,7 @@ impl Store {
                 turn,
                 position,
                 last,
-                super::timeline::SelectionLive {
-                    identities: &temporary,
-                    facts: &live_facts,
-                },
+                &live_facts,
                 (workspace, &root),
             )
         })
@@ -142,7 +131,6 @@ impl Store {
         turn: TurnId,
         group: crate::ItemGroup,
         position: crate::ItemPosition,
-        temporary: Vec<crate::ItemCursor>,
         live_facts: Vec<super::timeline::Fact>,
     ) -> Result<super::turn_reads::SelectedPage> {
         self.call(move |c| {
@@ -154,10 +142,7 @@ impl Store {
                 position,
                 group,
                 last,
-                super::timeline::SelectionLive {
-                    identities: &temporary,
-                    facts: &live_facts,
-                },
+                &live_facts,
             )
         })
         .await
@@ -178,14 +163,6 @@ impl Store {
         after: Option<ash_core::QueueOrder>,
     ) -> Result<crate::QueuePage> {
         self.call(move |c| turn_reads::queue(c, session, branch, after))
-            .await
-    }
-    pub async fn communication_page(
-        &self,
-        root: SessionId,
-        before: Option<ItemId>,
-    ) -> Result<crate::CommunicationPage> {
-        self.call(move |c| turn_reads::communications(c, root, before))
             .await
     }
     pub async fn public_inputs(
@@ -236,22 +213,110 @@ impl Store {
     pub async fn history(&self, branch: BranchId) -> Result<Vec<(Turn, Vec<Item>)>> {
         self.context(branch, None).await
     }
+    #[cfg(test)]
     pub async fn head_preview(&self, session: SessionId) -> Result<Option<crate::StepPreview>> {
-        self.call(move|c| {
-            let branch:BranchId=c.query_row("SELECT selected_branch_id FROM sessions WHERE id=?1",[session.to_string()],|row|id(row,"selected_branch_id")).optional().map_err(db)?.ok_or(AppError::NotFound)?;
-            let selected=transactions::get_branch(c,branch)?;
-            let mut next=selected.head.map(|head|match head {TurnHead::Running {turn_id}|TurnHead::Fixed {cursor:TurnCursor::EndOfTurn {turn_id}}=>(turn_id,None),TurnHead::Fixed {cursor:TurnCursor::ThroughItem {turn_id,item_id}}=>(turn_id,Some(item_id))});
-            let mut visited=std::collections::HashSet::new();
-            while let Some((turn,last))=next {
-                if !visited.insert(turn) {return Err(AppError::Conflict.into());}
-                let record=transactions::get_turn(c,turn)?;
-                if record.session_id!=session {return Err(AppError::Conflict.into());}
-                let limit=last.map(|item|c.query_row("SELECT position FROM items WHERE id=?1 AND turn_id=?2",params![item.to_string(),turn.to_string()],|row|natural(row,"position")).map_err(db)).transpose()?;
-                let position:Option<u64>=c.query_row("SELECT position FROM items WHERE turn_id=?1 AND (?2 IS NULL OR position<=?2) AND (kind IN ('reasoning','tool','summary') OR (kind='message' AND json_extract(body,'$.source.kind')='assistant' AND json_type(body,'$.submission')='null')) ORDER BY position DESC LIMIT 1",params![turn.to_string(),limit.map(integer).transpose()?],|row|natural(row,"position")).optional().map_err(db)?;
-                if let Some(position)=position {let mut budget=crate::preview::PREVIEW_CHARS;let public=turn_reads::overviews(c,session,turn,position,position+1,&mut budget)?;if let Some(preview)=public.first().and_then(crate::StepPreview::from_overview) {return Ok(Some(preview));}}
-                next=match record.state {TurnState::Running {parent,..}|TurnState::Finished {parent,..}=>parent.map(|cursor|match cursor {TurnCursor::EndOfTurn {turn_id}=>(turn_id,None),TurnCursor::ThroughItem {turn_id,item_id}=>(turn_id,Some(item_id))}),_=>None};
-            }
-            Ok(None)
-        }).await
+        self.call(move |c| {
+            let selected = get_session(c, session)?.selected_branch_id;
+            head_preview(c, session, &transactions::get_branch(c, selected)?)
+        })
+        .await
     }
+
+    pub async fn session_facts(&self, session: Session, active: bool) -> Result<SessionFacts> {
+        self.call(move |c| SessionFacts::read(c, session, active))
+            .await
+    }
+
+    pub async fn sessions_with_facts(
+        &self,
+        project: Option<ProjectId>,
+        root: Option<SessionId>,
+        active: HashSet<SessionId>,
+    ) -> Result<Vec<SessionFacts>> {
+        self.call(move |c| {
+            select_sessions(c, project, root, |session| {
+                let active = active.contains(&session.id);
+                SessionFacts::read(c, session, active)
+            })
+        })
+        .await
+    }
+}
+
+pub(crate) struct SessionFacts {
+    pub session: Session,
+    pub workspace_id: ProjectId,
+    pub last_result: Option<TurnResult>,
+    pub queued: usize,
+    pub bot_enabled: Option<bool>,
+    pub usage: Usage,
+    pub head_preview: Option<crate::StepPreview>,
+}
+
+impl SessionFacts {
+    fn read(c: &Connection, session: Session, active: bool) -> Result<Self> {
+        let id = session.id;
+        let branch = transactions::get_branch(c, session.selected_branch_id)?;
+        Ok(Self {
+            session,
+            workspace_id: workspaces::project_in(c, id)?,
+            last_result: last_result(c, &branch)?,
+            queued: queued_count(c, id)?,
+            bot_enabled: bots::bot_enabled(c, id)?,
+            usage: session_usage(c, id)?,
+            head_preview: if active {
+                None
+            } else {
+                head_preview(c, id, &branch)?
+            },
+        })
+    }
+}
+
+fn head_preview(
+    c: &Connection,
+    session: SessionId,
+    branch: &TurnBranch,
+) -> Result<Option<crate::StepPreview>> {
+    let mut ancestry =
+        branch_order::ReadAncestry::new(branch_order::endpoint(branch.head.as_ref()));
+    while let Some((turn, cursor)) = ancestry.step()? {
+        let record = transactions::get_turn(c, turn)?;
+        if record.session_id != session {
+            return Err(AppError::Conflict.into());
+        }
+        let limit = match cursor {
+            TurnCursor::ThroughItem { item_id, .. } => Some(
+                c.query_row(
+                    "SELECT position FROM items WHERE id=?1 AND turn_id=?2",
+                    params![item_id.to_string(), turn.to_string()],
+                    |row| natural(row, "position"),
+                )
+                .map_err(db)?,
+            ),
+            TurnCursor::EndOfTurn { .. } => None,
+        };
+        let position: Option<u64> = c.query_row(
+            "SELECT position FROM items WHERE turn_id=?1 AND (?2 IS NULL OR position<=?2) AND (kind IN ('reasoning','tool','summary') OR (kind='message' AND json_extract(body,'$.source.kind')='assistant' AND json_type(body,'$.submission')='null')) ORDER BY position DESC LIMIT 1",
+            params![turn.to_string(), limit.map(integer).transpose()?],
+            |row| natural(row, "position"),
+        ).optional().map_err(db)?;
+        if let Some(position) = position {
+            let mut budget = crate::preview::PREVIEW_CHARS;
+            let public =
+                turn_reads::overviews(c, session, turn, position, position + 1, &mut budget)?;
+            if let Some(preview) = public.first().and_then(crate::StepPreview::from_overview) {
+                return Ok(Some(preview));
+            }
+        }
+        // A head with no public step can fall back to its exact parent prefix.
+        if !matches!(
+            record.state,
+            TurnState::Running { .. } | TurnState::Finished { .. }
+        ) {
+            break;
+        }
+        ancestry.follow(&record.state)?;
+    }
+    Ok(None)
 }

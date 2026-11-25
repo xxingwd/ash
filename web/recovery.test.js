@@ -53,14 +53,13 @@ async function fixture(context, onWrite = async () => {}) {
       history: null,
       queue_range_id: null,
       queue_next: null,
-      communications: { entries: [], before: null },
     };
   };
   let serial = 0;
   const sockets = await mockRpc(page, async (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'data-browser-fixture' };
+        return { protocol_version: 16, instance_id: 'data-browser-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',

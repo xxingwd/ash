@@ -1,8 +1,9 @@
 version: '3'
 
 vars:
-  API_PORT: '{{.API_PORT | default "8081"}}'
-  WEB_PORT: '{{.WEB_PORT | default "5178"}}'
+  API_PORT: '8081'
+  DEV_WEB_PORT: '5179'
+  PREVIEW_WEB_PORT: '5178'
 
 tasks:
   dev:
@@ -23,7 +24,7 @@ tasks:
     env:
       ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT}}'
     cmds:
-      - npm run dev -- --host 0.0.0.0 --port {{.WEB_PORT}} --strictPort
+      - npm run dev -- --host 0.0.0.0 --port {{.DEV_WEB_PORT}} --strictPort
 
   preview:
     desc: Build and serve the production frontend against the existing API
@@ -37,7 +38,7 @@ tasks:
       ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT}}'
     cmds:
       - npm run build
-      - npm run preview -- --host 0.0.0.0 --port {{.WEB_PORT}} --strictPort
+      - npm run preview -- --host 0.0.0.0 --port {{.PREVIEW_WEB_PORT}} --strictPort
 
   web:install:
     internal: true

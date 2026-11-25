@@ -393,24 +393,22 @@ function TurnRow(props: { id: string; latest: boolean }) {
     const input = initialInput();
     return !pane.readOnly() && props.latest && !!input && isUserInput(input) && !!turn()?.has_output;
   };
-  const finalItem = () => {
+  const finalItem = createMemo(() => {
     if (running()) return undefined;
-    const completeTail = pages().at(-1)?.range.after === null;
-    const last = completeTail ? directory().at(-1) : undefined;
-    const historyIds = new Set(
-      [...facts.ranges.values()]
-        .filter((entry) => entry.sessionId === observed() && entry.range.turn_ids.includes(props.id))
-        .flatMap((entry) => [...entry.ids]),
+    const visible = items();
+    if (pages().at(-1)?.range.after === null) {
+      const last = directory().at(-1);
+      const item =
+        last?.kind === 'item' ? visible.find((item) => item.id === last.cursor.item_id) : undefined;
+      return item && isAssistantText(item) ? item.id : undefined;
+    }
+    const session = observed();
+    const histories = [...facts.ranges.values()].filter(
+      ({ sessionId, range }) => sessionId === session && range.turn_ids.includes(props.id),
     );
-    const item = completeTail
-      ? last?.kind === 'item'
-        ? items().find((item) => item.id === last.cursor.item_id)
-        : undefined
-      : items()
-          .filter((item) => historyIds.has(item.id))
-          .at(-1);
+    const item = visible.findLast(({ id }) => histories.some(({ ids }) => ids.has(id)));
     return item && isAssistantText(item) ? item.id : undefined;
-  };
+  });
   const copyBranch = createMemo(() => {
     conversation.version();
     const session = observed();

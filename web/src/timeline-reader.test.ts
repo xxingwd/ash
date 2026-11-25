@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { createRoot, createSignal } from 'solid-js';
 import { createGroupReader, createTimelineReader } from './timeline-reader';
 import { conversation, facts } from './store';
-import type { ItemCursor, ReadPage } from './protocol';
+import type { ItemCursor, ReadPage, Session } from './protocol';
 import type { DirectoryRow } from './timeline';
 
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
+const sessionRows = vi.hoisted(() => new Map<string, Pick<Session, 'selected_branch_id'>>());
 vi.mock('./store', async () => {
   const { createSignal } = await import('solid-js');
   const [version, setVersion] = createSignal(0);
@@ -13,7 +14,7 @@ vi.mock('./store', async () => {
   return {
     conversation: { version, publish: () => setVersion((value) => value + 1) },
     facts: {
-      sessions: new Map(),
+      sessions: sessionRows,
       timelineVersions: new Map(),
       itemRanges: new Map(),
       historyRecovering: mockRecovering,
@@ -88,12 +89,12 @@ beforeEach(() => {
   mockRecovering.mockReturnValue(false);
   mockTimeline.mockResolvedValue(result);
   mockGroupItems.mockResolvedValue(result);
-  facts.sessions.set('s', { selected_branch_id: 'branch-1' } as never);
+  sessionRows.set('s', { selected_branch_id: 'branch-1' });
 });
 afterEach(() => {
   dispose?.();
   dispose = undefined;
-  facts.sessions.clear();
+  sessionRows.clear();
   facts.timelineVersions.clear();
   facts.itemRanges.clear();
   (facts as unknown as { pages: Map<string, unknown[]> }).pages.clear();
@@ -193,7 +194,7 @@ describe('timeline reader', () => {
       await vi.waitFor(() => expect(view.loading()).toBe(true));
       if (change === 'target') view.setTarget({ observed: 's', session: 's', turn: 'new' });
       if (change === 'branch') {
-        facts.sessions.set('s', { selected_branch_id: 'branch-2' } as never);
+        sessionRows.set('s', { selected_branch_id: 'branch-2' });
         conversation.publish();
       }
       if (change === 'observation') {

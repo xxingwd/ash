@@ -6,6 +6,14 @@ The experimental React client has been moved out of the repository.
 The client uses Turn/Item with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
+Project and session observations deliver flat session summaries. The sidebar, Agent tree, board
+and Bot overview share a parent-to-children index derived from those summaries. The index rebuilds
+only when a visible parent-child relation changes, and the board computes descendant counts once
+for all cards. Each view keeps its own order and disclosure state. Bot configuration and channel
+threads keep their separate API.
+The Agent tree links to member sessions; collaboration inputs are read in the receiving session's
+queue or history, not in a second history list in the overview.
+
 The transcript has three independent read levels, without changing Turn/Item storage:
 
 - A collapsed Turn uses the history input and its actual final assistant Text, when present. It does
@@ -257,8 +265,13 @@ represents a project's local draft, and `/sessions/:id` identifies a durable con
 The router owns browser history and direct page entry; the store and `SessionView` retain server
 facts and local interaction state across route changes. The Rust asset fallback serves the embedded
 application shell for these page paths while keeping API and asset errors as 404 responses.
-Startup resolves the current browser location after project snapshots load. The selected project
-is derived from the current `SessionView`; it has no separate selection state.
+A direct conversation route uses its own observation baseline, including the listed owning project,
+without waiting for the sidebar registry or other project session lists. The pane takes over the same
+subscription rather than fetching a second history snapshot. Missing sessions stay at their requested
+URL with an empty state; transport errors provide a retry. The board mounts before its saved preview
+is ready. Project session lists load independently, one snapshot at a time. The selected project is
+derived from the current `SessionView`; it has no separate selection state.
+Run `npm --prefix web run test:session-route` against an isolated Vite URL to check these boundaries.
 Sidebar preferences are browser-local: project collapse and manually expanded Agent trees use
 separate per-entity keys. The displayed session count is temporary and resets to six on collapse. Each sidebar owns its interaction state and
 restores saved preferences when mounted; changes are not synchronized between tabs. Confirmed
@@ -343,16 +356,16 @@ branch rules to require **Frontend / check**; a workflow file alone does not ena
 
 With [go-task](https://taskfile.dev/docs/installation) installed, run `task dev` from the
 repository root. It installs dependencies when the package manifests change, then starts
-the Rust API on `127.0.0.1:8081` and Vite on `0.0.0.0:5178`. Open
-`http://127.0.0.1:5178`; Vite proxies API and WebSocket requests to the backend. Press
+the Rust API on `127.0.0.1:8081` and Vite on `0.0.0.0:5179`. Open
+`http://127.0.0.1:5179`; Vite proxies API and WebSocket requests to the backend. Press
 Ctrl+C to stop both services. Frontend changes hot reload; restart after Rust changes.
-Use `task dev WEB_PORT=5179 API_PORT=8082` to override ports, or run `task dev:backend`
-and `task dev:frontend` separately. For a breaking schema switch, pass
+To start them separately, run `task dev:backend` and `task dev:frontend`.
+For a breaking schema switch, pass
 `DATA_DIR=/path/to/new-data` to `task dev` / `task dev:backend`.
 
 `task preview` builds and serves only the production frontend on `0.0.0.0:5178`.
 It proxies `/api` and `/rpc` to the existing API on `127.0.0.1:8081` and does not
-start the backend. Use `WEB_PORT` and `API_PORT` to override these ports.
+start the backend. It can run alongside `task dev` without port overrides.
 
 The equivalent manual commands (run Vite and Cargo in separate terminals) are:
 
@@ -446,7 +459,7 @@ backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-ta
 and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
 it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
 conflicts against production RPC/SQLite. Run `node branch-recovery.test.js` with `ASH_WEB_TEST_URL`
-pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v15: explicit
+pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v16: explicit
 confirmation reuses the stored parameters, unknown outcomes retain them, and known conflicts unlock
 the composer without clearing the draft. `src/recovery.test.ts` and `src/session-recovery.test.ts`
 test the real request/transaction boundaries with fake-indexeddb.
@@ -486,8 +499,16 @@ Run `npm run test:board-actions` against an isolated browser fixture with `ASH_W
 to verify these persistent operations. `npm run test:board` also covers narrow-screen draft drawers,
 creation across layout switches, stale copy completions and live menu availability using controlled RPC.
 Recent sections initially show six sessions with a more button, as do project lists.
-Each group resets its displayed range to six when
-collapsed; the selected session remains included. Extra rows are not restored after remount. The
+In the sidebar's project groups, a root session's context menu can archive it and all roots below it
+in the complete project list, including rows behind “更多会话”. The confirmation fixes the IDs and
+revisions before submission; `session/archiveBatch` commits them together or leaves them unchanged.
+The action neither crosses project boundaries nor archives child Agents. Archived sessions can be
+restored individually in Settings. Run `npm run test:archive-batch` against an isolated browser fixture
+with `ASH_WEB_TEST_PROJECT` set to verify the batch behavior.
+Each group resets its displayed range to six when collapsed. The sidebar's “最近” follows
+activity, not selection: opening an older session in a project neither adds it here nor expands
+its Agent tree here. Project lists and board groups still keep the selected session in range.
+Extra rows are not restored after remount. The
 sidebar (including project groups and child-Agent subtrees) and the board use the same ordering:
 running or stopping sessions first, then descending `updated_at` with stable ID ties. The board
 information panel's Agent tree instead uses ascending `created_at` with stable ID ties, so execution
@@ -661,10 +682,10 @@ are required. The page must remain open; server Web Push for closed pages is not
 
 The client subscribes to the project registry and complete project summaries. A Session snapshot
 contains a bounded recent-history page, the first queue page, branch cursors, lightweight active
-message and Agent/communication summaries, and configuration/usage. Earlier history, additional queue
-items, communication previews and process Parts load through scoped page requests. Full tool inputs
-and results load on disclosure. Snapshots, pages and later changes install through the same
-observation stream; project scopes do not load message bodies.
+Turn and Agent summaries, and configuration/usage. Earlier history, additional queue items and
+process items load through scoped page requests. Full tool inputs and results load on disclosure.
+Snapshots, pages and later changes install through the same observation stream; project scopes do not
+load message bodies.
 
 One client owner manages subscriptions for current and bound Agent panels, shares identical scopes
 and restores every still-used scope after reconnect. Components render state; they do not own model
@@ -1059,7 +1080,7 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. 
 suite list above for source-module checks; pagination, progressive-history and large-message suites
 can use production assets.
 
-当前在线 JSON-RPC 协议为 v15，SQLite schema 为 28；旧协议版本不兼容，旧数据库须按
+当前在线 JSON-RPC 协议为 v16，SQLite schema 为 35；旧协议版本不兼容，旧数据库须按
 [MIGRATING.md](../MIGRATING.md) 的说明离线迁移。以下 v12 / schema 23 内容保留为历史记录。
 
 工具详情使用协议 v12：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
@@ -1077,7 +1098,7 @@ Section 以 source/key 标识，null 撤销、空字符串保留为空正文；E
 Run `node web/prompt-context.test.js` against an isolated Vite URL (`ASH_WEB_TEST_URL`) to check
 Section/Environment disclosures, historical environment values and retained context DOM/focus after later replies.
 
-### Unified input (RPC 15)
+### Unified input
 
 Inputs expose a typed source and submit mode; provider role `user` does not imply a human author.
 `session/send` requires an explicit mode (followup, steer or inject); `session/promote` promotes
@@ -1086,9 +1107,10 @@ inputs (any source): it is set to the later of the stored and enqueue times, nev
 recalculated from history. Inject, execution completion, recovery and reads leave it unchanged.
 The input lead uses the source and submit mode: a human followup has none, a human steer is labeled
 补充, and Agent reports and cancellations link back to the source session. Placement does not add
-another label. The collaboration panel loads an expanded input through `session/itemDetail` under
-its existing observation. Tool results contain only tool output and metadata. Context updates are
-process summaries, not user bubbles. See [COLLABORATION.md](../COLLABORATION.md) for the tool contracts.
+another label. Collaborator inputs appear in the recipient’s pending queue or execution transcript,
+not in a separate right-sidebar history. The session overview shows the Agent tree and status. Tool
+results contain only tool output and metadata. Context updates are process summaries, not user bubbles.
+See [COLLABORATION.md](../COLLABORATION.md) for the tool contracts.
 
 ### Conversation process pagination
 

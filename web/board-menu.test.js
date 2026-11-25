@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeSession, mockRpc, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -10,17 +10,17 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'menu-project', directory: '/fixture/menu', name: '菜单回归', archived: false };
-const watched = makeSession('watched', project.id, { title: '当前会话' });
-let target = makeSession('background', project.id, {
+const watched = makeTurnSession('watched', project.id, { title: '当前会话' });
+let target = makeTurnSession('background', project.id, {
   title: '后台会话',
-  active_message_id: 'background-run',
+  active_turn_id: 'background-run',
 });
 let serial = 0,
   projectSubscription;
-const sockets = await mockRpc(page, (call) => {
+const sockets = await mockTurnRpc(page, (call) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 15, instance_id: 'fixture-instance' };
+      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -35,13 +35,7 @@ const sockets = await mockRpc(page, (call) => {
       );
       return {
         subscription_id,
-        snapshot: {
-          scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : scope.kind === 'project' ? [watched, target] : [watched],
-          messages: [],
-          branches: [],
-        },
+        snapshot: turnSnapshot(scope, [project], [watched, target]),
       };
     }
     default:
@@ -53,7 +47,7 @@ async function update(running) {
   target = {
     ...target,
     revision: String(Number(target.revision) + 1),
-    active_message_id: running ? `background-run-${target.revision}` : null,
+    active_turn_id: running ? `background-run-${target.revision}` : null,
   };
   for (const socket of sockets)
     socket.send(
@@ -65,8 +59,10 @@ async function update(running) {
     );
 }
 try {
-  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/${watched.id}`);
-  await waitForApp(page);
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/${watched.id}`, {
+    waitUntil: 'commit',
+  });
+
   await page.locator('#message-input').fill('保留当前会话草稿');
   await page.getByRole('link', { name: '看板', exact: true }).click();
   await page.locator(`[data-board-project] .agent-card[data-session="${watched.id}"]`).click();

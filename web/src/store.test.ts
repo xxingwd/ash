@@ -8,14 +8,15 @@ import {
   openedSession,
   phaseLabel,
   projectRegistry,
+  projects,
   orderProjects,
   sessionsFor,
   ui,
   unread,
   observeView,
   outcomeLabel,
-  sessionCounts,
-  sessionFamily,
+  sessionChildren,
+  sessionDescendantCounts,
   visibleSessionIds,
   paneShows,
   previewView,
@@ -24,6 +25,8 @@ import {
 } from './store';
 import { visitProject, visitSession, completeSession, projectViews, sessionViews } from './session-view';
 import type { Session } from './protocol';
+
+const putSession = (view: Session) => facts.apply({ kind: 'session', view });
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
@@ -66,7 +69,7 @@ describe('session activity ordering', () => {
   });
   const order = () => sessionsFor(project).map((s) => s.id);
   afterEach(() => {
-    facts.sessions.clear();
+    facts.resetInstance();
     unread.clear();
   });
 
@@ -80,7 +83,7 @@ describe('session activity ordering', () => {
     ];
     unread.add('unread-old');
     unread.add('unread-running');
-    for (const row of rows) facts.sessions.set(row.id, row);
+    for (const row of rows) putSession(row);
     const expected = ['running-new', 'unread-running', 'running-old', 'idle', 'unread-old'];
     expect(order()).toEqual(expected);
     unread.clear();
@@ -89,15 +92,15 @@ describe('session activity ordering', () => {
 
   it('marks only new execution results unread and keeps unread when the next execution starts', () => {
     const idle = session('s', '1');
-    facts.sessions.set('s', idle);
+    putSession(idle);
     const running = { ...idle, active_turn_id: 'execution' };
     observeView(running);
     expect(unread.has('s')).toBe(false);
-    facts.sessions.set('s', running);
+    putSession(running);
     const finished = { ...idle, last_result: { kind: 'stopped' as const, reason: 'end_turn' as const } };
     observeView(finished);
     expect(unread.has('s')).toBe(true);
-    facts.sessions.set('s', finished);
+    putSession(finished);
     observeView({ ...running, active_turn_id: 'next' });
     expect(unread.has('s')).toBe(true);
     unread.clear();
@@ -111,7 +114,7 @@ describe('session activity ordering', () => {
 
   it('does not mark a branch switch or internal compaction as a new unread result', () => {
     const active = session('s', '1', { active_turn_id: 'r' });
-    facts.sessions.set('s', active);
+    putSession(active);
     const finished = {
       ...active,
       active_turn_id: null,
@@ -119,7 +122,7 @@ describe('session activity ordering', () => {
     };
     observeView({ ...finished, selected_branch_id: 'other' });
     expect(unread.size).toBe(0);
-    facts.sessions.set('s', {
+    putSession({
       ...active,
       current_step: { id: 'summary', body: { kind: 'summary', phase: 'running' } },
     });
@@ -129,17 +132,45 @@ describe('session activity ordering', () => {
 
   it('counts descendants without changing a parent execution state or activity time', () => {
     const root = session('root', '1');
+    const child = session('child', '9', { parent_id: 'root', root_id: 'root', active_turn_id: 'r' });
     for (const s of [
       root,
-      session('child', '9', { parent_id: 'root', root_id: 'root', active_turn_id: 'r' }),
+      child,
       session('grandchild', '8', { parent_id: 'child', root_id: 'root' }),
       session('archived', '9', { parent_id: 'root', root_id: 'root', archived: true }),
+      session('other-root', '1'),
     ])
-      facts.sessions.set(s.id, s);
-    unread.add('grandchild');
-    expect(sessionCounts(sessionFamily('root'))).toEqual({ unread: 1, running: 1 });
+      putSession(s);
+    const members = sessionChildren('root');
+    expect(members).toEqual(['child']);
+    expect(sessionChildren('child')).toEqual(['grandchild']);
+    expect(sessionDescendantCounts().get('root')).toEqual({ total: 2, running: 1 });
+    expect(sessionDescendantCounts().get('child')).toEqual({ total: 1, running: 0 });
     expect(root.active_turn_id).toBeNull();
     expect(root.updated_at).toBe('1');
+
+    putSession({ ...child, active_turn_id: null, stopping: true });
+    projects.publish();
+    expect(sessionChildren('root')).toBe(members);
+    expect(sessionDescendantCounts().get('root')).toEqual({ total: 2, running: 1 });
+
+    facts.apply({ kind: 'sessions_archived', sessions: [{ session_id: 'child', revision: '1' }] });
+    expect(sessionDescendantCounts().has('root')).toBe(false);
+
+    putSession(child);
+    facts.apply({ kind: 'session_deleted', session_id: 'grandchild' });
+    expect(sessionDescendantCounts().get('root')).toEqual({ total: 1, running: 1 });
+    expect(sessionDescendantCounts().has('child')).toBe(false);
+    facts.resetInstance();
+    expect(sessionDescendantCounts().size).toBe(0);
+  });
+
+  it('counts deeply nested sessions without using the JavaScript call stack', () => {
+    const depth = 10_000;
+    putSession(session('0', '1'));
+    for (let i = 1; i <= depth; i++)
+      putSession(session(String(i), '1', { parent_id: String(i - 1), root_id: '0' }));
+    expect(sessionDescendantCounts().get('0')).toEqual({ total: depth, running: 0 });
   });
 
   it('preserves project registry order regardless of session activity or the opened project', async () => {
@@ -150,14 +181,14 @@ describe('session activity ordering', () => {
     try {
       expect(ui.projects.map((p) => p.id)).toEqual(expected);
       const root = session('root', '1');
-      facts.sessions.set(root.id, root);
+      putSession(root);
       const q = session('qroot', '2', { project_id: 'q' });
-      facts.sessions.set(q.id, q);
+      putSession(q);
       expect(ui.projects.map((p) => p.id)).toEqual(expected);
       const child = session('child', '3', { parent_id: 'root', root_id: 'root' });
-      facts.sessions.set(child.id, child);
+      putSession(child);
       expect(ui.projects.map((p) => p.id)).toEqual(expected);
-      facts.sessions.set(child.id, { ...child, archived: true });
+      putSession({ ...child, archived: true });
       ui.opened = await visitSession(q.id, other);
       expect(ui.projects.map((p) => p.id)).toEqual(expected);
     } finally {
@@ -234,7 +265,7 @@ describe('session activity ordering', () => {
     });
     const newest = session('b', '2026-10-22T00:00:00.000000000Z');
     const tied = session('a', newest.updated_at);
-    for (const s of [oldest, newest, tied]) facts.sessions.set(s.id, s);
+    for (const s of [oldest, newest, tied]) putSession(s);
     expect(order()).toEqual(['a', 'b', 'old']);
     facts.apply({ kind: 'session', view: { ...oldest, updated_at: '2026-10-23T00:00:00.000000000Z' } });
     expect(order()).toEqual(['old', 'a', 'b']);
@@ -243,15 +274,14 @@ describe('session activity ordering', () => {
   it('restores the same order from a differently ordered project snapshot', () => {
     const old = session('old', '2026-10-20T00:00:00.000000000Z');
     const recent = session('recent', '2026-10-22T00:00:00.000000000Z');
-    facts.sessions.set(old.id, old);
-    facts.sessions.set(recent.id, recent);
+    putSession(old);
+    putSession(recent);
     const expected = order();
-    facts.sessions.clear();
+    facts.resetInstance();
     facts.install({
       history: null,
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [recent, old],
@@ -269,7 +299,7 @@ describe('session activity ordering', () => {
     const archived = session('archived', recent.updated_at, { archived: true });
     const child = session('child', recent.updated_at, { parent_id: old.id, root_id: old.id });
     const other = session('other', recent.updated_at, { project_id: 'elsewhere' });
-    for (const s of [old, recent, archived, child, other]) facts.sessions.set(s.id, s);
+    for (const s of [old, recent, archived, child, other]) putSession(s);
     expect(order()).toEqual(['fraction', 'whole']);
   });
 });
@@ -337,21 +367,20 @@ describe('single canonical session state', () => {
     };
     const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
     projectRegistry.set('p', project);
-    facts.sessions.set('s', session);
+    putSession(session);
     ui.opened = await visitSession('s', project);
     expect(openedProject()).toBe(project);
     expect(openedSession()).toBe(session);
     expect(sessionsFor(project)).toEqual([{ id: 's', title: '新会话' }]);
-    facts.sessions.set('s', { ...session, title: 'updated' });
+    putSession({ ...session, title: 'updated' });
     expect(openedSession()?.title).toBe('updated');
     expect(sessionsFor(project)[0].title).toBe('updated');
-    facts.sessions.set('s', { ...session, archived: true });
+    putSession({ ...session, archived: true });
     expect(sessionsFor(project)).toEqual([]);
     facts.install({
       history: null,
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [],
@@ -362,7 +391,7 @@ describe('single canonical session state', () => {
     expect(openedSession()).toBeNull();
     ui.opened = null;
     expect(openedProject()).toBeNull();
-    facts.sessions.clear();
+    facts.resetInstance();
     projectRegistry.clear();
     sessionViews.clear();
     ui.surface = { kind: 'session' };

@@ -411,7 +411,6 @@ try {
           history: null,
           queue_range_id: null,
           queue_next: null,
-          communications: { entries: [], before: null },
           branches:
             scope.kind === 'session'
               ? [{ id: `${scope.session_id}-branch`, session_id: scope.session_id, fork: null, head: null }]
@@ -419,7 +418,7 @@ try {
         });
         switch (call.method) {
           case 'initialize':
-            return { protocol_version: 15, instance_id: 'bot-styles-fixture' };
+            return { protocol_version: 16, instance_id: 'bot-styles-fixture' };
           case 'model/list':
             return { current: botSession.model, choices: [] };
           case 'terminal/list':

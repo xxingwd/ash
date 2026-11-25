@@ -10,7 +10,12 @@ import { BoardLayout } from './components/agent-board';
 import { ResizeHandle } from './components/resize-handle';
 import { collapsed, widths, constrainWidths } from './layout';
 import { header, openedProject, ui } from './store';
-import { DeleteSessionDialog, ProjectDialog, RenameSessionDialog } from './components/dialogs';
+import {
+  ArchiveBatchDialog,
+  DeleteSessionDialog,
+  ProjectDialog,
+  RenameSessionDialog,
+} from './components/dialogs';
 import { SettingsDialog } from './components/settings-dialog';
 import { CommandPalette } from './components/command-palette';
 import { ToastRegion } from './components/feedback';
@@ -93,6 +98,7 @@ export function App() {
       <RenameSessionDialog />
       <SettingsDialog />
       <DeleteSessionDialog />
+      <ArchiveBatchDialog />
       <CommandPalette />
       <ToastRegion />
     </>

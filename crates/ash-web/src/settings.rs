@@ -58,11 +58,7 @@ pub(super) async fn save_models(
     State(state): State<WebState>,
     Json(config): Json<ModelConfiguration>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .app
-        .save_model_configuration(config)
-        .await
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    state.app.save_model_configuration(config).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -82,11 +78,7 @@ pub(super) async fn save_extensions(
     State(state): State<WebState>,
     Json(config): Json<ExtensionConfiguration>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .app
-        .save_extension_configuration(config)
-        .await
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    state.app.save_extension_configuration(config).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

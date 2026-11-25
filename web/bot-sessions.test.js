@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { botRestView, makeSession, selectField, waitForApp } from './test-helpers.js';
+import { botRestView, makeSession, selectField } from './test-helpers.js';
 
 const workspace = { id: 'hidden', directory: '/fixture/bot', name: 'Bot workspace', archived: false };
 const web = makeSession('web', workspace.id, { title: 'Web chat', bot_enabled: true });
@@ -98,7 +98,7 @@ try {
     return {
       scope,
       sessions,
-      projects: scope.kind === 'projects' ? [] : [workspace],
+      projects: [], // Bot workspaces are hidden from observation project lists.
       branches: sessions.map((session) => ({
         id: session.selected_branch_id,
         session_id: session.id,
@@ -110,7 +110,6 @@ try {
       history: null,
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
     };
   };
   await page.routeWebSocket('**/rpc', (socket) => {
@@ -147,7 +146,7 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-sessions', protocol_version: 15 }
+          ? { instance_id: 'bot-sessions', protocol_version: 16 }
           : method === 'session/read'
             ? snapshot({ kind: 'session', session_id: params.session_id })
             : method === 'terminal/list'
@@ -244,9 +243,8 @@ try {
   });
 
   await page.goto(`${server.resolvedUrls.local[0]}sessions/${external.id}`);
-  await waitForApp(page);
-  assert.ok(calls.some(([, path]) => path === `/api/bot-sessions/${external.id}/bot`));
   await page.getByRole('heading', { name: external.title }).waitFor();
+  assert.ok(calls.some(([, path]) => path === `/api/bot-sessions/${external.id}/bot`));
   assert.equal(await page.locator('.composer').count(), 0);
   const externalRow = page.locator(`[data-bot-session="${external.id}"]`);
   await externalRow.getByText(external.title, { exact: true }).waitFor();

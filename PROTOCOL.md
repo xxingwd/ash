@@ -1,12 +1,18 @@
-# Ash Web 协议 v15
+# Ash Web 协议 v16
 
-本协议是破坏性 Turn/Item 切换；客户端与服务端必须同步升级。`initialize` 仅接受版本 15，版本 14 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
+客户端与服务端必须同步升级。`initialize` 仅接受版本 16，版本 15 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
+
+RPC 16 退役右侧栏专用的协作历史投影：快照不再包含 `communications`，不再发送 `communications` 页或 `communication` 事件；`session/communications` 不保留别名，返回 `-32601`。协作输入仍通过会话的队列与 Turn／Item 历史公开，原有协作执行和持久数据不变。
 
 ## 传输和身份
 
 应用 WebSocket 为 `/rpc`，使用 JSON-RPC 2.0；PTY、文件、Git 和设置使用独立资源。Origin 存在时仅接受 HTTP(S) 且 authority 与 Host 一致；`Sec-Fetch-Site: cross-site` 拒绝，不信任转发 Host 头。同源检查不是认证，也不能防 DNS rebinding；远程部署必须使用外部访问控制。
 
-请求须有 id 和具名参数；无 id 的业务 notification 不执行。网络 request id 仅关联一次 RPC，`subscription_id` 仅在当前连接有效；`request_id` 关联一次订阅读取。SessionId、BranchId、TurnId、ItemId 是不同类型的不透明 UUID，不能互换；revision 和 queue_order 使用十进制字符串。Session 的 `project_id` 是产品归属，`workspace_id` 是固定资源身份，`root_id`／`parent_id` 标识协作控制域。不同请求可并发，长操作不会阻塞控制请求接收；单 writer 有序输出响应、snapshot、page 和 event。连接断开意味着在途写入结果未知，不能当作事务失败。
+请求须有 id 和具名参数；无 id 的业务 notification 不执行。网络 request id 仅关联一次 RPC，`subscription_id` 仅在当前连接有效；`request_id` 关联一次订阅读取。SessionId、BranchId、TurnId、ItemId 是不同类型的不透明 UUID，不能互换；revision 和 queue_order 使用十进制字符串。Session 的 `project_id` 是产品归属，`workspace_id` 是固定资源身份，`root_id`／`parent_id` 标识协作控制域。不同请求可并发，长操作不会阻塞独立控制请求的收发；单 writer 发送已就绪的帧，观察内容仍按观察 FIFO 交付。连接断开意味着在途写入结果未知，不能当作事务失败。
+
+允许普通 batch 和纯观察 batch。会产生 `snapshot` 或 `page` 的调用（`subscription/subscribe` 及下文列出的异步分页读取）不能与其他方法混装，包括 `subscription/cancelRead`、`subscription/releaseRange` 和 `subscription/unsubscribe`。batch 最多 32 个成员；在此限制内，混装在检查在途上限前整批拒绝，每个有效调用按原 id 返回 `-32602`，不执行任何成员。每连接最多 16 个在途请求，单条请求或整个 batch 各占一个名额；batch 超过 32 个成员，或通过上述检查的请求无可用名额时，返回一条 `id:null` 的 `Overloaded` 错误。
+
+单条请求或纯观察 batch 的回执先于对应的 `snapshot`／`page`（包括错误页和取消页）；其他独立 RPC 的回执无需等待。一次尚未回执的读取使用同一个 `(subscription_id, request_id)` 再次提交会返回 `Conflict`。
 
 Rust 显式转换公开 DTO；provider continuation、私有 provider 数据、凭据、内部 prompt 和图片字节不进入公开概览或详情。输入图片提交为 base64，读取使用按 SessionId、ItemId、content_index 核验的 HTTP 资源。
 
@@ -121,7 +127,7 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| `initialize` | `{protocol_version:15}` → `{protocol_version:15,instance_id}` |
+| `initialize` | `{protocol_version:16}` → `{protocol_version:16,instance_id}` |
 | `project/list`、`project/read` | `{}`；`{project_id}` → 项目列表／项目 |
 | `project/create`、`project/rename` | `{directory,name?}`；`{project_id,name?}` |
 | `project/reorder`、`project/remove` | `{project_id,before_project_id?}`；`{project_id}` → null |
@@ -142,6 +148,7 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `session/edit` | `{session_id,item_id,branch_id,expected_revision}` → BranchChange |
 | `branch/select` | `{session_id,branch_id,expected_revision}` → BranchChange |
 | `session/setModel`、`session/rename`、`session/setArchived` | `{session_id,model\|title\|archived,expected_revision}` → null |
+| `session/archiveBatch` | `{project_id,sessions:[{session_id,expected_revision}]}` → null |
 | `subscription/subscribe` | `{scope,history_limit?}` → `{subscription_id}`；随后 snapshot notification |
 | `session/history` | `{subscription_id,request_id,branch_id,position,limit?}` → null，异步 history page |
 | `session/timeline` | `{subscription_id,request_id,session_id,turn_id,position}` → null，异步 timeline 目录页 |
@@ -149,7 +156,6 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `session/items` | `{subscription_id,request_id,session_id,turn_id,position}` → null，异步平铺 items page |
 | `session/itemDetail` | `{subscription_id,request_id,session_id,item_id}` → null，异步 item_detail page |
 | `session/queue` | `{subscription_id,request_id,branch_id,after?}` → null，异步 queue page |
-| `session/communications` | `{subscription_id,request_id,before?}` → null，异步 communications page |
 | `session/debugTurns` | `{subscription_id,request_id,session_id,branch_id?,before?}` → null，异步 debug_turns page |
 | `session/debugItems` | `{subscription_id,request_id,session_id,branch_id?,turn_id,position}` → null，异步 debug_items page |
 | `session/debugItemDetail` | `{subscription_id,request_id,session_id,branch_id?,item_id}` → null，异步 debug_item_detail |
@@ -157,6 +163,8 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `subscription/unsubscribe` | `{subscription_id}` → null，不取消执行 |
 
 项目排序保存在服务端；`before_project_id:null` 表示末尾，保存后不广播排序事件。模型默认与子默认也不广播，其他客户端在重新读取时获取。新子 Agent 未指定模型时使用子默认，未配置则使用普通默认；修改默认不批量更改已有 Session。
+
+`session/archiveBatch` 只归档客户端快照明确列出的会话，不重新计算列表或递归归档子会话。`sessions` 须非空且无重复，每项必须是该 `project_id` 下未归档的根会话，且仍匹配 `expected_revision`。会话或项目不存在返回 `NotFound`，跨项目或非根返回 `Forbidden`，已归档或版本过期返回 `Conflict`，待完成分支操作返回 `Busy`，空批次或重复身份返回 `InvalidParams`。整批在一个事务内保存，每项仅设置 `archived=true` 并增加 revision，不改变 `updated_at`；任何失败均不部分归档。和单条归档一样，提交后解除相应 Goal 的续跑授权，不取消已经运行的 Turn。
 
 `session/send` 的 `input={content:[{kind:"text",text}|{kind:"image",media_type,data}]}`，mode 必须显式为 `followup`、`steer` 或 `inject`。返回 null 只证明入队，不证明执行。保存原 BranchId、Input ItemId、原始 mode 和输入用于重试；同身份同请求幂等，变更内容、原 mode 或分支冲突。Followup 等待下一次执行；Steer／Inject 在活动执行安全边界接收，Inject 不自动唤醒空闲会话。Promote 针对确定 Turn 的排队用户 Followup，不改原始提交身份；未消费时可回退。`withdraw` 撤回未领取且未预留的用户输入；`cancelInput` 与 `cancel` 取消执行，不等于撤回。
 
@@ -193,7 +201,9 @@ Turn 是输入排队或一次执行的身份；`state.kind` 为 `pending {first_
 
 ## 快照、分页与变化
 
-`Scope` 为 projects、project 或 session。Snapshot 有 `projects,sessions,branches,turns,items,history,queue_next,queue_range_id,communications`；session 快照的 history 可为 null。`TurnHistoryRange` 含 `range_id,branch_id,visible_cursor,visible_ends,turn_ids,before,after,messages_complete`；visible_ends 与 turn_ids 一一对应，是每个 Turn 的精确可见边界，不能因数组已返回就假定所有正文已加载。`messages_complete` 表示相关消息概览是否完整，不代表无限正文或详情已载入。队列页有独立 range，不能因历史刷新丢弃队列。
+会话观察的首份快照在 `projects` 中带回该会话的产品归属项目（若该项目在项目列表中可见），不包含其它项目或执行工作区。Bot 专属隐藏项目保持为空。客户端可据此独立加载中间会话，无须先订阅侧栏项目列表。
+
+`Scope` 为 projects、project 或 session。Snapshot 有 `projects,sessions,branches,turns,items,history,queue_next,queue_range_id`；session 快照的 history 可为 null。`TurnHistoryRange` 含 `range_id,branch_id,visible_cursor,visible_ends,turn_ids,before,after,messages_complete`；visible_ends 与 turn_ids 一一对应，是每个 Turn 的精确可见边界，不能因数组已返回就假定所有正文已加载。`messages_complete` 表示相关消息概览是否完整，不代表无限正文或详情已载入。队列页有独立 range，不能因历史刷新丢弃队列。
 
 HistoryPosition 为 latest、before/anchor/after `{turn_id}`；limit 默认为 20，范围 1–20，UI 订阅可指定 5。ItemPosition 为 latest 或 before/anchor/after `{cursor:{turn_id,item_id,position}}`；ItemPage 最多 50 条，`ItemRange {start,end}` 是持久 position 的半开区间 `[start,end)`，包含可为非连续的位置，不是以 ItemId 或数组索引代替位置。before/after 是游标；页面和索引范围用于证明可见性，不应把所有其他分支事实拼入当前正文。
 
@@ -201,9 +211,11 @@ ItemOverview 的 message content 最多 64 项、单条文字概览最多 16 KiB
 
 工具概览包含 `call_id,name,description,phase,resource,waiting_for_agent`。description 是工具生产者提供的摘要，最多 160 个 Unicode 字符；它不是完整参数，也不保证脱敏。概览不读取完整 input/result；无资源的命令、搜索及 MCP 调用可直接显示该摘要。`item_detail` 的工具 body 另含 `input` 与 `result`：Preparing 的两者为 null，Running 有输入、无结果，Finished 的结果为 `{Ok:{text,attachments,...}}` 或 `{Err:string}`。成功输入可以是 JSON null，不能仅以 input 为 null 判断尚未执行。图片附件仍按 ItemId 与原 attachments 索引从资源接口读取，不把图片字节塞回概览。
 
-这些读取先返回 RPC null acknowledgement；结果以 `page` notification 的 `{subscription_id,request_id,page}` 通过同一观察流有序交付。ReadPage kind 为 `history`、`timeline`、`items`、`item_detail`、`queue`、`communications`、`debug_turns`、`debug_items`、`debug_item_detail` 或 `error`。读取错误通过 `error {kind,message,item_id}` 表达。history／timeline／items／queue／item_detail 安装相应 range／详情租约以接收后续变更；使用完调用 releaseRange，取消在途读取用 cancelRead。范围不再需要时释放，不能因收到其他范围而擅自延长可见性。
+这些读取先返回 RPC null acknowledgement；结果以 `page` notification 的 `{subscription_id,request_id,page}` 通过同一观察流有序交付。ReadPage kind 为 `history`、`timeline`、`items`、`item_detail`、`queue`、`debug_turns`、`debug_items`、`debug_item_detail` 或 `error`。读取错误通过 `error {kind,message,item_id}` 表达。history／timeline／items／queue／item_detail 安装相应 range／详情租约以接收后续变更；使用完调用 releaseRange，取消在途读取用 cancelRead。范围不再需要时释放，不能因收到其他范围而擅自延长可见性。
 
-`event` notification 包含 subscription_id 和 Change：project、session、session_deleted、branch、turn_baseline、item_baseline、communication、queue_changed、turn_update、item_update、item_detail_update、items_removed、timeline_changed。活跃 Turn 的 baseline 与 Item baseline 各自有 range_id；客户端需以业务 ID 合并而不是以对象／数组身份替换整个历史。详情增量为 `text_append {content_index,utf16_offset,text}`、`reasoning_append {utf16_offset,text}` 或 `replace {detail:ItemDetail}`；Rust 的 Box 不产生 JSON 包装。offset 使用 UTF-16 code unit；出现缺口或不匹配须重新读取基线，不能盲目拼接；已 confirmed 原始内容不随迟到增量改写。连接和订阅释放不取消执行。
+`event` notification 包含 subscription_id 和 Change：project、session、sessions_archived、session_deleted、branch、turn_baseline、item_baseline、queue_changed、turn_update、item_update、item_detail_update、items_removed、timeline_changed。活跃 Turn 的 baseline 与 Item baseline 各自有 range_id；客户端需以业务 ID 合并而不是以对象／数组身份替换整个历史。详情增量为 `text_append {content_index,utf16_offset,text}`、`reasoning_append {utf16_offset,text}` 或 `replace {detail:ItemDetail}`；Rust 的 Box 不产生 JSON 包装。offset 使用 UTF-16 code unit；出现缺口或不匹配须重新读取基线，不能盲目拼接；已 confirmed 原始内容不随迟到增量改写。连接和订阅释放不取消执行。
+
+`sessions_archived {sessions:[{session_id,revision}]}` 只在整批提交后发出。项目订阅单次收到整个批次，会话订阅只收到范围内的根会话变更；同一连接先发项目事件。客户端应一次合并整个事件，只更新这些会话的 `archived=true` 和 revision，保留其他事实。
 
 ### Debug 固定读取
 
@@ -236,7 +248,7 @@ chunks and a 64 KiB unacknowledged window; after xterm consumes bytes, the same 
 A WebSocket close releases only its attach client. `{"type":"detached"}` replaces the old `exit`
 control; refresh the live list to distinguish Shell exit from detach. Hidden panels detach, showing
 one reconnects to the existing TerminalId, and unexpected disconnects have three bounded retries.
-Old/new terminal clients and servers must be upgraded together; RPC v15 does not independently
+Old/new terminal clients and servers must be upgraded together; RPC v16 does not independently
 negotiate this WebSocket resource framing. See [terminal integration](docs/terminal-integration.md).
 Use `terminal/stop` for explicit termination, affecting every attached browser.
 Terminal list reads on panel open, project restoration, focus and RPC reconnection refresh local tabs.

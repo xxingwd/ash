@@ -1,0 +1,49 @@
+.state {
+  min-block-size: 100%;
+  display: grid;
+  justify-items: center;
+  align-content: safe center;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  text-align: center;
+}
+
+.mark {
+  display: grid;
+  place-items: center;
+  inline-size: var(--control-height-touch);
+  block-size: var(--control-height-touch);
+  border: 1px solid var(--line);
+  border-radius: var(--field-radius);
+  color: var(--muted);
+}
+
+.mark > svg {
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+}
+
+.copy {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.copy h2 {
+  margin: 0;
+  font-size: var(--font-size-title);
+  font-weight: 600;
+}
+
+.copy p,
+.loading {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-description);
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}

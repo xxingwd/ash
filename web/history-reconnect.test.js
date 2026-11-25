@@ -85,7 +85,7 @@ try {
       const { id, method, params } = JSON.parse(String(raw));
       switch (method) {
         case 'initialize':
-          send({ id, result: { protocol_version: 15, instance_id: 'same-runtime' } });
+          send({ id, result: { protocol_version: 16, instance_id: 'same-runtime' } });
           break;
         case 'subscription/subscribe': {
           const scope = params.scope;
@@ -110,7 +110,6 @@ try {
             history: reading ? initial.range : null,
             queue_range_id: null,
             queue_next: null,
-            communications: { entries: [], before: null },
           };
           send({ id, result: { subscription_id } });
           send({ method: 'snapshot', params: { subscription_id, snapshot } });

@@ -112,7 +112,6 @@ it('keeps a started turn and its streamed items visible on the selected branch',
     history: range,
     queue_next: null,
     queue_range_id: null,
-    communications: { entries: [], before: null },
   } satisfies Snapshot);
   const events: Change[] = [
     { kind: 'turn_baseline', range_id: 'new-turn-range', turn: running },

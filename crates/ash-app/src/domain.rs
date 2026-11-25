@@ -88,8 +88,21 @@ pub struct Snapshot {
     pub history: Option<crate::TurnHistoryRange>,
     pub queue_next: Option<ash_core::QueueOrder>,
     pub queue_range_id: Option<String>,
-    pub communications: crate::CommunicationPage,
 }
+/// A root session and the revision captured when the batch was selected.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionArchiveTarget {
+    pub session_id: SessionId,
+    pub expected_revision: u64,
+}
+
+/// The committed metadata delta for one session in an archive batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ArchivedSession {
+    pub session_id: SessionId,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
@@ -98,6 +111,9 @@ pub enum Change {
     },
     Session {
         view: Box<SessionView>,
+    },
+    SessionsArchived {
+        sessions: Vec<ArchivedSession>,
     },
     SessionDeleted {
         session_id: SessionId,
@@ -112,9 +128,6 @@ pub enum Change {
     ItemBaseline {
         range_id: String,
         item: crate::ItemOverview,
-    },
-    Communication {
-        preview: crate::CommunicationPreview,
     },
     QueueChanged {
         session_id: SessionId,

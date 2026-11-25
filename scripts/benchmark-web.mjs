@@ -21,24 +21,10 @@ for (let i = 2; i < process.argv.length; i += 2) {
 }
 for (const key of ['runs', 'updates', 'cpu', 'interval'])
   assert.ok(Number.isInteger(options[key]) && options[key] > 0);
-const require = createRequire(join(root, 'web-new/package.json'));
+const require = createRequire(join(root, 'web/package.json'));
 const { chromium } = require('playwright');
-const clients = [
-  {
-    name: 'solid',
-    dir: 'web',
-    message: '#message-m19',
-    row: '.session-row[data-session="s1"]',
-    inputName: '向 Ash 发送消息',
-  },
-  {
-    name: 'react',
-    dir: 'web-new',
-    message: '[data-message-id="m19"]',
-    row: '[data-session-id="s1"]',
-    inputName: '消息',
-  },
-];
+const protocolVersion = 16;
+const client = { name: 'solid', dir: 'web' };
 const scenarios = ['history-open', 'stream-prose', 'stream-markdown', 'session-status', 'stream-burst'];
 await mkdir(options.out, { recursive: true });
 const snapshot = join(options.out, 'snapshot');
@@ -71,20 +57,18 @@ async function files(directory) {
   }
   return found.sort();
 }
-const sourceHashes = {};
-for (const client of clients) {
-  const from = join(root, client.dir),
-    to = join(snapshot, client.dir);
-  await cp(from, to, {
-    recursive: true,
-    filter: (path) =>
-      !['node_modules', 'dist', 'tmp', '.vite'].includes(path.slice(from.length + 1).split('/')[0]),
-  });
-  const hash = createHash('sha256');
-  for (const path of await files(to)) hash.update(path.slice(to.length)).update(await readFile(path));
-  sourceHashes[client.dir] = hash.digest('hex');
-  await symlink(await realpath(join(from, 'node_modules')), join(to, 'node_modules'), 'dir');
-}
+const source = join(root, client.dir);
+const sourceSnapshot = join(snapshot, client.dir);
+await cp(source, sourceSnapshot, {
+  recursive: true,
+  filter: (path) =>
+    !['node_modules', 'dist', 'tmp', '.vite'].includes(path.slice(source.length + 1).split('/')[0]),
+});
+const hash = createHash('sha256');
+for (const path of await files(sourceSnapshot))
+  hash.update(path.slice(sourceSnapshot.length)).update(await readFile(path));
+const sourceHashes = { [client.dir]: hash.digest('hex') };
+await symlink(await realpath(join(source, 'node_modules')), join(sourceSnapshot, 'node_modules'), 'dir');
 const environment = {
   date: new Date().toISOString(),
   node: process.version,
@@ -95,45 +79,24 @@ const environment = {
   gitHead: (await command('git', ['rev-parse', 'HEAD'], root)).trim(),
   gitStatus: await command('git', ['status', '--short'], root),
   sourceHashes,
-  versions: Object.fromEntries(
-    clients.map((c) => [
-      c.name,
-      require(
-        join(
-          root,
-          c.dir,
-          'node_modules',
-          c.name === 'solid' ? 'solid-js/package.json' : 'react/package.json',
-        ),
-      ).version,
-    ]),
-  ),
-  reactCompilerEnabled: false,
+  protocolVersion,
+  versions: { solid: require('solid-js/package.json').version },
   harnessSha256: createHash('sha256')
     .update(await readFile(fileURLToPath(import.meta.url)))
     .digest('hex'),
 };
 await writeFile(join(options.out, 'environment.json'), JSON.stringify(environment, null, 2));
-for (const client of clients) {
-  console.log(`Building ${client.name} from isolated source snapshot...`);
-  const started = performance.now();
-  const log = await command(
-    'npm',
-    ['run', 'build', '--', '--outDir', join(options.out, client.name)],
-    join(snapshot, client.dir),
-  );
-  client.buildMs = performance.now() - started;
-  await writeFile(join(options.out, `${client.name}-build.log`), log);
-  client.assets = [];
-  for (const path of await files(join(options.out, client.name))) {
-    if (!['.js', '.css'].includes(extname(path))) continue;
-    const data = await readFile(path);
-    client.assets.push({
-      file: path.slice(join(options.out, client.name).length + 1),
-      bytes: data.length,
-      gzip: gzipSync(data).length,
-    });
-  }
+const build = join(options.out, client.name);
+console.log(`Building ${client.name} from isolated source snapshot...`);
+const started = performance.now();
+const log = await command('npm', ['run', 'build', '--', '--outDir', build], sourceSnapshot);
+const buildMs = performance.now() - started;
+await writeFile(join(options.out, `${client.name}-build.log`), log);
+const assets = [];
+for (const path of await files(build)) {
+  if (!['.js', '.css'].includes(extname(path))) continue;
+  const data = await readFile(path);
+  assets.push({ file: path.slice(build.length + 1), bytes: data.length, gzip: gzipSync(data).length });
 }
 
 const contentTypes = {
@@ -177,13 +140,33 @@ async function serve(directory) {
 }
 const usage = { input_tokens: 0, output_tokens: 0, generation_ms: 0 };
 const date = '2026-11-12T00:00:00Z';
-const project = { id: 'p1', name: 'Benchmark', directory: '/tmp/ash-benchmark-fixture', archived: false };
+const fixtureId = (index) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+const project = {
+  id: fixtureId(1),
+  name: 'Benchmark',
+  directory: '/tmp/ash-benchmark-fixture',
+  archived: false,
+};
+const sessionId = fixtureId(1000);
+const branchId = fixtureId(2000);
+const activeTurnId = fixtureId(3019);
+const activeItemId = fixtureId(4019);
+const instanceId = fixtureId(2);
+const protocolRanges = {
+  history: fixtureId(3),
+  queue: fixtureId(4),
+  timeline: fixtureId(5),
+};
+const itemSelector = `[data-item="${activeItemId}"]`;
+const rowSelector = `.session-row[data-session="${sessionId}"] .session-title`;
+const inputName = '向 Ash 发送消息';
 const baseSession = {
-  id: 's1',
-  project_id: 'p1',
+  id: sessionId,
+  project_id: project.id,
+  workspace_id: project.id,
   parent_id: null,
-  root_id: 's1',
-  selected_branch_id: 'b1',
+  root_id: sessionId,
+  selected_branch_id: branchId,
   name: 'benchmark',
   title: 'Benchmark conversation',
   model: 'fixture',
@@ -193,7 +176,7 @@ const baseSession = {
   origin: null,
   created_at: date,
   updated_at: date,
-  active_message_id: 'm19',
+  active_turn_id: activeTurnId,
   active_started_at: date,
   last_result: null,
   queued: 0,
@@ -203,6 +186,27 @@ const baseSession = {
   usage,
   current_step: null,
 };
+function messageBody(text) {
+  return {
+    kind: 'message',
+    source: { kind: 'assistant' },
+    content: [{ kind: 'text', text, truncated: false }],
+    submission: null,
+    reply_to: null,
+  };
+}
+function messagePreview(text, limit = 16 * 1024) {
+  const bytes = Buffer.from(text);
+  let end = Math.min(bytes.length, limit);
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  const truncated = end < bytes.length;
+  return {
+    ...messageBody(text),
+    content: [{ kind: 'text', text: bytes.toString('utf8', 0, end), truncated }],
+    has_detail: truncated,
+  };
+}
+const endOfTurn = (turn_id) => ({ kind: 'end_of_turn', turn_id });
 function seed(scenario) {
   const prose = Array.from(
     { length: 160 },
@@ -212,7 +216,7 @@ function seed(scenario) {
   const markdown = Array.from(
     { length: 55 },
     (_, i) =>
-      `## Section ${i}\n\nA **formatted** paragraph with [a link](https://example.com), 中文文本 and \`inline code\`.\n\n- first item\n- second item\n\n\`\`\`typescript\nconst value${i} = { index: ${i}, ok: true };\n\`\`\`\n\n| Key | Value |\n| --- | --- |\n| index | ${i} |`,
+      `## Section ${i}\n\nA **formatted** paragraph with [a link](https://example.com), 中文文本 👋 and \`inline code\`. Here is some stable text to keep each section above the preview workload budget.\n\n- first item\n- second item\n\n\`\`\`typescript\nconst value${i} = { index: ${i}, ok: true };\n\`\`\`\n\n| Key | Value |\n| --- | --- |\n| index | ${i} |`,
   ).join('\n\n');
   const text =
     scenario === 'stream-markdown'
@@ -220,63 +224,112 @@ function seed(scenario) {
       : scenario === 'history-open'
         ? 'Initial active reply.'
         : prose;
-  const messages = Array.from({ length: 20 }, (_, i) => ({
-    id: `m${i}`,
-    session_id: 's1',
-    branch_id: 'b1',
-    parent_id: i ? `m${i - 1}` : null,
-    role: 'assistant',
-    kind: 'normal',
-    parts: [
-      {
-        id: `t${i}`,
-        position: 0,
-        durability: i === 19 ? 'temporary' : 'confirmed',
-        body: {
-          kind: 'text',
-          text: i === 19 ? text : `History message ${i}. A short, stable completed reply.`,
-        },
-      },
-    ],
-    overview: {
-      user_receipts: [],
-      outside: [`t${i}`],
-      process_count: 0,
-      tool_count: 0,
-      copy: null,
-      has_output: true,
-      phase: 'working',
-    },
-    queue_order: null,
-    queue: null,
-    execution:
-      i === 19
-        ? { kind: 'running', started_at: date, usage }
-        : { kind: 'finished', started_at: date, finished_at: date, result: { kind: 'yielded' }, usage },
-    reply_to: null,
-    mode: null,
-    origin: null,
+  const turns = Array.from({ length: 20 }, (_, i) => ({
+    id: fixtureId(3000 + i),
+    session_id: sessionId,
+    branch_id: branchId,
     created_at: date,
+    state: {
+      execution: 'conversation',
+      parent: i ? endOfTurn(fixtureId(2999 + i)) : null,
+      started_at: date,
+      usage,
+      consumed_through: null,
+      ...(i === 19
+        ? { kind: 'running' }
+        : { kind: 'finished', finished_at: date, result: { kind: 'yielded' } }),
+    },
+    has_output: true,
+    stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
   }));
+  const items = turns.map((turn, i) => ({
+    id: fixtureId(4000 + i),
+    turn_id: turn.id,
+    position: 0,
+    durability: i === 19 ? 'temporary' : 'confirmed',
+    body: messagePreview(i === 19 ? text : `History turn ${i}. A short, stable completed reply.`),
+  }));
+  const activeItem = items.at(-1);
+  // The history snapshot divides its 256 KiB budget across loaded Items. The
+  // active timeline page has only one Item and gets the full per-Item budget.
+  const historyItems = [
+    ...items.slice(0, -1),
+    { ...activeItem, body: messagePreview(text, Math.floor((256 * 1024) / items.length)) },
+  ];
+  const { has_detail: needsDetail } = activeItem.body;
+  const detail = { ...activeItem, body: messageBody(text) };
   const sessions = Array.from({ length: scenario === 'session-status' ? 200 : 6 }, (_, i) => ({
     ...baseSession,
-    id: `s${i + 1}`,
-    root_id: `s${i + 1}`,
-    selected_branch_id: `b${i + 1}`,
+    id: fixtureId(1000 + i),
+    root_id: fixtureId(1000 + i),
+    selected_branch_id: fixtureId(2000 + i),
     title: i ? `Other session ${i}` : baseSession.title,
-    active_message_id: i ? null : 'm19',
+    active_turn_id: i ? null : activeTurnId,
     active_started_at: i ? null : date,
   }));
-  return { text, messages, sessions };
+  const history = {
+    range_id: protocolRanges.history,
+    branch_id: branchId,
+    visible_cursor: null, // The running Turn's only Item is still temporary.
+    visible_ends: turns.map((turn) => (turn.id === activeTurnId ? null : endOfTurn(turn.id))),
+    copy_items: Object.fromEntries(items.slice(0, -1).map((item) => [item.turn_id, item.id])),
+    messages_complete: false, // The running Turn has not published all its Items in history.
+    turn_ids: turns.map((turn) => turn.id),
+    before: null,
+    after: null,
+  };
+  const branches = [
+    { id: branchId, session_id: sessionId, fork: null, head: { kind: 'running', turn_id: activeTurnId } },
+  ];
+  const timeline = {
+    range: {
+      range_id: protocolRanges.timeline,
+      session_id: sessionId,
+      turn_id: activeTurnId,
+      start: 0,
+      end: 1,
+      before: null,
+      after: null,
+    },
+    rows: [{ kind: 'item', item: activeItem }],
+  };
+  const expected =
+    scenario === 'stream-markdown'
+      ? 'Streaming tail.'
+      : scenario === 'history-open'
+        ? text
+        : 'Stable paragraph 159.';
+  return {
+    text,
+    turns,
+    historyItems,
+    activeItem,
+    detail,
+    needsDetail,
+    sessions,
+    history,
+    branches,
+    timeline,
+    expected,
+  };
 }
-function eventPackets(scenario, data) {
+function eventPackets(scenario, data, subscriptionId) {
+  const packet = (event) =>
+    JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: subscriptionId, event } });
+  // The host emits an Item overview upsert, then a detail append for observers with that lease.
+  // Every streaming workload already exceeds the overview budget, so this upsert stays unchanged.
+  const overviewPacket = packet({
+    kind: 'item_update',
+    update: { session_id: sessionId, turn_id: activeTurnId, item: data.activeItem },
+  });
   let offset = data.text.length;
   return Array.from({ length: options.updates }, (_, i) => {
     const marker = `BENCH_${String(i).padStart(5, '0')}`;
-    const text = ` Stream token ${marker}.`;
-    const event =
-      scenario === 'session-status'
-        ? {
+    if (scenario === 'session-status') {
+      return {
+        expected: marker,
+        packets: [
+          packet({
             kind: 'session',
             view: {
               ...baseSession,
@@ -284,33 +337,20 @@ function eventPackets(scenario, data) {
               title: marker,
               usage: { ...usage, output_tokens: i + 1 },
             },
-          }
-        : {
-            kind: 'message_update',
-            update: {
-              session_id: 's1',
-              message_id: 'm19',
-              state: null,
-              overview: null,
-              parts: [],
-              operations: [{ kind: 'append', part_id: 't19', offset, text }],
-            },
-          };
-    offset += text.length;
-    return {
-      marker,
-      packet: JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: {
-          subscription_id: JSON.stringify({
-            kind: scenario === 'session-status' ? 'project' : 'session',
-            ...(scenario === 'session-status' ? { project_id: 'p1' } : { session_id: 's1' }),
           }),
-          event,
-        },
-      }),
-    };
+        ],
+      };
+    }
+    const text = ` Stream token ${marker}.`;
+    const detailPacket = packet({
+      kind: 'item_detail_update',
+      session_id: sessionId,
+      turn_id: activeTurnId,
+      item_id: activeItemId,
+      operation: { kind: 'text_append', content_index: 0, utf16_offset: offset, text },
+    });
+    offset += text.length; // JavaScript string length is in UTF-16 code units, not UTF-8 bytes.
+    return { expected: text, packets: [overviewPacket, detailPacket] };
   });
 }
 const metricValues = (result) => Object.fromEntries(result.metrics.map(({ name, value }) => [name, value]));
@@ -320,6 +360,7 @@ async function sample(browser, client, scenario) {
     viewport: { width: 1440, height: 960 },
     colorScheme: 'light',
     reducedMotion: 'reduce',
+    serviceWorkers: 'block',
   });
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
@@ -337,15 +378,26 @@ async function sample(browser, client, scenario) {
   });
   await page.route('**/*', (route) => {
     const url = new URL(route.request().url());
-    if (url.origin === client.url && !url.pathname.startsWith('/api/')) return route.continue();
+    if (url.origin === client.url && url.pathname !== '/rpc' && !url.pathname.startsWith('/api/'))
+      return route.continue();
     unexpected.push(route.request().url());
     return route.abort();
   });
   await page.addInitScript(
-    ({ selector, expected, data, project, date }) => {
+    ({
+      selector,
+      data,
+      project,
+      protocolVersion,
+      protocolRanges,
+      sessionId,
+      activeTurnId,
+      activeItemId,
+      instanceId,
+    }) => {
       const ready = new MutationObserver(() => {
         if (
-          document.querySelector(selector)?.textContent.includes(expected) &&
+          document.querySelector(selector)?.textContent.includes(data.expected) &&
           document.querySelector('textarea')
         ) {
           ready.disconnect();
@@ -359,6 +411,11 @@ async function sample(browser, client, scenario) {
       ready.observe(document, { subtree: true, childList: true, characterData: true });
       window.__benchCalls = [];
       window.__benchUnexpected = [];
+      const subscriptions = new Map();
+      let serial = 0;
+      let rangeSerial = 0;
+      const detailRanges = new Map();
+      window.__benchSubscriptions = subscriptions;
       // Mock only the socket boundary. The app's real JSON parser, projection and UI still run.
       window.WebSocket = class extends EventTarget {
         static CONNECTING = 0;
@@ -366,9 +423,16 @@ async function sample(browser, client, scenario) {
         static CLOSING = 2;
         static CLOSED = 3;
         readyState = 0;
+        text = data.text;
         constructor(url) {
           super();
           this.url = String(url);
+          if (this.url !== `${location.origin.replace(/^http/, 'ws')}/rpc`) {
+            window.__benchUnexpected.push(this.url);
+            throw new Error(`Unexpected WebSocket: ${this.url}`);
+          }
+          subscriptions.clear();
+          detailRanges.clear();
           window.__benchSocket = this;
           queueMicrotask(() => {
             this.readyState = 1;
@@ -389,91 +453,113 @@ async function sample(browser, client, scenario) {
         receive(packet) {
           this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(packet) }));
         }
+        publish(update) {
+          if (update.packets.length === 2) this.text += update.expected;
+          const packets = detailRanges.size ? update.packets : update.packets.slice(0, 1);
+          for (const data of packets) this.dispatchEvent(new MessageEvent('message', { data }));
+        }
         send(raw) {
           const req = JSON.parse(raw);
           window.__benchCalls.push(req.method);
           queueMicrotask(() => {
-            let result;
-            if (req.method === 'initialize') result = { instance_id: 'benchmark', protocol_version: 11 };
-            else if (req.method === 'model/list')
-              result = {
+            const params = req.params;
+            const scope = params.scope;
+            const observed = subscriptions.get(params.subscription_id);
+            const respond = (result) => this.receive({ jsonrpc: '2.0', id: req.id, result });
+            if (req.method === 'initialize' && params.protocol_version === protocolVersion) {
+              respond({ instance_id: instanceId, protocol_version: protocolVersion });
+              return;
+            }
+            if (req.method === 'model/list') {
+              respond({
                 current: 'fixture',
                 choices: [
                   { id: 'fixture', name: 'Fixture', provider: 'fixture', current: true, recent: true },
                 ],
-              };
-            else if (req.method === 'subscription/subscribe')
-              result = { subscription_id: JSON.stringify(req.params.scope) };
-            else if (req.method === 'session/process') {
-              const message = data.messages.find((m) => m.id === req.params.message_id);
-              this.receive({
-                jsonrpc: '2.0',
-                method: 'page',
-                params: {
-                  subscription_id: req.params.subscription_id,
-                  request_id: req.params.request_id,
-                  page: {
-                    kind: 'process',
-                    range: {
-                      range_id: `process-${message.id}`,
-                      session_id: 's1',
-                      message_id: message.id,
-                      start: 0,
-                      end: message.parts.length,
-                      before: null,
-                      after: null,
-                    },
-                    parts: message.parts,
-                  },
-                },
-              });
-              result = null;
-            } else if (['subscription/unsubscribe', 'subscription/releaseRange'].includes(req.method))
-              result = null;
-            else {
-              window.__benchUnexpected.push(req.method);
-              this.receive({
-                jsonrpc: '2.0',
-                id: req.id,
-                error: { code: -32601, message: `Unexpected benchmark RPC: ${req.method}` },
               });
               return;
             }
-            this.receive({ jsonrpc: '2.0', id: req.id, result });
             if (req.method === 'subscription/subscribe') {
-              const scope = req.params.scope,
-                selected = scope.kind === 'session' && scope.session_id === 's1';
-              this.receive({
-                jsonrpc: '2.0',
-                method: 'snapshot',
-                params: {
-                  subscription_id: result.subscription_id,
-                  snapshot: {
-                    scope,
-                    projects: scope.kind === 'projects' ? [project] : [],
-                    sessions: scope.kind === 'projects' ? [] : data.sessions,
-                    messages: selected ? data.messages : [],
-                    branches: selected
-                      ? [{ id: 'b1', session_id: 's1', head_message_id: 'm19', fork_message_id: null }]
-                      : [],
-                    history: selected
-                      ? {
-                          range_id: 'benchmark-history',
-                          start_depth: 0,
-                          branch_id: 'b1',
-                          path_head: 'm19',
-                          message_ids: data.messages.map((m) => m.id),
-                          before: null,
-                          after: null,
-                        }
-                      : null,
-                    queue_next: null,
-                    queue_range_id: null,
-                    communications: { entries: [], before: null },
+              const selected = scope.kind === 'session' && scope.session_id === sessionId;
+              const inProject = scope.kind === 'project' && scope.project_id === project.id;
+              if (selected || inProject || scope.kind === 'projects') {
+                const subscription_id = String(++serial);
+                subscriptions.set(subscription_id, scope);
+                respond({ subscription_id });
+                this.receive({
+                  jsonrpc: '2.0',
+                  method: 'snapshot',
+                  params: {
+                    subscription_id,
+                    snapshot: {
+                      scope,
+                      projects: [project],
+                      sessions: selected ? data.sessions.slice(0, 1) : inProject ? data.sessions : [],
+                      turns: selected ? data.turns : [],
+                      items: selected ? data.historyItems : [],
+                      branches: selected ? data.branches : [],
+                      history: selected ? data.history : null,
+                      queue_next: null,
+                      queue_range_id: selected ? protocolRanges.queue : null,
+                    },
                   },
-                },
-              });
+                });
+                return;
+              }
             }
+            if (observed?.kind === 'session' && params.session_id === sessionId && params.request_id) {
+              let page;
+              if (
+                req.method === 'session/timeline' &&
+                params.turn_id === activeTurnId &&
+                params.position?.kind === 'latest'
+              )
+                page = { kind: 'timeline', page: data.timeline };
+              else if (
+                req.method === 'session/itemDetail' &&
+                params.item_id === activeItemId &&
+                data.needsDetail
+              ) {
+                const range_id = `00000000-0000-4000-8000-${(++rangeSerial + 6000).toString(16).padStart(12, '0')}`;
+                detailRanges.set(range_id, params.subscription_id);
+                const detail = {
+                  ...data.detail,
+                  body: {
+                    ...data.detail.body,
+                    content: [{ kind: 'text', text: this.text, truncated: false }],
+                  },
+                };
+                page = { kind: 'item_detail', range_id, detail };
+              }
+              if (page) {
+                respond(null);
+                this.receive({
+                  jsonrpc: '2.0',
+                  method: 'page',
+                  params: { subscription_id: params.subscription_id, request_id: params.request_id, page },
+                });
+                return;
+              }
+            }
+            if (observed && req.method === 'subscription/unsubscribe') {
+              subscriptions.delete(params.subscription_id);
+              for (const [range, subscription] of detailRanges)
+                if (subscription === params.subscription_id) detailRanges.delete(range);
+              respond(null);
+              return;
+            }
+            if (observed && ['subscription/cancelRead', 'subscription/releaseRange'].includes(req.method)) {
+              if (detailRanges.get(params.range_id) === params.subscription_id)
+                detailRanges.delete(params.range_id);
+              respond(null);
+              return;
+            }
+            window.__benchUnexpected.push({ method: req.method, params });
+            this.receive({
+              jsonrpc: '2.0',
+              id: req.id,
+              error: { code: -32601, message: `Unexpected benchmark RPC: ${req.method}` },
+            });
           });
         }
       };
@@ -486,24 +572,24 @@ async function sample(browser, client, scenario) {
       localStorage.setItem('ash.last-session', JSON.stringify({ project: 'p1', id: 's1' }));
     },
     {
-      selector: client.message,
-      expected:
-        scenario === 'stream-markdown'
-          ? 'Section 54'
-          : scenario === 'history-open'
-            ? 'Initial active reply.'
-            : 'Stable paragraph 159.',
+      selector: itemSelector,
       data,
       project,
-      date,
+      protocolVersion,
+      protocolRanges,
+      sessionId,
+      activeTurnId,
+      activeItemId,
+      instanceId,
     },
   );
   try {
     const startupBefore = metricValues(await cdp.send('Performance.getMetrics'));
-    await page.goto(`${client.url}/sessions/s1`, { waitUntil: 'load' });
-    await page.locator(`${client.message} p`).first().waitFor({ timeout: 45000 });
-    await page.getByRole('textbox', { name: client.inputName, exact: true }).waitFor();
-    await page.waitForFunction(() => window.__benchReadyMs > 0);
+    await page.goto(`${client.url}/sessions/${sessionId}`, { waitUntil: 'load' });
+    const input = page.getByRole('textbox', { name: inputName, exact: true });
+    await page.locator(`${itemSelector} p`).first().waitFor({ timeout: 15000 });
+    await input.waitFor();
+    await page.waitForFunction(() => window.__benchReadyMs > 0, null, { timeout: 15000 });
     const initial = await page.evaluate(
       async ({ selector, expected }) => {
         const node = document.querySelector(selector);
@@ -512,7 +598,8 @@ async function sample(browser, client, scenario) {
         return {
           readyMs: window.__benchReadyMs,
           domNodes: document.getElementsByTagName('*').length,
-          renderedMessages: document.querySelectorAll('[data-message-id], [data-message]').length,
+          loadedTurns: document.querySelectorAll('.conversation-list [data-turn-key]').length,
+          renderedTurns: document.querySelectorAll('.conversation-list [data-turn]').length,
           resources: performance.getEntriesByType('resource').map((e) => ({
             name: new URL(e.name).pathname,
             type: e.initiatorType,
@@ -520,15 +607,7 @@ async function sample(browser, client, scenario) {
           })),
         };
       },
-      {
-        selector: client.message,
-        expected:
-          scenario === 'stream-markdown'
-            ? 'Section 54'
-            : scenario === 'history-open'
-              ? 'Initial active reply.'
-              : 'Stable paragraph 159.',
-      },
+      { selector: itemSelector, expected: data.expected },
     );
     const startupAfter = metricValues(await cdp.send('Performance.getMetrics'));
     // Finish lazy highlighting/fonts/scroll effects before measuring steady-state updates.
@@ -541,20 +620,33 @@ async function sample(browser, client, scenario) {
           .map((e) => ({ name: new URL(e.name).pathname, type: e.initiatorType, bytes: e.encodedBodySize })),
         messageWidth: document.querySelector(`${selector} p`).getBoundingClientRect().width,
       }),
-      { selector: client.message },
+      { selector: itemSelector },
     );
-    const input = page.getByRole('textbox', { name: client.inputName, exact: true });
     await input.fill('benchmark draft must survive');
     await input.focus();
     await page.evaluate(
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
     );
+    const targetScope = scenario === 'session-status' ? 'project' : 'session';
+    const subscriptionId = await page.evaluate(
+      (kind) => [...window.__benchSubscriptions].find(([, scope]) => scope.kind === kind)?.[0],
+      targetScope,
+    );
+    assert.ok(subscriptionId, `Missing ${targetScope} observation`);
+    assert.ok(scenario === 'history-open' || scenario === 'session-status' || data.needsDetail);
+    const updates = scenario === 'history-open' ? [] : eventPackets(scenario, data, subscriptionId);
+    const expectedTail =
+      scenario === 'session-status'
+        ? updates.at(-1).expected
+        : updates.map((update) => update.expected).join('');
     const before = metricValues(await cdp.send('Performance.getMetrics'));
     const measured = await page.evaluate(
-      async ({ selector, row, scenario, packets, interval }) => {
-        const target = document.querySelector(scenario === 'session-status' ? row : selector);
+      async ({ selector, row, scenario, updates, expectedTail, interval }) => {
+        const targetSelector = scenario === 'session-status' ? row : selector;
+        const target = document.querySelector(targetSelector);
         if (!target) throw new Error('Benchmark target not found');
         const prefix = document.querySelector(`${selector} p`);
+        const initialReply = document.querySelector(selector).textContent;
         const input = document.activeElement;
         const latencies = [],
           serviceLatencies = [],
@@ -579,9 +671,10 @@ async function sample(browser, client, scenario) {
             if (record.type === 'characterData') texts++;
           }
           if (!pending.length) return;
-          const last = target.textContent
+          const current = target.isConnected ? target : document.querySelector(targetSelector);
+          const last = current?.textContent
             .slice(-300)
-            .match(/BENCH_\d{5}/g)
+            .match(/BENCH_\d+/g)
             ?.at(-1);
           if (!last) return;
           const seen = Number(last.slice(6)),
@@ -594,7 +687,7 @@ async function sample(browser, client, scenario) {
             consumed++;
           }
           if (consumed) commits++;
-          if (seen === packets.length - 1) finish();
+          if (seen === updates.length - 1) finish();
         });
         observer.observe(document.body, { subtree: true, childList: true, characterData: true });
         const frame = (time) => {
@@ -611,27 +704,27 @@ async function sample(browser, client, scenario) {
           deliveries.push(now);
           deliveryLateness.push(Math.max(0, now - due));
           pending.push({ index, started: now, due });
-          window.__benchSocket.dispatchEvent(new MessageEvent('message', { data: packets[index].packet }));
+          window.__benchSocket.publish(updates[index]);
         };
         if (scenario === 'stream-burst') {
           // Deliberately one JS task, not a claim about native WebSocket task scheduling.
-          for (let index = 0; index < packets.length; index++) deliver(index);
-        } else if (packets.length) {
+          for (let index = 0; index < updates.length; index++) deliver(index);
+        } else if (updates.length) {
           // Independent deadlines preserve offered load even when the renderer falls behind.
           // Latency includes lateness against that deadline, avoiding coordinated omission.
           await new Promise((done) =>
-            packets.forEach((_, index) => {
+            updates.forEach((_, index) => {
               setTimeout(
                 () => {
                   deliver(index);
-                  if (index === packets.length - 1) done();
+                  if (index === updates.length - 1) done();
                 },
                 Math.max(0, started + interval * (index + 1) - performance.now()),
               );
             }),
           );
         }
-        if (packets.length) {
+        if (updates.length) {
           let timeout;
           try {
             await Promise.race([
@@ -649,7 +742,17 @@ async function sample(browser, client, scenario) {
         await new Promise((done) => setTimeout(done, 0));
         observer.disconnect();
         cancelAnimationFrame(frameId);
+        const finalItem = document.querySelector(selector);
+        const finalTail = [...(finalItem?.querySelectorAll('p') ?? [])].at(-1)?.textContent.trimEnd();
+        const finalTitle = scenario === 'session-status' ? document.querySelector(row)?.textContent : null;
+        const expectedFinalState =
+          expectedTail && scenario !== 'session-status'
+            ? finalTail?.endsWith(expectedTail)
+            : finalItem?.textContent === initialReply &&
+              (scenario !== 'session-status' || finalTitle === expectedTail);
         return {
+          expectedFinalState,
+          ...(expectedFinalState ? {} : { finalTextSample: (finalTitle ?? finalTail)?.slice(-300) }),
           elapsedMs: ended - started,
           latencies,
           serviceLatencies,
@@ -669,16 +772,18 @@ async function sample(browser, client, scenario) {
         };
       },
       {
-        selector: client.message,
-        row: client.row,
+        selector: itemSelector,
+        row: rowSelector,
         scenario,
-        packets: scenario === 'history-open' ? [] : eventPackets(scenario, data),
+        updates,
+        expectedTail,
         interval: options.interval,
       },
     );
     const after = metricValues(await cdp.send('Performance.getMetrics'));
     const issues = [];
-    if (measured.latencies.length !== (scenario === 'history-open' ? 0 : options.updates))
+    if (initial.loadedTurns !== data.turns.length) issues.push('Not all seeded Turns were loaded');
+    if (measured.latencies.length !== updates.length || !measured.expectedFinalState)
       issues.push('Final cumulative text/latest revision was not observed');
     if (!measured.prefixRetained) issues.push('Stable paragraph was replaced');
     if (!measured.draftRetained) issues.push('Draft/focus was lost');
@@ -690,7 +795,9 @@ async function sample(browser, client, scenario) {
     unexpected.push(...wire.unexpected);
     issues.push(
       ...errors.map((e) => `Browser error: ${e}`),
-      ...unexpected.map((e) => `Unexpected RPC/network call: ${e}`),
+      ...unexpected.map(
+        (e) => `Unexpected RPC/network call: ${typeof e === 'string' ? e : JSON.stringify(e)}`,
+      ),
     );
     const screenshot = issues.length ? `failure-${client.name}-${scenario}-${Date.now()}.png` : null;
     if (screenshot) await page.screenshot({ path: join(options.out, screenshot) });
@@ -717,7 +824,8 @@ async function sample(browser, client, scenario) {
       heapMiB: retained.JSHeapUsedSize / 1024 ** 2,
       calls,
       fixture: {
-        messages: data.messages.length,
+        turns: data.turns.length,
+        items: data.historyItems.length,
         sessions: data.sessions.length,
         activeTextCharacters: data.text.length,
       },
@@ -777,95 +885,93 @@ async function attempt(browser, client, scenario) {
 }
 let browser;
 try {
-  for (const client of clients) Object.assign(client, await serve(join(options.out, client.name)));
-  browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  Object.assign(client, await serve(build));
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.ASH_WEB_BROWSER_PATH,
+    args: ['--no-sandbox'],
+  });
   environment.browser = browser.version();
   for (const scenario of scenarios) {
-    for (const client of clients) {
-      console.log(`Warm-up ${client.name}/${scenario}`);
-      const result = await attempt(browser, client, scenario);
-      warmups.push(result);
-      await writeFile(join(options.out, 'warmups.json'), JSON.stringify(warmups, null, 2));
-      if (!result.valid) console.error(`Warm-up failed: ${JSON.stringify(result.issues)}`);
-    }
+    console.log(`Warm-up ${client.name}/${scenario}`);
+    const warmup = await attempt(browser, client, scenario);
+    warmups.push(warmup);
+    await writeFile(join(options.out, 'warmups.json'), JSON.stringify(warmups, null, 2));
+    if (!warmup.valid) console.error(`Warm-up failed: ${JSON.stringify(warmup.issues)}`);
     for (let run = 0; run < options.runs; run++) {
-      // Alternate order to reduce systematic thermal/load/cache bias.
-      for (const client of run % 2 ? [...clients].reverse() : clients) {
-        const result = await attempt(browser, client, scenario);
-        results.push({ run: run + 1, ...result });
-        await writeFile(join(options.out, 'raw.json'), JSON.stringify(results, null, 2));
-        console.log(
-          `${scenario} ${client.name} #${run + 1}: ${result.valid ? 'PASS' : 'FAIL'} ready=${result.initial?.readyMs.toFixed(1) ?? '-'}ms task=${result.cpu?.TaskDuration.toFixed(1) ?? '-'}ms p95=${percentile(result.measured?.latencies ?? [], 0.95)?.toFixed(2) ?? '-'}ms${result.valid ? '' : ` ${JSON.stringify(result.issues)}`}`,
-        );
-      }
+      const result = await attempt(browser, client, scenario);
+      results.push({ run: run + 1, ...result });
+      await writeFile(join(options.out, 'raw.json'), JSON.stringify(results, null, 2));
+      console.log(
+        `${scenario} ${client.name} #${run + 1}: ${result.valid ? 'PASS' : 'FAIL'} ready=${result.initial?.readyMs.toFixed(1) ?? '-'}ms task=${result.cpu?.TaskDuration.toFixed(1) ?? '-'}ms p95=${percentile(result.measured?.latencies ?? [], 0.95)?.toFixed(2) ?? '-'}ms${result.valid ? '' : ` ${JSON.stringify(result.issues)}`}`,
+      );
     }
   }
-  const summary = scenarios.flatMap((scenario) =>
-    clients.map((client) => {
-      const attempts = results.filter((r) => r.client === client.name && r.scenario === scenario);
-      const rows = attempts.filter((r) => r.valid);
-      return {
-        scenario,
-        client: client.name,
-        runs: attempts.length,
-        validRuns: rows.length,
-        failedRuns: attempts.length - rows.length,
-        warmupFailed: warmups.some((r) => r.client === client.name && r.scenario === scenario && !r.valid),
-        readyMs: median(rows.map((r) => r.initial.readyMs)),
-        renderedMessages: median(rows.map((r) => r.initial.renderedMessages)),
-        taskMs: median(rows.map((r) => r.cpu.TaskDuration)),
-        elapsedMs: scenario === 'history-open' ? null : median(rows.map((r) => r.measured.elapsedMs)),
-        commits: median(rows.map((r) => r.measured.commits)),
-        deliveryIntervalMedianMs: percentile(
-          rows.flatMap((r) => r.measured.deliveries.slice(1).map((t, i) => t - r.measured.deliveries[i])),
-          0.5,
+  const summary = scenarios.map((scenario) => {
+    const attempts = results.filter((r) => r.scenario === scenario);
+    const rows = attempts.filter((r) => r.valid);
+    return {
+      scenario,
+      client: client.name,
+      runs: attempts.length,
+      validRuns: rows.length,
+      failedRuns: attempts.length - rows.length,
+      warmupFailed: warmups.some((r) => r.scenario === scenario && !r.valid),
+      readyMs: median(rows.map((r) => r.initial.readyMs)),
+      loadedTurns: median(rows.map((r) => r.initial.loadedTurns)),
+      renderedTurns: median(rows.map((r) => r.initial.renderedTurns)),
+      taskMs: median(rows.map((r) => r.cpu.TaskDuration)),
+      elapsedMs: scenario === 'history-open' ? null : median(rows.map((r) => r.measured.elapsedMs)),
+      commits: median(rows.map((r) => r.measured.commits)),
+      deliveryIntervalMedianMs: percentile(
+        rows.flatMap((r) => r.measured.deliveries.slice(1).map((t, i) => t - r.measured.deliveries[i])),
+        0.5,
+      ),
+      scriptMs: median(rows.map((r) => r.cpu.ScriptDuration)),
+      layoutMs: median(rows.map((r) => r.cpu.LayoutDuration + r.cpu.RecalcStyleDuration)),
+      updateMedianMs: percentile(
+        rows.flatMap((r) => r.measured.latencies),
+        0.5,
+      ),
+      updateP95Ms: percentile(
+        rows.flatMap((r) => r.measured.latencies),
+        0.95,
+      ),
+      serviceP95Ms: percentile(
+        rows.flatMap((r) => r.measured.serviceLatencies),
+        0.95,
+      ),
+      deliveryLatenessP95Ms: percentile(
+        rows.flatMap((r) => r.measured.deliveryLateness),
+        0.95,
+      ),
+      frameP95Ms: percentile(
+        rows.flatMap((r) => r.measured.frames),
+        0.95,
+      ),
+      framesOver25Ms: median(rows.map((r) => r.measured.frames.filter((ms) => ms > 25).length)),
+      longTasks: median(rows.map((r) => r.measured.longTasks.length)),
+      added: median(rows.map((r) => r.measured.added)),
+      removed: median(rows.map((r) => r.measured.removed)),
+      domNodes: median(rows.map((r) => r.measured.domNodes)),
+      heapMiB: median(rows.map((r) => r.heapMiB)),
+      initialJsGzip: median(
+        rows.map((r) =>
+          r.initial.settled.resources
+            .filter((e) => e.name.endsWith('.js'))
+            .reduce((sum, e) => sum + e.bytes, 0),
         ),
-        scriptMs: median(rows.map((r) => r.cpu.ScriptDuration)),
-        layoutMs: median(rows.map((r) => r.cpu.LayoutDuration + r.cpu.RecalcStyleDuration)),
-        updateMedianMs: percentile(
-          rows.flatMap((r) => r.measured.latencies),
-          0.5,
-        ),
-        updateP95Ms: percentile(
-          rows.flatMap((r) => r.measured.latencies),
-          0.95,
-        ),
-        serviceP95Ms: percentile(
-          rows.flatMap((r) => r.measured.serviceLatencies),
-          0.95,
-        ),
-        deliveryLatenessP95Ms: percentile(
-          rows.flatMap((r) => r.measured.deliveryLateness),
-          0.95,
-        ),
-        frameP95Ms: percentile(
-          rows.flatMap((r) => r.measured.frames),
-          0.95,
-        ),
-        framesOver25Ms: median(rows.map((r) => r.measured.frames.filter((ms) => ms > 25).length)),
-        longTasks: median(rows.map((r) => r.measured.longTasks.length)),
-        added: median(rows.map((r) => r.measured.added)),
-        removed: median(rows.map((r) => r.measured.removed)),
-        domNodes: median(rows.map((r) => r.measured.domNodes)),
-        heapMiB: median(rows.map((r) => r.heapMiB)),
-        initialJsGzip: median(
-          rows.map((r) =>
-            r.initial.settled.resources
-              .filter((e) => e.name.endsWith('.js'))
-              .reduce((sum, e) => sum + e.bytes, 0),
-          ),
-        ),
-        prefixAndDraftRetained:
-          rows.length > 0 && rows.every((r) => r.measured.prefixRetained && r.measured.draftRetained),
-      };
-    }),
-  );
+      ),
+      prefixAndDraftRetained:
+        rows.length > 0 && rows.every((r) => r.measured.prefixRetained && r.measured.draftRetained),
+    };
+  });
   await writeFile(
     join(options.out, 'summary.json'),
     JSON.stringify(
       {
         environment,
-        builds: clients.map(({ name, buildMs, assets }) => ({ name, buildMs, assets })),
+        builds: [{ name: client.name, buildMs, assets }],
         summary,
       },
       null,
@@ -877,5 +983,5 @@ try {
   if ([...results, ...warmups].some((r) => !r.valid)) process.exitCode = 1;
 } finally {
   await browser?.close();
-  for (const client of clients) if (client.server) await new Promise((done) => client.server.close(done));
+  if (client.server) await new Promise((done) => client.server.close(done));
 }

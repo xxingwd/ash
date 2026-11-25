@@ -560,6 +560,67 @@ async fn assert_pending(store: &Store, id: ash_core::ItemId) {
         ash_core::TurnState::Pending { first_item } if first_item == id));
 }
 
+// cargo test -p ash-app --release --lib snapshot_scope_latency -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "synthetic performance fixture"]
+async fn snapshot_scope_latency() {
+    let (dir, runtime, context, child) = inbox_fixture().await;
+    let root = context.session_id;
+    let unrelated_project = runtime
+        .store
+        .register_project(dir.path().join("unrelated"), None)
+        .await
+        .unwrap();
+    for index in 0..110 {
+        let mut session = child.clone();
+        session.id = SessionId::new();
+        session.selected_branch_id = BranchId::new();
+        if index >= 62 {
+            session.parent_id = None;
+            session.root_id = session.id;
+        }
+        if index >= 78 {
+            session.project_id = unrelated_project.id;
+        }
+        runtime.store.create_session(session).await.unwrap();
+    }
+    let scopes = [
+        (
+            Scope::Project {
+                project_id: child.project_id,
+            },
+            80,
+        ),
+        (Scope::Session { session_id: root }, 64),
+    ];
+    for (scope, members) in scopes {
+        for _ in 0..8 {
+            assert_eq!(
+                runtime
+                    .snapshot(scope.clone())
+                    .await
+                    .unwrap()
+                    .sessions
+                    .len(),
+                members
+            );
+        }
+        let mut timings = Vec::new();
+        for _ in 0..80 {
+            let start = std::time::Instant::now();
+            let snapshot = runtime.snapshot(scope.clone()).await.unwrap();
+            timings.push(start.elapsed());
+            std::hint::black_box(snapshot);
+        }
+        timings.sort_unstable();
+        eprintln!(
+            "{members} members: median {:?}, p95 {:?}",
+            timings[40], timings[75]
+        );
+    }
+    runtime.store.close().await.unwrap();
+}
+
 thread_local! {
     static SESSION_ROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -609,6 +670,83 @@ async fn session_lists_reuse_the_session_rows_already_read() {
         rereads, 0,
         "listing should not reload each full Session row"
     );
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_and_session_snapshots_keep_their_full_scoped_views() {
+    let (_dir, mut runtime, context, child) = inbox_fixture().await;
+    let root = context.session_id;
+    let live_usage = Usage {
+        input_tokens: 11,
+        output_tokens: 7,
+        generation_ms: 3,
+    };
+    runtime.active.get_mut(&root).unwrap().live_usage = live_usage;
+    let independent_id = SessionId::new();
+    let independent = Session {
+        id: independent_id,
+        root_id: independent_id,
+        parent_id: None,
+        selected_branch_id: BranchId::new(),
+        ..child.clone()
+    };
+    runtime
+        .store
+        .create_session(independent.clone())
+        .await
+        .unwrap();
+    let project = runtime
+        .snapshot(Scope::Project {
+            project_id: child.project_id,
+        })
+        .await
+        .unwrap();
+    let session = runtime
+        .snapshot(Scope::Session {
+            session_id: child.id,
+        })
+        .await
+        .unwrap();
+    let mut project_ids = [root, child.id, independent.id];
+    project_ids.sort_unstable();
+    assert_eq!(
+        project
+            .sessions
+            .iter()
+            .map(|view| view.session.id)
+            .collect::<Vec<_>>(),
+        project_ids
+    );
+    let mut tree_ids = [root, child.id];
+    tree_ids.sort_unstable();
+    assert_eq!(
+        session
+            .sessions
+            .iter()
+            .map(|view| view.session.id)
+            .collect::<Vec<_>>(),
+        tree_ids
+    );
+    for view in session.sessions {
+        let single = runtime.view(view.session.id).await.unwrap();
+        let project = project
+            .sessions
+            .iter()
+            .find(|member| member.session.id == view.session.id)
+            .unwrap();
+        let expected = serde_json::to_value(single).unwrap();
+        assert_eq!(serde_json::to_value(project).unwrap(), expected);
+        assert_eq!(serde_json::to_value(&view).unwrap(), expected);
+        if view.session.id == root {
+            assert_eq!(view.usage, live_usage);
+            assert!(view.active_started_at.is_some());
+        } else {
+            assert_eq!(view.queued, 1);
+            assert!(view.active_turn_id.is_none());
+        }
+    }
     runtime.tasks.abort_all();
     runtime.store.close().await.unwrap();
 }
@@ -1502,7 +1640,10 @@ async fn cancelling_a_queued_read_publishes_one_error_and_never_registers_its_ra
             observer: 1,
             registration: 7,
             request_id: "cancelled".into(),
-            request: crate::ReadRequest::Communications { before: None },
+            request: crate::ReadRequest::Queue {
+                branch_id: BranchId::new(),
+                after: None,
+            },
         })
         .unwrap();
     for _ in 0..2 {

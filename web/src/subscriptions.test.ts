@@ -49,7 +49,6 @@ const snapshot: Snapshot = {
   history: null,
   queue_next: null,
   queue_range_id: null,
-  communications: { entries: [], before: null },
   scope: { kind: 'session', session_id: 'agent' },
   projects: [],
   sessions: [],
@@ -74,7 +73,7 @@ describe('shared observation ownership', () => {
     const lease = owner.retain(snapshot.scope);
     await lease.ready;
     const released = owner.releaseRange('agent', 'cold-range');
-    const read = owner.communications('agent', null);
+    const read = owner.debugTurns('agent', null, null);
     await Promise.resolve();
     await Promise.resolve();
     expect(client.reads.map((call) => call.method)).toEqual(['subscription/releaseRange']);
@@ -84,11 +83,11 @@ describe('shared observation ownership', () => {
     await Promise.resolve();
     expect(client.reads.map((call) => call.method)).toEqual([
       'subscription/releaseRange',
-      'session/communications',
+      'session/debugTurns',
     ]);
     client.calls[0].page(client.reads[1].params.request_id, {
-      kind: 'communications',
-      page: { entries: [], before: null },
+      kind: 'debug_turns',
+      page: { branch_id: null, turns: [], before: null },
     });
     await read;
     client.reads[1].resolve();
@@ -181,7 +180,7 @@ describe('shared observation ownership', () => {
     client.reads[2].reject(new Error('release failed'));
     await failed;
     expect(client.disconnects).toBe(1);
-    await expect(owner.communications('agent', null)).rejects.toThrow('会话观察尚未就绪');
+    await expect(owner.debugTurns('agent', null, null)).rejects.toThrow('会话观察尚未就绪');
     client.calls[0].page(request.params.request_id, {
       kind: 'item_detail',
       range_id: 'stale',
@@ -233,12 +232,12 @@ describe('shared observation ownership', () => {
     await lease.ready;
     const installed: ReadPage[] = [];
     owner.page = (_, page) => installed.push(page);
-    const first = owner.communications('agent', null),
-      second = owner.communications('agent', null);
+    const first = owner.debugTurns('agent', null, null),
+      second = owner.debugTurns('agent', null, null);
     await Promise.resolve();
     await Promise.resolve();
     expect(client.reads).toHaveLength(1);
-    const page: ReadPage = { kind: 'communications', page: { entries: [], before: null } };
+    const page: ReadPage = { kind: 'debug_turns', page: { branch_id: null, turns: [], before: null } };
     client.calls[0].page(client.reads[0].params.request_id, page);
     await expect(first).resolves.toBe(page);
     await expect(second).resolves.toBe(page);
@@ -260,7 +259,7 @@ describe('shared observation ownership', () => {
       { kind: 'debug_items', page: { range: range('debug-range'), items: [] } },
     ];
     for (const page of candidates) {
-      const read = owner.communications('agent', null);
+      const read = owner.debugTurns('agent', null, null);
       const outcome = read.then(
         () => null,
         (error) => error,
@@ -349,15 +348,15 @@ describe('shared observation ownership', () => {
     };
     const owner = new Subscriptions(client as unknown as RpcClient);
     const lease = owner.retain(snapshot.scope);
-    const pending = owner.communications('agent', null).catch((error: Error) => error.message);
+    const pending = owner.debugTurns('agent', null, null).catch((error: Error) => error.message);
     owner.reset();
     await owner.restore();
     acceptOld('1');
     await flush();
     for (const read of client.reads) {
       client.calls[1].page(read.params.request_id, {
-        kind: 'communications',
-        page: { entries: [], before: null },
+        kind: 'debug_turns',
+        page: { branch_id: null, turns: [], before: null },
       });
       read.resolve();
     }
@@ -374,15 +373,15 @@ describe('shared observation ownership', () => {
     await lease.ready;
     const installed: ReadPage[] = [];
     owner.page = (_, page) => installed.push(page);
-    const pending = owner.communications('agent', null);
+    const pending = owner.debugTurns('agent', null, null);
     const rejected = expect(pending).rejects.toThrow('观察已变化');
     await Promise.resolve();
     await Promise.resolve();
     owner.reset();
     await rejected;
     client.calls[0].page(client.reads[0].params.request_id, {
-      kind: 'communications',
-      page: { entries: [], before: null },
+      kind: 'debug_turns',
+      page: { branch_id: null, turns: [], before: null },
     });
     expect(installed).toEqual([]);
     lease.release();
@@ -448,6 +447,40 @@ describe('shared observation ownership', () => {
     await panel.ready;
     expect(client.calls).toHaveLength(0);
     panel.release();
+  });
+  it('retires a forgotten observation once, without canceling reads on its replacement', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const retired: string[] = [];
+    owner.released = (id) => retired.push(id);
+    const old = owner.retain(snapshot.scope);
+    await old.ready;
+    const pending = owner.debugTurns('agent', null, null);
+    const rejected = expect(pending).rejects.toThrow('会话观察已释放');
+    await flush();
+    owner.forgetSession('agent');
+    await rejected;
+    client.reads[0].resolve();
+
+    const current = owner.retain(snapshot.scope);
+    await current.ready;
+    const fresh = owner.debugTurns('agent', null, null);
+    const result = fresh.then(
+      () => 'received',
+      (error: Error) => error.message,
+    );
+    await flush();
+    old.release();
+    client.calls[1].page(client.reads[1].params.request_id, {
+      kind: 'debug_turns',
+      page: { branch_id: null, turns: [], before: null },
+    });
+    client.reads[1].resolve();
+    expect(await result).toBe('received');
+    expect(retired).toEqual(['agent']);
+    expect(client.released).toEqual(['1']);
+    current.release();
   });
   it('shares a scope and restores bound panels after disconnect without accepting old callbacks', async () => {
     const client = new Client();

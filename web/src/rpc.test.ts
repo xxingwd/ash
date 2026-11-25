@@ -28,12 +28,26 @@ class Socket {
     this.receive({ jsonrpc: '2.0', id: this.sent.at(-1)!.id, result });
   }
 }
+function snapshotFor(scope: Snapshot['scope']): Snapshot {
+  return {
+    scope,
+    history: null,
+    queue_next: null,
+    queue_range_id: null,
+    projects: [],
+    sessions: [],
+    branches: [],
+    turns: [],
+    items: [],
+  };
+}
+
 async function connect(client: RpcClient) {
   const connected = client.connect();
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 15, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 16, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -48,15 +62,15 @@ afterEach(() => {
 });
 
 describe('RPC connection boundaries', () => {
-  it('requires protocol v15 and rejects obsolete versions', async () => {
-    for (const protocol_version of [14, 13, 12, 11, 10, 8]) {
+  it('requires protocol v16 and rejects obsolete versions', async () => {
+    for (const protocol_version of [15, 14, 13, 12, 11, 10, 8]) {
       const client = new RpcClient();
       const pending = client.connect();
       const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
       const socket = Socket.instances.at(-1)!;
       socket.onopen?.();
       await Promise.resolve();
-      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 15 } });
+      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 16 } });
       socket.respond({ protocol_version, instance_id: 'old-instance' });
       await rejected;
       expect(socket.readyState).toBe(3);
@@ -120,18 +134,7 @@ describe('RPC connection boundaries', () => {
     const client = new RpcClient();
     const socket = await connect(client);
     const seen: string[] = [];
-    const snapshot: Snapshot = {
-      history: null,
-      queue_next: null,
-      queue_range_id: null,
-      communications: { entries: [], before: null },
-      scope: { kind: 'projects' },
-      projects: [],
-      sessions: [],
-      branches: [],
-      turns: [],
-      items: [],
-    };
+    const snapshot = snapshotFor({ kind: 'projects' });
     const subscription = client.subscribe(
       snapshot.scope,
       () => seen.push('snapshot'),
@@ -190,11 +193,12 @@ describe('RPC connection boundaries', () => {
       socket.respond({ subscription_id: '1' });
     } else {
       socket.respond({ subscription_id: '1' });
-      socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot: {} } });
+      const snapshot = snapshotFor(scope);
+      socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot } });
       await ready;
-      failed = expect(observations.communications('agent', null)).rejects.toThrow('读取页面超时');
+      failed = expect(observations.queue('agent', 'branch', null)).rejects.toThrow('读取页面超时');
       await vi.advanceTimersByTimeAsync(0);
-      expect(socket.sent.at(-1)?.method).toBe('session/communications');
+      expect(socket.sent.at(-1)?.method).toBe('session/queue');
       socket.respond(null);
     }
     await vi.advanceTimersByTimeAsync(1);

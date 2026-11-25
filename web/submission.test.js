@@ -69,7 +69,7 @@ async function scenario({
   const sockets = await mockRpc(page, async (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: `submission-${name}` };
+        return { protocol_version: 16, instance_id: `submission-${name}` };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':

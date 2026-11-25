@@ -366,10 +366,13 @@ pub(crate) fn items(
     branch: Option<BranchId>,
     turn_id: TurnId,
     position: crate::ItemPosition,
-    temporary: &[crate::ItemOverview],
 ) -> Result<crate::ItemPage> {
     let last = visible_limit(c, session, branch, turn_id)?;
-    turn_reads::items(c, session, turn_id, position, last, temporary)
+    let page = turn_reads::select_items(c, session, turn_id, position, last, &[], None)?;
+    Ok(crate::ItemPage {
+        range: page.range,
+        items: turn_reads::materialize_items(page.items, |_| None)?,
+    })
 }
 
 pub(crate) fn detail(

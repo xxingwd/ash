@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "crash-test-fixture"))]
 #[tokio::test]
 async fn killing_after_claim_does_not_spawn_or_replay() {
     let observed = kill_window("claim").await;

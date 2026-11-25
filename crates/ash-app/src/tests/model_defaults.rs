@@ -120,35 +120,33 @@ async fn defaults_reopen_clear_and_validate_without_project_broadcasts() {
 }
 
 #[tokio::test]
-async fn failed_default_write_keeps_live_catalog_and_default_together() {
+async fn saving_catalog_never_overwrites_the_preferred_model_with_a_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     let app = App::open(config.clone(), catalog(Arc::new(Capture::default())))
         .await
         .unwrap();
+    app.set_default_model("p/b".into()).await.unwrap();
     let db = rusqlite::Connection::open(dir.path().join("ash.sqlite3")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER reject_model_preference BEFORE INSERT ON preferences
          WHEN NEW.key = 'model' BEGIN
-             SELECT RAISE(ABORT, 'injected model preference failure');
+             SELECT RAISE(ABORT, 'catalog save must not write the model preference');
          END;",
     )
     .unwrap();
-    let replacement: crate::ModelConfiguration = serde_json::from_value(json!({
+    let replacement = serde_json::from_value(json!({
         "providers": {"p": {"models": {"new": {"protocol": "openai"}}}}
     }))
     .unwrap();
-    let error = app.save_model_configuration(replacement).await.unwrap_err();
-    assert!(matches!(error, AshError::Storage(source)
-        if source.to_string().contains("injected model preference failure")));
+    app.save_model_configuration(replacement).await.unwrap();
     let on_disk = app.model_configuration().await.unwrap();
     assert!(on_disk.providers["p"].models.contains_key("new"));
-    assert!(!on_disk.providers["p"].models.contains_key("a"));
+    assert!(!on_disk.providers["p"].models.contains_key("b"));
 
     let live = app.models(None).await.unwrap();
-    assert_eq!(live.current, "p/a");
+    assert_eq!(live.current, "p/new");
     assert!(live.choices.iter().any(|choice| choice.id == live.current));
-    assert!(!live.choices.iter().any(|choice| choice.id == "p/new"));
     let saved: String = db
         .query_row(
             "SELECT value FROM preferences WHERE key = 'model'",
@@ -156,14 +154,42 @@ async fn failed_default_write_keeps_live_catalog_and_default_together() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(saved, "p/a");
-
+    assert_eq!(saved, "p/b");
     db.execute_batch("DROP TRIGGER reject_model_preference;")
         .unwrap();
     drop(db);
+
     app.shutdown().await.unwrap();
     let app = App::load(config).await.unwrap();
     assert_eq!(app.model_defaults().await.unwrap().model, "p/new");
+
+    let restored = serde_json::from_value(json!({
+        "providers": {"p": {"models": {
+            "a": {"protocol": "openai"},
+            "b": {"protocol": "openai"}
+        }}}
+    }))
+    .unwrap();
+    app.save_model_configuration(restored).await.unwrap();
+    assert_eq!(app.model_defaults().await.unwrap().model, "p/b");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejecting_a_catalog_keeps_the_saved_and_live_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.yaml");
+    let original = "providers: {p: {models: {a: {protocol: openai}}}}\n";
+    std::fs::write(&path, original).unwrap();
+    let app = App::load(config(dir.path())).await.unwrap();
+
+    let invalid = serde_json::from_value(json!({"providers": {}})).unwrap();
+    assert!(matches!(
+        app.save_model_configuration(invalid).await,
+        Err(AshError::Config(_))
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(app.model_defaults().await.unwrap().model, "p/a");
     app.shutdown().await.unwrap();
 }
 

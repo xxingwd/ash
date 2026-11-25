@@ -14,11 +14,13 @@ import {
   setRenameSessionTarget,
   deleteSessionTarget,
   setDeleteSessionTarget,
+  archiveBatchTarget,
+  setArchiveBatchTarget,
   settingsOpen,
 } from '../overlays';
 import { actions } from '../actions';
 import { errorDetails } from '../api';
-import { rpc } from '../rpc';
+import { rpc, RpcError } from '../rpc';
 import { facts, projects } from '../store';
 import type { Project } from '../protocol';
 import { Icon } from './icon';
@@ -210,6 +212,88 @@ export function DeleteSessionDialog() {
               </AlertDialog.CloseButton>
               <Button class="secondary-button danger-text" type="submit" disabled={busy()}>
                 {busy() ? '正在删除…' : '永久删除'}
+              </Button>
+            </div>
+          </form>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}
+
+export function ArchiveBatchDialog() {
+  const [error, setError] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const [stale, setStale] = createSignal(false);
+  let cancel!: HTMLButtonElement;
+  let returnFocus: HTMLElement | null = null;
+  createEffect(() => {
+    const target = archiveBatchTarget();
+    if (!target) return;
+    returnFocus = target.returnFocus;
+    setError('');
+    setBusy(false);
+    setStale(false);
+  });
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    const target = archiveBatchTarget();
+    if (!target || busy() || stale()) return;
+    setBusy(true);
+    setError('');
+    try {
+      await actions.archiveSessions(target.batch);
+      returnFocus = target.projectFocus ?? null;
+      setArchiveBatchTarget(null);
+    } catch (cause) {
+      if (cause instanceof RpcError && ['Conflict', 'NotFound', 'Forbidden'].includes(cause.kind)) {
+        setStale(true);
+        setError('会话列表已变化，请关闭后重新选择归档范围。');
+      } else if (cause instanceof RpcError && cause.kind === 'OutcomeUnknown') {
+        setStale(true);
+        setError('无法确认归档结果，请在「设置 → 归档会话」中查看。');
+      } else setError(errorDetails(cause).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <AlertDialog.Root
+      open={!!archiveBatchTarget()}
+      onOpenChange={(open) => {
+        if (!open && !busy()) setArchiveBatchTarget(null);
+      }}
+      translations={{ dismiss: '取消' }}
+    >
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay class="dialog-overlay" />
+        <AlertDialog.Content
+          class="dialog-content"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            untrack(() => cancel.focus());
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            restoreOverlayFocus(returnFocus);
+          }}
+        >
+          <form onSubmit={submit} aria-busy={busy()}>
+            <AlertDialog.Title>批量归档会话</AlertDialog.Title>
+            <AlertDialog.Description class="empty-copy">
+              从「{archiveBatchTarget()?.title}」起，将归档本项目的{' '}
+              {archiveBatchTarget()?.batch.sessions.length}
+              {' 个会话（含未展开的更多会话）'}。可在设置中取消归档。
+            </AlertDialog.Description>
+            <p class="form-error" role="alert" hidden={!error()}>
+              {error()}
+            </p>
+            <div class="dialog-actions">
+              <AlertDialog.CloseButton ref={cancel} class="secondary-button" disabled={busy()}>
+                取消
+              </AlertDialog.CloseButton>
+              <Button class="primary-button" type="submit" disabled={busy() || stale()}>
+                {busy() ? '正在归档…' : '确认归档'}
               </Button>
             </div>
           </form>

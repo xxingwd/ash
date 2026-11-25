@@ -95,7 +95,7 @@ async function check(delivery) {
     calls.push(call.method);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'branch-owner-fixture' };
+        return { protocol_version: 16, instance_id: 'branch-owner-fixture' };
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/subscribe': {

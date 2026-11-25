@@ -1,5 +1,5 @@
 //! Bounded public reads over target Turn/Item tables. Never selects provider or image blobs.
-use super::{branch_order, db, decode, encode, id, natural, query, turns::turn_row, Result};
+use super::{branch_order, db, decode, id, natural, turns::turn_row, Result};
 use crate::{
     ItemDetail, ItemDetailBody, ItemDurability, ItemOverview, ItemPhase, ItemPreview,
     MessageContentView, StatsAccumulator, StatsCoverage, TurnStats, MESSAGE_TEXT_BYTES,
@@ -12,12 +12,28 @@ use ash_core::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
-fn text_prefix(text: &str, bytes: usize) -> (String, bool) {
-    let mut end = text.len().min(bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
+// Match Rust's Unicode whitespace set. Unlike length(TEXT), comparison with the
+// empty string treats an embedded NUL as a non-whitespace character.
+macro_rules! nonblank_text {
+    ($text:literal) => {
+        concat!(
+            "trim(",
+            $text,
+            ",char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))<>''"
+        )
+    };
+}
+pub(super) use nonblank_text;
+
+fn utf8_prefix(bytes: &[u8], budget: usize) -> Result<&str> {
+    let bytes = &bytes[..bytes.len().min(budget)];
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(db)
+        }
+        Err(error) => Err(db(error)),
     }
-    (text[..end].to_owned(), end < text.len())
 }
 
 pub(crate) fn has_output(
@@ -26,7 +42,26 @@ pub(crate) fn has_output(
     turn: TurnId,
     last: Option<u64>,
 ) -> Result<bool> {
-    c.query_row("SELECT EXISTS(SELECT 1 FROM items i WHERE i.session_id=?1 AND i.turn_id=?2 AND (?3 IS NULL OR i.position<=?3) AND (i.kind='tool' OR (i.kind='message' AND json_extract(i.body,'$.source.kind')='assistant' AND EXISTS(SELECT 1 FROM json_each(i.body,'$.content') x WHERE json_extract(x.value,'$.kind')='image' OR (json_extract(x.value,'$.kind')='text' AND length(trim(json_extract(x.value,'$.text'),char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))>0)))))", params![session.to_string(),turn.to_string(),last.map(i64::try_from).transpose().map_err(db)?], |row| row.get(0)).map_err(db)
+    c.query_row(
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM items i
+             WHERE i.session_id=?1 AND i.turn_id=?2 AND (?3 IS NULL OR i.position<=?3)
+               AND (i.kind='tool' OR (i.kind='message'
+                 AND json_extract(i.body,'$.source.kind')='assistant'
+                 AND EXISTS(SELECT 1 FROM json_each(i.body,'$.content') x
+                   WHERE json_extract(x.value,'$.kind')='image'
+                      OR (json_extract(x.value,'$.kind')='text' AND ",
+            nonblank_text!("json_extract(x.value,'$.text')"),
+            ")))))"
+        ),
+        params![
+            session.to_string(),
+            turn.to_string(),
+            last.map(i64::try_from).transpose().map_err(db)?
+        ],
+        |row| row.get(0),
+    )
+    .map_err(db)
 }
 
 // Look for the last Text first. A blank Text masks earlier output rather than falling back to it.
@@ -399,46 +434,49 @@ fn message_content(
     item: ItemId,
     budget: &mut usize,
 ) -> Result<(Vec<MessageContentView>, bool)> {
-    let mut statement = c.prepare("SELECT CAST(j.key AS INTEGER) AS idx, json_extract(j.value,'$.kind') AS kind, substr(json_extract(j.value,'$.text'),1,?2) AS text, length(CAST(json_extract(j.value,'$.text') AS BLOB)) AS bytes, substr(json_extract(j.value,'$.media_type'),1,512) AS media_type, substr(json_extract(j.value,'$.alt'),1,512) AS alt FROM items i, json_each(i.body,'$.content') j WHERE i.id=?1 ORDER BY idx LIMIT 65").map_err(db)?;
-    let rows = statement
-        .query_map(
-            params![item.to_string(), MESSAGE_TEXT_BYTES as i64],
-            |row| {
-                Ok((
-                    natural(row, "idx")?,
-                    row.get::<_, String>("kind")?,
-                    row.get::<_, Option<String>>("text")?,
-                    row.get::<_, Option<i64>>("bytes")?,
-                    row.get::<_, Option<String>>("media_type")?,
-                    row.get::<_, Option<String>>("alt")?,
-                ))
-            },
-        )
+    // TEXT substr stops at NUL. A bounded byte slice preserves it; Rust handles a
+    // multibyte character split by either the SQL slice or the shared page budget.
+    let mut statement = c.prepare("SELECT CAST(j.key AS INTEGER) AS idx, json_extract(j.value,'$.kind') AS kind, substr(CAST(json_extract(j.value,'$.text') AS BLOB),1,?2) AS text, length(CAST(json_extract(j.value,'$.text') AS BLOB)) AS bytes, substr(json_extract(j.value,'$.media_type'),1,512) AS media_type, substr(json_extract(j.value,'$.alt'),1,512) AS alt FROM items i, json_each(i.body,'$.content') j WHERE i.id=?1 ORDER BY idx LIMIT 65").map_err(db)?;
+    let mut rows = statement
+        .query(params![
+            item.to_string(),
+            (*budget).min(MESSAGE_TEXT_BYTES) as i64
+        ])
         .map_err(db)?;
     let mut content = Vec::new();
     let mut has_detail = false;
-    for row in rows {
+    while let Some(row) = rows.next().map_err(db)? {
         if content.len() == crate::MESSAGE_CONTENT_LIMIT {
             has_detail = true;
             break;
         }
-        let (index, kind, text, bytes, media_type, alt) = row.map_err(db)?;
+        let kind: String = row.get("kind").map_err(db)?;
         match kind.as_str() {
             "text" => {
-                let text = text.unwrap_or_default();
-                let (text, truncated) = text_prefix(&text, (*budget).min(MESSAGE_TEXT_BYTES));
+                let prefix = row.get_ref("text").map_err(db)?;
+                let text = utf8_prefix(
+                    prefix.as_blob_or_null().map_err(db)?.unwrap_or_default(),
+                    *budget,
+                )?;
                 *budget -= text.len();
-                let truncated = truncated
-                    || usize::try_from(bytes.unwrap_or_default()).map_err(db)? > text.len();
+                let bytes: Option<i64> = row.get("bytes").map_err(db)?;
+                let truncated =
+                    usize::try_from(bytes.unwrap_or_default()).map_err(db)? > text.len();
                 has_detail |= truncated;
-                content.push(MessageContentView::Text { text, truncated });
+                content.push(MessageContentView::Text {
+                    text: text.to_owned(),
+                    truncated,
+                });
             }
             "image" => {
                 has_detail = true;
                 content.push(MessageContentView::Image {
-                    content_index: index,
-                    media_type: media_type.unwrap_or_default(),
-                    alt,
+                    content_index: natural(row, "idx").map_err(db)?,
+                    media_type: row
+                        .get::<_, Option<String>>("media_type")
+                        .map_err(db)?
+                        .unwrap_or_default(),
+                    alt: row.get("alt").map_err(db)?,
                 });
             }
             _ => return Err(db("unknown message content kind")),
@@ -723,42 +761,25 @@ pub(crate) struct SelectedPage {
     pub items: Vec<SelectedItem>,
 }
 
-/// The caller must prove the selected branch's visible endpoint and pass its last position.
-pub(crate) fn items(
-    c: &Connection,
-    session: SessionId,
-    turn: TurnId,
-    position: crate::ItemPosition,
-    visible_last: Option<u64>,
-    temporary: &[ItemOverview],
-) -> Result<crate::ItemPage> {
-    let identities = temporary
-        .iter()
-        .map(|item| crate::ItemCursor {
-            turn_id: item.turn_id,
-            item_id: item.id,
-            position: item.position,
-        })
-        .collect::<Vec<_>>();
-    let selected = select_items(c, session, turn, position, visible_last, &identities, None)?;
+pub(crate) fn materialize_items(
+    slots: Vec<SelectedItem>,
+    mut temporary: impl FnMut(crate::ItemCursor) -> Option<ItemOverview>,
+) -> Result<Vec<ItemOverview>> {
     let mut budget = crate::PAGE_BYTES;
-    let count = selected.items.len();
-    let items = selected
-        .items
+    let count = slots.len();
+    slots
         .into_iter()
         .enumerate()
         .map(|(index, slot)| {
-            let mut allocation = (budget / (count - index)).min(crate::MESSAGE_TEXT_BYTES);
-            let allotted = allocation;
             let mut item = match slot {
                 SelectedItem::Stored(item) => *item,
-                SelectedItem::Temporary(cursor) => temporary
-                    .iter()
-                    .find(|item| item.id == cursor.item_id)
-                    .ok_or(AppError::Conflict)?
-                    .clone(),
+                SelectedItem::Temporary(cursor) => temporary(cursor)
+                    .filter(|item| item.position == cursor.position)
+                    .ok_or(AppError::Conflict)?,
             };
-            if let crate::ItemPreview::Message {
+            let allotted = (budget / (count - index)).min(MESSAGE_TEXT_BYTES);
+            let mut allocation = allotted;
+            if let ItemPreview::Message {
                 content,
                 has_detail,
                 ..
@@ -766,31 +787,26 @@ pub(crate) fn items(
             {
                 for entry in content {
                     if let MessageContentView::Text { text, truncated } = entry {
-                        let (prefix, cut) = text_prefix(text, allocation);
-                        allocation -= prefix.len();
-                        *text = prefix;
-                        *truncated |= cut;
-                        *has_detail |= cut;
+                        if text.len() > allocation {
+                            let mut end = allocation;
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            text.truncate(end);
+                            *truncated = true;
+                            *has_detail = true;
+                        }
+                        allocation -= text.len();
                     }
                 }
             }
             budget -= allotted - allocation;
             Ok(item)
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(crate::ItemPage {
-        range: selected.range,
-        items,
-    })
+        .collect()
 }
 
-pub(super) struct GroupSelection<'a> {
-    pub lower: u64,
-    pub upper: u64,
-    /// Active selections carry the exact merged membership. Stored-only groups use SQL visibility.
-    pub allowed: Option<&'a [ItemId]>,
-}
-
+/// The caller must prove the selected branch's visible endpoint and pass its last position.
 pub(super) fn select_items(
     c: &Connection,
     session: SessionId,
@@ -798,10 +814,8 @@ pub(super) fn select_items(
     position: crate::ItemPosition,
     visible_last: Option<u64>,
     temporary: &[crate::ItemCursor],
-    filter: Option<GroupSelection<'_>>,
+    bounds: Option<(u64, u64)>,
 ) -> Result<SelectedPage> {
-    let bounds = filter.as_ref().map(|group| (group.lower, group.upper));
-    let allowed = filter.as_ref().and_then(|group| group.allowed);
     let exists: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2)",
@@ -824,36 +838,41 @@ pub(super) fn select_items(
         {
             return Err(AppError::Conflict.into());
         }
-        let conflicting: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE turn_id=?1 AND (id=?2 OR position=?3) AND (id<>?2 OR position<>?3))",params![turn.to_string(),item.item_id.to_string(),i64::try_from(item.position).map_err(db)?],|r|r.get(0)).map_err(db)?;
+        // These are independent conflicts. A single OR under turn_id can make
+        // SQLite scan the turn instead of seeking by id and by (turn_id, position).
+        let conflicting: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE id=?2 AND turn_id=?1 AND position<>?3)
+                 OR EXISTS(SELECT 1 FROM items WHERE turn_id=?1 AND position=?3 AND id<>?2)",
+                params![
+                    turn.to_string(),
+                    item.item_id.to_string(),
+                    i64::try_from(item.position).map_err(db)?
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
         if conflicting {
             return Err(AppError::Conflict.into());
         }
     }
-    let allowed_ids = allowed.map(|ids| {
-        ids.iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-    });
     let identities = temporary
         .iter()
         .filter(|item| {
             bounds.is_none_or(|(start, end)| item.position >= start && item.position < end)
         })
-        .filter(|item| {
-            allowed_ids
-                .as_ref()
-                .is_none_or(|ids| ids.contains(&item.item_id))
-        })
         .map(|item| serde_json::json!({"id":item.item_id,"position":item.position}))
         .collect::<Vec<_>>();
     let identities = serde_json::to_string(&identities).map_err(db)?;
-    let allowed = allowed.map(serde_json::to_string).transpose().map_err(db)?;
-    let visible = if filter.is_some() && allowed.is_none() {
-        format!("({})>0", super::timeline::SHAPE)
+    let item_kinds = "kind IN ('message','reasoning','tool','context','summary')";
+    let visible = if bounds.is_some() {
+        // A visible live member can overlap its newly stored representation.
+        // Prefer the stored item, even if that representation has become hidden.
+        format!("(({})>0 OR ({item_kinds} AND id IN (SELECT json_extract(value,'$.id') FROM json_each(?6))))", super::timeline::SHAPE)
     } else {
-        "kind IN ('message','reasoning','tool','context','summary')".to_owned()
+        item_kinds.to_owned()
     };
-    let cte = format!("WITH candidate AS (SELECT id,position,1 AS stored FROM items WHERE session_id=?1 AND turn_id=?2 AND (?3 IS NULL OR position<=?3) AND {visible} AND (?7 IS NULL OR id IN (SELECT value FROM json_each(?7))) {} UNION ALL SELECT json_extract(j.value,'$.id'),json_extract(j.value,'$.position'),0 FROM json_each(?6) j WHERE (?3 IS NULL OR json_extract(j.value,'$.position')<=?3) AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id=json_extract(j.value,'$.id')))", bounds.map_or_else(String::new, |(start,end)| format!(" AND position>={start} AND position<{end}")));
+    let cte = format!("WITH candidate AS (SELECT id,position,1 AS stored FROM items WHERE session_id=?1 AND turn_id=?2 AND (?3 IS NULL OR position<=?3) AND {visible} {} UNION ALL SELECT json_extract(j.value,'$.id'),json_extract(j.value,'$.position'),0 FROM json_each(?6) j WHERE (?3 IS NULL OR json_extract(j.value,'$.position')<=?3) AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id=json_extract(j.value,'$.id')))", bounds.map_or_else(String::new, |(start,end)| format!(" AND position>={start} AND position<{end}")));
     let cursor = match position {
         crate::ItemPosition::Latest => None,
         crate::ItemPosition::Before { cursor }
@@ -875,8 +894,7 @@ pub(super) fn select_items(
                     last,
                     cursor.item_id.to_string(),
                     i64::try_from(cursor.position).map_err(db)?,
-                    identities,
-                    allowed
+                    identities
                 ],
                 |r| r.get(0),
             )
@@ -907,8 +925,7 @@ pub(super) fn select_items(
                 last,
                 offset,
                 crate::ITEM_LIMIT as i64,
-                identities,
-                allowed
+                identities
             ],
             |r| {
                 Ok((
@@ -938,8 +955,7 @@ pub(super) fn select_items(
                 last,
                 i64::try_from(position).map_err(db)?,
                 rusqlite::types::Null,
-                identities,
-                allowed
+                identities
             ],
             |r| r.get(0),
         )
@@ -953,6 +969,17 @@ pub(super) fn select_items(
         Some((cursor, _)) if bounds(">", cursor.position)? => Some(*cursor),
         _ => None,
     };
+    project_item_page(c, session, turn, keys, before, after)
+}
+
+pub(super) fn project_item_page(
+    c: &Connection,
+    session: SessionId,
+    turn: TurnId,
+    keys: Vec<(crate::ItemCursor, bool)>,
+    before: Option<crate::ItemCursor>,
+    after: Option<crate::ItemCursor>,
+) -> Result<SelectedPage> {
     let start = keys.first().map_or(0, |(cursor, _)| cursor.position);
     let end = keys
         .last()
@@ -1067,109 +1094,6 @@ pub(crate) fn queue(
     })
 }
 
-const COMMUNICATIONS_FROM: &str = "FROM items i JOIN sessions s ON s.id=i.session_id";
-const COMMUNICATION_SCOPE: &str = "s.root_id=?1 AND i.kind='message' AND json_extract(i.body,'$.source.kind') IN ('agent','agent_finished','request_cancelled')";
-const COMMUNICATION_COLUMNS: &str = "i.id, i.session_id,
-    json_extract(i.body,'$.source.kind') AS source,
-    json_quote(json_extract(i.body,'$.submission.original_mode')) AS mode,
-    json_extract(i.body,'$.submission.created_at') AS created_at,
-    (SELECT substr(json_extract(j.value,'$.text'),1,160) FROM json_each(i.body,'$.content') j
-     WHERE json_extract(j.value,'$.kind')='text' ORDER BY CAST(j.key AS INTEGER) LIMIT 1) AS preview";
-
-struct CommunicationRow {
-    id: ItemId,
-    session_id: SessionId,
-    kind: String,
-    mode: ash_core::InputMode,
-    created_at: String,
-    text: String,
-}
-
-impl CommunicationRow {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: id(row, "id")?,
-            session_id: id(row, "session_id")?,
-            kind: row.get("source")?,
-            mode: decode(row.get("mode")?)?,
-            created_at: row.get("created_at")?,
-            text: row.get::<_, Option<String>>("preview")?.unwrap_or_default(),
-        })
-    }
-
-    fn preview(self, c: &Connection) -> Result<crate::CommunicationPreview> {
-        Ok(crate::CommunicationPreview {
-            id: self.id,
-            session_id: self.session_id,
-            source: source_preview(c, self.id, &self.kind)?,
-            mode: self.mode,
-            created_at: self.created_at,
-            text: self.text,
-        })
-    }
-}
-
-/// Bounded previews of agent-origin inputs. The full source variant is preserved.
-pub(crate) fn communications(
-    c: &Connection,
-    root: SessionId,
-    before: Option<ItemId>,
-) -> Result<crate::CommunicationPage> {
-    let edge = match before {
-        Some(id) => c
-            .query_row(
-                &format!(
-                    "SELECT i.rowid {COMMUNICATIONS_FROM} WHERE {COMMUNICATION_SCOPE} AND i.id=?2"
-                ),
-                params![root.to_string(), id.to_string()],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(db)?
-            .ok_or(AppError::Conflict)?,
-        None => i64::MAX,
-    };
-    let mut rows = query(
-        c,
-        &format!("SELECT {COMMUNICATION_COLUMNS} {COMMUNICATIONS_FROM} WHERE {COMMUNICATION_SCOPE} AND i.rowid<?2 ORDER BY i.rowid DESC LIMIT ?3"),
-        params![root.to_string(), edge, (crate::HISTORY_LIMIT + 1) as i64],
-        CommunicationRow::read,
-    )?;
-    let more = rows.len() > crate::HISTORY_LIMIT;
-    rows.truncate(crate::HISTORY_LIMIT);
-    let before = if more {
-        rows.last().map(|row| row.id)
-    } else {
-        None
-    };
-    let entries = rows
-        .into_iter()
-        .rev()
-        .map(|row| row.preview(c))
-        .collect::<Result<_>>()?;
-    Ok(crate::CommunicationPage { entries, before })
-}
-
-/// Project selected, persisted communication facts for live notification publication.
-pub(crate) fn communications_for(
-    c: &Connection,
-    root: SessionId,
-    items: &[ItemId],
-) -> Result<Vec<crate::CommunicationPreview>> {
-    if items.len() > crate::HISTORY_LIMIT {
-        return Err(AppError::Overloaded.into());
-    }
-    query(
-        c,
-        &format!("SELECT {COMMUNICATION_COLUMNS} {COMMUNICATIONS_FROM} JOIN json_each(?2) selected ON selected.value=i.id WHERE {COMMUNICATION_SCOPE} ORDER BY i.rowid"),
-        params![root.to_string(), encode(&items)?],
-        CommunicationRow::read,
-    )?
-    .into_iter()
-    .map(|row| row.preview(c))
-    .collect()
-}
-
 /// Verify an item page belongs to the selected branch and return its frozen upper position.
 /// `None` means the whole turn is visible; `NotFound` means the turn is not on the path.
 pub(crate) fn visible_limit(
@@ -1241,155 +1165,205 @@ mod tests {
         )
         .unwrap();
     }
+    #[tokio::test]
+    async fn persisted_assistant_previews_preserve_nul_and_report_output() {
+        use crate::storage::{
+            timeline::SelectedRow, transactions::Confirmation, StartPermission, Store,
+        };
+        use crate::{HistoryLimit, HistoryPosition, ItemPosition};
+        use ash_core::{InputMode, TurnResult, Usage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let session = crate::tests::store_root(&store, directory.path()).await;
+        let branch = store.session(session).await.unwrap().selected_branch_id;
+        let nul_text = "\0界";
+        let before_emoji = "a".repeat(MESSAGE_TEXT_BYTES - nul_text.len() - 1);
+        let complete = |text: &str| MessageContentView::Text {
+            text: text.into(),
+            truncated: false,
+        };
+        for (text, expected, has_output, has_detail) in [
+            (
+                vec![" \u{85}\u{3000}".into()],
+                vec![complete(" \u{85}\u{3000}")],
+                false,
+                false,
+            ),
+            (vec![nul_text.into()], vec![complete(nul_text)], true, false),
+            (
+                vec![nul_text.into(), format!("{before_emoji}🙂tail")],
+                vec![
+                    complete(nul_text),
+                    MessageContentView::Text {
+                        text: before_emoji.clone(),
+                        truncated: true,
+                    },
+                ],
+                true,
+                true,
+            ),
+        ] {
+            store
+                .send_mode(
+                    branch,
+                    ItemId::new(),
+                    "question".into(),
+                    None,
+                    None,
+                    InputMode::Followup,
+                )
+                .await
+                .unwrap();
+            let (input, turn) = store
+                .claim_authorized(branch, StartPermission::Queued)
+                .await
+                .unwrap()
+                .unwrap();
+            let output = ItemId::new();
+            store
+                .confirm(
+                    turn.id,
+                    Confirmation {
+                        expected_next_position: 1,
+                        items: vec![ash_core::Item {
+                            id: output,
+                            session_id: session,
+                            turn_id: turn.id,
+                            position: 1,
+                            body: ItemBody::Message {
+                                source: MessageSource::Assistant,
+                                content: text
+                                    .into_iter()
+                                    .map(|text| MessageContent::Text { text })
+                                    .collect(),
+                                submission: None,
+                                reply_to: None,
+                            },
+                            provider: None,
+                        }],
+                        consume: vec![],
+                        accept_initial: true,
+                        usage: Usage::default(),
+                    },
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            store
+                .finish_execution(turn.id, TurnResult::Yielded, Usage::default())
+                .await
+                .unwrap();
+
+            let expected = ItemPreview::Message {
+                source: crate::MessageSourcePreview::Assistant,
+                content: expected,
+                submission: None,
+                reply_to: None,
+                has_detail,
+            };
+            let history = store
+                .history_page(
+                    session,
+                    branch,
+                    HistoryPosition::Latest,
+                    HistoryLimit::new(1).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(history.turns[0].has_output, has_output);
+            let preview = history.items.iter().find(|item| item.id == output).unwrap();
+            assert_eq!(preview.body, expected);
+
+            let timeline = store
+                .timeline_page(session, turn.id, ItemPosition::Latest, vec![])
+                .await
+                .unwrap();
+            if has_output {
+                let [SelectedRow::Item(SelectedItem::Stored(initial)), SelectedRow::Item(SelectedItem::Stored(preview))] =
+                    timeline.rows.as_slice()
+                else {
+                    panic!("expected initial input and confirmed assistant preview");
+                };
+                assert_eq!(initial.id, input.id);
+                assert_eq!(preview.id, output);
+                assert_eq!(preview.body, expected);
+            } else {
+                assert!(
+                    matches!(timeline.rows.as_slice(), [SelectedRow::Item(SelectedItem::Stored(initial))] if initial.id == input.id)
+                );
+            }
+        }
+        store.close().await.unwrap();
+    }
+
     #[test]
-    fn paged_and_live_communications_share_bounded_typed_previews() {
-        use crate::{MessageSourcePreview, ReferencePreview, TurnResultPreview};
+    fn collaboration_item_overviews_preserve_typed_sources_and_match_live_previews() {
         use ash_core::{
             BranchId, InputMode, QueueOrder, Reference, Submission, TurnRef, TurnResult,
         };
 
         let c = fixture();
-        c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,root_id TEXT NOT NULL)")
-            .unwrap();
-        let root = SessionId::new();
-        let child = SessionId::new();
-        let unrelated = SessionId::new();
-        for (session, root) in [(root, root), (child, root), (unrelated, unrelated)] {
-            c.execute(
-                "INSERT INTO sessions VALUES(?1,?2)",
-                params![session.to_string(), root.to_string()],
-            )
-            .unwrap();
-        }
+        let session = SessionId::new();
         let turn = TurnId::new();
         let execution = TurnRef {
-            session_id: child,
-            turn_id: turn,
+            session_id: SessionId::new(),
+            turn_id: TurnId::new(),
         };
         let reference = Reference::Turn {
             target: execution.clone(),
         };
-        let [agent, finished, cancelled, user, foreign] = std::array::from_fn(|_| ItemId::new());
-        for (index, (item, session, source, mode, text)) in [
+        let items = [
             (
-                agent,
-                child,
                 MessageSource::Agent {
                     source: reference.clone(),
                 },
                 InputMode::Steer,
-                Some("é".repeat(200)),
             ),
             (
-                finished,
-                root,
                 MessageSource::AgentFinished {
-                    execution: execution.clone(),
+                    execution,
                     result: TurnResult::Cancelled,
                 },
                 InputMode::Inject,
-                None,
             ),
             (
-                cancelled,
-                child,
-                MessageSource::RequestCancelled {
-                    request: reference.clone(),
-                },
+                MessageSource::RequestCancelled { request: reference },
                 InputMode::Followup,
-                Some("cancelled".into()),
-            ),
-            (
-                user,
-                root,
-                MessageSource::User,
-                InputMode::Followup,
-                Some("user".into()),
-            ),
-            (
-                foreign,
-                unrelated,
-                MessageSource::Agent { source: reference },
-                InputMode::Followup,
-                Some("foreign".into()),
             ),
         ]
         .into_iter()
         .enumerate()
-        {
-            insert(
-                &c,
-                session,
-                turn,
-                item,
-                index as u64,
-                &ItemBody::Message {
-                    source,
-                    content: vec![text.map_or_else(
-                        || MessageContent::Image {
-                            media_type: "image/png".into(),
-                            data: Default::default(),
-                            alt: None,
-                        },
-                        |text| MessageContent::Text { text },
-                    )],
-                    submission: Some(Submission {
-                        original_branch_id: BranchId::new(),
-                        original_mode: mode,
-                        queue_order: QueueOrder(index as u64 + 1),
-                        created_at: "submitted".into(),
-                    }),
-                    reply_to: None,
-                },
-            );
-        }
-
-        let page = communications(&c, root, None).unwrap();
-        let live =
-            communications_for(&c, root, &[foreign, cancelled, user, finished, agent]).unwrap();
-        assert_eq!(
-            serde_json::to_value(&live).unwrap(),
-            serde_json::to_value(&page.entries).unwrap(),
-        );
-        assert_eq!(
-            live.iter().map(|entry| entry.id).collect::<Vec<_>>(),
-            [agent, finished, cancelled]
-        );
-        assert_eq!(
-            live.iter().map(|entry| entry.mode).collect::<Vec<_>>(),
-            [InputMode::Steer, InputMode::Inject, InputMode::Followup]
-        );
-        assert_eq!(
-            live[0].source,
-            MessageSourcePreview::Agent {
-                source: ReferencePreview::Turn {
-                    target: execution.clone()
-                }
-            }
-        );
-        assert_eq!(
-            live[1].source,
-            MessageSourcePreview::AgentFinished {
-                execution: execution.clone(),
-                result: TurnResultPreview::Cancelled
-            }
-        );
-        assert_eq!(
-            live[2].source,
-            MessageSourcePreview::RequestCancelled {
-                request: ReferencePreview::Turn { target: execution }
-            }
-        );
-        assert_eq!(live[0].text, "é".repeat(160));
-        assert!(live[1].text.is_empty());
-        assert_eq!(
-            communications(&c, root, Some(finished)).unwrap().entries[0].id,
-            agent
-        );
-        assert!(matches!(
-            communications(&c, root, Some(foreign)),
-            Err(ash_core::AshError::App(AppError::Conflict))
-        ));
+        .map(|(position, (source, mode))| ash_core::Item {
+            id: ItemId::new(),
+            session_id: session,
+            turn_id: turn,
+            position: position as u64,
+            body: ItemBody::Message {
+                source,
+                content: vec![MessageContent::Text {
+                    text: "é".repeat(200),
+                }],
+                submission: Some(Submission {
+                    original_branch_id: BranchId::new(),
+                    original_mode: mode,
+                    queue_order: QueueOrder(position as u64 + 1),
+                    created_at: "submitted".into(),
+                }),
+                reply_to: None,
+            },
+            provider: None,
+        });
+        let mut live_budget = crate::PAGE_BYTES;
+        let expected = items
+            .map(|item| {
+                insert(&c, session, turn, item.id, item.position, &item.body);
+                ItemOverview::new(&item, ItemDurability::Confirmed, &mut live_budget).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut budget = crate::PAGE_BYTES;
+        let persisted = overviews(&c, session, turn, 0, 3, &mut budget).unwrap();
+        assert_eq!(persisted, expected);
     }
 
     #[test]
@@ -1972,73 +1946,64 @@ mod tests {
             );
         }
         let temporary = (49..52)
-            .map(|position| ItemOverview {
-                id: ItemId::new(),
+            .map(|position| crate::ItemCursor {
+                item_id: ItemId::new(),
                 turn_id: turn,
                 position,
-                durability: ItemDurability::Temporary,
-                body: ItemPreview::Reasoning {
-                    text: "live".into(),
-                    elapsed_seconds: 0,
-                    finished: false,
-                },
             })
             .collect::<Vec<_>>();
-        let page = items(
-            &c,
-            session,
-            turn,
-            crate::ItemPosition::Latest,
-            None,
-            &temporary,
-        )
-        .unwrap();
+        let read = |position| {
+            let page = select_items(&c, session, turn, position, None, &temporary, None).unwrap();
+            let items = materialize_items(page.items, |cursor| {
+                Some(ItemOverview {
+                    id: cursor.item_id,
+                    turn_id: turn,
+                    position: cursor.position,
+                    durability: ItemDurability::Temporary,
+                    body: ItemPreview::Reasoning {
+                        text: "live".into(),
+                        elapsed_seconds: 0,
+                        finished: false,
+                    },
+                })
+            })
+            .unwrap();
+            crate::ItemPage {
+                range: page.range,
+                items,
+            }
+        };
+        let page = read(crate::ItemPosition::Latest);
         assert_eq!(page.items.len(), 50);
         assert_eq!(page.items.first().unwrap().position, 2);
         assert_eq!(page.items.last().unwrap().position, 51);
         let before = page.range.before.unwrap();
-        let previous = items(
-            &c,
-            session,
-            turn,
-            crate::ItemPosition::Before { cursor: before },
-            None,
-            &temporary,
-        )
-        .unwrap();
+        let previous = read(crate::ItemPosition::Before { cursor: before });
         assert_eq!(previous.items.len(), 2);
         let duplicate = &temporary[0];
         insert(
             &c,
             session,
             turn,
-            duplicate.id,
+            duplicate.item_id,
             duplicate.position,
             &ItemBody::Reasoning {
                 text: "confirmed".into(),
                 elapsed_seconds: 0,
             },
         );
-        let page = items(
-            &c,
-            session,
-            turn,
-            crate::ItemPosition::Latest,
-            None,
-            &temporary,
-        )
-        .unwrap();
+        let page = read(crate::ItemPosition::Latest);
         assert_eq!(
             page.items
                 .iter()
-                .filter(|item| item.id == duplicate.id)
+                .filter(|item| item.id == duplicate.item_id)
                 .count(),
             1
         );
         assert_eq!(
             page.items
                 .iter()
-                .find(|item| item.id == duplicate.id)
+                .find(|item| item.id == duplicate.item_id)
                 .unwrap()
                 .durability,
             ItemDurability::Confirmed

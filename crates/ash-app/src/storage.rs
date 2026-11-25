@@ -12,18 +12,18 @@ pub(crate) mod turn_reads;
 mod history_api;
 mod operations;
 mod read_api;
-pub(crate) use read_api::check_detail_size;
+pub(crate) use read_api::{check_detail_size, SessionFacts};
 mod requests;
 pub mod transactions;
 #[path = "turn_storage.rs"]
 pub(crate) mod turns;
 mod workspaces;
-use crate::{Project, Session};
+use crate::{ArchivedSession, Project, Session, SessionArchiveTarget};
 use ash_core::{AppError, AshError, BranchId, Input, ProjectId, SessionId, Usage};
 pub(crate) use requests::AgentCreation;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{path::Path, sync::Arc, thread};
+use std::{collections::HashSet, path::Path, sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot};
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
@@ -148,6 +148,21 @@ pub(crate) fn update_session_in(
     }
     Ok(())
 }
+fn set_session_archived_in(
+    tx: &rusqlite::Transaction<'_>,
+    id: SessionId,
+    archived: bool,
+    expected: u64,
+) -> Result<u64> {
+    tx.query_row(
+        "UPDATE sessions SET archived=?2,revision=revision+1 WHERE id=?1 AND revision=?3 RETURNING revision",
+        params![id.to_string(), archived, integer(expected)?],
+        |row| natural(row, "revision"),
+    )
+    .optional()
+    .map_err(db)?
+    .ok_or(AppError::Conflict.into())
+}
 fn recover_database(mut connection: Connection) -> Result<Connection> {
     connection
         .busy_timeout(std::time::Duration::from_secs(2))
@@ -170,6 +185,12 @@ fn recover_database(mut connection: Connection) -> Result<Connection> {
     bots::recover(&mut connection, &now())?;
     Ok(connection)
 }
+
+const LISTED_PROJECTS_SQL: &str = "SELECT p.* FROM projects p WHERE (
+    NOT EXISTS(SELECT 1 FROM bot_workspaces w WHERE w.project_id=p.id)
+    OR EXISTS(SELECT 1 FROM sessions s WHERE s.project_id=p.id AND s.parent_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM bots b WHERE b.session_id=s.id))
+)";
 
 impl Store {
     pub async fn open(directory: &Path) -> Result<Self> {
@@ -238,8 +259,27 @@ impl Store {
         self.call(move |c| get_project(c, id)).await
     }
     pub async fn projects(&self) -> Result<Vec<Project>> {
-        self.call(|c| query(c, "SELECT p.* FROM projects p WHERE NOT EXISTS(SELECT 1 FROM bot_workspaces w WHERE w.project_id=p.id) OR EXISTS(SELECT 1 FROM sessions s WHERE s.project_id=p.id AND s.parent_id IS NULL AND NOT EXISTS(SELECT 1 FROM bots b WHERE b.session_id=s.id)) ORDER BY p.sort_order", [], project))
-            .await
+        self.call(|c| {
+            query(
+                c,
+                &format!("{LISTED_PROJECTS_SQL} ORDER BY p.sort_order"),
+                [],
+                project,
+            )
+        })
+        .await
+    }
+    pub(crate) async fn listed_project(&self, id: ProjectId) -> Result<Option<Project>> {
+        self.call(move |c| {
+            c.query_row(
+                &format!("{LISTED_PROJECTS_SQL} AND p.id=?1"),
+                [id.to_string()],
+                project,
+            )
+            .optional()
+            .map_err(db)
+        })
+        .await
     }
     pub async fn registered_workspace(&self, directory: &Path) -> Result<Project> {
         let directory = directory.to_string_lossy().into_owned();
@@ -281,7 +321,8 @@ impl Store {
         project: Option<ProjectId>,
         root: Option<SessionId>,
     ) -> Result<Vec<Session>> {
-        self.call(move |c| query(c, "SELECT * FROM sessions WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR root_id=?2) ORDER BY id", params![project.map(|v| v.to_string()), root.map(|v| v.to_string())], session)).await
+        self.call(move |c| select_sessions(c, project, root, Ok))
+            .await
     }
     pub async fn create_session(&self, value: Session) -> Result<()> {
         self.create_session_with_workspace(value, None).await
@@ -343,6 +384,59 @@ impl Store {
             let tx = c.transaction().map_err(db)?;
             update_session_in(&tx, &value, expected)?;
             tx.commit().map_err(db)
+        })
+        .await
+    }
+    pub async fn set_session_archived(
+        &self,
+        id: SessionId,
+        archived: bool,
+        expected: u64,
+    ) -> Result<SessionId> {
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let root = get_session(&tx, id)?.root_id;
+            set_session_archived_in(&tx, id, archived, expected)?;
+            tx.commit().map_err(db)?;
+            Ok(root)
+        })
+        .await
+    }
+    pub async fn archive_sessions(
+        &self,
+        project_id: ProjectId,
+        targets: Vec<SessionArchiveTarget>,
+    ) -> Result<Vec<ArchivedSession>> {
+        if targets.is_empty() {
+            return Err(AshError::Config("archive batch must not be empty".into()));
+        }
+        let mut seen = HashSet::with_capacity(targets.len());
+        if targets.iter().any(|target| !seen.insert(target.session_id)) {
+            return Err(AshError::Config(
+                "duplicate session in archive batch".into(),
+            ));
+        }
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            get_project(&tx, project_id)?;
+            let mut archived = Vec::with_capacity(targets.len());
+            for target in targets {
+                let session = get_session(&tx, target.session_id)?;
+                if session.project_id != project_id || session.parent_id.is_some() {
+                    return Err(AppError::Forbidden.into());
+                }
+                if session.archived || session.revision != target.expected_revision {
+                    return Err(AppError::Conflict.into());
+                }
+                let revision =
+                    set_session_archived_in(&tx, session.id, true, target.expected_revision)?;
+                archived.push(ArchivedSession {
+                    session_id: session.id,
+                    revision,
+                });
+            }
+            tx.commit().map_err(db)?;
+            Ok(archived)
         })
         .await
     }
@@ -470,6 +564,30 @@ fn get_session(c: &Connection, id: SessionId) -> Result<Session> {
     .map_err(db)?
     .ok_or(AppError::NotFound.into())
 }
+fn select_sessions<T>(
+    c: &Connection,
+    project: Option<ProjectId>,
+    root: Option<SessionId>,
+    mut read: impl FnMut(Session) -> Result<T>,
+) -> Result<Vec<T>> {
+    let sql = match (project, root) {
+        (Some(_), Some(_)) => {
+            "SELECT * FROM sessions WHERE project_id=?1 AND root_id=?2 ORDER BY id"
+        }
+        (Some(_), None) => "SELECT * FROM sessions WHERE project_id=?1 ORDER BY id",
+        (None, Some(_)) => "SELECT * FROM sessions WHERE root_id=?1 ORDER BY id",
+        (None, None) => "SELECT * FROM sessions ORDER BY id",
+    };
+    let filter = project
+        .map(|id| id.to_string())
+        .into_iter()
+        .chain(root.map(|id| id.to_string()));
+    let mut statement = c.prepare(sql).map_err(db)?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(filter), session)
+        .map_err(db)?;
+    rows.map(|row| read(row.map_err(db)?)).collect()
+}
 fn query<T, P: rusqlite::Params>(
     c: &Connection,
     sql: &str,
@@ -480,6 +598,13 @@ fn query<T, P: rusqlite::Params>(
     let rows = statement.query_map(params, read).map_err(db)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
 }
+
+// Branch IDs already belong to one session; the session predicate lets SQLite seek
+// directly to the selected branch's pending turns in turns_branch_state.
+const QUEUED_COUNT_SQL: &str = "SELECT count(*) FROM turns
+    WHERE session_id=?1
+      AND branch_id=(SELECT selected_branch_id FROM sessions WHERE id=?1)
+      AND state_kind='pending'";
 
 impl Store {
     pub async fn item(&self, id: ash_core::ItemId) -> Result<Arc<ash_core::Item>> {
@@ -711,42 +836,64 @@ impl Store {
         .await
     }
     pub async fn queued_count(&self, session: SessionId) -> Result<usize> {
-        self.call(move|c|c.query_row("SELECT count(*) FROM turns WHERE branch_id=(SELECT selected_branch_id FROM sessions WHERE id=?1) AND state_kind='pending'",[session.to_string()],|r|r.get::<_,u32>(0)).map(|n|n as usize).map_err(db)).await
+        self.call(move |c| queued_count(c, session)).await
     }
+    #[cfg(test)]
     pub async fn last_result(&self, session: SessionId) -> Result<Option<ash_core::TurnResult>> {
         self.call(move |c| {
-            let selected: BranchId = c
-                .query_row(
-                    "SELECT selected_branch_id FROM sessions WHERE id=?1",
-                    [session.to_string()],
-                    |row| id(row, "selected_branch_id"),
-                )
-                .optional()
-                .map_err(db)?
-                .ok_or(AppError::NotFound)?;
-            let branch = transactions::get_branch(c, selected)?;
-            let Some(head) = branch.head else {
-                return Ok(None);
-            };
-            let id = match head {
-                ash_core::TurnHead::Running { turn_id }
-                | ash_core::TurnHead::Fixed {
-                    cursor: ash_core::TurnCursor::EndOfTurn { turn_id },
-                }
-                | ash_core::TurnHead::Fixed {
-                    cursor: ash_core::TurnCursor::ThroughItem { turn_id, .. },
-                } => turn_id,
-            };
-            Ok(match transactions::get_turn(c, id)?.state {
-                ash_core::TurnState::Finished { result, .. } => Some(result),
-                _ => None,
-            })
+            let session = get_session(c, session)?;
+            let branch = transactions::get_branch(c, session.selected_branch_id)?;
+            last_result(c, &branch)
         })
         .await
     }
+    #[cfg(test)]
     pub async fn usage(&self, session: SessionId) -> Result<Usage> {
-        self.call(move|c|c.query_row("SELECT coalesce(sum(json_extract(state,'$.usage.input_tokens')),0) input_tokens,coalesce(sum(json_extract(state,'$.usage.output_tokens')),0) output_tokens,coalesce(sum(json_extract(state,'$.usage.generation_ms')),0) generation_ms FROM turns WHERE session_id=?1",[session.to_string()],|r|Ok(Usage {input_tokens:natural(r,"input_tokens")?,output_tokens:natural(r,"output_tokens")?,generation_ms:natural(r,"generation_ms")?})).map_err(db)).await
+        self.call(move |c| session_usage(c, session)).await
     }
+}
+
+fn queued_count(c: &Connection, session: SessionId) -> Result<usize> {
+    c.query_row(QUEUED_COUNT_SQL, [session.to_string()], |row| {
+        row.get::<_, u32>(0)
+    })
+    .map(|n| n as usize)
+    .map_err(db)
+}
+
+fn last_result(
+    c: &Connection,
+    branch: &ash_core::TurnBranch,
+) -> Result<Option<ash_core::TurnResult>> {
+    let Some(cursor) = branch_order::endpoint(branch.head.as_ref()) else {
+        return Ok(None);
+    };
+    let turn_id = match cursor {
+        ash_core::TurnCursor::EndOfTurn { turn_id }
+        | ash_core::TurnCursor::ThroughItem { turn_id, .. } => turn_id,
+    };
+    Ok(match transactions::get_turn(c, turn_id)?.state {
+        ash_core::TurnState::Finished { result, .. } => Some(result),
+        _ => None,
+    })
+}
+
+fn session_usage(c: &Connection, session: SessionId) -> Result<Usage> {
+    c.query_row(
+        "SELECT coalesce(sum(json_extract(state,'$.usage.input_tokens')),0) input_tokens,
+                coalesce(sum(json_extract(state,'$.usage.output_tokens')),0) output_tokens,
+                coalesce(sum(json_extract(state,'$.usage.generation_ms')),0) generation_ms
+         FROM turns WHERE session_id=?1",
+        [session.to_string()],
+        |row| {
+            Ok(Usage {
+                input_tokens: natural(row, "input_tokens")?,
+                output_tokens: natural(row, "output_tokens")?,
+                generation_ms: natural(row, "generation_ms")?,
+            })
+        },
+    )
+    .map_err(db)
 }
 
 pub(crate) fn branch_records(
@@ -844,6 +991,31 @@ fn create_session_in(
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_count_seeks_selected_branch_pending_turns() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let plan = store
+            .call(|c| {
+                query(
+                    c,
+                    &format!("EXPLAIN QUERY PLAN {QUEUED_COUNT_SQL}"),
+                    [SessionId::new().to_string()],
+                    |row| row.get::<_, String>(3),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH turns ")
+                && step.contains(
+                    "turns_branch_state (session_id=? AND branch_id=? AND state_kind=?)"
+                )),
+            "unexpected queued_count plan: {plan:?}"
+        );
+        store.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn new_databases_use_schema_thirty_five_and_reopen() {

@@ -84,7 +84,7 @@ async function fixture(page) {
   const sockets = await mockRpc(page, (call, socket) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'transcript-styles' };
+        return { protocol_version: 16, instance_id: 'transcript-styles' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':

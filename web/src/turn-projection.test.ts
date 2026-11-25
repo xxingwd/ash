@@ -60,7 +60,6 @@ describe('Turn and Item projection', () => {
       history: null,
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
     } as unknown as Snapshot);
     for (let index = 0; index < 97; index++) {
       const id = `i${index}`;
@@ -122,7 +121,6 @@ describe('Turn and Item projection', () => {
       },
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
     } as unknown as Snapshot);
     // Only a and b belong to the branch history; c was already cached by another branch.
     facts.ranges.get('history')!.ids.delete('c');
@@ -160,7 +158,6 @@ describe('Turn and Item projection', () => {
       history: null,
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
     } as unknown as Snapshot);
     const turn = (id: string, parent: string | null, created_at: string) => ({
       id,
@@ -206,7 +203,6 @@ describe('Turn and Item projection', () => {
       },
       queue_next: null,
       queue_range_id: null,
-      communications: { entries: [], before: null },
     } as unknown as Snapshot);
     expect(facts.visibleItemsFor('session', 'branch', 'turn')).toHaveLength(1);
     facts.releaseObservation('session');

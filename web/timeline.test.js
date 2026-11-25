@@ -159,7 +159,7 @@ function snapshot(scope, running, turnStats) {
   };
   return {
     scope,
-    projects: scope.kind === 'projects' ? [project] : [],
+    projects: [project],
     sessions: scope.kind === 'projects' ? [] : [view],
     branches:
       scope.kind === 'session'
@@ -191,7 +191,6 @@ function snapshot(scope, running, turnStats) {
         : null,
     queue_next: null,
     queue_range_id: null,
-    communications: { entries: [], before: null },
   };
 }
 
@@ -220,6 +219,17 @@ async function fixture(page, running, scenario = '') {
   };
   const detailText = `${text.body.content[0].text}, updated preview, with leased detail`;
   let deliverDetail;
+  const collaboratorId = 'timeline-collaborator';
+  const collaboratorSource = {
+    kind: 'agent',
+    source: { kind: 'turn', target: { session_id: collaboratorId, turn_id: 'collaborator-turn' } },
+  };
+  const collaboratorInput = (item) => ({ ...item, body: { ...item.body, source: collaboratorSource } });
+  const received = collaboratorInput(message('received', 0, 'Received Agent input', 'agent', 'followup'));
+  const pending = {
+    ...collaboratorInput(message('queued', 0, 'Queued Agent input', 'agent', 'followup')),
+    turn_id: 'pending-turn',
+  };
   const currentRows = () => {
     if (scenario === 'stream-body')
       return rows(running).map((row) => (row.item?.id === text.id ? itemRow(streamPreview) : row));
@@ -270,6 +280,28 @@ async function fixture(page, running, scenario = '') {
             const value = snapshot(params.scope, running, confirmed);
             if (scenario === 'group-reading' && params.scope.kind === 'session')
               value.items = [input, readingAnswer];
+            if (scenario === 'collaborator-inputs' && value.sessions.length) {
+              const root = value.sessions[0];
+              root.queued = 1;
+              value.sessions.push({
+                ...root,
+                id: collaboratorId,
+                name: 'Collaborator',
+                parent_id: session,
+                selected_branch_id: 'collaborator-branch',
+                queued: 0,
+              });
+            }
+            if (scenario === 'collaborator-inputs' && value.history) {
+              value.items = [received, finalAnswer, pending];
+              value.turns.push({
+                ...turn(false, stats(0)),
+                id: pending.turn_id,
+                state: { kind: 'pending', first_item: pending.id },
+                has_output: false,
+              });
+              value.queue_range_id = 'collaborator-queue';
+            }
             if (scenario === 'stream-body' && running && value.history) value.items = [input, streamPreview];
             if (scenario === 'history-target' && value.history) value.history.before = turnId;
             if (scenario.startsWith('turn-copy') && value.history) {
@@ -616,6 +648,27 @@ try {
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
     args: ['--no-sandbox'],
   });
+  {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    await fixture(page, false, 'collaborator-inputs');
+    await page.goto(`${server.resolvedUrls.local[0]}sessions/${session}`, { waitUntil: 'commit' });
+    const queued = page.locator('[data-pending-entry="queued"]');
+    const received = page.locator('[data-turn="timeline-turn"] [data-item="received"]');
+    await queued.getByText('Queued Agent input', { exact: true }).waitFor();
+    await received.getByText('Received Agent input').waitFor();
+    for (const input of [queued, received]) {
+      const source = input.getByRole('link', { name: 'Collaborator', exact: true });
+      assert.equal(await source.getAttribute('href'), '/sessions/timeline-collaborator');
+    }
+    const overview = page.getByRole('region', { name: '协作成员' });
+    await overview
+      .getByRole('button', { name: /Collaborator/ })
+      .first()
+      .waitFor();
+    assert.equal(await page.getByRole('region', { name: '协作消息' }).count(), 0);
+    await page.close();
+    console.log('Collaborator inputs render in the queue and transcript without sidebar history');
+  }
   const screenshots = '/tmp/ash-timeline-review';
   await mkdir(screenshots, { recursive: true });
   for (const width of [1440, 375])

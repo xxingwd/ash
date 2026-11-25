@@ -1,10 +1,23 @@
-# Web / Web New 性能基准（2026-11-12）
+# Web 性能基准
 
-本报告比较当前工作树的两个**实际客户端实现**：`web`（Solid 1.9.17）和 `web-new`（React 19.3.1，未启用 React Compiler）。它不是纯框架跑分；两边的 Markdown、组件库、状态广播和布局实现不同。
+## 当前入口（RPC 16）
+
+`scripts/benchmark-web.mjs` 只构建本仓库内的 `web`（Solid）；不再依赖已移出的 `web-new`。安装 `web` 的依赖和 Playwright Chromium 后，可用以下命令做快速验证。若使用已有 Chromium，可设置 `ASH_WEB_BROWSER_PATH` 指向其可执行文件。
+
+```sh
+node scripts/benchmark-web.mjs --runs 1 --updates 3 --cpu 1 --interval 16 \
+  --out "$(mktemp -d /tmp/ash-web-benchmark.XXXXXX)"
+```
+
+脚本仍测量历史打开、纯文本流、Markdown 流、会话状态和单任务突发五种场景。它只启动本地静态资源服务器，使用 RPC 16 合成快照与读取页，不启动 Ash 后端、不连数据库、不调用模型。历史固定载入 20 个 Turn；由于正文按视口挂载，分别报告 `loadedTurns` 和 `renderedTurns`。长回复使用有界 Item 预览和详情租约；流式更新模拟 Item 概览及 UTF-16 详情追加，验证累计尾文本、稳定段落节点和输入焦点／草稿。会话状态场景仍使用 200 个会话，验证最新标题。下方旧结果使用不同客户端和数据协议，不能作为当前 RPC 16 的可比基线。
+
+## 历史报告：Web / Web New（2026-11-12）
+
+本报告比较当时工作树的两个**实际客户端实现**：`web`（Solid 1.9.17）和 `web-new`（React 19.3.1，未启用 React Compiler）。它不是纯框架跑分；两边的 Markdown、组件库、状态广播和布局实现不同。
 
 ## 测量方法
 
-入口：`scripts/benchmark-web.mjs`。只新增 benchmark 和报告，没有修改应用代码。
+历史入口：当时工作树中的 `scripts/benchmark-web.mjs`。只新增 benchmark 和报告，没有修改应用代码。
 
 - 在 `/tmp` 复制两个客户端的源码快照，复用已安装依赖，在快照中执行各自生产构建；不覆盖工作树中的源码、`dist` 或 TypeScript 构建缓存。
 - 同一个 Chromium、1440 × 960、浅色、减少动画偏好。每个样本使用全新浏览器上下文，禁用浏览器缓存；本地静态服务器以 gzip 提供文本资源，不模拟公网带宽。
@@ -51,7 +64,7 @@
 
 `PROTOCOL.md:299` 描述 Runtime 约 50 ms 的发布缓冲（生命周期／读取屏障等会提前 flush）。因此 16 ms 组明确属于压力场景，不代表默认服务端发布节奏；4× CPU 降速也不是某一真实手机型号的等价模拟。
 
-运行命令（输出目录应使用新的路径）：
+当时的运行命令（仅用于复现历史工作树；输出目录应使用新的路径）：
 
 ```sh
 node scripts/benchmark-web.mjs \

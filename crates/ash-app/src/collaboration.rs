@@ -756,13 +756,6 @@ impl Runtime {
                 self.request_progression(session, cause).await?;
             }
             self.publish_input_item(session, &input)?;
-            for preview in self
-                .store
-                .communication_previews(session.root_id, vec![input.id])
-                .await?
-            {
-                self.publish(crate::Change::Communication { preview }, Some(session));
-            }
             self.publish(
                 crate::Change::QueueChanged {
                     session_id: session.id,

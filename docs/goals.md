@@ -3,7 +3,7 @@
 Goal 是一个根 Session 的可选、带修订的目标事实。普通请求无需创建 Goal；不把所有用户约束
 结构化，也不把固定步骤改写成目标循环。当前交付**状态服务、可信操作、模型投影和显式有限续跑**。
 续跑资格只在进程内，不是持久Workflow、目标费用账本或独立验收器。
-当前默认 Store／Runtime 已使用 **schema28 的 Turn／Item 事实，WebSocket 为 RPC15**；
+当前默认 Store／Runtime 已使用 **schema 35 的 Turn／Item 事实，WebSocket 为 RPC16**；
 Goal 引用不再使用旧 Message／Part 身份。升级前提见[迁移指南](../MIGRATING.md)。
 
 ## 绑定与生命周期
@@ -85,7 +85,7 @@ async fn configure(app: &App, root: SessionId) -> Result<(), ash_core::AshError>
 
 ## RPC 与工具
 
-当前 RPC15 保留两个状态方法（首次新增于 RPC13）及续跑方法（首次新增于 RPC14）：
+当前 RPC16 保留两个状态方法（首次新增于 RPC13）及续跑方法（首次新增于 RPC14）：
 
 ```json
 {"method":"goal/read","params":{"session_id":"<root UUID>"}}
@@ -198,9 +198,9 @@ Resume 误启动的 queued“继续”。期间刚到、尚未被宿主接受的
 
 ## 存储、升级与示例
 
-当前 schema28 的 `goals(session_id,revision,goal,updated_by)` 保存 `Reference` 形态的事实；
+当前 schema 35 的 `goals(session_id,revision,goal,updated_by)` 保存 `Reference` 形态的事实；
 默认 Store／Runtime 已与 Turn／Item 联合切换，不是候选库或第二 Runtime。grant／计数仍只在
-进程内，升级、正常重开和历史读取均不恢复续跑资格。当前 RPC15 明确拒绝 RPC14 及更早客户端，
+进程内，升级、正常重开和历史读取均不恢复续跑资格。当前 RPC16 明确拒绝 RPC15 及更早客户端，
 前后端必须一起升级。
 
 ### 历史 schema26／27 与当前升级路径

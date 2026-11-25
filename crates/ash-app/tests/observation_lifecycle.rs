@@ -1,11 +1,12 @@
 //! Backend observation is passive: overload or disconnect never grants/cancels work.
 use ash_agent::{AgentConfig, Profile};
 use ash_app::{
-    App, AppConfig, CreateAgent, GoalAction, Models, Observed, OperationId, Scope, Snapshot,
+    App, AppConfig, BotConfiguration, BotProfile, CreateAgent, CreateBot, GoalAction, HistoryLimit,
+    Models, Observed, OperationId, Scope, Snapshot,
 };
 use ash_core::{
-    AppError, ItemBody, ItemId, MessageContent, MessageSource, ModelClient, ModelEvent, ModelId,
-    ModelRequest, ModelStream, ProtocolError, SessionId, StopReason, TurnState,
+    AppError, BranchId, ItemBody, ItemId, MessageContent, MessageSource, ModelClient, ModelEvent,
+    ModelId, ModelRequest, ModelStream, ProtocolError, SessionId, StopReason, TurnState,
 };
 use futures::StreamExt;
 use std::{
@@ -114,6 +115,172 @@ async fn states(app: &App, root: SessionId, child: SessionId) -> serde_json::Val
         app.session(root).await.unwrap(),
         app.session(child).await.unwrap()
     ])
+}
+
+#[tokio::test]
+async fn session_subscriptions_include_only_the_listed_owning_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = open(&directory.path().join("data"), Arc::new(Model::default())).await;
+    let owner = app
+        .create_project(directory.path().into(), Some("Owning project".into()))
+        .await
+        .unwrap();
+    let workspace_path = directory.path().join("workspace");
+    std::fs::create_dir(&workspace_path).unwrap();
+    let workspace = app.create_project(workspace_path, None).await.unwrap();
+    let session_id = SessionId::new();
+    app.create_session_in_workspace(
+        session_id,
+        owner.id,
+        AgentConfig::new(ModelId::new("fixture/model"), None, None),
+        workspace.id,
+    )
+    .await
+    .unwrap();
+    let bot_id = SessionId::new();
+    let bot = app
+        .create_bot(CreateBot {
+            id: bot_id,
+            config: BotConfiguration {
+                name: "Hidden project Bot".into(),
+                model: None,
+                profile: BotProfile::builtin().unwrap(),
+                allowed_projects: vec![],
+                enabled: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(bot.session.session.project_id, bot.workspace.id);
+
+    let business = snapshot(&app, Scope::Session { session_id }).await;
+    assert_eq!(business.projects, vec![owner.clone()]);
+    let hidden = snapshot(&app, Scope::Session { session_id: bot_id }).await;
+    assert!(hidden.projects.is_empty());
+    assert_eq!(app.projects().await.unwrap(), vec![owner, workspace]);
+    within(app.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn branch_replacement_preserves_history_limits_and_the_selected_queue() {
+    let directory = tempfile::tempdir().unwrap();
+    let model = Arc::new(Model::default());
+    let app = open(&directory.path().join("data"), model.clone()).await;
+    let session_id = root(&app, directory.path()).await;
+    for call in 0..3 {
+        submit(&app, session_id).await;
+        model.reached(call + 1).await;
+        model.release(call);
+        within(app.drain(session_id)).await.unwrap();
+    }
+    let session = app.session(session_id).await.unwrap().session;
+    let old_branch = session.selected_branch_id;
+    let new_branch = BranchId::new();
+    let end = app
+        .read_session(session_id)
+        .await
+        .unwrap()
+        .history
+        .unwrap()
+        .visible_cursor;
+    app.fork(session_id, new_branch, end, session.revision)
+        .await
+        .unwrap();
+    let queued = ItemId::new();
+    app.inject(new_branch, queued, "pending on the new branch".into(), None)
+        .await
+        .unwrap();
+    let revision = app.session(session_id).await.unwrap().session.revision;
+    app.select_branch(session_id, old_branch, revision)
+        .await
+        .unwrap();
+
+    let mut observer = app.observer().await.unwrap();
+    let scope = Scope::Session { session_id };
+    for (registration, limit) in [(1, 1), (2, 2), (3, 20)] {
+        app.subscribe_with_limit(
+            observer.id(),
+            registration,
+            scope.clone(),
+            HistoryLimit::new(limit).unwrap(),
+        )
+        .await
+        .unwrap();
+        let Some(Observed::Snapshot { snapshot, .. }) = within(observer.recv()).await else {
+            panic!("expected subscription baseline");
+        };
+        assert_eq!(snapshot.history.unwrap().branch_id, old_branch);
+        assert!(snapshot.items.iter().all(|item| item.id != queued));
+    }
+    let revision = app.session(session_id).await.unwrap().session.revision;
+    let change = app
+        .select_branch(session_id, new_branch, revision)
+        .await
+        .unwrap();
+    let full_history = change.snapshot.history.as_ref().unwrap();
+    assert_eq!(full_history.turn_ids.len(), 3);
+    let mut range_ids = std::collections::HashSet::new();
+    for (id, count) in [(1, 1), (2, 2), (3, 3)] {
+        let snapshot = within(async {
+            while let Some(event) = observer.recv().await {
+                if let Observed::Snapshot {
+                    registration,
+                    snapshot,
+                    ..
+                } = event
+                {
+                    assert_eq!(registration, id);
+                    return snapshot;
+                }
+            }
+            panic!("expected branch replacement for registration {id}");
+        })
+        .await;
+        let history = snapshot.history.as_ref().unwrap();
+        assert_eq!(history.branch_id, new_branch);
+        assert_eq!(history.turn_ids, full_history.turn_ids[3 - count..]);
+        assert_eq!(history.before, (count < 3).then_some(history.turn_ids[0]));
+        assert!(range_ids.insert(history.range_id.clone()));
+        assert!(range_ids.insert(snapshot.queue_range_id.unwrap()));
+        assert_eq!(snapshot.projects, change.snapshot.projects);
+        assert!(snapshot.turns.iter().any(
+            |turn| matches!(turn.state, TurnState::Pending { first_item } if first_item == queued)
+        ));
+        assert!(snapshot.items.iter().any(|item| item.id == queued));
+        if id == 3 {
+            assert_eq!(history.range_id, full_history.range_id);
+        }
+    }
+    assert_eq!(model.calls(), 3);
+    within(app.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn settling_stop_publishes_the_root_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = open(&directory.path().join("data"), Arc::new(Model::default())).await;
+    let session_id = root(&app, directory.path()).await;
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), 1, Scope::Session { session_id })
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(observer.recv()).await,
+        Some(Observed::Snapshot { .. })
+    ));
+
+    within(app.stop(session_id)).await.unwrap();
+    app.release_observer(observer.id()).await.unwrap();
+    let mut stopped = Vec::new();
+    while let Some(event) = within(observer.recv()).await {
+        if let Observed::Change { change, .. } = event {
+            if let ash_app::Change::Session { view } = change.as_ref() {
+                stopped.push((view.session.id, view.stopping, view.dispatch_enabled));
+            }
+        }
+    }
+    assert_eq!(stopped, [(session_id, false, false)]);
+    within(app.shutdown()).await.unwrap();
 }
 
 #[tokio::test]

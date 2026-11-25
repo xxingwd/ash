@@ -63,7 +63,6 @@ try {
               history: null,
               queue_next: null,
               queue_range_id: null,
-              communications: { entries: [], before: null },
             },
           },
         });
@@ -74,7 +73,7 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-rest-projection', protocol_version: 15 }
+          ? { instance_id: 'bot-rest-projection', protocol_version: 16 }
           : method === 'terminal/list'
             ? []
             : null;

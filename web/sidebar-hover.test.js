@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeSession, mockRpc, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
@@ -36,23 +36,20 @@ try {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     let serial = 0;
-    await mockRpc(page, (call) => {
+    await mockTurnRpc(page, (call) => {
       switch (call.method) {
         case 'initialize':
-          return { protocol_version: 15, instance_id: 'hover-fixture' };
+          return { protocol_version: 16, instance_id: 'hover-fixture' };
         case 'model/list':
           return { current: null, choices: [] };
         case 'subscription/subscribe':
           return {
             subscription_id: String(++serial),
-            snapshot: {
-              scope: call.params.scope,
-              projects: call.params.scope.kind === 'projects' ? [project] : [],
-              sessions:
-                call.params.scope.kind === 'projects' ? [] : [makeSession('hover-session', project.id)],
-              messages: [],
-              branches: [],
-            },
+            snapshot: turnSnapshot(
+              call.params.scope,
+              [project],
+              [makeTurnSession('hover-session', project.id)],
+            ),
           };
         case 'subscription/unsubscribe':
           return null;
@@ -60,8 +57,9 @@ try {
           throw new Error(`Unexpected hover RPC: ${call.method}`);
       }
     });
-    await page.goto(base, { timeout: 30000 });
-    await waitForApp(page);
+    await page.goto(`${base}/sessions/hover-session`, { waitUntil: 'commit' });
+    await page.locator('#project-list .project-heading').waitFor();
+
     for (const surface of ['sidebar', 'board']) {
       if (surface === 'board') {
         await page.getByRole('link', { name: '看板', exact: true }).click();

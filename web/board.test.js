@@ -1,15 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import {
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  setChecked,
-  textPart,
-  waitForApp,
-} from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, setChecked, textPart } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -22,15 +14,15 @@ const errors = [],
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'board-project', directory: '/fixture/board', name: '看板回归', archived: false };
 const sessions = [
-  makeSession('root', project.id, { title: '根任务', created_at: '2026-10-16T00:00:00.000000000Z' }),
-  makeSession('child', project.id, {
+  makeTurnSession('root', project.id, { title: '根任务', created_at: '2026-10-16T00:00:00.000000000Z' }),
+  makeTurnSession('child', project.id, {
     parent_id: 'root',
     root_id: 'root',
     name: 'worker',
     created_at: '2026-10-16T00:00:01.000000000Z',
   }),
   ...['设计界面', '修复测试', '检查依赖', '整理文档'].map((title, index) =>
-    makeSession(`task-${index}`, project.id, {
+    makeTurnSession(`task-${index}`, project.id, {
       title,
       created_at: `2026-10-16T00:00:0${index + 3}.000000000Z`,
       current_step: textPart(`step-${index}`, `正在${title}，保留当前执行步骤。`),
@@ -43,11 +35,11 @@ await page.addInitScript((project) => {
   if (window !== window.top) return;
   localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' }));
 }, project);
-const sockets = await mockRpc(page, (call) => {
+const sockets = await mockTurnRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 15, instance_id: 'fixture-instance' };
+      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -56,21 +48,14 @@ const sockets = await mockRpc(page, (call) => {
       const scope = call.params.scope,
         id = String(++serial);
       if (scope.kind === 'project') projectSubscription = id;
-      const sessionId = scope.kind === 'session' ? scope.session_id : null;
-      const message =
-        sessionId &&
-        makeMessage(`${sessionId}-output`, sessionId, [
-          textPart(`${sessionId}-text`, `保留 ${sessionId} 正文，文件：\`board-note.txt\``),
-        ]);
       return {
         subscription_id: id,
-        snapshot: {
+        snapshot: turnSnapshot(
           scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : sessions,
-          messages: message ? [message] : [],
-          branches: message ? [makeBranch(sessionId, message.id)] : [],
-        },
+          [project],
+          sessions,
+          `保留 ${scope.session_id} 正文，文件：\`board-note.txt\``,
+        ),
       };
     }
     default:
@@ -117,8 +102,10 @@ try {
   await page.route('https://board-resource.example.invalid/', (route) =>
     route.fulfill({ contentType: 'text/html', body: '<p>Card resource preview</p>' }),
   );
-  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/root`);
-  await waitForApp(page);
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/root`, {
+    waitUntil: 'commit',
+  });
+
   await page.locator('#message-input').fill('正式会话草稿');
   await page.getByRole('link', { name: '看板', exact: true }).click();
   const childToggle = page.getByRole('checkbox', { name: '显示子 Agent', exact: true });
@@ -128,7 +115,7 @@ try {
   assert.equal(await page.locator('[data-board-project] .agent-card').count(), sessions.length - 1);
   const headingCounts = page.locator('main .session-group-heading .session-counts > span');
   const card = page.locator('[data-board-project] .agent-card[data-session="root"]');
-  await update(1, { active_message_id: 'hidden-child-run' });
+  await update(1, { active_turn_id: 'hidden-child-run' });
   await card.getByText('子 Agent 1 · 运行 1', { exact: true }).waitFor();
   assert.equal(await headingCounts.count(), 0, 'Hidden children do not contribute to group counts');
   await setChecked(childToggle, true);
@@ -151,7 +138,7 @@ try {
   await childToggle.press('Space');
   await childCard.waitFor();
   await update(1, {
-    active_message_id: null,
+    active_turn_id: null,
     last_result: { kind: 'stopped', reason: 'end_turn' },
   });
   await childCard.locator('.card-unread').waitFor();
@@ -221,7 +208,7 @@ try {
   const originalSession = { ...sessions[0] };
   const originalChild = { ...sessions[1] };
   await update(0, {
-    active_message_id: 'timed-run',
+    active_turn_id: 'timed-run',
     active_started_at: new Date(clockTime - 65000).toISOString(),
   });
   const elapsed = card.locator('.agent-card-elapsed');
@@ -229,7 +216,7 @@ try {
   const elapsedNode = await elapsed.elementHandle();
   const childCount = card.locator('.agent-card-children');
   assert.equal((await childCount.innerText()).trim(), '子 Agent 1');
-  await update(1, { active_message_id: 'child-run' });
+  await update(1, { active_turn_id: 'child-run' });
   await childCount.getByText('子 Agent 1 · 运行 1', { exact: true }).waitFor();
   await page.clock.setFixedTime(new Date(clockTime + 10000));
   await elapsed.getByText('已执行 1m 15s', { exact: true }).waitFor();
@@ -250,9 +237,9 @@ try {
 
   const previousSessions = sessions.map((session) => ({ ...session }));
   const states = [
-    { active_message_id: 'board-running', last_result: { kind: 'failed', error: '上轮错误' } },
+    { active_turn_id: 'board-running', last_result: { kind: 'failed', error: '上轮错误' } },
     {
-      active_message_id: 'board-waiting',
+      active_turn_id: 'board-waiting',
       current_step: {
         id: 'board-wait',
         body: { kind: 'tool', name: 'wait_agent', phase: 'running', waiting_for_agent: true },
@@ -265,7 +252,7 @@ try {
   ];
   const labels = ['运行中', '等待中', '已完成', '执行失败', '正在停止', '达到上限'];
   const badge = await card.locator('.agent-card-status').elementHandle();
-  const idleIcon = await card.locator('.agent-card-status > :first-child').innerHTML();
+  const idleIcon = await card.locator('.agent-card-status > :first-child').evaluate((node) => node.outerHTML);
   const stateIcons = new Set();
   for (const [index, changes] of states.entries()) {
     await update(index, changes);
@@ -275,11 +262,11 @@ try {
     await status.getByText(labels[index], { exact: true }).waitFor();
     const indicator = status.locator('svg, .agent-status-dot');
     assert.equal(await indicator.count(), 1, 'Every status has a visual indicator as well as a label');
-    stateIcons.add(await indicator.innerHTML());
+    stateIcons.add(await indicator.evaluate((node) => node.outerHTML));
   }
   assert.equal(stateIcons.size, 5, 'Running, waiting, completed, failed and stopping have distinct icons');
   assert.notEqual(
-    await card.locator('.agent-card-status > :first-child').innerHTML(),
+    await card.locator('.agent-card-status > :first-child').evaluate((node) => node.outerHTML),
     idleIcon,
     'The icon updates with the status',
   );
@@ -466,7 +453,9 @@ try {
   await input.waitFor();
   await input.fill('预览草稿');
   const inputNode = await input.elementHandle();
-  const paragraph = await page.locator('#message-preview-child-output .markdown p').elementHandle();
+  const paragraph = await page
+    .locator('[data-pane="preview"] [data-item="child-output"] .markdown p')
+    .elementHandle();
   const previewSubscriptions = retains();
   const rootCard = await card.elementHandle();
   await setChecked(childToggle, false);
@@ -530,7 +519,7 @@ try {
   assert.equal(resources.length, resourceReads, 'Switching resource tabs reuses their viewers and data');
   await conversationTab.click();
   await page
-    .locator('#message-preview-child-output')
+    .locator('[data-pane="preview"] [data-item="child-output"]')
     .getByRole('link', { name: 'board-note.txt', exact: true })
     .click();
   await page.locator('.standalone-preview:visible .source-view [data-content]').first().waitFor();
@@ -585,7 +574,7 @@ try {
     window.boardSelectionAnchor = selection.anchorNode;
   });
   await update(1, {
-    active_message_id: 'streaming',
+    active_turn_id: 'streaming',
     usage: { input_tokens: 12, output_tokens: 24, generation_ms: 100 },
   });
   await cardText.getByText('最新原始输出', { exact: true }).waitFor();
@@ -613,7 +602,7 @@ try {
   assert.ok(await searchNode.evaluate((node) => node.isConnected && node === document.activeElement));
   await search.fill('');
   await update(1, {
-    active_message_id: 'waiting',
+    active_turn_id: 'waiting',
     current_step: {
       id: 'card-wait',
       body: {
@@ -673,7 +662,7 @@ try {
   });
   await waitTool.getByText('Send Message · 已完成', { exact: true }).waitFor();
   assert.ok(await toolNode.evaluate((node) => node.isConnected));
-  await update(1, { active_message_id: null, current_step: textPart('card-answer', '工具结束后的正文') });
+  await update(1, { active_turn_id: null, current_step: textPart('card-answer', '工具结束后的正文') });
   await page
     .locator('[data-board-project] .agent-card[data-session="child"] [data-step="text"]')
     .getByText('工具结束后的正文')
@@ -714,7 +703,7 @@ try {
   const footerSession = { ...sessions[0] };
   await update(0, {
     model: `provider/${'long-model-name-'.repeat(8)}`,
-    active_message_id: 'footer-running',
+    active_turn_id: 'footer-running',
     active_started_at: new Date(Date.now() - 65000).toISOString(),
     queued: 3,
     usage: { input_tokens: 12345, output_tokens: 6789, generation_ms: 1000 },
@@ -819,8 +808,10 @@ try {
     assert.equal(await page.locator('[data-board-project] .agent-card').count(), sessions.length);
   }
   await update(0, footerSession);
-  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/board/sessions/child`);
-  await waitForApp(page);
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/board/sessions/child`, {
+    waitUntil: 'commit',
+  });
+
   await page.locator('#message-input-preview').waitFor();
   assert.equal(
     await page.locator('.workspace-grid.without-project').count(),
@@ -840,7 +831,7 @@ try {
   await page.getByRole('tab', { name: '信息', exact: true }).click();
   await page.locator('.right-rail .agent-row:visible').filter({ hasText: 'root' }).click();
   await page.waitForFunction(() => location.pathname === '/board/sessions/root');
-  await page.locator('#message-preview-root-output .markdown p').waitFor();
+  await page.locator('[data-pane="preview"] [data-item="root-output"] .markdown p').waitFor();
   await update(1, { current_step: textPart('card-link', 'https://board-resource.example.invalid/') });
   assert.equal(
     await page.locator('[data-board-project] .agent-card[data-session="child"] a').count(),
@@ -898,8 +889,10 @@ try {
     });
   });
   await page.setViewportSize({ width: 1440, height: 375 });
-  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/board`);
-  await waitForApp(page);
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/board`, {
+    waitUntil: 'commit',
+  });
+
   await page.locator('[data-board-project] .agent-card[data-session="root"]').waitFor();
   await page.evaluate(() => {
     const write = Storage.prototype.setItem;

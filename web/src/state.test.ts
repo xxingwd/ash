@@ -115,7 +115,6 @@ const snapshot = (
   history,
   queue_next: null,
   queue_range_id: null,
-  communications: { entries: [], before: null },
 });
 const historyPage = (
   id: string,
@@ -169,6 +168,22 @@ describe('session membership', () => {
     expect(state.sessionPresence('bot')).toBe('deleted');
     state.resetInstance();
     expect(state.sessionPresence('bot')).toBe('unknown');
+  });
+  it('applies a batch archive without replacing unrelated or newer session facts', () => {
+    const state = new Projection();
+    const running = { ...session('running'), active_turn_id: 'active' };
+    const newer = { ...session('newer'), revision: '3' };
+    const untouched = session('untouched');
+    state.install(projectSnapshot([running, session('other'), newer, untouched]));
+    state.apply({
+      kind: 'sessions_archived',
+      sessions: ['running', 'other', 'newer', 'unknown'].map((session_id) => ({ session_id, revision: '2' })),
+    });
+    expect(state.sessions.get('running')).toEqual({ ...running, archived: true, revision: '2' });
+    expect(state.sessions.get('other')?.archived).toBe(true);
+    expect(state.sessions.get('newer')).toBe(newer);
+    expect(state.sessions.get('untouched')).toBe(untouched);
+    expect(state.sessions.has('unknown')).toBe(false);
   });
   it('uses complete project snapshots for offline deletion without hiding archived members', () => {
     const state = new Projection();
@@ -228,19 +243,6 @@ describe('canonical turn and item projection', () => {
       ...snapshot([t], [item('i')], range('h', [t])),
       queue_next: 'old',
       queue_range_id: 'q',
-      communications: {
-        entries: [
-          {
-            id: 'c',
-            session_id: 's',
-            source: { kind: 'user' },
-            mode: 'followup',
-            created_at: '',
-            text: 'old',
-          },
-        ],
-        before: null,
-      },
     });
     state.page('s', detailPage('d', detail()));
     state.resetInstance();
@@ -250,7 +252,6 @@ describe('canonical turn and item projection', () => {
     expect(state.ranges.size).toBe(0);
     expect(state.queueRanges.size).toBe(0);
     expect(state.detailRanges.size).toBe(0);
-    expect(state.communications.size).toBe(0);
     expect(state.queueNext('s')).toBeNull();
   });
   it('releases evicted ranges and publishes the gap while protecting a reader', () => {

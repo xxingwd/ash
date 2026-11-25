@@ -1,13 +1,13 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { makeSession, mockRpc, openSettings, setTheme, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, openSettings, setTheme } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
 });
-const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, reducedMotion: 'reduce' });
 const page = await context.newPage(),
   errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
@@ -17,34 +17,34 @@ const reorderCalls = [];
 let holdReorder = false,
   releaseReorder;
 const sessions = [
-  makeSession('root', project.id, { title: '实现侧栏', updated_at: '2026-10-20T00:00:00.000000000Z' }),
-  makeSession('child', project.id, {
+  makeTurnSession('root', project.id, { title: '实现侧栏', updated_at: '2026-10-20T00:00:00.000000000Z' }),
+  makeTurnSession('child', project.id, {
     parent_id: 'root',
     root_id: 'root',
     name: 'atlas',
     title: '检查布局',
     created_at: '2026-10-17T00:00:00.000000000Z',
   }),
-  makeSession('sibling', project.id, {
+  makeTurnSession('sibling', project.id, {
     parent_id: 'root',
     root_id: 'root',
     name: 'sage',
     title: '检查交互',
     created_at: '2026-10-18T00:00:00.000000000Z',
   }),
-  makeSession('grandchild', project.id, {
+  makeTurnSession('grandchild', project.id, {
     parent_id: 'child',
     root_id: 'root',
     name: 'nova',
     title: '验证键盘操作',
   }),
-  makeSession('other', project.id, { title: '独立会话', updated_at: '2026-10-19T00:00:00.000000000Z' }),
-  makeSession('archived-newer', project.id, {
+  makeTurnSession('other', project.id, { title: '独立会话', updated_at: '2026-10-19T00:00:00.000000000Z' }),
+  makeTurnSession('archived-newer', project.id, {
     archived: true,
     created_at: '2026-10-19T00:00:00.000000000Z',
     updated_at: '2026-10-19T00:00:00.000000000Z',
   }),
-  makeSession('archived-active', project.id, {
+  makeTurnSession('archived-active', project.id, {
     archived: true,
     created_at: '2026-10-18T00:00:00.000000000Z',
     updated_at: '2026-10-20T00:00:00.000000000Z',
@@ -53,8 +53,8 @@ const sessions = [
 let registration = 0,
   navigations = 0,
   projectSubscription;
-const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 15, instance_id: 'fixture-instance' };
+const sockets = await mockTurnRpc(page, (call) => {
+  if (call.method === 'initialize') return { protocol_version: 16, instance_id: 'fixture-instance' };
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
@@ -84,18 +84,7 @@ const sockets = await mockRpc(page, (call) => {
     if (scope.kind === 'session') navigations++;
     return {
       subscription_id: id,
-      snapshot: {
-        scope,
-        projects: scope.kind === 'projects' ? snapshotProjects : [],
-        sessions:
-          scope.kind === 'projects'
-            ? []
-            : scope.kind === 'session'
-              ? sessions.filter((s) => s.id === scope.session_id)
-              : sessions.filter((s) => s.project_id === scope.project_id),
-        messages: [],
-        branches: [],
-      },
+      snapshot: turnSnapshot(scope, snapshotProjects, sessions),
     };
   }
   throw new Error(`Unexpected sidebar RPC: ${call.method}`);
@@ -181,7 +170,7 @@ async function checkPlusButtons() {
 }
 async function checkLongCommandList() {
   const longList = Array.from({ length: 40 }, (_, index) =>
-    makeSession(`long-${index}`, project.id, {
+    makeTurnSession(`long-${index}`, project.id, {
       title: `长列表会话 ${index}`,
       updated_at: `2026-10-18T00:00:${String(59 - index).padStart(2, '0')}.000000000Z`,
     }),
@@ -201,9 +190,37 @@ async function checkLongCommandList() {
   longList.forEach(emit);
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.locator('[data-sidebar-projects] .project-group .more-sessions').click();
-  assert.equal(await row('long-20').isVisible(), true, 'Loading more reveals older sessions');
-  await page.reload();
-  await waitForApp(page);
+  const oldRow = row('long-20');
+  const recentRows = page.locator('#project-list .recent-sessions .session-row');
+  const recentOrder = () => recentRows.evaluateAll((nodes) => nodes.map((node) => node.dataset.session));
+  const initialRecent = await recentOrder();
+  assert.equal(initialRecent.length, 6);
+  assert.ok(!initialRecent.includes('long-20'));
+  await oldRow.scrollIntoViewIfNeeded();
+  const oldNode = await oldRow.elementHandle();
+  const scrollport = page.locator('#project-list');
+  const scrollTop = () => scrollport.evaluate((node) => node.scrollTop);
+  const beforeTop = await scrollTop();
+  const beforeY = (await oldRow.boundingBox()).y;
+  assert.ok(beforeTop > 0, 'The old row is reached by scrolling the project list');
+  await oldRow.click();
+  await selected('long-20');
+  assert.deepEqual(await recentOrder(), initialRecent, 'Reading an old session does not add it to Recent');
+  assert.equal(await scrollTop(), beforeTop, 'Opening the old session keeps the sidebar scroll position');
+  assert.equal((await oldRow.boundingBox()).y, beforeY);
+  assert.ok(await oldNode.evaluate((node) => node.isConnected && node === document.activeElement));
+  const activated = longList.at(-1);
+  activated.updated_at = '2026-10-30T00:00:00.000000000Z';
+  emit(activated);
+  await page.waitForFunction(
+    (id) => document.querySelector('#project-list .recent-sessions .session-row')?.dataset.session === id,
+    activated.id,
+  );
+  assert.deepEqual(await recentOrder(), [activated.id, ...initialRecent.slice(0, -1)]);
+  await row('root').click();
+  await selected('root');
+  await page.reload({ waitUntil: 'commit' });
+
   await selected('root');
   assert.equal(await row('long-20').count(), 0, 'Reload starts with the default session range');
   await page.locator('[data-sidebar-projects] .project-group .more-sessions').click();
@@ -489,14 +506,14 @@ async function checkLongCommandList() {
 async function checkProjectOrder() {
   await page.setViewportSize({ width: 1440, height: 960 });
   const other = { id: 'order-project', directory: '/fixture/zulu', name: 'Zulu', archived: false };
-  const newer = makeSession('order-session', other.id, {
+  const newer = makeTurnSession('order-session', other.id, {
     title: '项目顺序回归',
     updated_at: '2027-01-01T00:00:00.000000000Z',
   });
   snapshotProjects.push(other);
   sessions.push(newer);
-  await page.goto(new URL('/sessions/root', page.url()).href);
-  await waitForApp(page);
+  await page.goto(new URL('/sessions/root', page.url()).href, { waitUntil: 'commit' });
+
   await selected('root');
   const groups = page.locator('[data-sidebar-projects] .project-group');
   const order = () => groups.evaluateAll((nodes) => nodes.map((node) => node.dataset.projectDirectory));
@@ -529,8 +546,8 @@ async function checkProjectOrder() {
   await row(newer.id).click();
   await selected(newer.id);
   assert.deepEqual(await order(), expected, 'Opening another project does not move it');
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+
   await selected(newer.id);
   assert.deepEqual(await order(), expected, 'Reload restores snapshot order independent of selection');
   const handle = page.locator(`[data-project-drag="${project.id}"]`);
@@ -696,8 +713,8 @@ async function checkProjectOrder() {
     await originalHandle.evaluate((node) => node.isConnected && node === document.activeElement),
     'The menu restores focus to the retained project title',
   );
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+  await groups.nth(1).waitFor();
   assert.deepEqual(await order(), expected, 'Reload restores the saved order');
 
   // Use Chromium's real touch input pipeline rather than dispatching only DOM pointer events.
@@ -832,8 +849,8 @@ async function checkProjectOrder() {
   );
 }
 try {
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');
-  await waitForApp(page);
+  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178', { waitUntil: 'commit' });
+
   await selected('root');
   const projectLabel = page.locator('[data-sidebar-projects] [data-project-label="/fixture/agents"]');
   await projectLabel.click();
@@ -842,8 +859,8 @@ try {
     false,
     'Collapsing a project hides its sessions',
   );
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+
   await selected('root');
   assert.equal(
     await page.locator('[data-sidebar-projects] .project-group .session-list').first().first().isVisible(),
@@ -947,8 +964,8 @@ try {
     'Archived history uses the same recent-activity order',
   );
   await page.locator('#close-settings').click();
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+
   await selected('root');
   assert.deepEqual(
     await rootOrder(),
@@ -974,7 +991,7 @@ try {
   );
   const child = sessions.find((session) => session.id === 'child');
   child.updated_at = '2026-10-22T00:00:00.000000000Z';
-  child.title = '活动更新';
+  child.name = '活动更新';
   for (const socket of sockets)
     socket.send(
       JSON.stringify({
@@ -1000,8 +1017,8 @@ try {
   assert.equal(await row('grandchild').isVisible(), false, 'Nested Agents remain collapsed');
   await row('other').click();
   await selected('other');
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+
   await selected('other');
   assert.equal(
     await toggle('root').getAttribute('aria-expanded'),
@@ -1011,8 +1028,8 @@ try {
   assert.equal(await row('child').isVisible(), true);
   await toggle('root').click();
   assert.equal(await toggle('root').getAttribute('aria-expanded'), 'false');
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+
   await selected('other');
   assert.equal(
     await toggle('root').getAttribute('aria-expanded'),
@@ -1020,9 +1037,18 @@ try {
     'A manually collapsed Agent tree survives reload when an unrelated session is selected',
   );
   assert.equal(await row('child').isVisible(), false);
+  const recentRoot = page.locator('#project-list .recent-sessions').getByRole('button', {
+    name: /实现侧栏 的子 Agent$/,
+  });
+  assert.equal(await recentRoot.getAttribute('aria-expanded'), 'false');
   await toggle('root').click();
   await row('child').click();
   await selected('child');
+  assert.equal(
+    await recentRoot.getAttribute('aria-expanded'),
+    'false',
+    'Selecting a project Agent does not expand its duplicate in Recent',
+  );
   assert.equal(await toggle('root').getAttribute('aria-expanded'), 'true');
   assert.equal(
     await toggle('child').getAttribute('aria-expanded'),
@@ -1123,8 +1149,8 @@ try {
   await projectLabel.click();
   await toggle('child').click();
   await toggle('root').click();
-  await page.reload();
-  await waitForApp(page);
+  await page.reload({ waitUntil: 'commit' });
+
   await selected('grandchild');
   assert.equal(
     await toggle('root').getAttribute('aria-expanded'),
@@ -1133,7 +1159,7 @@ try {
   );
   assert.equal(await toggle('child').getAttribute('aria-expanded'), 'true');
   await toggle('root').click();
-  const late = makeSession('late', project.id, {
+  const late = makeTurnSession('late', project.id, {
     parent_id: 'root',
     root_id: 'root',
     name: 'echo',

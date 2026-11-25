@@ -20,7 +20,7 @@ export type BotConfiguration = BotConfigurationInput & { profile: BotProfile };
 
 type BotSession = Pick<
   Session,
-  'id' | 'title' | 'model' | 'revision' | 'active_turn_id' | 'stopping' | 'current_step'
+  'id' | 'title' | 'model' | 'revision' | 'active_turn_id' | 'stopping' | 'current_step' | 'bot_enabled'
 >;
 export type BotThread = {
   session_id: string;
@@ -30,7 +30,10 @@ export type BotThread = {
 };
 
 type BotViewWire = {
-  session: Omit<BotSession, 'model' | 'revision'> & { config: { model: string }; revision: number };
+  session: Omit<BotSession, 'model' | 'revision' | 'bot_enabled'> & {
+    config: { model: string };
+    revision: number;
+  };
   configuration: BotConfiguration;
   workspace: Project;
   threads?: BotThread[];
@@ -53,13 +56,19 @@ function presentSession({
   active_turn_id,
   stopping,
   current_step,
+  bot_enabled,
 }: BotSession): BotSession {
-  return { id, title, model, revision, active_turn_id, stopping, current_step };
+  return { id, title, model, revision, active_turn_id, stopping, current_step, bot_enabled };
 }
 
 function normalizeBot({ session, configuration, workspace, threads = [] }: BotViewWire): BotView {
   return {
-    session: presentSession({ ...session, model: session.config.model, revision: String(session.revision) }),
+    session: presentSession({
+      ...session,
+      model: session.config.model,
+      revision: String(session.revision),
+      bot_enabled: null,
+    }),
     configRevision: session.revision,
     configuration,
     workspace,
@@ -232,7 +241,7 @@ export function botModel(bot: BotView) {
 }
 
 export function botEnabled(bot: BotView) {
-  return bot.configuration.enabled;
+  return bot.session.bot_enabled ?? bot.configuration.enabled;
 }
 
 export function botName(bot: BotView) {

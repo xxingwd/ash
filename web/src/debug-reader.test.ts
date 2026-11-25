@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { createRoot, createSignal } from 'solid-js';
 import { createDebugReader } from './debug-reader';
 import { createDebugState, debugTurnMetadata } from './debug-state';
-import type { DebugTurnPage, TurnView } from './protocol';
+import type { DebugTurnPage, Session, TurnView } from './protocol';
 import { rpc } from './rpc';
 import { agents, facts } from './store';
 import { subscriptions } from './subscriptions';
@@ -19,19 +19,20 @@ vi.mock('./rpc', () => ({
   },
   RpcError: class extends Error {},
 }));
+const sessionRows = vi.hoisted(() => new Map<string, Session>());
 vi.mock('./store', async () => {
   const { createSignal } = await import('solid-js');
   const [version, publish] = createSignal(0);
   return {
     agents: { version, publish: () => publish((value) => value + 1) },
-    facts: { sessions: new Map(), turns: new Map(), reader: () => ({ use: vi.fn(), release: vi.fn() }) },
+    facts: { sessions: sessionRows, turns: new Map(), reader: () => ({ use: vi.fn(), release: vi.fn() }) },
   };
 });
 
 let dispose: (() => void) | undefined;
 beforeEach(() => {
   vi.clearAllMocks();
-  facts.sessions.set('s', {
+  sessionRows.set('s', {
     id: 's',
     project_id: 'p',
     workspace_id: 'p',
@@ -66,7 +67,7 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   subscriptions.reset();
-  facts.sessions.clear();
+  sessionRows.clear();
   facts.turns.clear();
 });
 
@@ -312,16 +313,16 @@ describe('debug reader recovery', () => {
     await vi.waitFor(() => expect(view.index()?.revision).toBe('0'));
     expect(view.changed()).toBe(false);
 
-    const session = facts.sessions.get('s')!;
-    facts.sessions.set('s', { ...session, revision: '1' });
+    const session = sessionRows.get('s')!;
+    sessionRows.set('s', { ...session, revision: '1' });
     agents.publish();
     expect(view.changed()).toBe(true);
     await view.load('latest');
     expect(view.index()?.revision).toBe('1');
     expect(view.changed()).toBe(false);
 
-    facts.sessions.set('s', {
-      ...facts.sessions.get('s')!,
+    sessionRows.set('s', {
+      ...sessionRows.get('s')!,
       updated_at: '2026-11-04T00:00:00.000000000Z',
     });
     agents.publish();

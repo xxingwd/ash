@@ -84,6 +84,7 @@ const bot: BotView = {
     active_turn_id: null,
     stopping: false,
     current_step: null,
+    bot_enabled: null,
   },
   configRevision: 42,
   threads: [],
@@ -144,7 +145,7 @@ describe('bot configuration', () => {
     });
   });
 
-  it('reads name, model and enabled only from the configuration', () => {
+  it('reads name and model from config and falls back to config before observing enabled state', () => {
     expect(botRevision(bot.configRevision)).toBe(42);
     expect(botModel(bot)).toBe('fixture/model');
     expect(botEnabled(bot)).toBe(true);
@@ -173,6 +174,7 @@ describe('bot configuration', () => {
     expect(view.session.revision).toBe('45');
     expect(view.configuration).toBe(bot.configuration);
     expect(view.configuration.enabled).toBe(true);
+    expect(botEnabled(view)).toBe(false);
     expect(botRevision(view.configRevision)).toBe(42);
     expect(mergeBotFacts(bot, { ...live, revision: '41' })).toBe(bot);
   });
@@ -180,7 +182,10 @@ describe('bot configuration', () => {
   it('keeps the REST Bot when RPC facts are unavailable and ignores older facts', () => {
     expect(mergeBotFacts(bot, undefined)).toBe(bot);
     expect(mergeBotFacts(bot, { ...sessionBase, revision: '41' })).toBe(bot);
-    expect(mergeBotFacts(bot, { ...sessionBase, revision: '45', bot_enabled: null }).configRevision).toBe(42);
+    expect(botEnabled(mergeBotFacts(bot, { ...sessionBase, revision: '41', bot_enabled: false }))).toBe(true);
+    expect(botEnabled(mergeBotFacts(bot, { ...sessionBase, revision: '45', bot_enabled: null }))).toBe(true);
+    const paused = { ...bot, configuration: { ...configuration, enabled: false } };
+    expect(botEnabled(mergeBotFacts(paused, { ...sessionBase, revision: '42' }))).toBe(true);
   });
 
   it('upserts by stable session id and config revision', () => {

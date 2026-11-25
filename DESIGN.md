@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 35 and RPC 15: Session and Branch own Turn history, and each Turn
+The default App uses schema 35 and RPC 16: Session and Branch own Turn history, and each Turn
 contains ordered canonical Items. [PROTOCOL.md](PROTOCOL.md) is the wire contract and
 [MIGRATING.md](MIGRATING.md) describes the offline data boundary. This is a breaking cutover;
 remaining integration and acceptance work is tracked separately, not implied complete by this design.
@@ -35,8 +35,11 @@ worker; models and tools run outside dispatch. There is no generic repository, e
 operation registry, per-session actor or second message log.
 
 Configuration saves also pass through Runtime: validation, atomic file replacement and source
-revision invalidation finish before acknowledgement. Dropping the caller does not interrupt an
-accepted save. Configuration payloads share the command channel's byte budget with other writes.
+revision invalidation finish before acknowledgement. On Unix the file and its parent directory are
+synced before a successful acknowledgement. If directory sync fails after replacement, the live
+configuration still matches the visible file and the reply reports `OutcomeUnknown`. Dropping the
+caller does not interrupt an accepted save. Configuration payloads share the command channel's byte
+budget with other writes.
 Blocking file work stays off the async executor. Public App configuration operations
 return AshError; Config and Storage retain underlying error sources until the transport formats them.
 
@@ -93,7 +96,7 @@ only the reference; Stop/Delete remain scoped by root and never delete user reso
 
 The Store holds the data directory lock from version detection and migration through shutdown. `ash-migrate` upgrades supported sources before recovery, publishing a backup before replacement. Runtime readers only see schema 35; missing or invalid migration paths abort startup.
 Earlier schema 26 added Goal facts and schema 25 Bot-owned markers/grants.
-Older migrations remain versioned and are applied offline. RPC 15 retains typed Goal continuation origin
+Older migrations remain versioned and are applied offline. RPC 16 retains typed Goal continuation origin
 and finite-grant methods; workspace_id remains separate from project_id without changing durable
 Session or Scope shapes.
 Managed Git resources, repository-generation validation and automatic resource collection remain
@@ -152,7 +155,7 @@ and trusted ToolContext. The business transaction may precede engine ToolResult 
 updated_by is operation provenance, not proof a referenced tool Item is confirmed. Same-batch tools may continue
 and external side effects cannot be rolled back by Goal Pause or Clear.
 
-RPC 15 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
+RPC 16 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
 this Runtime process and one ordinary non-Bot root/current Branch. Explicit arm requires Active and
 a matching Goal revision; state reads, Resume, restart and Copy never recreate a grant. It sets
 bounded root-round, stalled-progress and time allowances, not shared token/cost reservations.
@@ -216,7 +219,7 @@ checks, timed capacity requests/wait/expiry, and actual PreparedModelRequest::st
 synchronous adapter error counts as an attempt. ExecutionReport and the memory host's RunResult
 return final statistics; Observer and persistent App outcomes do not acquire a parallel metrics
 store. These counters are not delivery receipts, billing facts, or shared budget reservations.
-The timeout itself changes no schema or wire data; the current host is schema 35/RPC 15.
+The timeout itself changes no schema or wire data; the current host is schema 35/RPC 16.
 See [engine verification](docs/engine-verification.md) and [SDK](docs/embedded-agent.md).
 
 ### Request budgeting and compaction
@@ -513,9 +516,12 @@ new work, and interruption targets the originally accepted Turn. See
 
 ## Model defaults and resolved execution choices
 
-SQLite preferences are the single durable authority for the ordinary default and optional child
-default; model YAML remains a provider/model catalog. Runtime owns their current projection. Saving
-a default validates the catalog reference without mutating existing ordinary/child Sessions; a new
+SQLite preferences own the explicit ordinary and optional child defaults; model YAML only owns the
+provider/model catalog. Runtime resolves the effective ordinary default from the saved preference and
+current catalog, falling back to the first configured model when the preference is absent or unavailable.
+Saving the catalog validates and resolves that fallback before replacing YAML, without writing a preference;
+the chosen model takes effect again if it returns to the catalog. The same resolution applies at startup.
+Saving a default validates the catalog reference without mutating existing ordinary/child Sessions; a new
 child uses its configured child default or ordinary fallback, never its parent's current model.
 The existing explicit CLI model selection behavior remains unchanged.
 

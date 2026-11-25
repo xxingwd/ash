@@ -62,7 +62,7 @@ async function fixture() {
   );
   const sockets = await mockRpc(page, (call) => {
     calls.push(call.method);
-    if (call.method === 'initialize') return { protocol_version: 15, instance_id: 'fixture-instance' };
+    if (call.method === 'initialize') return { protocol_version: 16, instance_id: 'fixture-instance' };
     if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
     if (call.method === 'model/list')
       return {
@@ -96,23 +96,7 @@ async function fixture() {
   await page.locator('#message-output [data-step="text"] .markdown p').first().waitFor();
   await frames(page);
   async function emit(event) {
-    if (event.kind === 'message_baseline') {
-      event = { ...event, message: sockets.messageView(event.message) };
-      if (event.message.origin?.kind === 'agent')
-        await emit({
-          kind: 'communication',
-          preview: {
-            id: event.message.id,
-            session_id: event.message.session_id,
-            source: event.message.origin.source,
-            queue: event.message.queue,
-            created_at: event.message.created_at,
-            text: [...(event.message.parts.find((part) => part.body.kind === 'text')?.body.text ?? '')]
-              .slice(0, 160)
-              .join(''),
-          },
-        });
-    }
+    if (event.kind === 'message_baseline') event = { ...event, message: sockets.messageView(event.message) };
     for (const socket of sockets)
       socket.send(
         JSON.stringify({
@@ -157,8 +141,8 @@ const tests = [
     },
   ],
   [
-    'Agent folds retain descendant state and sent-message nodes',
-    async ({ page, input, emit }) => {
+    'Agent folds retain descendant state',
+    async ({ page, emit }) => {
       await emit({
         kind: 'session',
         view: makeSession('grandchild', 'project', { parent_id: 'child', root_id: 'root', name: 'nova' }),
@@ -181,23 +165,6 @@ const tests = [
       assert.ok(
         await grandchild.evaluate(
           (node) => node === document.querySelector('[data-collaboration="grandchild"]'),
-        ),
-      );
-      const communication = {
-        ...input,
-        id: 'fold-message',
-        origin: { kind: 'agent', source: { session_id: 'root', message_id: 'output', part_id: 'send' } },
-      };
-      await emit({ kind: 'message_baseline', range_id: 'fixture-live', message: communication });
-      const message = await page.locator('[data-communication="fold-message"]').elementHandle();
-      const sender = page.locator('[data-sent="root"] .agent-sent-row');
-      await sender.click();
-      assert.ok(await message.evaluate((node) => node.isConnected));
-      assert.equal(await page.locator('[data-communication="fold-message"]').isVisible(), false);
-      await sender.click();
-      assert.ok(
-        await message.evaluate(
-          (node) => node === document.querySelector('[data-communication="fold-message"]'),
         ),
       );
     },
@@ -259,83 +226,6 @@ const tests = [
         await output.evaluate((node) => node.isConnected),
         'Existing history stays mounted when queued input starts',
       );
-    },
-  ],
-  [
-    'Agent message processing updates retain the focused message',
-    async ({ page, sessions, input, emit }) => {
-      const communication = {
-        ...input,
-        id: 'communication',
-        origin: { kind: 'agent', source: { session_id: 'root', message_id: 'output', part_id: 'send' } },
-      };
-      await emit({ kind: 'message_baseline', range_id: 'fixture-live', message: communication });
-      const fold = page.locator('[data-collaboration="root"]');
-      assert.equal(
-        await page.locator('[data-collaboration="child"]').count(),
-        1,
-        'Child Agents start expanded',
-      );
-      assert.equal(
-        await page.locator('[data-communication="communication"]').count(),
-        1,
-        'Sent messages start expanded',
-      );
-      const sent = page.locator('[data-sent="root"]');
-      const row = page.locator('[data-communication="communication"]');
-      sessions[0] = { ...sessions[0], revision: '3', name: '一个很长的发送方名称不应该把方向拆成多行' };
-      await emit({ kind: 'session', view: sessions[0] });
-      assert.equal(
-        await fold.locator('.agent-fold-toggle').getAttribute('aria-expanded'),
-        'true',
-        'Status updates keep a manual fold',
-      );
-      assert.equal(
-        await sent.locator('.agent-sent-row').getAttribute('aria-expanded'),
-        'true',
-        'Status updates keep sent messages open',
-      );
-      for (const id of ['communication-2', 'communication-3', 'communication-4']) {
-        await emit({ kind: 'message_baseline', range_id: 'fixture-live', message: { ...communication, id } });
-      }
-      const fit = await sent.locator('.agent-sent-messages').evaluate((node) => {
-        const visible = [...node.children]
-          .slice(0, 3)
-          .reduce((sum, item) => sum + item.getBoundingClientRect().height, 0);
-        return {
-          count: node.children.length,
-          overflow: node.scrollHeight - node.clientHeight,
-          delta: Math.abs(node.clientHeight - visible),
-        };
-      });
-      assert.equal(fit.count, 4, 'All sent messages stay mounted');
-      assert.ok(fit.overflow > 1, 'Messages beyond three scroll inside the sender list');
-      assert.ok(fit.delta <= 1, `Sender list should show three messages, off by ${fit.delta}px`);
-      const route = row.locator('.agent-route');
-      await route.getByRole('button', { name: sessions[0].name }).first().waitFor();
-      const geometry = await route.evaluate((node) => ({
-        wrap: getComputedStyle(node).flexWrap,
-        overflow: node.scrollWidth - node.clientWidth,
-        ends: [...node.querySelectorAll('.agent-route-end')].map((end) => getComputedStyle(end).whiteSpace),
-      }));
-      assert.equal(geometry.wrap, 'nowrap', 'Agent routes stay on one line');
-      assert.ok(geometry.overflow <= 1, `Agent route overflows by ${geometry.overflow}px`);
-      assert.ok(geometry.ends.every((value) => value === 'nowrap'));
-      const button = row.getByRole('button').first();
-      await button.focus();
-      const original = await row.elementHandle();
-      const focused = await button.elementHandle();
-      await emit({
-        kind: 'message_baseline',
-        range_id: 'fixture-live',
-        message: {
-          ...communication,
-          queue: { kind: 'consumed', by: { session_id: 'root', message_id: 'output', part_id: 'read' } },
-        },
-      });
-      await row.getByText('已消费', { exact: true }).waitFor();
-      assert.ok(await original.evaluate((node) => node.isConnected));
-      assert.ok(await focused.evaluate((node) => node.isConnected && node === document.activeElement));
     },
   ],
   [

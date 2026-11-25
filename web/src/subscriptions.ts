@@ -4,6 +4,7 @@ import type {
   Change,
   Scope,
   Snapshot,
+  Project,
   ReadPage,
   HistoryPosition,
   ItemPosition,
@@ -13,7 +14,6 @@ import type {
   DebugItemDetailParams,
   HistoryParams,
   QueueParams,
-  CommunicationsParams,
   TimelineParams,
   GroupItemsParams,
   ItemDetailParams,
@@ -26,7 +26,6 @@ type ReadParams = {
   'session/debugItemDetail': DebugItemDetailParams;
   'session/history': HistoryParams;
   'session/queue': QueueParams;
-  'session/communications': CommunicationsParams;
   'session/timeline': TimelineParams;
   'session/groupItems': GroupItemsParams;
   'session/itemDetail': ItemDetailParams;
@@ -40,7 +39,6 @@ const pageKinds = {
   'session/debugItemDetail': 'debug_item_detail',
   'session/history': 'history',
   'session/queue': 'queue',
-  'session/communications': 'communications',
   'session/timeline': 'timeline',
   'session/groupItems': 'items',
   'session/itemDetail': 'item_detail',
@@ -60,7 +58,13 @@ function leasedRange(page: SuccessPage) {
   }
 }
 
-type Observation = { scope: Scope; users: number; id?: string; pending?: Promise<void> };
+type Observation = {
+  scope: Scope;
+  users: number;
+  id?: string;
+  pending?: Promise<void>;
+  projects?: Project[];
+};
 type DetailLease = {
   readonly key: string;
   readonly observed: string;
@@ -122,29 +126,30 @@ export class Subscriptions {
       get ready() {
         return released ? Promise.resolve() : ensure();
       },
+      get projects() {
+        return current.projects;
+      },
       release: () => {
         if (released) return;
         released = true;
-        if (--current.users) return;
-        if (this.desired.get(key) === current) this.desired.delete(key);
-        if (current.scope.kind === 'session') {
-          this.cancelReads(current.scope.session_id);
-          this.released(current.scope.session_id);
-        }
-        this.publish();
-        if (current.id && this.client.connected) void this.client.unsubscribe(current.id).catch(() => {});
+        if (--current.users === 0) this.retire(key, current);
       },
     };
   }
   forgetSession(id: string) {
     const key = JSON.stringify({ kind: 'session', session_id: id });
     const observation = this.desired.get(key);
+    if (observation) this.retire(key, observation);
+  }
+  private retire(key: string, observation: Observation) {
+    if (this.desired.get(key) !== observation) return;
     this.desired.delete(key);
-    this.cancelReads(id);
-    this.released(id);
+    if (observation.scope.kind === 'session') {
+      this.cancelReads(observation.scope.session_id);
+      this.released(observation.scope.session_id);
+    }
     this.publish();
-    if (observation?.id && this.client.connected)
-      void this.client.unsubscribe(observation.id).catch(() => {});
+    if (observation.id && this.client.connected) void this.client.unsubscribe(observation.id).catch(() => {});
   }
   private cancelReads(sessionId: string) {
     for (const [key, request] of this.requests)
@@ -170,6 +175,7 @@ export class Subscriptions {
     for (const observation of this.desired.values()) {
       observation.id = undefined;
       observation.pending = undefined;
+      observation.projects = undefined;
       if (observation.scope.kind === 'session') {
         const id = observation.scope.session_id;
         if (reason === 'disconnect') this.interrupted(id);
@@ -206,9 +212,6 @@ export class Subscriptions {
   }
   queue(sessionId: string, branchId: string, after: string | null) {
     return this.read(sessionId, 'session/queue', { branch_id: branchId, after });
-  }
-  communications(sessionId: string, before: string | null) {
-    return this.read(sessionId, 'session/communications', { before });
   }
   retainDetail(observed: string, sessionId: string, itemId: string) {
     const key = JSON.stringify([observed, sessionId, itemId]);
@@ -440,13 +443,32 @@ export class Subscriptions {
     request.resolve(page);
   }
 
-  async restore() {
+  async restore(group: 'all' | 'projects' | 'sessions' = 'all', sessionMissing?: (id: string) => void) {
+    const generation = this.generation;
     const ordered = [...this.desired].sort(
       (a, b) => Number(a[1].scope.kind === 'session') - Number(b[1].scope.kind === 'session'),
     );
-    for (const [key, observation] of ordered)
-      if (this.desired.get(key) === observation) await this.ensure(key, observation);
-    for (const lease of this.detailLeases.values()) if (lease.users) await this.loadDetail(lease);
+    for (const [key, observation] of ordered) {
+      if (generation !== this.generation) return;
+      if (
+        (group !== 'all' && (group === 'sessions') !== (observation.scope.kind === 'session')) ||
+        this.desired.get(key) !== observation
+      )
+        continue;
+      try {
+        await this.ensure(key, observation);
+      } catch (error) {
+        if (observation.scope.kind !== 'session' || !(error instanceof RpcError) || error.kind !== 'NotFound')
+          throw error;
+        if (generation === this.generation && this.desired.get(key) === observation) {
+          this.retire(key, observation);
+          sessionMissing?.(observation.scope.session_id);
+        }
+      }
+    }
+    if (generation === this.generation && group !== 'projects')
+      for (const lease of this.detailLeases.values())
+        if (lease.users && this.identity(lease.observed)) await this.loadDetail(lease);
   }
   private ensure(key: string, observation: Observation): Promise<void> {
     if (!this.client.connected || this.desired.get(key) !== observation || observation.id)
@@ -458,7 +480,10 @@ export class Subscriptions {
       .subscribe(
         observation.scope,
         (snapshot) => {
-          if (valid()) this.install(snapshot);
+          if (valid()) {
+            if (snapshot.scope.kind === 'session') observation.projects = snapshot.projects;
+            this.install(snapshot);
+          }
         },
         (event) => {
           if (valid()) this.change(event);

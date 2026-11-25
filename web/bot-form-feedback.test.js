@@ -155,7 +155,7 @@ try {
       await mockRpc(page, (call) => {
         switch (call.method) {
           case 'initialize':
-            return { protocol_version: 15, instance_id: 'bot-feedback-fixture' };
+            return { protocol_version: 16, instance_id: 'bot-feedback-fixture' };
           case 'model/list':
             return { current: session.model, choices: [] };
           case 'terminal/list':
@@ -175,7 +175,6 @@ try {
                 history: null,
                 queue_range_id: null,
                 queue_next: null,
-                communications: { entries: [], before: null },
                 branches:
                   scope.kind === 'session'
                     ? [{ id: `${session.id}-branch`, session_id: session.id, fork: null, head: null }]

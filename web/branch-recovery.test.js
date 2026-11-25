@@ -89,7 +89,6 @@ function snapshot(scope) {
       : null,
     queue_range_id: null,
     queue_next: null,
-    communications: { entries: [], before: null },
   };
 }
 
@@ -141,7 +140,7 @@ async function check(action, target, actionParams) {
     await mockRpc(page, async ({ method, params }) => {
       switch (method) {
         case 'initialize':
-          return { protocol_version: 15, instance_id: 'branch-recovery-fixture' };
+          return { protocol_version: 16, instance_id: 'branch-recovery-fixture' };
         case 'model/list':
           return { current: session.model, choices: [] };
         case 'subscription/subscribe':

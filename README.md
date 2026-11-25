@@ -55,7 +55,7 @@ Rust 应用可通过 `ash_agent::memory` 注入模型、工具和初始上下文
 运行 `cargo run -p ash-app --example goals --locked` 可验证临时模型的完整公开调用。普通非Bot根
 还可用 `arm_goal` 显式授权有轮数／无进展／时长上限的进程内续跑，Stop、人工输入和目标编辑
 撤资格，重启／Fork／Copy不自动恢复；`cargo run -p ash-app --example goal_continuation --locked`
-演示两轮后明确等待人工。当前使用 schema 35／RPC 15，跨层累计成本账本和Workflow仍未交付。
+演示两轮后明确等待人工。当前使用 schema 35／RPC 16，跨层累计成本账本和Workflow仍未交付。
 
 ## 文件资源
 
@@ -130,8 +130,9 @@ providers:
 映射为 `max_completion_tokens`；仅支持旧字段的网关可显式配置 `options.max_tokens`，适配器
 不会额外注入竞争字段。不要同时配置两种上限；摘要同样按最终请求的实际输出预留检查预算。
 
-启动选择依次为 --model、数据库中的有效默认模型、排序后的第一个模型。配置在启动时加载，
-Web 保存模型配置后更新可用模型，后续执行使用新配置，活动 Turn 保留原执行环境。模型选择只在会话无活动 Turn 时修改，含装配和压缩阶段。
+启动选择依次为 --model、数据库中的有效默认模型、排序后的第一个模型。Web 保存模型目录只更新
+YAML，不覆盖默认偏好；如果默认模型暂时不在目录中，使用第一个模型，原模型重新加入时恢复使用。
+后续执行使用新配置，活动 Turn 保留原执行环境。模型选择只在会话无活动 Turn 时修改，含装配和压缩阶段。
 
 ## 运行
 
@@ -231,6 +232,8 @@ Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和�
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace
+# Also exercise the test-only pause between durable claim and task spawn.
+cargo test -p ash-app --test crash_windows --features crash-test-fixture
 cargo clippy --workspace --all-targets -- -D warnings
 npm --prefix web ci
 npm --prefix web run check

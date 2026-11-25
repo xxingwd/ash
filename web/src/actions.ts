@@ -6,6 +6,11 @@ import type { BoardFilters } from './pane-state';
 /** The pane and session that started an operation. Responses keep this, they do not look up "current". */
 export type PaneOrigin = { paneId: PaneId; view: SessionView };
 
+export type ArchiveBatch = {
+  project_id: string;
+  sessions: readonly { session_id: string; expected_revision: string }[];
+};
+
 // Components own interaction; commands own transport and session transactions.
 type AppActions = {
   duplicateSession: (source: string) => Promise<void>;
@@ -14,6 +19,7 @@ type AppActions = {
   confirmBranch: (origin: PaneOrigin) => Promise<void>;
   confirmCopy: (origin: PaneOrigin) => Promise<void>;
   setSessionArchived: (id: string, value: boolean) => Promise<void>;
+  archiveSessions: (batch: ArchiveBatch) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   selectModel: (model: string, origin: PaneOrigin) => Promise<void>;
@@ -32,6 +38,8 @@ type AppActions = {
   showBoard: () => void;
   showSessions: () => void;
   showBots: () => void;
+  retrySessionRoute: () => void;
+  sessionUnavailable: (id: string) => void;
   previewSession: (id: string) => Promise<SessionView | null>;
   filterBoard: (patch: Partial<BoardFilters>) => void;
 };

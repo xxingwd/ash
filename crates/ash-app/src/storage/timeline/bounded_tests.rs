@@ -7,10 +7,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const STORED: SelectionLive<'static> = SelectionLive {
-    identities: &[],
-    facts: &[],
-};
+const STORED: &[Fact] = &[];
 
 fn comparable<T>(result: Result<T>, value: fn(T) -> Value) -> std::result::Result<Value, AppError> {
     match result {
@@ -283,9 +280,22 @@ fn directory_and_group_reads_do_not_scan_unrelated_same_turn_prefix() {
     }
     let end = put(&c, s, t, start.position + 4 * window, reasoning());
     let group = ItemGroup { start, end };
-    let last = Some(end.position);
+    let temporary = ItemCursor {
+        turn_id: t,
+        item_id: ItemId::new(),
+        position: end.position + 2,
+    };
+    let temp_fact = Fact {
+        cursor: temporary,
+        direct: false,
+        active: true,
+        failed: false,
+        tool: None,
+    };
+    let live = std::slice::from_ref(&temp_fact);
+    let last = Some(temporary.position);
 
-    let read = |c: &mut Connection| {
+    let read = |c: &mut Connection, live: &[Fact], group: &ItemGroup| {
         use ItemPosition::{After, Anchor, Before, Latest};
         let mut measurements = Vec::new();
         for (label, position) in [
@@ -295,33 +305,52 @@ fn directory_and_group_reads_do_not_scan_unrelated_same_turn_prefix() {
             ("directory after", After { cursor: anchor }),
         ] {
             let (bounded, steps) = measure(c, |c| {
-                select_page(c, s, t, position.clone(), last, STORED, workspace)
+                select_page(c, s, t, position.clone(), last, live, workspace)
             });
             let (exact, exact_steps) = measure(c, |c| {
-                select_page_exact(c, s, t, position, last, STORED, workspace)
+                select_page_exact(c, s, t, position, last, live, workspace)
             });
             let bounded = timeline_value(bounded);
             assert_eq!(bounded, timeline_value(exact), "{label}");
             measurements.push((label, bounded, steps, exact_steps));
         }
-        let (bounded, steps) = measure(c, |c| {
-            select_group_items(c, s, t, Latest, group.clone(), last, STORED)
-        });
-        let (exact, exact_steps) = measure(c, |c| {
-            select_group_items_exact(c, s, t, Latest, group.clone(), last, STORED)
-        });
-        let bounded = group_value(bounded);
-        assert_eq!(bounded, group_value(exact), "group latest");
-        measurements.push(("group latest", bounded, steps, exact_steps));
+        for (label, position) in [
+            ("group latest", Latest),
+            (
+                "group after",
+                After {
+                    cursor: group.start,
+                },
+            ),
+        ] {
+            let (bounded, steps) = measure(c, |c| {
+                select_group_items(c, s, t, position.clone(), group.clone(), last, live)
+            });
+            let (exact, exact_steps) = measure(c, |c| {
+                select_group_items_exact(c, s, t, position, group.clone(), last, live)
+            });
+            let bounded = group_value(bounded);
+            assert_eq!(bounded, group_value(exact), "{label}");
+            measurements.push((label, bounded, steps, exact_steps));
+        }
         measurements
     };
 
-    let baseline = read(&mut c);
+    let live_group = ItemGroup {
+        start,
+        end: temporary,
+    };
+    let reads = |c: &mut Connection| {
+        let mut measurements = read(c, STORED, &group);
+        measurements.extend(read(c, live, &live_group));
+        measurements
+    };
+    let baseline = reads(&mut c);
     // Only the indexed prefix changes; each cursor and visible result stays fixed.
     for pos in 0..PREFIX {
         put(&c, s, t, pos, direct("unrelated"));
     }
-    let extended = read(&mut c);
+    let extended = reads(&mut c);
     for ((label, expected, baseline, exact_baseline), (_, actual, steps, exact_steps)) in
         baseline.into_iter().zip(extended)
     {
@@ -337,5 +366,390 @@ fn directory_and_group_reads_do_not_scan_unrelated_same_turn_prefix() {
             baseline > 0 && steps <= baseline + 128,
             "{label}: SQLite VM work grew {baseline} -> {steps}"
         );
+    }
+}
+
+#[test]
+fn live_directory_and_groups_match_exact_across_confirmation_cutoffs_and_holes() {
+    use ItemPosition::{After, Anchor, Before, Latest};
+
+    let (c, s, t) = fixture();
+    let workspace = (ProjectId::new(), Path::new("/workspace"));
+    let start = put(&c, s, t, 1, reasoning());
+    let private = put(&c, s, t, 3, ItemBody::ContinuationReset);
+    let stored_end = put(&c, s, t, 5, reasoning());
+    let temp = |position| ItemCursor {
+        turn_id: t,
+        item_id: ItemId::new(),
+        position,
+    };
+    let (next, blank, separator, trailing) = (temp(7), temp(8), temp(9), temp(11));
+    let facts = [
+        Fact {
+            cursor: next,
+            direct: false,
+            active: true,
+            failed: false,
+            tool: None,
+        },
+        Fact {
+            cursor: separator,
+            direct: true,
+            active: false,
+            failed: false,
+            tool: None,
+        },
+        Fact {
+            cursor: trailing,
+            direct: false,
+            active: true,
+            failed: false,
+            tool: None,
+        },
+    ];
+    let live = |live: &[Fact], stage| {
+        for last in [
+            None,
+            Some(stored_end.position),
+            Some(blank.position),
+            Some(separator.position),
+        ] {
+            let cursors = [
+                start,
+                private,
+                stored_end,
+                next,
+                blank,
+                separator,
+                trailing,
+                ItemCursor {
+                    item_id: ItemId::new(),
+                    ..next
+                },
+                ItemCursor {
+                    turn_id: TurnId::new(),
+                    ..next
+                },
+            ];
+            let positions = std::iter::once(Latest).chain(
+                cursors
+                    .into_iter()
+                    .flat_map(|cursor| [Before { cursor }, Anchor { cursor }, After { cursor }]),
+            );
+            for position in positions {
+                assert_eq!(
+                    comparable(
+                        select_page(&c, s, t, position.clone(), last, live, workspace),
+                        timeline_value
+                    ),
+                    comparable(
+                        select_page_exact(&c, s, t, position.clone(), last, live, workspace),
+                        timeline_value
+                    ),
+                    "stage={stage} position={position:?} cutoff={last:?}",
+                );
+                for group in [
+                    ItemGroup {
+                        start,
+                        end: stored_end,
+                    }, // old end stays usable after extension
+                    ItemGroup { start, end: next },
+                    ItemGroup {
+                        start,
+                        end: trailing,
+                    }, // a direct item splits this range
+                    ItemGroup {
+                        start: trailing,
+                        end: trailing,
+                    },
+                    ItemGroup {
+                        start: next,
+                        end: next,
+                    }, // earlier visible group member exists
+                    ItemGroup { start, end: blank },
+                ] {
+                    assert_eq!(
+                        comparable(
+                            select_group_items(
+                                &c,
+                                s,
+                                t,
+                                position.clone(),
+                                group.clone(),
+                                last,
+                                live
+                            ),
+                            group_value
+                        ),
+                        comparable(
+                            select_group_items_exact(
+                                &c,
+                                s,
+                                t,
+                                position.clone(),
+                                group.clone(),
+                                last,
+                                live
+                            ),
+                            group_value
+                        ),
+                        "stage={stage} group={group:?} position={position:?} cutoff={last:?}",
+                    );
+                }
+            }
+        }
+    };
+    live(&facts, "temporary");
+    let confirm = |cursor: ItemCursor, body: ItemBody| {
+        c.execute(
+            "INSERT INTO items(id,session_id,turn_id,position,body) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                cursor.item_id.to_string(),
+                s.to_string(),
+                t.to_string(),
+                cursor.position as i64,
+                serde_json::to_string(&body).unwrap()
+            ],
+        )
+        .unwrap();
+    };
+    confirm(next, reasoning());
+    confirm(
+        separator,
+        message(MessageSource::Assistant, "confirmed", None),
+    );
+    // While the previous live snapshot still exists, stored topology/stats must
+    // not double-count it. Group members prefer the stored item on overlap.
+    live(&facts, "overlap");
+    live(&facts[2..], "confirmed");
+    c.execute(
+        "UPDATE items SET body=?1 WHERE id=?2",
+        params![
+            serde_json::to_string(&ItemBody::Reasoning {
+                text: "\u{3000}".into(),
+                elapsed_seconds: 0,
+            })
+            .unwrap(),
+            next.item_id.to_string()
+        ],
+    )
+    .unwrap();
+    live(&facts, "overlap with hidden stored body");
+}
+
+#[test]
+fn part_overview_and_stored_classification_agree_on_public_facts() {
+    use ash_core::{Item, Part, PartBody, SummaryProgress};
+
+    let (c, s, t) = fixture();
+    let stored = StoredTurn::new(&c, s, t, None);
+    let assistant = |text| message(MessageSource::Assistant, text, None);
+    let image = || ItemBody::Message {
+        source: MessageSource::Assistant,
+        content: vec![MessageContent::Image {
+            data: Default::default(),
+            media_type: "image/png".into(),
+            alt: None,
+        }],
+        submission: None,
+        reply_to: None,
+    };
+    let cases = [
+        (
+            message(MessageSource::User, "\u{2003}", Some(InputMode::Followup)),
+            None,
+            Some(true),
+        ),
+        (
+            assistant(" \u{85}\u{a0}\u{3000}"),
+            Some(PartBody::Text {
+                text: " \u{85}\u{a0}\u{3000}".into(),
+            }),
+            None,
+        ),
+        (
+            assistant("\u{200b}"),
+            Some(PartBody::Text {
+                text: "\u{200b}".into(),
+            }),
+            Some(true),
+        ),
+        (
+            assistant("\0x"),
+            Some(PartBody::Text { text: "\0x".into() }),
+            Some(true),
+        ),
+        (
+            image(),
+            Some(PartBody::Image {
+                data: Default::default(),
+                media_type: "image/png".into(),
+                alt: None,
+            }),
+            Some(false),
+        ),
+        (
+            message(MessageSource::User, "steer", Some(InputMode::Steer)),
+            None,
+            Some(true),
+        ),
+        (
+            message(MessageSource::User, "followup", Some(InputMode::Followup)),
+            None,
+            Some(true),
+        ),
+        (
+            message(MessageSource::User, "inject", Some(InputMode::Inject)),
+            None,
+            Some(false),
+        ),
+        (
+            ItemBody::Reasoning {
+                text: "\u{2000}".into(),
+                elapsed_seconds: 0,
+            },
+            Some(PartBody::Reasoning {
+                text: "\u{2000}".into(),
+                elapsed_seconds: 0,
+            }),
+            None,
+        ),
+        (
+            reasoning(),
+            Some(PartBody::Reasoning {
+                text: "reasoning".into(),
+                elapsed_seconds: 0,
+            }),
+            Some(false),
+        ),
+        (
+            ItemBody::ContinuationReset,
+            Some(PartBody::ContinuationReset),
+            None,
+        ),
+        (
+            ItemBody::Summary {
+                progress: ash_core::ItemSummary::Running {
+                    started_at: "now".into(),
+                },
+            },
+            Some(PartBody::Summary {
+                progress: SummaryProgress::Running {
+                    started_at: "now".into(),
+                },
+            }),
+            Some(false),
+        ),
+        (
+            ItemBody::Summary {
+                progress: ash_core::ItemSummary::Failed {
+                    elapsed_seconds: 1,
+                    error: "failure".into(),
+                },
+            },
+            Some(PartBody::Summary {
+                progress: SummaryProgress::Failed {
+                    elapsed_seconds: 1,
+                    error: "failure".into(),
+                },
+            }),
+            Some(false),
+        ),
+    ];
+    let tool = |name: &str, path: String, progress: ToolProgress| {
+        let call_id = ToolCallId::new();
+        let preview = Box::new(ToolPreview {
+            resource: Some(ToolResource::Edit { path }),
+            ..Default::default()
+        });
+        (
+            ItemBody::Tool {
+                call_id: call_id.clone(),
+                name: name.into(),
+                preview: preview.clone(),
+                progress: progress.clone(),
+            },
+            Some(PartBody::Tool {
+                call_id,
+                name: name.into(),
+                preview,
+                progress,
+            }),
+            Some(false),
+        )
+    };
+    let ok = || ToolProgress::Finished {
+        input: json!({}),
+        result: Ok(ash_core::ToolOutput::from("edited")),
+    };
+    let tools = [
+        tool("edit", "src/a".into(), ok()),
+        tool("edit", "界".repeat(1366), ok()), // byte cap, not a character cap
+        tool("read", "src/a".into(), ok()),
+        tool(
+            "edit",
+            "src/a".into(),
+            ToolProgress::Preparing {
+                input_text: String::new(),
+            },
+        ),
+        tool(
+            "edit",
+            "src/a".into(),
+            ToolProgress::Running { input: json!({}) },
+        ),
+        tool(
+            "edit",
+            "src/a".into(),
+            ToolProgress::Finished {
+                input: json!({}),
+                result: Err("failure".into()),
+            },
+        ),
+    ];
+    for (pos, (body, part, expected)) in cases.into_iter().chain(tools).enumerate() {
+        let pos = pos as u64;
+        let cursor = put(&c, s, t, pos, body.clone());
+        let stored_fact = stored.facts(pos, pos).unwrap().pop();
+        let item = Item {
+            id: cursor.item_id,
+            session_id: s,
+            turn_id: t,
+            position: pos,
+            body,
+            provider: None,
+        };
+        let mut budget = crate::PAGE_BYTES;
+        let view = ItemOverview::new(&item, crate::ItemDurability::Confirmed, &mut budget);
+        let overview_fact = view.as_ref().and_then(from_live);
+        assert_eq!(
+            stored_fact.as_ref().map(|fact| fact.direct),
+            expected,
+            "{pos}: {:?}",
+            item.body
+        );
+        assert_eq!(stored_fact, overview_fact, "{pos}: {:?}", item.body);
+        if let Some(body) = part {
+            let active = matches!(
+                &body,
+                PartBody::Tool {
+                    progress: ToolProgress::Preparing { .. } | ToolProgress::Running { .. },
+                    ..
+                } | PartBody::Summary {
+                    progress: SummaryProgress::Running { .. }
+                }
+            );
+            let part = Part {
+                id: ash_core::PartId::from(uuid::Uuid::from(cursor.item_id)),
+                body,
+                provider: None,
+            };
+            assert_eq!(
+                stored_fact,
+                from_part(&part, t, pos, active),
+                "{pos}: {:?}",
+                part.body
+            );
+        }
     }
 }

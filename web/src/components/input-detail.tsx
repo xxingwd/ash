@@ -1,10 +1,7 @@
-import { createMemo, createSignal, For, onCleanup, Show, type JSX } from 'solid-js';
+import { For, Show, type JSX } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
-import { Button } from '@kobalte/core/button';
-import { facts, agents, conversation, itemContent } from '../store';
-import { subscriptions } from '../subscriptions';
+import { facts, agents } from '../store';
 import { sessionPath } from '../navigation';
-import { Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
 import type {
   InputMode,
@@ -28,7 +25,7 @@ function sourceSession(reference: Reference | ReferencePreview): string {
       return reference.session_id;
   }
 }
-export function sourceId(source: MessageSource | MessageSourcePreview | null): string | null {
+function sourceId(source: MessageSource | MessageSourcePreview | null): string | null {
   if (source?.kind === 'agent') return sourceSession(source.source);
   if (source?.kind === 'agent_finished') return source.execution.session_id;
   if (source?.kind === 'request_cancelled') return sourceSession(source.request);
@@ -39,71 +36,6 @@ function imageUrl(sessionId: string, itemId: string, index: number) {
   return `/api/session/attachment?${query}`;
 }
 
-export function InputDetail(props: { observed: string; sessionId: string; itemId: string }) {
-  const demand = facts.reader();
-  demand.use(props.sessionId, [props.itemId]);
-  let disposed = false;
-  const lease = subscriptions.retainDetail(props.observed, props.sessionId, props.itemId);
-  onCleanup(() => {
-    disposed = true;
-    demand.release();
-    lease.release();
-  });
-  const [state, setState] = createSignal<'loading' | 'loaded' | 'failed'>('loading');
-  const [error, setError] = createSignal('');
-  const load = () => {
-    setState('loading');
-    void lease
-      .load()
-      .then(() => {
-        if (!disposed) setState('loaded');
-      })
-      .catch((failure) => {
-        if (!disposed) {
-          setError(String(failure));
-          setState('failed');
-        }
-      });
-  };
-  load();
-  const body = createMemo(() => {
-    conversation.version();
-    itemContent.version();
-    const detail = facts.details.get(props.itemId)?.body;
-    return detail?.kind === 'message' ? detail : undefined;
-  });
-  return (
-    <Show
-      when={state() === 'loaded'}
-      fallback={
-        <Show when={state() === 'failed'} fallback={<Spinner />}>
-          <div class="read-error" role="alert">
-            {error()}{' '}
-            <Button class="text-button" onClick={load}>
-              重试读取
-            </Button>
-          </div>
-        </Show>
-      }
-    >
-      <div class="conversation-step user-step" data-step="input" data-input={props.itemId}>
-        <div class="step-content">
-          <Show when={body()}>
-            {(value) => (
-              <UserMessageBody
-                sessionId={props.sessionId}
-                itemId={props.itemId}
-                source={value().source}
-                mode={value().submission?.original_mode ?? null}
-                content={value().content}
-              />
-            )}
-          </Show>
-        </div>
-      </div>
-    </Show>
-  );
-}
 export function InputLead(props: {
   source: MessageSource | MessageSourcePreview | null;
   mode: InputMode | null;

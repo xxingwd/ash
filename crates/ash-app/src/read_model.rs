@@ -1,7 +1,7 @@
 //! Public Turn/Item read facts. Provider state and image bytes are never included.
 use ash_core::{
-    BranchId, InputMode, ItemId, MessageSource, ProjectId, QueueOrder, Reference, SessionId,
-    ToolCallId, ToolResource, Turn, TurnCursor, TurnId, TurnState,
+    BranchId, ItemId, MessageSource, ProjectId, QueueOrder, Reference, SessionId, ToolCallId,
+    ToolResource, Turn, TurnCursor, TurnId, TurnState,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -740,20 +740,6 @@ pub struct QueuePage {
     pub items: Vec<ItemOverview>,
     pub next: Option<QueueOrder>,
 }
-#[derive(Debug, Clone, Serialize)]
-pub struct CommunicationPreview {
-    pub id: ItemId,
-    pub session_id: SessionId,
-    pub source: MessageSourcePreview,
-    pub mode: InputMode,
-    pub created_at: String,
-    pub text: String,
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct CommunicationPage {
-    pub entries: Vec<CommunicationPreview>,
-    pub before: Option<ItemId>,
-}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadRequest {
@@ -803,9 +789,6 @@ pub enum ReadRequest {
         branch_id: BranchId,
         after: Option<QueueOrder>,
     },
-    Communications {
-        before: Option<ItemId>,
-    },
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -835,9 +818,6 @@ pub enum ReadPage {
     Queue {
         range_id: String,
         page: QueuePage,
-    },
-    Communications {
-        page: CommunicationPage,
     },
     Error {
         error: ReadError,

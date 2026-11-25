@@ -5,7 +5,7 @@
 
 执行内序列的公开 Rust 类型现为 `ash_core::ModelItem`（原 `Item`），ModelContext 与三种
 Provider 适配器直接使用它；没有旧名兼容别名。它不带持久身份／队列／执行生命周期，不是
-[Turn 模型](turn-model.md)的持久 Item。当前 App 已切换 schema28／RPC15；内存 SDK 无需
+[Turn 模型](turn-model.md)的持久 Item。当前 App 使用 schema 35／RPC16；内存 SDK 无需
 这些持久表。外部 Rust 调用者须使用 `ModelItem` 构造模型投影，不能用持久的
 `ash_core::Item` 替代它，也不能从内存 SDK 的执行局部身份推导持久队列或权限。
 

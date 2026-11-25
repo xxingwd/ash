@@ -34,7 +34,7 @@ Ash 将手填或扫码取得的凭证保存在宿主 SQLite 中（Unix 数据库
 
 ### 数据目录与升级
 
-基础 schema 为 **28**，新版可打开 **28–33**，RPC **v15**，历史与入站身份使用 Turn／canonical Item；
+当前 schema 为 **35**，支持按[迁移指南](../MIGRATING.md)升级旧库，RPC **v16**，历史与入站身份使用 Turn／canonical Item；
 渠道接受收据返回 `input_item_id`，原请求和投递 ledger 的身份保留，不从来源恢复执行资格。
 27 是 typed Goal 续跑输入的历史兼容门槛；
 26新增可选根Goal状态（Active本身不续跑），

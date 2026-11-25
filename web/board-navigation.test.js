@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeBranch, makeSession, mockRpc, waitForApp } from './test-helpers.js';
+import { turnSnapshot, makeTurnSession, mockTurnRpc } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
@@ -20,8 +20,8 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const sessions = [
-    makeSession('board-a', project.id, { title: 'Agent A' }),
-    makeSession('board-b', project.id, { title: 'Agent B' }),
+    makeTurnSession('board-a', project.id, { title: 'Agent A' }),
+    makeTurnSession('board-b', project.id, { title: 'Agent B' }),
   ];
   const subscriptions = new Map();
   const calls = [];
@@ -42,11 +42,11 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
       );
     }
   }
-  await mockRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, socket) => {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'board-navigation-fixture' };
+        return { protocol_version: 16, instance_id: 'board-navigation-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -66,13 +66,7 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
         subscriptions.set(subscription_id, { socket, scope });
         return {
           subscription_id,
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : sessions,
-            messages: [],
-            branches: scope.kind === 'session' ? [makeBranch(scope.session_id, null)] : [],
-          },
+          snapshot: turnSnapshot(scope, [project], sessions),
         };
       }
       case 'subscription/unsubscribe':
@@ -81,7 +75,7 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
       case 'session/create':
         create.started.resolve(call.params);
         await create.release.promise;
-        publish(makeSession(call.params.session_id, project.id));
+        publish(makeTurnSession(call.params.session_id, project.id));
         return null;
       case 'session/send':
         // Keep the submitted text available for a durable-draft reload assertion.
@@ -91,7 +85,7 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
         copy.started.resolve(call.params);
         await copy.release.promise;
         publish(
-          makeSession(call.params.session_id, project.id, {
+          makeTurnSession(call.params.session_id, project.id, {
             title: 'Agent A copy',
             origin: { session_id: call.params.source_session_id },
           }),
@@ -117,9 +111,12 @@ const scenarios = [
   [
     'narrow board projects expose a usable preview composer',
     async ({ page, create }) => {
-      await page.goto(`${base}/board`);
-      await waitForApp(page);
-      await page.getByRole('button', { name: `在 ${project.name} 中新建会话`, exact: true }).click();
+      await page.goto(`${base}/board`, { waitUntil: 'commit' });
+
+      await page
+        .locator('.board-scroll')
+        .getByRole('button', { name: `在 ${project.name} 中新建会话`, exact: true })
+        .click();
       await page.waitForURL(`**/board/projects/${project.id}`);
       await page.evaluate(
         () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
@@ -156,8 +153,8 @@ const scenarios = [
   [
     'preview creation follows the same draft into the primary pane and survives reload',
     async ({ page, create, calls, sendStarted }) => {
-      await page.goto(`${base}/board/projects/${project.id}`);
-      await waitForApp(page);
+      await page.goto(`${base}/board/projects/${project.id}`, { waitUntil: 'commit' });
+
       await page.locator('.model-trigger').waitFor();
       const text = '首次发送期间切换到正式会话的草稿';
       await page.locator('#message-input-preview').fill(text);
@@ -184,9 +181,10 @@ const scenarios = [
       );
       assert.equal(await page.locator('#message-input').inputValue(), text);
       await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
-      await page.reload();
-      await waitForApp(page);
+      await page.reload({ waitUntil: 'commit' });
+
       assert.equal(new URL(page.url()).pathname, `/sessions/${request.session_id}`);
+      await page.locator('#message-input').waitFor();
       assert.equal(
         await page.locator('#message-input').inputValue(),
         text,
@@ -203,8 +201,8 @@ const scenarios = [
   [
     'primary creation follows the same draft into the board preview',
     async ({ page, create, calls, sendStarted }) => {
-      await page.goto(`${base}/projects/${project.id}`);
-      await waitForApp(page);
+      await page.goto(`${base}/projects/${project.id}`, { waitUntil: 'commit' });
+
       await page.locator('.model-trigger').waitFor();
       const text = '首次发送期间切换到看板的草稿';
       await page.locator('#message-input').fill(text);
@@ -244,12 +242,13 @@ const scenarios = [
   [
     'a delayed board copy does not steal a newly selected preview or its draft',
     async ({ page, copy, card }) => {
-      await page.goto(`${base}/board/sessions/board-a`);
-      await waitForApp(page);
+      await page.goto(`${base}/board/sessions/board-a`, { waitUntil: 'commit' });
+
       await card('board-a').click({ button: 'right' });
       await page.getByRole('menuitem', { name: '复制会话', exact: true }).click();
       const request = await copy.started.promise;
       await card('board-b').click();
+      await page.waitForURL('**/board/sessions/board-b');
       const input = page.locator('#message-input-preview');
       await input.fill('保留 Agent B 的输入草稿');
       const node = await input.elementHandle();

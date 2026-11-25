@@ -46,7 +46,7 @@ jobs:
       - name: Check
         run: |
           cargo fmt --all -- --check
-          cargo test --workspace --locked
+          cargo test --workspace --locked --features ash-app/crash-test-fixture
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build and package

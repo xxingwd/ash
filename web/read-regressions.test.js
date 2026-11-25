@@ -54,7 +54,7 @@ async function historyErrors(browser) {
     calls.push(call);
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'read-errors' };
+        return { protocol_version: 16, instance_id: 'read-errors' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
@@ -171,7 +171,7 @@ async function latestEdit(browser) {
   await mockRpc(page, async (call) => {
     switch (call.method) {
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'read-race' };
+        return { protocol_version: 16, instance_id: 'read-race' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':

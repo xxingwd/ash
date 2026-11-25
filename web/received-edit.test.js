@@ -71,7 +71,7 @@ await page.addInitScript(
 const sockets = await mockRpc(page, (call) => {
   switch (call.method) {
     case 'initialize':
-      return { protocol_version: 15, instance_id: 'received-edit-fixture' };
+      return { protocol_version: 16, instance_id: 'received-edit-fixture' };
     case 'model/list':
       return { current: 'fixture/coding', choices: [] };
     case 'subscription/unsubscribe':

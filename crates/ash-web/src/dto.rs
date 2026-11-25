@@ -570,40 +570,6 @@ impl From<core::InputMode> for InputMode {
     }
 }
 #[derive(Clone, Serialize, TS)]
-pub struct CommunicationPreview {
-    pub id: String,
-    pub session_id: String,
-    pub source: MessageSourcePreview,
-    pub mode: InputMode,
-    pub created_at: String,
-    pub text: String,
-}
-impl From<&ash_app::CommunicationPreview> for CommunicationPreview {
-    fn from(value: &ash_app::CommunicationPreview) -> Self {
-        Self {
-            id: value.id.to_string(),
-            session_id: value.session_id.to_string(),
-            source: (&value.source).into(),
-            mode: value.mode.into(),
-            created_at: value.created_at.clone(),
-            text: value.text.clone(),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct CommunicationPage {
-    pub entries: Vec<CommunicationPreview>,
-    pub before: Option<String>,
-}
-impl From<&ash_app::CommunicationPage> for CommunicationPage {
-    fn from(value: &ash_app::CommunicationPage) -> Self {
-        Self {
-            entries: value.entries.iter().map(Into::into).collect(),
-            before: value.before.map(|id| id.to_string()),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReadPage {
     DebugTurns {
@@ -631,9 +597,6 @@ pub enum ReadPage {
     Queue {
         range_id: String,
         page: QueuePage,
-    },
-    Communications {
-        page: CommunicationPage,
     },
     Error {
         error: ReadError,
@@ -664,9 +627,6 @@ impl From<&ash_app::ReadPage> for ReadPage {
                 range_id: range_id.clone(),
                 page: page.into(),
             },
-            ash_app::ReadPage::Communications { page } => {
-                Self::Communications { page: page.into() }
-            }
             ash_app::ReadPage::Error { error } => Self::Error {
                 error: ReadError {
                     kind: crate::rpc::app_error_kind(error.kind).into(),
@@ -691,7 +651,6 @@ pub struct Snapshot {
     pub history: Option<TurnHistoryRange>,
     pub queue_next: Option<String>,
     pub queue_range_id: Option<String>,
-    pub communications: CommunicationPage,
 }
 impl From<&ash_app::Snapshot> for Snapshot {
     fn from(s: &ash_app::Snapshot) -> Self {
@@ -713,7 +672,6 @@ impl From<&ash_app::Snapshot> for Snapshot {
             history: s.history.as_ref().map(Into::into),
             queue_next: s.queue_next.map(|order| order.0.to_string()),
             queue_range_id: s.queue_range_id.clone(),
-            communications: (&s.communications).into(),
         }
     }
 }
@@ -731,6 +689,11 @@ impl From<&ash_app::BranchChange> for BranchChange {
     }
 }
 #[derive(Clone, Serialize, TS)]
+pub struct ArchivedSession {
+    pub session_id: String,
+    pub revision: String,
+}
+#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
     Project {
@@ -738,6 +701,9 @@ pub enum Change {
     },
     Session {
         view: Box<Session>,
+    },
+    SessionsArchived {
+        sessions: Vec<ArchivedSession>,
     },
     SessionDeleted {
         session_id: String,
@@ -752,9 +718,6 @@ pub enum Change {
     ItemBaseline {
         range_id: String,
         item: ItemOverview,
-    },
-    Communication {
-        preview: CommunicationPreview,
     },
     QueueChanged {
         session_id: String,
@@ -790,6 +753,15 @@ impl From<&ash_app::Change> for Change {
             ash_app::Change::Session { view } => Self::Session {
                 view: Box::new(view.as_ref().into()),
             },
+            ash_app::Change::SessionsArchived { sessions } => Self::SessionsArchived {
+                sessions: sessions
+                    .iter()
+                    .map(|session| ArchivedSession {
+                        session_id: session.session_id.to_string(),
+                        revision: session.revision.to_string(),
+                    })
+                    .collect(),
+            },
             ash_app::Change::SessionDeleted { session_id } => Self::SessionDeleted {
                 session_id: session_id.to_string(),
             },
@@ -803,9 +775,6 @@ impl From<&ash_app::Change> for Change {
             ash_app::Change::ItemBaseline { range_id, item } => Self::ItemBaseline {
                 range_id: range_id.clone(),
                 item: item.into(),
-            },
-            ash_app::Change::Communication { preview } => Self::Communication {
-                preview: preview.into(),
             },
             ash_app::Change::QueueChanged { session_id } => Self::QueueChanged {
                 session_id: session_id.to_string(),
@@ -848,8 +817,8 @@ impl From<&ash_app::Change> for Change {
 }
 pub(crate) fn typescript() -> String {
     use crate::rpc::{
-        CommunicationsParams, DebugItemDetailParams, DebugItemsParams, DebugTurnsParams,
-        GroupItemsParams, HistoryParams, ItemDetailParams, QueueParams, TimelineParams,
+        DebugItemDetailParams, DebugItemsParams, DebugTurnsParams, GroupItemsParams, HistoryParams,
+        ItemDetailParams, QueueParams, TimelineParams,
     };
     let mut result=String::from("// Generated by cargo run -p ash-web --no-default-features --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
     let config = ts_rs::Config::default();
@@ -923,14 +892,11 @@ pub(crate) fn typescript() -> String {
         DebugItemDetailParams::decl(&config),
         HistoryParams::decl(&config),
         QueueParams::decl(&config),
-        CommunicationsParams::decl(&config),
         TimelineParams::decl(&config),
         GroupItemsParams::decl(&config),
         ItemDetailParams::decl(&config),
         Branch::decl(&config),
         ToolResource::decl(&config),
-        CommunicationPreview::decl(&config),
-        CommunicationPage::decl(&config),
         ReadPage::decl(&config),
         ReadError::decl(&config),
         InstructionFile::decl(&config),
@@ -943,6 +909,7 @@ pub(crate) fn typescript() -> String {
         Terminal::decl(&config),
         Snapshot::decl(&config),
         BranchChange::decl(&config),
+        ArchivedSession::decl(&config),
         Change::decl(&config),
         InputMode::decl(&config),
     ] {

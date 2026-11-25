@@ -40,7 +40,6 @@ function projection() {
     history: null,
     queue_range_id: null,
     queue_next: null,
-    communications: { entries: [], before: null },
   } as unknown as Snapshot);
   return facts;
 }

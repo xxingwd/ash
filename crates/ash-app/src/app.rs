@@ -3,7 +3,8 @@ use crate::{
     harness::Resources,
     runtime::{Command, Queued, Runtime},
     storage::{Result, Store},
-    AppConfig, BranchChange, Harness, Models, Observer, Project, Scope, SessionView,
+    AppConfig, BranchChange, Harness, Models, Observer, Project, Scope, SessionArchiveTarget,
+    SessionView,
 };
 use ash_core::{
     AppError, AshError, BranchId, Input, Item, ItemId, ProjectId, SessionId, Turn, TurnCursor,
@@ -16,7 +17,11 @@ use std::{
         Arc,
     },
 };
-use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot, Mutex, Semaphore},
+    task::JoinHandle,
+};
 
 pub struct App {
     pub(crate) terminals: crate::terminal::Terminals,
@@ -26,7 +31,8 @@ pub struct App {
     control: mpsc::Sender<Queued>,
     bytes: Arc<Semaphore>,
     closing: AtomicBool,
-    task: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
+    executor: Handle,
+    task: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 impl App {
     pub async fn load(config: AppConfig) -> Result<Self> {
@@ -57,9 +63,11 @@ impl App {
                 store.preference("model".into()).await?.as_deref(),
             )
             .map_err(|e| AshError::Config(e.into()))?;
-        store
-            .set_preference("model".into(), selected.clone())
-            .await?;
+        if config.model.is_some() {
+            store
+                .set_preference("model".into(), selected.clone())
+                .await?;
+        }
         let (sender, receiver) = mpsc::channel(128);
         let (control, controls) = mpsc::channel(16);
         let bytes = Arc::new(Semaphore::new(16 * 1024 * 1024));
@@ -70,7 +78,8 @@ impl App {
             harness,
         ));
         let runtime = Runtime::new(store, resources, selected, models);
-        let task = tokio::spawn(runtime.run(receiver, controls));
+        let executor = Handle::current();
+        let task = executor.spawn(runtime.run(receiver, controls));
         Ok(Self {
             terminals: crate::terminal::Terminals::new(&std::fs::canonicalize(&config.data_dir)?),
             instance_id: uuid::Uuid::new_v4(),
@@ -79,6 +88,7 @@ impl App {
             control,
             bytes,
             closing: AtomicBool::new(false),
+            executor,
             task: Mutex::new(Some(task)),
         })
     }
@@ -699,6 +709,21 @@ impl App {
         })
         .await
     }
+    /// Archive exactly the requested project roots, at their captured revisions, in one transaction.
+    pub async fn archive_sessions(
+        &self,
+        project_id: ProjectId,
+        targets: Vec<SessionArchiveTarget>,
+    ) -> Result<()> {
+        self.call(false, std::mem::size_of_val(targets.as_slice()), |reply| {
+            Command::ArchiveSessions {
+                project_id,
+                targets,
+                reply,
+            }
+        })
+        .await
+    }
     pub async fn models(&self, current: Option<String>) -> Result<crate::ModelList> {
         self.call(false, current.as_ref().map_or(0, String::len), |reply| {
             Command::Models { current, reply }
@@ -783,32 +808,46 @@ impl App {
         self.call(false, 0, |reply| Command::Drain { root_id, reply })
             .await
     }
+    /// Shut down the Runtime and wait for it to release the Store.
+    /// Dropping this wait does not cancel an initiated shutdown.
     pub async fn shutdown(&self) -> Result<()> {
         let mut task = self.task.lock().await;
-        if let Some(handle) = task.take() {
-            self.closing.store(true, Ordering::Release);
-            let (reply, result) = oneshot::channel();
-            let sent = self
-                .control
-                .send(Queued {
-                    command: Command::Shutdown { reply },
-                    _bytes: None,
-                })
-                .await;
-            let response = if sent.is_ok() {
-                result
-                    .await
-                    .map_err(|_| AshError::from(AppError::StorageUnavailable))
-            } else {
-                Err(AppError::StorageUnavailable.into())
-            };
-            let joined = handle.await.map_err(|e| AshError::Storage(e.into()))?;
-            joined?;
-            response??;
+        if !self.closing.swap(true, Ordering::AcqRel) {
+            if let Some(runtime) = task.take() {
+                *task = Some(
+                    self.executor
+                        .spawn(shutdown_runtime(self.control.clone(), runtime)),
+                );
+            }
         }
-        Ok(())
+        let Some(handle) = task.as_mut() else {
+            return Ok(());
+        };
+        // The App retains the handle until a waiter actually observes completion.
+        let result = handle.await;
+        *task = None;
+        result.map_err(|error| AshError::Storage(error.into()))?
     }
 }
+
+async fn shutdown_runtime(
+    control: mpsc::Sender<Queued>,
+    runtime: JoinHandle<Result<()>>,
+) -> Result<()> {
+    let (reply, result) = oneshot::channel();
+    let sent = control
+        .send(Queued {
+            command: Command::Shutdown { reply },
+            _bytes: None,
+        })
+        .await;
+    runtime
+        .await
+        .map_err(|error| AshError::Storage(error.into()))??;
+    sent.map_err(|_| AppError::StorageUnavailable)?;
+    result.await.map_err(|_| AppError::StorageUnavailable)?
+}
+
 pub(crate) async fn request<T>(
     sender: &mpsc::Sender<Queued>,
     bytes: &Arc<Semaphore>,
@@ -836,6 +875,10 @@ pub(crate) async fn request<T>(
         .map_err(|_| AppError::Overloaded)?;
     result.await.map_err(|_| AppError::StorageUnavailable)?
 }
+
+#[cfg(test)]
+#[path = "app_shutdown_tests.rs"]
+mod shutdown_tests;
 
 #[cfg(test)]
 mod tests {

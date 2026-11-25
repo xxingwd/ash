@@ -7,7 +7,11 @@ use ash_core::AshError;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
-use crate::{models, persistence::replace_file, App, ModelConfiguration, Models};
+use crate::{
+    models,
+    persistence::{replace_file, Replaced},
+    App, ModelConfiguration, Models,
+};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpExtension {
@@ -97,27 +101,31 @@ impl App {
 pub(crate) fn write_extensions(
     path: &Path,
     config: ExtensionConfiguration,
-) -> Result<(bool, bool)> {
+) -> Result<Replaced<(bool, bool)>> {
     config.validate()?;
     let previous = read_extensions(path)?;
     let skills = previous.disabled_skills != config.disabled_skills;
     let mcp = previous.mcp_servers != config.mcp_servers;
     let bytes =
         serde_json::to_vec_pretty(&config).map_err(|error| AshError::Config(error.into()))?;
-    replace_file(path, &bytes).map_err(|error| AshError::Config(error.into()))?;
-    Ok((skills, mcp))
+    replace_file(path, &bytes, (skills, mcp)).map_err(|error| AshError::Config(error.into()))
 }
 
-pub(crate) fn write_models(path: &Path, mut config: ModelConfiguration) -> anyhow::Result<Models> {
+pub(crate) fn write_models(
+    path: &Path,
+    mut config: ModelConfiguration,
+    preferred: Option<&str>,
+) -> anyhow::Result<Replaced<(Models, String)>> {
     let previous = models::read_config(path)?;
     for (id, provider) in &mut config.providers {
         if provider.api_key.is_none() {
             provider.api_key = previous.providers.get(id).and_then(|p| p.api_key.clone());
         }
     }
-    let models = Models::from_config(config.clone())?;
-    replace_file(path, serde_yaml::to_string(&config)?.as_bytes())?;
-    Ok(models)
+    let bytes = serde_yaml::to_string(&config)?;
+    let models = Models::from_config(config)?;
+    let selected = models.select(None, preferred)?;
+    replace_file(path, bytes.as_bytes(), (models, selected))
 }
 
 pub(crate) fn read_extensions(path: &Path) -> Result<ExtensionConfiguration> {

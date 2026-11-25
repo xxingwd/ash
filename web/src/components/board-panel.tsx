@@ -16,13 +16,14 @@ export function BoardPanel() {
     header.version();
     const state = boardPreview();
     if (state.kind === 'closed') return { kind: 'closed' as const };
-    if (state.kind === 'missing') return { kind: 'missing' as const };
+    if (state.kind === 'missing') return { kind: 'missing' as const, failed: state.failed };
     const view = previewView();
     const session = state.kind === 'session' ? facts.sessions.get(state.id) : null;
     if (state.kind === 'session' && !session && !view) return { kind: 'loading' as const };
     const projectId = state.kind === 'project' ? state.id : (view?.projectId ?? session?.project_id);
-    const project = projectId ? projectRegistry.get(projectId) : null;
-    if (!project || project.archived || session?.archived) return { kind: 'missing' as const };
+    const project = projectId ? (projectRegistry.get(projectId) ?? view?.project) : null;
+    if (project?.archived || session?.archived) return { kind: 'missing' as const };
+    if (!project && state.kind === 'project' && !view) return { kind: 'loading' as const };
     return view ? { kind: 'open' as const, view } : { kind: 'loading' as const };
   });
   const view = () => {
@@ -75,7 +76,9 @@ export function BoardPanel() {
                         ? '选择 Agent 查看会话'
                         : preview().kind === 'loading'
                           ? '正在读取会话…'
-                          : '找不到该会话。'}
+                          : preview().failed
+                            ? '无法加载预览，请稍后重试。'
+                            : '找不到该会话或项目。'}
                     </p>
                   </div>
                 }

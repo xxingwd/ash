@@ -514,6 +514,21 @@ impl ActiveParts {
         }
         self.reset();
     }
+    pub fn item_cursors(&self, turn_id: TurnId) -> Vec<crate::ItemCursor> {
+        let mut position = self.start_position;
+        self.parts
+            .iter()
+            .filter_map(|part| {
+                let current = position;
+                position += item_count(part);
+                public_part(part).then(|| crate::ItemCursor {
+                    turn_id,
+                    item_id: item_id(part.id),
+                    position: current,
+                })
+            })
+            .collect()
+    }
     pub fn views_for(&self, turn_id: TurnId, wanted: &HashSet<ItemId>) -> Vec<crate::ItemOverview> {
         let mut position = self.start_position;
         self.parts

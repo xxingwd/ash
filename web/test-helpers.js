@@ -180,7 +180,93 @@ export function botRestView(bot) {
   const { model, profile, revision, ...session } = bot.session;
   return { ...bot, session: { ...session, config: { model, profile }, revision: Number(revision) } };
 }
-export async function mockRpc(page, handler) {
+// Native Turn/Item gates bypass the legacy Message/Part translation.
+export const mockTurnRpc = (page, handler) => mockRpc(page, handler, { legacy: false });
+
+export function makeTurnSession(id, projectId, values = {}) {
+  const { active_message_id: _legacy, ...session } = makeSession(id, projectId, values);
+  return { active_turn_id: null, ...session };
+}
+
+export function turnSnapshot(scope, projects, sessions, text) {
+  const snapshot = {
+    scope,
+    projects: projects.filter(
+      (project) =>
+        scope.kind === 'projects' ||
+        (scope.kind === 'session' &&
+          sessions.some((session) => session.id === scope.session_id && session.project_id === project.id)),
+    ),
+    sessions: sessions.filter((session) =>
+      scope.kind === 'project'
+        ? session.project_id === scope.project_id
+        : scope.kind === 'session' &&
+          session.root_id === sessions.find((view) => view.id === scope.session_id)?.root_id,
+    ),
+    branches: [],
+    turns: [],
+    items: [],
+    history: null,
+    queue_next: null,
+    queue_range_id: null,
+  };
+  if (scope.kind !== 'session') return snapshot;
+  const session = sessions.find((view) => view.id === scope.session_id);
+  if (!session) return snapshot;
+  const branch = { id: session.selected_branch_id, session_id: session.id, fork: null, head: null };
+  snapshot.branches.push(branch);
+  if (text === undefined) return snapshot;
+  const turnId = `${session.id}-turn`;
+  const cursor = { kind: 'end_of_turn', turn_id: turnId };
+  const output = `${session.id}-output`;
+  const state = {
+    kind: 'finished',
+    execution: 'conversation',
+    started_at: session.created_at,
+    finished_at: session.created_at,
+    parent: null,
+    result: { kind: 'stopped', reason: 'end_turn' },
+    usage: zeroUsage,
+    consumed_through: null,
+  };
+  branch.head = { kind: 'fixed', cursor };
+  snapshot.turns.push({
+    id: turnId,
+    session_id: session.id,
+    branch_id: branch.id,
+    created_at: session.created_at,
+    state,
+    has_output: true,
+    stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
+  });
+  snapshot.items.push({
+    id: output,
+    turn_id: turnId,
+    position: 0,
+    durability: 'confirmed',
+    body: {
+      kind: 'message',
+      source: { kind: 'assistant' },
+      content: [{ kind: 'text', text, truncated: false }],
+      submission: null,
+      reply_to: null,
+      has_detail: false,
+    },
+  });
+  snapshot.history = {
+    range_id: `${turnId}-history`,
+    branch_id: branch.id,
+    visible_cursor: cursor,
+    visible_ends: [cursor],
+    messages_complete: true,
+    turn_ids: [turnId],
+    before: null,
+    after: null,
+  };
+  return snapshot;
+}
+
+export async function mockRpc(page, handler, { legacy = true } = {}) {
   const sockets = new Set();
   sockets.calls = [];
   const baselines = [];
@@ -358,7 +444,6 @@ export async function mockRpc(page, handler) {
     snapshot.history ??= null;
     snapshot.queue_next ??= null;
     snapshot.queue_range_id ??= null;
-    snapshot.communications ??= { entries: [], before: null };
     snapshot.messages = (snapshot.messages ?? []).map(messageView);
     if (snapshot.scope.kind === 'session') {
       const queued = snapshot.messages.filter((message) => message.queue?.kind === 'queued');
@@ -389,24 +474,6 @@ export async function mockRpc(page, handler) {
           before: null,
           after: null,
         };
-      if (!snapshot.communications.entries.length)
-        snapshot.communications.entries = snapshot.messages
-          .filter((message) => message.origin && message.origin.kind !== 'user')
-          .map((message) => ({
-            id: message.id,
-            session_id: message.session_id,
-            source:
-              message.origin.kind === 'agent'
-                ? message.origin.source
-                : message.origin.kind === 'agent_finished'
-                  ? message.origin.execution
-                  : message.origin.request,
-            queue: message.queue,
-            created_at: message.created_at,
-            text: [...(message.parts.find((part) => part.body.kind === 'text')?.body.text ?? '')]
-              .slice(0, 160)
-              .join(''),
-          }));
     }
     return snapshot;
   };
@@ -417,32 +484,33 @@ export async function mockRpc(page, handler) {
       if (!known) delivered.get(socket).set(message.id, (known = new Map()));
       for (const part of message.parts) known.set(part.id, structuredClone(part));
     };
-    socket.send = (data) => {
-      if (typeof data !== 'string') return send(data);
-      const packet = JSON.parse(data);
-      for (const item of Array.isArray(packet) ? packet : [packet]) {
-        const snapshot = item.params?.snapshot ?? item.result?.snapshot;
-        if (snapshot) {
-          snapshotView(snapshot);
-          snapshot.messages.forEach(remember);
+    if (legacy)
+      socket.send = (data) => {
+        if (typeof data !== 'string') return send(data);
+        const packet = JSON.parse(data);
+        for (const item of Array.isArray(packet) ? packet : [packet]) {
+          const snapshot = item.params?.snapshot ?? item.result?.snapshot;
+          if (snapshot) {
+            snapshotView(snapshot);
+            snapshot.messages.forEach(remember);
+          }
+          const page = item.params?.page;
+          if (page?.kind === 'history' || page?.kind === 'queue') {
+            page.messages = page.messages.map(messageView);
+            page.messages.forEach(remember);
+          }
+          if (page?.kind === 'message') {
+            page.message = messageView(page.message);
+            remember(page.message);
+          }
+          const event = item.params?.event;
+          if (event?.kind === 'message_baseline') {
+            event.message = messageView(event.message);
+            remember(event.message);
+          }
         }
-        const page = item.params?.page;
-        if (page?.kind === 'history' || page?.kind === 'queue') {
-          page.messages = page.messages.map(messageView);
-          page.messages.forEach(remember);
-        }
-        if (page?.kind === 'message') {
-          page.message = messageView(page.message);
-          remember(page.message);
-        }
-        const event = item.params?.event;
-        if (event?.kind === 'message_baseline') {
-          event.message = messageView(event.message);
-          remember(event.message);
-        }
-      }
-      return send(JSON.stringify(packet));
-    };
+        return send(JSON.stringify(packet));
+      };
     sockets.add(socket);
     socket.onClose(() => sockets.delete(socket));
     socket.onMessage(async (raw) => {
@@ -456,7 +524,7 @@ export async function mockRpc(page, handler) {
           let result = await handler(call, socket);
           if (call.method === 'subscription/subscribe' && result?.snapshot) {
             const { snapshot, subscription_id } = result;
-            snapshotView(snapshot);
+            if (legacy) snapshotView(snapshot);
             baselines.push({ socket, subscription_id, snapshot });
             result = { subscription_id };
           }
@@ -524,7 +592,7 @@ export async function mockConversation(
         return null;
       }
       case 'initialize':
-        return { protocol_version: 15, instance_id: 'fixture-instance' };
+        return { protocol_version: 16, instance_id: 'fixture-instance' };
       case 'model/defaults':
         return { model: 'fixture/coding', child_model: null };
       case 'model/list':
@@ -659,7 +727,7 @@ export async function rpcCall(base, method, params = {}) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   try {
-    await call('initialize', { protocol_version: 15 });
+    await call('initialize', { protocol_version: 16 });
     return await call(method, params);
   } finally {
     socket.close();

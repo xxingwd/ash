@@ -13,10 +13,10 @@ export type BoardPreview =
   | { kind: 'closed' }
   | { kind: 'project'; id: string }
   | { kind: 'session'; id: string }
-  | { kind: 'missing'; id: string };
+  | { kind: 'missing'; id: string; project?: boolean; failed?: boolean };
 
 type Surface =
-  | { kind: 'session' }
+  | { kind: 'session'; route?: SessionRouteStatus }
   | { kind: 'board'; preview: BoardPreview }
   | { kind: 'bots'; rootId?: string };
 
@@ -25,6 +25,7 @@ type NavigationBusy =
   | null
   | { kind: 'copy'; sourceId: string; ticket: object }
   | { kind: 'archive'; sessionId: string; ticket: object }
+  | { kind: 'archive-batch'; ticket: object }
   | { kind: 'delete'; sessionId: string; ticket: object };
 
 function channel() {
@@ -36,8 +37,7 @@ export const header = channel(),
   conversation = channel(),
   itemContent = channel(),
   queue = channel(),
-  agents = channel(),
-  messages = channel();
+  agents = channel();
 export const facts = new Projection();
 // Bot session roots have their own SessionIds but share the owning Bot's workspace.
 export const externalBotOwners = new Map<string, string>();
@@ -62,6 +62,8 @@ export function orderProjects(ids: readonly string[]) {
   }
   for (const [id, project] of remaining) projectRegistry.set(id, project);
 }
+
+export type SessionRouteStatus = { kind: 'loading' | 'missing' | 'error'; id: string };
 
 export const ui = {
   get projects() {
@@ -182,17 +184,44 @@ export function recentSessions() {
     .sort(sessionOrder);
 }
 
-export function sessionFamily(id: string): Session[] {
-  const children = new Map<string, Session[]>();
-  for (const session of facts.sessions.values()) {
-    if (!session.archived && session.parent_id) {
-      const siblings = children.get(session.parent_id) ?? [];
-      siblings.push(session);
-      children.set(session.parent_id, siblings);
+const noChildren: readonly string[] = [];
+
+export function sessionChildren(id: string): readonly string[] {
+  agents.version();
+  return facts.sessionChildrenIndex().get(id) ?? noChildren;
+}
+
+export type DescendantCounts = { total: number; running: number };
+
+/** Compute each subtree once, including descendants that are filtered out of the board. */
+export function sessionDescendantCounts(): ReadonlyMap<string, DescendantCounts> {
+  agents.version();
+  const children = facts.sessionChildrenIndex();
+  const counts = new Map<string, DescendantCounts>();
+  for (const parent of children.keys()) {
+    if (counts.has(parent)) continue;
+    // Visit each uncounted subtree bottom-up without recursion on the session depth.
+    const pending = [parent];
+    for (let i = 0; i < pending.length; i++)
+      for (const child of children.get(pending[i])!)
+        if (children.has(child) && !counts.has(child)) pending.push(child);
+    while (pending.length) {
+      const id = pending.pop()!;
+      const members = children.get(id)!;
+      let total = members.length;
+      let running = 0;
+      for (const child of members) {
+        if (isRunning(facts.sessions.get(child))) running++;
+        const descendants = counts.get(child);
+        if (descendants) {
+          total += descendants.total;
+          running += descendants.running;
+        }
+      }
+      counts.set(id, { total, running });
     }
   }
-  const visit = (key: string): Session[] => (children.get(key) ?? []).flatMap((s) => [s, ...visit(s.id)]);
-  return visit(id);
+  return counts;
 }
 
 export function sessionCounts(sessions: readonly Session[]) {

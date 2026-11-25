@@ -10,14 +10,6 @@ const sessions = [
   makeSession('child', project.id, { parent_id: 'root', root_id: 'root', name: 'Child' }),
   makeSession('leaf', project.id, { parent_id: 'child', root_id: 'root', name: 'Leaf' }),
 ];
-const communications = Array.from({ length: 8 }, (_, index) => ({
-  id: `communication-${index}`,
-  session_id: 'root',
-  source: { session_id: 'child', message_id: `source-${index}`, part_id: null },
-  queue: { kind: 'queued' },
-  text: `Message ${index}`,
-  created_at: '2026-11-10T00:00:00Z',
-}));
 const entry = fileURLToPath(new URL('./agent-tree-motion-fixture.tsx', import.meta.url));
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -35,17 +27,18 @@ import { AgentPanel } from '/src/components/agent-panel.tsx';
 import { facts, projectRegistry, agents, projects } from '/src/store';
 import { openDrawer, closeDrawer } from '/src/overlays';
 import '/src/theme';
+import '/src/motion.css';
 import '/src/styles.css';
 import '/src/workspace.css';
 projectRegistry.set(${JSON.stringify(project.id)}, ${JSON.stringify(project)});
-for (const session of ${JSON.stringify(sessions)}) facts.sessions.set(session.id, session);
-for (const message of ${JSON.stringify(communications)}) facts.communications.set(message.id, message);
+for (const view of ${JSON.stringify(sessions)}) facts.apply({ kind: 'session', view });
+projects.publish();
 window.treeFixture = {
   openSidebar: () => openDrawer('projects'),
   closeSidebar: closeDrawer,
   update: () => {
     const view = facts.sessions.get('child');
-    facts.sessions.set('child', { ...view, name: 'Updated Child', revision: '2' });
+    facts.apply({ kind: 'session', view: { ...view, name: 'Updated Child', revision: '2' } });
     agents.publish();
     projects.publish();
   },
@@ -167,29 +160,12 @@ try {
           reducedMotion,
           true,
         );
-        const sender = page.locator('[data-sent="child"]');
-        const senderContent = sender
-          .locator('> [data-expanded], > [data-closed]')
-          .filter({ has: page.locator('.agent-sent-messages') });
-        await checkDisclosure(page, sender.locator('> .agent-sent-row'), senderContent, reducedMotion, true);
-        const list = sender.locator('.agent-sent-messages');
-        const scrollTop = await list.evaluate((node) => (node.scrollTop = 20));
-        assert.ok(scrollTop > 0, 'Sender fixture actually scrolls');
-        const senderTrigger = sender.locator('> .agent-sent-row');
-        await senderTrigger.click();
-        await senderTrigger.click();
-        assert.equal(await list.evaluate((node) => node.scrollTop), scrollTop);
         const child = page.locator('[data-collaboration="child"] > .agent-member .agent-row');
         const childNode = await child.elementHandle();
-        const messageNode = await list.locator('.agent-message').first().elementHandle();
-        await senderTrigger.focus();
+        await child.focus();
         await page.evaluate(() => window.treeFixture.update());
         await child.getByText('Updated Child', { exact: true }).waitFor();
-        assert.ok(await childNode.evaluate((node) => node.isConnected));
-        assert.ok(await messageNode.evaluate((node) => node.isConnected));
-        assert.ok(await senderTrigger.evaluate((node) => node === document.activeElement));
-        assert.equal(await list.evaluate((node) => node.scrollTop), scrollTop);
-        assert.equal(await list.evaluate((node) => node.getAnimations().length), 0);
+        assert.ok(await childNode.evaluate((node) => node.isConnected && node === document.activeElement));
         assert.deepEqual(errors, []);
         console.log(`Agent tree motion: ${width}px ${colorScheme} reduced=${reducedMotion} passed`);
         await page.close();

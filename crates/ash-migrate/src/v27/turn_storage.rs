@@ -45,12 +45,16 @@ pub(crate) struct Candidate<'a> {
 #[path = "turn_branch_tests.rs"]
 mod branch_tests;
 #[cfg(test)]
+#[path = "turn_image_verification_tests.rs"]
+mod image_verification_tests;
+#[cfg(test)]
 #[path = "turn_storage_tests.rs"]
 mod tests;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub turns: Vec<Turn>,
+    #[cfg(test)]
     pub items: Vec<Item>,
     pub goals: Vec<GoalRecord<Reference>>,
     pub branches: Vec<TurnBranch>,
@@ -314,32 +318,17 @@ fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn read(c: &Connection) -> Result<Snapshot> {
-    let turns = query(
-        c,
-        "SELECT id,session_id,branch_id,created_at,state FROM turns ORDER BY id",
-        [],
-        turn_row,
-    )?;
-    let mut bytes: HashMap<(ItemId, u64), Arc<[u8]>> = query(
-        c,
-        "SELECT item_id,content_index,data FROM item_images ORDER BY item_id,content_index",
-        [],
-        |row| {
-            Ok((
-                (id(row, "item_id")?, natural(row, "content_index")?),
-                Arc::from(row.get::<_, Vec<u8>>("data")?),
-            ))
-        },
-    )?
+    let mut bytes: HashMap<(ItemId, u64), Arc<[u8]>> = query(c, IMAGE_ROWS, [], |row| {
+        Ok((
+            (id(row, "item_id")?, natural(row, "content_index")?),
+            Arc::from(row.get::<_, Vec<u8>>("data")?),
+        ))
+    })?
     .into_iter()
     .collect();
-    let mut items = query(
-        c,
-        "SELECT id,session_id,turn_id,position,body,provider FROM items ORDER BY id",
-        [],
-        item_row,
-    )?;
+    let mut items = query(c, ITEM_ROWS, [], item_row)?;
     for item in &mut items {
         for (index, data) in images(&mut item.body) {
             if !data.is_empty() {
@@ -353,6 +342,19 @@ pub(crate) fn read(c: &Connection) -> Result<Snapshot> {
     if !bytes.is_empty() {
         return Err(db("unexpected target image content"));
     }
+    Ok(Snapshot {
+        items,
+        ..read_facts(c)?
+    })
+}
+
+fn read_facts(c: &Connection) -> Result<Snapshot> {
+    let turns = query(
+        c,
+        "SELECT id,session_id,branch_id,created_at,state FROM turns ORDER BY id",
+        [],
+        turn_row,
+    )?;
     let goals = query(
         c,
         "SELECT session_id,revision,goal,updated_by FROM goals ORDER BY session_id",
@@ -402,7 +404,8 @@ pub(crate) fn read(c: &Connection) -> Result<Snapshot> {
     )?;
     Ok(Snapshot {
         turns,
-        items,
+        #[cfg(test)]
+        items: Vec::new(),
         goals,
         branches,
         operations,
@@ -493,6 +496,80 @@ pub(crate) fn import_verified(c: &mut Connection, candidate: &Candidate<'_>) -> 
     verify_roundtrip(c, candidate)
 }
 
+const ITEM_ROWS: &str =
+    "SELECT id,session_id,turn_id,position,body,provider FROM items ORDER BY id";
+const IMAGE_ROWS: &str =
+    "SELECT item_id,content_index,data FROM item_images ORDER BY item_id,content_index";
+const ROUNDTRIP_CHANGED: &str = "target fact storage roundtrip changed the candidate";
+
+fn verify_items(c: &Connection, items: &[Item]) -> Result<usize> {
+    use rusqlite::types::ValueRef;
+
+    let mut expected: Vec<_> = items.iter().collect();
+    expected.sort_unstable_by_key(|item| item.id);
+    let mut item_stmt = c.prepare(ITEM_ROWS).map_err(db)?;
+    let mut image_stmt = c.prepare(IMAGE_ROWS).map_err(db)?;
+    let mut item_rows = item_stmt.query([]).map_err(db)?;
+    let mut image_rows = image_stmt.query([]).map_err(db)?;
+    let mut image_count = 0;
+
+    // Both scans use their primary-key order. Borrow each SQLite BLOB until the
+    // next row, instead of materializing another copy of all candidate images.
+    for expected in expected {
+        let row = item_rows
+            .next()
+            .map_err(db)?
+            .ok_or_else(|| db(ROUNDTRIP_CHANGED))?;
+        let mut actual = item_row(row).map_err(db)?;
+        if actual.id != expected.id {
+            return Err(db(ROUNDTRIP_CHANGED));
+        }
+        let mut has_images = false;
+        for (_, data) in images(&mut actual.body) {
+            has_images = true;
+            if !data.is_empty() {
+                return Err(db("target image bytes must not be duplicated in JSON"));
+            }
+        }
+        if !has_images {
+            if actual != *expected {
+                return Err(db(ROUNDTRIP_CHANGED));
+            }
+            continue;
+        }
+        let mut expected = expected.clone();
+        for (index, data) in images(&mut expected.body) {
+            let row = image_rows
+                .next()
+                .map_err(db)?
+                .ok_or_else(|| db("missing target image content"))?;
+            if id::<ItemId>(row, "item_id").map_err(db)? != actual.id
+                || natural(row, "content_index").map_err(db)? != index as u64
+            {
+                return Err(db("target image content has an unexpected item or index"));
+            }
+            let ValueRef::Blob(bytes) = row.get_ref("data").map_err(db)? else {
+                return Err(db("target image content is not a BLOB"));
+            };
+            if bytes != data.as_ref() {
+                return Err(db(ROUNDTRIP_CHANGED));
+            }
+            *data = Arc::default();
+            image_count += 1;
+        }
+        if actual != expected {
+            return Err(db(ROUNDTRIP_CHANGED));
+        }
+    }
+    if item_rows.next().map_err(db)?.is_some() {
+        return Err(db(ROUNDTRIP_CHANGED));
+    }
+    if image_rows.next().map_err(db)?.is_some() {
+        return Err(db("unexpected target image content"));
+    }
+    Ok(image_count)
+}
+
 fn verify_roundtrip(c: &Connection, candidate: &Candidate<'_>) -> Result<Verified> {
     let Candidate {
         turns,
@@ -504,11 +581,10 @@ fn verify_roundtrip(c: &Connection, candidate: &Candidate<'_>) -> Result<Verifie
         creations,
         bots,
     } = *candidate;
-    let actual = read(c)?;
+    let images = verify_items(c, items)?;
+    let actual = read_facts(c)?;
     let mut expected_turns: Vec<_> = turns.iter().collect();
     expected_turns.sort_unstable_by_key(|turn| turn.id);
-    let mut expected_items: Vec<_> = items.iter().collect();
-    expected_items.sort_unstable_by_key(|item| item.id);
     let mut expected_goals: Vec<_> = goals.iter().collect();
     expected_goals.sort_unstable_by_key(|goal| goal.session_id);
     let mut expected_branches: Vec<_> = branches.iter().collect();
@@ -524,10 +600,9 @@ fn verify_roundtrip(c: &Connection, candidate: &Candidate<'_>) -> Result<Verifie
         || !expected_branches.into_iter().eq(actual.branches.iter())
         || !expected_operations.into_iter().eq(actual.operations.iter())
         || !expected_turns.into_iter().eq(actual.turns.iter())
-        || !expected_items.into_iter().eq(actual.items.iter())
         || !expected_goals.into_iter().eq(actual.goals.iter())
     {
-        return Err(db("target fact storage roundtrip changed the candidate"));
+        return Err(db(ROUNDTRIP_CHANGED));
     }
     let integrity: String = c
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -541,13 +616,10 @@ fn verify_roundtrip(c: &Connection, candidate: &Candidate<'_>) -> Result<Verifie
             "target storage failed integrity or foreign key verification",
         ));
     }
-    let images: i64 = c
-        .query_row("SELECT count(*) FROM item_images", [], |row| row.get(0))
-        .map_err(db)?;
     Ok(Verified {
         turns: actual.turns.len(),
-        items: actual.items.len(),
-        images: images as usize,
+        items: items.len(),
+        images,
         goals: actual.goals.len(),
         branches: actual.branches.len(),
         operations: actual.operations.len(),

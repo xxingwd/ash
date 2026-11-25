@@ -1,4 +1,4 @@
-//! Real WebSocket teardown must not own accepted App execution or restart authority.
+//! Real WebSocket observation ordering and ownership of accepted App execution.
 use super::*;
 use ash_agent::{AgentConfig, Profile};
 use ash_app::{AppConfig, GoalAction, Models};
@@ -141,7 +141,7 @@ impl Server {
             &mut socket,
             "init",
             "initialize",
-            json!({"protocol_version":15}),
+            json!({"protocol_version":16}),
         )
         .await;
         assert!(response(&mut socket, "init").await.get("result").is_some());
@@ -164,16 +164,19 @@ impl Drop for Server {
 }
 
 async fn send(socket: &mut Socket, id: &str, method: &str, params: Value) {
-    within(
-        socket.send(tungstenite::Message::Text(
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-                .to_string()
-                .into(),
-        )),
+    send_frame(
+        socket,
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
     )
-    .await
-    .unwrap();
+    .await;
 }
+
+async fn send_frame(socket: &mut Socket, frame: Value) {
+    within(socket.send(tungstenite::Message::Text(frame.to_string().into())))
+        .await
+        .unwrap();
+}
+
 async fn packet(socket: &mut Socket) -> Value {
     loop {
         match within(socket.next())
@@ -215,10 +218,10 @@ async fn subscribe(socket: &mut Socket, root: SessionId) -> (Value, Value) {
 }
 async fn pending_batch(socket: &mut Socket, app: &App, model: &Model, root: SessionId) -> TurnId {
     let revision = app.session(root).await.unwrap().session.revision;
-    within(socket.send(tungstenite::Message::Text(json!([
-        {"jsonrpc":"2.0","id":"sub","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}},
+    send_frame(socket, json!([
+        {"jsonrpc":"2.0","id":"projects","method":"project/list","params":{}},
         {"jsonrpc":"2.0","id":"compact","method":"session/compact","params":{"session_id":root,"expected_revision":revision.to_string()}}
-    ]).to_string().into()))).await.unwrap();
+    ])).await;
     within(model.started.notified()).await;
     // Reaching the actual model proves admission, unlike merely sending an RPC.
     let active = app.session(root).await.unwrap().active_turn_id.unwrap();
@@ -283,6 +286,99 @@ async fn confirmed_compaction(app: &App, model: &Model, root: SessionId, executi
 }
 
 #[tokio::test]
+async fn observation_and_slow_operation_batch_is_rejected_before_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, model, root) = fixture(directory.path()).await;
+    let mut server = Server::start(app.clone()).await;
+    let mut socket = server.connect().await;
+    let revision = app
+        .session(root)
+        .await
+        .unwrap()
+        .session
+        .revision
+        .to_string();
+    send_frame(&mut socket, json!([
+        {"jsonrpc":"2.0","id":"sub","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}},
+        {"jsonrpc":"2.0","id":"compact","method":"session/compact","params":{"session_id":root,"expected_revision":revision}},
+        {"jsonrpc":"2.0","id":"rename","method":"session/rename","params":{"session_id":root,"title":"must not write","expected_revision":revision}}
+    ])).await;
+    let reply = packet(&mut socket).await;
+    let outputs = reply
+        .as_array()
+        .expect("batch rejection must return an array");
+    assert_eq!(outputs.len(), 3);
+    for (output, id) in outputs.iter().zip(["sub", "compact", "rename"]) {
+        assert_eq!(output["id"], id);
+        assert_eq!(output["error"]["code"], -32602);
+    }
+    let view = app.session(root).await.unwrap();
+    assert_eq!(view.active_turn_id, None);
+    assert_eq!(view.session.revision.to_string(), revision);
+    assert_eq!(model.summaries.load(Ordering::SeqCst), 0);
+    let (registration, _) = subscribe(&mut socket, root).await;
+    assert_eq!(
+        registration, "1",
+        "mixed batch did not register a subscription"
+    );
+    within(socket.close(None)).await.unwrap();
+    server.completed().await;
+    server.stop().await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn observation_batch_acknowledges_before_its_snapshot_and_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, _, root) = fixture(directory.path()).await;
+    let mut server = Server::start(app.clone()).await;
+    let mut socket = server.connect().await;
+    let (registration, _) = subscribe(&mut socket, root).await;
+    let branch = app.session(root).await.unwrap().session.selected_branch_id;
+    send_frame(&mut socket, json!([
+        {"jsonrpc":"2.0","id":"queue-ack","method":"session/queue","params":{"subscription_id":registration,"request_id":"queue","branch_id":branch}},
+        {"jsonrpc":"2.0","id":"history-ack","method":"session/history","params":{"subscription_id":registration,"request_id":"history","branch_id":branch,"position":{"kind":"latest"}}},
+        {"jsonrpc":"2.0","id":"sub-ack","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}}
+    ])).await;
+    let ack = packet(&mut socket).await;
+    let outputs = ack
+        .as_array()
+        .expect("batch response must precede the observations");
+    assert_eq!(outputs.len(), 3);
+    for (output, id) in outputs.iter().zip(["queue-ack", "history-ack", "sub-ack"]) {
+        assert_eq!(output["id"], id);
+        assert!(
+            output.get("result").is_some(),
+            "read not accepted: {output}"
+        );
+    }
+    let new_registration = &outputs[2]["result"]["subscription_id"];
+    let mut observations = Vec::new();
+    for _ in 0..3 {
+        let observation = packet(&mut socket).await;
+        let params = &observation["params"];
+        match observation["method"].as_str() {
+            Some("snapshot") => {
+                assert_eq!(&params["subscription_id"], new_registration);
+                observations.push("snapshot".to_owned());
+            }
+            Some("page") => {
+                assert_eq!(params["subscription_id"], registration);
+                assert_eq!(params["request_id"], params["page"]["kind"]);
+                observations.push(params["request_id"].as_str().unwrap().to_owned());
+            }
+            _ => panic!("unexpected observation: {observation}"),
+        }
+    }
+    observations.sort_unstable();
+    assert_eq!(observations, ["history", "queue", "snapshot"]);
+    within(socket.close(None)).await.unwrap();
+    server.completed().await;
+    server.stop().await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancelling_accepted_compaction(
 ) {
     let directory = tempfile::tempdir().unwrap();
@@ -290,7 +386,16 @@ async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancellin
     let mut server = Server::start(app.clone()).await;
     let app_owners = Arc::strong_count(&app);
     let mut socket = server.connect().await;
+    subscribe(&mut socket, root).await;
     let execution = pending_batch(&mut socket, &app, &model, root).await;
+    // The batch is still gated on the model, but independent control replies
+    // must progress on this same socket.
+    send(&mut socket, "other", "project/list", json!({})).await;
+    assert!(response(&mut socket, "other").await["result"].is_array());
+    assert_eq!(
+        app.session(root).await.unwrap().active_turn_id,
+        Some(execution)
+    );
     drop(socket); // Drop the TCP transport, without a WebSocket Close handshake.
     server.completed().await; // Must finish while the accepted model is still held.
     assert_eq!(
@@ -358,17 +463,16 @@ async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancellin
     )
     .await;
     let mut acknowledged = false;
-    let mut page = None;
-    while !acknowledged || page.is_none() {
+    let page = loop {
         let value = packet(&mut socket).await;
         if value["id"] == "items" {
-            assert!(value.get("result").is_some(), "item read failed: {value}");
+            assert_eq!(value.get("result"), Some(&Value::Null));
             acknowledged = true;
         } else if value["method"] == "page" && value["params"]["request_id"] == "compaction-items" {
-            page = Some(value["params"]["page"].clone());
+            assert!(acknowledged, "item page overtook its acknowledgement");
+            break value["params"]["page"].clone();
         }
-    }
-    let page = page.unwrap();
+    };
     assert_eq!(page["kind"], "items");
     let item = page["page"]["items"]
         .as_array()
@@ -395,6 +499,7 @@ async fn web_shutdown_joins_pending_batch_without_shutting_down_the_app_or_rearm
     let mut server = Server::start(app.clone()).await;
     let app_owners = Arc::strong_count(&app);
     let mut socket = server.connect().await;
+    subscribe(&mut socket, root).await;
     let execution = pending_batch(&mut socket, &app, &model, root).await;
     server.shutdown.cancel();
     // The server initiates Close; flush the peer's acknowledgement rather than
